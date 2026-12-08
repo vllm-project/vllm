@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import errno
 import functools
+import math
 import mmap
 import os
 import shutil
@@ -143,6 +144,51 @@ def _libc_madvise() -> Callable[[int, int, int], int]:
     madvise_fn.argtypes = [c_void_p, c_size_t, c_int]
     madvise_fn.restype = c_int
     return madvise_fn
+
+
+def _find_layer_major_pin_cut(
+    pos: int,
+    target: int,
+    end: int,
+    page_size: int,
+    slabs: list[tuple[int, int, int]],
+) -> int:
+    """Return a page-aligned cut in (pos, end] that does not split any block
+    of any layer-major tensor slab.
+
+    Prefers the largest safe cut <= target; if none exists in (pos, target],
+    advances to the first safe cut > pos (at most end).
+    """
+    cut = target
+    shrinking = True
+    while cut < end:
+        for v_start, v_end, block_bytes in slabs:
+            if not (v_start < cut < v_end):
+                continue
+            g = math.gcd(page_size, block_bytes)
+            if v_start % g == 0:
+                step = math.lcm(page_size, block_bytes)
+                mod = page_size // g
+                k0 = (-(v_start // g) * pow(block_bytes // g, -1, mod)) % mod
+                first_cut = v_start + k0 * block_bytes
+                if shrinking and first_cut <= cut:
+                    cand = first_cut + ((cut - first_cut) // step) * step
+                    if cand > pos:
+                        return cand
+                shrinking = False
+                if first_cut > pos:
+                    nxt = first_cut
+                else:
+                    nxt = first_cut + ((pos - first_cut) // step + 1) * step
+                if nxt < v_end:
+                    return min(nxt, end)
+            else:
+                shrinking = False
+            cut = min(round_up(v_end, page_size), end)
+            break
+        else:
+            return cut
+    return end
 
 
 class SharedOffloadRegion:
@@ -455,6 +501,47 @@ class SharedOffloadRegion:
             aligned = start - start % self.page_size
             end = round_up(start + self.cpu_page_size, self.page_size)
             yield aligned, end - aligned
+
+    def iter_layer_major_pin_ranges(
+        self,
+        max_chunk_bytes: int,
+        *,
+        worker_slot_only: bool,
+    ) -> Iterator[tuple[int, int]]:
+        """Yield page-aligned (offset, length) ranges of at most
+        `max_chunk_bytes` (unless a block-safe boundary lies further) so no
+        single tensor block straddles two host-memory registrations."""
+        assert self.layer_major
+        chunk_limit = max(max_chunk_bytes // self.page_size, 1) * self.page_size
+        slabs = sorted(
+            (
+                v.storage_offset(),
+                v.storage_offset() + v.shape[0] * v.shape[1],
+                v.shape[1],
+            )
+            for v in self._views
+            if v.shape[0] > 0 and v.shape[1] > 0
+        )
+        base_ranges: Iterator[tuple[int, int]] | tuple[tuple[int, int], ...] = (
+            self.iter_worker_slot_ranges()
+            if worker_slot_only
+            else ((0, self.total_size_bytes),)
+        )
+        for start, length in base_ranges:
+            end = start + length
+            pos = start
+            while pos < end:
+                if end - pos <= chunk_limit:
+                    yield pos, end - pos
+                    break
+                target = pos + chunk_limit
+                cut = (
+                    _find_layer_major_pin_cut(pos, target, end, self.page_size, slabs)
+                    if slabs
+                    else target
+                )
+                yield pos, cut - pos
+                pos = cut
 
     @property
     def registrar(self) -> HostRegistrar:

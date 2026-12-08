@@ -1171,7 +1171,7 @@ def test_layer_major_pin_mmap_region_never_splits_blocks(
 def test_cuda_swap_blocks_batch_routes_large_coalesced_runs_to_dma(
     monkeypatch,
 ) -> None:
-    """When coalescing raises the mean descriptor size to >= 64 KiB,
+    """When coalescing raises the mean descriptor size to >= THRESHOLD_BYTES,
     cuda.swap_blocks_batch switches from Triton to ops.swap_blocks_batch."""
     dma_calls: list[int] = []
     triton_calls: list[int] = []
@@ -1191,10 +1191,8 @@ def test_cuda_swap_blocks_batch_routes_large_coalesced_runs_to_dma(
 
     n = cuda_module.MIN_N + 4
     addrs = torch.zeros(n, dtype=torch.int64)
-    # Coalesced large batch (mean == 64 KiB) -> DMA path (no CUDA copy needed).
-    large_sizes = torch.full(
-        (n,), cuda_module.COALESCED_DMA_THRESHOLD_BYTES, dtype=torch.int64
-    )
+    # Coalesced batch at THRESHOLD_BYTES -> DMA path (no CUDA copy needed).
+    large_sizes = torch.full((n,), cuda_module.THRESHOLD_BYTES, dtype=torch.int64)
     cuda_module.swap_blocks_batch(addrs, addrs, large_sizes, bytes_per_chunk=4096)
     assert dma_calls == [n]
     assert triton_calls == []
