@@ -48,6 +48,13 @@ def _call_with_timeout(func, timeout: float = 10.0):
     return result["value"]
 
 
+def test_get_ip_uses_interface_routing_to_peer(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+    assert network_utils.get_ip("127.0.0.1") == "127.0.0.1"
+    monkeypatch.setenv("VLLM_HOST_IP", "10.1.2.3")
+    assert network_utils.get_ip("127.0.0.1") == "10.1.2.3"
+
+
 def test_get_open_port(monkeypatch: pytest.MonkeyPatch):
     with monkeypatch.context() as m:
         m.setenv("VLLM_PORT", "5678")

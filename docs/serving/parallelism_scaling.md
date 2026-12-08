@@ -158,6 +158,8 @@ vllm serve /path/to/the/model/in/the/container \
   --master-addr <HEAD_NODE_IP> --headless
 ```
 
+The head node advertises its scheduler message queue on the interface that routes to `--master-addr`, so remote workers reach it over the same network as the rendezvous. Set `VLLM_HOST_IP` on a node to override the address it advertises.
+
 ## Optimizing network communication for tensor parallelism
 
 Efficient tensor parallelism requires fast internode communication, preferably through high-speed network adapters such as InfiniBand.

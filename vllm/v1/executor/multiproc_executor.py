@@ -189,7 +189,8 @@ class MultiprocExecutor(Executor):
             # For leader node within each dp rank,
             # each dp will have its own leader multiproc executor.
             max_chunk_bytes = envs.VLLM_MQ_MAX_CHUNK_BYTES_MB * 1024 * 1024
-            mq_connect_ip = get_ip()
+            # Advertise this node's address on the master_addr rendezvous network.
+            mq_connect_ip = get_ip(self.parallel_config.master_addr)
             logger.info(
                 "DP group leader: node_rank=%d, node_rank_within_dp=%d, "
                 "master_addr=%s, mq_connect_ip=%s (local), "
