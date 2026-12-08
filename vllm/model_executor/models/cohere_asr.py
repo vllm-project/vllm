@@ -127,6 +127,15 @@ def _resolve_prompt_slot(name: str, slot: Mapping[str, Any], value: str | None) 
     return value
 
 
+def _finite_features(features: torch.Tensor) -> torch.Tensor:
+    """Zero any non-finite log-mel feature. The version-2 encoder runs varlen
+    attention over the clips of a batch packed together, and its tiles span
+    clip boundaries: a key of another clip gets probability 0, but 0 * NaN is
+    NaN, so one non-finite clip would corrupt its neighbours. Huge float
+    samples overflow the spectrogram even when the audio is finite."""
+    return torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def get_asr_arch_version(hf_config: PreTrainedConfig) -> int:
     """2 for Cohere ASR v2 checkpoints, which use the Transformers config
     (`model_type: cohere_asr_v2`), else 1."""
@@ -3460,7 +3469,8 @@ class CohereAsrForConditionalGeneration(
         forward = FilterbankFeatures.forward._torchdynamo_orig_callable
         with torch.no_grad():
             features, _ = forward(module, audio, lengths)
-        return features.to(self.dtype), module.get_seq_len(num_samples_cpu)
+        features = _finite_features(features).to(self.dtype)
+        return features, module.get_seq_len(num_samples_cpu)
 
     def _parse_and_validate_audio_input(
         self, **kwargs: object
@@ -3501,7 +3511,7 @@ class CohereAsrForConditionalGeneration(
             )
             input_features = input_features.transpose(1, 2)
 
-        return input_features, seq_lens
+        return _finite_features(input_features), seq_lens
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         logits = self.logits_processor(self.proj_out, hidden_states, self.proj_out.bias)

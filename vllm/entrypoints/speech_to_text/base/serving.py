@@ -193,6 +193,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             raise
         except Exception as exc:
             raise ValueError("Invalid or unsupported audio file.") from exc
+        # A float WAV can hold NaN or inf samples. They must not reach the
+        # model: an encoder that batches clips together could spread them to
+        # the other requests in the batch. A float64 sum is one pass, can't
+        # overflow, and is non-finite exactly when a sample is.
+        if not np.isfinite(np.sum(y, dtype=np.float64)):
+            raise ValueError("The audio contains NaN or infinite samples.")
 
         duration = get_audio_duration(y=y, sr=sr)
         do_split_audio = self.asr_config.allow_audio_chunking and (
