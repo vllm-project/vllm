@@ -434,6 +434,61 @@ class TestFindToolProperties:
             "enum": [default],
         }
 
+    def test_property_named_like_a_data_keyword_is_inlined(self):
+        """Inside `properties`, `default` is a field name, not the keyword."""
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "settings": {
+                            "type": "object",
+                            "properties": {
+                                "default": {"$ref": "#/$defs/Level"},
+                                "current": {"$ref": "#/$defs/Level"},
+                            },
+                        }
+                    },
+                    "$defs": {"Level": {"type": "integer"}},
+                }
+            )
+        ]
+        assert find_tool_properties(tools, "f")["settings"]["properties"] == {
+            "default": {"type": "integer"},
+            "current": {"type": "integer"},
+        }
+
+    def test_definition_referenced_twice_is_expanded_once(self):
+        """Each definition references the next one twice, so expanding every
+        reference on its own would double the result at each level."""
+        depth = 20
+        defs: dict = {
+            f"D{i}": {
+                "type": "object",
+                "properties": {
+                    "a": {"$ref": f"#/$defs/D{i + 1}"},
+                    "b": {"$ref": f"#/$defs/D{i + 1}"},
+                },
+            }
+            for i in range(depth)
+        }
+        defs[f"D{depth}"] = {"type": "integer"}
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {"root": {"$ref": "#/$defs/D0"}},
+                    "$defs": defs,
+                }
+            )
+        ]
+        node = find_tool_properties(tools, "f")["root"]
+        siblings = node["properties"]
+        assert siblings["a"]["properties"] is siblings["b"]["properties"]
+        for _ in range(depth):
+            node = node["properties"]["a"]
+        assert node == {"type": "integer"}
+
     def test_request_tools_are_not_mutated(self):
         parameters = {
             "type": "object",
