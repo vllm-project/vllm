@@ -172,9 +172,9 @@ def _mxfp4_experts(config: FusedMoEConfig):
     return w13, w2, quant_config
 
 
-@pytest.fixture(scope="module", params=["tp", "ep"])
+@pytest.fixture(scope="module", params=["tp", "ep", "ep4"])
 def rank(request):
-    """One TP8 or EP8 rank: native-route experts and repeated-input experts."""
+    """One TP8, EP8 or EP4 rank: native-route experts and repeated-input experts."""
     if not (ROCM_GFX950 and ROCM_AITER_SUPPORTED):
         pytest.skip("requires a GFX950 GPU with supported AITER")
     if not staged_moe.aiter_has_staged_moe():
@@ -184,15 +184,16 @@ def rank(request):
         mp.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
         rocm_aiter_ops.refresh_env_variables()
         torch.manual_seed(0)
-        ep = request.param == "ep"
+        ep = request.param != "tp"
+        ep_size = 4 if request.param == "ep4" else WORLD
         config = _moe_config(
-            tp_size=1 if ep else WORLD, ep_size=WORLD if ep else 1, device="cuda"
+            tp_size=1 if ep else WORLD, ep_size=ep_size if ep else 1, device="cuda"
         )
         w13, w2, quant_config = _mxfp4_experts(config)
         expert_map = expert_mask = None
         if ep:
             _, expert_map, expert_mask = determine_expert_map(
-                WORLD, 0, NUM_EXPERTS, return_expert_mask=True
+                ep_size, 0, NUM_EXPERTS, return_expert_mask=True
             )
             assert expert_map is not None and expert_mask is not None
             expert_map, expert_mask = expert_map.cuda(), expert_mask.cuda()
@@ -251,8 +252,8 @@ def _finalize(experts, topk_weights, topk_ids, routes) -> torch.Tensor:
 
 
 # 128 and 4096 tokens hit tuned FlyDSL v2 stage2 rows, 1000 the heuristic one;
-# TP keeps batches below 65 tokens on the repeated input.
-@pytest.mark.parametrize("num_tokens", [16, 128, 1000, 4096])
+# TP keeps batches below 65 tokens on the repeated input, EP stages every size.
+@pytest.mark.parametrize("num_tokens", [1, 4, 8, 16, 128, 1000, 2048, 4096])
 @torch.inference_mode()
 def test_native_routes_match_repeated_input(rank, num_tokens: int) -> None:
     r = rank
