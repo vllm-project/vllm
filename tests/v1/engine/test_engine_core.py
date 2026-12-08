@@ -798,6 +798,22 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
     assert not core.pending_pause
 
 
+@pytest.mark.parametrize("shutdown_state", list(EngineShutdownState))
+@pytest.mark.parametrize("has_unfinished", [False, True])
+def test_ft_scale_down_stops_idle_batches_on_shutdown(
+    monkeypatch, shutdown_state, has_unfinished
+):
+    """Shutdown stops idle batches but still waits for other ranks' requests."""
+    core, _ = _cadenced_dp_engine_core(monkeypatch, [(has_unfinished, False)])
+    core.enable_fault_tolerance = True
+    core.ft_sentinel = MagicMock(coordinator_disabled=True)
+    core.shutdown_state = shutdown_state
+
+    assert core._has_global_unfinished_reqs(False) is (
+        shutdown_state == EngineShutdownState.RUNNING or has_unfinished
+    )
+
+
 def test_scheduler_dp_state_syncs_every_step(monkeypatch):
     """A scheduler that provides DP state forces the all-reduce every step and
     receives the synced DP state back each time."""

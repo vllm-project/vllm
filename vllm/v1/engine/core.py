@@ -3044,9 +3044,9 @@ class DPEngineCoreProc(EngineCoreProc):
             self.enable_fault_tolerance
             and self.ft_sentinel.coordinator_disabled
             and not self.ignore_start_dp_wave
+            and self.is_running()
         ):
-            # Coordinator disabled: never idle-pause; engines keep stepping
-            # unless generation is paused.
+            # Keep stepping without a coordinator while serving.
             return True
 
         return has_unfinished
