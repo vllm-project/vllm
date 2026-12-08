@@ -192,7 +192,7 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
 
 - `trim_attention_tail` (via `kv_connector_extra_config`): Opt-in NIXL pull optimization for hybrid attention/recurrent models with large token-major attention pages.
     - Default: `false`. Enable on the decode instance for bandwidth-constrained deployments.
-    - Short, uncached single-page requests can use prepared 128-, 256-, or 512-token attention ranges. Recurrent state and coalesced multi-layer ranges use their existing lengths. Other layouts, block sizes and parallel configurations fall back to whole-page transfers.
+    - Short, uncached single-page requests can use prepared 128-, 256-, or 512-token attention ranges. Recurrent and compressed indexer states use their existing lengths. Adjacent ranges are coalesced after selecting the shorter attention ranges. Other layouts, block sizes and parallel configurations fall back to whole-page transfers.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"trim_attention_tail": true}}'`
 
 ## Bidirectional KV Transfer (Multi-turn)

@@ -50,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.attention_tail import (
+    TransferSpan,
     attention_tail_variants,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -1935,7 +1936,9 @@ class NixlBaseConnectorWorker:
         # then the region and offset it is at there. Ranges are listed with
         # those they can coalesce with: of a remote rank and cache group, in
         # blocks that repeat alike.
-        moved: dict[tuple, list[tuple]] = defaultdict(list)
+        moved: dict[tuple[int, int, tuple[int, int], tuple], list[TransferSpan]] = (
+            defaultdict(list)
+        )
         for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
             ssm = _is_ssm_spec(self._group_spec_types[group])
             units = (1, 1) if ssm else (block_size_ratio, remote_split)
@@ -1977,7 +1980,7 @@ class NixlBaseConnectorWorker:
             else {}
         )
         variants, tail_groups = attention_tail_variants(
-            xfers, tail_layers, self.block_len_per_layer, self.block_size
+            moved, tail_layers, self.block_len_per_layer, self.block_size
         )
         if remote_tp_rank in tail_groups:
             stage.tail_layers[remote_tp_rank] = tail_groups[remote_tp_rank]
