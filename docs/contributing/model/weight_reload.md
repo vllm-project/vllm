@@ -99,7 +99,7 @@ ways:
 - **Shards are exposed.** The engine knows which slices each rank needs, so
   it can send or read only those instead of every full tensor.
 
-The plan is derived from your loaders. At the first update the engine runs
+The plan is compiled from your loaders. At the first update the engine runs
 `load_weights` once on the real tensors, between `start_reload` and
 `finish_reload`, and records each `copy_` as a box of the checkpoint tensor
 and a region of live memory; that record serves every later update. Only
