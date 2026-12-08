@@ -32,10 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_current_attn_backend,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1 import nixl
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorRole,
-    KVConnectorTransferResults,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
@@ -735,11 +732,18 @@ class TestNixlHandshake:
         if not expected_tracked:
             assert connector.get_finished(set()) == (set(), set())
 
-        worker.get_transfer_results = MagicMock(
-            return_value=KVConnectorTransferResults(finished_sending={"sent"})
-        )
+        # The model runner calls get_transfer_results; it must report the same
+        # completions as get_finished, or the scheduler-side aggregation (one
+        # report per worker) never completes for replicated PCP.
+        req_id2 = "req2"
+        metadata = NixlConnectorMetadata()
+        metadata.reqs_in_batch.add(req_id2)
+        metadata.reqs_to_send[req_id2] = time.perf_counter() + 10
+        worker.start_load_kv(metadata)
         results = connector.get_transfer_results(set())
-        assert results.finished_sending == ({"sent"} if expected_tracked else set())
+        assert results.finished_sending == ({"sent"} if expected_tracked else {req_id2})
+        if not expected_tracked:
+            assert connector.get_transfer_results(set()).finished_sending == set()
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
