@@ -885,14 +885,9 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loaded = load_nemotron_shortcut_weights(
+        return load_nemotron_shortcut_weights(
             self,
             weights,
             self.hf_to_vllm_mapper,
             check_indexer=self.check_sdsa_indexer_on_load,
         )
-        # New weights (also on a reload or weight sync): drop the per-layer
-        # values derived from them (the GDP prefill's -exp(A_log)).
-        for module in self.modules():
-            module.__dict__.pop("_gdp_neg_exp_a", None)
-        return loaded

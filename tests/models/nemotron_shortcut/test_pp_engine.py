@@ -4,6 +4,8 @@
 
 import random
 
+import torch
+
 from tests.conftest import VllmRunner
 from tests.models.nemotron_shortcut.utils import (
     make_config,
@@ -122,3 +124,68 @@ def test_auto_ep_matches_explicit_backend(tmp_path, monkeypatch) -> None:
             assert all(len(ids) == 8 for ids in tokens)
             results.append(tokens)
     assert results[0] == results[1]
+
+
+def test_gdp_follows_kernel_format_reload(tmp_path, monkeypatch) -> None:
+    """Weight sync reloads kernel-format weights in place (param.copy_) and reruns
+    only the post-load hooks, not the model's load_weights. The GDP prefill's
+    -exp(A_log) must follow: the prompt's scores after a kernel-format reload of
+    A_log equal those after a checkpoint-format reload of the same values."""
+    # In process, so the weights reach the worker as tensors.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    text = make_config(
+        layer_types=["linear_attention", "mlp", "full_attention"],
+        vocab_size=VOCAB,
+        hidden_size=1024,
+        num_attention_heads=8,
+        head_dim=128,
+        gdp_num_heads=8,
+        gdp_num_groups=8,
+        gdp_head_dim=64,
+        gdp_key_head_dim=128,
+        max_position_embeddings=1024,
+        tie_word_embeddings=False,
+    )
+    save_checkpoint_config(tmp_path, text, image_token_id=VOCAB - 1)
+    params = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0)
+
+    def scores(llm) -> list:
+        (out,) = llm.generate([{"prompt_token_ids": PROMPTS[1]}], params)
+        return [
+            step[t].logprob for t, step in zip(PROMPTS[1][1:], out.prompt_logprobs[1:])
+        ]
+
+    with VllmRunner(
+        str(tmp_path),
+        trust_remote_code=True,  # the checkpoint's config is remote code
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=1024,
+        block_size=None,  # the hybrid model picks it
+        enable_prefix_caching=False,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+    ) as vllm:
+        llm = vllm.llm
+        llm.apply_model(realistic_weights)
+        names = llm.apply_model(
+            lambda m: [
+                (n, p.shape) for n, p in m.named_parameters() if n.endswith(".A_log")
+            ]
+        )[0]
+        before = scores(llm)
+        after = {}
+        for checkpoint_format in (False, True):
+            weights = [(n, torch.full(shape, 1.5)) for n, shape in names]
+            llm.collective_rpc(
+                "reload_weights",
+                kwargs={
+                    "weights_iterator": weights,
+                    "is_checkpoint_format": checkpoint_format,
+                },
+            )
+            after[checkpoint_format] = scores(llm)
+    assert names
+    assert after[False] == after[True]
+    assert after[False] != before

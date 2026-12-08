@@ -45,7 +45,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.nemotron_shortcut.nvidia import (
     gdp_front,
     gdp_pdl,
@@ -482,6 +482,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
         self.g_clamp_value = getattr(config, "gdp_g_clamp_value", None)
+        # -exp(A_log) for the prefill gates, set after every load.
+        self.neg_exp_a: torch.Tensor | None = None
         self.norm = RMSNormGated(
             self.value_dim,
             eps=config.gdp_norm_eps,
@@ -648,13 +650,17 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         upper = torch.log(softplus_bound.clamp_min(torch.finfo(torch.float32).tiny))
         return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
 
+    def process_weights_after_loading(self) -> None:
+        # Every load path ends here, kernel-format reloads included. The refill
+        # keeps the tensor's address, so CUDA graphs read the new values.
+        refill_derived(self, "neg_exp_a", -self.A_log.float().exp())
+
     def _neg_exp_a(self) -> torch.Tensor:
-        """-exp(A_log), a per-layer constant: computed once instead of once per
-        step (load_weights drops it)."""
-        neg_exp_a = self.__dict__.get("_gdp_neg_exp_a")
-        if neg_exp_a is None:
-            neg_exp_a = self._gdp_neg_exp_a = -self.A_log.float().exp()
-        return neg_exp_a
+        """-exp(A_log), computed once per load instead of once per step; a mixer
+        that was never loaded computes it each call."""
+        if self.neg_exp_a is None:
+            return -self.A_log.float().exp()
+        return self.neg_exp_a
 
     def _forward(
         self,

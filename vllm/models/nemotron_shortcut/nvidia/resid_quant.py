@@ -1494,16 +1494,13 @@ def fc2_q8_input_ok(norm, x: torch.Tensor) -> bool:
     )
 
 
-def fc2_norm_quant_project(norm, projection, x: torch.Tensor) -> torch.Tensor:
-    """Norm + the projection's static FP8 input quant in one kernel, then the
-    projection's FP8 GEMM on the pre-quantized input (as the FP8 routed read)."""
+def fc2_norm_quant_project(
+    norm, projection, sc: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    """Norm + the projection's static FP8 input quant in one kernel with scale
+    `sc` (fc2_c_scale), then the projection's FP8 GEMM on the pre-quantized
+    input (as the FP8 routed read)."""
     s = projection.input_scale
-    sc = _fc2_c_scale(projection)
-    if sc is None:  # no matching scale (or first call inside a capture): today's path
-        from vllm import ir
-
-        with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
-            return projection(norm(x))[0]
     # Only used where fp8_static_input_ok held, which needs the model glue.
     assert _QuantizedActivation is not None and _rf._kFp8StaticTensorSym is not None
     q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
@@ -1562,29 +1559,34 @@ def c_scale_for(inv: float) -> float | None:
     return None
 
 
-def _fc2_c_scale(projection) -> torch.Tensor | None:
+def fc2_c_scale(projection, held: torch.Tensor | None) -> torch.Tensor | None:
     """The scale handed to rms_norm_static_fp8_quant so that its `1.0f / s'` equals
     the reciprocal today's compiled QuantFP8 computes; the GEMM keeps input_scale.
-    Computed once per projection, eagerly (one sync); None inside a capture."""
+    Computed after each load (one sync). None: no such s', today's path. If the
+    fused kernel already holds a scale (`held`), it stays fused: a reloaded scale
+    without an exact s' gets the nearest one (its reciprocal one ulp off)."""
+    import numpy as np
+
     s = projection.input_scale
-    hit = getattr(projection, "_nemotron_shortcut_fc2_c_scale", None)
-    if hit is not None and hit[0] is s:
-        return hit[1]
-    if (
-        torch.cuda.is_current_stream_capturing()
-        or s.numel() != 1
-        or s.dtype != torch.float32
-    ):
-        return None
-    inv = float(inductor_reciprocal(s).item())
-    c = c_scale_for(inv)
-    sc = None if c is None else torch.tensor([c], dtype=torch.float32, device=s.device)
-    projection._nemotron_shortcut_fc2_c_scale = (s, sc)
+    if s.numel() != 1 or s.dtype != torch.float32:
+        inv, c = None, None
+    else:
+        inv = float(inductor_reciprocal(s).item())
+        c = c_scale_for(inv)
+    if c is None and held is not None:
+        if inv is None or not np.isfinite(inv) or inv <= 0:
+            raise ValueError(f"latent fc2: no fused FP8 scale for input scale {s}")
+        c = float(np.float32(1.0 / np.float64(np.float32(inv))))
+        logger.warning_once(
+            "latent fc2 norm + quant: a reloaded input scale has no exact fused "
+            "scale; using the nearest one"
+        )
     logger.debug(
-        "latent fc2 norm + quant: %s scale %r, compiled reciprocal %r, kernel scale %r",
+        "latent fc2 norm + quant: %s compiled reciprocal %r, kernel scale %r",
         getattr(projection, "prefix", "?"),
-        float(s.item()),
         inv,
         c,
     )
-    return sc
+    if c is None:
+        return None
+    return torch.tensor([c], dtype=torch.float32, device=s.device)

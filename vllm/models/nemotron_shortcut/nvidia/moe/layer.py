@@ -25,6 +25,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.utils import refill_derived
 from vllm.models.nemotron_shortcut.nvidia.mlp import NemotronShortcutMLP
 from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEConfig
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
@@ -79,6 +80,18 @@ class NemotronShortcutMoEOutput(nn.Module):
         # Set by resid_quant.prepare where the projection takes a static FP8
         # input: the norm and that quant then run as one kernel (bit-identical).
         self.norm_quant_fp8 = False
+        # That kernel's scale, derived from the projection's input scale after
+        # every load; None keeps the separate norm and quant.
+        self.fused_quant_scale: torch.Tensor | None = None
+
+    def process_weights_after_loading(self) -> None:
+        # Every load path ends here, kernel-format reloads included. The refill
+        # keeps the tensor's address, so CUDA graphs read the new scale.
+        if self.norm_quant_fp8:
+            from vllm.models.nemotron_shortcut.nvidia import resid_quant
+
+            scale = resid_quant.fc2_c_scale(self.projection, self.fused_quant_scale)
+            refill_derived(self, "fused_quant_scale", scale)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The runner reduces the FP32 latent partials before this nonlinear
@@ -87,9 +100,12 @@ class NemotronShortcutMoEOutput(nn.Module):
         if self.norm_quant_fp8 and not torch.compiler.is_compiling():
             from vllm.models.nemotron_shortcut.nvidia import resid_quant
 
-            if resid_quant.fc2_q8_input_ok(self.norm, hidden_states):
+            scale = self.fused_quant_scale
+            if scale is not None and resid_quant.fc2_q8_input_ok(
+                self.norm, hidden_states
+            ):
                 return resid_quant.fc2_norm_quant_project(
-                    self.norm, self.projection, hidden_states
+                    self.norm, self.projection, scale, hidden_states
                 )
         # Inside the opaque staged-MoE op inductor can't fuse the native norm.
         with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):

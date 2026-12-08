@@ -254,3 +254,82 @@ def test_fc2_q8_layer_scales():
 
     d = check_layer_scales()
     assert d["matched_layers_differing"] == 0, d
+
+
+def _transform(vllm_config, input_scale: float) -> torch.nn.ModuleList:
+    """The routed output transform with a static FP8 projection, loaded as the
+    model loader does: parameters filled, then the post-load hooks."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.nemotron_shortcut.nvidia import resid_quant as rq
+    from vllm.models.nemotron_shortcut.nvidia.moe import NemotronShortcutMoEOutput
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    # ModelOpt FP8: a static per-tensor input scale, the latent fc2 checkpoints' format
+    quant = ModelOptFp8Config("FP8", True, None, [])
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        projection = ReplicatedLinear(
+            H, H, bias=False, quant_config=quant, prefix="fc2"
+        )
+        transform = NemotronShortcutMoEOutput(RMSNorm(H, eps=EPS), projection)
+    # resid_quant.prepare's decision at model init
+    transform.norm_quant_fp8 = rq.fc2_q8_ok(transform.norm, transform.projection)
+    assert transform.norm_quant_fp8
+    g = torch.Generator(device="cuda").manual_seed(0)
+    with torch.no_grad():
+        transform.norm.weight.copy_(_inputs(1, seed=1)[1])
+        weight = torch.randn(H, H, generator=g, device="cuda") * 0.1
+        projection.weight.copy_(weight.to(torch.float8_e4m3fn))
+        projection.weight_scale.fill_(0.01)
+        projection.input_scale.fill_(input_scale)
+    model = torch.nn.ModuleList([transform])
+    with set_current_vllm_config(vllm_config):
+        process_weights_after_loading(
+            model, vllm_config.model_config, torch.device("cuda")
+        )
+    return model
+
+
+@cuda
+def test_fc2_q8_follows_kernel_format_reload(dist_init, tmp_path):
+    """Weight sync reloads kernel-format weights in place (param.copy_) and reruns
+    only the post-load hooks. The fused norm + quant must then use the new input
+    scale, called eagerly and from a CUDA graph captured before the reload: both
+    equal a transform loaded with the new scale."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+
+    from .utils import make_config, save_checkpoint_config
+
+    save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
+    vllm_config = EngineArgs(
+        str(tmp_path),
+        trust_remote_code=True,  # the checkpoint's config is remote code
+        skip_tokenizer_init=True,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+    ).create_engine_config()
+    model = _transform(vllm_config, 0.5)
+    x = _inputs(240, seed=2)[0]
+    before = model[0](x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = model[0](x)
+
+    new = {n: p.detach().clone() for n, p in model.named_parameters()}
+    new["0.projection.input_scale"].fill_(1.0)
+    with torch.no_grad():
+        reload_weights(
+            vllm_config, model, new.items(), None, is_checkpoint_format=False
+        )
+    expected = _transform(vllm_config, 1.0)[0](x)
+    assert not torch.equal(before, expected)
+    assert torch.equal(model[0](x), expected)
+    graph.replay()
+    assert torch.equal(captured, expected)
