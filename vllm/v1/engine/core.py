@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
 from inspect import isclass, signature
@@ -92,6 +93,7 @@ from vllm.v1.engine import (
     EngineCoreRequestType,
     EngineHealthState,
     FinishReason,
+    KVCacheGroupMetadata,
     PauseMode,
     PrefixHashConfig,
     ReconfigureDistributedRequest,
@@ -531,29 +533,30 @@ class EngineCore:
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
         be kept.
         """
+        return [asdict(group) for group in self._kv_cache_group_metadata()]
+
+    def _kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         kv_cache_config = getattr(self.scheduler, "kv_cache_config", None)
         if kv_cache_config is None:
             return []
 
         kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
         managers = kv_cache_manager.coordinator.single_type_managers
-        metadata: list[dict[str, int | str | None]] = []
-        for group_idx, (group, manager) in enumerate(
-            zip(kv_cache_config.kv_cache_groups, managers, strict=True)
-        ):
-            metadata.append(
-                {
-                    "group_idx": group_idx,
-                    "kind": get_kv_cache_kind(
-                        group.manager_config, group.kv_cache_specs.values()
-                    ).value,
-                    "block_size": manager.block_size,
-                    "sliding_window": getattr(
-                        group.manager_config.params, "sliding_window", None
-                    ),
-                }
+        return [
+            KVCacheGroupMetadata(
+                group_idx=group_idx,
+                kind=get_kv_cache_kind(
+                    group.manager_config, group.kv_cache_specs.values()
+                ).value,
+                block_size=manager.block_size,
+                sliding_window=getattr(
+                    group.manager_config.params, "sliding_window", None
+                ),
             )
-        return metadata
+            for group_idx, (group, manager) in enumerate(
+                zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+            )
+        ]
 
     def add_request(self, request: Request, request_wave: int = 0):
         """Add request to the scheduler.
@@ -2283,6 +2286,7 @@ class EngineCoreProc(EngineCore):
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
+            kv_cache_groups=self._kv_cache_group_metadata(),
         )
 
     def process_input_sockets(

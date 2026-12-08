@@ -230,6 +230,17 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+        # Per-step KV bytes (per worker) loaded within the step (0 disables).
+        sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
+        if sync_load_budget_bytes and has_partial_recurrent_group:
+            # Sync loads are not yet ordered before the Mamba state pre-copy (#70632).
+            logger.warning_once(
+                "sync_load_budget_bytes=%d is not supported for models with "
+                "Mamba layers yet; loading CPU hits asynchronously instead.",
+                sync_load_budget_bytes,
+            )
+            sync_load_budget_bytes = 0
+
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -240,10 +251,7 @@ class SchedulerOffloadConfig(NamedTuple):
             alignment_tokens=alignment_tokens,
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
-            # Per-step KV bytes (per worker) loaded within the step (0 disables).
-            sync_load_budget_bytes=int(
-                spec.extra_config.get("sync_load_budget_bytes", 0)
-            ),
+            sync_load_budget_bytes=sync_load_budget_bytes,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(

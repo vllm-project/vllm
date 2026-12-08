@@ -43,7 +43,9 @@ PLAIN_ROW = 512  # a plain fp8 KV row (--kv-cache-dtype fp8_e4m3)
 # the plain cache's per-tensor scales: not 1, so a scale applied twice, or not at
 # all, shows (vLLM's default scales are 1)
 KV_SCALE, Q_SCALE = 0.5, 0.25
-REPLAYS = 300
+REPLAYS = int(os.environ.get("DSV41_MONO_REPLAYS", "300"))
+# The largest delay of a rank, in torch.cuda._sleep cycles.
+MAX_SKEW_CYCLES = 200_000
 HC = 4
 
 
@@ -61,6 +63,31 @@ def _on_gfx942() -> bool:
     from vllm.platforms.rocm import on_gfx942
 
     return on_gfx942()
+
+
+def _replay_skewed(steps, rank: int, tp: int) -> None:
+    """Replays `steps` in one CUDA graph, every replay bit for bit the first
+    run. The ranks reach the hand-offs out of step: inside the graph each rank
+    is late into each step by its own amount, in another rank order each step,
+    and before each replay every rank sleeps a random time."""
+    outs = [t for step in steps for t in step()]
+    torch.accelerator.synchronize()
+    ref = [t.clone() for t in outs]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for j, step in enumerate(steps):
+            torch.cuda._sleep((rank + j) % tp * MAX_SKEW_CYCLES // tp)
+            step()
+    gen = torch.Generator().manual_seed(rank)
+    for i in range(REPLAYS):
+        torch.cuda._sleep(int(torch.randint(MAX_SKEW_CYCLES, (), generator=gen)))
+        graph.replay()
+        if i % 50 == 49 or i == REPLAYS - 1:
+            torch.accelerator.synchronize()
+            bad = [
+                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
+            ]
+            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
 
 
 def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -351,7 +378,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.common.ops import fused_q_kv_rmsnorm
     from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
-    from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
+    from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, scratch_layout
     from vllm.models.deepseek_v41.amd.mono.runner import (
         AttnWeights,
         DSV41MonoLayer,
@@ -439,9 +466,10 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     u8 = lambda t: t.view(torch.uint8)  # noqa: E731
     group = get_tp_group().cpu_group
     runner = DSV41MonoLayer(tp, rank, group, device, plain_fp8_kv=plain_fp8_kv)
-    # the tuned builds' reference (``MonoBuild.generic``): at TP2 the ratio-2
-    # steps take the tuned paths, 12 rows the small-width ones, 36 a partial
-    # last token tile; their outputs must match the generic builds' bit for bit.
+    # the tuned builds' reference (``MonoBuild.generic``): at TP2 the steps of
+    # every compress ratio take the tuned paths, 12 rows the small-width ones,
+    # 36 a partial last token tile; their outputs must match the generic
+    # builds' bit for bit.
     generic = (
         DSV41MonoLayer(tp, rank, group, device, generic=True, plain_fp8_kv=plain_fp8_kv)
         if runner.build(1, 2).tuned_front
@@ -471,7 +499,10 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     # a down round's rows then overflow its LDS block (``fits`` false in
     # ``moe.down_round_pipe``, which the random routing never reaches)
     for ratio, R, T, hot in (
+        (0, 2, 6, False),
+        (0, 6, 6, False),
         (1, 1, 6, False),
+        (1, 6, 6, False),
         (2, 2, 6, False),
         (2, 6, 6, False),
         (2, 8, 6, False),
@@ -632,9 +663,16 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 got[:M].view_as(want), want, rtol=1e-4, atol=1e-5
             )
         same_in = moe_out(normed)
-        # relative errors about 3x what the kernels show (0.3-0.5%)
-        assert _cos(o[1], res2) > 0.9999 and _rel(o[1], res2) < 0.01, tag
-        assert _cos(normed, xf) > 0.999 and _rel(normed, xf) < 0.012, tag
+        # relative errors about 3x what the kernels show (0.3-0.5%). Over plain
+        # rows the kernels and vLLM's fp8 dots each round q and P to e4m3 and
+        # are 0.6-0.7% apart. A window-only layer (ratio 0) attends 128 keys
+        # where the others attend 640, so its attention is twice the share of
+        # the residual: the two are 1.2-1.3% apart there, in the layer's output
+        # and in the FFN's input, as far as each is from vLLM's bf16 dots.
+        wide = 2 if plain_fp8_kv and not ratio else 1
+        assert _cos(o[1], res2) > 1 - wide * 1e-4, tag
+        assert _rel(o[1], res2) < wide * 0.01, tag
+        assert _cos(normed, xf) > 0.999 and _rel(normed, xf) < wide * 0.012, tag
         # TODO: back to cos > 0.9999, rel < 0.015 once
         # https://github.com/ROCm/aiter/issues/6548 is fixed: aiter's fused-FP8
         # stage-1 MoE kernels use another MXFP8 scale rule (1.53% at TP4)
@@ -652,7 +690,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         ffn_of = {}
         runs = (
             (generic, runner)
-            if generic is not None and runner.build(M, 0).tuned_seam  # ratio 0
+            if generic is not None and MonoBuild(M, tp, 0, ffn=True).tuned_seam
             else (runner,)
         )
         for r in runs:
@@ -688,23 +726,8 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         steps.append(step)
         gate_bias.data.copy_(saved_bias)
 
-    # ---- the hand-off protocol under back-to-back launches: both step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # ---- the hand-off protocol: both step widths alternating in one graph
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
@@ -941,27 +964,15 @@ def _replay_942(rank: int, tp: int, device) -> None:
             )
         )
 
-    # the hand-off protocol under back-to-back launches: the three step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # the hand-off protocol: the three step widths alternating in one graph
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_gfx942(), reason="the gfx942 mono kernels")
 @pytest.mark.parametrize("tp", [4, 8])
+# A hand-off that misses a wait hangs. The thread method ends the run with the
+# test named; the signal method cannot interrupt the Ray ranks.
+@pytest.mark.timeout(600, method="thread")
 def test_mono_decode_942_replays(monkeypatch: pytest.MonkeyPatch, tp: int):
     # The gfx942 kernels build for TP4 and TP8. At TP8 a rank has 8 heads,
     # one padded 16-wide head tile, and a 288-wide routed intermediate, whose
