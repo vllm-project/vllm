@@ -126,7 +126,6 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
     pytest --continue-on-collection-errors -v -s entrypoints/serve --ignore=entrypoints/serve/dev/rpc --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true &&
     if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/workspace/vllm pytest --continue-on-collection-errors -v -s entrypoints/serve/dev/rpc; fi || true &&
     pytest --continue-on-collection-errors -v -s entrypoints/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'

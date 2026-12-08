@@ -183,8 +183,6 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
-    bash /vllm-workspace/.buildkite/scripts/install-kv-offload.sh || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/kv_offload || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/simple_kv_offload || true'
 - label: ':nvidia: (H200 MIG 35GB) EC Filesystem Tiering'
@@ -247,7 +245,6 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    cd tests &&
     pytest --continue-on-collection-errors -v -s -m not cpu_test v1/kv_connector/unit --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true &&
     pytest --continue-on-collection-errors -v -s -m not cpu_test v1/ec_connector/unit --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
 - label: ':nvidia: (H200 MIG 35GB) V1 Metrics + LM Eval'
