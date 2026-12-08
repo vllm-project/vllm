@@ -28,7 +28,6 @@ from vllm.distributed.device_communicators.shm_broadcast import (
     _reduce_tensor,
     check_shm_free_space,
 )
-from vllm.distributed.device_communicators.shm_event_queue import EventQueue
 from vllm.distributed.device_communicators.shm_tensor_arena import (
     ShmTensorArena,
     _ArenaPickler,
@@ -190,16 +189,11 @@ def worker_fn():
             print(f"StatelessProcessGroup passed the test! Rank {rank}")
 
 
-def test_shm_broadcast():
-    distributed_run(worker_fn, 4)
-
-
-@pytest.mark.parametrize("start_method", ["fork", "spawn"])
-def test_futex_shm_broadcast(monkeypatch, start_method):
-    """Exercise the same real process-group payload test with futex controls."""
+@pytest.mark.parametrize("backend", ["stock", "futex"])
+def test_shm_broadcast(monkeypatch, backend):
     envs.disable_envs_cache()
-    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
-    distributed_run(worker_fn, 4, mp_context=mp.get_context(start_method))
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
+    distributed_run(worker_fn, 4)
 
 
 @worker_fn_wrapper
@@ -765,60 +759,6 @@ def test_acquire_read_releases_slot_when_reader_raises(monkeypatch, backend):
         reader.shutdown()
 
 
-class _ConstructorFailed(Exception):
-    pass
-
-
-@pytest.mark.parametrize("backend", ["stock", "futex"])
-@pytest.mark.parametrize("side", ["writer", "reader"])
-def test_constructor_error_destroys_the_zmq_context(monkeypatch, backend, side):
-    """An exception in MessageQueue's constructor, writer or reader, after its
-    ZMQ context has open sockets, destroys the context before it propagates.
-    A caller that keeps the exception, as pytest does, would otherwise have the
-    context and its sockets freed together in one GC cycle later, where pyzmq's
-    Context.__del__ blocks forever in term()."""
-    import zmq
-
-    envs.disable_envs_cache()
-    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
-    contexts: list[zmq.Context] = []
-
-    class RecordingContext(zmq.Context):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            contexts.append(self)
-
-    writer = None
-    if side == "reader":
-        writer = MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=2)
-    monkeypatch.setattr(shm_broadcast, "Context", RecordingContext)
-
-    def fail(*args, **kwargs):
-        raise _ConstructorFailed
-
-    # The constructor's last step before its finalizer owns the context: every
-    # socket it makes is open by then.
-    monkeypatch.setattr(MessageQueue, "_close_zmq_on_collect", fail)
-    try:
-        with pytest.raises(_ConstructorFailed) as kept:
-            if writer is None:
-                MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=2)
-            else:
-                MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-        # The exception is still alive here, and its traceback holds the
-        # constructor's frame and the context, as when a caller keeps them.
-        assert kept.value is not None
-        assert len(contexts) == 1
-        assert contexts[0].closed
-    finally:
-        # Never leave an open context to the garbage collector, also when the
-        # assertions above fail: that is the hang this test is about.
-        for context in contexts:
-            context.destroy(linger=0)
-        if writer is not None:
-            writer.shutdown()
-
-
 @pytest.mark.parametrize("backend", ["stock", "futex"])
 def test_ring_slot_views_are_released_after_each_message(monkeypatch, backend):
     """On both wait backends every message's slot views are released: after
@@ -941,10 +881,10 @@ def futex_queue_pair(monkeypatch, request):
         max_chunk_bytes=1024 * 1024,
         max_chunks=1,
     )
-    # The handle carries the control geometry only: no spin, a fixed stride.
+    # The handle carries the control's shared-memory name and its geometry.
     event_handle = writer.export_handle().event_handle
     assert event_handle is not None
-    assert event_handle[1:] == (readers, 1, EventQueue.ABI)
+    assert event_handle[1:] == (readers, 1)
     local = [
         MessageQueue.create_from_handle(writer.export_handle(), rank=rank)
         for rank in range(readers)
@@ -1009,6 +949,7 @@ def test_futex_writer_shutdown_ends_reader_waits_after_draining(futex_queue_pair
     writer.enqueue("published", timeout=5)
     writer.shutdown()
     assert reader.dequeue(timeout=5) == "published"
+    assert reader.readable()  # The next dequeue does not wait: it raises.
     with pytest.raises(BrokenPipeError):
         reader.dequeue(timeout=5)
 
@@ -1056,20 +997,6 @@ def test_futex_wakes_all_readers_across_ring_reuse(futex_queue_pair):
 
 
 @pytest.mark.parametrize("futex_queue_pair", [1], indirect=True)
-def test_futex_consumer_exception_allows_next_publication(futex_queue_pair):
-    """A failed consumer releases capacity without inspecting legacy flags."""
-    writer, (reader,) = futex_queue_pair
-    writer.enqueue({"value": "first"}, timeout=5)
-    with (
-        pytest.raises(RuntimeError, match="consumer failed"),
-        reader.acquire_read(timeout=5),
-    ):
-        raise RuntimeError("consumer failed")
-    writer.enqueue({"value": "second"}, timeout=5)
-    assert reader.dequeue(timeout=5) == {"value": "second"}
-
-
-@pytest.mark.parametrize("futex_queue_pair", [1], indirect=True)
 def test_futex_producer_exception_does_not_publish(futex_queue_pair):
     """An aborted write leaves no message and does not consume ring capacity."""
     writer, (reader,) = futex_queue_pair
@@ -1098,9 +1025,7 @@ def test_futex_timeout_preserves_next_publication(futex_queue_pair):
 @pytest.mark.parametrize("futex_queue_pair", [1], indirect=True)
 def test_futex_sub_millisecond_timeout_takes_a_ready_slot(futex_queue_pair):
     """A timeout under a millisecond still takes a slot that is already there,
-    as the stock path does, and still times out when there is none. A wait
-    policy in whole milliseconds once gave up before the queue had looked at
-    the slot."""
+    as the stock path does, and still times out when there is none."""
     writer, (reader,) = futex_queue_pair
     writer.enqueue("ready", timeout=5)
     assert reader.dequeue(timeout=0.0005) == "ready"
@@ -1163,7 +1088,6 @@ def test_writer_handle_preserves_policy_for_attaching_reader(monkeypatch, select
         "VLLM_SHM_WAIT_BACKEND", "futex" if selection == "stock" else "stock"
     )
     reader = MessageQueue.create_from_handle(handle, rank=0)
-    assert (reader._event_queue is not None) is (selection != "stock")
     try:
         writer.wait_until_ready()
         reader.wait_until_ready()

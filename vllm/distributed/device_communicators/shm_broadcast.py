@@ -11,12 +11,12 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable, Sized
+from collections.abc import Sized
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
 from pickle import PickleBuffer
-from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
@@ -33,6 +33,10 @@ from zmq import (  # type: ignore
 )
 
 import vllm.envs as envs
+from vllm.distributed.device_communicators.shm_event_queue import (
+    EventQueue,
+    futex_selected,
+)
 from vllm.distributed.device_communicators.shm_utils import attach_shared_memory
 from vllm.distributed.utils import StatelessProcessGroup, sched_yield
 from vllm.logger import init_logger
@@ -361,11 +365,16 @@ class ShmRingBuffer:
             self.is_creator = False
             try:
                 self.shared_memory = attach_shared_memory(name)
-                # Some platforms round allocations up to a page; size is
-                # ignored when attaching to an existing block.
+                # See https://docs.python.org/3/library/multiprocessing.shared_memory.html
+                # Some platforms allocate memory based on page size,
+                # so the shared memory block size may be larger or equal
+                # to the requested size. The size parameter is ignored
+                # when attaching to an existing block.
                 assert self.shared_memory.size >= self.total_bytes_of_buffer
             except FileNotFoundError:
-                # Deserialization on a remote node does not use this buffer.
+                # we might deserialize the object in a different node
+                # in this case, this object is not used,
+                # and we should suppress the error
                 pass
 
     def handle(self):
@@ -388,9 +397,7 @@ class ShmRingBuffer:
             if self.is_creator:
                 self.shared_memory.unlink()
 
-    # The slot views are memoryviews, which are context managers: a with block
-    # releases the view when it ends.
-
+    # Slot views are memoryviews: a with block releases the view.
     def get_data(self, current_idx: int) -> memoryview:
         start = self.data_offset + current_idx * self.max_chunk_bytes
         end = start + self.max_chunk_bytes
@@ -475,7 +482,7 @@ class Handle:
     remote_subscribe_addr: str | None = None
     remote_addr_ipv6: bool = False
     tensor_arena_handle: tuple[int, int, int, str] | None = None
-    event_handle: tuple | None = None
+    event_handle: tuple[str, int, int] | None = None
 
 
 def _close_zmq(context: zmq.Context, sockets: list[zmq.Socket]) -> None:
@@ -484,39 +491,7 @@ def _close_zmq(context: zmq.Context, sockets: list[zmq.Socket]) -> None:
     context.term()
 
 
-_P = ParamSpec("_P")
-
-
-def _destroy_zmq_context_on_error(
-    init: Callable[Concatenate["MessageQueue", _P], None],
-) -> Callable[Concatenate["MessageQueue", _P], None]:
-    """Destroy the ZMQ context that `init` keeps in `self._zmq_context` when
-    `init` raises, before the queue's finalizer owns the context.
-
-    Until _close_zmq_on_collect registers that finalizer, an exception leaves
-    the context and its open sockets to the garbage collector. A caller that
-    keeps the exception (a test runner, a retry loop) has them freed together
-    in one GC cycle later, and pyzmq's Context.__del__ then blocks forever in
-    term(): the collector clears the context's weak references to its sockets
-    before any finalizer runs, so the context cannot close them first.
-    """
-
-    @functools.wraps(init)
-    def wrapper(self: "MessageQueue", *args: _P.args, **kwargs: _P.kwargs) -> None:
-        try:
-            init(self, *args, **kwargs)
-        except BaseException:
-            context = self.__dict__.pop("_zmq_context", None)
-            if context is not None:
-                context.destroy(linger=0)
-            raise
-        self.__dict__.pop("_zmq_context", None)
-
-    return wrapper
-
-
 class MessageQueue:
-    @_destroy_zmq_context_on_error
     def __init__(
         self,
         n_reader,  # number of all readers
@@ -537,15 +512,13 @@ class MessageQueue:
         n_remote_reader = n_reader - n_local_reader
         self.n_remote_reader = n_remote_reader
         self.shutting_down = False
-        self._event_queue = None
-        from vllm.distributed.device_communicators.shm_event_queue import (
-            EventQueue,
-            requested,
+        # Before the ZMQ context, so that a failure here leaves nothing to close.
+        self._event_queue = (
+            EventQueue.create(n_local_reader, max_chunks)
+            if n_local_reader > 0 and futex_selected()
+            else None
         )
-
-        event_mode = requested() if n_local_reader > 0 else False
         context = Context()
-        self._zmq_context = context  # unref: ignore[unused-attribute]
 
         self.tensor_arena: ShmTensorArena | None = None
         if n_local_reader > 0:
@@ -578,8 +551,7 @@ class MessageQueue:
             self.current_idx = 0
 
             # Create the notification side of the SpinCondition
-            if event_mode:
-                self._event_queue = EventQueue.create(n_local_reader, max_chunks)
+            if self._event_queue is not None:
                 local_notify_addr = None
                 self._spin_condition = None
             else:
@@ -660,17 +632,16 @@ class MessageQueue:
     @staticmethod
     def create_from_handle(handle: Handle, rank) -> "MessageQueue":
         self = MessageQueue.__new__(MessageQueue)
-        self._init_reader(handle, rank)
-        return self
-
-    @_destroy_zmq_context_on_error
-    def _init_reader(self, handle: Handle, rank) -> None:
-        self._event_queue = None
         self.handle = handle
         self._is_writer = False
 
+        # Before the ZMQ context, so that a failure here leaves nothing to close.
+        self._event_queue = None
+        if handle.event_handle is not None and rank in handle.local_reader_ranks:
+            self._event_queue = EventQueue.attach(
+                handle.event_handle, handle.local_reader_ranks.index(rank)
+            )
         context = Context()
-        self._zmq_context = context  # destroyed if this method raises
 
         self.tensor_arena = None
         if rank in handle.local_reader_ranks:
@@ -705,15 +676,7 @@ class MessageQueue:
             self.local_socket.connect(socket_addr)
 
             self.remote_socket = None
-            event_handle = getattr(handle, "event_handle", None)
-            if event_handle is not None:
-                from vllm.distributed.device_communicators.shm_event_queue import (
-                    EventQueue,
-                )
-
-                self._event_queue = EventQueue.attach(
-                    event_handle, self.local_reader_rank
-                )
+            if self._event_queue is not None:
                 self._spin_condition = None
             else:
                 assert isinstance(handle.local_notify_addr, str)
@@ -743,6 +706,7 @@ class MessageQueue:
         self.shutting_down = False
         self._pending_overflow = False
         self._close_zmq_on_collect(context)
+        return self
 
     def wait_until_ready(self):
         """This is a collective operation. All processes (including the
@@ -786,71 +750,26 @@ class MessageQueue:
         if self._spin_condition is not None:
             self._spin_condition.cancel()
 
-    # The futex backend's per-message path is plain calls: the deadline and
-    # warning policy of ReadTimeoutWithWarnings, in seconds (without ZMQ
-    # recheck polling), the slot's payload view and the release, with no
-    # generator, policy object or callback per message. enqueue() and
-    # dequeue() call these directly; acquire_write() and acquire_read() wrap
-    # the same steps.
-
-    @staticmethod
-    def _event_slice(
-        deadline: float | None, warn: bool, now: float | None = None
-    ) -> float | None:
-        """One wait in seconds: until the next warning (when `warn`) or the
-        deadline, whichever comes first. Endpoint.acquire() checks the slot
-        before it parks and keeps nanoseconds, so a ready slot is taken even
-        with less than a millisecond left, and the deadline holds."""
-        wait_s: float | None = VLLM_RINGBUFFER_WARNING_INTERVAL if warn else None
-        if deadline is not None:
-            remaining = max(0.0, deadline - (time.monotonic() if now is None else now))
-            wait_s = remaining if wait_s is None else min(wait_s, remaining)
-        # Endpoint.acquire() takes at most 1e9 s; the caller loops to the deadline.
-        return None if wait_s is None else min(wait_s, 1e9)
-
-    def _event_acquire(self, timeout: float | None, warn: bool) -> int:
-        """Wait for the next slot on the futex backend and return its index.
-        A timeout <= 0 is one look that does not wait, as on the stock path, and
-        an infinite one has no deadline. `warn` logs the long-wait message every
-        VLLM_RINGBUFFER_WARNING_INTERVAL seconds; a value <= 0 turns it off."""
-        event_queue = self._event_queue
-        assert event_queue is not None
-        warn = warn and VLLM_RINGBUFFER_WARNING_INTERVAL > 0
+    def _event_acquire(self, timeout: float | None, should_warn: bool) -> int:
+        """The next slot's index on the futex backend. A timeout <= 0 is one look,
+        as on the stock path, and an infinite one has no deadline."""
+        assert self._event_queue is not None
         if timeout is not None and math.isnan(timeout):
             raise ValueError("queue timeout must not be NaN")
-        if timeout == math.inf:
-            timeout = None
-        deadline: float | None = None
-        if timeout is not None:
-            if timeout <= 0:
-                return event_queue.endpoint.acquire(0)
-            started = time.monotonic()
-            deadline = started + timeout
-        elif warn:
-            started = time.monotonic()
-        else:
-            return event_queue.endpoint.acquire(None)
-        wait_s = self._event_slice(deadline, warn, started)
-        n_warning = 1
+        wait = self.ReadTimeoutWithWarnings(
+            None if timeout == math.inf else timeout,
+            should_warn and VLLM_RINGBUFFER_WARNING_INTERVAL > 0,
+        )
         while True:
             try:
-                return event_queue.endpoint.acquire(wait_s)
+                return self._event_queue.acquire(wait.timeout_s())
             except TimeoutError:
-                # The warning when due, then the deadline. The bare raise keeps
-                # the endpoint's own error and stores no exception in a frame
-                # (no reference cycle that would delay the queue's cleanup).
-                if (
-                    warn
-                    and time.monotonic() - started
-                    >= VLLM_RINGBUFFER_WARNING_INTERVAL * n_warning
-                ):
-                    n_warning += 1
+                if wait.should_warn():
                     logger.info(
                         LONG_WAIT_TIME_LOG_MSG, VLLM_RINGBUFFER_WARNING_INTERVAL
                     )
-                if deadline is not None and time.monotonic() >= deadline:
+                if wait.expired():
                     raise
-            wait_s = self._event_slice(deadline, warn)
 
     @contextmanager
     def acquire_write(self, timeout: float | None = None):
@@ -864,7 +783,7 @@ class MessageQueue:
                     yield buf
                 commit = True
             finally:
-                self._event_queue.endpoint.release(commit)
+                self._event_queue.release(commit)
             return
         start_time = time.monotonic()
         n_warning = 1
@@ -966,6 +885,20 @@ class MessageQueue:
                 raise TimeoutError
             return min(wait_ms, time_left_ms)
 
+        def timeout_s(self) -> float | None:
+            """The next wait in seconds on the futex backend, which needs no
+            recheck: the warning interval, cut to the deadline; None to wait for
+            the next message. Endpoint.acquire() takes at most 1e9 s."""
+            wait_ms = self.warning_wait_time_ms
+            wait_s = None if wait_ms is None else wait_ms / 1000
+            if self.timeout is not None:
+                remaining = max(0.0, self.deadline - time.monotonic())
+                wait_s = remaining if wait_s is None else min(wait_s, remaining)
+            return None if wait_s is None else min(wait_s, 1e9)
+
+        def expired(self) -> bool:
+            return self.timeout is not None and time.monotonic() >= self.deadline
+
         def should_warn(self) -> bool:
             """Returns true if it's time to log a warning for a timeout that is not
             indefinite"""
@@ -1022,15 +955,16 @@ class MessageQueue:
         return bool(written_flag) and not read_flag
 
     def readable(self) -> bool:
-        """Non-blocking check for whether a message is ready to be dequeued.
-        Raises RuntimeError if the queue has been shut down."""
+        """Non-blocking check for whether a message is ready to be dequeued, or on
+        the futex backend whether the writer has closed (the dequeue then raises
+        BrokenPipeError). Raises RuntimeError if the queue has been shut down."""
         if self.shutting_down:
             raise RuntimeError("cancelled")
         if self._is_local_reader:
             if self._pending_overflow:
                 return bool(self.local_socket.poll(timeout=0))
             if self._event_queue is not None:
-                return self._event_queue.endpoint.readable()
+                return self._event_queue.readable()
             with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
                 return self._is_readable(metadata_buffer)
         if self._is_remote_reader:
@@ -1051,8 +985,7 @@ class MessageQueue:
             self.local_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
             return
         if self._event_queue is not None:
-            # This active-output wait must also observe caller-owned pending work.
-            # Ordinary idle dequeues still park in the native futex acquire.
+            # An active-output wait: it must also see the caller's pending work.
             while not pending and time.monotonic() < deadline:
                 if self.readable():
                     return
@@ -1081,7 +1014,7 @@ class MessageQueue:
                 with self.buffer.get_data(index) as buf:
                     yield buf
             finally:
-                self._event_queue.endpoint.release(True)
+                self._event_queue.release(True)
             return
         assert self._spin_condition is not None
         read_timeout = self.ReadTimeoutWithWarnings(
@@ -1151,23 +1084,25 @@ class MessageQueue:
             pickler.dump(obj)
             all_buffers[0] = bio.getvalue()
         if self.n_local_reader > 0:
-            assert self.buffer is not None
-            overflow = total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes
-            if self._event_queue is not None:
-                # acquire_write()'s steps, without its generator
-                index = self._event_acquire(timeout, True)
-                commit = False
-                try:
-                    with self.buffer.get_data(index) as buf:
-                        self._write_message(buf, all_buffers, overflow)
-                    commit = True
-                finally:
-                    self._event_queue.endpoint.release(commit)
-            else:
+            if total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes:
                 with self.acquire_write(timeout) as buf:
-                    self._write_message(buf, all_buffers, overflow)
-            if overflow:
+                    buf[0] = 1  # overflow
                 self.local_socket.send_multipart(all_buffers, copy=False)
+            else:
+                # Byte 0: 0
+                # Bytes 1-2: Count of buffers
+                # Then each buffer follows, preceded by 4 bytes containing its length:
+                # [4 byte int L][L bytes of buffer content] ...
+                with self.acquire_write(timeout) as buf:
+                    buf[0] = 0  # not overflow
+                    offset = 3
+                    buf[1:offset] = to_bytes_big(len(all_buffers), 2)  # oob buf count
+                    for buffer in all_buffers:
+                        buf_len = len(buffer)
+                        # prepend each buffer with 4 bytes containing its size.
+                        buf_offset = offset + 4
+                        buf[offset:buf_offset] = to_bytes_big(buf_len, 4)
+                        buf[buf_offset : (offset := buf_offset + buf_len)] = buffer
 
             if self._spin_condition is not None:
                 self._spin_condition.notify()
@@ -1186,18 +1121,20 @@ class MessageQueue:
             if self.tensor_arena is not None:
                 self.tensor_arena.flush_releases()
             if not self._pending_overflow:
-                if self._event_queue is not None:
-                    # acquire_read()'s steps, without its generator
-                    assert self.buffer is not None
-                    index = self._event_acquire(timeout, not indefinite)
-                    try:
-                        with self.buffer.get_data(index) as buf:
-                            overflow, obj = self._read_message(buf)
-                    finally:
-                        self._event_queue.endpoint.release(True)
-                else:
-                    with self.acquire_read(timeout, indefinite) as buf:
-                        overflow, obj = self._read_message(buf)
+                with self.acquire_read(timeout, indefinite) as buf:
+                    overflow = buf[0] == 1
+                    if not overflow:
+                        offset = 3
+                        buf_count = from_bytes_big(buf[1:offset])
+                        all_buffers = []
+                        for i in range(buf_count):
+                            buf_offset = offset + 4
+                            buf_len = from_bytes_big(buf[offset:buf_offset])
+                            offset = buf_offset + buf_len
+                            buffer = buf[buf_offset:offset]
+                            # Out-of-band arrays may outlive this reusable ring slot.
+                            all_buffers.append(buffer if i == 0 else bytearray(buffer))
+                        obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
                 if overflow:
                     self._pending_overflow = True
             if self._pending_overflow:
@@ -1208,43 +1145,6 @@ class MessageQueue:
         else:
             raise RuntimeError("Only readers can dequeue")
         return obj
-
-    @staticmethod
-    def _write_message(buf: memoryview, all_buffers: list, overflow: bool) -> None:
-        """Lay one message out in a slot; an overflow message only marks it."""
-        if overflow:
-            buf[0] = 1  # overflow: the buffers follow on the local socket
-            return
-        # Byte 0: 0
-        # Bytes 1-2: Count of buffers
-        # Then each buffer follows, preceded by 4 bytes containing its length:
-        # [4 byte int L][L bytes of buffer content] ...
-        buf[0] = 0  # not overflow
-        offset = 3
-        buf[1:offset] = to_bytes_big(len(all_buffers), 2)  # oob buf count
-        for buffer in all_buffers:
-            buf_len = len(buffer)
-            # prepend each buffer with 4 bytes containing its size.
-            buf_offset = offset + 4
-            buf[offset:buf_offset] = to_bytes_big(buf_len, 4)
-            buf[buf_offset : (offset := buf_offset + buf_len)] = buffer
-
-    @staticmethod
-    def _read_message(buf: memoryview) -> tuple[bool, Any]:
-        """(overflow, the object): an overflow message comes on the local socket."""
-        if buf[0] == 1:
-            return True, None
-        offset = 3
-        buf_count = from_bytes_big(buf[1:offset])
-        all_buffers = []
-        for i in range(buf_count):
-            buf_offset = offset + 4
-            buf_len = from_bytes_big(buf[offset:buf_offset])
-            offset = buf_offset + buf_len
-            buffer = buf[buf_offset:offset]
-            # Out-of-band arrays may outlive this reusable ring slot.
-            all_buffers.append(buffer if i == 0 else bytearray(buffer))
-        return False, pickle.loads(all_buffers[0], buffers=all_buffers[1:])
 
     @staticmethod
     def recv(socket: zmq.Socket, timeout: float | None) -> Any:

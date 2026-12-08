@@ -140,7 +140,7 @@ endif()
 # see csrc/niql/NIQL_VERSION). Keep this above the device-specific branches for
 # CPU-only builds too.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
-   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|aarch64|arm64)$")
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|aarch64)$")
   enable_language(C)
   define_extension_target(
     _shm_wait
@@ -157,6 +157,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
   set_target_properties(_shm_wait PROPERTIES
     C_STANDARD 11 C_STANDARD_REQUIRED ON C_VISIBILITY_PRESET hidden)
   target_compile_definitions(_shm_wait PRIVATE NIQL_STATS=1 NIQL_STATS_TIME=0)
+  # Export only the module's init function: NIQL marks its own API visible.
+  target_link_options(_shm_wait PRIVATE
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/csrc/shm_wait.map")
 endif()
 
 # spinloop extension (pure CXX; must stay above the non-CUDA device branch so

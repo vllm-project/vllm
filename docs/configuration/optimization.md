@@ -529,6 +529,8 @@ The minimum is `2 + N` physical cores (1 for the API server, 1 for the engine co
 !!! important
     Please note we are referring to **physical CPU cores** here. If your system has hyperthreading enabled, then 1 vCPU = 1 hyperthread = 1/2 physical CPU core, so you need `2 x (2 + N)` minimum vCPUs.
 
+With the multiprocessing executor, idle waits on the shared-memory queues between the engine core and its GPU workers sleep instead of spinning where supported (see [Futex waits in the shared-memory MessageQueue](../design/futex_message_queue.md)). Set `VLLM_SHM_WAIT_BACKEND=stock` to keep the spinning and polling wait.
+
 ### Data Parallel and Multi-API Server Deployments
 
 When using data parallelism or multiple API servers, the CPU requirements increase:
