@@ -67,3 +67,26 @@ def test_awq_dequantize(qweight_rows, qweight_cols, group_size):
     torch.testing.assert_close(
         out, awq_dequantize_torch(qweight, scales, zeros, group_size), atol=0, rtol=0
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops._C, "awq_gemm"),
+    reason="AWQ is not supported on this GPU type.",
+)
+def test_awq_gemm_strided_input(monkeypatch: pytest.MonkeyPatch):
+    """A non-contiguous activation gives the dense GEMM result."""
+    set_random_seed(0)
+    int_max = torch.iinfo(torch.int32).max
+    qweight = torch.randint(0, int_max, (128, 8), dtype=torch.int32, device="cuda")
+    qzeros = torch.randint(0, int_max, (4, 8), dtype=torch.int32, device="cuda")
+    scales = torch.rand((4, 64), dtype=torch.float16, device="cuda")
+    input = torch.rand((4, 256), dtype=torch.float16, device="cuda")[:, :128]
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_USE_TRITON_AWQ", "0")
+        torch.testing.assert_close(
+            ops.awq_gemm(input, qweight, scales, qzeros, 8),
+            ops.awq_gemm(input.contiguous(), qweight, scales, qzeros, 8),
+            atol=0,
+            rtol=0,
+        )
