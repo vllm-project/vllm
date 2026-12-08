@@ -11,12 +11,15 @@ import torch.nn as nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.internvl import (
+    IMAGENET_MEAN,
+    IMAGENET_STD,
     InternVLChatImageProcessor,
     InternVLChatProcessor,
 )
@@ -134,6 +137,7 @@ class Eagle2_5_VLForConditionalGeneration(
     """
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -218,6 +222,16 @@ class Eagle2_5_VLForConditionalGeneration(
             quant_config=quant_config,
             num_hidden_layers_override=num_hidden_layers,
             prefix=prefix,
+            input_norm=(
+                FusedMMInputNorm(
+                    image_mean=list(IMAGENET_MEAN),
+                    image_std=list(IMAGENET_STD),
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if self.multimodal_config.mm_device_do_normalize
+                else None
+            ),
         )
 
     def _init_mlp1(self, config: PreTrainedConfig) -> nn.Module:
