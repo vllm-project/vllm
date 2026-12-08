@@ -60,6 +60,7 @@ INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET = 5
 
 
 _CACHED_MARKER_KEY = "_vllm_space_marker_cache"
+_CACHED_TOKEN_STRS_KEY = "_vllm_token_strs"
 _NOT_CACHED = "__not_computed__"
 
 
@@ -184,6 +185,10 @@ def convert_ids_list_to_tokens(
 ) -> list[str]:
     """Detokenize the input ids individually.
 
+    The string of each id is cached on the tokenizer. Logprob requests decode
+    the same candidate ids over and over, one `decode()` call per id, on the
+    API server's event loop. The cache holds at most one entry per id.
+
     Uses decode() for human-readable output, then checks the raw vocab
     piece via convert_ids_to_tokens() to restore any leading spaces that
     decode() stripped (SentencePiece add_dummy_prefix inverse).
@@ -198,6 +203,20 @@ def convert_ids_list_to_tokens(
     """
     if not token_ids:
         return []
+    cache: dict[int, str] | None = getattr(tokenizer, _CACHED_TOKEN_STRS_KEY, None)
+    if cache is None:
+        cache = {}
+        setattr(tokenizer, _CACHED_TOKEN_STRS_KEY, cache)
+    missing = [tid for tid in token_ids if tid not in cache]
+    if missing:
+        cache.update(zip(missing, _decode_ids_individually(tokenizer, missing)))
+    return [cache[tid] for tid in token_ids]
+
+
+def _decode_ids_individually(
+    tokenizer: TokenizerLike,
+    token_ids: list[int],
+) -> list[str]:
     marker = get_leading_space_marker(tokenizer)
     if marker is None:
         return [tokenizer.decode([tid]) or "" for tid in token_ids]
