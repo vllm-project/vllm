@@ -118,9 +118,7 @@ class RemoteAllocInfo:
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
-    # Incarnation of the consumer that allocated the blocks ("" from a peer
-    # that does not send one). A producer compares it with the incarnation
-    # its sessions were built for to detect a consumer that restarted.
+    # Incarnation of the consumer that allocated the blocks ("" if not sent).
     incarnation: str = ""
     completion_request_id: str | None = None
     completion_notify_port: int | None = None
@@ -171,9 +169,7 @@ class MoRIIOAgentMetadata(
     dcp_size: int | None = None
     cp_kv_cache_interleave_size: int | None = None
     tp_size: int | None = None
-    # Identifies one launch of the peer. It changes when the peer restarts, and
-    # with it the peer's engine key, memory registrations and QPs, so sessions
-    # built for an older incarnation must not be used ("" from older peers).
+    # Identifies one launch of the peer; changes when it restarts.
     incarnation: str = ""
 
 

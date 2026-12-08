@@ -364,9 +364,7 @@ class MoRIIOWriter:
                     task.transfer_id
                 )
                 if info is not None:
-                    # The blocks arrived but the sessions to the peer did not
-                    # come back (they were dropped for a restarted consumer and
-                    # no request has handshaken since).
+                    # Blocks arrived, but no session to the restarted consumer.
                     self._fail_allocated_write(
                         task, info, "no session to the consumer after the deferral"
                     )
@@ -460,11 +458,9 @@ class MoRIIOWriter:
         return not terminal
 
     def _is_remote_ready(self, task: WriteTask) -> bool:
-        """Check if remote blocks are allocated for this task, and that there
-        are sessions to every consumer rank it writes to (they are dropped when
-        that consumer restarts, until a request handshakes with it again). Only
-        a consumer that sends its incarnation is checked, and a transfer whose
-        handshake failed goes on to fail in `_execute_write_task`.
+        """Check if remote blocks are allocated for this task and, for a
+        consumer that sends its incarnation, that there are sessions to every
+        consumer rank it writes to (dropped when that consumer restarts).
 
         Args:
             task: The write task
@@ -478,23 +474,20 @@ class MoRIIOWriter:
         )
         if info is None:
             return False
-        peer_incarnation = getattr(self.worker, "peer_incarnation", None)
         if (
-            peer_incarnation is None
+            not info.incarnation
             or info.block_ids is None
-            or not info.incarnation
             or self.is_unconnected(task.transfer_id)
         ):
             return True
         return all(
-            peer_incarnation(eid) is not None
+            self.worker.peer_incarnation(eid) is not None
             for eid in self._target_engine_ids(task, info)
         )
 
     def _target_engine_ids(self, task: WriteTask, info: RemoteAllocInfo) -> list[str]:
         """Session keys of the consumer ranks this task writes to."""
-        is_mamba_layer = getattr(self.worker, "_is_mamba_layer", None)
-        is_mamba = bool(is_mamba_layer and is_mamba_layer(task.layer_name))
+        is_mamba = self.worker._is_mamba_layer(task.layer_name)
         return [
             self._target_engine_id(task, info.decode_dp_rank, target)
             for target in self._write_targets(task)
@@ -502,14 +495,12 @@ class MoRIIOWriter:
         ]
 
     def _check_peer_incarnation(self, task: WriteTask, info: RemoteAllocInfo) -> None:
-        """Raise StalePeerError if the consumer that allocated these blocks is
-        not the one the sessions were built for: it restarted, and the old
-        sessions point at memory and QPs that no longer exist."""
-        peer_incarnation = getattr(self.worker, "peer_incarnation", None)
-        if not info.incarnation or peer_incarnation is None:
+        """Raise StalePeerError if the consumer that allocated these blocks
+        restarted since the sessions to it were built."""
+        if not info.incarnation:
             return
         for eid in self._target_engine_ids(task, info):
-            seen = peer_incarnation(eid)
+            seen = self.worker.peer_incarnation(eid)
             if seen and seen != info.incarnation:
                 raise StalePeerError(
                     f"consumer {eid} restarted: sessions were built for "
@@ -518,11 +509,8 @@ class MoRIIOWriter:
                 )
 
     def _handle_write_error(self, task: WriteTask, exc: Exception) -> None:
-        """Fail a write task. A stale or broken peer that sends its
-        incarnation also loses its older sessions. A restarted consumer is told,
-        so that it frees the blocks it allocated: nothing was submitted to it.
-        After a failed transfer a write may still land, so as for any other
-        error only the source blocks are freed."""
+        """Fail a write task. A stale or failed peer that sends its incarnation
+        also loses its older sessions."""
         info = self.worker.moriio_wrapper.done_remote_allocate_req_dict.get(
             task.transfer_id
         )
@@ -539,12 +527,14 @@ class MoRIIOWriter:
             self._mark_request_done(task.transfer_id)
             return
         reason = f"{type(exc).__name__}: {exc}"
-        invalidate = getattr(self.worker, "invalidate_remote_peer", None)
-        if invalidate is not None:
-            invalidate(task.dst_engine_id, reason, current_incarnation=info.incarnation)
+        self.worker.invalidate_remote_peer(
+            task.dst_engine_id, reason, current_incarnation=info.incarnation
+        )
         if isinstance(exc, StalePeerError):
+            # Nothing was submitted, so the consumer can free its blocks too.
             self._fail_allocated_write(task, info, reason)
         elif self._mark_request_done(task.transfer_id):
+            # A submitted write may still land: free only the source blocks.
             logger.error(
                 "Write for request %s (transfer %s) failed: %s",
                 task.request_id,
@@ -555,9 +545,8 @@ class MoRIIOWriter:
     def _fail_allocated_write(
         self, task: WriteTask, info: RemoteAllocInfo, reason: str
     ) -> None:
-        """Free the source blocks of a transfer the consumer allocated blocks
-        for, and send that consumer rank write_failed so it frees them too,
-        unless a write of the transfer was submitted (it may still land)."""
+        """Free the source blocks and, unless a write was submitted, send the
+        consumer rank write_failed so it frees its blocks too."""
         state = task.transfer_state
         submitted = state is not None and state.submit_started
         if not self._mark_request_done(task.transfer_id):

@@ -678,8 +678,6 @@ def test_register_kv_caches(mock_parallel_groups):
         )
 
         # Verify engine keys
-        # The engine key ends with this launch's incarnation (see
-        # test_moriio_peer_restart.py).
         expected_engine_key = (
             f"{ROLE[3:]}:{IP}:{DEFAULT_PORT}:tp{TP_RANK}:dp{DP_RANK}"
             f":{connector.connector_worker.incarnation}"

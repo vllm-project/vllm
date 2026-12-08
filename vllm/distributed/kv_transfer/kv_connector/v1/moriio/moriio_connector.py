@@ -668,7 +668,6 @@ class MoRIIOConnectorScheduler:
         )
         self.kv_transfer_config = vllm_config.kv_transfer_config
         self.mode = get_moriio_mode(self.kv_transfer_config)
-        # This launch; the workers use the same one (MoRIIOConnectorWorker).
         self.incarnation = vllm_config.instance_id
         self._attn_group_ids, self._mamba_group_ids = _split_kv_cache_group_kinds(
             kv_cache_config
@@ -1059,8 +1058,6 @@ class MoRIIOConnectorScheduler:
             # local == global.
             "decode_rank": self._global_dp_rank,
             "type": "remote_blocks",
-            # Lets the producer notice that this consumer restarted since it
-            # built its sessions (MoRIIOAgentMetadata.incarnation).
             "incarnation": self.incarnation,
         }
         if num_skip_blocks:
@@ -2198,8 +2195,7 @@ class MoRIIOConnectorWorker:
         self._completed_notification_owners: dict[TransferId, ReqId] = {}
 
         role = "producer" if self.is_producer else "consumer"
-        # One launch of this engine. The scheduler and the workers share it
-        # through the config, and a restart changes it.
+        # Shared with the scheduler; changes when this engine restarts.
         self.incarnation = vllm_config.instance_id
         engine_suffix = (
             f"{self.moriio_config.local_ip}:{self.moriio_config.handshake_port}:"
@@ -2208,10 +2204,8 @@ class MoRIIOConnectorWorker:
         if self.pp_size > 1:
             # MoRI peers address engines by this key; stages need distinct keys.
             engine_suffix += f":pp{self.pp_rank}"
-        # MoRI keeps a peer's QPs and sessions by engine key, and deregistering
-        # the key does not drop them. A restarted engine must therefore come
-        # back under a new key, or its peers would keep posting on QPs whose
-        # other end is gone.
+        # MoRI keeps a peer's QPs by engine key even after deregistration, so a
+        # restarted engine needs a new key.
         engine_suffix += f":{self.incarnation}"
         self.moriio_engine = IOEngine(
             f"{role}:{engine_suffix}",
@@ -2459,13 +2453,9 @@ class MoRIIOConnectorWorker:
     def invalidate_remote_peer(
         self, remote_engine_id: str, reason: str, current_incarnation: str = ""
     ) -> None:
-        """Forget every session to a peer so the next request handshakes again.
-
-        remote_engine_id is the peer's base id (host:handshake port); its
-        per-(dp, tp) session keys are dropped with it. A session already built
-        for current_incarnation is kept, so a late report about the old peer
-        cannot undo a handshake with the new one.
-        """
+        """Drop the sessions to a peer (host:handshake port, with its per-rank
+        keys) so the next request handshakes again. Sessions already built for
+        current_incarnation are kept."""
         prefix = f"{remote_engine_id}_dp"
         dropped = []
         with self._handshake_lock:
