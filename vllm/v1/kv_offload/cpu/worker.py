@@ -8,6 +8,7 @@ Copies, streams/events and host registration go through the `CopyEngine` and
 allocation use `torch` directly.
 """
 
+import math
 import threading
 import time
 from collections import deque
@@ -19,6 +20,7 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
@@ -53,6 +55,17 @@ class TensorRows(NamedTuple):
     def of(cls, tensor: torch.Tensor) -> "TensorRows":
         num_rows, size = tensor.shape
         return cls(tensor.data_ptr(), tensor.stride(0), size, num_rows)
+
+
+class _UniformDirectGroup(NamedTuple):
+    """Precomputed metadata for a direct-layout group whose refs all share the
+    same page size, CPU row size (== blocks_per_chunk * page_size), and CPU
+    row stride, allowing vectorized 2D planning across all layers at once."""
+
+    page_size: int
+    cpu_stride: int
+    is_contiguous_rows: bool
+    cpu_bases: np.ndarray  # shape (num_refs,), uint64
 
 
 def compute_sub_block_ptrs(
@@ -178,6 +191,89 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
 
 
+def _find_layer_major_pin_cut(
+    pos: int,
+    target: int,
+    end: int,
+    page_size: int,
+    slabs: list[tuple[int, int, int]],
+) -> int:
+    """Return a page-aligned cut in (pos, end] that does not split any block
+    of any layer-major tensor slab.
+
+    Prefers the largest safe cut <= target; if none exists in (pos, target],
+    advances to the first safe cut > pos (at most end).
+    """
+    cut = target
+    shrinking = True
+    while cut < end:
+        for v_start, v_end, block_bytes in slabs:
+            if not (v_start < cut < v_end):
+                continue
+            g = math.gcd(page_size, block_bytes)
+            if v_start % g == 0:
+                step = math.lcm(page_size, block_bytes)
+                mod = page_size // g
+                k0 = (-(v_start // g) * pow(block_bytes // g, -1, mod)) % mod
+                first_cut = v_start + k0 * block_bytes
+                if shrinking and first_cut <= cut:
+                    cand = first_cut + ((cut - first_cut) // step) * step
+                    if cand > pos:
+                        return cand
+                # Advance forward to the first page-aligned block boundary > pos
+                # inside this slab, or past the slab if none fits.
+                shrinking = False
+                if first_cut > pos:
+                    nxt = first_cut
+                else:
+                    nxt = first_cut + ((pos - first_cut) // step + 1) * step
+                if nxt < v_end:
+                    return min(nxt, end)
+            else:
+                shrinking = False
+            cut = min(round_up(v_end, page_size), end)
+            break
+        else:
+            return cut
+    return end
+
+
+def _iter_layer_major_pin_ranges(
+    region: SharedOffloadRegion,
+    base_ranges: Iterator[tuple[int, int]] | Sequence[tuple[int, int]],
+    max_chunk_bytes: int,
+) -> Iterator[tuple[int, int]]:
+    """Split contiguous page-aligned ranges of a layer-major region into chunks
+    of at most `max_chunk_bytes` (unless a block-safe boundary lies further) so
+    no single tensor block straddles two host-memory registrations."""
+    page_size = region.page_size
+    chunk_limit = max(max_chunk_bytes // page_size, 1) * page_size
+    slabs = sorted(
+        (
+            v.storage_offset(),
+            v.storage_offset() + v.shape[0] * v.shape[1],
+            v.shape[1],
+        )
+        for v in region._views
+        if v.shape[0] > 0 and v.shape[1] > 0
+    )
+    for start, length in base_ranges:
+        end = start + length
+        pos = start
+        while pos < end:
+            if end - pos <= chunk_limit:
+                yield pos, end - pos
+                break
+            target = pos + chunk_limit
+            cut = (
+                _find_layer_major_pin_cut(pos, target, end, page_size, slabs)
+                if slabs
+                else target
+            )
+            yield pos, cut - pos
+            pos = cut
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -200,18 +296,12 @@ def pin_mmap_region(
     # driver's page rounding nor any single block transfer straddles two
     # registrations.
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
-    rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
-    chunk_size = rows_per_chunk * region._row_stride
-    ranges: Iterator[tuple[int, int]] = (
-        (offset, min(chunk_size, total_size - offset))
-        for offset in range(0, total_size, chunk_size)
-    )
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
-    if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
-        # Round each slot out to pages; the worker's next slot is a page away.
-        ranges = region.iter_worker_slot_ranges()
-    else:
+    pin_worker_slots = (
+        worker_slot_only and region.rank is not None and stride - slot >= min_savings
+    )
+    if not pin_worker_slots:
         reason = (
             "whole-region layout requested"
             if not worker_slot_only
@@ -225,6 +315,23 @@ def pin_mmap_region(
             stride,
             slot,
             reason,
+        )
+
+    ranges: Iterator[tuple[int, int]]
+    if getattr(region, "layer_major", False):
+        base_ranges: Iterator[tuple[int, int]] | Sequence[tuple[int, int]] = (
+            region.iter_worker_slot_ranges() if pin_worker_slots else ((0, total_size),)
+        )
+        ranges = _iter_layer_major_pin_ranges(region, base_ranges, max_chunk_bytes)
+    elif pin_worker_slots:
+        # Round each slot out to pages; the worker's next slot is a page away.
+        ranges = region.iter_worker_slot_ranges()
+    else:
+        rows_per_chunk = max(max_chunk_bytes // stride, 1)
+        chunk_size = rows_per_chunk * stride
+        ranges = (
+            (offset, min(chunk_size, total_size - offset))
+            for offset in range(0, total_size, chunk_size)
         )
 
     # Register, drain and roll back through the same helper, so a failed
@@ -284,6 +391,7 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        pin_addresses: list[int] | None = None,
     ):
         """Initialize a CopyPlanner.
 
@@ -295,6 +403,9 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
+            pin_addresses: optional live list of host-registered chunk start
+                addresses (from `SharedOffloadRegion.pinned_addresses`) so
+                coalesced descriptors never straddle two registrations.
 
         """
         assert len(cpu_rows) > 0
@@ -303,6 +414,9 @@ class CopyPlanner:
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self.blocks_per_chunk = blocks_per_chunk
+        self._pin_addresses = pin_addresses
+        self._cached_pin_len = 0
+        self._pin_interior_bounds: np.ndarray | None = None
 
         # Per (group, ref) static copy plans for the canonical layout
         self._canonical_copy_plans: list[list[CopyPlan]] | None = (
@@ -320,12 +434,147 @@ class CopyPlanner:
         # sized to the largest possible group (grown on demand)
         num_scratch_blocks = cpu_rows[0].num_rows if canonical_layout else 0
         self._scratch_bases_cpu = np.empty(num_scratch_blocks, dtype=np.uint64)
+        self._uniform_groups: list[_UniformDirectGroup | None] = (
+            []
+            if canonical_layout
+            else [
+                self._build_uniform_group(layer_refs, cpu_rows, blocks_per_chunk)
+                for layer_refs in layer_refs_per_group
+            ]
+        )
+
+    @staticmethod
+    def _build_uniform_group(
+        layer_refs: list[CanonicalKVCacheRef],
+        cpu_rows: list[TensorRows],
+        blocks_per_chunk: int,
+    ) -> _UniformDirectGroup | None:
+        if not layer_refs:
+            return None
+        first_ref = layer_refs[0]
+        page_size = first_ref.page_size_bytes
+        if page_size <= 0:
+            return None
+        first_row = cpu_rows[first_ref.tensor_idx]
+        expected_size = blocks_per_chunk * page_size
+        if first_row.size != expected_size:
+            return None
+        cpu_stride = first_row.stride
+        bases = np.empty(len(layer_refs), dtype=np.uint64)
+        for i, ref in enumerate(layer_refs):
+            row = cpu_rows[ref.tensor_idx]
+            if (
+                ref.page_size_bytes != page_size
+                or row.size != expected_size
+                or row.stride != cpu_stride
+            ):
+                return None
+            bases[i] = row.base
+        return _UniformDirectGroup(
+            page_size=page_size,
+            cpu_stride=cpu_stride,
+            is_contiguous_rows=(cpu_stride == expected_size),
+            cpu_bases=bases,
+        )
+
+    def _get_pin_interior_bounds(self) -> np.ndarray | None:
+        """Sorted interior registration boundary addresses when the host region
+        was pinned in multiple chunks, or None when <= 1 chunk exists."""
+        addrs = self._pin_addresses
+        if not addrs or len(addrs) <= 1:
+            return None
+        if len(addrs) != self._cached_pin_len:
+            self._pin_interior_bounds = np.asarray(sorted(addrs)[1:], dtype=np.uint64)
+            self._cached_pin_len = len(addrs)
+        return self._pin_interior_bounds
+
+    @staticmethod
+    def _emit_single_run(
+        dev_ptr: int,
+        cpu_ptr: int,
+        run_bytes: int,
+        pin_bounds: np.ndarray | None,
+        dev_out: np.ndarray,
+        cpu_out: np.ndarray,
+        all_sizes: np.ndarray,
+        op_idx: int,
+    ) -> int:
+        if pin_bounds is not None:
+            b_idx = int(np.searchsorted(pin_bounds, np.uint64(cpu_ptr), side="right"))
+            b_end = int(
+                np.searchsorted(
+                    pin_bounds, np.uint64(cpu_ptr + run_bytes - 1), side="right"
+                )
+            )
+            while b_idx < b_end:
+                cut = int(pin_bounds[b_idx])
+                seg = cut - cpu_ptr
+                dev_out[op_idx] = dev_ptr
+                cpu_out[op_idx] = cpu_ptr
+                all_sizes[op_idx] = seg
+                op_idx += 1
+                dev_ptr += seg
+                cpu_ptr = cut
+                run_bytes -= seg
+                b_idx += 1
+        dev_out[op_idx] = dev_ptr
+        cpu_out[op_idx] = cpu_ptr
+        all_sizes[op_idx] = run_bytes
+        return op_idx + 1
+
+    @staticmethod
+    def _emit_coalesced_runs(
+        dev_starts: np.ndarray,
+        cpu_starts: np.ndarray,
+        run_sizes: np.ndarray,
+        pin_bounds: np.ndarray | None,
+        dev_out: np.ndarray,
+        cpu_out: np.ndarray,
+        all_sizes: np.ndarray,
+        op_idx: int,
+    ) -> int:
+        if pin_bounds is not None:
+            i0 = np.searchsorted(pin_bounds, cpu_starts, side="right")
+            i1 = np.searchsorted(
+                pin_bounds,
+                cpu_starts + run_sizes.astype(np.uint64) - np.uint64(1),
+                side="right",
+            )
+            if not np.array_equal(i0, i1):
+                for j in range(len(run_sizes)):
+                    d_ptr = int(dev_starts[j])
+                    c_ptr = int(cpu_starts[j])
+                    rem = int(run_sizes[j])
+                    b_idx = int(i0[j])
+                    b_end = int(i1[j])
+                    while b_idx < b_end:
+                        cut = int(pin_bounds[b_idx])
+                        seg = cut - c_ptr
+                        dev_out[op_idx] = d_ptr
+                        cpu_out[op_idx] = c_ptr
+                        all_sizes[op_idx] = seg
+                        op_idx += 1
+                        d_ptr += seg
+                        c_ptr = cut
+                        rem -= seg
+                        b_idx += 1
+                    dev_out[op_idx] = d_ptr
+                    cpu_out[op_idx] = c_ptr
+                    all_sizes[op_idx] = rem
+                    op_idx += 1
+                return op_idx
+        end_idx = op_idx + len(run_sizes)
+        dev_out[op_idx:end_idx] = dev_starts
+        cpu_out[op_idx:end_idx] = cpu_starts
+        all_sizes[op_idx:end_idx] = run_sizes
+        return end_idx
 
     def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
 
-        Exact for the direct layout. The canonical path may fill fewer:
-        writer rotation later drops the blocks this rank does not write."""
+        Direct transfers may fill fewer when contiguous runs are coalesced;
+        canonical transfers may fill fewer when writer rotation drops blocks
+        this rank does not write."""
         num_copy_ops = 0
         for g_idx, (group_size, layer_refs) in enumerate(
             zip(group_sizes, self.layer_refs_per_group)
@@ -337,6 +586,188 @@ class CopyPlanner:
                     plan.num_frags for plan in self._canonical_copy_plans[g_idx]
                 )
         return num_copy_ops
+
+    def _fill_uniform_direct_ops(
+        self,
+        ug: _UniformDirectGroup,
+        device_ptrs: DevicePointers,
+        dev_ptr_offset: int,
+        cpu_ids_u64: np.ndarray,
+        group_size: int,
+        cpu_skip_count: int,
+        pin_bounds: np.ndarray | None,
+        dev_out: np.ndarray,
+        cpu_out: np.ndarray,
+        all_sizes: np.ndarray,
+        op_idx: int,
+    ) -> tuple[int, int] | None:
+        """Vectorized 2D fast path when every ref in the group shares the same
+        page size and CPU row stride, and all layers share the same device
+        contiguity breaks. Returns None to fall back to per-ref planning."""
+        num_layers = len(ug.cpu_bases)
+        page_size = ug.page_size
+        page_u64 = np.uint64(page_size)
+        stride_u64 = np.uint64(ug.cpu_stride)
+        bpc = self.blocks_per_chunk
+        total_bytes = num_layers * group_size * page_size
+        dev_2d = device_ptrs.ptrs[
+            dev_ptr_offset : dev_ptr_offset + num_layers * group_size
+        ].reshape(num_layers, group_size)
+
+        flat_q: np.ndarray | None = None
+        flat_s: np.ndarray | None = None
+        can_coalesce = group_size > 1 and (ug.is_contiguous_rows or bpc > 1)
+
+        if can_coalesce:
+            if ug.is_contiguous_rows:
+                if bpc == 1:
+                    ids = cpu_ids_u64[:group_size]
+                    cpu_breaks = ids[1:] != ids[:-1] + np.uint64(1)
+                else:
+                    flat_k = np.arange(
+                        cpu_skip_count,
+                        cpu_skip_count + group_size,
+                        dtype=np.uint64,
+                    )
+                    flat_q = flat_k // np.uint64(bpc)
+                    flat_s = flat_k % np.uint64(bpc)
+                    linear = cpu_ids_u64[flat_q] * np.uint64(bpc) + flat_s
+                    cpu_breaks = linear[1:] != linear[:-1] + np.uint64(1)
+            else:
+                flat_k = np.arange(
+                    cpu_skip_count,
+                    cpu_skip_count + group_size,
+                    dtype=np.uint64,
+                )
+                flat_q = flat_k // np.uint64(bpc)
+                flat_s = flat_k % np.uint64(bpc)
+                cpu_breaks = flat_s[1:] == 0
+
+            breaks: np.ndarray | None = None
+            if not cpu_breaks.any():
+                # Common contiguous CPU case: contiguous slice check, no gather.
+                dev_breaks_2d = dev_2d[:, 1:] != dev_2d[:, :-1] + page_u64
+                if num_layers > 1 and not np.all(dev_breaks_2d == dev_breaks_2d[0]):
+                    return None
+                breaks = dev_breaks_2d[0]
+            elif not cpu_breaks.all():
+                cpu_keep = np.flatnonzero(~cpu_breaks)
+                dev_breaks_keep = (
+                    dev_2d[:, cpu_keep + 1] != dev_2d[:, cpu_keep] + page_u64
+                )
+                if num_layers > 1 and not np.all(dev_breaks_keep == dev_breaks_keep[0]):
+                    return None
+                if not dev_breaks_keep[0].all():
+                    breaks = np.ones(group_size - 1, dtype=bool)
+                    breaks[cpu_keep] = dev_breaks_keep[0]
+
+            if breaks is not None:
+                if not breaks.any():
+                    # Single contiguous run per layer.
+                    if bpc == 1:
+                        rel0 = np.uint64(int(cpu_ids_u64[0]) * ug.cpu_stride)
+                    else:
+                        assert flat_q is not None and flat_s is not None
+                        rel0 = np.uint64(
+                            int(cpu_ids_u64[flat_q[0]]) * ug.cpu_stride
+                            + int(flat_s[0]) * page_size
+                        )
+                    dev_starts = dev_2d[:, 0]
+                    if pin_bounds is None:
+                        end_idx = op_idx + num_layers
+                        dev_out[op_idx:end_idx] = dev_starts
+                        np.add(ug.cpu_bases, rel0, out=cpu_out[op_idx:end_idx])
+                        all_sizes[op_idx:end_idx] = group_size * page_size
+                        return end_idx, total_bytes
+                    cpu_starts = ug.cpu_bases + rel0
+                    run_sizes = np.full(
+                        num_layers, group_size * page_size, dtype=np.int64
+                    )
+                    op_idx = self._emit_coalesced_runs(
+                        dev_starts,
+                        cpu_starts,
+                        run_sizes,
+                        pin_bounds,
+                        dev_out,
+                        cpu_out,
+                        all_sizes,
+                        op_idx,
+                    )
+                    return op_idx, total_bytes
+
+                if not breaks.all():
+                    break_idx = np.flatnonzero(breaks)
+                    num_runs = len(break_idx) + 1
+                    starts = np.empty(num_runs, dtype=np.intp)
+                    starts[0] = 0
+                    starts[1:] = break_idx + 1
+                    counts = np.diff(starts, append=group_size)
+                    if bpc == 1:
+                        rel_starts = cpu_ids_u64[starts] * stride_u64
+                    else:
+                        assert flat_q is not None and flat_s is not None
+                        rel_starts = (
+                            cpu_ids_u64[flat_q[starts]] * stride_u64
+                            + flat_s[starts] * page_u64
+                        )
+                    run_sizes_1d = counts * page_size
+                    if pin_bounds is None:
+                        end_idx = op_idx + num_layers * num_runs
+                        dev_out[op_idx:end_idx].reshape(num_layers, num_runs)[:] = (
+                            dev_2d[:, starts]
+                        )
+                        np.add(
+                            ug.cpu_bases[:, np.newaxis],
+                            rel_starts[np.newaxis, :],
+                            out=cpu_out[op_idx:end_idx].reshape(num_layers, num_runs),
+                        )
+                        all_sizes[op_idx:end_idx].reshape(num_layers, num_runs)[:] = (
+                            run_sizes_1d
+                        )
+                        return end_idx, total_bytes
+                    dev_starts = dev_2d[:, starts].ravel()
+                    cpu_starts = (
+                        ug.cpu_bases[:, np.newaxis] + rel_starts[np.newaxis, :]
+                    ).ravel()
+                    run_sizes = np.broadcast_to(
+                        run_sizes_1d, (num_layers, num_runs)
+                    ).ravel()
+                    op_idx = self._emit_coalesced_runs(
+                        dev_starts,
+                        cpu_starts,
+                        run_sizes,
+                        pin_bounds,
+                        dev_out,
+                        cpu_out,
+                        all_sizes,
+                        op_idx,
+                    )
+                    return op_idx, total_bytes
+
+        # Uncoalesced vectorized fill across all layers at once.
+        total_ops = num_layers * group_size
+        end_idx = op_idx + total_ops
+        dev_out[op_idx:end_idx] = dev_2d.ravel()
+        if bpc == 1:
+            rel_all = cpu_ids_u64[:group_size] * stride_u64
+        else:
+            if flat_q is None:
+                flat_k = np.arange(
+                    cpu_skip_count,
+                    cpu_skip_count + group_size,
+                    dtype=np.uint64,
+                )
+                flat_q = flat_k // np.uint64(bpc)
+                flat_s = flat_k % np.uint64(bpc)
+            assert flat_s is not None
+            rel_all = cpu_ids_u64[flat_q] * stride_u64 + flat_s * page_u64
+        np.add(
+            ug.cpu_bases[:, np.newaxis],
+            rel_all[np.newaxis, :],
+            out=cpu_out[op_idx:end_idx].reshape(num_layers, group_size),
+        )
+        all_sizes[op_idx:end_idx] = page_size
+        return end_idx, total_bytes
 
     def _fill_direct_ops(
         self,
@@ -352,29 +783,159 @@ class CopyPlanner:
         op_idx: int,
     ) -> tuple[int, int]:
         """Fill one group's copy descriptors for the direct (worker-private)
-        layout: one whole-page copy per (block, ref).
+        layout, coalescing runs that are contiguous on both device and CPU.
 
         Returns (op_idx past the filled descriptors, bytes added)."""
+        if group_size == 0:
+            return op_idx, 0
+
+        dev_out, cpu_out = (
+            (all_src, all_dst) if self.device_to_cpu else (all_dst, all_src)
+        )
+        bpc = self.blocks_per_chunk
+        cpu_ids_u64 = cpu_block_ids.astype(np.uint64, copy=False)
+        pin_bounds = self._get_pin_interior_bounds()
+
+        ug = self._uniform_groups[g_idx]
+        if ug is not None:
+            result = self._fill_uniform_direct_ops(
+                ug,
+                device_ptrs,
+                dev_ptr_offset,
+                cpu_ids_u64,
+                group_size,
+                cpu_skip_count,
+                pin_bounds,
+                dev_out,
+                cpu_out,
+                all_sizes,
+                op_idx,
+            )
+            if result is not None:
+                return result
+
+        # Lazily computed per-group CPU contiguity break masks (reused across
+        # all layers in the group that share the same CPU layout class).
+        lm_cpu_breaks: np.ndarray | None = None
+        cm_cpu_breaks: np.ndarray | None = None
+        flat_q: np.ndarray | None = None
+        flat_s: np.ndarray | None = None
+
         num_bytes = 0
         for d, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
             t_idx = data_ref.tensor_idx
-            end_idx = op_idx + group_size
-
+            page_size = data_ref.page_size_bytes
+            cpu_row = self.cpu_rows[t_idx]
             ptr_start = dev_ptr_offset + d * group_size
             dev_ptrs = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
-            dev_out, cpu_out = (
-                (all_src, all_dst) if self.device_to_cpu else (all_dst, all_src)
+            num_bytes += group_size * page_size
+
+            block_page_matches = page_size > 0 and cpu_row.size == bpc * page_size
+            is_contiguous_rows = block_page_matches and cpu_row.stride == cpu_row.size
+            can_coalesce = (
+                group_size > 1
+                and block_page_matches
+                and (is_contiguous_rows or bpc > 1)
             )
+
+            if can_coalesce:
+                if is_contiguous_rows:
+                    if lm_cpu_breaks is None:
+                        if bpc == 1:
+                            ids = cpu_ids_u64[:group_size]
+                            lm_cpu_breaks = ids[1:] != ids[:-1] + np.uint64(1)
+                        else:
+                            flat_k = np.arange(
+                                cpu_skip_count,
+                                cpu_skip_count + group_size,
+                                dtype=np.uint64,
+                            )
+                            flat_q = flat_k // np.uint64(bpc)
+                            flat_s = flat_k % np.uint64(bpc)
+                            linear = cpu_ids_u64[flat_q] * np.uint64(bpc) + flat_s
+                            lm_cpu_breaks = linear[1:] != linear[:-1] + np.uint64(1)
+                    cpu_breaks = lm_cpu_breaks
+                else:
+                    # Chunk-major with bpc > 1: sub-blocks inside the same
+                    # chunk are contiguous; chunk boundaries always break.
+                    if cm_cpu_breaks is None:
+                        if flat_q is None:
+                            flat_k = np.arange(
+                                cpu_skip_count,
+                                cpu_skip_count + group_size,
+                                dtype=np.uint64,
+                            )
+                            flat_q = flat_k // np.uint64(bpc)
+                            flat_s = flat_k % np.uint64(bpc)
+                        assert flat_s is not None
+                        cm_cpu_breaks = flat_s[1:] == 0
+                    cpu_breaks = cm_cpu_breaks
+
+                if not cpu_breaks.all():
+                    dev_breaks = dev_ptrs[1:] != dev_ptrs[:-1] + np.uint64(page_size)
+                    breaks = cpu_breaks | dev_breaks
+                    if not breaks.any():
+                        if bpc == 1:
+                            c_start = (
+                                cpu_row.base + int(cpu_ids_u64[0]) * cpu_row.stride
+                            )
+                        else:
+                            assert flat_q is not None and flat_s is not None
+                            c_start = (
+                                cpu_row.base
+                                + int(cpu_ids_u64[flat_q[0]]) * cpu_row.stride
+                                + int(flat_s[0]) * page_size
+                            )
+                        op_idx = self._emit_single_run(
+                            int(dev_ptrs[0]),
+                            c_start,
+                            group_size * page_size,
+                            pin_bounds,
+                            dev_out,
+                            cpu_out,
+                            all_sizes,
+                            op_idx,
+                        )
+                        continue
+                    if not breaks.all():
+                        break_idx = np.flatnonzero(breaks)
+                        starts = np.empty(len(break_idx) + 1, dtype=np.intp)
+                        starts[0] = 0
+                        starts[1:] = break_idx + 1
+                        counts = np.diff(starts, append=group_size)
+                        base_u64 = np.uint64(cpu_row.base)
+                        stride_u64 = np.uint64(cpu_row.stride)
+                        if bpc == 1:
+                            c_starts = base_u64 + cpu_ids_u64[starts] * stride_u64
+                        else:
+                            assert flat_q is not None and flat_s is not None
+                            c_starts = (
+                                base_u64
+                                + cpu_ids_u64[flat_q[starts]] * stride_u64
+                                + flat_s[starts] * np.uint64(page_size)
+                            )
+                        op_idx = self._emit_coalesced_runs(
+                            dev_ptrs[starts],
+                            c_starts,
+                            counts * page_size,
+                            pin_bounds,
+                            dev_out,
+                            cpu_out,
+                            all_sizes,
+                            op_idx,
+                        )
+                        continue
+
+            end_idx = op_idx + group_size
             dev_out[op_idx:end_idx] = dev_ptrs
             compute_sub_block_ptrs(
                 cpu_block_ids,
-                self.blocks_per_chunk,
+                bpc,
                 cpu_out[op_idx:end_idx],
-                self.cpu_rows[t_idx],
+                cpu_row,
                 skip_count=cpu_skip_count,
             )
-            all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
-            num_bytes += group_size * data_ref.page_size_bytes
+            all_sizes[op_idx:end_idx] = page_size
             op_idx = end_idx
         return op_idx, num_bytes
 
@@ -546,6 +1107,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        pin_addresses: list[int] | None = None,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -559,6 +1121,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
             engine: copy engine for this direction.
+            pin_addresses: optional live list of host-registered chunk start
+                addresses so coalesced descriptors never straddle registrations.
 
         """
         for cpu_tensor in cpu_tensors:
@@ -571,6 +1135,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            pin_addresses=pin_addresses,
         )
         # Kept alive while their rows are addressed.
         self.cpu_tensors = cpu_tensors
@@ -781,13 +1346,6 @@ class CPUOffloadingWorker(OffloadingWorker):
         else:
             self._ready.set()
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
-        if mmap_region is not None and pin_memory and not self._defer_host_setup:
-            pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
-        # A deferred region is pinned before is_ready(), or never used.
-        host_memory_is_pinned = pin_memory and (
-            mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
-        )
-
         canonical_bytes_per_block = (
             _canonical_block_sizes(kv_caches.group_data_refs, len(kv_caches.tensors))
             if canonical_layout
@@ -824,9 +1382,21 @@ class CPUOffloadingWorker(OffloadingWorker):
 
             cpu_tensors.append(cpu_tensor)
 
+        # Pin after views are created so layer-major multi-chunk registration
+        # knows every tensor slab's block boundaries.
+        if mmap_region is not None and pin_memory and not self._defer_host_setup:
+            pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+        # A deferred region is pinned before is_ready(), or never used.
+        host_memory_is_pinned = pin_memory and (
+            mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
+        )
+
         page_sizes = [
             r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
         ]
+        pin_addresses = (
+            mmap_region.pinned_addresses if mmap_region is not None else None
+        )
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
             return SingleDirectionOffloadingHandler(
@@ -840,6 +1410,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                     host_memory_is_pinned=host_memory_is_pinned,
                     page_sizes=page_sizes,
                 ),
+                pin_addresses=pin_addresses,
             )
 
         self._store_handler = make_handler(device_to_cpu=True)

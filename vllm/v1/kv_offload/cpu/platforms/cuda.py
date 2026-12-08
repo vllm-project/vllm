@@ -33,9 +33,13 @@ logger = init_logger(__name__)
 #                     this the C++ cuMemcpyBatchAsync path takes the lead
 #   MIN_N           - minimum batch size where Triton's per-launch cost is
 #                     amortized; below this DMA wins
+#   COALESCED_DMA_THRESHOLD_BYTES - mean descriptor size above which coalesced
+#                     runs switch from Triton back to cuMemcpyBatchAsync DMA,
+#                     achieving full PCIe bandwidth without consuming GPU SMs
 NUM_SMS = 12
 THRESHOLD_BYTES = 28 * 1024
 MIN_N = 16
+COALESCED_DMA_THRESHOLD_BYTES = 64 * 1024
 
 
 @triton.jit
@@ -76,8 +80,9 @@ def swap_blocks_batch(
     Selected only by the CUDA runtime, so the device is CUDA.
     """
     n = src_addrs.numel()
-    # Too few descriptors to amortize Triton's launch cost.
-    if n < MIN_N:
+    # Too few descriptors to amortize Triton's launch cost, or coalesced runs
+    # grew large enough that the dedicated DMA copy engine wins and frees SMs.
+    if n < MIN_N or int(sizes.sum().item()) >= n * COALESCED_DMA_THRESHOLD_BYTES:
         ops.swap_blocks_batch(
             src_addrs,
             dst_addrs,
