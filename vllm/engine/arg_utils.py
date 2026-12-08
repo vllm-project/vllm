@@ -534,6 +534,9 @@ class EngineArgs:
     data_parallel_size_local: int | None = None
     data_parallel_address: str | None = None
     data_parallel_rpc_port: int | None = None
+    data_parallel_coordinator_startup_timeout_seconds: int = (
+        ParallelConfig.data_parallel_coordinator_startup_timeout_seconds
+    )
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
@@ -666,6 +669,9 @@ class EngineArgs:
     mm_encoder_fp8_scale_save_margin: float = (
         MultiModalConfig.mm_encoder_fp8_scale_save_margin
     )
+    mm_encoder_fp8_scale_save_every_wrap: bool = (
+        MultiModalConfig.mm_encoder_fp8_scale_save_every_wrap
+    )
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
@@ -679,6 +685,7 @@ class EngineArgs:
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
+    max_expert_lora_rank: int | None = get_field(LoRAConfig, "max_expert_lora_rank")
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
     lora_split_k_reduction: Literal["atomic", "kernel"] = LoRAConfig.split_k_reduction
@@ -703,6 +710,9 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
+    prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
+    prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1279,6 +1289,10 @@ class EngineArgs:
             "must use the same port.",
         )
         parallel_group.add_argument(
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            **parallel_kwargs["data_parallel_coordinator_startup_timeout_seconds"],
+        )
+        parallel_group.add_argument(
             "--data-parallel-backend",
             "-dpb",
             type=str,
@@ -1553,6 +1567,10 @@ class EngineArgs:
             **multimodal_kwargs["mm_encoder_fp8_scale_save_margin"],
         )
         multimodal_group.add_argument(
+            "--mm-encoder-fp8-scale-save-every-wrap",
+            **multimodal_kwargs["mm_encoder_fp8_scale_save_every_wrap"],
+        )
+        multimodal_group.add_argument(
             "--interleave-mm-strings", **multimodal_kwargs["interleave_mm_strings"]
         )
         multimodal_group.add_argument(
@@ -1618,6 +1636,9 @@ class EngineArgs:
         )
         lora_group.add_argument("--max-loras", **lora_kwargs["max_loras"])
         lora_group.add_argument("--max-lora-rank", **lora_kwargs["max_lora_rank"])
+        lora_group.add_argument(
+            "--max-expert-lora-rank", **lora_kwargs["max_expert_lora_rank"]
+        )
         lora_group.add_argument(
             "--lora-split-k-reduction", **lora_kwargs["split_k_reduction"]
         )
@@ -1819,6 +1840,18 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
+        )
+        scheduler_group.add_argument(
+            "--enable-prefill-hold",
+            **scheduler_kwargs["enable_prefill_hold"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-ttft-weight",
+            **scheduler_kwargs["prefill_hold_ttft_weight"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-max-wait",
+            **scheduler_kwargs["prefill_hold_max_wait"],
         )
         scheduler_group.add_argument(
             "--cache-aware-admission-window",
@@ -2071,6 +2104,9 @@ class EngineArgs:
             mm_encoder_fp8_scale_path=self.mm_encoder_fp8_scale_path,
             mm_encoder_fp8_scale_save_path=self.mm_encoder_fp8_scale_save_path,
             mm_encoder_fp8_scale_save_margin=self.mm_encoder_fp8_scale_save_margin,
+            mm_encoder_fp8_scale_save_every_wrap=(
+                self.mm_encoder_fp8_scale_save_every_wrap
+            ),
             pooler_config=self.pooler_config,
             generation_config=self.generation_config,
             override_generation_config=self.override_generation_config,
@@ -2608,6 +2644,9 @@ class EngineArgs:
             cpu_distributed_timeout_seconds=self.cpu_distributed_timeout_seconds,
             data_parallel_master_ip=data_parallel_address,
             data_parallel_rpc_port=data_parallel_rpc_port,
+            data_parallel_coordinator_startup_timeout_seconds=(
+                self.data_parallel_coordinator_startup_timeout_seconds
+            ),
             data_parallel_backend=self.data_parallel_backend,
             data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
             is_moe_model=model_config.is_moe,
@@ -2716,6 +2755,9 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            enable_prefill_hold=self.enable_prefill_hold,
+            prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
+            prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
@@ -2733,6 +2775,7 @@ class EngineArgs:
         lora_config = (
             LoRAConfig(
                 max_lora_rank=self.max_lora_rank,
+                max_expert_lora_rank=self.max_expert_lora_rank,
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,

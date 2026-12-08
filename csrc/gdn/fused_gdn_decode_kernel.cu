@@ -110,6 +110,18 @@ constexpr int kChunkV = 32;
 constexpr int kNumChunks = kDimV / kChunkV;
 constexpr int kRowsPerWarp = kChunkV / kWarps;
 constexpr int kTokenPasses = (kMaxMtpTokens + kWarps - 1) / kWarps;
+
+// Dynamic shared memory holds one per token of the launch's window.
+struct alignas(16) TokenSmem {
+  float q[kDimK];
+  float k[kDimK];
+  __nv_bfloat16 v[kDimV];
+  __nv_bfloat16 out[kDimV];
+  float decay;
+  float beta;
+  float sum_square;
+};
+
 __device__ __forceinline__ float sigmoid_fast(float x) {
   return 1.0f / (1.0f + __expf(-x));
 }
@@ -200,7 +212,10 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       accepted > 0 && accepted <= state_indices_width
           ? state_indices[request * state_indices_width + accepted - 1]
           : 0;
-  if (source_slot <= 0 || num_tokens > kMaxMtpTokens) {
+  if (source_slot <= 0 || num_tokens > state_indices_width) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
     for (int linear = tid; linear < num_tokens * kSliceV; linear += kThreads) {
       const int token = bos + linear / kSliceV;
       const int value = slice_begin + linear % kSliceV;
@@ -213,19 +228,19 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
 
   const int key_head = value_head / ValueHeadsPerKeyHead;
   __shared__ StateT shared_state[2][kChunkV][kDimK];
-  __shared__ float shared_q[kMaxMtpTokens][kDimK];
-  __shared__ float shared_k[kMaxMtpTokens][kDimK];
-  __shared__ __nv_bfloat16 shared_v[kMaxMtpTokens][kDimV];
-  __shared__ __nv_bfloat16 shared_out[kMaxMtpTokens][kDimV];
-  __shared__ float shared_decay[kMaxMtpTokens];
-  __shared__ float shared_beta[kMaxMtpTokens];
-  __shared__ float shared_sum_square[kMaxMtpTokens];
+  extern __shared__ TokenSmem tokens[];
 
   StateT* source_state =
       state + static_cast<int64_t>(source_slot) * strides.state_slot +
       value_head * kDimV * kDimK;
   copy_state_chunk<StateT, kChunkV, kDimK, 2>(
       &shared_state[0][0][0], source_state, first_chunk, tid, kThreads);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // The preceding conv updates mixed_qkv, not the recurrent state or metadata.
+  // No-op when launched without
+  // cudaLaunchAttributeProgrammaticStreamSerialization.
+  cudaGridDependencySynchronize();
+#endif
 
   // One warp per token. kMaxMtpTokens exceeds kWarps, so warps stride.
   // kTokenPasses bounds the trip count, so the compiler unrolls the passes.
@@ -245,7 +260,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
           __bfloat162float(mixed_qkv[mixed_base + key_head * kDimK + dim]);
       k_values[i] = __bfloat162float(
           mixed_qkv[mixed_base + H * kDimK + key_head * kDimK + dim]);
-      shared_v[t][dim] =
+      tokens[t].v[dim] =
           mixed_qkv[mixed_base + 2 * H * kDimK + value_head * kDimV + dim];
       q_square += q_values[i] * q_values[i];
       k_square += k_values[i] * k_values[i];
@@ -258,8 +273,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int dim = lane + i * 32;
-      shared_q[t][dim] = q_values[i] * q_scale;
-      shared_k[t][dim] = k_values[i] * k_scale;
+      tokens[t].q[dim] = q_values[i] * q_scale;
+      tokens[t].k[dim] = k_values[i] * k_scale;
     }
     if (lane == 0) {
       const float a_value = __bfloat162float(
@@ -269,8 +284,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       const float g = -__expf(a_log[value_head]) *
                       softplus_fast(a_value + load_dt_bias(dt_bias, value_head,
                                                            dt_bias_type));
-      shared_decay[t] = __expf(g);
-      shared_beta[t] = sigmoid_fast(b_value);
+      tokens[t].decay = __expf(g);
+      tokens[t].beta = sigmoid_fast(b_value);
     }
   }
   __syncthreads();
@@ -304,8 +319,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     }
 
     for (int t = 0; t < num_tokens; ++t) {
-      const float4 q4 = *reinterpret_cast<const float4*>(&shared_q[t][k_base]);
-      const float4 k4 = *reinterpret_cast<const float4*>(&shared_k[t][k_base]);
+      const float4 q4 = *reinterpret_cast<const float4*>(&tokens[t].q[k_base]);
+      const float4 k4 = *reinterpret_cast<const float4*>(&tokens[t].k[k_base]);
       const float q_values[4] = {q4.x, q4.y, q4.z, q4.w};
       const float k_values[4] = {k4.x, k4.y, k4.z, k4.w};
 
@@ -314,7 +329,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       for (int row = 0; row < kRowsPerWarp; ++row) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-          h[row][i] *= shared_decay[t];
+          h[row][i] *= tokens[t].decay;
           dot_hk[row] += h[row][i] * k_values[i];
         }
       }
@@ -328,8 +343,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       for (int row = 0; row < kRowsPerWarp; ++row) {
         const int value = chunk * kChunkV + rows[row];
         const float delta =
-            (__bfloat162float(shared_v[t][value]) - reduced_hk[row]) *
-            shared_beta[t];
+            (__bfloat162float(tokens[t].v[value]) - reduced_hk[row]) *
+            tokens[t].beta;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           h[row][i] += k_values[i] * delta;
@@ -339,13 +354,13 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       const Sum2 dot_hq_01 = warp_reduce_sum_pair(dot_hq[0], dot_hq[1]);
       const Sum2 dot_hq_23 = warp_reduce_sum_pair(dot_hq[2], dot_hq[3]);
       if (lane == 0) {
-        shared_out[t][chunk * kChunkV + rows[0]] =
+        tokens[t].out[chunk * kChunkV + rows[0]] =
             __float2bfloat16(dot_hq_01.x);
-        shared_out[t][chunk * kChunkV + rows[1]] =
+        tokens[t].out[chunk * kChunkV + rows[1]] =
             __float2bfloat16(dot_hq_01.y);
-        shared_out[t][chunk * kChunkV + rows[2]] =
+        tokens[t].out[chunk * kChunkV + rows[2]] =
             __float2bfloat16(dot_hq_23.x);
-        shared_out[t][chunk * kChunkV + rows[3]] =
+        tokens[t].out[chunk * kChunkV + rows[3]] =
             __float2bfloat16(dot_hq_23.y);
       }
 
@@ -375,7 +390,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
 #pragma unroll
     for (int i = 0; i < kValuesPerLane; ++i) {
       const int value = slice_begin + lane + i * 32;
-      const float output_value = __bfloat162float(shared_out[t][value]);
+      const float output_value = __bfloat162float(tokens[t].out[value]);
       const float gate_input = __bfloat162float(
           output_gate[static_cast<int64_t>(token) * strides.gate_row +
                       value_head * kDimV + value]);
@@ -399,14 +414,14 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
 #pragma unroll
     for (int i = 0; i < kValuesPerLane; ++i) {
       const float value =
-          __bfloat162float(shared_out[t][slice_begin + lane + i * 32]);
+          __bfloat162float(tokens[t].out[slice_begin + lane + i * 32]);
       sum_square += value * value;
     }
     sum_square = warp_reduce_sum(sum_square);
     if constexpr (SplitV == 1) {
       write_token(t, sum_square);
     } else if (lane == 0) {
-      shared_sum_square[t] = sum_square;
+      tokens[t].sum_square = sum_square;
     }
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -418,27 +433,29 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       float sum_square = 0.0f;
   #pragma unroll
       for (int rank = 0; rank < SplitV; ++rank) {
-        sum_square += cluster.map_shared_rank(shared_sum_square, rank)[t];
+        sum_square += *cluster.map_shared_rank(&tokens[t].sum_square, rank);
       }
       write_token(t, sum_square);
     }
-    cluster.sync();  // keep shared_sum_square alive for remote readers
+    cluster.sync();  // keep sum_square alive for remote readers
   }
 #endif
 }
 
 // Split V over a cluster while the split grid still fits in one wave (2 CTAs
-// per SM). On B300 this picks 4 up to 2 requests and 2 at 4 requests (value
-// heads HV=32).
-int choose_split_v(int num_blocks, int device) {
-  int major = 0, num_sms = 0;
-  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
-  cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device);
+// per SM, or 1 if two don't fit in its shared memory). On B300 this picks 4 up
+// to 2 requests and 2 at 4 requests (value heads HV=32).
+int choose_split_v(int num_blocks, int cta_smem_bytes, int major, int num_sms,
+                   int device) {
   if (major < 9) {
     return 1;
   }
+  int sm_smem_bytes = 0;
+  cudaDeviceGetAttribute(&sm_smem_bytes,
+                         cudaDevAttrMaxSharedMemoryPerMultiprocessor, device);
+  const int ctas_per_sm = 2 * cta_smem_bytes <= sm_smem_bytes ? 2 : 1;
   for (const int split : {4, 2}) {
-    if (num_blocks * split <= 2 * num_sms) {
+    if (num_blocks * split <= ctas_per_sm * num_sms) {
       return split;
     }
   }
@@ -447,19 +464,39 @@ int choose_split_v(int num_blocks, int device) {
 
 template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
           int SplitV, typename... Args>
-cudaError_t launch_split(dim3 grid, cudaStream_t stream, Args... args) {
+cudaError_t launch_split(dim3 grid, cudaStream_t stream, int token_smem_bytes,
+                         bool launch_pdl, Args... args) {
   const auto kernel =
       gdn_decode_post_conv_mtp_kernel<StateT, ValueHeadsPerKeyHead, SigmoidGate,
                                       SplitV>;
-  cudaLaunchAttribute attribute{};
-  attribute.id = cudaLaunchAttributeClusterDimension;
-  attribute.val.clusterDim = {1, 1, SplitV};
+  // With the state chunks, a full window exceeds the default 48 KB per CTA.
+  const cudaError_t error =
+      cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           kMaxMtpTokens * sizeof(TokenSmem));
+  if (error != cudaSuccess) {
+    return error;
+  }
+  cudaLaunchAttribute attributes[2]{};
+  int num_attrs = 0;
+  if constexpr (SplitV > 1) {
+    attributes[num_attrs].id = cudaLaunchAttributeClusterDimension;
+    attributes[num_attrs].val.clusterDim = {1, 1, SplitV};
+    ++num_attrs;
+  }
+  if (launch_pdl) {
+    attributes[num_attrs].id =
+        cudaLaunchAttributeProgrammaticStreamSerialization;
+    attributes[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+    ++num_attrs;
+  }
   cudaLaunchConfig_t config{};
   config.gridDim = grid;
   config.blockDim = dim3(kThreads);
+  config.dynamicSmemBytes = token_smem_bytes;
   config.stream = stream;
-  config.attrs = SplitV > 1 ? &attribute : nullptr;
-  config.numAttrs = SplitV > 1 ? 1 : 0;
+  config.attrs = num_attrs > 0 ? attributes : nullptr;
+  config.numAttrs = num_attrs;
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
@@ -473,7 +510,7 @@ void launch_gdn_decode_post_conv_mtp(
     torch::stable::Tensor& state, torch::stable::Tensor const& norm_weight,
     torch::stable::Tensor& out, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* output_gate, int num_key_heads, int num_value_heads,
-    double scale, double norm_eps, GdnDecodeStrides strides) {
+    double scale, double norm_eps, GdnDecodeStrides strides, bool enable_pdl) {
   using torch::headeronly::ScalarType;
 
   const auto dt_bias_scalar_type = dt_bias.scalar_type();
@@ -487,8 +524,18 @@ void launch_gdn_decode_post_conv_mtp(
   const cudaStream_t stream =
       get_current_cuda_stream(mixed_qkv.get_device_index());
   const int num_requests = static_cast<int>(state_indices.size(0));
+  const int token_smem_bytes =
+      static_cast<int>(state_indices.size(1) * sizeof(TokenSmem));
+  constexpr int kStateSmemBytes = 2 * kChunkV * kDimK * sizeof(StateT);
+  int major = 0, num_sms = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                         mixed_qkv.get_device_index());
+  cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount,
+                         mixed_qkv.get_device_index());
   const int split_v = choose_split_v(num_requests * num_value_heads,
-                                     mixed_qkv.get_device_index());
+                                     kStateSmemBytes + token_smem_bytes, major,
+                                     num_sms, mixed_qkv.get_device_index());
+  const bool launch_pdl = enable_pdl && major >= 9;
   // Without a V split, 16-bit state runs fused_gdn_decode_16bit_kernel.cu.
   if constexpr (!std::is_same_v<StateT, float>) {
     if (split_v == 1) {
@@ -506,7 +553,8 @@ void launch_gdn_decode_post_conv_mtp(
               static_cast<__nv_bfloat16*>(out.data_ptr()), num_key_heads,
               num_value_heads, static_cast<int>(state_indices.size(1)),
               dt_bias_type, norm_weight.scalar_type() == ScalarType::BFloat16,
-              static_cast<float>(scale), static_cast<float>(norm_eps), strides);
+              static_cast<float>(scale), static_cast<float>(norm_eps), strides,
+              num_sms, launch_pdl);
       STD_TORCH_CHECK(error == cudaSuccess,
                       "GDN decode MTP post-conv kernel launch failed: ",
                       cudaGetErrorString(error));
@@ -515,9 +563,9 @@ void launch_gdn_decode_post_conv_mtp(
   }
   const auto launch = [&]<int SplitV>() {
     return launch_split<StateT, ValueHeadsPerKeyHead, SigmoidGate, SplitV>(
-        dim3(num_requests, num_value_heads, SplitV), stream,
-        static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()), a, b,
-        static_cast<const float*>(a_log.data_ptr()), dt_bias.data_ptr(),
+        dim3(num_requests, num_value_heads, SplitV), stream, token_smem_bytes,
+        launch_pdl, static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()), a,
+        b, static_cast<const float*>(a_log.data_ptr()), dt_bias.data_ptr(),
         static_cast<const int*>(state_indices.data_ptr()),
         static_cast<const int*>(cu_seqlens.data_ptr()),
         static_cast<const int*>(num_accepted_tokens.data_ptr()),
@@ -546,7 +594,8 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor const& num_accepted_tokens,
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
-    double scale, double norm_eps, const std::string& output_gate_activation) {
+    double scale, double norm_eps, const std::string& output_gate_activation,
+    bool enable_pdl) {
   using torch::headeronly::ScalarType;
 
   STD_TORCH_CHECK(
@@ -613,10 +662,10 @@ void fused_gdn_decode_post_conv_mtp(
            value_heads_per_key_head == 8),
       "GDN decode MTP fusion requires HV/H in {1, 2, 3, 4, 8}");
 
-  STD_TORCH_CHECK(state_indices.dim() == 2 && state_indices.size(0) > 0 &&
-                      state_indices.size(1) > 0 &&
-                      state_indices.size(1) <= kMaxMtpTokens,
-                  "state_indices must have shape [N, S] with 1 <= S <= 9");
+  STD_TORCH_CHECK(
+      state_indices.dim() == 2 && state_indices.size(0) > 0 &&
+          state_indices.size(1) > 0 && state_indices.size(1) <= kMaxMtpTokens,
+      "state_indices must have shape [N, S] with 1 <= S <= ", kMaxMtpTokens);
   const int num_requests = static_cast<int>(state_indices.size(0));
   STD_TORCH_CHECK(
       cu_seqlens.dim() == 1 && cu_seqlens.numel() == num_requests + 1,
@@ -678,7 +727,7 @@ void fused_gdn_decode_post_conv_mtp(
         mixed_qkv, a_log, dt_bias, state_indices, cu_seqlens,
         num_accepted_tokens, state, norm_weight, out, a_ptr, b_ptr,
         output_gate_ptr, num_key_heads, num_value_heads, scale, norm_eps,
-        strides);
+        strides, enable_pdl);
   };
   const auto dispatch_state_type = [&]<int ValueHeadsPerKeyHead>() {
     if (state_scalar_type == ScalarType::Float) {
