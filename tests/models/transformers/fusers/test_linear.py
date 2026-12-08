@@ -61,6 +61,11 @@ class GLUMLP(NoDownGLU):
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 
+class OffsetLinear(nn.Linear):
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        return super().forward(inputs) + 1
+
+
 class ReversedGLUMLP(GLUMLP):
     """`up(x) * act(gate(x))` — operands swapped (multiply is commutative)."""
 
@@ -984,6 +989,15 @@ def test_detects_and_rewrites_glu(mlp_cls, bias):
     # Fusion is in place: the module keeps its class and other attributes
     assert fused is real and type(fused) is mlp_cls
     torch.testing.assert_close(fused(x), expected, atol=1e-5, rtol=1e-5)
+
+
+def test_custom_linear_forward_is_not_fused():
+    with torch.device("meta"):
+        plain = GLUMLP()
+        custom = GLUMLP()
+        custom.gate_proj = OffsetLinear(16, 32, bias=False)
+        assert get_fuser(plain, GLUFuser) is not None
+        assert get_fuser(custom, GLUFuser) is None
 
 
 def test_glu_fuses_alongside_unrelated_projections():

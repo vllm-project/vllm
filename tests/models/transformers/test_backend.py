@@ -21,11 +21,17 @@ from transformers import (
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForMultimodalLM,
+    LlamaConfig,
+    LlamaForCausalLM,
+    LlamaModel,
     PreTrainedConfig,
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.modeling_outputs import CausalLMOutput
+from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4GroupedLinear
 
+from vllm import SamplingParams
 from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
@@ -54,8 +60,13 @@ from vllm.model_executor.models.transformers.causal import (
 )
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.fx_utils import trace_tokenwise_head
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
-from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
+from vllm.model_executor.models.transformers.utils import (
+    infer_dynamic_arg_dims,
+    recursive_replace_linear,
+    replace_linear_class,
+)
 from vllm.model_executor.models.utils import (
     ShardId,
     StageMissingLayer,
@@ -261,6 +272,79 @@ def test_output_head_lora(
     check_logprobs_close(
         outputs_0_lst=hf_outputs, outputs_1_lst=vllm_outputs, name_0="hf", name_1="vllm"
     )
+
+
+class GroupedProjection(DeepseekV4GroupedLinear):
+    def __init__(self, hidden_size: int):
+        super().__init__(hidden_size // 2, hidden_size, 2)
+        self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        grouped = super().forward(hidden_states.unflatten(-1, (2, -1)))
+        return self.out_proj(grouped.flatten(-2))
+
+
+class LlamaWithGroupedProjection(LlamaModel):
+    def __init__(self, config: LlamaConfig):
+        super().__init__(config)
+        self.layers[0].mlp = GroupedProjection(config.hidden_size)
+
+
+@create_new_process_for_each_test("spawn")
+def test_grouped_projection_loads_and_generates(vllm_runner, monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    AutoModel.register(LlamaConfig, LlamaWithGroupedProjection, exist_ok=True)
+    config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+    )
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(config).eval()
+    model.model = LlamaWithGroupedProjection(config).eval()
+    model = model.bfloat16()
+    model.save_pretrained(tmp_path)
+
+    token_ids = [1, 2, 3]
+    with torch.inference_mode():
+        logits = model(torch.tensor([token_ids])).logits[0, -1]
+        reference = logits.float().log_softmax(dim=-1)
+
+    with vllm_runner(
+        str(tmp_path),
+        model_impl="transformers",
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        max_model_len=32,
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+        max_logprobs=config.vocab_size,
+        gpu_memory_utilization=0.25,
+    ) as runner:
+        assert runner.apply_model(
+            lambda model: isinstance(
+                model.model.layers[0].mlp.out_proj, ReplicatedLinear
+            )
+        ) == [True]
+        outputs = runner.llm.generate(
+            {"prompt_token_ids": token_ids},
+            SamplingParams(
+                temperature=0,
+                max_tokens=1,
+                logprobs=config.vocab_size,
+                detokenize=False,
+            ),
+        )
+
+    logprobs = outputs[0].outputs[0].logprobs[0]
+    actual = torch.tensor(
+        [logprobs[token].logprob for token in range(config.vocab_size)]
+    )
+    torch.testing.assert_close(actual, reference, rtol=0, atol=2e-3)
 
 
 @create_new_process_for_each_test("spawn")
@@ -690,6 +774,65 @@ def assert_scaled(vpe, module):
 def test_replace_plain_embedding(vpe):
     """A plain `nn.Embedding` is replaced outright, leaving no subclass behind."""
     assert type(replace(nn.Embedding(VOCAB_SIZE, HIDDEN_SIZE))) is vpe
+
+
+def test_custom_forward_linear_is_kept():
+    linear = DeepseekV4GroupedLinear(4, 8, 2)
+    inputs = torch.arange(8, dtype=linear.weight.dtype).reshape(2, 4)
+    expected = linear(inputs)
+
+    assert replace_linear_class(linear) is linear
+    torch.testing.assert_close(linear(inputs), expected, atol=0, rtol=0)
+
+
+def test_recursive_replace_linear_keeps_parent_and_replaces_child(tp_init):
+    projection = GroupedProjection(8)
+    model = nn.Sequential(projection)
+    recursive_replace_linear(model, quant_config=None)
+
+    assert model[0] is projection
+    assert isinstance(projection.out_proj, ReplicatedLinear)
+
+
+def test_custom_forward_linear_rejects_quantization():
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    linear = DeepseekV4GroupedLinear(4, 8, 2)
+    with pytest.raises(NotImplementedError, match="Cannot quantize.*custom Linear"):
+        replace_linear_class(linear, quant_config=Fp8Config(), prefix="grouped")
+
+
+def _check_custom_linear_tp(rank, store):
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    config = VllmConfig(parallel_config=ParallelConfig(tensor_parallel_size=2))
+    with set_current_vllm_config(config):
+        try:
+            init_distributed_environment(
+                world_size=2,
+                rank=rank,
+                local_rank=rank,
+                distributed_init_method=f"file://{store}",
+                backend="gloo",
+            )
+            initialize_model_parallel(2, 1, backend="gloo")
+            linear = DeepseekV4GroupedLinear(4, 8, 2)
+            assert replace_linear_class(linear) is linear
+            with pytest.raises(NotImplementedError, match="Cannot apply TP style"):
+                replace_linear_class(linear, "colwise", prefix="grouped")
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+def test_custom_forward_linear_rejects_tp_sharding(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
+    torch.multiprocessing.spawn(
+        _check_custom_linear_tp, args=(str(tmp_path / "store"),), nprocs=2
+    )
 
 
 def test_replace_infers_shape_and_dtype(tp_init):
@@ -1195,6 +1338,27 @@ def test_logit_transform_is_detected_with_vllm_defaults(
     assert result == pytest.approx(logit_transform)
 
 
+def test_tokenwise_head_keeps_custom_linear_forward():
+    projection = nn.Identity()
+
+    class CustomHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dense = nn.Linear(4, 4)
+            dense_forward = self.dense.forward
+            self.dense.forward = lambda inputs: 2 * dense_forward(inputs)
+
+        def forward(self, inputs_embeds):
+            return CausalLMOutput(logits=projection(self.dense(inputs_embeds)))
+
+    head = CustomHead()
+    inputs = torch.ones(2, 4)
+    transform, renames = trace_tokenwise_head(head, projection)
+
+    assert transform.get_submodule(renames["dense"]) is head.dense
+    torch.testing.assert_close(transform(inputs), head(inputs).logits, atol=0, rtol=0)
+
+
 def test_output_head_calling_base_model_submodule():
     """OPT calls its base model's decoder directly, and finds its input embeddings
     there, which the stub also serves without building the base model."""
@@ -1453,7 +1617,10 @@ requires_split = pytest.mark.skipif(
 
 
 @requires_split
-def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
+@pytest.mark.parametrize("keep_hf_linear", [False, True])
+def test_convert_weights_splits_fused_gqa_qkv(
+    dist_init, default_vllm_config, keep_hf_linear
+):
     """A checkpoint that fuses GQA `[q|k|v]` into one tensor (Sarvam-30B) is split
     into each projection's size, after the renamings, also into a quantized module
     unless it's stored unquantized (in another dtype than the module's weight). The
@@ -1462,7 +1629,11 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     model.config = PreTrainedConfig()
     model.self_attn = nn.Module()
     model.self_attn.q_proj = ReplicatedLinear(8, 8, bias=False)
-    model.self_attn.k_proj = ReplicatedLinear(8, 2, bias=False)
+    model.self_attn.k_proj = (
+        DeepseekV4GroupedLinear(8, 2, 2)
+        if keep_hf_linear
+        else ReplicatedLinear(8, 2, bias=False)
+    )
     model.self_attn.v_proj = ReplicatedLinear(8, 2, bias=False)
     model.vision_tower = StageMissingLayer("vision_tower")
     converter = WeightConverter(

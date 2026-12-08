@@ -644,7 +644,8 @@ class Base(
 
         - GLUs with a fused `MergedColumnParallelLinear` + `...AndMul`
         - Attention QKV projections with a fused `QKVParallelLinear` + split
-        - `nn.Linear` with vLLM's tensor parallel linear classes
+        - `nn.Linear` with vLLM's tensor parallel linear classes, except modules
+          with a custom forward, which are retained
         - `nn.Conv2d` / `nn.Conv3d` with vLLM's `Conv2d` / `Conv3d`
         - Vocab `nn.Embedding`s with vLLM's `VocabParallelEmbedding`
         - RMSNorm (detected from their dataflow) with vLLM's `RMSNorm`or `GemmaRMSNorm`
@@ -783,6 +784,8 @@ class Base(
                 new_module = replace_linear_class(
                     child_module, style, self.quant_config, prefix=qual_name
                 )
+                if new_module is child_module:
+                    _recursive_replace(child_module, prefix=qual_name)
             elif isinstance(child_module, (nn.Conv2d, nn.Conv3d)):
                 new_module = replace_conv_class(child_module)
             elif child_module in vocab_embeddings:
@@ -1094,10 +1097,13 @@ class Base(
 
         def get_parameter(name: str) -> torch.Tensor:
             """A tensor with the full output size of the linear that loads `name`,
-            which `Split` reads. vLLM's linears keep it when sharded or fused."""
+            which `Split` reads. vLLM's linears keep it when sharded or fused;
+            retained Transformers linears expose it as `out_features`."""
             module, shard_id = loaded_by(name) or (None, None)
             if isinstance(module, LinearBase) and shard_id is None:
                 size = module.output_size
+            elif isinstance(module, nn.Linear) and shard_id is None:
+                size = module.out_features
             elif isinstance(module, QKVParallelLinear) and isinstance(shard_id, str):
                 kv_heads = module.total_num_kv_heads
                 size = {

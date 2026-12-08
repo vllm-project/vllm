@@ -37,6 +37,7 @@ import torch
 from torch import nn
 from transformers import AutoModel
 
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.conv import Conv2dLayer, Conv3dLayer
 from vllm.model_executor.layers.layernorm import LayerNorm
@@ -119,13 +120,21 @@ Style = Literal[
 ]
 
 
+def is_plain_linear(module: nn.Module) -> bool:
+    """Whether a module uses the standard dense `nn.Linear` forward."""
+    return (
+        isinstance(module, nn.Linear)
+        and getattr(module.forward, "__func__", None) is nn.Linear.forward
+    )
+
+
 def replace_linear_class(
     linear: nn.Linear,
     style: Style = "replicate",
     quant_config: "QuantizationConfig | None" = None,
     *,
     prefix: str = "",
-) -> ColumnParallelLinear | RowParallelLinear | ReplicatedLinear:
+) -> ColumnParallelLinear | RowParallelLinear | ReplicatedLinear | nn.Linear:
     """Replace nn.Linear with one of vLLM's tensor parallel linear classes.
 
     Args:
@@ -135,11 +144,26 @@ def replace_linear_class(
         prefix: Module prefix of the new linear, used for quantization lookup.
 
     Returns:
-        The new linear.
+        The new linear, or the original module if it has a custom forward.
 
     """
     if not isinstance(style, str):
         raise ValueError(f"Unsupported parallel style type {type(style)}, expected str")
+
+    if not is_plain_linear(linear):
+        if quant_config is not None:
+            raise NotImplementedError(
+                f"Cannot quantize {prefix!r}: it has a custom Linear forward."
+            )
+        if style != "replicate" and get_tensor_model_parallel_world_size() > 1:
+            raise NotImplementedError(
+                f"Cannot apply TP style {style!r} to {prefix!r}: "
+                "it has a custom Linear forward."
+            )
+        logger.debug(
+            "Keeping %s (%s) with custom Linear forward", prefix, type(linear).__name__
+        )
+        return linear
 
     vllm_linear_cls, vllm_linear_kwargs = {
         "colwise": (ColumnParallelLinear, {}),
@@ -330,7 +354,7 @@ def recursive_replace_linear(
                     quant_config,
                     prefix=qual_name,
                 )
-            else:
+            if new_module is child_module:
                 _recursive_replace(child_module, prefix=qual_name)
             if new_module is not child_module:
                 setattr(module, child_name, new_module)
