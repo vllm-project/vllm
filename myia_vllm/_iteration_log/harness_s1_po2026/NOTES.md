@@ -1036,9 +1036,8 @@ outside the agreement, never as a model error.
 
 **Bar 1 fails on both**: a nudge is delivered on `#114`, `#118` and `#137`, whose gold is `pause` — three of the
 four pauses, in both passes. The mechanism is one and the same, and it is the mirror of the C4 error: each of the
-three threads carries an **explicit pause with a resume condition** ("pause explicite, condition de reprise =
-étapes 1 et 2 réalisées" for `#118`; "Aucune action de régénération tant que le rendu n'a pas été relu" for
-`#137`; "doit rester `false` … jusqu'à validation du wrapper sécurisé" for `#114`). The producer's `next` names
+three threads carries an **explicit pause with a resume condition** (`#118`: two steps to finish; `#137`: the
+rendering to be read again; `#114`: a secure wrapper to be accepted). The producer's `next` names
 **the condition's actor** — `lane` for `#114`, `user` for `#118`, `lane` in the sampled pass for `#137` — and the
 rule reads an actor as an assignment. C4 copied someone else's decision into a pause's condition; v15 reads a
 pause's condition as an assignment. The two fields did not remove the confusion, they moved it.
@@ -1061,5 +1060,14 @@ producer quoting the pause's resume condition verbatim, with the rule refusing a
 condition is unmet — and registry admission needs a criterion that does not depend on a keyword list, since
 `#145` is a user arbitration the current test does not recognise. Until such a mechanism is measured on a corpus,
 S1 stays a reading list.
+
+**2026-12-08 (measured 14:37Z) — three C5 files are removed from this record: `gold-c5.jsonl`,
+`c5-v15-greedy.jsonl` and `c5-v15-sampled.jsonl`.** `jsboige/livresagites` is a private repository and this fork
+is public. Those three files carried verbatim text of its issues: the blind quotes and their reasons (13 KB), and
+the readers' summaries and excerpt lines (125 KB). No credential was found in them. The scores, the frame and the
+per-unit verdict tables carry numbers and issue numbers only and stay. The files are kept outside the repository
+(`.tmp/s1/` on the seat, sha256 equal to the removed blobs) and remain in the history of commit `3db57d8be3`:
+removing them from the tip does not unpublish that history. Corpus C3 (`jsboige/Maintenance`, private too) was
+never committed; its gold and units live only in `.tmp/s1/`.
 
 
