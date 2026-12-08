@@ -44,8 +44,13 @@ def _default_cpu_offload() -> bool:
     """Default to host offload only when host and device have separate RAM."""
     from vllm.platforms import current_platform
 
+    if not current_platform.is_cuda():
+        return True
+    from vllm.utils.platform_utils import cuda_get_device_properties
+
     try:
-        return not current_platform.is_integrated_gpu()
+        (is_integrated,) = cuda_get_device_properties(0, ("is_integrated",))
+        return not bool(is_integrated)
     except RuntimeError:
         return True
 
