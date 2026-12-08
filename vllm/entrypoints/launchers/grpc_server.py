@@ -43,11 +43,19 @@ except ImportError as e:
 import uvloop
 
 from vllm import envs
-from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.engine.arg_utils import AsyncEngineArgs, get_kwargs
+from vllm.entrypoints.common.cli_args import FrontendArgs
 from vllm.entrypoints.common.startup import log_version_and_model
+from vllm.entrypoints.launchers.utils.grpc_tls import (
+    GRPC_TLS_ARGS,
+    bind_grpc_port,
+    get_grpc_server_credentials,
+    validate_grpc_tls_servicer_impl,
+)
 from vllm.logger import configure_logging_from_args, init_logger
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.network_utils import join_host_port
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.version import __version__ as VLLM_VERSION
 
@@ -165,6 +173,7 @@ async def serve_grpc(args: argparse.Namespace):
         args: Parsed command line arguments
 
     """
+    credentials = get_grpc_server_credentials(args)
     log_version_and_model(logger, VLLM_VERSION, args.model)
     logger.info("vLLM gRPC server args: %s", args)
 
@@ -229,15 +238,12 @@ async def serve_grpc(args: argparse.Namespace):
     )
     reflection.enable_server_reflection(service_names, server)
 
-    # Bind to address
-    host = args.host or "0.0.0.0"
-    address = f"{host}:{args.port}"
-    server.add_insecure_port(address)
-
+    stats_task = None
     try:
-        # Start server
+        host = args.host or "0.0.0.0"
+        port = bind_grpc_port(server, join_host_port(host, args.port), credentials)
         await server.start()
-        logger.info("vLLM gRPC server started on %s", address)
+        logger.info("vLLM gRPC server started on %s", join_host_port(host, port))
         logger.info("Server is ready to accept requests")
 
         # Start periodic stats logging (mirrors the HTTP server's lifespan task)
@@ -249,8 +255,6 @@ async def serve_grpc(args: argparse.Namespace):
                     await async_llm.do_log_stats()
 
             stats_task = asyncio.create_task(_force_log())
-        else:
-            stats_task = None
 
         # Handle shutdown signals
         loop = asyncio.get_running_loop()
@@ -305,6 +309,9 @@ def main():
         default=50051,
         help="Port to bind gRPC server to",
     )
+    tls_kwargs = get_kwargs(FrontendArgs)
+    for arg in GRPC_TLS_ARGS:
+        parser.add_argument(f"--{arg.replace('_', '-')}", **tls_kwargs[arg])
     parser = AsyncEngineArgs.add_cli_args(parser)
 
     args = parser.parse_args()
@@ -312,6 +319,7 @@ def main():
 
     # Run server
     try:
+        validate_grpc_tls_servicer_impl(args)
         uvloop.run(serve_grpc(args))
     except Exception as e:
         logger.exception("Server failed: %s", e)
