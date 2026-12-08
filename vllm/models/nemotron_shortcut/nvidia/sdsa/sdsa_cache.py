@@ -90,9 +90,9 @@ def packed_sdsa_block_size(
     whose SDSA row holds a GDP group's states, or None without both SDSA and
     GDP layers.
 
-    A row holds `cdiv(num_gdp, cdiv(num_gdp, num_sdsa))` states (8 for 32 GDP
-    and 8 or 9 SDSA layers), of this TP rank's size. An MTP head's core may
-    have its own KV cache dtype; the indexer counts at its smallest format.
+    A row holds `cdiv(num_gdp, cdiv(num_gdp, num_sdsa))` states of this TP
+    rank's size. An MTP head's core may have its own KV cache dtype, and each
+    built indexer counts at its own format.
     """
     from vllm.config.vllm import get_layers_from_vllm_config
     from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import SdsaIndexerCache
@@ -116,15 +116,16 @@ def packed_sdsa_block_size(
             kv_quant_mode=get_kv_quant_mode(dtypes[1]),
         )
         mtp_core = SdsaAttentionBackend.customize_spec(spec).page_size_bytes
-    # The indexer's formats: this worker's layers', else the config's.
-    indexer_dtypes: set[str] = {
-        layer.sdsa_config.indexer_dtype
-        for layer in get_layers_from_vllm_config(vllm_config, SdsaIndexerCache).values()
-    } or {getattr(model_config.hf_text_config, "sdsa_indexer_dtype", "auto")}
-    if "auto" in indexer_dtypes:
-        indexer_dtypes = set(INDEXER_FORMATS)
-    indexer = min(sum(INDEXER_FORMATS[dtype][1:]) for dtype in indexer_dtypes)
-    row = num_sdsa * (indexer + core_bytes_per_token) + num_mtp * (
+    # The indexers' bytes per token: each built layer's own format, and the
+    # config's (the smallest format if "auto") for any not built in this
+    # process.
+    indexers = get_layers_from_vllm_config(vllm_config, SdsaIndexerCache).values()
+    dtype = getattr(model_config.hf_text_config, "sdsa_indexer_dtype", "auto")
+    formats = list(INDEXER_FORMATS) if dtype == "auto" else [dtype]
+    indexer_bytes = sum(layer.head_dim for layer in indexers) + max(
+        num_sdsa - len(indexers), 0
+    ) * min(sum(INDEXER_FORMATS[f][1:]) for f in formats)
+    row = indexer_bytes + num_sdsa * core_bytes_per_token + num_mtp * (
         mtp_core - core_bytes_per_token
     )
     states = cdiv(num_gdp, cdiv(num_gdp, num_sdsa)) * state_bytes
