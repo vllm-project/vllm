@@ -164,13 +164,14 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         if num_chars <= 0:
             return ""
         parts: list[str] = []
-        size = 0
         for seq in (self._text_pieces, self._text_chunks):
             for part in reversed(seq):
+                if len(part) >= num_chars:
+                    # Copy only the characters still needed from the oldest part.
+                    parts.append(part[-num_chars:])
+                    return "".join(reversed(parts))
                 parts.append(part)
-                size += len(part)
-                if size >= num_chars:
-                    return "".join(reversed(parts))[-num_chars:]
+                num_chars -= len(part)
         return "".join(reversed(parts))
 
     def update(self, new_token_ids: list[int], stop_terminated: bool) -> str | None:

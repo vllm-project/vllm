@@ -84,16 +84,19 @@ def test_streamed_deltas_reassemble_output_text(seed, stop):
     pieces = _random_pieces(seed)
     detok = _PiecesDetokenizer(_make_request(stop=stop), pieces)
     buffer_length = detok.stop_buffer_length
+    # Built from the pieces: reading output_text would join the buffered chunks.
+    full = "".join(pieces)
+    expected = full if stop is None or stop[0] not in full else full.split(stop[0])[0]
     streamed = ""
     for step in _steps(len(pieces), seed):
         if detok.update(step, False) is not None:
             break
         streamed += detok.get_next_output_text(finished=False, delta=True)
         # Characters that could still start a stop string are held back.
-        full = detok.output_text
-        assert streamed == full[: max(len(full) - buffer_length, 0)]
+        decoded = len("".join(pieces[: step[-1] + 1]))
+        assert streamed == expected[: max(decoded - buffer_length, 0)]
     streamed += detok.get_next_output_text(finished=True, delta=True)
-    assert streamed == detok.output_text
+    assert streamed == expected
 
 
 @pytest.mark.parametrize("include_stop_str_in_output", [False, True])
@@ -122,3 +125,34 @@ def test_stop_string_after_several_chunks(include_stop_str_in_output, step_size)
     # Tokens past the one completing the stop string are dropped.
     assert detok.output_token_ids == list(range(stop_at + 3))
     assert detok.get_next_output_text(finished=True, delta=False) == expected_text
+
+
+@pytest.mark.parametrize("include_stop_str_in_output", [False, True])
+@pytest.mark.parametrize("step_size", [1, 3])
+def test_stop_string_across_chunk_boundary_streams_deltas(
+    include_stop_str_in_output, step_size
+):
+    # "STOP" starts in the last piece of the first chunk and ends in the next piece.
+    split_at = _OUTPUT_TEXT_CHUNK_PIECES - 1
+    pieces = ["a"] * NUM_TOKENS
+    pieces[split_at : split_at + 2] = ["xST", "OPy"]
+    detok = _PiecesDetokenizer(
+        _make_request(
+            stop=["STOP"], include_stop_str_in_output=include_stop_str_in_output
+        ),
+        pieces,
+    )
+    streamed = ""
+    stop_string = None
+    for start in range(0, NUM_TOKENS, step_size):
+        stop_string = detok.update(list(range(start, start + step_size)), False)
+        finished = stop_string is not None
+        streamed += detok.get_next_output_text(finished=finished, delta=True)
+        if finished:
+            break
+
+    assert stop_string == "STOP"
+    prefix = "a" * split_at + "x"
+    assert streamed == (prefix + "STOP" if include_stop_str_in_output else prefix)
+    # Tokens past the one completing the stop string are dropped.
+    assert detok.output_token_ids == list(range(split_at + 2))
