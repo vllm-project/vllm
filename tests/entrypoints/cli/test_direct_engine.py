@@ -3,6 +3,7 @@
 
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -16,6 +17,21 @@ from vllm.v1.executor import UniProcExecutor
 @pytest.fixture
 def serve_parser():
     return make_arg_parser(FlexibleArgumentParser())
+
+
+@pytest.fixture
+def local_model(tmp_path):
+    from transformers import GPT2Config
+
+    GPT2Config(
+        n_layer=1,
+        n_head=1,
+        n_embd=8,
+        vocab_size=16,
+        bos_token_id=1,
+        eos_token_id=2,
+    ).save_pretrained(tmp_path)
+    return tmp_path
 
 
 @pytest.mark.parametrize(
@@ -43,25 +59,36 @@ def serve_parser():
         "numa",
     ],
 )
-def test_direct_engine_rejects_unsupported_launch(serve_parser, argv, layout):
-    config = VllmConfig(
-        parallel_config=ParallelConfig(
-            **{"distributed_executor_backend": "mp", **layout}
-        )
-    )
+def test_direct_engine_rejects_unsupported_launch(
+    serve_parser, monkeypatch, argv, layout: dict[str, Any]
+):
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    layout.setdefault("distributed_executor_backend", "mp")
+    config = VllmConfig(parallel_config=ParallelConfig(**layout))
     assert not _supports_direct_launch(serve_parser.parse_args(argv), config)
 
 
-def test_headless_runs_eligible_engine_in_process():
+def test_direct_engine_requires_rust_frontend(serve_parser, monkeypatch):
+    monkeypatch.delenv("VLLM_USE_RUST_FRONTEND", raising=False)
+    config = VllmConfig(
+        parallel_config=ParallelConfig(distributed_executor_backend="mp")
+    )
+    assert not _supports_direct_launch(serve_parser.parse_args([]), config)
+
+
+def test_headless_runs_eligible_engine_in_process(monkeypatch, local_model):
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     # The invalid handshake fails before EngineCore constructs an executor. On
     # the managed path the parent returns instead of seeing this child error.
-    script = """
+    script = f"""
 import zmq
 from vllm.entrypoints.cli import serve
 from vllm.entrypoints.common.cli_args import make_arg_parser
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
+args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+    ["--model", {str(local_model)!r}, "--skip-tokenizer-init"]
+)
 args.api_server_count = 0
 serve.get_tcp_uri = lambda *args: "invalid://endpoint"
 try:
@@ -75,13 +102,29 @@ else:
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
     assert result.returncode == 0, result.stderr
 
 
-def test_headless_uses_manager_for_ineligible_engine():
-    script = """
+@pytest.mark.parametrize(
+    ("argv", "rust_frontend"),
+    [
+        ([], False),
+        (["--data-parallel-size", "2", "--data-parallel-size-local", "1"], True),
+    ],
+    ids=["plain-headless", "ineligible-engine"],
+)
+def test_headless_uses_manager_without_direct_launch(
+    monkeypatch, local_model, argv, rust_frontend
+):
+    if rust_frontend:
+        monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    else:
+        monkeypatch.delenv("VLLM_USE_RUST_FRONTEND", raising=False)
+    model_args = [*argv, "--model", str(local_model), "--skip-tokenizer-init"]
+
+    script = f"""
 from vllm.entrypoints.cli import serve
 from vllm.entrypoints.common.cli_args import make_arg_parser
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -92,9 +135,7 @@ class ManagedLaunch(Exception):
 def select_manager(**kwargs):
     raise ManagedLaunch
 
-args = make_arg_parser(FlexibleArgumentParser()).parse_args(
-    ["--data-parallel-size", "2", "--data-parallel-size-local", "1"]
-)
+args = make_arg_parser(FlexibleArgumentParser()).parse_args({model_args!r})
 args.api_server_count = 0
 serve.get_tcp_uri = lambda *args: "invalid://endpoint"
 serve.CoreEngineProcManager = select_manager
@@ -109,6 +150,6 @@ else:
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
     assert result.returncode == 0, result.stderr
