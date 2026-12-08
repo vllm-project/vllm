@@ -13,7 +13,7 @@ that mix prefills, decodes and continuation chunks.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -199,7 +199,7 @@ def _ultraquant_layers(
     sinks: torch.Tensor | None = None,
     enable_chunked_prefill: bool = True,
     max_num_batched_tokens: int = 8192,
-) -> Iterator[tuple[list[Attention], CPUUltraQuantAttentionMetadataBuilder]]:
+) -> Generator[tuple[list[Attention], CPUUltraQuantAttentionMetadataBuilder]]:
     """Real `Attention` layers on the UltraQuant backend, plus their builder.
 
     Real layers rather than stand-ins because the builder writes the chosen ISA
@@ -488,3 +488,20 @@ def test_staging_page_preallocated_only_under_chunked_prefill() -> None:
         builder,
     ):
         assert builder._scratch is None
+
+
+# The kernels exist only in the AVX-512-BF16 build, so a lesser host has to be
+# turned away here; the shared builder would otherwise blame FP8 for it.
+def test_rejects_host_without_avx512_bf16(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.platforms.cpu import CpuPlatform
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    monkeypatch.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)
+    config = AttentionSelectorConfig(
+        head_size=128,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="ultraquant_4bit",
+        block_size=BLOCK_SIZE,
+    )
+    with pytest.raises(ValueError, match="AVX-512-BF16"):
+        CpuPlatform.get_attn_backend_cls(None, config)

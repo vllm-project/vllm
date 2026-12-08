@@ -18,7 +18,6 @@ import torch
 from vllm import _cpu_ops as ops
 from vllm import envs
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionLayer,
@@ -42,8 +41,6 @@ from vllm.v1.attention.ops.ultraquant.reference import (
     ultraquant_dequant,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
-
-logger = init_logger(__name__)
 
 # Reading the 4-bit cache in place re-reads it once per query row, so it beats
 # dequantizing the prefix into a bf16 page only while the chunk is a small
@@ -264,14 +261,14 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             key, value, kv_cache, slot_mapping, self.rotation, DEFAULT_CONSTANT_C
         )
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         layer: AttentionLayer,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: CPUUltraQuantAttentionMetadata | None,
+        attn_metadata: CPUAttentionMetadata | None,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
@@ -283,6 +280,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             )
         if attn_metadata is None:
             return output
+        assert isinstance(attn_metadata, CPUUltraQuantAttentionMetadata)
 
         num_tokens = attn_metadata.num_actual_tokens
         if attn_metadata.max_query_len == 1:
@@ -435,7 +433,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             seq_lens=seq_lens,
             scale=self.scale,
             causal=True,
-            alibi_slopes=self.alibi_slopes,  # type: ignore
+            alibi_slopes=None,  # rejected in __init__, so never set here
             sliding_window=self.sliding_window,
             block_table=block_table,
             softcap=self.logits_soft_cap,

@@ -297,61 +297,9 @@ inline void pv_accum_block(const uint8_t* __restrict__ blk, int64_t bsz_stride,
 
 #else
 
-inline float bf16_to_f32(uint16_t b) {
-  const uint32_t bits = static_cast<uint32_t>(b) << 16;
-  float f;
-  std::memcpy(&f, &bits, sizeof(f));
-  return f;
-}
-
-inline void qk_dots_block(const uint8_t* __restrict__ blk, int64_t bsz_stride,
-                          int64_t codes_bytes,
-                          const uint16_t* __restrict__ qbase, int64_t ntok,
-                          int64_t q_per_kv, int64_t head_dim, float scale,
-                          float* __restrict__ out_logits, int64_t out_stride) {
-  for (int64_t n = 0; n < ntok; ++n) {
-    const uint8_t* codes = blk + n * bsz_stride;
-    const uint8_t* scales = codes + codes_bytes;
-    for (int64_t j = 0; j < q_per_kv; ++j) {
-      const uint16_t* q = qbase + j * head_dim;
-      float dot = 0.0f;
-      for (int64_t g = 0; g < head_dim / kGroupSize; ++g) {
-        const float s = ue8m0_scale(scales[g]);
-        const uint8_t* cp = codes + g * (kGroupSize / 2);
-        const uint16_t* qg = q + g * kGroupSize;
-        for (int i = 0; i < kGroupSize / 2; ++i) {
-          dot += kFp4Value[cp[i] & 0x0F] * s * bf16_to_f32(qg[2 * i]);
-          dot += kFp4Value[cp[i] >> 4] * s * bf16_to_f32(qg[2 * i + 1]);
-        }
-      }
-      out_logits[j * out_stride + n] = dot * scale;
-    }
-  }
-}
-
-inline void pv_accum_block(const uint8_t* __restrict__ blk, int64_t bsz_stride,
-                           int64_t v_codes_off, int64_t v_scales_off,
-                           const float* __restrict__ probs, int64_t prob_stride,
-                           int64_t ntok, int64_t q_per_kv, int64_t head_dim,
-                           float* __restrict__ acc) {
-  for (int64_t n = 0; n < ntok; ++n) {
-    const uint8_t* slot = blk + n * bsz_stride;
-    for (int64_t g = 0; g < head_dim / kGroupSize; ++g) {
-      const float s = ue8m0_scale(slot[v_scales_off + g]);
-      const uint8_t* cp = slot + v_codes_off + g * (kGroupSize / 2);
-      for (int i = 0; i < kGroupSize / 2; ++i) {
-        const float v0 = kFp4Value[cp[i] & 0x0F] * s;
-        const float v1 = kFp4Value[cp[i] >> 4] * s;
-        for (int64_t j = 0; j < q_per_kv; ++j) {
-          const float p = probs[j * prob_stride + n];
-          float* a = acc + j * head_dim + g * kGroupSize;
-          a[2 * i] += p * v0;
-          a[2 * i + 1] += p * v1;
-        }
-      }
-    }
-  }
-}
+// Nothing below AVX-512-BF16. A second scalar decode that no CI job can reach
+// is a worse bet than refusing the op, so the entry points below throw instead.
+  #define VLLM_ULTRAQUANT_NO_KERNEL 1
 
 #endif
 
@@ -547,6 +495,31 @@ void store_slots(const T* __restrict__ kp, const T* __restrict__ vp,
 
 }  // namespace
 
+#ifdef VLLM_ULTRAQUANT_NO_KERNEL
+
+// Registered on every CPU build so the failure is this message rather than a
+// missing-attribute error, but unreachable: cpu.py refuses the dtype first.
+namespace {
+constexpr char kNoKernel[] =
+    "CPU UltraQuant KV cache requires an x86 host with AVX-512-BF16; this "
+    "build has no UltraQuant kernel.";
+}  // namespace
+
+void ultraquant_store(const torch::Tensor&, const torch::Tensor&,
+                      torch::Tensor&, const torch::Tensor&,
+                      const torch::Tensor&, const double) {
+  TORCH_CHECK(false, kNoKernel);
+}
+
+void ultraquant_decode_attention(const torch::Tensor&, const torch::Tensor&,
+                                 const torch::Tensor&, const torch::Tensor&,
+                                 torch::Tensor&, const double,
+                                 const std::optional<torch::Tensor>&) {
+  TORCH_CHECK(false, kNoKernel);
+}
+
+#else
+
 void ultraquant_store(const torch::Tensor& key,    // [num_tokens, Hk, D]
                       const torch::Tensor& value,  // [num_tokens, Hk, D]
                       torch::Tensor& kv_cache,  // [blocks, Hk, bsz, slot_size]
@@ -674,7 +647,7 @@ void ultraquant_decode_attention(
       sinks.has_value() ? sinks_f.data_ptr<float>() : nullptr;
   const float sc = static_cast<float>(scale);
 
-#pragma omp parallel
+  #pragma omp parallel
   {
     const float neg_inf = -std::numeric_limits<float>::infinity();
     std::vector<float> acc(q_per_kv * head_dim);
@@ -685,7 +658,7 @@ void ultraquant_decode_attention(
 
     // Keyed on KV head, not query head: the GQA group shares one slot, so
     // dequantizing per query head would repeat the work q_per_kv times.
-#pragma omp for collapse(2) schedule(static)
+  #pragma omp for collapse(2) schedule(static)
     for (int64_t s = 0; s < num_seqs; ++s) {
       for (int64_t kvh = 0; kvh < num_kv_heads; ++kvh) {
         const int64_t ctx = slp[s];
@@ -759,3 +732,5 @@ void ultraquant_decode_attention(
     }
   }
 }
+
+#endif  // VLLM_ULTRAQUANT_NO_KERNEL
