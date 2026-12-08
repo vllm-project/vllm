@@ -250,10 +250,12 @@ def _maybe_promote_torch_hip_runtime() -> None:
 _maybe_promote_torch_hip_runtime()
 
 
-def is_aiter_found_and_supported() -> bool:
+def is_aiter_found_and_supported(include_rdna: bool = False) -> bool:
     """Check if AITER library is available and platform supports it.
 
     Checks: platform (ROCm), device arch is CDNA 3 or better, and library existence.
+    RDNA (gfx11 + gfx12) has only aiter's Triton kernels (no CK build), so it
+    counts only when `include_rdna` is set.
     Does NOT check environment variables - that's handled by rocm_aiter_ops.is_enabled().
 
     This function determines if aiter CAN be used, not if it SHOULD be used.
@@ -267,18 +269,9 @@ def is_aiter_found_and_supported() -> bool:
     VLLM_ROCM_USE_AITER=0, while preventing unwanted JIT warnings for auto-discovery.
     """
     if current_platform.is_rocm() and IS_AITER_FOUND:
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_rdna
 
-        return get_cdna_version() > 2
-    return False
-
-
-def is_aiter_found_and_supported_on_rdna() -> bool:
-    """RDNA (gfx11 + gfx12) analog of `is_aiter_found_and_supported()`."""
-    if current_platform.is_rocm() and IS_AITER_FOUND:
-        from vllm.platforms.rocm import on_rdna
-
-        return on_rdna()
+        return get_cdna_version() > 2 or (include_rdna and on_rdna())
     return False
 
 
@@ -3603,9 +3596,7 @@ class rocm_aiter_ops:
     def register_ops_once() -> None:
         global _OPS_REGISTERED
 
-        if not (
-            is_aiter_found_and_supported() or is_aiter_found_and_supported_on_rdna()
-        ):
+        if not is_aiter_found_and_supported(include_rdna=True):
             if not current_platform.is_rocm():
                 return
 
