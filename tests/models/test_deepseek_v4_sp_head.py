@@ -47,14 +47,15 @@ def test_sequence_parallel_head_gathers_only_required_streams(monkeypatch, last,
     )
     ids = torch.arange(5)
     out = model.DeepseekV4Model.forward(stub, ids, ids, None, inputs)
-    shape = (3, 3) if last and not mtp else (3, 4, 3)
-    assert gather.call_count == 1
-    assert gather.call_args.args[0].shape == shape
     if last:
+        shape = (3, 4, 3) if mtp else (3, 3)
+        assert gather.call_count == 1
+        assert gather.call_args.args[0].shape == shape
         # Token-dependent RMSNorm implementations need the original batch size.
         assert norm.call_args.args[0].shape == (5, 3)
         torch.testing.assert_close(out, inputs.sum(1))
     else:
-        torch.testing.assert_close(out["hidden_states"], inputs)
+        gather.assert_not_called()
+        torch.testing.assert_close(out["hidden_states"], inputs[:3])
     if mtp:
         torch.testing.assert_close(buffer, inputs.flatten(1))
