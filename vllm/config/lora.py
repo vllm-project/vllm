@@ -15,12 +15,15 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, ParallelConfig
     from vllm.config.cache import CacheConfig
+    from vllm.config.compilation import CompilationConfig
     from vllm.sampling_params import SamplingParams
 else:
     ModelConfig = Any
+    ParallelConfig = Any
     CacheConfig = Any
+    CompilationConfig = Any
 
 logger = init_logger(__name__)
 
@@ -178,6 +181,14 @@ class LoRAConfig:
             )
         return self
 
+    def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
+        if parallel_config.enable_eplb:
+            raise ValueError(
+                "EPLB is not supported with LoRA: redundant experts are not "
+                "supported, and LoRA weights are not moved during expert "
+                "rebalancing. Disable --enable-eplb or --enable-lora."
+            )
+
     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
         """Reject MegaMoE backends, which do not support LoRA."""
         moe_backend = kernel_config.moe_backend
@@ -185,6 +196,15 @@ class LoRAConfig:
             raise ValueError(
                 f"LoRA is not supported with moe_backend={moe_backend!r}. "
                 "Disable LoRA or select a MoE backend that supports LoRA."
+            )
+
+    def verify_with_compilation_config(
+        self, compilation_config: CompilationConfig
+    ) -> None:
+        if self.enable_tower_connector_lora and compilation_config.cudagraph_mm_encoder:
+            raise ValueError(
+                "`enable_tower_connector_lora` is incompatible with "
+                "`cudagraph_mm_encoder=True`. Please disable one of them."
             )
 
     def verify_with_model_config(self, model_config: ModelConfig):

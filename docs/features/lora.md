@@ -572,3 +572,7 @@ vllm serve model --enable-lora --enable-lora-embedding-modules
 If an adapter contains weights for an embedding module excluded by default, vLLM logs a warning, skips those weights, and applies the remaining enabled weights. Use an explicit `--lora-target-modules` list for finer control, such as enabling input embedding LoRA without `lm_head`.
 
 Enabling `lm_head` LoRA through either option disables prompt scoring for the deployment. Requests using `prompt_logprobs` (including `0`) or `prompt_logprob_token_ids` receive a validation error. This restriction also applies to base-model requests because they can be batched with LoRA requests. Input embedding LoRA supports prompt scoring when `lm_head` LoRA is disabled.
+
+### EPLB Compatibility
+
+LoRA is not supported with EPLB because LoRA adapter weights are not migrated with the experts.
