@@ -190,9 +190,14 @@ class TierMirror:
     when the connector serves it. Only the CPU medium counts: a hit on a
     slower tier is not as cheap as a GPU hit.
 
-    The events carry no LoRA or cache-salt identity for LMCache, so a chunk
+    Under-counted, never loaded wrongly: requests with extra hash keys (cache
+    salt, multimodal inputs, prompt embeddings) never match; partial chunks
+    are not mirrored; a chunk whose parent was never announced (stored after
+    a GPU-covered prefix, or before a restart) stays unplaced. Over-counted
+    at worst for ranking: the events carry no cache-salt identity, so a chunk
     stored for a salted request can count for an unsalted one with the same
-    tokens; this affects ranking only, never what is loaded.
+    tokens. With `from_gpu_end` False (the connector looks up from token 0),
+    the tier hit runs from the first block only.
     """
 
     # Ends of chunks no longer held, kept so their children still chain.
@@ -200,9 +205,17 @@ class TierMirror:
     # Chunks stored before their parent was seen, awaiting it.
     MAX_ORPHANS = 1 << 12
 
-    def __init__(self, block_size: int, hash_fn: Callable[[Any], bytes]) -> None:
+    def __init__(
+        self,
+        block_size: int,
+        hash_fn: Callable[[Any], bytes],
+        from_gpu_end: bool = True,
+    ) -> None:
         self.block_size = block_size
         self.hash_fn = hash_fn
+        # Whether the connector loads from where the GPU hit ends (LMCache's
+        # default) rather than from the first token.
+        self.from_gpu_end = from_gpu_end
         # Held chunks: vLLM block hash at the chunk's end, and how many stores
         # hold it (several connector servers can announce the same chunk).
         self._end: dict[ExternalBlockHash, BlockHash] = {}
@@ -253,14 +266,13 @@ class TierMirror:
             return
         if self.chunk_blocks and size != self.chunk_blocks * bs:
             return
+        tokens = event.token_ids
+        if len(tokens) != len(event.block_hashes) * size:
+            return  # only whole chunks are mirrored, each with its tokens
         self.chunk_blocks = size // bs
         parent = event.parent_block_hash
-        tokens = event.token_ids
         for i, chunk_hash in enumerate(event.block_hashes):
-            chunk = tokens[i * size : (i + 1) * size]
-            if len(chunk) < size:
-                return  # only whole chunks are mirrored
-            self._place(chunk_hash, parent, chunk)
+            self._place(chunk_hash, parent, tokens[i * size : (i + 1) * size])
             parent = chunk_hash
 
     def _place(
@@ -301,7 +313,8 @@ class TierMirror:
         chunk: list[int],
     ) -> None:
         orphans = self._orphans
-        if chunk_hash not in orphans and len(orphans) >= self.MAX_ORPHANS:
+        orphans.pop(chunk_hash, None)  # announced again: now the newest
+        if len(orphans) >= self.MAX_ORPHANS:
             del orphans[next(iter(orphans))]  # oldest; its index entry goes stale
         orphans[chunk_hash] = (parent, chunk)
         self._children.setdefault(parent, []).append(chunk_hash)

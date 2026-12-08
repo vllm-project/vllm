@@ -513,19 +513,62 @@ def test_tier_extends_the_gpu_hit_and_respects_external_kv_limits():
     assert scheduler._peek_cached_tokens(reqs) == [192, 64]
 
 
-def test_tier_mirror_scope():
+def _lmcache_scheduler(**extra):
+    """A peek-lpm scheduler with a KV connector configured as LMCache's
+    multi-process connector, with KV cache events on."""
     from tests.v1.kv_connector.unit.utils import MockKVConfig
 
     scheduler = _peek_scheduler(use_kv_connector=MockKVConfig(matched_tokens=0))
+    transfer = scheduler.vllm_config.kv_transfer_config
+    transfer.kv_connector = "LMCacheMPConnector"
+    transfer.kv_connector_extra_config = dict(extra)
     scheduler.enable_kv_cache_events = True
+    return scheduler
+
+
+def test_tier_mirror_scope():
+    scheduler = _lmcache_scheduler()
     assert scheduler._make_tier_mirror() is not None
-    # Off where chunks may carry a LoRA the events do not name, or outside
-    # the walk's single full-attention group.
-    scheduler.lora_config = object()
+    # Off with KV cache events off, where chunks may carry a LoRA the events
+    # do not name, with lookahead hashing, outside the walk's single
+    # full-attention group, and for other connectors.
+    for attr, value in (
+        ("enable_kv_cache_events", False),
+        ("lora_config", object()),
+        ("num_hash_lookahead_tokens", 16),
+        ("pending_tree_hits", False),
+    ):
+        old = getattr(scheduler, attr)
+        setattr(scheduler, attr, value)
+        assert scheduler._make_tier_mirror() is None, attr
+        setattr(scheduler, attr, old)
+    scheduler.vllm_config.kv_transfer_config.kv_connector = "OtherConnector"
     assert scheduler._make_tier_mirror() is None
-    scheduler.lora_config = None
-    scheduler.pending_tree_hits = False
-    assert scheduler._make_tier_mirror() is None
+    # Off with several LMCache servers: a chunk loads only if all hold it.
+    for urls in (["tcp://a", "tcp://b"], "tcp://a,tcp://b"):
+        two = _lmcache_scheduler(**{"lmcache.mp.server_urls": urls})
+        assert two._make_tier_mirror() is None
+    one = _lmcache_scheduler(**{"lmcache.mp.server_urls": "tcp://a"})
+    assert one._make_tier_mirror().from_gpu_end
+    eager = _lmcache_scheduler(**{"lmcache.mp.eager_prefetch": True})
+    assert not eager._make_tier_mirror().from_gpu_end
+
+
+def test_tier_hit_from_the_first_token_with_eager_prefetch():
+    # With eager prefetch LMCache looks up from token 0: a tier missing the
+    # first chunk serves nothing, though the GPU holds that chunk.
+    scheduler = _lmcache_scheduler(**{"lmcache.mp.eager_prefetch": True})
+    prompt = list(range(7000, 7200))
+    _cache(scheduler, _prompt_requests([prompt[:64]]))
+    mirror = scheduler.tier_mirror = scheduler._make_tier_mirror()
+    e1, (h1, _, _) = _stored([prompt[0:64], prompt[64:128], prompt[128:192]], None)
+    reqs = _prompt_requests([prompt])
+    scheduler.add_request(reqs[0])
+    scheduler.pending_tree.sync(reqs)
+    mirror.apply([e1])
+    assert scheduler._peek_cached_tokens(reqs) == [192]
+    mirror.apply([BlockRemoved(block_hashes=[h1], medium="CPU")])
+    assert scheduler._peek_cached_tokens(reqs) == [64]
 
 
 def test_connector_events_reach_the_tier_mirror():
@@ -536,7 +579,7 @@ def test_connector_events_reach_the_tier_mirror():
 
     scheduler = _peek_scheduler(use_kv_connector=MockKVConfig(matched_tokens=0))
     assert scheduler.tier_mirror is None  # KV cache events are off
-    scheduler.enable_kv_cache_events = True
+    scheduler = _lmcache_scheduler()
     scheduler.tier_mirror = scheduler._make_tier_mirror()
     assert scheduler.tier_mirror is not None and not scheduler.tier_mirror
     prompt = list(range(7000, 7200))
@@ -555,7 +598,7 @@ def test_tier_mirror_robust_to_duplicates_media_and_chunk_sizes():
     (req,) = _prompt_requests([prompt])
     mirror = _mirror()
     e1, (h1,) = _stored([prompt[0:64]], None)
-    # Two connector servers announce the same chunk: one removal keeps it.
+    # A chunk announced again is held until each announcement is withdrawn.
     mirror.apply([e1, e1, BlockRemoved(block_hashes=[h1], medium="CPU")])
     assert mirror.hit_blocks(req.block_hashes) == 4
     mirror.apply([BlockRemoved(block_hashes=[h1], medium="CPU")])
@@ -575,4 +618,16 @@ def test_tier_mirror_robust_to_duplicates_media_and_chunk_sizes():
         lora_name=None,
     )
     mirror.apply([other_size])
+    # Tokens that do not fill exactly one chunk per hash are not mirrored.
+    bad = BlockStored(
+        block_hashes=[78],
+        parent_block_hash=None,
+        token_ids=prompt[0:80],
+        block_size=64,
+        lora_id=None,
+        medium="CPU",
+        lora_name=None,
+    )
+    mirror.apply([bad])
+    assert 78 not in mirror._end
     assert mirror.chunk_blocks == 4 and len(mirror._end) == 1

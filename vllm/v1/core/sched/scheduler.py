@@ -3280,10 +3280,23 @@ class Scheduler(SchedulerInterface):
             # Hashes then cover tokens past the block, or the connector's
             # chunks may be stored under a LoRA its events do not name.
             return None
+        transfer = self.vllm_config.kv_transfer_config
+        if transfer is None or transfer.kv_connector != "LMCacheMPConnector":
+            # The mirror follows LMCache's multi-process connector, whose
+            # events report both stores and evictions of its CPU tier.
+            return None
+        servers = transfer.get_from_extra_config("lmcache.mp.server_urls", None)
+        if isinstance(servers, str):
+            servers = [u for u in servers.split(",") if u.strip()]
+        if servers and len(servers) > 1:
+            # A chunk loads only if every server holds it; the events do
+            # not say which server stored a chunk.
+            return None
         from vllm.utils.hashing import get_hash_fn_by_name
 
         hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
-        return TierMirror(self.hash_block_size, hash_fn)
+        eager = bool(transfer.get_from_extra_config("lmcache.mp.eager_prefetch", False))
+        return TierMirror(self.hash_block_size, hash_fn, from_gpu_end=not eager)
 
     def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
         """Each request's cached prefix: the GPU prefix cache's, as
@@ -3305,7 +3318,7 @@ class Scheduler(SchedulerInterface):
                 out.append(hit)
                 continue
             # The connector loads from where the GPU hit ends, chunk-aligned.
-            start = hit // bs
+            start = hit // bs if mirror.from_gpu_end else 0
             start -= start % cb
             blocks = -1 if tier is None else tier[tree.tree_id(r)]
             if blocks < start:
