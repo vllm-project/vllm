@@ -1306,7 +1306,7 @@ async def _serve_in_child(
                 handled.clear()
 
     class _BadSignature(_Blocking):
-        async def stop(self) -> None:  # type: ignore[override]
+        async def stop(self) -> None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
             raise AssertionError("a stop without `state` cannot be called")
 
     blocking = _BadSignature if case == "stop_bad_signature" else _Blocking
