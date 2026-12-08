@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     LOCAL_RANK: int = 0
     CUDA_VISIBLE_DEVICES: str | None = None
     VLLM_ENGINE_READY_TIMEOUT_S: int = 600
+    VLLM_WEIGHT_SEED_PORT: int = 29700
+    VLLM_WEIGHT_SEED_TOKEN: str = ""
     VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: float = 30.0
     VLLM_CHAT_TEMPLATE_FUEL: int = 500000
     VLLM_API_KEY: str | None = None
@@ -837,6 +839,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENGINE_READY_TIMEOUT_S": lambda: int(
         os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")
     ),
+    # Base TCP port for each worker's in-process weight broker (port + gpu_idx).
+    "VLLM_WEIGHT_SEED_PORT": lambda: int(
+        os.environ.get("VLLM_WEIGHT_SEED_PORT", "29700")
+    ),
+    # Shared control-plane secret for peer weight broker requests.
+    "VLLM_WEIGHT_SEED_TOKEN": lambda: os.environ.get("VLLM_WEIGHT_SEED_TOKEN", ""),
     # Maximum wall-clock seconds allowed for a single chat template render.
     # Set to 0 to disable the timeout.
     "VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT": lambda: float(
@@ -2702,6 +2710,10 @@ def compile_factors() -> dict[str, object]:
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # Peer-weight export settings and credentials do not affect compiled
+        # graphs and must not be persisted in cache_key_factors.json.
+        "VLLM_WEIGHT_SEED_PORT",
+        "VLLM_WEIGHT_SEED_TOKEN",
     }
 
     from vllm.config.utils import normalize_value

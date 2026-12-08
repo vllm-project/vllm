@@ -28,7 +28,7 @@ physical experts.
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -363,6 +363,14 @@ class EplbState:
         self.parallel_config = parallel_config
         self.device = device
         self.model_states: dict[str, EplbModelState] = {}
+        self.rearrangement_hold: Callable[[], bool] | None = None
+        """
+        Set when peers copy this engine's weights (`peer_weights`): True on any
+        rank defers the next rearrangement, so the experts stay put during a copy.
+        """
+        self.weights_epoch: int = 0
+        """Number of rearrangements started; see `weights_version`."""
+        self._rearranging = False
         self.policy: AbstractEplbPolicy = self.create_policy()
         """
         Selected EPLB algorithm
@@ -441,6 +449,22 @@ class EplbState:
             self.device_index = self.device.index
             if self.device_index is None and torch.accelerator.is_available():
                 self.device_index = torch.accelerator.current_device_index()
+
+    def weights_version(self) -> tuple[int, bool]:
+        """`(epoch, moving)`: expert weights and maps are unchanged between two
+        equal readings with `moving` false."""
+        moving = self._rearranging or any(
+            ms.rebalanced for ms in self.model_states.values()
+        )
+        return self.weights_epoch, moving
+
+    def _rearrangement_held(self) -> bool:
+        assert self.rearrangement_hold is not None
+        flag = torch.tensor(
+            [int(self.rearrangement_hold())], dtype=torch.int32, device="cpu"
+        )
+        get_ep_group().cpu_all_reduce_(flag)
+        return bool(flag.item())
 
     @staticmethod
     def build_initial_global_physical_to_logical_map(
@@ -849,8 +873,19 @@ class EplbState:
                 # bail out before the step counter is reset.
                 self._update_layer_should_record(log_stats=log_stats)
                 return
+            if self.rearrangement_hold is not None and self._rearrangement_held():
+                # A peer is copying the weights; rearrange once it is done.
+                self._update_layer_should_record(log_stats=log_stats)
+                return
             self.expert_rearrangement_step = 0
-            self.rearrange()
+            # Mark the move before counting it, so a version read in between is
+            # either stale (a different epoch later) or reports the move.
+            self._rearranging = True
+            self.weights_epoch += 1
+            try:
+                self.rearrange()
+            finally:
+                self._rearranging = False
 
         self._update_layer_should_record(log_stats=log_stats)
 

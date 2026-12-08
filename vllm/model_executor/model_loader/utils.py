@@ -5,6 +5,7 @@
 import inspect
 import time
 import warnings
+from collections.abc import Callable, Collection
 from contextlib import contextmanager, nullcontext
 from typing import Any, assert_never
 
@@ -54,17 +55,22 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
-    if load_config is not None and load_config.load_format != "ipc_cache":
+    if load_config is not None and load_config.load_format not in (
+        "ipc_cache",
+        "peer_weights",
+    ):
         return load_config
     kwargs = (
-        # Route the draft to the daemon's draft group.
+        # Route the draft to the daemon's draft group; peer_weights copies any
+        # draft from the engine its target came from, or reads it from disk.
         {
             "model_loader_extra_config": {
                 **load_config.model_loader_extra_config,
                 "is_draft": True,
             }
         }
-        if is_draft_model_cacheable(speculative_config)
+        if load_config.load_format == "peer_weights"
+        or is_draft_model_cacheable(speculative_config)
         # No daemon draft group for this method; load from disk instead of
         # hitting the target daemon with a mismatching fingerprint.
         else {"load_format": "auto", "model_loader_extra_config": {}}
@@ -434,27 +440,48 @@ def build_model_from_processed_weights(
     aliases: dict[str, str],
     attrs: dict[str, Any],
     load_config: LoadConfig,
+    *,
+    model: nn.Module | None = None,
+    on_device: bool = False,
+    preserve_param_attrs: bool = False,
+    skip_prefixes: tuple[str, ...] = (),
+    skip_names: Collection[str] = (),
+    pre_process: Callable[[nn.Module], None] | None = None,
+    post_process: Callable[[nn.Module, torch.device], None] | None = None,
 ) -> nn.Module:
-    """Build a model on meta and install already post-processed weights."""
+    """Build a model on meta (or device) and install already post-processed weights."""
     target_device, device_index = _load_device(load_config, vllm_config)
+    device = torch.device(target_device.type, device_index)
+    init_device = device if on_device else torch.device("meta")
     with set_default_torch_dtype(model_config.dtype):
-        with torch.device("meta"):
-            model = initialize_model(
-                vllm_config=vllm_config,
-                model_config=model_config,
-                prefix=prefix,
-            )
-        check_ipc_quant_support(model)
-        _register_processed_tensors(model, tensors, manifest, aliases)
+        if model is None:
+            with init_device:
+                model = initialize_model(
+                    vllm_config=vllm_config,
+                    model_config=model_config,
+                    prefix=prefix,
+                )
+            check_ipc_quant_support(model)
+        _register_processed_tensors(
+            model,
+            tensors,
+            manifest,
+            aliases,
+            preserve_param_attrs=preserve_param_attrs,
+            skip_prefixes=skip_prefixes,
+            skip_names=skip_names,
+        )
         # Flags that load_weights would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
         for name, value in attrs.items():
             setattr(model, name, value)
+        if pre_process is not None:
+            pre_process(model)
         with weights_already_processed():
             process_weights_after_loading(model, model_config, target_device)
-        _materialize_remaining_meta_tensors(
-            model, torch.device(target_device.type, device_index)
-        )
+        if post_process is not None:
+            post_process(model, device)
+        _materialize_remaining_meta_tensors(model, device)
     return model.eval()
 
 
@@ -479,6 +506,10 @@ def _register_processed_tensors(
     tensors: dict[str, torch.Tensor],
     manifest: dict[str, Any],
     aliases: dict[str, str],
+    *,
+    preserve_param_attrs: bool = False,
+    skip_prefixes: tuple[str, ...] = (),
+    skip_names: Collection[str] = (),
 ) -> None:
     """Replace the meta model's parameters and buffers, keeping ties."""
     # remove_duplicate=False keeps tied module aliases reachable by name:
@@ -492,14 +523,20 @@ def _register_processed_tensors(
         module = modules.get(module_name)
         if module is None:
             raise RuntimeError(f"Cached tensor {name} has no matching module")
-        module._parameters.pop(leaf, None)
-        module._buffers.pop(leaf, None)
+        old = module._parameters.pop(leaf, None)
+        old_buf = module._buffers.pop(leaf, None)
+        if old is None:
+            old = old_buf
         if is_param:
             obj: torch.Tensor = (
                 tensor
                 if isinstance(tensor, nn.Parameter)
                 else nn.Parameter(tensor, requires_grad=False)
             )
+            if preserve_param_attrs and old is not None:
+                for attr, value in vars(old).items():
+                    if not attr.startswith("_") and not hasattr(obj, attr):
+                        setattr(obj, attr, value)
             module.register_parameter(leaf, obj)
         else:
             obj = tensor
@@ -507,9 +544,15 @@ def _register_processed_tensors(
         registered[name] = obj
 
     for name, tensor in tensors.items():
+        if name in skip_names or (skip_prefixes and name.startswith(skip_prefixes)):
+            continue
         _register(name, tensor, manifest["tensors"][name]["is_param"])
 
     for alias_name, canonical_name in aliases.items():
+        if alias_name in skip_names or (
+            skip_prefixes and alias_name.startswith(skip_prefixes)
+        ):
+            continue
         obj = registered.get(canonical_name)
         if obj is None:
             logger.warning(

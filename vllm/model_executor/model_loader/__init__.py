@@ -20,6 +20,9 @@ from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
 from vllm.model_executor.model_loader.modelexpress_loader import (
     ModelExpressModelLoader,
 )
+from vllm.model_executor.model_loader.peer_weights_loader import (
+    PeerWeightsModelLoader,
+)
 from vllm.model_executor.model_loader.runai_streamer_loader import (
     RunaiModelStreamerLoader,
 )
@@ -48,6 +51,7 @@ LoadFormats = Literal[
     "mistral",
     "modelexpress",
     "npcache",
+    "peer_weights",
     "pt",
     "runai_streamer",
     "runai_streamer_sharded",
@@ -65,6 +69,7 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "mistral": DefaultModelLoader,
     "modelexpress": ModelExpressModelLoader,
     "npcache": DefaultModelLoader,
+    "peer_weights": PeerWeightsModelLoader,
     "pt": DefaultModelLoader,
     "runai_streamer": RunaiModelStreamerLoader,
     "runai_streamer_sharded": ShardedStateLoader,
@@ -171,6 +176,7 @@ __all__ = [
     "DummyModelLoader",
     "IpcModelLoader",
     "IpcWeightCacheLoader",
+    "PeerWeightsModelLoader",
     "RunaiModelStreamerLoader",
     "ShardedStateLoader",
     "TensorizerLoader",

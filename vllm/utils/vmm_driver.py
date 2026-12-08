@@ -30,6 +30,7 @@ MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
 _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = 110
 _DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = 128
 MEM_HANDLE_TYPE_FABRIC = 0x8
+FABRIC_HANDLE_BYTES = 64
 _IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels/channel*"
 
 DevicePtr = ctypes.c_ulonglong
@@ -65,6 +66,10 @@ class _MemAllocationProp(ctypes.Structure):
 
 class _MemAccessDesc(ctypes.Structure):
     _fields_ = [("location", _MemLocation), ("flags", ctypes.c_int)]
+
+
+class _FabricHandle(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_ubyte * FABRIC_HANDLE_BYTES)]
 
 
 def imex_channel_available() -> bool:
@@ -341,6 +346,11 @@ class CudaVmmDriver(VmmDriver):
             ctypes.c_int,
         ]
         lib.cuDeviceGetAttribute.restype = ctypes.c_int
+        lib.cuMemRetainAllocationHandle.argtypes = [
+            ctypes.POINTER(MemHandle),
+            ctypes.c_void_p,
+        ]
+        lib.cuMemRetainAllocationHandle.restype = ctypes.c_int
         self._rdma_capable: dict[int, bool] = {}
         self._fabric_capable: dict[int, bool] = {}
 
@@ -434,6 +444,47 @@ class CudaVmmDriver(VmmDriver):
                 return
         self._check(lib.cuDevicePrimaryCtxRetain(ctypes.byref(pctx), device_index))
         self._check(lib.cuCtxSetCurrent(pctx))
+
+    def retain_allocation_handle(self, ptr: int) -> int:
+        """Retain the underlying cuMem allocation handle mapped at `ptr`."""
+        handle = MemHandle()
+        self._check(
+            self._lib.cuMemRetainAllocationHandle(
+                ctypes.byref(handle), ctypes.c_void_p(ptr)
+            )
+        )
+        return handle.value
+
+    def export_fabric(self, ptr: int) -> bytes:
+        """Export the cuMem allocation mapped at `ptr` as a 64-byte FABRIC handle."""
+        handle = self.retain_allocation_handle(ptr)
+        try:
+            data = _FabricHandle()
+            self._check(
+                self._fns["export"](
+                    ctypes.byref(data), handle, MEM_HANDLE_TYPE_FABRIC, 0
+                )
+            )
+            return bytes(data.data)
+        finally:
+            self.release(handle)
+
+    def import_fabric(self, fabric: bytes) -> int:
+        """Import a 64-byte FABRIC handle and return the allocation handle."""
+        if len(fabric) != FABRIC_HANDLE_BYTES:
+            raise ValueError(
+                f"Expected a {FABRIC_HANDLE_BYTES}-byte FABRIC handle, "
+                f"got {len(fabric)}"
+            )
+        data = _FabricHandle()
+        ctypes.memmove(data.data, fabric, FABRIC_HANDLE_BYTES)
+        handle = MemHandle()
+        self._check(
+            self._fns["import"](
+                ctypes.byref(handle), ctypes.byref(data), MEM_HANDLE_TYPE_FABRIC
+            )
+        )
+        return handle.value
 
 
 class HipVmmDriver(VmmDriver):

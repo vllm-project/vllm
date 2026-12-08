@@ -1044,6 +1044,8 @@ class Worker(WorkerBase):
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+        if hasattr(self.model_runner, "share_weights_when_ready"):
+            self.model_runner.share_weights_when_ready(after_kv_extend=True)
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1282,6 +1284,9 @@ class Worker(WorkerBase):
                     requested_memory=int(self.requested_memory),
                 )
             )
+
+        if hasattr(self.model_runner, "wait_for_peer_weights"):
+            self.model_runner.wait_for_peer_weights()
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
