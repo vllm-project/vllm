@@ -100,6 +100,7 @@ steps:
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
   - tests/models/hy_v4_flash/
+  - tests/models/ergo/test_strict_thinking.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -129,6 +130,7 @@ steps:
       tests/models/hy_v4/test_hy_v4_mrope.py
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
+      tests/models/ergo/test_strict_thinking.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
