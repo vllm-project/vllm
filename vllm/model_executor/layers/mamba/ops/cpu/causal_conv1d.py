@@ -20,6 +20,7 @@ def causal_conv1d_fn_cpu(
     has_initial_state: torch.Tensor | None = None,
     activation: str | None = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
+    null_block_id: int | None = NULL_BLOCK_ID,
     **kwargs,
 ) -> torch.Tensor:
     """CPU implementation for causal_conv1d_fwd."""
@@ -31,7 +32,7 @@ def causal_conv1d_fn_cpu(
     original_x_dtype = x.dtype
     x = x.to(conv_states.dtype)
 
-    out = torch.empty_like(x)
+    out = torch.zeros_like(x)
     state_len = weight.shape[1] - 1
     assert activation in {None, "silu", "swish"}
 
@@ -49,7 +50,11 @@ def causal_conv1d_fn_cpu(
             int(cache_indices[seq_idx].item()) if cache_indices is not None else seq_idx
         )
 
-        if slot == pad_slot_id:
+        if (
+            slot == pad_slot_id
+            or (null_block_id is not None and slot == null_block_id)
+            or slot < 0
+        ):
             continue
 
         seq_x = x[:, bos:eos].unsqueeze(0)

@@ -266,11 +266,12 @@ def test_fused_sigmoid_gating_delta_rule_update_cpu(
     )
     _, num_v_heads = num_heads
     head_dim, v_head_dim = head_dims
-    state_indices = torch.arange(batch_size, dtype=torch.int32)
+    # Slot 0 is reserved for NULL_BLOCK_ID; live requests use slots >= 1.
+    state_indices = torch.arange(1, batch_size + 1, dtype=torch.int32)
     cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32)
-    state_shape = (batch_size, num_v_heads, head_dim, v_head_dim)
+    state_shape = (batch_size + 1, num_v_heads, head_dim, v_head_dim)
     state = tensor_cache(
-        batch_size * num_v_heads * head_dim * v_head_dim, state_dtype
+        (batch_size + 1) * num_v_heads * head_dim * v_head_dim, state_dtype
     ).view(state_shape)
     state_ref = state[state_indices].transpose(-1, -2).contiguous()
 
@@ -305,6 +306,7 @@ def test_fused_sigmoid_gating_delta_rule_update_cpu(
     )
 
     torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(state_out[0], state[0], atol=0, rtol=0)
     torch.testing.assert_close(
         state_out[state_indices].transpose(-1, -2).float(),
         final_state_ref.float(),
@@ -377,11 +379,14 @@ def test_fused_sigmoid_gating_delta_rule_update_spec_cpu(
 
     batch_size = len(query_lens)
     num_cols = max(max(query_lens), max(num_accepted))
-    # Distinct slots per (request, column), plus spare slots that must stay intact.
-    num_slots = batch_size * num_cols + 3
+    # Slot 0 is reserved for NULL_BLOCK_ID; distinct live slots >= 1 plus spares.
+    num_slots = batch_size * num_cols + 4
     generator = torch.Generator().manual_seed(0)
     spec_state_indices = (
-        torch.randperm(num_slots, generator=generator)[: batch_size * num_cols]
+        (
+            torch.randperm(num_slots - 1, generator=generator)[: batch_size * num_cols]
+            + 1
+        )
         .view(batch_size, num_cols)
         .to(torch.int32)
     )
@@ -1048,9 +1053,9 @@ def test_causal_conv1d_torch_two_call_split(total_tokens: int, split: int) -> No
 
     x, weight, bias = _conv_inputs(total_tokens)
     state_len = CONV_KERNEL - 1
-    # [num_slots, conv_dim, state_len]; slot 0 used here.
-    conv_states_full = torch.zeros(1, CONV_DIM, state_len, dtype=x.dtype)
-    conv_states_split = torch.zeros(1, CONV_DIM, state_len, dtype=x.dtype)
+    # [num_slots, conv_dim, state_len]; slot 0 is NULL_BLOCK_ID, slot 1 is live.
+    conv_states_full = torch.zeros(2, CONV_DIM, state_len, dtype=x.dtype)
+    conv_states_split = torch.zeros(2, CONV_DIM, state_len, dtype=x.dtype)
 
     # x is [conv_dim, T] for causal_conv1d_torch.
     xt = x.transpose(0, 1).contiguous()
@@ -1061,7 +1066,7 @@ def test_causal_conv1d_torch_two_call_split(total_tokens: int, split: int) -> No
         bias=bias,
         conv_states=conv_states_full,
         query_start_loc=torch.tensor([0, total_tokens], dtype=torch.int32),
-        cache_indices=torch.tensor([0], dtype=torch.int32),
+        cache_indices=torch.tensor([1], dtype=torch.int32),
         has_initial_state=torch.tensor([False]),
         activation="silu",
     )
@@ -1072,7 +1077,7 @@ def test_causal_conv1d_torch_two_call_split(total_tokens: int, split: int) -> No
         bias=bias,
         conv_states=conv_states_split,
         query_start_loc=torch.tensor([0, split], dtype=torch.int32),
-        cache_indices=torch.tensor([0], dtype=torch.int32),
+        cache_indices=torch.tensor([1], dtype=torch.int32),
         has_initial_state=torch.tensor([False]),
         activation="silu",
     )
@@ -1082,13 +1087,15 @@ def test_causal_conv1d_torch_two_call_split(total_tokens: int, split: int) -> No
         bias=bias,
         conv_states=conv_states_split,
         query_start_loc=torch.tensor([0, total_tokens - split], dtype=torch.int32),
-        cache_indices=torch.tensor([0], dtype=torch.int32),
+        cache_indices=torch.tensor([1], dtype=torch.int32),
         has_initial_state=torch.tensor([True]),
         activation="silu",
     )
     out_split = torch.cat([out1, out2], dim=1)
 
     torch.testing.assert_close(out_split, out_full, atol=1e-2, rtol=1e-2)
+    assert torch.equal(conv_states_full[0], torch.zeros_like(conv_states_full[0]))
+    assert torch.equal(conv_states_split[0], torch.zeros_like(conv_states_split[0]))
 
 
 @pytest.mark.skipif(
@@ -1418,7 +1425,7 @@ def _run_prefill_torch(x, weight, bias, seq_lens):
     )
 
     num_seqs = len(seq_lens)
-    conv_states = torch.zeros(num_seqs, CONV_DIM, _STATE_LEN, dtype=x.dtype)
+    conv_states = torch.zeros(num_seqs + 1, CONV_DIM, _STATE_LEN, dtype=x.dtype)
     qsl = torch.tensor(
         [0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32
     )
@@ -1428,7 +1435,7 @@ def _run_prefill_torch(x, weight, bias, seq_lens):
         bias=bias,
         conv_states=conv_states,
         query_start_loc=qsl,
-        cache_indices=torch.arange(num_seqs, dtype=torch.int32),
+        cache_indices=torch.arange(1, num_seqs + 1, dtype=torch.int32),
         has_initial_state=torch.zeros(num_seqs, dtype=torch.bool),
         activation="silu",
     )
@@ -1442,10 +1449,10 @@ def _run_prefill_cpp(x, weight, bias, seq_lens, is_weight_packed=False):
         # C++-branch layout: kv-cache "SD" [slots, state_len, dim] transposed to
         # [slots, dim, state_len] (a non-contiguous view).
         conv_state = torch.zeros(
-            num_seqs, _STATE_LEN, CONV_DIM, dtype=x.dtype
+            num_seqs + 1, _STATE_LEN, CONV_DIM, dtype=x.dtype
         ).transpose(1, 2)
     else:
-        conv_state = torch.zeros(num_seqs, CONV_DIM, _STATE_LEN, dtype=x.dtype)
+        conv_state = torch.zeros(num_seqs + 1, CONV_DIM, _STATE_LEN, dtype=x.dtype)
     qsl = torch.tensor(
         [0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32
     )
@@ -1455,7 +1462,7 @@ def _run_prefill_cpp(x, weight, bias, seq_lens, is_weight_packed=False):
         bias=bias,
         conv_states=conv_state,
         query_start_loc=qsl,
-        cache_indices=torch.arange(num_seqs, dtype=torch.int32),
+        cache_indices=torch.arange(1, num_seqs + 1, dtype=torch.int32),
         has_initial_state=torch.zeros(num_seqs, dtype=torch.bool),
         silu_activation=True,
         is_weight_packed=is_weight_packed,
@@ -1476,7 +1483,9 @@ def _python_native_fwd(**kwargs):
         query_start_loc=kwargs["query_start_loc"],
         cache_indices=kwargs["cache_indices"],
         has_initial_state=kwargs["has_initial_state"],
-        activation=kwargs["silu_activation"],
+        activation="silu" if kwargs["silu_activation"] else None,
+        pad_slot_id=kwargs.get("pad_slot_id", -1),
+        null_block_id=None,
     )
 
 
@@ -1487,7 +1496,8 @@ def test_causal_conv1d_fwd_cpu_ds_adapter_varlen_mixed_initial_state(
     dim = 8
     seq_lens = [2, 3]
     state_len = _STATE_LEN
-    state_indices = torch.tensor([2, 0], dtype=torch.int32)
+    # Slot 0 is reserved for NULL_BLOCK_ID; live requests use slots >= 1.
+    state_indices = torch.tensor([3, 1], dtype=torch.int32)
     query_start_loc = torch.tensor([0, 2, 5], dtype=torch.int32)
     has_initial_state = torch.tensor([False, True])
     x_tokens, weight, bias = _conv_inputs(sum(seq_lens))
@@ -1496,12 +1506,12 @@ def test_causal_conv1d_fwd_cpu_ds_adapter_varlen_mixed_initial_state(
     bias = bias[:dim]
     x = x_tokens.transpose(0, 1).contiguous()
     logical_state = (
-        torch.arange(3 * dim * state_len, dtype=torch.float32)
-        .view(3, dim, state_len)
+        torch.arange(4 * dim * state_len, dtype=torch.float32)
+        .view(4, dim, state_len)
         .to(torch.bfloat16)
     )
-    state_sd = _conv_states(3, state_len, dim, "SD")
-    state_ds = _conv_states(3, state_len, dim, "DS")
+    state_sd = _conv_states(4, state_len, dim, "SD")
+    state_ds = _conv_states(4, state_len, dim, "DS")
     state_sd.copy_(logical_state)
     state_ds.copy_(logical_state)
     recorded = []
@@ -1544,6 +1554,7 @@ def test_causal_conv1d_fwd_cpu_ds_adapter_varlen_mixed_initial_state(
 
     torch.testing.assert_close(out_ds, out_sd)
     torch.testing.assert_close(state_ds, state_sd)
+    torch.testing.assert_close(state_ds[0], logical_state[0], atol=0, rtol=0)
     assert recorded[0][2].equal(state_indices)
     assert recorded[1][0] == (2, dim, state_len)
     assert recorded[1][1] == (dim * state_len, 1, dim)
@@ -1557,12 +1568,13 @@ def test_causal_conv1d_update_cpu_ds_adapter_wide_multi_token_copyback(
     dim = 8
     seq_len = 4
     state_len = seq_len + 5
-    state = _conv_states(4, state_len, dim, "DS")
+    # Slot 0 is reserved for NULL_BLOCK_ID; live requests use slots >= 1.
+    state = _conv_states(5, state_len, dim, "DS")
     state.copy_(
         torch.arange(state.numel(), dtype=torch.float32).view_as(state).to(state.dtype)
     )
     original_state = state.clone()
-    state_indices = torch.tensor([3, 1, 0], dtype=torch.int32)
+    state_indices = torch.tensor([4, 2, 1], dtype=torch.int32)
     num_accepted_tokens = torch.tensor([1, 4, 2], dtype=torch.int32)
     mutated_scratch = torch.arange(
         state_indices.numel() * dim * state_len, dtype=torch.float32
@@ -1591,6 +1603,7 @@ def test_causal_conv1d_update_cpu_ds_adapter_wide_multi_token_copyback(
     expected_state = original_state.clone()
     expected_state.index_copy_(0, state_indices.to(torch.long), mutated_scratch)
     torch.testing.assert_close(state, expected_state)
+    torch.testing.assert_close(state[0], original_state[0], atol=0, rtol=0)
     torch.testing.assert_close(
         state.index_select(0, state_indices)[:, :, _STATE_LEN:],
         mutated_scratch[:, :, _STATE_LEN:],

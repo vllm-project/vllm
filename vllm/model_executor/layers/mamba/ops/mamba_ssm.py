@@ -501,7 +501,10 @@ def _selective_scan_update_kernel(
             )
         else:
             state = state.to(dst_state_ptrs.dtype.element_ty)
-        tl.store(dst_state_ptrs, state, mask=mask)
+        dst_mask = mask
+        if HAS_STATE_BATCH_INDICES:
+            dst_mask &= dst_state_batch_idx != null_block_id
+        tl.store(dst_state_ptrs, state, mask=dst_mask)
 
 
 def selective_state_update(
