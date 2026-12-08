@@ -357,8 +357,17 @@ def test_omnievie_vision_matches_reference_in_mixed_batches(dist_init, dtype) ->
         "patch_embed.proj",
         "blocks.0.norm1",
         "blocks.0.attn.qkv",
+        "blocks.0.attn.proj",
+        "blocks.0.norm2",
+        "blocks.0.mlp.linear_fc1",
         *(f"blocks.{index}.mlp.linear_fc2" for index in range(config.depth)),
         "merger",
+    )
+    input_stages = (
+        ("blocks.0.norm1", "blocks.0.norm1_input"),
+        ("blocks.0.attn.proj", "blocks.0.sdpa_output"),
+        ("blocks.0.norm2", "blocks.0.norm2_input"),
+        ("blocks.0.mlp.linear_fc2", "blocks.0.mlp.linear_fc2_input"),
     )
 
     def trace_vision(model, chunk, grid):
@@ -375,12 +384,11 @@ def test_omnievie_vision_matches_reference_in_mixed_batches(dist_init, dtype) ->
                     lambda _module, _args, output, name=name: capture(name, output)
                 )
                 stack.callback(handle.remove)
-            # The output projection receives the attention result before projection.
-            projection = model.get_submodule("blocks.0.attn.proj")
-            handle = projection.register_forward_pre_hook(
-                lambda _module, args: capture("blocks.0.sdpa_output", args[0])
-            )
-            stack.callback(handle.remove)
+            for name, stage in input_stages:
+                handle = model.get_submodule(name).register_forward_pre_hook(
+                    lambda _module, args, stage=stage: capture(stage, args[0])
+                )
+                stack.callback(handle.remove)
             output = model(chunk, grid)
         return output, activations
 
