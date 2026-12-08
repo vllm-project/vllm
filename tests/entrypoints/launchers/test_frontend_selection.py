@@ -276,6 +276,34 @@ def test_plugins_choose_python(stub, monkeypatch, group, dist, allowed, expected
         assert decision == FrontendDecision("python", "auto", expected)
 
 
+@pytest.mark.parametrize(
+    ("group", "dist", "expected"),
+    [
+        (DEFAULT_PLUGINS_GROUP, "amd-quark", None),
+        # Distribution names compare in their canonical form.
+        (DEFAULT_PLUGINS_GROUP, "AMD_Quark", None),
+        (DEFAULT_PLUGINS_GROUP, "my-plugins", "general-plugin: quark_online_quant"),
+        # Exempt only from the general-plugin scope check.
+        (
+            STAT_LOGGER_PLUGINS_GROUP,
+            "amd-quark",
+            "stat-logger-plugin: quark_online_quant",
+        ),
+    ],
+)
+def test_frontend_neutral_general_plugin(stub, monkeypatch, group, dist, expected):
+    stub("auto", TEXT, SUPPORTED)
+    plugins = {group: [entry_point("quark_online_quant", dist)]}
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points", lambda group: plugins.get(group, [])
+    )
+    decision = resolve_frontend(serve_args())
+    if expected is None:
+        assert decision == FrontendDecision("rust", "auto")
+    else:
+        assert decision == FrontendDecision("python", "auto", expected)
+
+
 @pytest.mark.parametrize("argv", [["--headless"], ["--api-server-count", "0"]])
 @pytest.mark.parametrize(
     ("env", "facts", "resolved"),

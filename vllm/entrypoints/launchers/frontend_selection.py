@@ -15,6 +15,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from packaging.utils import canonicalize_name
+
 import vllm.envs as envs
 from vllm.logger import init_logger
 
@@ -28,6 +30,12 @@ logger = init_logger(__name__)
 # A warm dry run takes under a second; a cold Hugging Face cache adds the
 # download of the tokenizer files. Past this, fall back rather than hold the start.
 DRY_RUN_TIMEOUT_S = 120
+
+# General plugins that leave the frontend alone, as (canonical distribution name,
+# entry point). `amd-quark` (in the ROCm requirements) only turns an
+# `online_quant_config` in `--additional-config` into the quantization method and
+# HF config overrides before the model config is built.
+_FRONTEND_NEUTRAL_GENERAL_PLUGINS = frozenset({("amd-quark", "quark_online_quant")})
 
 
 class FrontendUnsupported(ValueError):
@@ -116,6 +124,14 @@ def _third_party_plugins(group: str) -> "list[EntryPoint]":
     ]
 
 
+def _frontend_neutral(plugin: "EntryPoint") -> bool:
+    return (
+        plugin.dist is not None
+        and (canonicalize_name(plugin.dist.name), plugin.name)
+        in _FRONTEND_NEUTRAL_GENERAL_PLUGINS
+    )
+
+
 def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | None:
     """A feature the Rust frontend never reads, so it cannot refuse it (rule
     2)."""
@@ -149,7 +165,8 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
 
     if (args.api_server_count or 0) > 1:
         return "api-server-count"
-    if plugins := _third_party_plugins(DEFAULT_PLUGINS_GROUP):
+    plugins = _third_party_plugins(DEFAULT_PLUGINS_GROUP)
+    if plugins := [p for p in plugins if not _frontend_neutral(p)]:
         return f"general-plugin: {', '.join(p.name for p in plugins)}"
     if facts.supports_multimodal_inputs:
         return "multimodal"
