@@ -206,27 +206,203 @@ def test_failed_output_keeps_kv_checksums(monkeypatch: pytest.MonkeyPatch):
     assert salvaged is not None and salvaged.kv_checksums == ["record"]
 
 
-def test_polling_disabled_when_kv_checksum_worker_active(
+def test_polling_enabled_with_kv_checksum_worker(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Background transfer polling stays off when KV checksums are active so
-    finished loads are always checksummed on the main stream in post_forward."""
+    """Transfer polling stays active with KV checksums: polls attach load
+    checksum records to held results, and post_forward keeps send checksum
+    records without data loss."""
+    synced: list[str] = []
+
+    class _FakeCopy:
+        def __init__(self, pending, _main_stream, _copy_stream):
+            self.record = pending
+            self.copy_event = Mock()
+            self.copy_event.synchronize.side_effect = lambda: synced.append(self.record)
+
+    monkeypatch.setattr(kv_connector_module, "KVChecksumCopy", _FakeCopy)
+    monkeypatch.setattr(kv_connector_module, "current_stream", lambda: Mock())
+
+    checksum_worker = Mock()
+    checksum_worker.checksum_loads.side_effect = [
+        "poll-load-a",
+        "poll-received-only",
+        "step-load-b",
+        None,
+    ]
+    checksum_worker.checksum_sends.return_value = "step-send-s"
+
     connector = _make_connector(
-        monkeypatch,
-        [],
-        polls=True,
-        checksum_worker=Mock(post_forward=Mock(return_value=None)),
+        monkeypatch, [], polls=True, checksum_worker=checksum_worker
     )
-    assert connector._polls is False
+    assert connector._polls is True
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    backend.get_transfer_results.side_effect = [
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(kv_checksums={"b": b"payload"}),
+        KVConnectorTransferResults(finished_recving={"b"}),
+        KVConnectorTransferResults(),
+    ]
+
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    assert connector.next_poll_time() is None
-    assert connector.transfer_results_taker() is None
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=False))
-    assert connector.next_poll_time() is None
+    assert connector.next_poll_time() is not None
+    take = connector.transfer_results_taker()
+    assert take is not None
+
+    # Two background polls before post_forward: one with finished_recving and
+    # one with side-channel producer checksums only.
+    connector.poll()
+    connector.poll()
+    step_kv_output = connector.post_forward({"aborted"})
+    assert step_kv_output is not None and step_kv_output.finished_recving is None
+    assert step_kv_output.kv_checksums == ["step-send-s"]
+    assert checksum_worker.checksum_loads.call_count == 3
+    assert checksum_worker.checksum_loads.call_args.args[1] == {"aborted"}
+    checksum_worker.checksum_sends.assert_called_once_with()
+
+    output = _empty_output()
+    output.kv_connector_output = step_kv_output
+    take(output)
+    from vllm.v1.worker.gpu.async_utils import AsyncKVChecksumOutput
+
+    wrapped = connector.add_kv_checksums(output)
+    assert isinstance(wrapped, AsyncKVChecksumOutput)
+    final = wrapped.get_output()
+    assert final.kv_connector_output is not None
+    assert final.kv_connector_output.finished_recving == {"a", "b"}
+    assert final.kv_connector_output.kv_checksums == [
+        "step-send-s",
+        "poll-load-a",
+        "poll-received-only",
+        "step-load-b",
+    ]
+    assert synced == [
+        "poll-load-a",
+        "poll-received-only",
+        "step-load-b",
+        "step-send-s",
+    ]
+    assert connector._poll_error is None
 
     connector = _make_connector(monkeypatch, [], polls=False)
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.next_poll_time() is None
+
+
+def test_no_forward_defers_polled_checksum_sync_to_async_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """On a no-forward step, polled load checksum copies wait in
+    AsyncKVChecksumOutput instead of on the main thread."""
+    from vllm.v1.worker.gpu.async_utils import AsyncKVChecksumOutput
+
+    synced: list[str] = []
+
+    class _FakeCopy:
+        def __init__(self, pending, _main_stream, _copy_stream):
+            self.record = pending
+            self.copy_event = Mock()
+            self.copy_event.synchronize.side_effect = lambda: synced.append(self.record)
+
+    monkeypatch.setattr(kv_connector_module, "KVChecksumCopy", _FakeCopy)
+    monkeypatch.setattr(kv_connector_module, "current_stream", lambda: Mock())
+
+    checksum_worker = Mock()
+    checksum_worker.checksum_loads.side_effect = ["poll-load-a", "step-load-b"]
+    checksum_worker.checksum_sends.return_value = None
+
+    connector = _make_connector(
+        monkeypatch, [], polls=True, checksum_worker=checksum_worker
+    )
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    backend.get_transfer_results.side_effect = [
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(finished_recving={"b"}),
+    ]
+
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    connector.poll()
+
+    output = connector.no_forward(
+        _scheduler_output(False, has_pending_kv_transfers=True)
+    )
+    assert synced == []
+    assert output.kv_connector_output is not None
+    assert output.kv_connector_output.finished_recving == {"a", "b"}
+    assert output.kv_connector_output.kv_checksums == ["poll-load-a", "step-load-b"]
+
+    wrapped = connector.add_kv_checksums(output)
+    assert isinstance(wrapped, AsyncKVChecksumOutput)
+    final = wrapped.get_output()
+    assert final is output
+    assert synced == ["poll-load-a", "step-load-b"]
+
+
+def test_failed_output_keeps_polled_kv_checksums(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """On a failed step with active polls, salvaged KV outputs keep both
+    polled load checksums and step send checksums, synchronized once each."""
+    from vllm.v1.worker.gpu.async_utils import AsyncKVChecksumOutput, AsyncOutput
+
+    copies: list[Mock] = []
+
+    class _FakeCopy:
+        def __init__(self, pending, _main_stream, _copy_stream):
+            self.record = pending
+            self.copy_event = Mock()
+            copies.append(self.copy_event)
+
+    monkeypatch.setattr(kv_connector_module, "KVChecksumCopy", _FakeCopy)
+    monkeypatch.setattr(kv_connector_module, "current_stream", lambda: Mock())
+
+    checksum_worker = Mock()
+    checksum_worker.checksum_loads.side_effect = ["poll-load-a", None, None]
+    checksum_worker.checksum_sends.return_value = "step-send-s"
+
+    connector = _make_connector(
+        monkeypatch, [], polls=True, checksum_worker=checksum_worker
+    )
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    backend.get_transfer_results.side_effect = [
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(),
+    ]
+
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    take = connector.transfer_results_taker()
+    assert take is not None
+    connector.poll()
+    step_kv_output = connector.post_forward(set())
+
+    async_output = object.__new__(AsyncOutput)
+    async_output.model_runner_output = _empty_output()
+    async_output.model_runner_output.kv_connector_output = step_kv_output
+    async_output.copy_event = Mock()
+    async_output.copy_event.synchronize.side_effect = RuntimeError("bad step")
+    async_output.take_kv_transfer_results = take
+
+    wrapped = connector.add_kv_checksums(async_output)
+    assert isinstance(wrapped, AsyncKVChecksumOutput)
+
+    with pytest.raises(RuntimeError, match="bad step"):
+        wrapped.get_output()
+
+    assert len(copies) == 2
+    for copy_event in copies:
+        copy_event.synchronize.assert_called_once_with()
+
+    salvaged = wrapped.get_kv_connector_output()
+    assert salvaged is not None
+    assert salvaged.finished_recving == {"a"}
+    assert salvaged.kv_checksums == ["step-send-s", "poll-load-a"]
+    for copy_event in copies:
+        copy_event.synchronize.assert_called_once_with()
+    assert connector._poll_error is None
 
 
 def test_held_results_go_to_next_output(monkeypatch: pytest.MonkeyPatch):

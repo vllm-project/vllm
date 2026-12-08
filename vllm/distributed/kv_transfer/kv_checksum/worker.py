@@ -520,6 +520,56 @@ class KVChecksumWorker:
         if scheduled is not None:
             self._reqs_to_recv.update(scheduled.reqs_to_recv)
 
+    def _pending(self, received: dict[str, bytes] | None = None) -> PendingKVChecksums:
+        return PendingKVChecksums(
+            self.pp_rank,
+            self.tp_rank,
+            self._skipped_groups,
+            self._fingerprints,
+            received or {},
+        )
+
+    def checksum_loads(
+        self,
+        transfer_results: "KVConnectorTransferResults",
+        finished_req_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> PendingKVChecksums | None:
+        """Queue checksums for finished loads in `transfer_results`.
+
+        Drops `finished_req_ids` from pending receives and forwards producer
+        checksums received on the connector's side channel from rank 0.
+        """
+        for req_id in finished_req_ids:
+            self._reqs_to_recv.pop(req_id, None)
+        loaded = {
+            req_id: blocks
+            for req_id in transfer_results.finished_recving
+            if (blocks := self._reqs_to_recv.pop(req_id, None)) is not None
+            and req_id not in transfer_results.failed_recving
+        }
+        # Every worker's connector receives the producer's checksums, so
+        # the first worker passes them on for all.
+        received = (
+            transfer_results.kv_checksums if self.pp_rank == self.tp_rank == 0 else None
+        )
+        if not loaded and not received:
+            return None
+        pending = self._pending(received)
+        self._compute(loaded, pending, self._recv_plans)
+        return pending or None
+
+    def checksum_sends(
+        self, pending: PendingKVChecksums | None = None
+    ) -> PendingKVChecksums | None:
+        """Queue checksums for this step's finished producer prefills."""
+        if not self._reqs_to_send:
+            return pending or None
+        if pending is None:
+            pending = self._pending()
+        self._compute(self._reqs_to_send, pending, self._send_plans)
+        self._reqs_to_send = {}
+        return pending or None
+
     def post_forward(
         self,
         transfer_results: "KVConnectorTransferResults",
@@ -539,28 +589,9 @@ class KVChecksumWorker:
             nothing to report.
 
         """
-        for req_id in finished_req_ids:
-            self._reqs_to_recv.pop(req_id, None)
-        loaded = {
-            req_id: blocks
-            for req_id in transfer_results.finished_recving
-            if (blocks := self._reqs_to_recv.pop(req_id, None)) is not None
-            and req_id not in transfer_results.failed_recving
-        }
-
-        pending = PendingKVChecksums(
-            self.pp_rank,
-            self.tp_rank,
-            self._skipped_groups,
-            self._fingerprints,
-            # Every worker's connector receives the producer's checksums, so
-            # the first worker passes them on for all.
-            transfer_results.kv_checksums if self.pp_rank == self.tp_rank == 0 else {},
+        return self.checksum_sends(
+            self.checksum_loads(transfer_results, finished_req_ids)
         )
-        self._compute(loaded, pending, self._recv_plans)
-        self._compute(self._reqs_to_send, pending, self._send_plans)
-        self._reqs_to_send = {}
-        return pending or None
 
     def _compute(
         self,

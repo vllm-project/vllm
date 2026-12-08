@@ -339,19 +339,19 @@ class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
     def __init__(
         self,
         output: ModelRunnerOutput | AsyncModelRunnerOutput,
-        kv_checksums: KVChecksumCopy,
+        *kv_checksums: KVChecksumCopy,
     ):
         self.output = output
         self.kv_checksums = kv_checksums
 
     def get_output(self) -> ModelRunnerOutput:
-        try:
+        # Also on failure, as the KV output is then salvaged.
+        with contextlib.ExitStack() as waits:
+            for kv_checksum in reversed(self.kv_checksums):
+                waits.callback(kv_checksum.copy_event.synchronize)
             if isinstance(self.output, AsyncModelRunnerOutput):
                 return self.output.get_output()
             return self.output
-        finally:
-            # Also on failure, as the KV output is then salvaged.
-            self.kv_checksums.copy_event.synchronize()
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         return self.output.get_kv_connector_output()

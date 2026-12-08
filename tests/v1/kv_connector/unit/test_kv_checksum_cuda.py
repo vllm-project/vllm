@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     KVChecksumCopy,
 )
+from vllm.v1.worker.gpu.kv_connector import _merge_transfer_results
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from .test_kv_checksum import (
@@ -202,3 +203,74 @@ def test_sampled_output_carries_kv_checksums():
         np.testing.assert_array_equal(
             record.checksums[req_id][0].values[:, 0], expected
         )
+
+
+def test_polled_load_and_send_checksums_both_reach_async_output():
+    """Verify polled load checksums and step send checksums both reach the
+    sampled AsyncOutput on another thread."""
+    logical = _logical_kv(heads=2)
+    worker = _worker(_config(_group(_spec(2))), {_name(0): _cache(logical)})
+    main_stream = torch.cuda.Stream()
+    copy_stream = torch.cuda.Stream()
+    torch.cuda.set_stream(main_stream)
+    try:
+        torch.cuda._sleep(200_000_000)
+        worker.bind(
+            KVChecksumScheduled(
+                reqs_to_send={"send": BLOCKS}, reqs_to_recv={"recv": BLOCKS}
+            )
+        )
+        load_pending = worker.checksum_loads(_results("recv"))
+        assert load_pending is not None
+        load_copy = KVChecksumCopy(load_pending, main_stream, copy_stream)
+        held = KVConnectorOutput(
+            finished_recving={"recv"}, kv_checksums=[load_copy.record]
+        )
+
+        def take_results(output: ModelRunnerOutput) -> None:
+            assert output.kv_connector_output is not None
+            _merge_transfer_results(output.kv_connector_output, held)
+            load_copy.copy_event.synchronize()
+
+        num_sampled = torch.ones(1, dtype=torch.int32, device="cuda")
+        sampled_output = AsyncOutput(
+            ModelRunnerOutput(req_ids=["send"]),
+            SamplerOutput(
+                sampled_token_ids=torch.full((1, 1), 7, device="cuda"),
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled,
+                num_rejected=torch.zeros_like(num_sampled),
+            ),
+            num_sampled,
+            main_stream=main_stream,
+            copy_stream=copy_stream,
+            check_ep_fault=False,
+            pending_aux_output=None,
+            take_kv_transfer_results=take_results,
+        )
+        send_pending = worker.checksum_sends()
+        assert send_pending is not None
+        send_copy = KVChecksumCopy(send_pending, main_stream, copy_stream)
+        sampled_output.model_runner_output.kv_connector_output = KVConnectorOutput(
+            kv_checksums=[send_copy.record]
+        )
+        async_output = AsyncKVChecksumOutput(sampled_output, send_copy)
+    finally:
+        torch.cuda.set_stream(torch.cuda.default_stream())
+
+    outputs = []
+    reader = threading.Thread(target=lambda: outputs.append(async_output.get_output()))
+    reader.start()
+    reader.join()
+    kv_output = outputs[0].kv_connector_output
+    assert kv_output is not None and kv_output.kv_checksums is not None
+    assert kv_output.finished_recving == {"recv"}
+    assert len(kv_output.kv_checksums) == 2
+    expected = _reference({0: logical})
+    np.testing.assert_array_equal(
+        kv_output.kv_checksums[0].checksums["send"][0].values[:, 0], expected
+    )
+    np.testing.assert_array_equal(
+        kv_output.kv_checksums[1].checksums["recv"][0].values[:, 0], expected
+    )
