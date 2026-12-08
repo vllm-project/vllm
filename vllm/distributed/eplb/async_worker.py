@@ -7,6 +7,7 @@ import time
 from typing import TYPE_CHECKING
 
 import torch
+from torch.distributed import ProcessGroup
 
 from vllm.distributed.parallel_state import get_eplb_group
 from vllm.logger import init_logger
@@ -93,14 +94,18 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while not state.async_worker_stop.is_set():
-        reset_epoch = None
+        # Preserve the rearrangement epoch even if the device wait raises.
+        context = state.rearrange_event.wait_for_record(timeout=0.1)
+        if context is None:
+            continue
+        reset_epoch, eplb_cpu_group = context
         try:
-            if not state.rearrange_event.wait(stream=stream, timeout=0.1):
-                continue
+            state.rearrange_event.wait(stream=stream)
             if state.async_worker_stop.is_set():
                 return
-            reset_epoch = state.ft_reset_epoch
-            _transfer_cycle(state, stream, is_profile)
+            if eplb_cpu_group is None:
+                eplb_cpu_group = get_eplb_group().cpu_group
+            _transfer_cycle(state, stream, is_profile, reset_epoch, eplb_cpu_group)
         except Exception as exc:
             if state.async_worker_stop.is_set():
                 return
@@ -110,8 +115,6 @@ def transfer_run_periodically(
                 raise
             # Check the epoch after the store: an FT recovery at any point
             # since the cycle started then leaves no stale error in place.
-            if reset_epoch is None:
-                reset_epoch = state.ft_reset_epoch
             state.async_worker_recoverable_error = (exc, reset_epoch)
             if state.ft_reset_epoch != reset_epoch:
                 state.async_worker_recoverable_error = None
@@ -126,14 +129,11 @@ def _transfer_cycle(
     state: "EplbState",
     stream: torch.Stream,
     is_profile: bool,
+    reset_epoch: int,
+    eplb_cpu_group: ProcessGroup,
 ) -> None:
     """Run one rebalance pass over all model states and layers."""
-    # Snapshot the FT reset epoch. A change in this value means a fault
-    # recovery happened, and the in-flight rebalance must be abandoned.
-    reset_epoch = state.ft_reset_epoch
-
     eplb_group = get_eplb_group().device_group
-    eplb_cpu_group = get_eplb_group().cpu_group
     ep_rank = eplb_group.rank()
 
     assert state.is_async
@@ -188,6 +188,8 @@ def _transfer_cycle(
         # We sync the rebalanced flag across ranks before each iteration so
         # all ranks make a coordinated decision to continue or stop.
         while layer_idx < num_layers:
+            # Preserve the rearrangement epoch and group so stale work joins
+            # cancellation on its old group only while that group is current.
             if (
                 state.ft_reset_epoch != reset_epoch
                 and eplb_cpu_group is not get_eplb_group().cpu_group
@@ -268,7 +270,7 @@ def _transfer_cycle(
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
-                consumed_event = CpuGpuEvent()
+                consumed_event: CpuGpuEvent[None] = CpuGpuEvent()
                 model_state.pending_result = AsyncEplbLayerResult(
                     layer_idx=layer_idx,
                     new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],

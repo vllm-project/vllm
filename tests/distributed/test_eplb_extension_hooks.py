@@ -418,7 +418,9 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
 
         def transfer():
             try:
-                _transfer_cycle(state, None, False)
+                _transfer_cycle(
+                    state, None, False, state.ft_reset_epoch, get_eplb_group().cpu_group
+                )
             except Exception as error:
                 errors.append(error)
             finally:
@@ -531,7 +533,9 @@ def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
         if in_flight:
             model.rebalanced = True
             model.eplb_stats = EplbStats(torch.tensor([[9, 1, 2, 1]]), 4, 1, 1, 1)
-            state.rearrange_event.record()
+            state.rearrange_event.record(
+                context=(state.ft_reset_epoch, get_eplb_group().cpu_group)
+            )
             deadline = time.monotonic() + 10
             while model.pending_result is None:
                 assert time.monotonic() < deadline
@@ -582,7 +586,9 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
         monkeypatch.setattr(get_eplb_group(), "cpu_group", object())
 
     draft.communicator.execute = reset_mid_transfer
-    _transfer_cycle(state, None, False)
+    _transfer_cycle(
+        state, None, False, state.ft_reset_epoch, get_eplb_group().cpu_group
+    )
     assert calls == [8]
     assert draft.pending_result is None
     assert target.pending_result is None
@@ -693,6 +699,61 @@ def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycl
 
     _complete_rearrangement(state, model_state)
     assert state.async_worker_recoverable_error is None
+
+
+@pytest.mark.parametrize("wait_fails", [False, True], ids=["queued", "wait-fails"])
+def test_async_eplb_keeps_original_rearrangement_epoch(
+    cpu_group, monkeypatch, caplog, wait_fails
+):
+    """A reset invalidates a queued signal and suppresses its late wait error."""
+    waiting, release = threading.Event(), threading.Event()
+    planned = threading.Event()
+
+    class DeviceEvent:
+        def record(self, stream=None):
+            pass
+
+        def wait(self, stream=None):
+            if wait_fails and not waiting.is_set():
+                waiting.set()
+                assert release.wait(10)
+                raise RuntimeError("injected device wait failure")
+
+    class Policy(DefaultEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            planned.set()
+            return old_global_expert_indices.flip(-1)
+
+    monkeypatch.setattr(torch, "Event", DeviceEvent)
+    state = _State(Policy())
+    state.parallel_config.enable_fault_tolerance = True
+    state.is_async = True
+    model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
+    state.model_states["test"] = model
+    state.expert_load_window_size = len(model.expert_load_window)
+    state.expert_rearrangement_step_interval = 1
+    worker = threading.Thread(target=transfer_run_periodically, args=(state, None))
+    try:
+        state.step()
+        if wait_fails:
+            worker.start()
+            assert waiting.wait(10)
+        reset_eplb_async_state(state)
+        if wait_fails:
+            release.set()
+            expected_log = "continuing under fault tolerance"
+        else:
+            worker.start()
+            expected_log = "coordinated stop"
+        _wait_for(lambda: expected_log in caplog.text)
+        assert not planned.is_set()
+        _complete_rearrangement(state, model)
+    finally:
+        release.set()
+        state.async_worker_stop.set()
+        if worker.ident is not None:
+            worker.join(timeout=10)
+            assert not worker.is_alive()
 
 
 @pytest.mark.parametrize("ft_async_eplb", [True], indirect=True, ids=["policy_fails"])

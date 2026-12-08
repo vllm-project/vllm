@@ -5,6 +5,7 @@
 import contextlib
 import os
 import threading
+from typing import Generic, TypeVar
 
 import torch
 
@@ -30,7 +31,10 @@ def device_stream(stream: torch.Stream | None):
         torch.accelerator.set_stream(prev)
 
 
-class CpuGpuEvent:
+_T = TypeVar("_T")
+
+
+class CpuGpuEvent(Generic[_T]):
     """Combines a CUDA event with a CPU threading event to enforce record->wait
     ordering across two threads.
 
@@ -49,6 +53,13 @@ class CpuGpuEvent:
     def __init__(self):
         self._event = torch.Event()
         self._recorded = threading.Event()
+        self._record_context: _T | None = None
+
+    def wait_for_record(self, timeout: float) -> _T | None:
+        """Read the context of a recorded signal before waiting on the device."""
+        if not self._recorded.wait(timeout):
+            return None
+        return self._record_context
 
     def wait(
         self, stream: torch.Stream | None = None, timeout: float | None = None
@@ -67,10 +78,11 @@ class CpuGpuEvent:
         finally:
             # Clear even if the CUDA wait raises, so a faulted cycle does
             # not leave the event armed for the next iteration.
+            self._record_context = None
             self._recorded.clear()
         return True
 
-    def record(self, stream: torch.Stream | None = None):
+    def record(self, stream: torch.Stream | None = None, *, context: _T | None = None):
         """Unblocks the waiting thread after calling event.record().
 
         Should only be called by the main thread.
@@ -82,6 +94,7 @@ class CpuGpuEvent:
             )
         self._event = torch.Event()
         self._event.record(stream)
+        self._record_context = context
         self._recorded.set()
 
 

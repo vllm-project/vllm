@@ -311,7 +311,7 @@ class _EplbTestGroup:
 
 
 class _EplbTestEvent:
-    def record(self, stream: torch.Stream | None = None) -> None:
+    def record(self, stream: torch.Stream | None = None, *, context=None) -> None:
         pass
 
 
