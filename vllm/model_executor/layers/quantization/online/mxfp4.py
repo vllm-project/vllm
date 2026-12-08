@@ -179,8 +179,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # The oracle may fall back to a backend computing another activation
-        # format (EMULATION computes MXFP4): reject an override it cannot honour.
+        # Validate against the oracle's selection tier; EMULATION computes MXFP4.
         backend_key = (
             kMxfp4Dynamic
             if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
@@ -262,6 +261,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_weight_scale=w2_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
+                activation=self.moe.activation,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
             )
         )

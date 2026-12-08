@@ -63,16 +63,17 @@ steps:
   key: shardq-metadata-b200
   automatic_shard: true
   device: b200-k8s
-  num_gpus: 2
+  num_devices: 2
   timeout_in_minutes: 10
   source_file_dependencies:
     - vllm/config/attention.py
     - vllm/model_executor/layers/attention/
     - vllm/v1/attention/
+    - vllm/v1/hisparse/
     - tests/v1/attention/test_shardq.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects_mqa_after_shardq_split
+    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200
