@@ -11,8 +11,9 @@ from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams, TokenizeParams
+from vllm.renderers import BaseRenderer, ChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
@@ -54,10 +55,6 @@ class PoolingIOProcessor:
 
     name: str
 
-    st_add_special_tokens: bool = False
-    """Whether chat requests that use the model's chat template add the
-    tokenizer's special tokens by default, as Sentence Transformers does."""
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -91,7 +88,7 @@ class PoolingIOProcessor:
             chat_params = self._resolve_chat_params(request.build_chat_params())
             num_requests = 1
             chat_tok_params = request.build_tok_params(
-                self.model_config, self._default_chat_tok_params(chat_params)
+                self.model_config, self.renderer.default_chat_tok_params
             )
 
             params_seq = self._params_to_seq(ctx.pooling_params, num_requests)
@@ -323,9 +320,11 @@ class PoolingIOProcessor:
         chat_params = renderer.resolve_chat_params(
             chat_params,
             template_config=(
-                self._resolve_template_config()
-                if _uses_model_chat_template(chat_params)
-                else config
+                config
+                if has_request_chat_template(
+                    chat_params.chat_template, requested_kwargs
+                )
+                else self._resolve_template_config()
             ),
             template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
         )
@@ -341,15 +340,6 @@ class PoolingIOProcessor:
             )
         return chat_params.with_defaults(
             {"add_generation_prompt": False, "continue_final_message": False}
-        )
-
-    def _default_chat_tok_params(self, chat_params: ChatParams) -> TokenizeParams:
-        # Chat templates usually add the special tokens themselves.
-        return replace(
-            self.renderer.default_chat_tok_params,
-            add_special_tokens=(
-                self.st_add_special_tokens and _uses_model_chat_template(chat_params)
-            ),
         )
 
     @staticmethod
@@ -416,10 +406,3 @@ class PoolingIOProcessor:
             return priority
 
         return [0] * num_requests
-
-
-def _uses_model_chat_template(chat_params: ChatParams) -> bool:
-    return (
-        chat_params.chat_template is None
-        and chat_params.chat_template_kwargs.get("chat_template") is None
-    )

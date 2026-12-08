@@ -371,7 +371,7 @@ def llava_llm():
         VllmConfig(model_config=model_config),
         cached_tokenizer_from_config(model_config),
     )
-    assert renderer.default_chat_tok_params.add_special_tokens is True
+    assert renderer.default_cmpl_tok_params.add_special_tokens is True
 
     llm = _make_mock_llm()
     # `_preprocess_cmpl` parses prompts against the real model config.

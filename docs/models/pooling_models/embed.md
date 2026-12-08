@@ -259,7 +259,7 @@ Sentence Transformers (v5.4+) renders the message inputs of an embedding model w
 "processing_kwargs": {"chat_template": {"add_generation_prompt": true}}
 ```
 
-For a multimodal model, Sentence Transformers then tokenizes the prompt with the model's processor, which adds the tokenizer's special tokens unless the processor turns them off or the prompt already starts with BOS. Chat requests that leave `add_special_tokens` unset do the same, so `Qwen/Qwen3-VL-Embedding-2B` gets the `<|endoftext|>` token that it pools.
+For a multimodal model, Sentence Transformers then tokenizes the prompt with the model's processor, which adds the tokenizer's special tokens unless the processor turns them off. Chat requests to such a model that leave `add_special_tokens` unset do the same with any chat template, so `Qwen/Qwen3-VL-Embedding-2B` gets the `<|endoftext|>` token that it pools. If your own chat template already adds these tokens, set `add_special_tokens` to `false`.
 
 #### Examples
 

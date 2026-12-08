@@ -23,7 +23,6 @@ from vllm.renderers.chat_utils import (
     CustomChatCompletionMessageParam,
     ImageURL,
 )
-from vllm.renderers.hf import HfRenderer, safe_apply_chat_template
 from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
 )
@@ -93,7 +92,7 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 list(self.task_instructions.keys()),
             )
 
-        self.st_add_special_tokens = self._probe_st_add_special_tokens()
+        self._resolve_embed_template_config()
 
     def get_request_factory_online(
         self, ctx: PoolingServeContext
@@ -340,10 +339,10 @@ class EmbedIOProcessor(PoolingIOProcessor):
             all_messages = [request.messages]
         num_requests = len(all_messages)
 
-        chat_params = self._resolve_chat_params(request.build_chat_params())
         chat_tok_params = request.build_tok_params(
-            self.model_config, self._default_chat_tok_params(chat_params)
+            self.model_config, self.renderer.default_chat_tok_params
         )
+        chat_params = self._resolve_chat_params(request.build_chat_params())
 
         params_seq = self._params_to_seq(ctx.pooling_params, num_requests)
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
@@ -403,30 +402,6 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 str(saved_kwargs),
             )
         return ChatTemplateConfig(default_chat_template_kwargs=saved_kwargs)
-
-    def _probe_st_add_special_tokens(self) -> bool:
-        """Sentence Transformers tokenizes the message inputs of a multimodal
-        model with its processor, which keeps its default for the tokenizer's
-        special tokens unless the rendered prompt already starts with BOS."""
-        renderer = self.renderer
-        if (
-            self.chat_template_config.chat_template is not None
-            or (checkpoint := self.load_sentence_transformers_config) is None
-            or not self.model_config.is_multimodal_model
-            or not isinstance(renderer, HfRenderer)
-            or (tokenizer := renderer.tokenizer) is None
-            or not renderer.default_chat_tok_params.add_special_tokens
-        ):
-            return False
-        prompt = safe_apply_chat_template(
-            self.model_config,
-            tokenizer,
-            [{"role": "user", "content": [{"type": "text", "text": "x"}]}],
-            tokenize=False,
-            **(checkpoint.default_chat_template_kwargs or {}),
-        )
-        bos_token = tokenizer.bos_token
-        return bos_token is None or not prompt.startswith(bos_token)
 
     #################################################################
     # Cohere Request Preprocessing & Postprocessing

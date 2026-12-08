@@ -583,18 +583,19 @@ class BaseRenderer(ABC, Generic[_T]):
 
     @cached_property
     def default_chat_tok_params(self) -> TokenizeParams:
-        mm_processor = self.mm_processor
-        if mm_processor is not None:
-            return mm_processor.info.default_tok_params
-
         model_config = self.model_config
         encoder_config = model_config.encoder_config or {}
+        tok_params = self.default_cmpl_tok_params
 
-        return TokenizeParams(
-            max_total_tokens=model_config.max_model_len,
-            do_lower_case=encoder_config.get("do_lower_case", False),
-            add_special_tokens=False,
-        )
+        # Chat templates usually add the special tokens themselves. Sentence
+        # Transformers tokenizes the message inputs of a multimodal model with
+        # its processor, which keeps its default.
+        if model_config.is_multimodal_model and "message" in (
+            encoder_config.get("modality_config") or {}
+        ):
+            return tok_params
+
+        return replace(tok_params, add_special_tokens=False)
 
     def resolve_chat_params(
         self,

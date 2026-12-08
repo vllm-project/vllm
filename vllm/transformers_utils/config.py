@@ -1276,7 +1276,7 @@ def get_sentence_transformer_tokenizer_config(
 
     logger.info("Found sentence-transformers tokenize configuration.")
 
-    if "max_seq_length" in encoder_dict:
+    if "max_seq_length" in encoder_dict or "modality_config" in encoder_dict:
         return encoder_dict
     return None
 

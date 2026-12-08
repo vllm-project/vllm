@@ -152,8 +152,9 @@ def test_request_options(server, options, num_tokens):
 
 
 def test_other_requests_keep_their_prompt(server, processor):
-    """A request's own chat template drops the checkpoint's settings, and plain
-    text keeps the completion path."""
+    """A request's own chat template drops the checkpoint's chat template
+    settings, and plain text keeps the completion path."""
     body = {"messages": MESSAGES, "chat_template": processor.chat_template}
-    assert _embed(server, "v1/embeddings", body)[1] == 28
+    # No generation prompt, but still `<|endoftext|>`.
+    assert _embed(server, "v1/embeddings", body)[1] == 29
     assert _embed(server, "v1/embeddings", {"input": TEXT})[1] == 13

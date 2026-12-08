@@ -300,9 +300,9 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
             "special tokens so this should be set to false. "
             "If unset (`None`), the per-path default is used: `False` for the "
             "chat path, and the model/tokenizer default for the completion path. "
-            "On the chat path with the model's own chat template, a multimodal "
-            "model whose Sentence Transformers config declares message inputs "
-            "follows Sentence Transformers instead."
+            "On the chat path, a multimodal model whose Sentence Transformers "
+            "config declares message inputs follows Sentence Transformers "
+            "instead."
         ),
     )
     chat_template: str | None = Field(
