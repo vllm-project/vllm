@@ -26,7 +26,7 @@ from vllm.models.muse_spark.common.layers import (
     norm_then_gated_residual,
 )
 
-from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
+from ..muse_moe_runner import MuseSparkMXFP4Method
 from .peer import PeerBuffer
 
 logger = init_logger(__name__)
@@ -361,7 +361,7 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
         check_bf16(i, "unpooler", moe.unpooler.weight, (h, p))
         experts = _routed_experts(layer)
         if experts is None or not isinstance(
-            getattr(experts, "quant_method", None), MuseSparkQuarkOCPMXFusedMoE
+            getattr(experts, "quant_method", None), MuseSparkMXFP4Method
         ):
             bad(f"layer {i}: experts not MXFP4 W4A4")
             continue

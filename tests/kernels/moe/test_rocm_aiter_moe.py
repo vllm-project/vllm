@@ -885,7 +885,6 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     )
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterMxfp4Experts,
-        AiterMxfp4Mxfp8Experts,
     )
     from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
@@ -906,8 +905,12 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         w1_bias=bias1,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
-    experts_cls = AiterMxfp4Mxfp8Experts if use_mxfp8 else AiterMxfp4Experts
-    experts = experts_cls(moe_config, quant_config)
+    if use_mxfp8:
+        # One experts class serves every `AITER_MXFP4_*` backend: the activation
+        # dtype comes from the quant config, which `make_mxfp4_moe_quant_config`
+        # stamps from the layer's request.
+        quant_config.aiter_activation_dtype = kMxfp8Dynamic.dtype
+    experts = AiterMxfp4Experts(moe_config, quant_config)
     workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(

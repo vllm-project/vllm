@@ -67,7 +67,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
-    _backend_activation_key,
+    _runs_activation,
 )
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -225,9 +225,12 @@ else:
         return False
 
 
+# The interleaved AITER kernels have no BF16 activation config for this tiny MoE.
+_ROCM_BF16_ACTIVATION_MOE_KWARGS = (
+    {"moe_backend": "aiter_triton_mxfp4_bf16"} if current_platform.is_rocm() else {}
+)
+
 DEVICE = current_platform.device_type
-
-
 GRANITE_MODEL_NAME = "ibm-granite/granite-3.0-1b-a400m-base"
 PARTIALLY_PREQUANTIZED_MODEL_NAME = (
     "nm-testing/tinysmokeqwen3moe-W4A16-first-only-CTstable"
@@ -362,12 +365,7 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
     if layer_kind == "linear":
         assert method.kernel.config.activation_quant_key == activation_quant_key
     elif activation_quant_key != kMxfp4Dynamic:  # The default may run BF16.
-        computed_key = (
-            kMxfp4Dynamic
-            if method.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(method.mxfp4_backend)
-        )
-        assert computed_key == activation_quant_key
+        assert _runs_activation(method.mxfp4_backend, activation_quant_key, method.moe)
 
 
 def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
@@ -934,24 +932,52 @@ def test_online_ignore_keeps_checkpoint_quantization_linear(
     assert isinstance(layer.quant_method, ModelOptLinearMethod)
 
 
+@pytest.mark.parametrize(
+    "moe, expected_activation",
+    [
+        pytest.param("mxfp4", kMxfp4Dynamic, id="quark-int8-w4a4"),
+        pytest.param(
+            {"weight": "mxfp4", "activation": "mxfp8"},
+            kMxfp8Dynamic,
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm only"
+            ),
+            id="block-fp8-w4a8",
+        ),
+        pytest.param(
+            {"weight": "mxfp4", "activation": None},
+            None,
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm only"
+            ),
+            id="block-fp8-w4a16",
+        ),
+    ],
+)
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_quantization_configures_prequantized_moe(
-    default_vllm_config,
+    default_vllm_config, monkeypatch, moe, expected_activation
 ) -> None:
     """Configure the checkpoint method as the online MoE's weight source."""
     default_vllm_config.model_config = ModelConfig()
     prefix = "model.layers.0.mlp.experts"
-    quant_config = _fully_quantized_quark_config()
-    quant_config.online_quantization_config = OnlineQuantizationConfig(
-        quant_config_args(linear="mxfp4", moe="mxfp4")
-    )
+    if isinstance(moe, dict):
+        _enable_aiter_mxfp4_moe(monkeypatch)
+        quant_config = Fp8Config(weight_block_size=[128, 128])
+        online_args = quant_config_args(moe=moe)
+        hidden_size = intermediate_size = 256
+    else:
+        quant_config = _fully_quantized_quark_config()
+        online_args = quant_config_args(linear="mxfp4", moe=moe)
+        hidden_size, intermediate_size = 32, 64
+    quant_config.online_quantization_config = OnlineQuantizationConfig(online_args)
 
     layer = FusedMoEFactory(
         num_experts=4,
         top_k=2,
-        hidden_size=32,
-        intermediate_size=64,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
         params_dtype=torch.bfloat16,
         quant_config=quant_config,
         prefix=prefix,
@@ -964,6 +990,16 @@ def test_online_quantization_configures_prequantized_moe(
     assert all(
         p.is_meta for p in layer._quant_method.requantization_source_parameters.values()
     )
+    assert layer._quant_method.activation_quant_key == expected_activation
+    if isinstance(moe, dict):
+        assert isinstance(layer._quant_method.requantization_source, Fp8MoEMethod)
+        # The selected backend must run the requested activation: the fixed-MXFP8
+        # one for `mxfp8`, any backend computing BF16 for `null`.
+        assert _runs_activation(
+            layer._quant_method.mxfp4_backend,
+            expected_activation,
+            layer._quant_method.moe,
+        )
 
 
 def _pack_e2m1(values: torch.Tensor) -> torch.Tensor:
@@ -2292,13 +2328,7 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             {"moe": {"weight": "mxfp4", "activation": None}},
             Mxfp4OnlineLinearMethod,
             Mxfp4OnlineMoEMethod,
-            # AITER_MXFP4_BF16 experts compute with MXFP8 activations and reject
-            # a BF16 request; the Triton W4A16 kernel computes in BF16.
-            (
-                {"moe_backend": "aiter_triton_mxfp4_bf16"}
-                if current_platform.is_rocm()
-                else {}
-            ),
+            _ROCM_BF16_ACTIVATION_MOE_KWARGS,
             id="mxfp4_null_activation_override",
         ),
         pytest.param(
@@ -2314,7 +2344,7 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             },
             UnquantizedLinearMethod,
             Mxfp4OnlineMoEMethod,
-            {},
+            _ROCM_BF16_ACTIVATION_MOE_KWARGS,
             id="targets_activation_override",
         ),
         pytest.param(
@@ -3796,6 +3826,64 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
     )
 
 
+# TODO: Remove in v0.36.0
+@pytest.mark.parametrize(
+    "act, expected",
+    [
+        pytest.param(
+            None, {"weight": "mxfp4", "activation": "mxfp8"}, id="default-a8w4"
+        ),
+        pytest.param("a8w4", {"weight": "mxfp4", "activation": "mxfp8"}, id="a8w4"),
+        pytest.param("a16w4", {"weight": "mxfp4", "activation": None}, id="a16w4"),
+        pytest.param("a4w4", "mxfp4", id="a4w4"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_deprecated_fp8_moe_requant_env_redirects_to_quantization_config(
+    act, expected, monkeypatch
+) -> None:
+    from vllm.model_executor.layers.quantization.online.legacy_env import (
+        fp8_moe_requant_args,
+    )
+
+    monkeypatch.delenv("VLLM_FP8_MOE_REQUANT", raising=False)
+    monkeypatch.delenv("VLLM_FP8_MOE_REQUANT_ACT", raising=False)
+    # The activation alone has no effect, as before.
+    if act is not None:
+        monkeypatch.setenv("VLLM_FP8_MOE_REQUANT_ACT", act)
+    assert fp8_moe_requant_args() is None
+
+    monkeypatch.setenv("VLLM_FP8_MOE_REQUANT", "mxfp4")
+    assert fp8_moe_requant_args() == quant_config_args(moe=expected)
+
+
+# TODO: Remove in v0.36.0
+@pytest.mark.skip_global_cleanup
+def test_deprecated_fp8_moe_requant_env_warns_and_applies_to_block_fp8_on_rocm(
+    caplog, monkeypatch
+) -> None:
+    from vllm.logger import _print_warning_once
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.model_loader import weight_utils
+
+    # The warning is logged once per process, across tests.
+    _print_warning_once.cache_clear()
+    monkeypatch.setenv("VLLM_FP8_MOE_REQUANT", "mxfp4")
+    monkeypatch.setenv("VLLM_FP8_MOE_REQUANT_ACT", "a4w4")
+    monkeypatch.setattr(weight_utils.current_platform, "is_rocm", lambda: True)
+    block = Fp8Config(weight_block_size=[128, 128])
+    assert weight_utils._deprecated_env_online_args(block) == quant_config_args(
+        moe="mxfp4"
+    )
+    assert "will be removed in vLLM v0.36.0" in caplog.text
+    assert '--quantization-config \'{"moe":"mxfp4"}\'' in caplog.text
+
+    # Only block-FP8 checkpoints on ROCm were affected by the env vars.
+    assert weight_utils._deprecated_env_online_args(Fp8Config()) is None
+    monkeypatch.setattr(weight_utils.current_platform, "is_rocm", lambda: False)
+    assert weight_utils._deprecated_env_online_args(block) is None
+
+
 # int4_per_group_32 MoE is ROCm-only: AITER's a16wi4 kernels on gfx942, Triton
 # (or int4 emulation for SiTU) otherwise.
 _AITER_GFX942 = on_gfx942() and IS_AITER_FOUND
@@ -4188,30 +4276,17 @@ def test_online_int4_moe_matches_reference(
 
 
 @pytest.mark.skipif(
-    not current_platform.is_rocm(), reason="int4_per_group_32 MoE is ROCm-only."
+    not current_platform.is_rocm(), reason="Legacy FP8 MoE requantization is ROCm-only."
 )
 @pytest.mark.skip_global_cleanup
-@override_parallel_groups(SingleRankGroup())
 def test_fp8_moe_requant_env_conflicts_with_online_int4(
-    tmp_path, monkeypatch, default_vllm_config, set_aiter_moe
+    tmp_path, monkeypatch, default_vllm_config
 ) -> None:
-    set_aiter_moe(True)
     monkeypatch.setenv("VLLM_FP8_MOE_REQUANT", "mxfp4")
-    quant_config = _int4_moe_quant_config(tmp_path, default_vllm_config, "fp8")
-    with (
-        pytest.raises(ValueError, match="conflicts"),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device(DEVICE),
+    with pytest.raises(
+        ValueError, match="VLLM_FP8_MOE_REQUANT .* cannot be used together"
     ):
-        FusedMoEFactory(
-            num_experts=8,
-            top_k=2,
-            hidden_size=256,
-            intermediate_size=256,
-            params_dtype=torch.bfloat16,
-            quant_config=quant_config,
-            prefix="model.layers.0.mlp.experts",
-        )
+        _int4_moe_quant_config(tmp_path, default_vllm_config, "fp8")
 
 
 @pytest.mark.parametrize("scheme", ["per_tensor", "per_channel", "nvfp4"])

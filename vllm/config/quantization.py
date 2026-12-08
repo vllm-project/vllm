@@ -438,17 +438,23 @@ def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
         _layer_target_spec.reset(token)
 
 
-def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, bool]:
-    """The user's activation override for the layer being built, and whether it
-    was set (explicit `null` included): the layer's `targets` spec if any, else
-    `quantization_config.<kind>` in `config` (a `VllmConfig` or None; `kind` is
-    `linear` or `moe`)."""
+def user_quant_spec(kind: str, config: Any) -> QuantSpec | None:
+    """The user's spec for the layer being built: the layer's `targets` spec if
+    any, else `quantization_config.<kind>` in `config` (a `VllmConfig` or None;
+    `kind` is `linear` or `moe`)."""
     spec = _layer_target_spec.get()
     if spec is None:
         model_config = config.model_config if config else None
-        args = model_config.quantization_config if model_config else None
+        args = getattr(model_config, "quantization_config", None)
         is_args = isinstance(args, QuantizationConfigArgs)
         spec = getattr(args, kind) if is_args else None
+    return spec
+
+
+def user_activation_override(kind: str, config: Any) -> tuple[QuantKey | None, bool]:
+    """The user's activation override for the layer being built, and whether it
+    was set (explicit `null` included), from `user_quant_spec`."""
+    spec = user_quant_spec(kind, config)
     if spec is None:
         return None, False
     return spec.activation, "activation" in spec.fields_set

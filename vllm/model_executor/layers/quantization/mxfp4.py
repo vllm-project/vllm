@@ -19,6 +19,9 @@ from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import (
     mxfp4_w4a16_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    aiter_mxfp4_q_dtype_a,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     FLASHINFER_MOE_EP_MXFP4_BACKENDS,
@@ -164,6 +167,9 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.weight_dtype = "gpt_oss_mxfp4"
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
+        # AITER's activation dtype, resolved here where the layer's `targets`
+        # spec is in scope (`layer_target_spec_scope`).
+        self.aiter_activation_dtype = aiter_mxfp4_q_dtype_a(moe)
 
         self.max_capture_size = moe.max_capture_size
 
@@ -440,6 +446,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             swiglu_limit=7.0,
             layer=layer,
             moe_config=self.moe,
+            aiter_activation_dtype=self.aiter_activation_dtype,
         )
 
     def apply(
@@ -543,6 +550,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
         else:
             self.mxfp4_backend, self.experts_cls = self._select_backend()
+        # AITER's activation dtype, resolved here where the layer's `targets`
+        # spec is in scope (`layer_target_spec_scope`).
+        self.aiter_activation_dtype = aiter_mxfp4_q_dtype_a(moe)
 
         self.max_capture_size = moe.max_capture_size
 
@@ -914,6 +924,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer=layer,
             moe_config=self.moe,
             activation_key=self.activation_key,
+            aiter_activation_dtype=self.aiter_activation_dtype,
         )
 
     def apply(
