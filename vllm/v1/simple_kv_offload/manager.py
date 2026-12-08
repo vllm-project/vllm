@@ -87,19 +87,19 @@ class _LifecycleInterval:
 class _SimpleCPUBlockLifecycleTracker:
     """Tracks hashed CPU blocks for warm occupancy and lifetime metrics.
 
-    Plugs into ``BlockPool.metrics_collector`` so capacity eviction updates
+    Plugs into `BlockPool.metrics_collector` so capacity eviction updates
     residency state. Lifetime / idle / TTFD mirror OffloadingConnector CPU
     chunk lifecycle metrics. Prefix-cache resets clear state without emitting
     observations.
 
-    Not a ``KVCacheMetricsCollector`` subclass: that class samples ~1% of
-    blocks and drains ``KVCacheEvictionEvent``s for the GPU logger path.
+    Not a `KVCacheMetricsCollector` subclass: that class samples ~1% of
+    blocks and drains `KVCacheEvictionEvent`s for the GPU logger path.
     SimpleCPU needs every hashed eviction, different labels, and its own
     drain into connector stats.
 
-    ``ever_used`` / demand times are set only via ``mark_used`` at load
-    admission, not on every ``BlockPool.touch``. Lookup pins in
-    ``get_num_new_matched_tokens`` must not count as demand if the request
+    `ever_used` / demand times are set only via `mark_used` at load
+    admission, not on every `BlockPool.touch`. Lookup pins in
+    `get_num_new_matched_tokens` must not count as demand if the request
     never loads.
     """
 

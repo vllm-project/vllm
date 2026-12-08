@@ -1524,33 +1524,41 @@ def test_warm_occupancy_and_lifetime_metrics(monkeypatch) -> None:
     assert MetricName.BLOCK_LIFETIME not in values
     assert MetricName.BLOCK_EVICTIONS not in values
 
-    def _cpu_blocks_for(req: Request, n: int) -> list[KVCacheBlock]:
-        blocks = []
-        for bhash in req.block_hashes[:n]:
-            block = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
-                make_block_hash_with_group_id(bhash, 0)
-            )
-            assert block is not None
-            blocks.append(block)
-        return blocks
+    # Lookup pin alone (without load admission) must not record demand.
+    clock.now = 105.0
+    req_lookup = Request(
+        "lookup-only",
+        list(req_a.all_token_ids) + [999],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=req_a._block_hasher,
+    )
+    assert sched.get_num_new_matched_tokens(req_lookup, 0) == (2 * BLOCK_SIZE, True)
+    sched.request_finished(req_lookup, [])
+    stats = sched.get_stats()
+    assert MetricName.BLOCK_TIME_TO_FIRST_DEMAND not in stats.data["data"]
 
-    # Lookup touch alone must not set ever_used.
-    req_a_blocks = _cpu_blocks_for(req_a, 2)
-    sched.cpu_block_pool.touch(req_a_blocks)
-    sched.cpu_block_pool.free_blocks(reversed(req_a_blocks))
-    for block in req_a_blocks:
-        assert not sched._block_lifecycle._ready[block.block_id].ever_used
-
-    # Restore LRU so req_a is oldest: refresh req_b after the probe above.
-    req_b_blocks = _cpu_blocks_for(req_b, 2)
-    sched.cpu_block_pool.touch(req_b_blocks)
-    sched.cpu_block_pool.free_blocks(reversed(req_b_blocks))
-
-    # Load admission marks demand; req_a is LRU and will be evicted next.
+    # Real load admission records TTFD and marks req_a blocks ever_used.
     clock.now = 110.0
-    for block in req_a_blocks:
-        sched._block_lifecycle.mark_used(block.block_id)
+    req_load = Request(
+        "load-req-a",
+        list(req_a.all_token_ids) + [999],
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=req_a._block_hasher,
+    )
+    assert sched.get_num_new_matched_tokens(req_load, 0) == (2 * BLOCK_SIZE, True)
+    kv_load = _alloc_and_register(fix, req_load, 2)
+    sched.update_state_after_alloc(
+        req_load, kv_load, num_external_tokens=2 * BLOCK_SIZE
+    )
+    sched.build_connector_meta(make_scheduler_output({}))
+    sched.update_connector_output(
+        KVConnectorOutput(finished_recving={req_load.request_id})
+    )
+    sched.request_finished(req_load, [])
 
+    # Unused eviction path: req_b is now LRU (never loaded), so req_c evicts it.
     clock.now = 130.0
     req_c = make_request(num_blocks=2)
     kv_c = _alloc_and_register(fix, req_c, 2)
@@ -1568,12 +1576,12 @@ def test_warm_occupancy_and_lifetime_metrics(monkeypatch) -> None:
     assert values[MetricName.RESIDENT_BLOCKS][()] == 4
     assert values[MetricName.USABLE_BLOCKS][()] == 4
     assert values[MetricName.RESIDENT_PERC][()] == pytest.approx(1.0)
-    assert values[MetricName.BLOCK_LIFETIME][()] == [30.0, 30.0]
-    assert values[MetricName.BLOCK_IDLE_BEFORE_EVICT][()] == [20.0, 20.0]
     assert values[MetricName.BLOCK_TIME_TO_FIRST_DEMAND][()] == [10.0, 10.0]
-    assert values[MetricName.BLOCK_EVICTIONS] == {("true",): 2}
+    assert values[MetricName.BLOCK_LIFETIME][()] == [30.0, 30.0]
+    assert MetricName.BLOCK_IDLE_BEFORE_EVICT not in values
+    assert values[MetricName.BLOCK_EVICTIONS] == {("false",): 2}
 
-    # Unused eviction path: refill pressure without mark_used (evicts req_b).
+    # Used eviction path: req_d evicts req_a (admitted at t=110, evicted at t=160).
     clock.now = 160.0
     req_d = make_request(num_blocks=2)
     kv_d = _alloc_and_register(fix, req_d, 2)
@@ -1588,7 +1596,8 @@ def test_warm_occupancy_and_lifetime_metrics(monkeypatch) -> None:
     stats = sched.get_stats()
     values = stats.data["data"]
     assert values[MetricName.BLOCK_LIFETIME][()] == [60.0, 60.0]
-    assert values[MetricName.BLOCK_EVICTIONS] == {("false",): 2}
+    assert values[MetricName.BLOCK_IDLE_BEFORE_EVICT][()] == [50.0, 50.0]
+    assert values[MetricName.BLOCK_EVICTIONS] == {("true",): 2}
 
     # Prefix-cache reset clears residency without recording lifetimes.
     assert sched.reset()

@@ -85,6 +85,11 @@ Caveats to keep in mind when interpreting them:
   pins do not count. Prefix-cache resets clear residency without recording
   lifetime or eviction observations. There is no `retained_perc` analog
   (SimpleCPU has no retain-lease API).
+- The `cpu_cache_*` names are kept for parity with OffloadingConnector and
+  refer to the offload pool of whichever backend is configured. With the
+  default `kv_offload_backend="cpu"` they describe CPU memory; with
+  `kv_offload_backend="disk"` they count disk slots. Check the `backend`
+  label of `simple_kv_offload_info` to tell which.
 - Counters and gauges are quantized to engine steps. They are reported by the
   scheduler process and reflect engine-wide logical block counts, not values
   pooled from individual tensor-parallel workers.

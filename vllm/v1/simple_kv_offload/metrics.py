@@ -31,9 +31,7 @@ class MetricName:
     USABLE_BLOCKS = "vllm:simple_kv_offload_cpu_cache_usable_blocks"
     RESIDENT_PERC = "vllm:simple_kv_offload_cpu_cache_resident_perc"
     BLOCK_LIFETIME = "vllm:simple_kv_offload_block_lifetime_seconds"
-    BLOCK_IDLE_BEFORE_EVICT = (
-        "vllm:simple_kv_offload_block_idle_before_evict_seconds"
-    )
+    BLOCK_IDLE_BEFORE_EVICT = "vllm:simple_kv_offload_block_idle_before_evict_seconds"
     BLOCK_TIME_TO_FIRST_DEMAND = (
         "vllm:simple_kv_offload_block_time_to_first_demand_seconds"
     )

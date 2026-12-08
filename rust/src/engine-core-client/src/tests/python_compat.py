@@ -715,9 +715,7 @@ simple_cpu_offload_stats = {
         "vllm:simple_kv_offload_cpu_cache_resident_perc": {(): 1.0},
         "vllm:simple_kv_offload_block_lifetime_seconds": {(): [30.0, 30.0]},
         "vllm:simple_kv_offload_block_idle_before_evict_seconds": {(): [20.0]},
-        "vllm:simple_kv_offload_block_time_to_first_demand_seconds": {
-            (): [10.0, 10.0]
-        },
+        "vllm:simple_kv_offload_block_time_to_first_demand_seconds": {(): [10.0, 10.0]},
         "vllm:simple_kv_offload_block_evictions": {
             ("true",): 1,
             ("false",): 1,
