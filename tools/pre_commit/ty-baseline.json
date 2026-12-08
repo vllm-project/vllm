@@ -7891,14 +7891,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/models/param2moe.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/models/phi4mm.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
@@ -9480,14 +9472,6 @@
         "rule": "invalid-assignment",
         "startColumn": 4,
         "endColumn": 42,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/inkling2/nvidia/vision.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 70,
-        "endColumn": 78,
         "lineCount": 1
       }
     ],
@@ -14041,32 +14025,6 @@
         "startColumn": 8,
         "endColumn": 49,
         "lineCount": 11
-      }
-    ],
-    "vllm/v1/attention/backends/mla/flashmla.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 12,
-        "endColumn": 54,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 12,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 40,
-        "endColumn": 82,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 27,
-        "endColumn": 56,
-        "lineCount": 1
       }
     ],
     "vllm/v1/attention/backends/mla/flashmla_sparse.py": [
