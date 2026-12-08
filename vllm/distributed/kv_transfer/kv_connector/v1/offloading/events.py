@@ -295,11 +295,16 @@ class OffloadingEventsTracker:
         boundary_tokens: int,
         offload_key: OffloadKey,
     ) -> None:
-        """Backfill metadata for a partial recurrent tail lookup hit."""
+        """Snapshot metadata for a ready or write-pending partial-tail hit."""
+        if not self.self_describing_enabled:
+            return
         if not describes_group(group_config):
             return
-        if offload_key not in self._pending_event_metadata:
+        meta = self._pending_event_metadata.get(offload_key)
+        if meta is None:
             self._record_partial_tail(req, group_config, boundary_tokens, offload_key)
+        else:
+            meta.active_residencies |= _PRIMARY_RESIDENCY_BIT
 
     def _record_partial_tail(
         self,
