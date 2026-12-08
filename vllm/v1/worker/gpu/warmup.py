@@ -886,3 +886,4 @@ def _warmup_kernels(
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
     torch.accelerator.synchronize()
+    model_runner.dbg_dump_attn_checks()
