@@ -814,12 +814,10 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
-        # A running chunked prefill spends the whole step budget every step, so the
-        # waiting loop is skipped until it ends. Reserve min(uncached tokens, one
-        # share) per request the loop can admit, so cached-KV requests can be
-        # admitted mid-prefill. Nothing is reserved when the loop cannot admit
-        # (active-request cap reached, or queued requests are paused), nor for
-        # requests the loop would skip for its own reasons.
+        # A running chunked prefill otherwise spends the whole step budget before
+        # the waiting loop runs. Reserve the uncached tail (capped at one fair
+        # share) so admissible requests can join mid-prefill. Nothing is reserved
+        # at the active-request cap or for queued requests under PAUSED_NEW.
         reserved_budget = 0
         num_active_reqs = len(self.running) + self.num_waiting_for_streaming_input
         # Under PAUSED_NEW only KV-holding requests drain; queued ones stay put.
@@ -4098,7 +4096,7 @@ class Scheduler(SchedulerInterface):
     def _is_reservable_waiting_request(
         self, request: Request, running_loras: set[int]
     ) -> bool:
-        """Whether the waiting loop could consume a token reservation."""
+        """Whether the waiting loop should reserve budget for this request."""
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             if request.num_stale_output_tokens and not request.drop_stale_output:
                 return False

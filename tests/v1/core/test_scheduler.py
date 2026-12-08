@@ -2423,8 +2423,7 @@ def test_fair_share_counts_only_reservable_requests():
 
 
 def test_remote_kv_load_is_charged_at_least_one_token():
-    """An in-flight async KV load is still charged a share: that budget keeps
-    the waiting loop running so a load finished this step can be promoted."""
+    """A finished async KV load is promoted and charged its fair share."""
     scheduler = create_scheduler(
         max_num_batched_tokens=256, max_model_len=2048, use_kv_connector=True
     )
@@ -2440,6 +2439,71 @@ def test_remote_kv_load_is_charged_at_least_one_token():
     output = scheduler.schedule()
     # The load got 256 // 2 = 128 tokens, was promoted and scheduled for them.
     assert output.num_scheduled_tokens == {"prefill": 128, "loading": 128}
+
+
+def test_pending_remote_kv_load_with_no_tail_keeps_one_token_budget():
+    """A fully matched load still needs a scheduling pass to be observed done,
+    even when its uncached-tail charge is zero."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=256, max_model_len=2048, use_kv_connector=True
+    )
+    (prefill,) = create_requests(num_requests=1, num_tokens=2000, req_ids=["prefill"])
+    scheduler.add_request(prefill)
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 256}
+
+    (loading,) = create_requests(num_requests=1, num_tokens=600, req_ids=["loading"])
+    loading.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    loading.num_computed_tokens = loading.num_tokens
+    scheduler.add_request(loading)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"prefill": 255}
+    assert "loading" not in output.num_scheduled_tokens
+    assert loading.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_stale_remote_kv_request_reserves_nothing():
+    """The pending-load exception must not charge for a request blocked by
+    deliverable stale output after its KV load completes."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=256, max_model_len=2048, use_kv_connector=True
+    )
+    (prefill,) = create_requests(num_requests=1, num_tokens=2000, req_ids=["prefill"])
+    scheduler.add_request(prefill)
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 256}
+
+    (stale,) = create_requests(num_requests=1, num_tokens=600, req_ids=["stale"])
+    stale.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    stale.num_stale_output_tokens = 2
+    scheduler.add_request(stale)
+    scheduler.finished_recving_kv_req_ids.add(stale.request_id)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"prefill": 256}
+    assert "stale" not in output.num_scheduled_tokens
+    assert stale.num_computed_tokens == 0
+
+
+def test_async_kv_admission_queue_request_reserves_budget():
+    """Requests separated into async-KV admission queue still participate in
+    the ordinary waiting loop when a running slot and tokens are available."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=256,
+        max_model_len=2048,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        max_num_inflight_kv_loads=1,
+    )
+    (prefill,) = create_requests(num_requests=1, num_tokens=2000, req_ids=["prefill"])
+    scheduler.add_request(prefill)
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 256}
+
+    (queued,) = create_requests(num_requests=1, num_tokens=10, req_ids=["queued"])
+    queued.kv_transfer_params = {"do_remote_prefill": True}
+    scheduler.add_request(queued)
+    assert list(scheduler.async_kv_waiting) == [queued]
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"prefill": 246, "queued": 10}
 
 
 def test_update_from_output_routes_sampling_masks_by_request():
