@@ -49,8 +49,9 @@ class DecodeConfig:
     # the most requests a step has (spec verify: ``step_reasons`` caps its rows;
     # regular decode: unbounded, steps past MAX_ROWS run vLLM's decode)
     max_num_seqs: int = 1
-    # the widths a FULL decode graph is captured for (``served_widths``); None:
-    # every width is built
+    # the widths a FULL decode launch can run the kernels at (``served_widths``):
+    # the captured ones and those past the largest captured size (eager steps);
+    # None: every width is built
     served: tuple[int, ...] | None = None
 
     @property
@@ -61,8 +62,8 @@ class DecodeConfig:
         eager step never pads; a FULL replay pads whole requests the way vLLM's
         stock decode does. A regular-decode step wider than
         min(max_num_seqs, MAX_ROWS) is none of them and runs vLLM's decode. With
-        `served`, only the captured widths are built: the others would run only in
-        eager steps, which run vLLM's decode instead."""
+        `served`, only the widths a step can have are built: the others pad to a
+        wider captured graph, so no step runs at them."""
         rows = min(MAX_ROWS, self.max_num_seqs * self.q)
         widths = range(self.q, rows + 1, self.q)
         if self.served is None:
@@ -339,8 +340,14 @@ def piecewise_graphs_only(vllm_config) -> bool:
 
 
 def served_widths(vllm_config) -> tuple[int, ...] | None:
-    """The regular-decode widths (up to MAX_ROWS) a FULL decode graph is captured
-    for; None when decode is not captured as FULL graphs (every width is built)."""
+    """The regular-decode widths (up to MAX_ROWS) a step can run the kernels at.
+
+    None if decode isn't captured as FULL graphs: every width is built. Otherwise,
+    a step runs the kernels at:
+    - a captured size (it replays that graph, padded to it)
+    - a width past the largest captured size (too wide to pad, so it runs eagerly,
+      and eager steps run the kernels too)
+    Widths in between pad down to a captured size and are never run."""
     from vllm.config import CUDAGraphMode
 
     cc = vllm_config.compilation_config
@@ -350,7 +357,9 @@ def served_widths(vllm_config) -> tuple[int, ...] | None:
         return None
     if mode.decode_mode() != CUDAGraphMode.FULL:
         return None
-    return tuple(sorted({s for s in sizes if 1 <= s <= MAX_ROWS}))
+    captured = {s for s in sizes if 1 <= s <= MAX_ROWS}
+    eager = range(max(sizes, default=0) + 1, MAX_ROWS + 1)
+    return tuple(sorted(captured.union(eager)))
 
 
 def layer_kinds(config) -> dict[int, str]:

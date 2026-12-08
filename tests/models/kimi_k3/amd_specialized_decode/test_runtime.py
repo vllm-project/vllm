@@ -113,6 +113,7 @@ def _vllm_config(**over) -> SimpleNamespace:
         compilation_config=SimpleNamespace(
             mode=CompilationMode.VLLM_COMPILE,
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8, 16, 24, 32],
         ),
     )
     for path, v in over.items():
@@ -317,7 +318,56 @@ def test_regular_decode_config_is_accepted(on_mi355x, dcp, cache_dtype, m1):
             "cache_config.cache_dtype": cache_dtype,
         },
     )
-    assert specialized_decode_config(cfg) == DecodeConfig(q=1, m1=m1)
+    assert specialized_decode_config(cfg) == DecodeConfig(
+        q=1, m1=m1, served=(1, 2, 4, 8, 16)
+    )
+
+
+_ALL = tuple(range(1, 17))
+
+
+@pytest.mark.parametrize(
+    "mode, sizes, want",
+    [
+        # a step pads to a captured width, so only those are run
+        (CUDAGraphMode.FULL_AND_PIECEWISE, [1, 2, 4, 8, 16, 24, 32], (1, 2, 4, 8, 16)),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [4, 8, 64], (4, 8)),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, [*_ALL, 24], _ALL),
+        # a step wider than the largest captured size runs eagerly, kernels included
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4, 8], (1, 2, 4, 8, *range(9, 17))),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [4], tuple(range(4, 17))),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [], _ALL),
+        # not captured as FULL graphs: every width is built
+        (CUDAGraphMode.PIECEWISE, [1, 2, 4], _ALL),
+        (CUDAGraphMode.NONE, [1, 2, 4], _ALL),
+        (None, [1, 2, 4], _ALL),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, None, _ALL),
+    ],
+)
+def test_regular_decode_widths_follow_the_captured_graphs(on_mi355x, mode, sizes, want):
+    cfg = _vllm_config(
+        speculative_config=None,
+        **{
+            "scheduler_config.max_num_seqs": 128,
+            "compilation_config.cudagraph_mode": mode,
+            "compilation_config.decode_cudagraph_capture_request_sizes": sizes,
+        },
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    assert decode_config.widths == want
+
+
+def test_speculative_decode_builds_every_width(on_mi355x):
+    cfg = _vllm_config(
+        **{
+            "scheduler_config.max_num_seqs": 2,
+            "compilation_config.decode_cudagraph_capture_request_sizes": [8],
+        }
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    assert decode_config.widths == (8, 16)
 
 
 @pytest.mark.parametrize("dcp", [1, 8])
@@ -390,6 +440,13 @@ def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
             "torch.compile",
         ),
         ({"model_config.hf_text_config.hidden_size": 4096}, "model shapes"),
+        (
+            {
+                "speculative_config": None,
+                "compilation_config.decode_cudagraph_capture_request_sizes": [24, 32],
+            },
+            "plain decode without a FULL decode graph of <= 16 requests",
+        ),
     ],
 )
 def test_refusals(on_mi355x, over, reason):
