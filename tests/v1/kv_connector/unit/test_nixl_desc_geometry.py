@@ -3193,6 +3193,7 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
     d._recving_metadata["req"] = req
     d._read_blocks_for_req("req", req)
     _run_recorded_copies(d.nixl_wrapper)
+    assert d.get_finished()[1] == {"req"}
 
     wrong = []
     for name, group in d_group.items():

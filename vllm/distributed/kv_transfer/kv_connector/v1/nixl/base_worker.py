@@ -2409,9 +2409,9 @@ class NixlBaseConnectorWorker:
         zeroing blocks a connector loads."""
         for pair in pairs:
             layout, view = pair.local_layout, pair.local_blocks
-            if layout is None or view is None:
-                continue
             local = local_block_ids[pair.local_group]
+            if layout is None or view is None or not local:
+                continue
             start = _list_start(
                 len(local),
                 layout.block_tokens,
