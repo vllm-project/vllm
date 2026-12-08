@@ -17,7 +17,7 @@ from vllm.model_executor.model_loader.base_loader import (
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.utils import weights_already_processed
 
-from .lifecycle import finish_reload, start_reload
+from .lifecycle import check_reload_supported, finish_reload, start_reload
 from .types import WeightReloadValidator
 
 logger = init_logger(__name__)
@@ -68,6 +68,8 @@ def reload_weights(
     for module in model.modules():
         if isinstance(module, WeightReloadValidator):
             module.validate_weight_reload()
+    # Quant methods can refuse reload too; both formats check before writing.
+    check_reload_supported(model)
 
     # TODO(@kylesayrs): generalize to all runners and loaders
     if weights_iterator is not None:

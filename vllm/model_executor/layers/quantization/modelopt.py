@@ -82,6 +82,11 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.layers.quantization.modelopt_prq import (
+    PRQ_QUANT_ALGOS,
+    prq_quant_algo,
+    prq_recipe,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     trtllm_nvfp4_hidden_alignment,
 )
@@ -190,8 +195,9 @@ LINEAR_ALGOS: dict[str, tuple[str, str]] = {
 }
 
 # MIXED_PRECISION is not a linear algo; it selects a per-layer algo from the
-# table above.
-QUANT_ALGOS = [*LINEAR_ALGOS, "MIXED_PRECISION"]
+# table above. A top-level PRQ algo is a uniform recipe that the mixed config
+# applies to every linear and routed-experts layer it does not exclude.
+QUANT_ALGOS = [*LINEAR_ALGOS, "MIXED_PRECISION", *PRQ_QUANT_ALGOS]
 
 
 def algos_owned_by(config_name: str) -> tuple[str, ...]:
@@ -2072,6 +2078,11 @@ class ModelOptInt8PbWoMoEMethod(FusedMoEMethodBase):
         )
 
 
+# ModelOpt can name a MoE's routed projections on the MoE module itself
+# ("...moe.gate_proj") instead of on vLLM's "...moe.experts".
+_ROUTED_PROJECTIONS = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+
+
 class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
     """Config class for ModelOpt MIXED_PRECISION.
 
@@ -2091,10 +2102,28 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         nvfp4_config: ModelOptNvFp4Config,
         w4a16_nvfp4_config: ModelOptNvFp4Config,
         mxfp8_config: ModelOptMxFp8Config,
+        uniform_recipe: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(exclude_modules)
         self.kv_cache_quant_method = kv_cache_quant_method
+        # A top-level PRQ recipe: every linear and routed-experts layer that
+        # exclude_modules does not name uses it.
+        self.uniform_recipe = uniform_recipe
+        # Old NRV names of PRQ formats resolve to their PRQ names here, before
+        # any lookup compares entries.
+        quantized_layers = {
+            prefix: (
+                {**recipe, "quant_algo": prq_quant_algo(recipe["quant_algo"])}
+                if "quant_algo" in recipe
+                else recipe
+            )
+            for prefix, recipe in quantized_layers.items()
+        }
         self.quantized_layers = quantized_layers
+        # Skips the per-layer mixed-format scan when no layer is PRQ.
+        self.has_prq = uniform_recipe is not None
+        if uniform_recipe is not None:
+            prq_recipe(uniform_recipe, "the top-level quantization config")
         for prefix, recipe in quantized_layers.items():
             codec = recipe.get("quant_algo", "").lower()
             if codec in B12X_BLOCK_CODECS and any(
@@ -2116,6 +2145,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 raise ValueError(
                     f"unsupported weight_scale_encoding for {prefix}: {recipe}"
                 )
+            if codec.upper() in PRQ_QUANT_ALGOS:
+                prq_recipe(recipe, prefix)
+                self.has_prq = True
         self.fp8_config = fp8_config
         self.nvfp4_config = nvfp4_config
         self.w4a16_nvfp4_config = w4a16_nvfp4_config
@@ -2190,7 +2222,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         cls, hf_quant_cfg, user_quant, hf_config=None
     ) -> QuantizationMethods | None:
         algo = cls._extract_modelopt_quant_algo(hf_quant_cfg)
-        if algo is not None and algo == "MIXED_PRECISION":
+        if algo == "MIXED_PRECISION" or algo in PRQ_QUANT_ALGOS:
             return "modelopt_mixed"
         return None
 
@@ -2206,14 +2238,20 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         **kwargs: Any,
     ) -> "ModelOptMixedPrecisionConfig":
         quantization_args = original_config.get("_online_quantization_args")
-        if "quantization" in original_config:
+        uniform_recipe = None
+        if quant_method in PRQ_QUANT_ALGOS:
+            # ModelOpt writes a uniform PRQ recipe at the top level, without
+            # quantized_layers.
+            uniform_recipe = {"quant_algo": quant_method, "group_size": group_size}
+            quantized_layers = {}
+        elif "quantization" in original_config:
             quantized_layers = original_config["quantization"].get(
                 "quantized_layers", {}
             )
         else:
             quantized_layers = original_config.get("quantized_layers", {})
 
-        if not quantized_layers:
+        if not quantized_layers and uniform_recipe is None:
             raise ValueError(
                 "MIXED_PRECISION quant_algo requires a non-empty "
                 "'quantized_layers' mapping in the quantization config."
@@ -2274,6 +2312,29 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             nvfp4_config=nvfp4_config,
             w4a16_nvfp4_config=w4a16_nvfp4_config,
             mxfp8_config=mxfp8_config,
+            uniform_recipe=uniform_recipe,
+        )
+
+    def _has_own_recipe(self, prefix: str) -> bool:
+        """Whether `quantized_layers` has an entry for this module or for its
+        own children (per-expert projections of a routed-experts module). For
+        routed experts (`...experts`), ModelOpt may also name the projections
+        on the parent module (`...moe.gate_proj`, `...moe.up_proj`)."""
+        if self.uniform_recipe is not None:
+            return True
+        if any(
+            key == candidate or key.startswith(candidate + ".")
+            for candidate in self._quantized_layer_prefix_candidates(prefix)
+            for key in self.quantized_layers
+        ):
+            return True
+        if not prefix.endswith(".experts"):
+            return False
+        parent = prefix.rsplit(".experts", 1)[0]
+        return any(
+            f"{candidate}.{projection}" in self.quantized_layers
+            for candidate in self._quantized_layer_prefix_candidates(parent)
+            for projection in _ROUTED_PROJECTIONS
         )
 
     def get_linear_format(self, prefix: str) -> Hashable:
@@ -2284,6 +2345,10 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             if candidate in self.quantized_layers:
                 info = self.quantized_layers[candidate]
                 return tuple(sorted((key, str(value)) for key, value in info.items()))
+        if self.uniform_recipe is not None:
+            return tuple(
+                sorted((key, str(value)) for key, value in self.uniform_recipe.items())
+            )
         return None
 
     def _resolve_quant_algo(self, prefix: str) -> str | None:
@@ -2291,7 +2356,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         *None* if the prefix is not found."""
         return self._resolve_layer_field(prefix, "quant_algo")
 
-    def _resolve_layer_field(self, prefix: str, field: str) -> Any:
+    def _resolve_layer_field(self, prefix: str, field: str, default: Any = None) -> Any:
         """Look up a `quantized_layers` field for a vLLM-side layer prefix.
 
         Tries three strategies in order:
@@ -2301,11 +2366,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
            `prefix + "."`).
 
         Returns the field's value (upper-cased if a string), or *None* if the
-        prefix is not found or its entry lacks the field.
+        prefix is not found. An entry that lacks the field gives *default*, so
+        fused shards that omit a defaulted field match shards that state it.
         """
 
         def value(info: dict[str, Any]) -> Any:
-            v = info.get(field)
+            v = info.get(field, default)
             return v.upper() if isinstance(v, str) else v
 
         # 1. Direct lookup
@@ -2341,9 +2407,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
         if prefix.endswith(".experts"):
-            parent_dot = prefix.rsplit(".experts", 1)[0] + "."
+            parent = prefix.rsplit(".experts", 1)[0]
+            # Prefer the routed projection names over siblings such as
+            # "...moe.shared_experts.*".
+            for candidate in self._quantized_layer_prefix_candidates(parent):
+                for projection in _ROUTED_PROJECTIONS:
+                    key = f"{candidate}.{projection}"
+                    if key in self.quantized_layers:
+                        return value(self.quantized_layers[key])
             for key, info in self.quantized_layers.items():
-                if key.startswith(parent_dot):
+                if key.startswith(parent + "."):
                     return value(info)
 
         # 4. Parent-prefix fallback for fused projections whose config lists
@@ -2369,6 +2442,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                         f"{shard_values}. All shards must use the same quantization."
                     )
 
+        if self.uniform_recipe is not None:
+            return value(self.uniform_recipe)
         return None
 
     def _int8_pb_wo_experts_group_size(
@@ -2434,6 +2509,97 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return None
 
         quant_algo = self._resolve_quant_algo(prefix)
+        if self.uniform_recipe is not None and not isinstance(
+            layer, (LinearBase, RoutedExperts)
+        ):
+            quant_algo = None  # embeddings and other layers stay unquantized
+
+        if (
+            quant_algo in PRQ_QUANT_ALGOS
+            and isinstance(layer, RoutedExperts)
+            and not self._has_own_recipe(prefix)
+        ):
+            # A sibling's PRQ recipe (e.g. shared experts) is not one for the
+            # routed experts: without their own entry they stay unquantized.
+            quant_algo = None
+
+        if self.has_prq and isinstance(layer, RoutedExperts):
+            # One routed method serves every expert: a PRQ expert entry cannot
+            # sit beside entries of another format (or an entry without one),
+            # whichever entry the lookup above found first.
+            found = {str(quant_algo).upper()} if quant_algo is not None else set()
+            algos = found | {
+                str(info.get("quant_algo")).upper()
+                for c in self._quantized_layer_prefix_candidates(prefix)
+                for key, info in self.quantized_layers.items()
+                # An explicit module entry without a format counts as one.
+                if key == c or key.startswith(c + ".")
+            }
+            # Routed projections named on the MoE module count too.
+            if prefix.endswith(".experts"):
+                parent = prefix.rsplit(".experts", 1)[0]
+                algos |= {
+                    str(self.quantized_layers[key].get("quant_algo")).upper()
+                    for c in self._quantized_layer_prefix_candidates(parent)
+                    for p in _ROUTED_PROJECTIONS
+                    if (key := f"{c}.{p}") in self.quantized_layers
+                }
+            if len(algos) > 1 and algos & set(PRQ_QUANT_ALGOS):
+                raise ValueError(f"Mixed quant_algo within {prefix}: {sorted(algos)}")
+
+        if quant_algo in PRQ_QUANT_ALGOS:
+            from .modelopt_prq import ModelOptPrqLinearMethod, ModelOptPrqMoEMethod
+
+            fields = (
+                "quant_algo",
+                "group_size",
+                "moe_w2_group_size",
+                "seed_decode_codebook",
+                "scale_kind",
+            )
+            # An omitted scale_kind means direct group scales, and an omitted
+            # PRQ1 codebook means dual32: fused shards that omit them match
+            # shards that state the default.
+            defaults = {"scale_kind": "direct"}
+            if quant_algo == "PRQ1":
+                defaults["seed_decode_codebook"] = "dual32"
+            entry = {
+                f: self._resolve_layer_field(prefix, f, defaults.get(f)) for f in fields
+            }
+            recipe = prq_recipe(
+                {f: v for f, v in entry.items() if v is not None}, prefix
+            )
+            if isinstance(layer, RoutedExperts):
+                # One routed plan serves every expert and projection: every
+                # entry (per expert, or named on the MoE module) must give the
+                # same recipe (format, group sizes, PRQ1 codebook), not only the
+                # one the lookup above found.
+                entries = [
+                    info
+                    for c in self._quantized_layer_prefix_candidates(prefix)
+                    for key, info in self.quantized_layers.items()
+                    if key.startswith(c + ".")
+                ]
+                if prefix.endswith(".experts"):
+                    parent = prefix.rsplit(".experts", 1)[0]
+                    entries += [
+                        self.quantized_layers[key]
+                        for c in self._quantized_layer_prefix_candidates(parent)
+                        for p in _ROUTED_PROJECTIONS
+                        if (key := f"{c}.{p}") in self.quantized_layers
+                    ]
+                recipes = {recipe} | {prq_recipe(dict(i), prefix) for i in entries}
+                if len(recipes) > 1:
+                    raise ValueError(
+                        f"Mixed PRQ recipes within {prefix}: "
+                        f"{sorted(map(str, recipes))}"
+                    )
+                return ModelOptPrqMoEMethod(layer.moe_config, recipe, prefix=prefix)
+            if isinstance(layer, LinearBase):
+                return ModelOptPrqLinearMethod(recipe, prefix=prefix)
+            raise ValueError(
+                f"{quant_algo} requires a linear or routed experts: {prefix}"
+            )
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (

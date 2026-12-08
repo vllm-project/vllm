@@ -269,6 +269,34 @@ def mamba_v2_sharded_weight_loader(
     return loader
 
 
+def _set_in_proj_weight_loader(
+    in_proj: nn.Module, mamba_loader: LoaderFunction
+) -> None:
+    """Apply the Mamba sharding loader to in_proj.weight and its scales. Works
+    for both non-quantized (Parameter) and quantized (ModelWeightParameter,
+    which extends BasevLLMParameter) parameters."""
+    for attr_name in ("weight", "weight_scale", "input_scale"):
+        param = getattr(in_proj, attr_name, None)
+        # A tensor replicated on every rank (e.g. a static input scalar) keeps
+        # its own loader.
+        if param is None or getattr(param, "keep_weight_loader", False):
+            continue
+        loader = mamba_loader
+        # A quant method's check of the full checkpoint tensor runs first.
+        if (check := getattr(param, "check_loaded_weight", None)) is not None:
+
+            def loader(p, w, check=check):
+                check(w)
+                mamba_loader(p, w)
+
+        if isinstance(param, BasevLLMParameter):
+            param.weight_loader = loader
+        else:
+            if hasattr(param, "weight_loader"):
+                delattr(param, "weight_loader")
+            set_weight_attrs(param, {"weight_loader": loader})
+
+
 # Output slices of the Mamba2 input projection, in row order.
 MAMBA2_IN_PROJ_SLICES = ("z", "x", "B", "C", "dt")
 
@@ -545,18 +573,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 tp_rank,
             )
 
-            # Apply the custom weight loader to in_proj.weight and its scales.
-            # Works for both non-quantized (Parameter) and quantized
-            # (ModelWeightParameter which extends BasevLLMParameter)
-            for attr_name in ("weight", "weight_scale", "input_scale"):
-                param = getattr(self.in_proj, attr_name, None)
-                if param is not None:
-                    if isinstance(param, BasevLLMParameter):
-                        param.weight_loader = mamba_loader
-                    else:
-                        if hasattr(param, "weight_loader"):
-                            delattr(param, "weight_loader")
-                        set_weight_attrs(param, {"weight_loader": mamba_loader})
+            _set_in_proj_weight_loader(self.in_proj, mamba_loader)
 
         # unsqueeze to fit conv1d weights shape into the linear weights shape.
         # Can't do this in `weight_loader` since it already exists in
