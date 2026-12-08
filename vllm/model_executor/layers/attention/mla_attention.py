@@ -1127,9 +1127,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         if attn_metadata is None:
-            # Once the workspace is locked, no metadata means a DBO microbatch
-            # wholly in the DP padding, not the profile run: there is nothing
-            # to simulate, and reserving would grow its locked workspace.
+            # With the workspace locked this is a DBO microbatch wholly in the
+            # DP padding, not the profile run: do not reserve.
             if not (
                 is_workspace_manager_initialized()
                 and current_workspace_manager().is_locked()

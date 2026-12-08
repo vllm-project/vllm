@@ -369,10 +369,8 @@ def test_all_padding_microbatch_has_no_work_to_do():
 
 @pytest.mark.parametrize("cg_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 def test_all_padding_microbatch_skips_attention(monkeypatch, cg_mode):
-    """An eager microbatch wholly in the DP padding is run like a dummy run that
-    skips attention: no attention metadata and no slot mappings, so no backend
-    sees a batch with a request but no tokens. A FULL CUDA graph replay still
-    needs metadata for every microbatch it captured."""
+    """An eager microbatch wholly in the DP padding gets no attention metadata
+    or slot mappings; a FULL CUDA graph replay still needs them."""
     input_batch = _make_input_batch(
         [1] * 6, [64] * 6, _make_buffers(), num_tokens_padded=16
     )
@@ -426,10 +424,8 @@ def test_all_padding_microbatch_skips_attention(monkeypatch, cg_mode):
 def test_mla_without_metadata_reserves_only_before_the_workspace_locks(
     monkeypatch, locked
 ):
-    """MLA takes missing attention metadata for the profile run and reserves
-    its worst-case workspace. Once the workspace is locked it is a microbatch
-    wholly in the DP padding instead, whose workspace must not be asked to
-    grow."""
+    """Without metadata MLA reserves its profile-run workspace, but not once
+    the workspace is locked (a microbatch wholly in the DP padding)."""
     manager = SimpleNamespace(is_locked=lambda: locked)
     monkeypatch.setattr(mla_attention, "is_workspace_manager_initialized", lambda: True)
     monkeypatch.setattr(mla_attention, "current_workspace_manager", lambda: manager)

@@ -80,11 +80,11 @@ def test_explicit_dbo_schedule_is_kept():
     assert config.dbo_schedule == "dispatch-combine-overlap"
 
 
-def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
+def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False, mm_inputs=None):
     return SimpleNamespace(
         model_config=SimpleNamespace(
             is_multimodal_model=mm,
-            supports_multimodal_inputs=mm,
+            supports_multimodal_inputs=mm if mm_inputs is None else mm_inputs,
             is_encoder_decoder=enc_dec,
             is_hybrid=False,
         ),
@@ -116,6 +116,14 @@ def test_dbo_unsupported_features(kwargs, rejected):
         assert unsupported == []
     else:
         assert any(rejected in u for u in unsupported), unsupported
+
+
+@pytest.mark.parametrize(("mm_inputs", "allowed"), [(False, True), (True, False)])
+def test_dbo_with_a_text_only_multimodal_model(mm_inputs, allowed):
+    # A multimodal checkpoint served text-only, e.g. --language-model-only.
+    config = _config(dp=2, mm=True, mm_inputs=mm_inputs)
+    unsupported = VllmConfig._get_dbo_unsupported_features(config)
+    assert ("dual batch overlap with multimodal models" not in unsupported) is allowed
 
 
 def _parallel(threshold_prefill=8192, threshold_decode=32768):

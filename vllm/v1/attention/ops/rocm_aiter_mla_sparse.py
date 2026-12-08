@@ -1585,9 +1585,8 @@ def rocm_aiter_sparse_attn_indexer(
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
     # assert isinstance(attn_metadata, dict)
     if not isinstance(attn_metadata, dict):
-        # Once the workspace is locked, no metadata means a DBO microbatch
-        # wholly in the DP padding, not the profile run: there is nothing
-        # to simulate, and reserving would grow its locked workspace.
+        # With the workspace locked this is a DBO microbatch wholly in the
+        # DP padding, not the profile run: do not reserve.
         if not (
             is_workspace_manager_initialized()
             and current_workspace_manager().is_locked()

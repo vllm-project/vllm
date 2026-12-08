@@ -1133,8 +1133,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             or self.layer_name not in fwd_slot_mapping
         ):
             # Memory-profiling run: caches not yet bound, slot_mapping is empty.
-            # Once the workspace is locked this is a DBO microbatch wholly in
-            # the DP padding instead, and reserving would grow its workspace.
+            # Not once the workspace is locked (a DBO padding-only microbatch).
             qkv, _ = self.qkv_proj(hidden_states)
             if not (
                 is_workspace_manager_initialized()

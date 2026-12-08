@@ -417,9 +417,8 @@ class UBatchRunner:
                 cp_interleave=self.cp_interleave,
             )
             if ubatch.num_tokens == 0 and cg_mode != CUDAGraphMode.FULL:
-                # A microbatch wholly in the DP padding has no tokens to attend
-                # or cache: run it like a dummy run that skips attention, rather
-                # than hand every attention backend a zero-token batch.
+                # A microbatch wholly in the DP padding skips attention, as a
+                # dummy run does: backends do not expect a zero-token batch.
                 attn_metadata.append(None)
                 slot_mappings_by_layer.append(None)
                 is_padding.append(ubatch.is_padding)
