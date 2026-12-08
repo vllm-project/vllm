@@ -549,7 +549,7 @@ spec:
 
 - **`terminationGracePeriodSeconds`**: When it runs out, Kubernetes kills the pod regardless of the drain. Keep it above the `preStop` sleep plus `--shutdown-timeout`, with a margin for teardown.
 
-- **Pre-stop hook**: Kubernetes removes a terminating pod from the Service endpoints at the same time as it starts terminating the containers, and the removal takes a few seconds to reach every node. The `preStop` sleep delays `SIGTERM` until then. Do not rely on the readiness probe for this: `/health` reports whether the engine is alive, not whether the server is draining. A value of 15 seconds is typically sufficient.
+- **Pre-stop hook**: Kubernetes removes a terminating pod from the Service endpoints at the same time as it starts terminating the containers, and the removal takes a few seconds to reach every node. The `preStop` sleep delays `SIGTERM` until then. The readiness probe does not shorten this: a terminating pod is already marked not ready, whatever the probe reports. A value of 15 seconds is typically sufficient.
 
 - **Proxies and retries**: The `preStop` sleep keeps new connections away from a draining pod, but a proxy can still send requests over keep-alive connections it opened earlier. By default, proxies such as nginx and Istio do not retry a POST that fails with HTTP 500. If you enable retries for these requests, the same setting also retries genuine server errors.
 
