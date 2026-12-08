@@ -314,10 +314,20 @@ class NativeOwner:
             self._deferred_snapshot,
         )
         self._deferred_snapshot = 0
-        result: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
-        for action, row in self._absorbed[:n].reshape(-1, 2):
-            result[action - 1].append(int(row))
-        return result
+        # For short batches converting once costs less than four NumPy masks.
+        if n < 512:
+            result: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
+            words = iter(self._absorbed[:n].tolist())
+            for action, row in zip(words, words):
+                result[action - 1].append(row)
+            return result
+        actions, rows = self._absorbed[:n].reshape(-1, 2).T
+        return (
+            rows[actions == 1].tolist(),
+            rows[actions == 2].tolist(),
+            rows[actions == 3].tolist(),
+            rows[actions == 4].tolist(),
+        )
 
     def deferred_rows(self) -> list[int]:
         """Snapshot queued candidates before reading their pool refcounts.

@@ -177,14 +177,15 @@ def test_native_build_loads_changed_sources_with_older_mtimes(tmp_path, monkeypa
 
 
 @pytest.fixture
-def owner_resources(clock):
+def owner_resources(clock, request):
+    rows, window, cap = getattr(request, "param", (128, 10, 64))
     with ExitStack() as stack:
         owner = NativeOwner(
             f"vllm-peer-l1/test/{uuid4().hex}",
             17,
-            128,
-            window=10,
-            pin_cap=64,
+            rows,
+            window=window,
+            pin_cap=cap,
             log_capacity=16,
             clock=clock,
         )
@@ -235,6 +236,31 @@ def test_window_absorb_release_and_wakeup(owner_resources):
     assert set(returned) == set(grant.rows)
     assert owner.refs == 0
     assert owner.admission_reserve() == 10
+
+
+@pytest.mark.parametrize("count", [8, 320])
+@pytest.mark.parametrize("owner_resources", [(321, 320, 320)], indirect=True)
+def test_absorb_preserves_order_within_each_action(owner_resources, count):
+    owner, channel, _ = owner_resources
+    keys = [peer_key(str(i).encode()) for i in range(count)]
+    owner.publish(keys, list(range(1, count + 1)))
+    batches = [channel.acquire_exact(keys[i::4]) for i in (0, 1)]
+    owner.absorb()
+    served, free = batches
+    withheld = channel.acquire_exact(keys[2::4])
+    assert owner.retire_popped(list(withheld.rows)) == set(withheld.rows)
+    release_grant(channel.cleanup, served)
+    channel.cancel_unsubmitted(free.sequence)
+    channel.cancel_unsubmitted(withheld.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
+    touch = channel.acquire_exact(keys[3::4])
+    assert owner.absorb() == (
+        list(touch.rows),
+        list(free.rows),
+        list(withheld.rows),
+        list(served.rows),
+    )
+    channel.cancel_unsubmitted(touch.sequence)
 
 
 @pytest.mark.parametrize("action", ["acquire", "release", "cancel-queued"])
