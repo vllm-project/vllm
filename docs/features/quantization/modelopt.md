@@ -66,8 +66,8 @@ tensor per output slice: `mixer.z_proj`, `mixer.x_proj`, `mixer.B_proj`,
 and runs each group as one GEMM: NVFP4 `z_proj` and `x_proj` with BF16 `B_proj`,
 `C_proj` and `dt_proj` run as `z_x_proj` and `B_C_dt_proj`. The NVFP4 slices of a
 group must share `weight_scale_2` (one amax across them); vLLM rejects
-checkpoints where they differ. Per-slice checkpoints need a tensor parallel size
-that divides `n_groups`.
+checkpoints where they differ. Per-slice checkpoints load unquantized or with
+ModelOpt, and need a tensor parallel size that divides `n_groups`.
 
 !!! note
     For NVFP4 checkpoints, vLLM selects a GEMM kernel automatically at load
