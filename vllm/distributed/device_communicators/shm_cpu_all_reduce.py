@@ -1,53 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Lock-free POSIX shared-memory all-reduce for small CPU tensors within one node.
+"""Shared-memory all-reduce of small CPU tensors, hierarchical across nodes.
 
-Even with P2P recursive doubling, Gloo executes CPU all-reduce over loopback
-TCP sockets, incurring kernel socket round-trips and tail wake-up jitter on
-the per-step DP metadata sync path. When all ranks of a CPU process group
-share a POSIX `/dev/shm` namespace, this module replaces those TCP exchanges
-with a double-buffered, cache-line-isolated shared-memory reduction while
-falling back transparently to Gloo across nodes or for unsupported tensors.
+Ranks that share a `/dev/shm` exchange tensors through a shared segment. With
+several nodes, the lowest rank on each node (its leader) reduces the node's
+tensors, runs Gloo P2P recursive doubling with the other leaders and publishes
+the result back to the segment. Waiters spin briefly, then sleep on a futex.
 """
 
 import contextlib
+import ctypes
+import hashlib
+import mmap
 import os
+import platform
 import sys
-import threading
 import time
-import weakref
 from collections.abc import Callable
 from datetime import timedelta
-from multiprocessing import shared_memory
-from unittest.mock import patch
 
 import numpy as np
 import torch
 from torch.distributed import ProcessGroup
 
-# Dedicated P2P tag immediately preceding _CPU_ALL_REDUCE_TAG_BASE (27100)
-# used once per ProcessGroup to rendezvous and verify shared-memory visibility.
-_SHM_INIT_TAG = 27099
+from vllm.distributed.device_communicators.shm_broadcast import memory_fence
+from vllm.distributed.utils import _gloo_cpu_all_reduce_
 
-# Shared-memory layout constants (all 64-byte cache-line aligned to prevent
-# false sharing between ranks).
-_HEADER_BYTES = 64
-_FLAG_STRIDE = 64
 _SLOT_BYTES = 4096
+_LINE = 64
+_SPIN_S = 50e-6
+_FUTEX_WAIT_TS_NS = 100_000_000  # re-checks timeout and peer liveness
 
-# Fixed-size rendezvous message: [name_len (1B), magic (8B), name_utf8 (<=87B)].
-_MAGIC_BYTES = 8
-_MAX_NAME_BYTES = 87
-_INIT_MSG_BYTES = 1 + _MAGIC_BYTES + _MAX_NAME_BYTES
+_SYS_FUTEX = {
+    "x86_64": 202,
+    "aarch64": 98,
+    "ppc64le": 221,
+    "s390x": 238,
+    "riscv64": 98,
+}.get(platform.machine())
+if sys.platform == "linux" and _SYS_FUTEX is not None:
+    _syscall = ctypes.CDLL(None).syscall
+    _syscall.restype = ctypes.c_long
+    _int, _ptr = ctypes.c_int, ctypes.c_void_p
+    # futex(uaddr, op, val, timeout, uaddr2, val3)
+    _syscall.argtypes = [ctypes.c_long, _ptr, _int, ctypes.c_uint32, _ptr, _ptr, _int]
+else:
+    _SYS_FUTEX = None
+_FUTEX_WAIT, _FUTEX_WAKE = 0, 1
 
-# Spin tightly for the common sub-millisecond case (~10 us); transition to
-# short micro-sleeps if a peer is delayed (e.g. busy in prefill/compile) so
-# waiting ranks do not peg CPU cores or starve background threads.
-_FAST_SPIN_ITERS = 64
-_SPIN_TO_SLEEP_THRESHOLD_S = 0.002
-_IDLE_POLL_SLEEP_S = 0.0001
 
-_USE_SCHED_YIELD = sys.version_info[:3] >= (3, 11, 1)
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
 
 _SUPPORTED_DTYPES = frozenset(
     {
@@ -62,110 +66,113 @@ _SUPPORTED_DTYPES = frozenset(
     }
 )
 
-_memory_fence_lock = threading.Lock()
-_shm_open_lock = threading.Lock()
 
-GlooAllReduceFn = Callable[[torch.Tensor, ProcessGroup, timedelta | None], torch.Tensor]
-
-
-def _memory_fence() -> None:
-    """Full sequential-consistency memory barrier across processes.
-
-    Acquiring and releasing a Python lock issues a full hardware barrier on
-    both x86_64 and weak-memory architectures such as ARM64/aarch64 (~20 ns),
-    ordering payload writes before generation publication (release) and
-    generation observation before reading peer payloads (acquire).
-    """
-    with _memory_fence_lock:
-        pass
+def _shm_domain() -> int:
+    """Id shared by exactly the processes that see the same `/dev/shm` and pids."""
+    if _SYS_FUTEX is None:
+        return 0
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot_id = f.read().strip()
+        shm_dev = os.stat("/dev/shm").st_dev
+        pid_ns = os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return 0
+    digest = hashlib.blake2b(f"{boot_id}:{shm_dev}:{pid_ns}".encode(), digest_size=7)
+    return int.from_bytes(digest.digest(), "little")
 
 
-def _sched_yield() -> None:
-    if _USE_SCHED_YIELD:
-        os.sched_yield()
-    else:
-        time.sleep(0)
+def _map(path: str, size: int, create: bool) -> mmap.mmap | None:
+    try:
+        fd = os.open(path, os.O_RDWR | (os.O_CREAT | os.O_EXCL if create else 0), 0o600)
+        try:
+            if create:
+                os.ftruncate(fd, size)
+            return mmap.mmap(fd, size)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):  # ValueError: file smaller than `size`
+        return None
 
 
-def _create_shm(size: int) -> shared_memory.SharedMemory:
-    if sys.version_info >= (3, 13):
-        return shared_memory.SharedMemory(create=True, size=size, track=False)
-    return shared_memory.SharedMemory(create=True, size=size)
-
-
-def _open_shm(name: str) -> shared_memory.SharedMemory:
-    if sys.version_info >= (3, 13):
-        return shared_memory.SharedMemory(name=name, track=False)
-    # Python < 3.13 registers attached segments with the shared
-    # resource_tracker even for non-creators, causing duplicate unregister
-    # KeyErrors or leak warnings under mp.spawn. Suppress registration while
-    # attaching (matching shm_broadcast.py), serialized by a lock.
-    with (
-        _shm_open_lock,
-        patch(
-            "multiprocessing.resource_tracker.register",
-            lambda *args, **kwargs: None,
-        ),
-    ):
-        return shared_memory.SharedMemory(name=name)
-
-
-def _close_and_unlink(shm: shared_memory.SharedMemory, unlink: bool) -> None:
-    with contextlib.suppress(OSError):
-        shm.close()
-    if unlink:
-        with contextlib.suppress(FileNotFoundError, OSError):
-            shm.unlink()
-
-
-def _remaining_timeout(deadline: float | None) -> timedelta:
-    if deadline is None:
-        return timedelta(0)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise RuntimeError(
-            "Timed out waiting for peers during shared-memory CPU all-reduce init"
-        )
-    return timedelta(seconds=remaining)
+def _all_ok(ok: bool, group: ProcessGroup, timeout: timedelta | None) -> bool:
+    t = torch.tensor([int(ok)], dtype=torch.int32)
+    return int(_gloo_cpu_all_reduce_(t, group, timeout)) == group.size()
 
 
 class ShmCpuAllReduce:
-    """In-place SUM all-reduce of small CPU tensors over POSIX shared memory.
+    """In-place SUM all-reduce of small CPU tensors over a Gloo `ProcessGroup`.
 
-    Each call writes the local tensor into this rank's slot of one of two
-    alternating buffers, issues a release fence, and publishes its monotonic
-    generation counter. Once every rank has published the same generation, an
-    acquire fence orders subsequent reads and every rank sums all slots in
-    fixed rank order `0 .. world_size - 1`, yielding bitwise-identical
-    results across ranks for both integer and floating-point tensors.
-
-    Double buffering guarantees a fast rank running one call ahead can never
-    overwrite a slot still being read by a slower rank: advancing to call
-    `g + 2` requires first observing every peer reach call `g + 1`.
+    Within a node, every rank writes its tensor to its slot of one of two
+    alternating buffers and publishes the call's generation. On a single node,
+    every rank then sums the slots in rank order. Otherwise only the leader
+    does, all-reduces the sum across leaders and publishes it for the others.
+    Either way, results are bitwise identical on all ranks.
     """
 
     def __init__(
-        self, shm: shared_memory.SharedMemory, rank: int, world_size: int
+        self,
+        mm: mmap.mmap | None,
+        local_rank: int,
+        local_size: int,
+        leaders: list[int] | None,
     ) -> None:
-        assert shm.buf is not None
-        self._shm: shared_memory.SharedMemory | None = shm
-        self.rank = rank
-        self.world_size = world_size
-        self._generation = 0
-        self._closed = False
-        self._flags: np.ndarray | None = np.ndarray(
-            (world_size,),
-            dtype=np.int64,
-            buffer=shm.buf,
-            offset=_HEADER_BYTES,
-            strides=(_FLAG_STRIDE,),
-        )
-        self._slots: np.ndarray | None = np.ndarray(
-            (2, world_size, _SLOT_BYTES),
-            dtype=np.uint8,
-            buffer=shm.buf,
-            offset=_HEADER_BYTES + world_size * _FLAG_STRIDE,
-        )
+        self.local_rank = local_rank
+        self.leaders = leaders
+        self._gen = 0
+        self.shared = mm is not None
+        if mm is None:
+            return
+        n = local_size
+        lines = np.ndarray((n, 3), np.int64, mm, _LINE, (_LINE, 8))
+        self._flags, self._pids, self._sleeping = lines.T
+        self._arrived = ctypes.c_uint32.from_buffer(mm, 0)
+        self._done = ctypes.c_uint32.from_buffer(mm, 4)
+        off = _LINE * (n + 1)
+        self._slots = np.ndarray((2, n, _SLOT_BYTES), np.uint8, mm, off)
+        off += 2 * n * _SLOT_BYTES
+        self._result = np.ndarray((2, _SLOT_BYTES), np.uint8, mm, off)
+        self._pids[local_rank] = os.getpid()
+        self._ts = _Timespec(0, _FUTEX_WAIT_TS_NS)
+        self._ts_addr = ctypes.addressof(self._ts)
+
+    @classmethod
+    def create(
+        cls, group: ProcessGroup, timeout: timedelta | None
+    ) -> "ShmCpuAllReduce | None":
+        """Collective. Returns `None` if no two ranks of `group` share a node."""
+        rank, world_size = group.rank(), group.size()
+        info = torch.zeros(world_size, 2, dtype=torch.int64)
+        info[rank, 0] = _shm_domain() or -(rank + 1)  # unique when unsupported
+        info[rank, 1] = int.from_bytes(os.urandom(7), "little")
+        _gloo_cpu_all_reduce_(info, group, timeout)  # all-gather
+        domains = info[:, 0].tolist()
+        local = [r for r in range(world_size) if domains[r] == domains[rank]]
+        leaders = sorted({domains.index(d) for d in domains})
+        if len(leaders) == world_size:
+            return None
+
+        path = f"/dev/shm/vllm_cpu_ar_{int(info[local[0], 1]):014x}"
+        size = _LINE * (len(local) + 1) + (2 * len(local) + 2) * _SLOT_BYTES
+        shared = len(local) > 1
+        is_creator = shared and rank == local[0]
+        mm = None
+        try:
+            if is_creator:
+                mm = _map(path, size, create=True)
+            if not _all_ok(mm is not None or not is_creator, group, timeout):
+                return None
+            if shared and not is_creator:
+                mm = _map(path, size, create=False)
+            leaders_ = leaders if len(leaders) > 1 else None
+            shm = cls(mm, local.index(rank), len(local), leaders_)
+            if not _all_ok(mm is not None or not shared, group, timeout):
+                return None
+        finally:
+            if is_creator:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+        return shm
 
     @staticmethod
     def supports(tensor: torch.Tensor) -> bool:
@@ -173,236 +180,88 @@ class ShmCpuAllReduce:
             tensor.device.type == "cpu"
             and tensor.dtype in _SUPPORTED_DTYPES
             and tensor.is_contiguous()
-            and not tensor.requires_grad
             and tensor.numel() * tensor.element_size() <= _SLOT_BYTES
         )
 
-    @classmethod
-    def try_create(
-        cls,
-        group: ProcessGroup,
-        gloo_all_reduce_fn: GlooAllReduceFn,
-        timeout: timedelta | None = None,
-    ) -> "ShmCpuAllReduce | None":
-        """Collectively establish a shared-memory segment if all ranks share a node.
-
-        Uses only `group.rank()`, `group.size()`, `group.send()`,
-        `group.recv()`, and `gloo_all_reduce_fn`, so it works with both
-        registered and stateless (unregistered) Gloo process groups.
-        Returns `None` on all ranks if shared memory is unavailable or peers
-        span multiple nodes/IPC namespaces.
-        """
-        if os.name != "posix":
-            return None
-        world_size = group.size()
-        if world_size <= 1:
-            return None
-
-        rank = group.rank()
-        total_size = _HEADER_BYTES + world_size * (_FLAG_STRIDE + 2 * _SLOT_BYTES)
-        deadline = (
-            time.monotonic() + timeout.total_seconds()
-            if timeout is not None and timeout > timedelta(0)
-            else None
-        )
-
-        msg = torch.zeros(_INIT_MSG_BYTES, dtype=torch.uint8)
-        shm: shared_memory.SharedMemory | None = None
-        created = False
-
-        try:
-            if rank == 0:
-                magic = os.urandom(_MAGIC_BYTES)
-                try:
-                    shm = _create_shm(total_size)
-                    created = True
-                    assert shm.buf is not None
-                    header_and_flags = _HEADER_BYTES + world_size * _FLAG_STRIDE
-                    shm.buf[:header_and_flags] = bytes(header_and_flags)
-                    shm.buf[:_MAGIC_BYTES] = magic
-                    name_bytes = shm.name.encode("utf-8")
-                    if len(name_bytes) <= _MAX_NAME_BYTES:
-                        msg[0] = len(name_bytes)
-                        msg[1 : 1 + _MAGIC_BYTES] = torch.tensor(
-                            list(magic), dtype=torch.uint8
-                        )
-                        msg[1 + _MAGIC_BYTES : 1 + _MAGIC_BYTES + len(name_bytes)] = (
-                            torch.tensor(list(name_bytes), dtype=torch.uint8)
-                        )
-                    else:
-                        _close_and_unlink(shm, unlink=True)
-                        shm = None
-                        created = False
-                except OSError:
-                    if shm is not None:
-                        _close_and_unlink(shm, unlink=created)
-                        shm = None
-                        created = False
-
-                works = [
-                    group.send([msg], peer, _SHM_INIT_TAG)
-                    for peer in range(1, world_size)
-                ]
-                for work in works:
-                    work.wait(_remaining_timeout(deadline))
-            else:
-                work = group.recv([msg], 0, _SHM_INIT_TAG)
-                work.wait(_remaining_timeout(deadline))
-                name_len = int(msg[0].item())
-                if 0 < name_len <= _MAX_NAME_BYTES:
-                    magic = bytes(msg[1 : 1 + _MAGIC_BYTES].tolist())
-                    name = bytes(
-                        msg[1 + _MAGIC_BYTES : 1 + _MAGIC_BYTES + name_len].tolist()
-                    ).decode("utf-8")
-                    try:
-                        cand = _open_shm(name)
-                        if (
-                            cand.buf is not None
-                            and cand.size >= total_size
-                            and bytes(cand.buf[:_MAGIC_BYTES]) == magic
-                        ):
-                            shm = cand
-                        else:
-                            cand.close()
-                    except OSError:
-                        shm = None
-
-            # Collective agreement + barrier: every peer has either mapped the
-            # segment or failed before rank 0 unlinks the /dev/shm entry.
-            ok = torch.tensor([1 if shm is not None else 0], dtype=torch.int32)
-            rem = _remaining_timeout(deadline) if deadline is not None else None
-            gloo_all_reduce_fn(ok, group, rem)
-            all_ok = int(ok.item()) == world_size
-        except BaseException:
-            if shm is not None:
-                _close_and_unlink(shm, unlink=created)
-            raise
-
-        if created and shm is not None:
-            # Every peer holds an open mapping now; unlinking immediately ensures
-            # nothing leaks in /dev/shm even if workers are killed with SIGKILL.
-            with contextlib.suppress(FileNotFoundError, OSError):
-                shm.unlink()
-
-        if not all_ok or shm is None:
-            if shm is not None:
-                with contextlib.suppress(OSError):
-                    shm.close()
-            return None
-
-        return cls(shm=shm, rank=rank, world_size=world_size)
-
     def all_reduce_(
-        self, tensor: torch.Tensor, timeout: timedelta | None = None
+        self,
+        tensor: torch.Tensor,
+        group: ProcessGroup,
+        timeout: timedelta | None = None,
     ) -> torch.Tensor:
-        assert not self._closed
-        assert self._flags is not None and self._slots is not None
-        assert self.supports(tensor), "only small contiguous CPU tensors are supported"
-
-        self._generation += 1
-        generation = self._generation
-        values = tensor.view(-1).numpy()
-        raw = values.view(np.uint8)
-        slots = self._slots[generation & 1]
-        if raw.size:
-            slots[self.rank, : raw.size] = raw
-
-        # Release barrier: ensure slot writes are visible before flag update.
-        _memory_fence()
-        self._flags[self.rank] = generation
-
-        timeout_s = (
-            timeout.total_seconds()
-            if timeout is not None and timeout > timedelta(0)
-            else None
-        )
-        spin_count = 0
-        start_time: float | None = None
-        while not (self._flags >= generation).all():
-            spin_count += 1
-            if spin_count < _FAST_SPIN_ITERS:
-                _sched_yield()
-                continue
-            now = time.monotonic()
-            if start_time is None:
-                start_time = now
-            elapsed = now - start_time
-            if timeout_s is not None and elapsed >= timeout_s:
-                raise RuntimeError(
-                    f"Timed out after {timeout_s:.1f}s waiting for peers in "
-                    "shared-memory CPU all-reduce"
-                )
-            if elapsed < _SPIN_TO_SLEEP_THRESHOLD_S:
-                _sched_yield()
+        self._gen += 1
+        g = self._gen
+        vals = tensor.view(-1).numpy()
+        raw = vals.view(np.uint8)
+        if self.shared:
+            slots, flags = self._slots[g & 1], self._flags
+            slots[self.local_rank, : raw.size] = raw
+            memory_fence()
+            flags[self.local_rank] = g
+            memory_fence()  # The last two arrivals cannot both miss each other.
+            if (flags >= g).all():
+                self._wake(self._arrived, g)
+            if self.local_rank == 0 or self.leaders is None:
+                self._wait(self._arrived, g, lambda: (flags >= g).all(), timeout)
+                memory_fence()
+                vals[:] = slots[:, : raw.size].view(vals.dtype).sum(0, vals.dtype)
             else:
-                time.sleep(_IDLE_POLL_SLEEP_S)
-
-        # Acquire barrier: ensure flag observation precedes reading peer slots.
-        _memory_fence()
-        if raw.size:
-            rows = slots[:, : raw.size].view(values.dtype)
-            values[:] = rows.sum(axis=0, dtype=values.dtype)
+                done = self._done
+                self._wait(done, g, lambda: done.value == g & 0xFFFFFFFF, timeout)
+                memory_fence()
+                raw[:] = self._result[g & 1, : raw.size]
+                return tensor
+        if self.leaders is not None:
+            _gloo_cpu_all_reduce_(tensor, group, timeout, ranks=self.leaders)
+            if self.shared:
+                self._result[g & 1, : raw.size] = raw
+                memory_fence()
+                self._wake(self._done, g)
         return tensor
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        # Drop NumPy views holding exported buffer pointers before closing shm.
-        self._flags = None
-        self._slots = None
-        if self._shm is not None:
-            with contextlib.suppress(OSError):
-                self._shm.close()
-            self._shm = None
+    def _wake(self, word: ctypes.c_uint32, g: int) -> None:
+        word.value = g & 0xFFFFFFFF
+        memory_fence()
+        # Pairs with the fence in `_wait`: a sleeper is seen here, or it sees
+        # the new `word` and does not sleep.
+        if self._sleeping.any():
+            addr = ctypes.addressof(word)
+            _syscall(_SYS_FUTEX, addr, _FUTEX_WAKE, 0x7FFFFFFF, None, None, 0)
 
-    def __del__(self) -> None:
-        self.close()
+    def _wait(
+        self,
+        word: ctypes.c_uint32,
+        g: int,
+        ready: Callable[[], bool],
+        timeout: timedelta | None,
+    ) -> None:
+        start = time.perf_counter()
+        while not ready():
+            if time.perf_counter() - start < _SPIN_S:
+                continue
+            seen = word.value
+            if seen == g & 0xFFFFFFFF:
+                continue
+            # Sleeps only while `word` still equals `seen`.
+            self._sleeping[self.local_rank] = 1
+            memory_fence()
+            addr = ctypes.addressof(word)
+            _syscall(_SYS_FUTEX, addr, _FUTEX_WAIT, seen, self._ts_addr, None, 0)
+            self._sleeping[self.local_rank] = 0
+            if not ready():
+                self._check_peers(start, timeout)
 
-
-_SHM_ALL_REDUCE_CACHE: weakref.WeakKeyDictionary[
-    ProcessGroup, ShmCpuAllReduce | None
-] = weakref.WeakKeyDictionary()
-
-
-def get_shm_cpu_all_reduce(
-    group: ProcessGroup,
-    gloo_all_reduce_fn: GlooAllReduceFn,
-    timeout: timedelta | None = None,
-    *,
-    allow_uncached: bool = False,
-) -> ShmCpuAllReduce | None:
-    """Return a cached `ShmCpuAllReduce` for `group` (or `None` if unusable).
-
-    Caches per `ProcessGroup` via a `WeakKeyDictionary` so stateless groups
-    automatically release their shared-memory mapping when garbage-collected.
-    If `group` is not weak-referenceable, returns `None` unless
-    `allow_uncached=True` (used when `GroupCoordinator` owns the lifetime).
-    """
-    try:
-        if group in _SHM_ALL_REDUCE_CACHE:
-            return _SHM_ALL_REDUCE_CACHE[group]
-        weakref_supported = True
-    except TypeError:
-        weakref_supported = False
-        if not allow_uncached:
-            return None
-
-    shm = ShmCpuAllReduce.try_create(group, gloo_all_reduce_fn, timeout=timeout)
-    if weakref_supported:
-        _SHM_ALL_REDUCE_CACHE[group] = shm
-        if shm is not None:
-            weakref.finalize(group, shm.close)
-    return shm
-
-
-def release_shm_cpu_all_reduce(group: ProcessGroup | None) -> None:
-    """Close and evict any cached `ShmCpuAllReduce` associated with `group`."""
-    if group is None:
-        return
-    try:
-        shm = _SHM_ALL_REDUCE_CACHE.pop(group, None)
-    except TypeError:
-        return
-    if shm is not None:
-        shm.close()
+    def _check_peers(self, start: float, timeout: timedelta | None) -> None:
+        if timeout and time.perf_counter() - start > timeout.total_seconds():
+            raise RuntimeError(
+                f"Timed out after {timeout} in shared-memory CPU all-reduce"
+            )
+        for pid in self._pids.tolist():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                raise RuntimeError(
+                    f"Peer process {pid} of shared-memory CPU all-reduce exited"
+                ) from None
+            except PermissionError:
+                pass

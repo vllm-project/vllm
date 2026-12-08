@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for cpu_all_reduce_ (intra-node POSIX SHM fast path and Gloo fallback)."""
+"""Tests for cpu_all_reduce_ (shared memory and gloo, CPU only)."""
 
+import os
 import random
 import time
 from datetime import timedelta
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,11 +14,10 @@ import torch.multiprocessing as mp
 
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed.device_communicators import shm_cpu_all_reduce
-from vllm.distributed.device_communicators.shm_cpu_all_reduce import ShmCpuAllReduce
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.distributed.utils import (
+    _gloo_cpu_all_reduce_,
     cpu_all_reduce_,
-    stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
 from vllm.utils.network_utils import get_open_port
@@ -49,11 +48,12 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
     )
 
     # Several steps to exercise tag reuse across consecutive calls.
-    for step in range(5):
+    gloo_p2p = lambda t: _gloo_cpu_all_reduce_(t, coord.cpu_group)  # noqa: E731
+    for step in range(10):
         expected = _make_input(rank, world_size, step)
         dist.all_reduce(expected, group=coord.cpu_group)
         t = _make_input(rank, world_size, step)
-        out = coord.cpu_all_reduce_(t)
+        out = (coord.cpu_all_reduce_, gloo_p2p)[step % 2](t)
         assert out is t
         torch.testing.assert_close(t, expected, rtol=0, atol=0)
 
@@ -123,160 +123,65 @@ def test_cpu_all_reduce_timeout():
     mp.spawn(_timeout_worker, args=(2, get_open_port()), nprocs=2, join=True)
 
 
-def _shm_stress_worker(rank: int, world_size: int, port: int):
+def _multi_node_worker(rank: int, nodes: list[int], port: int):
+    world_size = len(nodes)
+    # Simulate several nodes on one host.
+    shm_cpu_all_reduce._shm_domain = lambda: nodes[rank] + 1
     dist.init_process_group(
-        "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
     )
-    coord = GroupCoordinator(
-        group_ranks=[list(range(world_size))],
-        local_rank=0,
-        torch_distributed_backend="gloo",
-        use_device_communicator=False,
-        group_name="shm_cpu_all_reduce_stress",
-    )
-
+    group = dist.new_group(list(range(world_size)), backend="gloo")
     rng = random.Random(rank)
-    dtypes = (torch.int32, torch.int64, torch.float32, torch.float64)
-    for step in range(200):
-        dtype = dtypes[step % len(dtypes)]
-        if dtype.is_floating_point:
-            gen = torch.Generator().manual_seed(step * 17 + rank)
-            local = torch.randn(6, world_size, dtype=dtype, generator=gen)
-        else:
-            gen = torch.Generator().manual_seed(step * 17 + rank)
-            local = torch.randint(-1000, 1000, (6, 16), dtype=dtype, generator=gen)
-        expected = local.clone()
-        dist.all_reduce(expected, group=coord.cpu_group)
-        if rng.random() < 0.15:
-            # Skew rank arrivals to exercise double buffering.
-            time.sleep(rng.random() * 0.001)
-        got = local.clone()
-        out = coord.cpu_all_reduce_(got)
-        assert out is got
-        if dtype.is_floating_point:
-            torch.testing.assert_close(got, expected)
-        else:
-            assert torch.equal(got, expected), (rank, step, dtype)
-
-    assert coord._shm_cpu_all_reduce is not None
-
-    # Empty tensor, oversized tensor, unsupported dtype, and non-contiguous
-    # view must all work (falling back cleanly to Gloo when unsupported) without
-    # desynchronizing subsequent SHM calls.
-    empty = torch.empty(0, dtype=torch.int32)
-    assert coord.cpu_all_reduce_(empty).numel() == 0
-
-    large = torch.full((2048,), rank + 1, dtype=torch.int32)
-    assert not ShmCpuAllReduce.supports(large)
-    expected_large = large.clone()
-    dist.all_reduce(expected_large, group=coord.cpu_group)
-    coord.cpu_all_reduce_(large)
-    assert torch.equal(large, expected_large)
-
-    bf16 = torch.full((4, 4), float(rank + 1), dtype=torch.bfloat16)
-    assert not ShmCpuAllReduce.supports(bf16)
-    coord.cpu_all_reduce_(bf16)
-    assert torch.allclose(bf16, torch.full_like(bf16, sum(range(1, world_size + 1))))
-
-    non_contig = torch.arange(16, dtype=torch.int32).view(4, 4).t()
-    assert not non_contig.is_contiguous()
-    assert not ShmCpuAllReduce.supports(non_contig)
-    expected_nc = non_contig.clone()
-    dist.all_reduce(expected_nc, group=coord.cpu_group)
-    coord.cpu_all_reduce_(non_contig)
-    assert torch.equal(non_contig, expected_nc)
-
-    # SHM path must still be healthy after interleaved Gloo fallbacks.
-    after = _make_input(rank, world_size, 99)
-    expected_after = after.clone()
-    dist.all_reduce(expected_after, group=coord.cpu_group)
-    coord.cpu_all_reduce_(after)
-    assert torch.equal(after, expected_after)
-
-    coord.destroy()
-    assert coord._shm_cpu_all_reduce is None
+    for step in range(100):
+        dtype = (torch.int32, torch.int64, torch.float32, torch.float64)[step % 4]
+        gen = torch.Generator().manual_seed(step * world_size + rank)
+        # Every 10th tensor exceeds the shared-memory slot and uses gloo P2P.
+        shape = (2048, 2) if step % 10 == 9 else (7, world_size)
+        # Integer values, so float sums are exact in any order.
+        t = (torch.randn(shape, generator=gen) * 100).round().to(dtype)
+        expected = t.clone()
+        dist.all_reduce(expected)
+        if rng.random() < 0.2:
+            time.sleep(rng.random() * 0.002)  # Past the spin, into the futex.
+        cpu_all_reduce_(t, group)
+        assert torch.equal(t, expected)
+        gathered = [torch.empty_like(t) for _ in range(world_size)]
+        dist.all_gather(gathered, t)
+        assert all(torch.equal(other, t) for other in gathered)
     dist.destroy_process_group()
 
 
-def test_shm_cpu_all_reduce_jitter_and_fallback():
-    mp.spawn(_shm_stress_worker, args=(4, get_open_port()), nprocs=4, join=True)
-
-
-def _cross_node_fallback_worker(rank: int, world_size: int, port: int):
-    dist.init_process_group(
-        "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
-        rank=rank,
-        world_size=world_size,
-    )
-    coord = GroupCoordinator(
-        group_ranks=[list(range(world_size))],
-        local_rank=0,
-        torch_distributed_backend="gloo",
-        use_device_communicator=False,
-        group_name="shm_cross_node_fallback",
-    )
-
-    def _fail_open(name: str):
-        raise FileNotFoundError(name)
-
-    if rank == 1:
-        with patch.object(shm_cpu_all_reduce, "_open_shm", _fail_open):
-            t = _make_input(rank, world_size, 0)
-            coord.cpu_all_reduce_(t)
-    else:
-        t = _make_input(rank, world_size, 0)
-        coord.cpu_all_reduce_(t)
-
-    expected = _make_input(rank, world_size, 0)
-    dist.all_reduce(expected, group=coord.cpu_group)
-    assert torch.equal(t, expected)
-    assert coord._shm_cpu_all_reduce is None
-
-    # Subsequent calls continue using Gloo without retrying SHM.
-    t2 = _make_input(rank, world_size, 1)
-    expected2 = t2.clone()
-    dist.all_reduce(expected2, group=coord.cpu_group)
-    coord.cpu_all_reduce_(t2)
-    assert torch.equal(t2, expected2)
-
-    coord.destroy()
-    dist.destroy_process_group()
-
-
-def test_shm_cpu_all_reduce_cross_node_fallback():
+@pytest.mark.parametrize(
+    "nodes",
+    [[0, 0, 0, 0], [0, 1, 0, 1, 1], [0, 1, 2, 2], [0, 1, 2]],
+    ids=["one_node", "two_nodes", "lone_ranks", "no_shared_node"],
+)
+def test_cpu_all_reduce_multi_node(nodes: list[int]):
     mp.spawn(
-        _cross_node_fallback_worker, args=(3, get_open_port()), nprocs=3, join=True
+        _multi_node_worker,
+        args=(nodes, get_open_port()),
+        nprocs=len(nodes),
+        join=True,
     )
 
 
-def _active_shm_timeout_worker(rank: int, world_size: int, port: int):
+def _peer_failure_worker(rank: int, world_size: int, port: int, exit_: bool):
     pg = stateless_init_torch_distributed_process_group(
         "127.0.0.1", port, rank, world_size, backend="gloo"
     )
-    # Step 0 initializes and verifies the SHM fast path on both ranks.
-    t0 = _make_input(rank, world_size, 0)
-    cpu_all_reduce_(t0, pg, timeout=timedelta(seconds=5))
-    assert shm_cpu_all_reduce._SHM_ALL_REDUCE_CACHE.get(pg) is not None
-
+    cpu_all_reduce_(_make_input(rank, world_size, 0), pg)
     if rank != 0:
-        time.sleep(3)
-        stateless_destroy_torch_distributed_process_group(pg)
-        assert pg not in shm_cpu_all_reduce._SHM_ALL_REDUCE_CACHE
+        if exit_:
+            os._exit(0)
+        time.sleep(5)
         return
-
-    # Step 1 must time out inside ShmCpuAllReduce.all_reduce_.
-    t1 = _make_input(rank, world_size, 1)
+    timeout = None if exit_ else timedelta(seconds=1)
     start = time.monotonic()
-    with pytest.raises(RuntimeError, match="Timed out"):
-        cpu_all_reduce_(t1, pg, timeout=timedelta(seconds=1))
-    assert time.monotonic() - start < 2.5
-    stateless_destroy_torch_distributed_process_group(pg)
-    assert pg not in shm_cpu_all_reduce._SHM_ALL_REDUCE_CACHE
+    with pytest.raises(RuntimeError, match="exited" if exit_ else "Timed out"):
+        cpu_all_reduce_(_make_input(rank, world_size, 1), pg, timeout=timeout)
+    assert time.monotonic() - start < 3
 
 
-def test_shm_cpu_all_reduce_active_timeout():
-    mp.spawn(_active_shm_timeout_worker, args=(2, get_open_port()), nprocs=2, join=True)
+@pytest.mark.parametrize("exit_", [True, False], ids=["peer_exits", "peer_hangs"])
+def test_cpu_all_reduce_peer_failure(exit_: bool):
+    mp.spawn(_peer_failure_worker, args=(2, get_open_port(), exit_), nprocs=2)
