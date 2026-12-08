@@ -195,7 +195,7 @@ def _metadata(folder: str) -> list[ParamMeta]:
     return [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights]
 
 
-def _stream_reload(worker, folder: str, planned: bool = False) -> dict:
+def _stream_reload(worker, folder: str, planned: bool) -> dict:
     """Reload `folder` through the worker's weight-update session; return the
     mode seen inside it, the allocator blocks it added or freed, and whether
     its peak stayed within a chunk plus twice the largest transformed
@@ -496,7 +496,7 @@ class RefitCase:
     reduce: tuple[int, int] | None = None
     # the planned run's fallbacks, name regex: reason
     fallbacks: dict[str, str] = field(default_factory=dict)
-    unplannable: str = ""  # why `check_plannable` refuses it: no planned run
+    unplannable: str = ""  # why `check_plannable` refuses it; skips the planned run
 
     @property
     def tp(self) -> int:
@@ -516,7 +516,8 @@ class RefitCase:
 
     @property
     def reference_key(self) -> tuple:
-        """Cases that differ only in sleep share a fresh-B reference."""
+        """Cases that differ only in sleep or delivery path share a fresh-B
+        reference."""
         return (*self.checkpoint_key, repr(self.parallel), repr(self.engine))
 
     @property
@@ -547,7 +548,8 @@ TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trt
 QWEN3_MOE = "Qwen/Qwen3-30B-A3B"
 CUT_TIMEOUT = pytest.mark.timeout(1800)  # the cut downloads before engines start
 CUT_QWEN3_MOE = dict(reduce=(2, 16), marks=(CUT_TIMEOUT,))  # top-8
-CUT_GPT_OSS = dict(reduce=(2, 8), engine=TRTLLM_MOE)  # sliding and full attention
+# cut to sliding and full attention, on the TRT-LLM MXFP4 MoE
+GPT_OSS_CUT = dict(reduce=(2, 8), engine=TRTLLM_MOE)
 NO_MM = {"limit_mm_per_prompt": {"image": 0, "video": 0}}
 
 REFIT_CASES = [
@@ -560,7 +562,13 @@ REFIT_CASES = [
     RefitCase("deepseek-v3", "bf16", DEEPSEEK_V3, marks=NIGHTLY),
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8),
     RefitCase("deepseek-v3", "nvfp4a16", f"{DEEPSEEK_V3}-NVFP4A16", marks=NIGHTLY),
-    RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
+    RefitCase(
+        "nemotron-h",
+        "bf16",
+        "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+        # the Mamba loader stores -exp(A_log) in place
+        fallbacks={r".*\.mixer\.A_log": "its loader reads the destination (aten.exp)"},
+    ),
     RefitCase("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", **CUT_QWEN3_MOE),
     RefitCase(
         "qwen3-moe",
@@ -568,10 +576,10 @@ REFIT_CASES = [
         QWEN3_MOE,
         **dict(CUT_QWEN3_MOE, marks=(*NIGHTLY, CUT_TIMEOUT)),
     ),
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, **CUT_GPT_OSS),  # padded MoE
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, **GPT_OSS_CUT),  # padded MoE
     # level 2 must keep the state post-load processing reruns from (e.g. the
     # TRT-LLM MXFP4 permute indices) and the plan's destination views
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, sleep=True, **CUT_GPT_OSS),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, sleep=True, **GPT_OSS_CUT),
     # Gated DeltaNet and full attention, FP8
     RefitCase(
         "qwen3.5-moe",
@@ -591,7 +599,7 @@ REFIT_CASES = [
     ),
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2_EP_EPLB, unplannable="EPLB"),
     RefitCase("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", TP2_EP, **CUT_QWEN3_MOE),
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, TP2_EP, **CUT_GPT_OSS),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, TP2_EP, **GPT_OSS_CUT),
 ]
 
 
@@ -626,8 +634,13 @@ def references() -> dict:
     return {}
 
 
-def _gpu_marks(num_gpus: int) -> list:
-    return [pytest.mark.distributed(num_gpus=num_gpus)] if num_gpus > 1 else []
+def _marks(case: RefitCase, planned: bool) -> list:
+    marks = list(case.marks)
+    if case.num_gpus > 1:
+        marks.append(pytest.mark.distributed(num_gpus=case.num_gpus))
+    if planned and case.unplannable:
+        marks.append(pytest.mark.skip(reason=f"the plan refuses {case.unplannable}"))
+    return marks
 
 
 @pytest.mark.skipif(
@@ -640,11 +653,10 @@ def _gpu_marks(num_gpus: int) -> list:
             c,
             planned,
             id=f"{c.id}-planned" if planned else c.id,
-            marks=[*c.marks, *_gpu_marks(c.num_gpus)],
+            marks=_marks(c, planned),
         )
         for c in REFIT_CASES
         for planned in (False, True)
-        if not (planned and c.unplannable)
     ],
 )
 @pytest.mark.asyncio
