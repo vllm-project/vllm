@@ -4,6 +4,7 @@
 import json
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import unquote
 
 import regex as re
 
@@ -122,7 +123,7 @@ class DotsToolParser(ToolParser):
             return schema["type"]
 
         ref = schema.get("$ref")
-        if isinstance(ref, str) and ref.startswith("#/"):
+        if isinstance(ref, str) and ref.startswith("#"):
             return self._resolve_param_type(
                 self._resolve_local_ref(root, ref), root, depth + 1
             )
@@ -141,12 +142,19 @@ class DotsToolParser(ToolParser):
 
     @staticmethod
     def _resolve_local_ref(root: dict[str, Any], ref: str) -> Any:
-        """Follow a local JSON pointer, e.g. `#/$defs/Name` or `#/definitions/Name`."""
+        """Follow a local JSON pointer (RFC 6901): `#`, `#/$defs/Name`, `#/anyOf/0`."""
+        pointer = unquote(ref[1:])
+        if pointer and not pointer.startswith("/"):
+            return None
         node: Any = root
-        for part in ref[2:].split("/"):
-            if not isinstance(node, dict):
+        for part in pointer.split("/")[1:]:
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, dict):
+                node = node.get(part)
+            elif isinstance(node, list) and part in map(str, range(len(node))):
+                node = node[int(part)]
+            else:
                 return None
-            node = node.get(part.replace("~1", "/").replace("~0", "~"))
         return node
 
     @staticmethod

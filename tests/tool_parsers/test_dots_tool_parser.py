@@ -127,8 +127,14 @@ def test_non_stream_xml_converts_schema_types_and_resolves_ref(
         # A pointer into a definition.
         ({"$ref": "#/$defs/Location/properties/floor"}, "7", 7),
         ({"$ref": "#/$defs/Location"}, '{"city": "Shanghai"}', {"city": "Shanghai"}),
+        # A pointer through an array index.
+        ({"$ref": "#/$defs/CountOrLabel/anyOf/0"}, "7", 7),
+        # The whole schema, and a percent-encoded definition name.
+        ({"$ref": "#"}, '{"arg": null}', {"arg": None}),
+        ({"$ref": "#/$defs/A%20B"}, "7", 7),
         # An unknown pointer falls back to a string.
         ({"$ref": "#/$defs/Missing"}, "7", "7"),
+        ({"$ref": "#/$defs/CountOrLabel/anyOf/2"}, "7", "7"),
     ],
 )
 def test_non_stream_xml_resolves_local_ref_pointers(
@@ -148,7 +154,11 @@ def test_non_stream_xml_resolves_local_ref_pointers(
                             "city": {"type": "string"},
                             "floor": {"type": "integer"},
                         },
-                    }
+                    },
+                    "CountOrLabel": {
+                        "anyOf": [{"type": "integer"}, {"type": "string"}]
+                    },
+                    "A B": {"type": "integer"},
                 },
                 "definitions": {"Count": {"type": "integer"}},
             },
