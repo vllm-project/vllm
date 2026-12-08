@@ -193,7 +193,9 @@ def gdp_prefill(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     device = q.device
     stream = torch._C._cuda_getCurrentRawStream(device.index)
+    # The device as well as the stream: every device's default stream is 0.
     key = (
+        device.index,
         stream,
         num_householder,
         _layout(q),

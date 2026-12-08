@@ -15,9 +15,10 @@ arguments the call would launch (bit-identical by construction).
 
 The key must hold everything but the tensors' addresses that the launches
 depend on: every scalar the wrapper passes, every tensor layout, the grid's
-inputs. `run` adds the stream and each tensor's address modulo 16 (Triton's
-alignment specialization). Tensors the call allocates and returns are
-allocated again with the same layout on replay. A call whose launches do not
+inputs. `run` adds the device, the stream and each tensor's address modulo 16
+(Triton's alignment specialization); the device because every device's
+default stream has the same handle, 0. Tensors the call allocates and returns
+are allocated again with the same layout on replay. A call whose launches do not
 all take the raw path, whose pointers do not all fall inside the given
 tensors, or that returns tensors sharing storage stays on its normal path.
 Calls must not launch non-Triton work that depends on more than the key
@@ -68,7 +69,7 @@ def run(key, tensors: tuple, fn):
             if dev is None:
                 dev = t.device.index
             align.append(t.data_ptr() & 15)
-    full_key = (key, torch._C._cuda_getCurrentRawStream(dev), tuple(align))
+    full_key = (key, dev, torch._C._cuda_getCurrentRawStream(dev), tuple(align))
     rp = _CACHE.get(full_key)
     if rp:
         return _replay(rp, tensors)

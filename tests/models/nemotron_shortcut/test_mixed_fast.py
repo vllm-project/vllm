@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.utils import multi_gpu_only
 from vllm.models.nemotron_shortcut.nvidia import launch_replay, mixed_fast
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -128,6 +129,35 @@ def test_launch_replay_matches_the_call(plain_run):
         assert torch.equal(out, ref)
     # Later calls replayed the recorded launches into newly allocated outputs.
     assert launch_replay.STATS["replay"] > before["replay"]
+
+
+@multi_gpu_only(num_gpus=2)
+def test_launch_replay_keeps_devices_apart(plain_run):
+    """Two GPUs in one process make the same call with the same layouts, each
+    on its default stream, whose handle is 0 on every device. Each device
+    records its own launches and replays them, never the other device's."""
+    n, a = 3000, 0.75
+    for index in (0, 1):
+        with torch.accelerator.device_index(index):
+            assert torch.cuda.current_stream() == torch.cuda.default_stream()
+            assert torch.cuda.current_stream().cuda_stream == 0
+            before = dict(launch_replay.STATS)
+            for seed in range(4):
+                x, y = _inputs(n, seed)
+                ref = torch.empty_like(y)
+                _plain_axpy(plain_run, x, y, ref, a)
+
+                def call(x=x, y=y):
+                    out = torch.empty_like(y)
+                    _launch(x, y, out, a)
+                    return out
+
+                out = launch_replay.run(("test_axpy_devices", n, a), (x, y), call)
+                torch.accelerator.synchronize()
+                assert out.device == x.device
+                assert torch.equal(out, ref)
+            assert launch_replay.STATS["record"] == before["record"] + 1
+            assert launch_replay.STATS["replay"] > before["replay"]
 
 
 @pytest.mark.parametrize("num_tokens", [1, 7, 300])

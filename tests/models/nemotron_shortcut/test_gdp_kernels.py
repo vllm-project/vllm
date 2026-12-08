@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.utils import multi_gpu_only
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -240,6 +241,56 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
         # tokens a few state entries drift by ~2.5e-3.
         torch.testing.assert_close(last[request], state[0], atol=5e-3, rtol=2e-2)
     torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@multi_gpu_only(num_gpus=2)
+def test_prefill_replay_keeps_devices_apart():
+    """Two GPUs in one process run a prefill of the same layout, each on its
+    default stream, whose handle is 0 on every device. Each device records
+    its own FlashInfer call and replays it, with that call's bits."""
+    from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+    lengths, heads, n = (5, 67), 4, 2
+    tokens = sum(lengths)
+    for index in (0, 1):
+        device = torch.device("cuda", index)
+        with torch.accelerator.device_index(index):
+            assert torch.cuda.current_stream() == torch.cuda.default_stream()
+            assert torch.cuda.current_stream().cuda_stream == 0
+            torch.manual_seed(index)
+            q = _normalize(torch.randn(tokens, heads, KEY, device=device)).bfloat16()
+            k = _normalize(torch.randn(tokens * n, heads, KEY, device=device))
+            k = k.bfloat16()
+            v = torch.randn(tokens * n, heads, VALUE, device=device).bfloat16()
+            g = torch.rand(tokens, heads, device=device) * 0.5 + 0.5
+            beta = torch.rand(tokens * n, heads, device=device)
+            initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device)
+            initial = initial * 0.1
+            starts = torch.tensor([0, *lengths], device=device).cumsum(0)
+            starts = starts.to(torch.int32)
+            ref_out, ref_last = chunk_gated_delta_product(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                num_householder=n,
+                initial_state=initial,
+                output_final_state=True,
+                cu_seqlens=starts,
+                use_qk_l2norm_in_kernel=False,
+            )
+            before = dict(gdp_prefill_fast.STATS)
+            for _ in range(4):
+                out, last = gdp_prefill_fast.gdp_prefill(
+                    q, k, v, g, beta, n, initial, starts
+                )
+                torch.accelerator.synchronize()
+                assert out.device == device and last.device == device
+                assert torch.equal(out, ref_out)
+                assert torch.equal(last, ref_last)
+            assert gdp_prefill_fast.STATS["recorded"] == before["recorded"] + 1
+            assert gdp_prefill_fast.STATS["fast"] > before["fast"]
 
 
 @pytest.mark.skipif(
