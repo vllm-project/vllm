@@ -179,7 +179,7 @@ OPT_AR_TOK = 67108864
 OPT_LEAN = 134217728
 # the light poll's waves; 1 scale dword, 2 pairs, 4 down, 8 ug; tiles a down
 # batch under the bit (0: as OPT_DOWN2 says)
-LEAN_ON = (1, 15, 0)
+LEAN_ON = (0, 15, 3)
 AR_TOK_MODE = 4
 K2_OPT = (
     OPT_SENTS
