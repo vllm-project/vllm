@@ -25,7 +25,7 @@ message instead.
 
 ```toml
 [dependencies]
-vllm-proto = "0.8"
+vllm-proto = "0.7"
 ```
 
 For example, import `vllm_proto::inference_client::InferenceClient`,
