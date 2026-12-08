@@ -367,7 +367,7 @@ def iterative_moe(
         else:
             final_hidden_states = final_hidden_states + current_hidden_states
 
-    return final_hidden_states.view(orig_shape)  # type: ignore
+    return final_hidden_states.view(orig_shape)
 
 
 NUM_EXPERTS = [8, 64, 192]
@@ -737,6 +737,7 @@ def test_host_resident_weights_take_sorted_path(
     """At small batch the naive path reads an expert once per (token, expert)
     pair. Weights read from host memory in place (UVA offloading) must take
     the sorted path instead, with the same output."""
+    from vllm.platforms import current_platform
     from vllm.utils.platform_utils import is_uva_available
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
@@ -787,7 +788,46 @@ def test_host_resident_weights_take_sorted_path(
         ref = torch_moe(a, w1.cuda(), w2.cuda(), score, topk)
     assert ref.abs().mean() > 0.1
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
-    assert bool(aligned) == host_resident
+    expected_aligned = host_resident or (current_platform.is_integrated_gpu() and m > 1)
+    assert bool(aligned) == expected_aligned
+
+
+@pytest.mark.parametrize("m", [1, 2, 4, 8])
+@pytest.mark.parametrize("is_integrated", [False, True])
+def test_integrated_gpu_expert_assignment(
+    m: int, is_integrated: bool, monkeypatch, workspace_init
+):
+    """Integrated GPUs (such as GB10 / DGX Spark) take the naive path only
+    at batch 1 to avoid repeated weight reads over unified memory.
+    Discrete GPUs preserve the heuristic threshold."""
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform, "is_integrated_gpu", lambda device_id=0: is_integrated
+    )
+    aligned: list[int] = []
+    align = fused_moe_module.moe_align_block_size
+
+    def counting_align(*args, **kwargs):
+        aligned.append(1)
+        return align(*args, **kwargs)
+
+    monkeypatch.setattr(fused_moe_module, "moe_align_block_size", counting_align)
+
+    set_random_seed(7)
+    e, n, k, topk, dtype = 128, 256, 128, 8, torch.bfloat16
+    a = torch.randn((m, k), device="cuda", dtype=dtype)
+    w1 = torch.randn((e, 2 * n, k), device="cuda", dtype=dtype) / 8
+    w2 = torch.randn((e, k, n), device="cuda", dtype=dtype) / 8
+    score = torch.randn((m, e), device="cuda", dtype=dtype)
+
+    with set_current_vllm_config(vllm_config):
+        out = fused_moe(a, w1, w2, score, topk, renormalize=False)
+        ref = torch_moe(a, w1, w2, score, topk)
+
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    expected_aligned = (m > 1) if is_integrated else (m * topk * 4 > e)
+    assert bool(aligned) == expected_aligned
 
 
 @pytest.mark.parametrize("m,n,k", FUSED_MOE_MNK_FACTORS_SMALL_M)
@@ -2076,6 +2116,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
         activation_config=ApplyMoEActivationConfig(
             clamp_limit=3.0, alpha=1.3, beta=0.5
         ),
+        _maybe_emulate_act_quant=lambda x: x,
     )
     hidden_states = torch.empty(2, 3, 4)
     expert_num_tokens = torch.tensor([1, 2], dtype=torch.int32)
@@ -2621,6 +2662,8 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
 
     prepare_finalize = object.__new__(DeepEPV2PrepareAndFinalize)
+    prepare_finalize.do_expand = False
+    prepare_finalize.do_cpu_sync = False
     prepare_finalize.defer_globalize = False
     prepare_finalize.rank_expert_offset = 0
     prepare_finalize.num_experts = 8
@@ -2633,13 +2676,16 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
     # Per-rank prefix sums; the last entry is the received token count.
     psum_recv_per_rank = torch.tensor([3, m_valid], dtype=torch.int32, device="cuda")
+    handle = SimpleNamespace(
+        psum_num_recv_tokens_per_scaleup_rank=psum_recv_per_rank,
+    )
 
     x_q, scale, meta, topk_ids, _ = prepare_finalize._receiver(
         SimpleNamespace(event=None),
         expert_x,
         recv_topk_idx,
         recv_topk_weights,
-        psum_recv_per_rank,
+        handle,
         None,
         quant_config,
         False,
