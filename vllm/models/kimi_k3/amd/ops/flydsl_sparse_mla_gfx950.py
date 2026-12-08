@@ -93,7 +93,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import GTensor, buf_base_i64, ptr_buf_
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith, llvm
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -122,6 +122,7 @@ _P_SHIFT = 8.0
 _SCALE_CAP_BITS = 0x43000000
 # QK K-operand reads kept in flight ahead of the MFMA that consumes them.
 _K_DEPTH = 2
+_SCAN_BATCH = 8  # x 256 idx entries per has_invalid scan load
 
 # LDS map (bytes). The small regions go first so their offsets fit the 16-bit
 # ds immediate.
@@ -358,8 +359,9 @@ def _pv_operands(p_rd, num_heads):
 
 def _pv_mfma(d0, v_a, pp, o):
     """O^T[d0 .. d0 + 3] += V^T P'^T for 4 output column chunks, in place."""
-    for i in range_constexpr(4):
-        for kk in range_constexpr(4):
+    # kk outer, so consecutive MFMAs target independent accumulators.
+    for kk in range_constexpr(4):
+        for i in range_constexpr(4):
             o[d0 + i] = _mfma_f16(_cvt_v8(v_a[i][kk]), pp[kk], o[d0 + i])
 
 
@@ -374,16 +376,30 @@ def _q_prologue(q_t, q_row, g, h_ok):
 
     Returns (q8 hi operands, hi E8M0, q8 lo operands, lo E8M0).
     """
-    va, vb = [], []
+    return _q_prologue_quant(_q_prologue_load(q_t, q_row, g), g, h_ok)
+
+
+def _q_prologue_load(q_t, q_row, g):
+    """Issue the raw q loads of _q_prologue (no use of the values)."""
+    raw_a, raw_b = [], []
     for j in range(4):
         c = 2 * j + g % 2
-        for hb, dst in ((0, va), (2, vb)):
+        for hb, dst in ((0, raw_a), (2, raw_b)):
             d0 = (hb + g // 2) * 128 + c * 16  # bf16 dims
             for k in range(2):
-                v = Vec(q_t.load(q_row + d0 // 2 + k * 4, vec_size=4))
-                dst.append(
-                    [fx.Float32(x) for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)]
-                )
+                dst.append(Vec(q_t.load(q_row + d0 // 2 + k * 4, vec_size=4)))
+    return raw_a, raw_b
+
+
+def _q_prologue_quant(raw, g, h_ok):
+    """Quantization half of _q_prologue on the loads of _q_prologue_load."""
+    raw_a, raw_b = raw
+    va, vb = [], []
+    for src, dst in ((raw_a, va), (raw_b, vb)):
+        for v in src:
+            dst.append(
+                [fx.Float32(x) for x in Vec(v.bitcast(fx.BFloat16)).to(fx.Float32)]
+            )
     va = [h_ok.select(x, fx.Float32(0.0)) for blk in va for x in blk]
     vb = [h_ok.select(x, fx.Float32(0.0)) for blk in vb for x in blk]
     am = []
@@ -489,7 +505,31 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         lane = tid % 64
         t = lane % 16  # QK: token row; S/O: head
         g = lane // 16
-        qi = fx.Int32(n_q - 1) - fx.Int32(fx.block_idx.x)  # long rows first
+        # WGs go round-robin over the 8 XCDs; give each XCD whole 64-row blocks
+        # so rows sharing KV records share one L2. Per 512-row chunk the XCD
+        # order is chosen so triangular (prefix-0) batches stay balanced. With
+        # <= 3 full chunks an odd last chunk, and any partial tail chunk, keep
+        # the identity order so the map stays a bijection.
+        bid = fx.Int32(fx.block_idx.x)
+        chunk = fx.Int32(512)
+        nc = fx.Int32(n_q) // chunk
+        odd = (nc % 2) == 1
+        small = nc <= 3
+        n_full = (odd & small).select(nc - 1, nc) * chunk
+        c = bid // chunk
+        j = bid % chunk
+        xx = j % 8
+        ll = j // 8
+        x_srp = ((c % 2) == 1).select(fx.Int32(7) - xx, xx)
+        tb = nc - 3
+        tt = c - tb
+        x_p1 = (xx + 4) % 8
+        x_p2 = (xx < 4).select(fx.Int32(6) - xx * 2, fx.Int32(15) - xx * 2)
+        x_tri = (tt == 0).select(xx, (tt == 1).select(x_p1, x_p2))
+        x_eff = (odd & (nc > 3) & (c >= tb)).select(x_tri, x_srp)
+        rank_m = c * chunk + x_eff * 64 + ll
+        rank = (bid < n_full).select(rank_m, bid)
+        qi = fx.Int32(n_q - 1) - rank  # long rows first
 
         q_t = GTensor(Q, dtype=T.i32, shape=(-1,))
         kv_base = buf_base_i64(KV)  # i64: the cache may span more than 4 GiB
@@ -501,41 +541,24 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         base = _readfirstlane(fx.ptrtoint(lds.raw.ptr))
 
         # ---- this row's CSR slice (wave-uniform)
-        r_beg = _readfirstlane(ip_t[qi])
-        r_end = _readfirstlane(ip_t[qi + 1])
-        r_len = r_end - r_beg
-        r_len = (r_len < 0).select(fx.Int32(0), r_len)
+        ip_beg = ip_t[qi]
+        ip_end = ip_t[qi + 1]
 
-        # ---- Q prologue: lane (h = t, g) holds all 128 dims of block g as fp8 hi/lo
+        # ---- Q prologue: lane (h = t, g) holds all 128 dims of block g as fp8 hi/lo.
+        # Quantization runs after the tile-0 DMA issue.
         h_ok = t < H
         h_safe = h_ok.select(t, fx.Int32(0))
         q_row = (qi * stride_q + h_safe * stride_qh) // 2  # i32 units (bf16 pairs)
-        q8, qs, q8l, qsl = _q_prologue(q_t, q_row, g, h_ok)
+        q_raw = _q_prologue_load(q_t, q_row, g)
         qr = [
             Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4))
             for i in range_constexpr(2)
         ]
 
-        # ---- tile count. has_invalid: tiles past the last entry >= 0 are
-        # skipped (the scan loop runs 0 times otherwise); -1 entries before it
-        # are masked as usual.
-        n_scan = ((r_len + 255) // 256) if has_invalid else fx.Int32(0)
-        zero = _raw(fx.Int32(0).ir_value())
-        for sc_c, sc_st in range(0, n_scan, 1, init=[zero, zero]):
-            lastp = fx.Int32(sc_st[0])
-            p0 = fx.Int32(sc_c) * 256 + lane * 4
-            v = Vec(idx_t.load(r_beg + p0, vec_size=4))
-            for j in range_constexpr(4):
-                pj = p0 + j
-                lastp = (pj < r_len).select(
-                    (fx.Int32(v[j]) >= 0).select(pj + 1, lastp), lastp
-                )
-            sc_fin = yield [lastp, fx.Int32(sc_st[1])]
-        lastp = fx.Int32(sc_fin[0]) if has_invalid else r_len
-        for sh in (1, 2, 4, 8, 16, 32):
-            o_ = fx.Int32(lastp).shuffle_xor(sh, 64)
-            lastp = (o_ > lastp).select(o_, lastp)
-        nt = _readfirstlane((lastp + (_TILE - 1)) // _TILE)
+        r_beg = _readfirstlane(ip_beg)
+        r_end = _readfirstlane(ip_end)
+        r_len = r_end - r_beg
+        r_len = (r_len < 0).select(fx.Int32(0), r_len)
 
         # Latent tile in LDS: 4 column blocks (bytes 128b..+128 of the record),
         # each [128 tokens][8 x 16 B] row-major with the 16-B chunk
@@ -566,7 +589,14 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
             + ((lane % 8) ^ (4 * (jj & 1) + lane // 16) ^ (2 * ((jj >> 1) & 1))) * 16
             for jj in range_constexpr(4)
         ]
-        dma_src = [((8 * j + lane // 8) & 63) * 4 for j in range(8)]
+        # DMA load j of lane needs the slot of token 8j + lane // 8. Wave w
+        # stages its 128 slots transposed in its own KS block (token T at
+        # dword 16(T % 8) + T // 8). The KS block is free from the svs reads
+        # (before barrier 2) to the next tile's KS store.
+        ks_blk = base + _KS_OFF + w * 512
+        dix_wr = ks_blk + ((lane % 8) * 16 + lane // 8) * 4
+        dix_rd = ks_blk + (lane // 8) * 64
+        sc = _dma_scope()
 
         ks_wr = base + _KS_OFF + ((w * 4 + g) * 32 + t) * 4
         ks_rd = base + _KS_OFF + (w * 4 * 32 + 4 * g) * 4
@@ -615,30 +645,84 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
                     )
             return out
 
-        def dma(ixd):
+        def dma_stage(ixd):
             ixs = [(fx.Int32(ix) >= 0).select(fx.Int32(ix), fx.Int32(0)) for ix in ixd]
-            for j in range_constexpr(16):
-                # The slot id is what gets permuted; its byte offset needs 64 bits.
-                ix = fx.Int32(
-                    rocdl.ds_bpermute(T.i32, _raw(dma_src[j % 8]), _raw(ixs[j // 8]))
-                )
+            for hh in range_constexpr(2):
+                _st(sc, Vec.from_elements([ixs[hh]], fx.Int32), dix_wr + 32 * hh, 4)
+
+        def dma_slots(half):
+            """Staged slots of DMA loads 8 half .. 8 half + 7 (two 16-B groups)."""
+            return [
+                _ld(sc, T.i32, 4, dix_rd + 4 * (8 * half + 4 * q), 16) for q in range(2)
+            ]
+
+        def dma(half, hv):
+            """Refill tokens 64 half .. 64 half + 63 of block w (DMA loads
+            8 half .. 8 half + 7) from the slots hv = dma_slots(half)."""
+            for j in range_constexpr(8 * half, 8 * half + 8):
+                vals = hv[(j - 8 * half) // 4]
+                # Slot ids are 32-bit; the byte offset needs 64 bits.
+                ix = fx.Int32(vals[j % 4])
                 src = _global_llvm_ptr(
                     kv_base + fx.Int64(ix) * RECORD_BYTES + fx.Int64(dma_c[j % 4])
                 )
                 dst = _lds_llvm_ptr(base + w * 16384 + (_V_OFF + j * 1024))
-                rocdl.global_load_lds(src, dst, 16, 0)
+                rocdl.global_load_lds(src, dst, 16, 0, alias_scopes=sc)
+
+        # Tile 1 is speculated from r_len: when nt <= 1 its indices only feed
+        # a not_last-guarded DMA and side loads whose values are never used,
+        # and nt > 1 implies r_len > _TILE, so it matches the nt-based choice.
+        t1 = (r_len > _TILE).select(fx.Int32(_TILE), fx.Int32(0))
+        ixq0 = ld_q_idx(fx.Int32(0))
+        ixd0 = ld_d_idx(fx.Int32(0))
+        ixq1 = ld_q_idx(t1)
+        ixd1 = ld_d_idx(t1)
+        # has_invalid: tiles past the last entry >= 0 are skipped. The p < r_len
+        # mask makes the batched scan's over-read (next row / bounded-descriptor
+        # zeros) harmless.
+        n_batch = _SCAN_BATCH if has_invalid else 0
+        scan_v = [
+            Vec(idx_t.load(r_beg + c * 256 + lane * 4, vec_size=4))
+            for c in range_constexpr(n_batch)
+        ]
+        dma_stage(ixd0)
+        hs0 = [dma_slots(0), dma_slots(1)]
+        for hf in range_constexpr(2):
+            dma(hf, hs0[hf])
+        side0 = ld_side(ixq0)
+
+        q8, qs, q8l, qsl = _q_prologue_quant(q_raw, g, h_ok)
+
+        # ---- tile count
+        lastp = fx.Int32(0)
+        for c in range_constexpr(n_batch):
+            for j in range_constexpr(4):
+                pj = lane * 4 + (c * 256 + j)
+                lastp = (pj < r_len).select(
+                    (fx.Int32(scan_v[c][j]) >= 0).select(pj + 1, lastp), lastp
+                )
+        n_scan = ((r_len + 255) // 256) if has_invalid else fx.Int32(0)
+        zero = _raw(fx.Int32(0).ir_value())
+        for sc_c, sc_st in range(
+            n_batch, n_scan, 1, init=[_raw(fx.Int32(lastp).ir_value()), zero]
+        ):
+            lastp = fx.Int32(sc_st[0])
+            p0 = fx.Int32(sc_c) * 256 + lane * 4
+            v = Vec(idx_t.load(r_beg + p0, vec_size=4))
+            for j in range_constexpr(4):
+                pj = p0 + j
+                lastp = (pj < r_len).select(
+                    (fx.Int32(v[j]) >= 0).select(pj + 1, lastp), lastp
+                )
+            sc_fin = yield [lastp, fx.Int32(sc_st[1])]
+        lastp = fx.Int32(sc_fin[0]) if has_invalid else r_len
+        for sh in (1, 2, 4, 8, 16, 32):
+            o_ = fx.Int32(lastp).shuffle_xor(sh, 64)
+            lastp = (o_ > lastp).select(o_, lastp)
+        nt = _readfirstlane((lastp + (_TILE - 1)) // _TILE)
 
         def nxt(tb, k):
             return (tb < (nt - k) * _TILE).select(tb + k * _TILE, tb)
-
-        # Prologue: tile 0 latent via DMA, tile 0 side data, indices of tile 1.
-        t1 = (nt > 1).select(fx.Int32(_TILE), fx.Int32(0))
-        ixq0 = ld_q_idx(fx.Int32(0))
-        ixd0 = ld_d_idx(fx.Int32(0))
-        dma(ixd0)
-        side0 = ld_side(ixq0)
-        ixq1 = ld_q_idx(t1)
-        ixd1 = ld_d_idx(t1)
 
         neg_inf = fx.Float32(-1.0e30)
         init = [_raw(neg_inf.ir_value()), _raw(fx.Float32(0.0).ir_value())]
@@ -660,9 +744,11 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
 
             # This tile's latent has landed (own DMA) and is visible (barrier).
             rocdl.s_waitcnt(vmcnt=0)
-            gpu.barrier()
+            rocdl.s_waitcnt(lgkmcnt=0)
+            _barrier()
             t2 = nxt(tb, 2)
             ixq_nn = ld_q_idx(t2)
+            ixd_nn = ld_d_idx(t2)
 
             # ---- QK (A = K rows from LDS, B = Q^T) -> S^T:
             # lane (h = t, g) holds tokens 16s + 4g + r.
@@ -698,6 +784,8 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
                 sg = _imin(_imax(sg, fx.Int32(1)), fx.Int32(_SCALE_CAP_BITS))
                 sg = (ixq_c[s] >= 0).select(sg, fx.Int32(0))
                 _lds_store(Vec.from_elements([sg], fx.Int32), T.i32, ks_wr + 64 * s, 4)
+            # side is dead from here.
+            side_n = ld_side(ixq_n)
 
             # S-layout token scales: svs[s][w'] = 4 f32 for tokens 16s + 4g + r.
             svs = [
@@ -718,20 +806,9 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
             tmax = _xmax(tmax)
             _lds_store(Vec.from_elements([tmax], fx.Float32), T.f32, mx_wr, 4)
             rocdl.s_waitcnt(lgkmcnt=0)
-            gpu.barrier()
+            _barrier()
 
             mx = _lds_load(T.f32, 4, mx_rd, 16)
-
-            def pv_reads(d0):
-                res = []
-                for i in range_constexpr(4):
-                    dc = d0 + i
-                    parts = []
-                    for hf in range_constexpr(2):
-                        for sub in range_constexpr(2):
-                            parts.append(_tr8(v_rd[sub] ^ (16 * dc), hf * 8192))
-                    res.append(parts)
-                return res
 
             m_new = m_old
             for j in range_constexpr(4):
@@ -752,22 +829,44 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
             ]
 
             _p_store_f16(pl, svs, p_wr, poff, p_wave_bytes)
-            rocdl.s_waitcnt(lgkmcnt=0)
-            gpu.barrier()
 
             # ---- PV for slice w: O^T[d, h] += V^T[d, tok] P'^T[tok, h]
-            pp = _pv_operands(p_rd, H)
-
-            va0 = pv_reads(0)
-            _pv_mfma(0, va0, pp, o)
-            va1 = pv_reads(4)
-            # Column block w is read only by this wave's PV: refill it for the
-            # next tile.
+            # Every wave finished its QK reads of block w before barrier 2 and
+            # only this wave's PV reads column block w, so a token half can be
+            # refilled for the next tile as soon as its V is read. Each
+            # accumulator still sees kk = 0, 1, 2, 3 in order.
+            vh0 = [
+                [_tr8(v_rd[sub] ^ (16 * dc), 0) for sub in range_constexpr(2)]
+                for dc in range_constexpr(8)
+            ]
+            # Slot staging is harmless on the last tile (wave-private KS
+            # block, free since the svs reads); only the loads are guarded.
+            dma_stage(ixd_n)
+            hv0 = dma_slots(0)
             rocdl.s_waitcnt(lgkmcnt=0)
-            _guarded(not_last, lambda _ixd=ixd_n: dma(_ixd))
-            _pv_mfma(4, va1, pp, o)
-            side_n = ld_side(ixq_n)
-            ixd_nn = ld_d_idx(t2)
+            _guarded(not_last, lambda _hv=hv0: dma(0, _hv))
+            _barrier()
+
+            pp = [
+                _ld(sc, T.i32, 4, p_rd + ((kk // 2) * 8 * H + (kk % 2) * H) * 16, 16)
+                for kk in range_constexpr(4)
+            ]
+            for sub in range_constexpr(2):
+                for dc in range_constexpr(8):
+                    o[dc] = _mfma_f16(_cvt_v8(vh0[dc][sub]), pp[sub], o[dc])
+            vh1 = [
+                [
+                    _tr8_scoped(sc, (fx.Int32(v_rd[sub]) ^ (16 * dc)) + 8192)
+                    for sub in range_constexpr(2)
+                ]
+                for dc in range_constexpr(8)
+            ]
+            hv1 = dma_slots(1)
+            rocdl.s_waitcnt(lgkmcnt=0)
+            _guarded(not_last, lambda _hv=hv1: dma(1, _hv))
+            for sub in range_constexpr(2):
+                for dc in range_constexpr(8):
+                    o[dc] = _mfma_f16(_cvt_v8(vh1[dc][sub]), pp[2 + sub], o[dc])
 
             fin = yield [m_new, l_new] + o + ixq_nn + ixd_nn + side_n + ixq_n
 
@@ -776,7 +875,7 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
         l_w = _xsum(fx.Float32(fin[1]))
         _lds_store(Vec.from_elements([l_w], fx.Float32), T.f32, mx_wr, 4)
         rocdl.s_waitcnt(lgkmcnt=0)
-        gpu.barrier()
+        _barrier()
         lv = _lds_load(T.f32, 4, mx_rd, 16)
         l_tot = (
             fx.Float32(lv[0])
@@ -795,10 +894,10 @@ def build_sparse_mla_fp8ds_module(num_heads, has_invalid, return_lse):
 
             val = bf.bitcast(fx.Int32)
 
-            def _st(_v=val, _off=o_base + dc * 8):
+            def _st_o(_v=val, _off=o_base + dc * 8):
                 o_t.store(_off, _v, vec_size=2)
 
-            _guarded(h_ok, _st)
+            _guarded(h_ok, _st_o)
 
         if const_expr(return_lse):
             # Natural-log LSE of softmax_scale * q.k over the unmasked keys;
@@ -870,13 +969,17 @@ _MH_NEG = -1.0e30
 # KV tile and its LDS stage: latent 2 x [_MH_TILE][256 B], rope
 # [_MH_TILE][128 B], scales [_MH_TILE][16 B] (one 1 KB DMA job).
 _MH_TILE = 32
-_MH_NS16 = _MH_TILE // 16  # QK subtiles a tile
+_MH_NS16 = _MH_TILE // 16  # QK sub-tiles a tile
 _MH_ROPE_OFF = _MH_TILE * 512
 _MH_SC_OFF = _MH_ROPE_OFF + _MH_TILE * 128
 _MH_STAGE = _MH_SC_OFF + 1024
 _MH_XCH_OFF = 2 * _MH_STAGE  # after the 2 stages: the QK partials exchange
 # Epilogue: a wave's O tile as bf16 [16 heads][256 dims], row pitch 512 + 16 B.
 _MH_OP = 528
+# Shared f16 V operands from hg >= _MH_FB_MINHG (slower at hg 3), each read
+# _MH_FB_AHEAD MFMAs ahead (further ahead spills VGPRs).
+_MH_FB_MINHG = 6
+_MH_FB_AHEAD = 2
 # Latent / rope DMA jobs of 1 KB a tile; + 1 scale job.
 _MH_NL, _MH_NR = _MH_TILE // 2, _MH_TILE // 8
 _MH_NJ = _MH_NL + _MH_NR + 1
@@ -1008,8 +1111,14 @@ def build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, hg, waves_per_eu):
     nsplit = H // 16 // hg
     W = 2 * hg  # waves
     NTH = 64 * W
-    LDS = max(_MH_XCH_OFF + hg * 2 * _MH_NS16 * 1024, W * 16 * _MH_OP)
+    # Shared V operands [16 half + d][lane][16 B], single buffered: tile t's PV
+    # reads feed MFMAs pinned before tile t + 1's top barrier.
+    use_fb = hg >= _MH_FB_MINHG
+    FB_OFF = _MH_XCH_OFF + hg * 2 * _MH_NS16 * 1024
+    FB_UNITS = 2 * 16  # (half, output block d)
+    LDS = max(FB_OFF + (FB_UNITS * 1024 if use_fb else 0), W * 16 * _MH_OP)
     J = (_MH_NJ + W - 1) // W  # DMA instructions per wave per tile
+    q_early = hg == 3  # neutral to slower on the other builds
 
     name = (
         f"sparse_mla_fp8ds_mh_gfx950_h{H}_g{hg}_w{waves_per_eu}"
@@ -1045,12 +1154,13 @@ def build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, hg, waves_per_eu):
         grp = w // 2
         half = w % 2
         bid = fx.Int32(fx.block_idx.x)
+        # Workgroups go round-robin over the 8 XCDs: give each XCD a
+        # contiguous run of (row, split) so a row's splits, and neighbouring
+        # rows of one sequence, share one L2.
+        per = fx.Int32(n_q * nsplit) // 8
+        sw = (bid % 8) * per + bid // 8
+        bid = (bid < per * 8).select(sw, bid)
         if const_expr(nsplit > 1):
-            # Workgroups go round-robin over the 8 XCDs: give each XCD a
-            # contiguous run of (row, split) so a row's splits share one L2.
-            per = fx.Int32(n_q * nsplit) // 8
-            sw = (bid % 8) * per + bid // 8
-            bid = (bid < per * 8).select(sw, bid)
             sp = bid % nsplit
             qi = bid // nsplit
         else:
@@ -1081,7 +1191,28 @@ def build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, hg, waves_per_eu):
         )
         r_len = r_end - r_beg
         r_len = (r_len < 0).select(fx.Int32(0), r_len)
+
+        def load_q():
+            """Q: lane (h = l16, d = g) holds, for scale block 2 half + j, dims
+            32d .. 32d + 31 as fp8 hi / lo (one E8M0 per head and block), and
+            rope dims 32 half + 8d .. + 7 (bf16)."""
+            q_row = (qi * stride_q + head * stride_qh) // 2  # i32 units
+            qv = []
+            for j in range_constexpr(2):
+                d0 = (256 * half + 128 * j + 32 * g) // 2
+                parts = [
+                    Vec(q_t.load(q_row + d0 + 4 * k, vec_size=4)) for k in range(4)
+                ]
+                qv.append([fx.Int32(p[i]) for p in parts for i in range(4)])
+            qr = Vec(
+                q_t.load(q_row + (KV_LORA_RANK + 32 * half + 8 * g) // 2, vec_size=4)
+            )
+            _order()
+            return qv, qr
+
         idxv = [fx.Int32(idx_t[r_beg + _MH_TILE * t + lane]) for t in range(2)]
+        if const_expr(q_early):
+            qv, qr = load_q()
         # Masked tail positions gather the row's first key. An empty row computes
         # no tile; its tile-0 gather reads row 0, never indices[r_beg], which lies
         # past the row (possibly past the valid part of the index buffer).
@@ -1142,21 +1273,12 @@ def build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, hg, waves_per_eu):
 
         dma(idxv[0], fx.Int32(0), fx.Int32(0))
         _order()
-        # ---- Q: lane (h = l16, d = g) holds, for scale block 2 half + j, dims
-        # 32d .. 32d + 31 as fp8 hi / lo (one E8M0 per head and block), and rope
-        # dims 32 half + 8d .. + 7 (bf16).
-        q_row = (qi * stride_q + head * stride_qh) // 2  # i32 units
-        qv = []
-        for j in range_constexpr(2):
-            d0 = (256 * half + 128 * j + 32 * g) // 2
-            parts = [Vec(q_t.load(q_row + d0 + 4 * k, vec_size=4)) for k in range(4)]
-            qv.append([fx.Int32(p[i]) for p in parts for i in range(4)])  # 32 bf16
-        qr = Vec(q_t.load(q_row + (KV_LORA_RANK + 32 * half + 8 * g) // 2, vec_size=4))
-        _order()
+        if const_expr(not q_early):
+            qv, qr = load_q()
 
         nt = _readfirstlane((r_len + (_MH_TILE - 1)) // _MH_TILE)
 
-        # ---- quantize Q (waits for the Q loads only; the DMA was issued after them)
+        # ---- quantize Q (waits for the Q loads; with q_early, not for the DMA)
         q8, q8l, qs, qsl = [], [], [], []
         for j in range_constexpr(2):
             a = _amax_bf16(qv[j])
@@ -1320,6 +1442,8 @@ def build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, hg, waves_per_eu):
                         psc.append(_imin(fx.Int32(sv), fx.Int32(_SCALE_CAP_BITS)))
                 return rd, psc
 
+            if const_expr(use_fb):
+                return pv_phase_fb(sb, ps0, sl, m_cl, l_new, o)
             nxt = pv_reads(0)
             pl = None
             pp = None
@@ -1347,6 +1471,71 @@ def build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, hg, waves_per_eu):
             o[12:16] = _order(o[12:16])
             return o, l_new
 
+        def pv_phase_fb(sb, ps0, sl, m_cl, l_new, o):
+            """pv_phase on the shared f16 V operands."""
+            fbr = base + FB_OFF + 1024 * 16 * half + 16 * lane
+
+            def rd(d):
+                return _ld(sc, T.i32, 4, fbr + 1024 * d, 16)
+
+            def psc_reads(q):
+                ps = []
+                for i in range_constexpr(8):
+                    tok = 16 * (i // 4) + i % 4
+                    sv = _ld(sc, T.i32, 1, sb + ps0 + 4 * (q // 2) + 16 * tok, 4)
+                    ps.append(_imin(fx.Int32(sv), fx.Int32(_SCALE_CAP_BITS)))
+                return ps
+
+            ops = [rd(d) for d in range(_MH_FB_AHEAD)]
+            psc = [psc_reads(0), None]
+            _order()
+            pl = [(sl[i] - m_cl).exp2(fastmath="afn") for i in range(8)]
+            for x in pl:
+                l_new = l_new + x
+            pp = None
+            for d in range_constexpr(16):
+                q = d // 4
+                if const_expr(d + _MH_FB_AHEAD < 16):
+                    ops.append(rd(d + _MH_FB_AHEAD))
+                if const_expr(d == 4):
+                    psc[1] = psc_reads(2)
+                if const_expr(d % 4 == 0 and q > 0):
+                    o[4 * (q - 1) : 4 * q] = _order(o[4 * (q - 1) : 4 * q])
+                else:
+                    _order()
+                if const_expr(d % 8 == 0):
+                    vals = [pl[i] * _f32(psc[d // 8][i]) for i in range(8)]
+                    pp = (
+                        Vec.from_elements(vals, fx.Float32)
+                        .to(fx.Float16)
+                        .bitcast(fx.Int32)
+                    )
+                o[d] = _mfma_f16(ops[d], pp, o[d])
+                ops[d] = None
+            o[12:16] = _order(o[12:16])
+            return o, l_new
+
+        def cvt_phase(sb, offs):
+            """Convert the tile's V once for the workgroup: unit u = 16 half + d
+            is the tr8 read PV wave (half, lane) does for output block d, as f16,
+            stored at FB_OFF + 1024 u + 16 lane (wave-uniform u)."""
+            pv_nh = offs[5] - half * (_MH_TILE * 256)
+            nr = (FB_UNITS + W - 1) // W
+            # All reads first, then convert + store. A partial last round
+            # redoes unit u - FB_UNITS (same bytes to the same place).
+            us, rds = [], []
+            for k in range_constexpr(nr):
+                u = w + W * k
+                if const_expr(W * (k + 1) > FB_UNITS):
+                    u = (u < FB_UNITS).select(u, u - FB_UNITS)
+                hu = u // 16
+                d = u % 16
+                src = (sb + pv_nh + hu * (_MH_TILE * 256)) ^ (16 * d)
+                us.append(u)
+                rds.append(_tr8_scoped(sc, src))
+            for k in range_constexpr(nr):
+                _st(sc, _cvt_v8(rds[k]), base + FB_OFF + 1024 * us[k] + 16 * lane, 16)
+
         offs = lane_offsets(lane)
         init = [_raw(fx.Float32(_MH_NEG).ir_value()), _raw(fx.Float32(0.0).ir_value())]
         init += [_raw(Vec.filled(4, 0.0, fx.Float32).ir_value()) for _ in range(16)]
@@ -1372,6 +1561,9 @@ def build_sparse_mla_fp8ds_mh_module(num_heads, return_lse, hg, waves_per_eu):
             )
             idxv_n = fx.Int32(idx_t[r_beg + tb + 2 * _MH_TILE + lane])
             qk_phase(sb, offs)
+            if const_expr(use_fb):
+                # The barrier below publishes the f16 operands.
+                cvt_phase(sb, offs)
             rocdl.s_waitcnt(lgkmcnt=0)
             _barrier()
             sl = read_s(offs)
