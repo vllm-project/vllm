@@ -1511,7 +1511,10 @@ def test_flashinfer_avoids_seq_lens_copy_without_spec_tokens(
     device = torch.device(f"{DEVICE_TYPE}:0")
     # Include a one-token final chunk and both partial and full KV pages.
     common_attn_metadata = create_common_attn_metadata(
-        BatchSpec(seq_lens=[17, 20, 32], query_lens=[1, 4, 16]), 16, device
+        BatchSpec(seq_lens=[17, 20, 48], query_lens=[1, 4, 16]),
+        16,
+        device,
+        arange_block_indices=True,
     )
     if not has_upper_bound:
         common_attn_metadata.seq_lens_cpu_upper_bound = None
@@ -1534,8 +1537,11 @@ def test_flashinfer_avoids_seq_lens_copy_without_spec_tokens(
     assert copy_to_cpu.call_count == expected_copies
     assert metadata.num_decodes == 1
     assert metadata.num_prefills == 2
-    assert builder.paged_kv_indptr.cpu[:4].tolist() == [0, 2, 4, 6]
+    assert builder.paged_kv_indptr.cpu[:4].tolist() == [0, 2, 4, 7]
     assert builder.paged_kv_last_page_len.cpu[:3].tolist() == [1, 4, 16]
+    assert builder.paged_kv_indptr.gpu[:4].tolist() == [0, 2, 4, 7]
+    assert builder.paged_kv_last_page_len.gpu[:3].tolist() == [1, 4, 16]
+    assert builder.paged_kv_indices[:7].tolist() == [0, 1, 3, 4, 6, 7, 8]
 
 
 @pytest.mark.skipif(

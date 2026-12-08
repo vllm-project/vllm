@@ -1794,6 +1794,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self,
         num_blocks_np: np.ndarray,
         seq_lens_np: np.ndarray,
+        seq_lens: torch.Tensor,
         block_table_tensor: torch.Tensor,
         num_reqs: int,
         page_size: int,
@@ -1809,9 +1810,15 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         np.cumsum(
             num_blocks_np, dtype=np.int32, out=self.paged_kv_indptr.np[1 : num_reqs + 1]
         )
-        paged_kv_indptr = self.paged_kv_indptr.copy_to_gpu(num_reqs + 1)
+        if self.use_dcp:
+            # The host lengths also account for DCP's rank-local past context.
+            paged_kv_indptr = self.paged_kv_indptr.copy_to_gpu(num_reqs + 1)
+        else:
+            # Page metadata built from device lengths need not queue behind
+            # bulk KV restores on the host-to-device copy engine.
+            paged_kv_indptr = self.paged_kv_indptr.gpu[: num_reqs + 1]
+            _fill_paged_kv_indptr(seq_lens[:num_reqs], page_size, paged_kv_indptr)
 
-        # write self.paged_kv_indices inplace
         num_actual_pages = self.paged_kv_indptr.np[num_reqs]
         paged_kv_indices = self.paged_kv_indices[:num_actual_pages]
         _copy_page_indices_kernel[(num_reqs,)](
@@ -1819,6 +1826,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             block_table_tensor,
             block_table_tensor.stride(0),
             paged_kv_indptr,
+            None if self.use_dcp else seq_lens,
+            self.paged_kv_last_page_len.gpu,
+            SEQ_LENS_STRIDE=seq_lens.stride(0),
+            PAGE_SIZE=page_size,
             BLOCK_SIZE=1024,
         )
 
@@ -1829,7 +1840,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             page_size,
             paged_kv_last_page_len_np,
         )
-        self.paged_kv_last_page_len.copy_to_gpu(num_reqs)
+        if self.use_dcp:
+            self.paged_kv_last_page_len.copy_to_gpu(num_reqs)
         return paged_kv_indices
 
     def build(
@@ -2061,6 +2073,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             paged_kv_indices = self._compute_flashinfer_kv_metadata(
                 num_blocks_np,
                 seq_lens_np,
+                seq_lens,
                 block_table_tensor,
                 num_reqs,
                 page_size,
@@ -2096,16 +2109,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # This is the cumulative sum of the number of KV cache
                 # blocks per prefill request.
                 prefill_seq_lens = seq_lens[prefill_start:]
-                num_blocks_per_req = (prefill_seq_lens + page_size - 1) // page_size
                 paged_kv_indptr_prefill_gpu = self.paged_kv_indptr.gpu[
                     prefill_start : num_reqs + 1
                 ]
-                # Assign to slice to avoid cpu sync.
-                paged_kv_indptr_prefill_gpu[:1] = 0
-                torch.cumsum(
-                    num_blocks_per_req,
-                    dim=0,
-                    out=paged_kv_indptr_prefill_gpu[1:],
+                _fill_paged_kv_indptr(
+                    prefill_seq_lens, page_size, paged_kv_indptr_prefill_gpu
                 )
                 # Compute max_q_len for prefill requests
                 query_lens_prefill_cpu = (
@@ -3479,12 +3487,24 @@ def fast_plan_decode(
     )
 
 
+def _fill_paged_kv_indptr(
+    seq_lens: torch.Tensor, page_size: int, out: torch.Tensor
+) -> None:
+    out[:1].zero_()
+    num_blocks = (seq_lens + (page_size - 1)) // page_size
+    torch.cumsum(num_blocks, dim=0, out=out[1:])
+
+
 @triton.jit
 def _copy_page_indices_kernel(
     page_indices,
     block_table,
     block_table_stride,
     cu_num_blocks,
+    seq_lens,
+    last_page_lens,
+    SEQ_LENS_STRIDE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
@@ -3492,6 +3512,12 @@ def _copy_page_indices_kernel(
     start_idx = tl.load(cu_num_blocks + req_idx)
     end_idx = tl.load(cu_num_blocks + req_idx + 1)
     num_blocks = end_idx - start_idx
+    if seq_lens is not None:
+        seq_len = tl.load(seq_lens + req_idx * SEQ_LENS_STRIDE)
+        last_page_len = tl.where(
+            num_blocks > 0, seq_len - (num_blocks - 1) * PAGE_SIZE, 0
+        )
+        tl.store(last_page_lens + req_idx, last_page_len)
 
     offset = tl.arange(0, BLOCK_SIZE)
     for i in tl.range(0, num_blocks, BLOCK_SIZE):
