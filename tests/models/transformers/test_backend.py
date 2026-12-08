@@ -1599,7 +1599,7 @@ def test_joining_into_a_quantized_module_is_rejected():
     wte += [("model.wte.new_embedding", torch.rand(1, 2))]
 
     model.embed_tokens.quant_method = SimpleNamespace(uses_meta_device=False)
-    with pytest.raises(ValueError, match="into a quantized module is not supported"):
+    with pytest.raises(ValueError, match="quantized module is not supported"):
         list(convert(wte))
     model.embed_tokens.quant_method.uses_meta_device = True
     assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
@@ -1640,9 +1640,9 @@ _CHECK_DIMS_CASES = {
 def test_convert_weights_transposes_fused_experts(
     proj, shape, experts_transposed, loads_transposed, dist_init, default_vllm_config
 ):
-    """Qwen3-VL-MoE's `Transpose(check_dims=True)` keeps experts already shaped like
-    the Transformers weight, sized from vLLM's fused experts, which then load it by
-    `is_fused_checkpoint_transposed`."""
+    """Qwen3-VL-MoE's `Transpose(check_dims=True)` transposes fused experts unless
+    they are already in Transformers' layout, sized from vLLM's experts, also into
+    experts that vLLM loads transposed."""
     name = f"mlp.experts.{proj}"
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     stub = _experts_stub(

@@ -1102,12 +1102,12 @@ class Base(
         def get_parameter(name: str) -> torch.Tensor:
             """A tensor shaped like the Transformers weight `name` (its module's, for
             a bias), which `Split` and `Transpose(check_dims=True)` read. vLLM's
-            layers keep its full sizes when sharded or fused."""
+            layers keep the full sizes when sharded or fused."""
             module, shard_id = loaded_by(name) or (None, None)
             shape = None
             if isinstance(module, RoutedExperts):
                 mapping = module.get_expert_mapping(include_fused=True)
-                # All experts' gate and up (`w1`) or down (`w2`) weights in one tensor
+                # The fused gate and up (first shard `w1`) or down (`w2`) weights
                 shard = next((s for _, w, _, s in mapping if name.endswith(w)), None)
                 if shard is not None:
                     cfg = module.moe_config
@@ -1134,7 +1134,7 @@ class Base(
             if shape is None:
                 raise ValueError(
                     f"Cannot size {name!r} for a weight converter from "
-                    f"{type(module).__name__}"
+                    f"{module and type(module).__name__}"
                 )
             return torch.empty(shape, device="meta")
 
@@ -1198,10 +1198,10 @@ class Base(
             online = getattr(quant_method, "uses_meta_device", False)
             quantized = not isinstance(quant_method, UNQUANTIZED_METHODS) and not online
             # Only a split converts the other tensors (e.g. scales) of a quantized
-            # module too (above)
+            # linear too (above)
             ops = {type(op).__name__ for op in converter.operations}
-            split = ops <= {"Chunk", "Split"}
-            if quantized and split:
+            is_split = ops <= {"Chunk", "Split"} and isinstance(loader[0], LinearBase)
+            if quantized and is_split:
                 # A tensor in another dtype isn't quantized like the module (e.g. one
                 # the quantization config ignores by its checkpoint name)
                 dtype = getattr(getattr(loader[0], "weight", None), "dtype", None)
@@ -1219,7 +1219,7 @@ class Base(
                 # Any other converter may only leave it as it is (e.g. a `Transpose`
                 # with `check_dims` of a tensor already laid out like the weight)
                 changed = any(t is not tensor for t in converted.values())
-                if quantized and not split and changed:
+                if quantized and not is_split and changed:
                     raise ValueError(
                         f"Cannot convert {name!r} into {converter.target_patterns}: "
                         "converting into a quantized module is not supported."
