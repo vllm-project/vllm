@@ -454,20 +454,40 @@ def test_vit_window_attention_merger_batched_matches_per_slice(
             got_h, got_sizes, got_mask = merger(hidden, tgt_sizes, attn_mask)
             assert attn_calls == 1
 
-            # Per-slice reference through the exact same real merger module.
+            # Pre-batching per-slice dataflow oracle using the real sublayers.
             ref_slices = []
             ref_new_sizes = []
             for b, (h, w) in enumerate(sizes):
-                mask_b = (
-                    torch.zeros(1, 1, 1, h * w, dtype=dtype, device=device)
-                    if with_mask
-                    else None
+                nh, nw = h // 2, w // 2
+                hs = hidden[b, : h * w, :]
+                normed = merger.layer_norm1(hs)
+                win = (
+                    normed.view(nh, 2, nw, 2, embed_dim)
+                    .permute(0, 2, 1, 3, 4)
+                    .contiguous()
+                    .view(nh * nw, 4, embed_dim)
                 )
-                hs_b, ts_b, _ = merger(
-                    hidden[b : b + 1, : h * w], tgt_sizes[b : b + 1], mask_b
+                attn_out = (
+                    merger.self_attn(win)
+                    .view(nh, nw, 2, 2, embed_dim)
+                    .permute(0, 2, 1, 3, 4)
+                    .contiguous()
+                    .view(h * w, embed_dim)
                 )
-                ref_slices.append(hs_b[0])
-                ref_new_sizes.append(ts_b[0].tolist())
+                hs = hs + attn_out
+                win2 = (
+                    hs.view(nh, 2, nw, 2, embed_dim).permute(0, 2, 1, 3, 4).contiguous()
+                )
+                res = win2.reshape(nh * nw, 4, embed_dim).mean(dim=1)
+                mlp_in = win2.reshape(nh * nw, 4 * embed_dim)
+                out_b = (
+                    merger.linear_2(
+                        merger.act(merger.linear_1(merger.pre_norm(mlp_in)))
+                    )
+                    + res
+                )
+                ref_slices.append(out_b)
+                ref_new_sizes.append([nh, nw])
     finally:
         hook.remove()
 
@@ -546,10 +566,20 @@ def test_merger_batched_matches_per_slice(sizes: list[list[int]], times: int):
             got = merger(hidden, tgt_sizes)
             assert mlp_calls == 1
 
-            ref = [
-                merger(hidden[b : b + 1, : h * w], tgt_sizes[b : b + 1])[0]
-                for b, (h, w) in enumerate(sizes)
-            ]
+            # Pre-batching per-slice dataflow oracle using the real MLP stages.
+            ref = []
+            for b, (h, w) in enumerate(sizes):
+                hs = hidden[b, : h * w, :]
+                cur_h, cur_w = h, w
+                for mlp in merger.mlp:
+                    cur_h, cur_w = cur_h // 2, cur_w // 2
+                    hs = (
+                        hs.reshape(cur_h, 2, cur_w, 2, -1)
+                        .permute(0, 2, 1, 3, 4)
+                        .reshape(cur_h * cur_w, 4 * hs.shape[-1])
+                    )
+                    hs = mlp(hs)
+                ref.append(hs)
     finally:
         hook.remove()
 
