@@ -1056,6 +1056,7 @@ def _vision_norm_model(use_layernorm=True):
     return model
 
 
+@pytest.mark.core_model
 @pytest.mark.parametrize("mode", ["image", "dynamic", "video"])
 @pytest.mark.parametrize("use_layernorm", [True, False])
 def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
@@ -1090,6 +1091,7 @@ def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
     torch.testing.assert_close(output, expected)
 
 
+@pytest.mark.core_model
 @pytest.mark.parametrize(
     ("flag", "num_nextn_predict_layers", "expected"),
     [
