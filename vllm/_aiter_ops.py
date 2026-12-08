@@ -5050,11 +5050,9 @@ class rocm_aiter_ops:
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
-        kv_cache_layout: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gated ([q | gate] heads, GemmaRMSNorm) QK-norm + RoPE/MRoPE from packed
-        qkv; K/V go to the caches in kv_cache_layout ("HND" or "SHUFFLE").
-        Returns (q, gate), each [T, heads * head_dim]."""
+        qkv; K/V go to the HND caches. Returns (q, gate), each [T, heads * head_dim]."""
         from aiter.ops.triton.rope.fused_qkv_split_qk_norm_rope_cache import (
             fused_qkv_split_qk_norm_rope_cache,
         )
@@ -5079,7 +5077,7 @@ class rocm_aiter_ops:
             attn_output_gate=True,
             eps=eps,
             gated_qkv_layout="interleaved",
-            kv_cache_layout=kv_cache_layout,
+            kv_cache_layout="HND",
             mrope_section=mrope_section,
             mrope_interleaved=mrope_interleaved,
             return_gate=True,
