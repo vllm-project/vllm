@@ -466,13 +466,15 @@ class TestAbsPosEmbedCache:
             def counting_triton(
                 out: torch.Tensor,
                 src_2d: torch.Tensor,
-                src_size: int,
-                tgt_grid: int,
-                has_cls: bool,
+                src_h: int,
+                src_w: int,
+                tgt_h: int,
+                tgt_w: int,
+                num_prefix_tokens: int = 0,
             ) -> None:
                 nonlocal triton_calls
                 triton_calls += 1
-                orig_triton(out, src_2d, src_size, tgt_grid, has_cls)
+                orig_triton(out, src_2d, src_h, src_w, tgt_h, tgt_w, num_prefix_tokens)
 
             monkeypatch.setattr(
                 pos_embed_mod, "interpolate_bicubic_aa_2d", counting_triton
@@ -495,6 +497,36 @@ class TestAbsPosEmbedCache:
                 assert len(layer_gpu._entries) == 0
                 assert torch.equal(out[:, :1], ref[:, :1])
                 torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+                # Rectangular + multi-prefix (num_prefix_tokens=2) hits Triton too.
+                calls_before = triton_calls
+                layer_rect = InterpolatedPosEmbed(num_prefix_tokens=2).cuda()
+                weight_rect = torch.randn(
+                    1, 2 + 12 * 16, 128, device="cuda", dtype=torch.bfloat16
+                )
+                with torch.inference_mode():
+                    out_rect = layer_rect(weight_rect, (8, 10), src_size=(12, 16))
+                assert triton_calls == calls_before + 1
+                ref_rect_patches = (
+                    F.interpolate(
+                        weight_rect[0, 2:]
+                        .view(1, 12, 16, 128)
+                        .permute(0, 3, 1, 2)
+                        .float(),
+                        size=(8, 10),
+                        mode="bicubic",
+                        align_corners=False,
+                        antialias=True,
+                    )
+                    .to(torch.bfloat16)
+                    .permute(0, 2, 3, 1)
+                    .reshape(80, 128)
+                )
+                ref_rect = torch.cat(
+                    [weight_rect[0, :2], ref_rect_patches], dim=0
+                ).unsqueeze(0)
+                assert torch.equal(out_rect[:, :2], ref_rect[:, :2])
+                torch.testing.assert_close(out_rect, ref_rect, atol=1e-2, rtol=1e-2)
 
                 # Native fallback (bilinear) also traces cleanly with fullgraph=True.
                 layer_bil = InterpolatedPosEmbed(

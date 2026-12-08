@@ -4,6 +4,7 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from vllm.kernels.triton.bicubic_pos_embed import interpolate_bicubic_aa_2d
 from vllm.model_executor.layers.interp_pos_embed import InterpolatedPosEmbed
@@ -49,7 +50,9 @@ def test_interpolate_cls_abs_pos_matches_native(
     actual = torch.empty(1, tgt_grid * tgt_grid + 1, dim, device="cuda", dtype=dtype)
 
     with torch.inference_mode():
-        interpolate_bicubic_aa_2d(actual, abs_pos.squeeze(0), src_grid, tgt_grid, True)
+        interpolate_bicubic_aa_2d(
+            actual, abs_pos.squeeze(0), src_grid, src_grid, tgt_grid, tgt_grid, 1
+        )
         expected = interpolate_cls_abs_pos(abs_pos, tgt_grid)
 
     assert actual.shape == expected.shape
@@ -87,7 +90,13 @@ def test_interpolate_2d_abs_pos_matches_native(
 
     with torch.inference_mode():
         interpolate_bicubic_aa_2d(
-            actual, abs_pos.reshape(src_grid * src_grid, dim), src_grid, tgt_grid, False
+            actual,
+            abs_pos.reshape(src_grid * src_grid, dim),
+            src_grid,
+            src_grid,
+            tgt_grid,
+            tgt_grid,
+            0,
         )
         expected = ImageEncoderViT._interpolate_abs_pos(abs_pos, tgt_grid)
 
@@ -102,18 +111,92 @@ def test_interpolate_2d_abs_pos_matches_native(
     not (HAS_TRITON and torch.cuda.is_available()),
     reason="CUDA + Triton required",
 )
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("src_h", "src_w", "tgt_h", "tgt_w", "num_prefix"),
+    [
+        (16, 24, 10, 15, 0),
+        (16, 24, 10, 15, 2),
+        (24, 12, 8, 20, 3),
+    ],
+)
+def test_rectangular_and_multi_prefix(
+    src_h: int,
+    src_w: int,
+    tgt_h: int,
+    tgt_w: int,
+    num_prefix: int,
+    dtype: torch.dtype,
+) -> None:
+    torch.manual_seed(0)
+    dim = 333
+    src = torch.randn(1, num_prefix + src_h * src_w, dim, device="cuda", dtype=dtype)
+    actual = torch.empty(1, num_prefix + tgt_h * tgt_w, dim, device="cuda", dtype=dtype)
+
+    with torch.inference_mode():
+        interpolate_bicubic_aa_2d(
+            actual, src.squeeze(0), src_h, src_w, tgt_h, tgt_w, num_prefix
+        )
+        ref_patches = (
+            F.interpolate(
+                src[0, num_prefix:]
+                .view(1, src_h, src_w, dim)
+                .permute(0, 3, 1, 2)
+                .float(),
+                size=(tgt_h, tgt_w),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
+            )
+            .to(dtype)
+            .permute(0, 2, 3, 1)
+            .reshape(tgt_h * tgt_w, dim)
+        )
+        expected = (
+            torch.cat([src[0, :num_prefix], ref_patches], dim=0).unsqueeze(0)
+            if num_prefix > 0
+            else ref_patches.unsqueeze(0)
+        )
+
+    if num_prefix > 0:
+        assert torch.equal(actual[:, :num_prefix], expected[:, :num_prefix])
+    atol = {torch.float32: 5e-5, torch.bfloat16: 1e-2}[dtype]
+    rtol = {torch.float32: 1e-5, torch.bfloat16: 1e-2}[dtype]
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(
+    not (HAS_TRITON and torch.cuda.is_available()),
+    reason="CUDA + Triton required",
+)
 def test_offset_view_and_non_contiguous_inputs() -> None:
     torch.manual_seed(0)
-    # Offset slice with odd row/channel count to exercise unaligned pointers.
+    # Offset slice with odd row/channel count and 2 prefix rows (row stride != dim).
     backing = torch.randn(1, 270, 515, device="cuda", dtype=torch.bfloat16)
-    offset_view = backing[:, 3 : 3 + 16 * 16 + 1, 2:513]
+    offset_view = backing[:, 3 : 3 + 16 * 16 + 2, 2:513]
     assert not offset_view.is_contiguous()
 
-    actual = torch.empty(1, 101, 511, device="cuda", dtype=torch.bfloat16)
+    actual = torch.empty(1, 102, 511, device="cuda", dtype=torch.bfloat16)
     with torch.inference_mode():
-        interpolate_bicubic_aa_2d(actual, offset_view.squeeze(0), 16, 10, True)
-        expected = interpolate_cls_abs_pos(offset_view, 10)
-    assert torch.equal(actual[:, :1], expected[:, :1])
+        interpolate_bicubic_aa_2d(actual, offset_view.squeeze(0), 16, 16, 10, 10, 2)
+        ref_patches = (
+            F.interpolate(
+                offset_view[0, 2:]
+                .view(1, 16, 16, 511)
+                .permute(0, 3, 1, 2)
+                .contiguous()
+                .float(),
+                size=(10, 10),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
+            )
+            .to(torch.bfloat16)
+            .permute(0, 2, 3, 1)
+            .reshape(100, 511)
+        )
+        expected = torch.cat([offset_view[0, :2], ref_patches], dim=0).unsqueeze(0)
+    assert torch.equal(actual[:, :2], expected[:, :2])
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
     # Non-contiguous last dim via transpose.
@@ -121,7 +204,7 @@ def test_offset_view_and_non_contiguous_inputs() -> None:
     assert transposed.stride(-1) != 1
     actual_t = torch.empty(1, 101, 512, device="cuda", dtype=torch.bfloat16)
     with torch.inference_mode():
-        interpolate_bicubic_aa_2d(actual_t, transposed, 16, 10, True)
+        interpolate_bicubic_aa_2d(actual_t, transposed, 16, 16, 10, 10, 1)
         expected_t = interpolate_cls_abs_pos(transposed, 10)
     assert torch.equal(actual_t[:, :1], expected_t[:, :1])
     torch.testing.assert_close(actual_t, expected_t, atol=1e-2, rtol=1e-2)
@@ -148,7 +231,9 @@ def test_torch_compile_fullgraph() -> None:
         abs_pos: torch.Tensor, src_grid: int, tgt_grid: int
     ) -> torch.Tensor:
         out = abs_pos.new_empty(1, tgt_grid * tgt_grid + 1, abs_pos.size(-1))
-        interpolate_bicubic_aa_2d(out, abs_pos.squeeze(0), src_grid, tgt_grid, True)
+        interpolate_bicubic_aa_2d(
+            out, abs_pos.squeeze(0), src_grid, src_grid, tgt_grid, tgt_grid, 1
+        )
         return out
 
     compiled_cls = torch.compile(_run_triton_cls, fullgraph=True, dynamic=True)
@@ -167,14 +252,16 @@ def test_torch_compile_fullgraph() -> None:
         torch.testing.assert_close(out_cls, ref_cls, atol=1e-2, rtol=1e-2)
 
     def _run_triton_2d(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
-        src_grid = abs_pos.shape[1]
+        src_h, src_w = abs_pos.shape[1], abs_pos.shape[2]
         out = abs_pos.new_empty(1, tgt_grid, tgt_grid, abs_pos.size(-1))
         interpolate_bicubic_aa_2d(
             out,
-            abs_pos.reshape(src_grid * src_grid, abs_pos.shape[3]),
-            src_grid,
+            abs_pos.reshape(src_h * src_w, abs_pos.shape[3]),
+            src_h,
+            src_w,
             tgt_grid,
-            False,
+            tgt_grid,
+            0,
         )
         return out
 
@@ -199,7 +286,7 @@ def test_out_parameter_writes_in_place() -> None:
     out_cls = torch.zeros(1, 10 * 10 + 1, 256, device="cuda", dtype=torch.bfloat16)
     ptr_cls = out_cls.data_ptr()
     with torch.inference_mode():
-        interpolate_bicubic_aa_2d(out_cls, cls_pos.squeeze(0), 16, 10, True)
+        interpolate_bicubic_aa_2d(out_cls, cls_pos.squeeze(0), 16, 16, 10, 10, 1)
         ref_cls = interpolate_cls_abs_pos(cls_pos, 10)
     assert out_cls.data_ptr() == ptr_cls
     assert torch.equal(out_cls[:, :1], ref_cls[:, :1])
@@ -209,18 +296,20 @@ def test_out_parameter_writes_in_place() -> None:
     out_2d = torch.zeros(1, 20, 20, 256, device="cuda", dtype=torch.bfloat16)
     ptr_2d = out_2d.data_ptr()
     with torch.inference_mode():
-        interpolate_bicubic_aa_2d(out_2d, sam_pos.reshape(32 * 32, 256), 32, 20, False)
+        interpolate_bicubic_aa_2d(
+            out_2d, sam_pos.reshape(32 * 32, 256), 32, 32, 20, 20, 0
+        )
         ref_2d = ImageEncoderViT._interpolate_abs_pos(sam_pos, 20)
     assert out_2d.data_ptr() == ptr_2d
     torch.testing.assert_close(out_2d, ref_2d, atol=1e-2, rtol=1e-2)
 
-    # Wrong shape or non-contiguous `out` raises ValueError.
+    # Wrong numel or non-contiguous `out` raises ValueError.
     with pytest.raises(ValueError, match="out must be contiguous"):
         interpolate_bicubic_aa_2d(
-            torch.empty_like(cls_pos), cls_pos.squeeze(0), 16, 10, True
+            torch.empty_like(cls_pos), cls_pos.squeeze(0), 16, 16, 10, 10, 1
         )
     non_contig = torch.empty(
         1, 256, 101, device="cuda", dtype=torch.bfloat16
     ).transpose(1, 2)
     with pytest.raises(ValueError, match="out must be contiguous"):
-        interpolate_bicubic_aa_2d(non_contig, cls_pos.squeeze(0), 16, 10, True)
+        interpolate_bicubic_aa_2d(non_contig, cls_pos.squeeze(0), 16, 16, 10, 10, 1)

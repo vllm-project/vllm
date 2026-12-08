@@ -48,15 +48,14 @@ class InterpolatedPosEmbed(PluggableLayer):
         super().__init__()
         if mode not in _VALID_MODES:
             raise ValueError(f"Unsupported mode {mode!r}; expected {_VALID_MODES}")
-        if antialias is None:
-            antialias = mode == "bicubic"
-        if align_corners is None and mode in _AA_MODES:
-            align_corners = False
+        antialias = (mode == "bicubic") if antialias is None else antialias
         if mode not in _AA_MODES:
             if antialias:
                 raise ValueError(f"antialias=True is not supported for mode={mode!r}")
             if align_corners is not None:
                 raise ValueError(f"align_corners is not supported for mode={mode!r}")
+        elif align_corners is None:
+            align_corners = False
 
         self.mode = mode
         self.antialias = antialias
@@ -67,9 +66,7 @@ class InterpolatedPosEmbed(PluggableLayer):
         )
         self._offset = 0
         self.register_buffer(
-            "_buffer",
-            torch.empty(max_bytes, dtype=torch.uint8),
-            persistent=False,
+            "_buffer", torch.empty(max_bytes, dtype=torch.uint8), persistent=False
         )
         # (weight_data_ptr, weight_version, weight_dtype) of cached slots
         self._weight_id: tuple[int, int, torch.dtype] | None = None
@@ -100,22 +97,15 @@ class InterpolatedPosEmbed(PluggableLayer):
     def _reserve_slot(
         self, shape: tuple[int, ...], dtype: torch.dtype
     ) -> torch.Tensor | None:
-        aligned_offset = round_up(self._offset, _POS_EMBED_CACHE_ALIGN_BYTES)
+        offset = round_up(self._offset, _POS_EMBED_CACHE_ALIGN_BYTES)
         nbytes = math.prod(shape) * dtype.itemsize
-        if aligned_offset + nbytes > self._buffer.numel():
+        if offset + nbytes > self._buffer.numel():
             return None
-        slot = (
-            self._buffer[aligned_offset : aligned_offset + nbytes]
-            .view(dtype)
-            .view(shape)
-        )
-        self._offset = aligned_offset + nbytes
-        return slot
+        self._offset = offset + nbytes
+        return self._buffer[offset : offset + nbytes].view(dtype).view(shape)
 
     def _resolve_src_size(
-        self,
-        weight: torch.Tensor,
-        src_size: tuple[int, int] | None,
+        self, weight: torch.Tensor, src_size: tuple[int, int] | None
     ) -> tuple[int, int]:
         if weight.ndim == 4:
             return weight.shape[1], weight.shape[2]
@@ -132,20 +122,12 @@ class InterpolatedPosEmbed(PluggableLayer):
         src_h: int,
         src_w: int,
     ) -> torch.Tensor:
-        if weight.ndim == 4:
-            grid = weight
-            prefix = None
-        else:
-            weight_2d = weight.squeeze(0)
-            prefix = (
-                weight_2d[: self.num_prefix_tokens]
-                if self.num_prefix_tokens > 0
-                else None
-            )
-            grid = weight_2d[self.num_prefix_tokens :].view(
-                1, src_h, src_w, weight_2d.size(-1)
-            )
-
+        dim = weight.size(-1)
+        grid = (
+            weight
+            if weight.ndim == 4
+            else weight.squeeze(0)[self.num_prefix_tokens :].view(1, src_h, src_w, dim)
+        )
         new_pos = (
             F.interpolate(
                 grid.permute(0, 3, 1, 2).contiguous().to(torch.float32),
@@ -159,12 +141,11 @@ class InterpolatedPosEmbed(PluggableLayer):
         )
         if weight.ndim == 4:
             return new_pos
-
-        dim = weight.size(-1)
         new_pos = new_pos.reshape(tgt_h * tgt_w, dim)
-        if prefix is not None:
+        if self.num_prefix_tokens > 0:
+            prefix = weight.squeeze(0)[: self.num_prefix_tokens]
             new_pos = torch.cat([prefix, new_pos], dim=0)
-        return new_pos.view(1, tgt_h * tgt_w + self.num_prefix_tokens, dim)
+        return new_pos.unsqueeze(0)
 
     @torch.no_grad()
     def _compute(
@@ -179,32 +160,21 @@ class InterpolatedPosEmbed(PluggableLayer):
         if (
             self._use_triton_bicubic
             and weight.is_cuda
-            and tgt_h == tgt_w
-            and src_h == src_w
+            and (weight.ndim != 4 or weight.shape[0] == 1)
         ):
-            if weight.ndim == 4 and weight.shape[0] == 1:
-                src_2d = weight.reshape(src_h * src_h, weight.shape[3])
-                interpolate_bicubic_aa_2d(out, src_2d, src_h, tgt_h, False)
+            is_4d = weight.ndim == 4
+            src_2d = (
+                weight.reshape(src_h * src_w, weight.shape[3])
+                if is_4d
+                else weight.squeeze(0)
+            )
+            num_prefix = 0 if is_4d else self.num_prefix_tokens
+            if src_2d.ndim == 2 and src_2d.shape[0] == src_h * src_w + num_prefix:
+                interpolate_bicubic_aa_2d(
+                    out, src_2d, src_h, src_w, tgt_h, tgt_w, num_prefix
+                )
                 return
-            if weight.ndim != 4 and self.num_prefix_tokens == 1:
-                weight_2d = weight.squeeze(0)
-                if weight_2d.ndim == 2 and weight_2d.shape[0] == src_h * src_h + 1:
-                    interpolate_bicubic_aa_2d(out, weight_2d, src_h, tgt_h, True)
-                    return
-        res = self._interpolate_native(weight, tgt_h, tgt_w, src_h, src_w)
-        out.data.copy_(res)
-
-    def _compute_new(
-        self,
-        weight: torch.Tensor,
-        tgt_h: int,
-        tgt_w: int,
-        src_h: int,
-        src_w: int,
-    ) -> torch.Tensor:
-        out = weight.new_empty(self._out_shape(weight, tgt_h, tgt_w))
-        self._compute(out, weight, tgt_h, tgt_w, src_h, src_w)
-        return out
+        out.data.copy_(self._interpolate_native(weight, tgt_h, tgt_w, src_h, src_w))
 
     def forward(
         self,
@@ -217,40 +187,36 @@ class InterpolatedPosEmbed(PluggableLayer):
         if (src_h, src_w) == (tgt_h, tgt_w):
             return weight.unsqueeze(0) if weight.ndim == 2 else weight
 
-        if (
-            torch.compiler.is_compiling()
-            or weight.is_inference()
-            or self._buffer.device != weight.device
-        ):
-            return self._compute_new(weight, tgt_h, tgt_w, src_h, src_w)
-
+        use_cache = (
+            not torch.compiler.is_compiling()
+            and not weight.is_inference()
+            and self._buffer.device == weight.device
+        )
         key = (tgt_h, tgt_w)
-        weight_id = (weight.data_ptr(), weight._version, weight.dtype)
-        if (
-            self._weight_id == weight_id
-            and (cached := self._entries.get(key)) is not None
-        ):
-            return cached
-
-        if current_platform.is_current_stream_capturing():
-            return self._compute_new(weight, tgt_h, tgt_w, src_h, src_w)
-
-        if self._entries and self._weight_id != weight_id:
-            self.refresh(weight, src_size)
-            if (cached := self._entries.get(key)) is not None:
+        if use_cache:
+            weight_id = (weight.data_ptr(), weight._version, weight.dtype)
+            if (
+                self._weight_id == weight_id
+                and (cached := self._entries.get(key)) is not None
+            ):
                 return cached
+            if not current_platform.is_current_stream_capturing():
+                if self._entries and self._weight_id != weight_id:
+                    self.refresh(weight, src_size)
+                    if (cached := self._entries.get(key)) is not None:
+                        return cached
+                slot = self._reserve_slot(
+                    self._out_shape(weight, tgt_h, tgt_w), weight.dtype
+                )
+                if slot is not None:
+                    self._compute(slot, weight, tgt_h, tgt_w, src_h, src_w)
+                    self._entries[key] = slot
+                    self._weight_id = weight_id
+                    return slot
 
-        out_shape = self._out_shape(weight, tgt_h, tgt_w)
-        slot = self._reserve_slot(out_shape, weight.dtype)
-        if slot is not None:
-            self._compute(slot, weight, tgt_h, tgt_w, src_h, src_w)
-            self._entries[key] = slot
-            self._weight_id = weight_id
-            return slot
-
-        out = weight.new_empty(out_shape)
+        out = weight.new_empty(self._out_shape(weight, tgt_h, tgt_w))
         self._compute(out, weight, tgt_h, tgt_w, src_h, src_w)
-        if out.nbytes > self._buffer.numel():
+        if use_cache and out.nbytes > self._buffer.numel():
             logger.warning_once(
                 "Interpolated positional embedding for size %s (%d bytes) "
                 "exceeds cache buffer size (%d bytes); skipping cache.",
