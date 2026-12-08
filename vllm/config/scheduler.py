@@ -219,8 +219,9 @@ class SchedulerConfig:
     over more prompt tokens.
 
     With data parallelism it requires a MoE model and performs a per-step DP
-    CPU all-reduce (overriding `dp_sync_interval`). Cannot be combined with
-    `prefill_schedule_interval`."""
+    CPU all-reduce (overriding `dp_sync_interval`), and cannot be combined
+    with `prefill_schedule_interval`. Without data parallelism it can: the
+    hold then only acts on the steps the interval admits prefill on."""
 
     prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
     """Weight of waiting requests' TTFT against running decodes' stall time
@@ -337,12 +338,6 @@ class SchedulerConfig:
             logger.info_once(
                 "Chunked prefill is enabled with max_num_batched_tokens=%d.",
                 self.max_num_batched_tokens,
-            )
-
-        if self.enable_prefill_hold and self.prefill_schedule_interval > 1:
-            raise ValueError(
-                "enable_prefill_hold cannot be combined with "
-                "prefill_schedule_interval > 1."
             )
 
         self.verify_max_model_len(max_model_len)

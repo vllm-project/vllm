@@ -1466,6 +1466,15 @@ class VllmConfig:
                 "enable_prefill_hold cannot be combined with "
                 "pipeline_parallel_size > 1."
             )
+        if (
+            self.parallel_config.data_parallel_size > 1
+            and self.scheduler_config.prefill_schedule_interval > 1
+        ):
+            raise ValueError(
+                "enable_prefill_hold with data parallelism "
+                "(data_parallel_size > 1) cannot be combined with "
+                "prefill_schedule_interval > 1."
+            )
         kv_transfer_config = self.kv_transfer_config
         if kv_transfer_config is not None and (
             kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
