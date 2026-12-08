@@ -4504,8 +4504,7 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
 
     Args:
         q: Queries laid out as `[sq, h, d]`, in model dtype.
-        kv: KV rows laid out as `[skv, d]`, in model dtype or FP8, or packed
-            `mxfp4_mla` rows when `is_mxfp4`.
+        kv: KV rows laid out as `[skv, d]`, in model dtype or FP8.
         indices: Flattened per-query KV slots.
         indptr: Segment offsets into `indices`, `[sq + 1]`.
         scale: Softmax scale.

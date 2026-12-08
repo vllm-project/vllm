@@ -50,7 +50,12 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_prefill,
     rocm_sparse_decode_bf16_num_splits,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayout,
+    KVQuantMode,
+    get_kv_quant_mode,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -1415,7 +1420,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             kv = kv_c_and_k_pe_cache.view(-1, 1, row_width)
             # A device tensor, not layer._k_scale_float: an in-place weight
             # reload rewrites the tensor, which a captured HIP graph still reads.
-            kv_scale = layer._k_scale if self.kv_cache_dtype.startswith("fp8") else None
+            kv_scale = (
+                layer._k_scale
+                if get_kv_quant_mode(self.kv_cache_dtype) == KVQuantMode.FP8_PER_TENSOR
+                else None
+            )
             decode_num_splits = (
                 rocm_sparse_decode_bf16_num_splits(
                     num_tokens,
