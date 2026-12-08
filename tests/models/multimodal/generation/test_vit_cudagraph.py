@@ -1448,3 +1448,137 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.multi_modal_projector.linear_1.to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_paligemma_encoder_cudagraph(dist_init, tmp_path):
+    """Verify PaliGemmaForConditionalGeneration encoder CUDA graph capture,
+    replay parity with eager, oversized fallback, and CPU offload guard."""
+    import json
+
+    import torch
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.models.paligemma import (
+        PaliGemmaForConditionalGeneration,
+    )
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    # 224x224 with patch_size=32 -> 7x7 = 49 tokens per image.
+    cfg_dir = tmp_path / "paligemma_tiny"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "paligemma",
+                "architectures": ["PaliGemmaForConditionalGeneration"],
+                "image_token_index": 257152,
+                "vocab_size": 257216,
+                "hidden_size": 128,
+                "projection_dim": 128,
+                "text_config": {
+                    "model_type": "gemma",
+                    "vocab_size": 257216,
+                    "hidden_size": 128,
+                    "intermediate_size": 256,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "head_dim": 32,
+                },
+                "vision_config": {
+                    "model_type": "siglip_vision_model",
+                    "hidden_size": 128,
+                    "intermediate_size": 256,
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "image_size": 224,
+                    "patch_size": 32,
+                    "num_channels": 3,
+                    "projection_dim": 128,
+                },
+            }
+        )
+    )
+    device = torch.device(current_platform.device_type, 0)
+    dtype = (
+        torch.bfloat16
+        if current_platform.is_cuda() and torch.cuda.get_device_capability(0)[0] >= 8
+        else torch.float16
+    )
+    dtype_str = "bfloat16" if dtype == torch.bfloat16 else "float16"
+
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(
+            str(cfg_dir),
+            dtype=dtype_str,
+            max_model_len=512,
+            skip_tokenizer_init=True,
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[49, 98],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+        ),
+    )
+    with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
+        m = PaliGemmaForConditionalGeneration(vllm_config=vllm_cfg).to(device).eval()
+
+    torch.manual_seed(0)
+    for name, param in m.named_parameters():
+        if "norm" in name and param.ndim == 1:
+            param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+        else:
+            param.data.normal_(std=0.05)
+
+    with torch.inference_mode():
+        cg_cfg = m.get_encoder_cudagraph_config()
+        assert cg_cfg.modalities == ["image"]
+        assert cg_cfg.buffer_keys == ["pixel_values"]
+        assert cg_cfg.out_hidden_size == 128
+
+        mgr = EncoderCudaGraphManager(
+            vllm_config=vllm_cfg, device=device, dtype=dtype, model=m
+        )
+        with graph_capture(device=device):
+            mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+        gen = torch.Generator(device=device).manual_seed(42)
+        pv2 = torch.randn((2, 3, 224, 224), generator=gen, device=device, dtype=dtype)
+
+        # Single-image replay (budget=49) and 2-image replay (budget=98)
+        for batch in (pv2[:1], pv2):
+            eager_out = m.embed_multimodal(pixel_values=batch)
+            before = mgr.get_cumulative_stats()
+            cg_out = mgr.execute({"pixel_values": batch})
+            after = mgr.get_cumulative_stats()
+            assert after["graph_hits"] - before["graph_hits"] == batch.shape[0]
+            assert after["graph_misses"] - before["graph_misses"] == 0
+            for actual, ref in zip(cg_out, eager_out):
+                assert actual.device == device and torch.isfinite(actual).all()
+                torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+
+        # Oversized batch (3 images > max_batch_size=2) falls back to eager
+        pv3 = torch.randn((3, 3, 224, 224), generator=gen, device=device, dtype=dtype)
+        before = mgr.get_cumulative_stats()
+        fallback_out = mgr.execute({"pixel_values": pv3})
+        after = mgr.get_cumulative_stats()
+        assert after["graph_misses"] - before["graph_misses"] == 3
+        eager_3 = m.embed_multimodal(pixel_values=pv3)
+        for actual, ref in zip(fallback_out, eager_3):
+            torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+
+        with gpu_sync_allowed():
+            m.multi_modal_projector.linear.to("cpu")
+        assert m.get_encoder_cudagraph_config().modalities == []
