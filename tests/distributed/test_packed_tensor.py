@@ -17,6 +17,7 @@ from vllm.distributed.weight_transfer.packed_tensor import (
     Chunk,
     PackedIpcConsumer,
     Piece,
+    _resolve_device,
     _Unpacker,
     chunks,
     packed_ipc_producer,
@@ -461,7 +462,7 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
         chunks_seen.append(chunk)
         received.update(
             consumer.receive(
-                chunk.ipc_handle or {},
+                chunk.ipc_handle,
                 chunk.names,
                 chunk.shapes,
                 chunk.dtype_names,
@@ -471,6 +472,7 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
         )
     assert len(chunks_seen) > 1
     assert len(exports) == len(imports) == 1
+    assert imports[0]() is not None
     assert received.keys() == expected.keys()
     for name, tensor in received.items():
         assert torch.equal(tensor, expected[name])
@@ -503,16 +505,18 @@ def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
         device=torch.device("cpu"),
     )
     assert chunk.ipc_handle is None and chunk.last
-    [(name, tensor)] = consumer.receive(
-        {},
-        chunk.names,
-        chunk.shapes,
-        chunk.dtype_names,
-        chunk.chunk_capacity,
-        chunk.last,
-    )
-    assert name == "empty"
-    assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
+    legacy_empty_handle: dict[str, tuple] = {}
+    for handle in (chunk.ipc_handle, legacy_empty_handle):
+        [(name, tensor)] = consumer.receive(
+            handle,
+            chunk.names,
+            chunk.shapes,
+            chunk.dtype_names,
+            chunk.chunk_capacity,
+            chunk.last,
+        )
+        assert name == "empty"
+        assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
     consumer.close()
 
 
@@ -523,6 +527,39 @@ def test_packed_ipc_non_cuda_import_requires_native_rebuilder():
     consumer = PackedIpcConsumer(0, "native", device=torch.device("cpu"))
     with pytest.raises(ValueError, match="rebuild_tensor.*cpu"):
         consumer.receive({"native": args}, ["w"], [[4]], ["float32"], 16, True)
+    consumer.close()
+
+
+def test_packed_ipc_resolves_devices_without_hardware(monkeypatch):
+    device = torch.device("cuda:2")
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_accelerator",
+        lambda: pytest.fail("explicit devices must not trigger detection"),
+    )
+    assert _resolve_device(device, 2) is device
+    with pytest.raises(AssertionError, match="device_index"):
+        _resolve_device(device, 3)
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
+    )
+    assert _resolve_device(None, 3) == torch.device("cpu:3")
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+    assert _resolve_device(None, 4) == torch.device("cuda:4")
+
+
+def test_packed_ipc_rejects_missing_native_device_key():
+    handle = {"other": ()}
+    consumer = PackedIpcConsumer(
+        0,
+        "expected",
+        device=torch.device("cpu"),
+        rebuild_tensor=lambda args: pytest.fail("invalid handle reached callback"),
+    )
+    with pytest.raises(ValueError) as error:
+        consumer.receive(handle, ["w"], [[0]], ["float32"], 16, True)
+    assert "device key expected" in str(error.value)
+    assert f"Available keys: {list(handle)}" in str(error.value)
     consumer.close()
 
 
