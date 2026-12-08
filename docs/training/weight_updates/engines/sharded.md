@@ -57,7 +57,7 @@ end_sync
 
 A trainer rank runs at most `gather_lookahead` units ahead of the units it is still packing; a packed bucket no longer needs its unit, only its arena block until its readers release it. Workers pull in unit order within each group of co-owning trainer ranks, and pull from independent groups (pipeline stages) side by side, so no rank waits on a unit its workers will pull later.
 
-Each trainer rank has a **server**, a process on the rank's GPU that packs and serves the rank's buckets. It serves out of one arena it registers with NIXL at startup, sized for `num_buffers` buckets for every worker of one deployment that may pull from it, plus one bucket of slack. Worker *j* of every deployment pulls the same buckets, so they share one block per bucket: the first pull packs it, the others read it, and the block is freed once each has. To serve a pull, the server packs the bucket's boxes, with one fused copy, into one byte tensor carved from the arena, so the transport only describes it. A server admits a pull only while a block for it fits next to the buckets it has served and that are not yet released, so a full arena slows pulls down rather than failing them.
+Each trainer rank has a **server** on the rank's GPU that packs and serves the rank's buckets. It serves out of one arena it registers with NIXL at startup, sized for `num_buffers` buckets for every worker of one deployment that may pull from it, plus one bucket of slack. Worker *j* of every deployment pulls the same buckets, so they share one block per bucket: the first pull packs it, the others read it, and the block is freed once each has. To serve a pull, the server packs the bucket's boxes, with one fused copy, into one byte tensor carved from the arena, so the transport only describes it. A server admits a pull only while a block for it fits next to the buckets it has served and that are not yet released, so a full arena slows pulls down rather than failing them.
 
 **Every inference deployment must call `start_weight_update` before any calls `update_weights`.** The first `start_weight_update` registers the worker's buckets with every trainer rank, and a rank releases a unit only once every live worker has registered.
 
@@ -91,9 +91,9 @@ Requirements:
 
 - `nixl >= 1.5.0`
 
-Each rank's server runs in the rank's process, on threads of its own; the rank hands it the gathered tensors directly. At `trainer_init` the server creates its NIXL agent and registers its arena with it. The ranks all-gather the servers' NIXL metadata, and the init handshake carries it to the workers. Each worker creates its own NIXL agent at `init_transfer_engine` and loads every server from that metadata. At the first `start_weight_update` it registers with every server: one message that holds its bucket list and its own NIXL metadata.
+Each rank's server runs in the rank's process, on threads and a CUDA stream of its own, so packing does not queue behind the trainer's kernels; the rank hands it the gathered tensors directly. At `trainer_init` the server creates its NIXL agent and registers its arena with it. The ranks all-gather the servers' NIXL metadata, and the init handshake carries it to the workers. Each worker creates its own NIXL agent at `init_transfer_engine` and loads every server from that metadata. At the first `start_weight_update` it registers with every server: one message that holds its bucket list and its own NIXL metadata.
 
-The messages (`register`, `issue`, `ready`, `release`) are NIXL notifications. An `issue` names its bucket by index, and the server answers `ready` with the block's address and length once the bucket is packed. The `release` is attached to the worker's read: NIXL delivers it to the server once the read has completed, and the server frees the block when it arrives. Each server has a thread that polls its agent for arriving messages, every 200 µs while a sync runs and every 10 ms between syncs; a worker polls only while it waits for an answer.
+Each server has a thread that polls its agent for arriving messages, every 200 µs while a sync runs and every 10 ms between syncs; a worker polls only while it waits for an answer.
 
 A pull the server cannot serve is answered with its error, and the worker's `update_weights` raises it. A worker also fails the sync when a pull is out and its server has been silent for `stall_timeout_s`. A sync that fails on one trainer rank fails on all of them: the rank's server tells every other server. A server stops with the trainer engine's `shutdown`.
 
@@ -201,7 +201,7 @@ For example, a 235B model with `pp=2` and one TP=2 deployment has two workers pu
 - **Direct reload only**, with its [refused configurations](../direct_reload.md#refused-configurations); the load plan also refuses EPLB and online quantization.
 - **GPU staging only.** Pulls land in GPU memory.
 - `sharded_rdt`: Ray's RDT APIs used here are alpha. With many trainer ranks, keep Ray's NIXL remote-agent cache (`RAY_NIXL_REMOTE_AGENT_CACHE_MAXSIZE`, default 1000) at least the number of trainer ranks.
-- `sharded_nixl`: NIXL's UCX backend only. The polling thread of each process, a serving worker's included, wakes every 10 ms between syncs.
+- `sharded_nixl`: NIXL's UCX backend only.
 
 ## Examples
 
