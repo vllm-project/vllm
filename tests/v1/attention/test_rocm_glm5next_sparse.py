@@ -357,6 +357,7 @@ def test_forward_mqa_fp8_kv_query_contract(
         num_decode_tokens=num_decodes,
         max_seq_len=4096,
         topk_tokens=4,
+        topk_start=0,
         block_size=1,
         req_id_per_token=torch.zeros(num_tokens, dtype=torch.int32),
         block_table=torch.zeros(1, 4, dtype=torch.int32),
