@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 model_name: "openai/gpt-oss-20b"
-# The R9700 has 32 GiB of dedicated VRAM. The 0.6 that gpt-oss-20b-sm120.yaml
-# uses for unified-memory devices leaves less KV cache here than one
-# max-length request needs, so the server does not start.
-server_args: "--gpu-memory-utilization 0.9"
 metric_threshold: 0.568
 reasoning_effort: "low"
