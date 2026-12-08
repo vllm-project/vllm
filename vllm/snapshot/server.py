@@ -125,10 +125,6 @@ def parse_vllm_args(argv: list[str]) -> Any:
         raise ValueError("snapshot server requires the HTTP frontend")
     if args.api_server_count not in (None, 1):
         raise ValueError("snapshot server supports one API server")
-    if args.checkpoint_prepare_on_startup:
-        raise ValueError("snapshot create cannot use --checkpoint-prepare-on-startup")
-    if args.kv_transfer_config is not None:
-        raise ValueError("snapshot create does not support --kv-transfer-config")
     args.api_server_count = None
     validate_parsed_serve_args(args)
     return args
@@ -165,18 +161,6 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
             phase = "recover"
             error_file.unlink(missing_ok=True)
             await session.restore()
-            phase = "serve"
-            listen_address, sock = bind_server_socket(args, reuse_port=False)
-            try:
-                shutdown_task = await build_and_serve(
-                    engine,
-                    listen_address,
-                    sock,
-                    args,
-                )
-                await shutdown_task
-            finally:
-                sock.close()
         except BaseException as error:
             try:
                 _write_json_atomic(
@@ -195,6 +179,17 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
             except Exception:
                 logger.exception("Could not shut down failed snapshot engine")
             raise
+        listen_address, sock = bind_server_socket(args, reuse_port=False)
+        try:
+            shutdown_task = await build_and_serve(
+                engine,
+                listen_address,
+                sock,
+                args,
+            )
+            await shutdown_task
+        finally:
+            sock.close()
 
 
 def main(argv: list[str] | None = None) -> None:

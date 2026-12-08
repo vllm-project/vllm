@@ -101,8 +101,8 @@ from vllm.v1.engine import (
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    checkpoint_resources,
 )
-from vllm.v1.engine.snapshot_resources import EngineSnapshotResources
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -149,7 +149,6 @@ class EngineCore:
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
         self._checkpoint_release_weights = False
-        self._snapshot_resources = EngineSnapshotResources(self)
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
 
@@ -1054,9 +1053,7 @@ class EngineCore:
                 if (metadata := aux_connector.flush_metadata()) is not None:
                     self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
-                self._snapshot_resources.prepare(
-                    release_weights=self._checkpoint_release_weights
-                )
+                checkpoint_resources.prepare(self, self._checkpoint_release_weights)
                 self._checkpoint_state = CheckpointState.PREPARED
         except Exception as e:
             if not preparing:
@@ -2667,9 +2664,10 @@ class EngineCoreProc(EngineCore):
         logger.info("Restoring from a process checkpoint")
         self._checkpoint_state = CheckpointState.RESTORING
         try:
-            self._snapshot_resources.restore(
-                release_weights=self._checkpoint_release_weights,
-                startup_kv_engine_id=self._startup_kv_engine_id,
+            checkpoint_resources.restore(
+                self,
+                self._checkpoint_release_weights,
+                self._startup_kv_engine_id,
             )
             self._checkpoint_release_weights = False
         except Exception as e:

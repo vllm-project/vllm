@@ -39,9 +39,6 @@ class SnapshotSession:
         self._oracle: Oracle | None = None
 
     async def prepare(self) -> Oracle:
-        if self.state == "prepared":
-            assert self._oracle is not None
-            return self._oracle
         if self.state != "new":
             raise RuntimeError(f"cannot prepare snapshot session in state {self.state}")
         self.state = "preparing"
@@ -56,8 +53,6 @@ class SnapshotSession:
         return self._oracle
 
     async def restore(self) -> None:
-        if self.state == "ready":
-            return
         if self.state != "prepared":
             raise RuntimeError(f"cannot restore snapshot session in state {self.state}")
         self.state = "restoring"

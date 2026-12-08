@@ -43,7 +43,7 @@ The `vllm snapshot create/restore` CLI currently requires:
 - A local executor (`mp`, `uni`, or the default). Ray, external launchers and
   custom executors are unsupported.
 - The CLI rejects `--kv-transfer-config` and `--checkpoint-prepare-on-startup`;
-  the snapshot session owns checkpoint preparation with weight release.
+  `vllm snapshot create` owns checkpoint preparation and weight release.
 - Because snapshot mode requires an unauthenticated plaintext HTTP server, use
   a trusted host or network boundary, or external controls. See the vLLM
   [Security guide](../usage/security.md).
@@ -192,37 +192,19 @@ solely because its PID appears in the manifest, since PIDs can be reused.
 The artifact is reusable after its previous restored tree stops. Only one
 snapshot or external CRIU operation may use a shared `/dev/shm` mount at a time.
 
-## Shared checkpoint lifecycle
+## Relationship to `/checkpoint/*` endpoints
 
-`vllm snapshot create`/`restore` and the `/checkpoint/*` HTTP endpoints share
-the same engine checkpoint lifecycle (`CheckpointState`) and engine-side
-resource coordinator (`EngineSnapshotResources`). During preparation, the
-engine pauses and drains in-flight requests, releases device memory, runs the
-communicator checkpoint-prepare hooks, and synchronizes devices before entering
-`PREPARED`. During recovery, it restores communicators before restoring memory
-and resuming the scheduler. Any failure transitions the engine to `FAILED`,
-which is terminal for that engine process.
+`vllm snapshot create`/`restore` and the `/checkpoint/prepare`,
+`/checkpoint/status`, and `/checkpoint/restore` HTTP endpoints share the same
+engine checkpoint lifecycle, but differ in what they release and allow:
 
-The two paths differ in whether model weights are released:
-
-- `SnapshotSession` (used by `vllm snapshot create`/`restore`) invokes
-  `checkpoint_prepare(mode="wait", release_weights=True)` and polls
-  `checkpoint_state()` until `PREPARED`. It records a reference canary,
-  prepares and restores once to rehearse recovery, then prepares again for CRIU
-  capture. Preparation with `release_weights=True` uses sleep level 2
-  (releasing both weights and KV cache), checks that no worker reports an
-  incomplete weight update, and reloads weights on restore before waking the KV
-  cache and resuming the scheduler. Because the snapshot server does not bind
-  its HTTP listener until `SnapshotSession.restore()` finishes device
-  synchronization and the canary check, external requests cannot arrive before
-  validation succeeds. `vllm snapshot create` rejects `--kv-transfer-config`
-  and `--checkpoint-prepare-on-startup` before loading the model.
-- The `/checkpoint/prepare`, `/checkpoint/status`, and `/checkpoint/restore`
-  endpoints use the default `release_weights=False`, keeping model weights
-  resident while releasing and restoring only the KV cache and running the
-  configured communicator and KV-connector checkpoint hooks. They preserve
-  their existing pause modes, repeated-call behavior, supported configurations,
-  and `/health` semantics.
+- `vllm snapshot create` releases both model weights and KV cache (sleep level
+  2), refuses capture while a weight update is incomplete, and rejects
+  `--kv-transfer-config`, `--checkpoint-prepare-on-startup`, and non-local
+  executors up front. A failed prepare or restore terminates the engine without
+  opening HTTP.
+- The `/checkpoint/*` endpoints keep model weights resident, release and
+  restore only the KV cache, and support compatible KV connectors.
 
 ## Tradeoffs and limitations
 
