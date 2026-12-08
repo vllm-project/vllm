@@ -531,8 +531,8 @@ class SpeculativeConfig:
 
     # Advanced control
     draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
-    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
-    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
+    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP,
+    DFlash/DFlash2 and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
     drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
     and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
@@ -542,6 +542,11 @@ class SpeculativeConfig:
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
     non-tree speculation."""
+    speculative_token_tree: str | None = None
+    """Tree of draft tokens for greedy MTP or DFlash2 decoding. MTP accepts
+    a list of child-rank paths or a dynamic tree. DFlash2 accepts a dynamic tree
+    as `dynamic:N:D[:W]`, with N draft nodes, maximum depth D and expansion
+    width W. The target verifies all N nodes in one forward pass."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -1546,6 +1551,20 @@ class SpeculativeConfig:
         elif self.method == "[ngram]":
             self.method = "ngram"
 
+        tree = None
+        if self.speculative_token_tree is not None:
+            from vllm.v1.worker.gpu.spec_decode.tree import parse_tree_spec
+
+            tree = parse_tree_spec(self.speculative_token_tree)
+            draft_nodes = tree.num_nodes - 1
+            if self.num_speculative_tokens is None:
+                self.num_speculative_tokens = draft_nodes
+            elif self.num_speculative_tokens != draft_nodes:
+                raise ValueError(
+                    f"speculative_token_tree has {draft_nodes} draft nodes but "
+                    f"num_speculative_tokens={self.num_speculative_tokens}"
+                )
+
         config_cls = get_method_config_class(self)
         # A draft checkpoint may give num_speculative_tokens, so resolve its
         # default model even without it.
@@ -1557,6 +1576,13 @@ class SpeculativeConfig:
         config_cls.configure(self)
         # The draft checkpoint may have determined the speculator.
         config_cls = get_speculator_config_class(self)
+
+        if tree is not None and not tree.is_chain and self.method == "mtp":
+            if self.index_share_for_mtp_iteration is False:
+                raise ValueError(
+                    "A branching MTP tree requires index_share_for_mtp_iteration."
+                )
+            self.index_share_for_mtp_iteration = True
 
         for option in _METHOD_SPECIFIC_OPTIONS:
             if (
@@ -1604,7 +1630,16 @@ class SpeculativeConfig:
     def speculator_config(self) -> SpeculatorConfig:
         """The configured speculator's config. Derived on each access
         so that it follows changes to the fields it depends."""
-        return get_speculator_config_class(self)(self)
+        config_cls = get_speculator_config_class(self)
+        if self.speculative_token_tree and self.method == "dflash":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
+                DFlash2SpeculatorConfig,
+                DFlash2TreeSpeculatorConfig,
+            )
+
+            if config_cls is DFlash2SpeculatorConfig:
+                return DFlash2TreeSpeculatorConfig(self)
+        return config_cls(self)
 
     # Shortcuts for commonly used speculator config properties.
 
@@ -2004,6 +2039,49 @@ class SpeculativeConfig:
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
             )
+
+        if self.speculative_token_tree is not None:
+            from vllm.v1.worker.gpu.spec_decode.tree import parse_tree_spec
+
+            if self.method not in ("mtp", "dflash"):
+                raise ValueError(
+                    "speculative_token_tree requires method='mtp' or 'dflash'."
+                )
+            if (
+                self.target_model_config is None
+                or self.target_model_config.hf_config.model_type != "qwen4_exp"
+            ):
+                raise ValueError("Tree verification requires a Qwen4Exp target.")
+            parallel = self.target_parallel_config
+            if parallel is not None and (
+                parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+            ):
+                raise ValueError("Qwen4Exp tree verification supports TP=1 and PP=1.")
+            if self.enable_adaptive_verification:
+                raise ValueError(
+                    "Adaptive verification cannot truncate a Qwen4Exp tree."
+                )
+            if self.method == "dflash":
+                if "DFlash2DraftModel" not in self.draft_model_config.architectures:
+                    raise ValueError("DFlash trees require a DFlash2DraftModel.")
+                if not getattr(
+                    parse_tree_spec(self.speculative_token_tree), "is_dynamic", False
+                ):
+                    raise ValueError(
+                        "DFlash2 supports dynamic trees (dynamic:N:D[:W])."
+                    )
+                if self.speculator_config.sample_from_anchor:
+                    raise ValueError(
+                        "DFlash2 trees require fill-in mask queries after the anchor."
+                    )
+            if (
+                self.rejection_sample_method != "standard"
+                or self.draft_sample_method != "greedy"
+            ):
+                raise ValueError(
+                    "Trees require greedy drafting and standard rejection."
+                )
 
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates

@@ -234,6 +234,14 @@ def _unpack(
         return (None, result)
 
 
+def _q38_take_joined(t) -> bool:
+    if __import__("os").environ.get("Q38_MOE_JOIN", "0") != "1":
+        return False
+    from vllm.q38_nvfp4_moe import take_joined
+
+    return take_joined(t)
+
+
 class MoERunner(MoERunnerInterface):
     """Standard MoE runner implementation for executing Mixture of Experts layers.
 
@@ -834,6 +842,9 @@ class MoERunner(MoERunnerInterface):
             shared_output, fused_output
         )
 
+        # The SM120 combine kernel can include the shared tensor in its own output.
+        if shared_output is not None and _q38_take_joined(fused_output):
+            shared_output = None
         # Apply output transform (e.g. latent -> full dim). A transform that
         # sets `accumulates_residual` adds the shared output itself, e.g. in
         # its GEMM epilogue.

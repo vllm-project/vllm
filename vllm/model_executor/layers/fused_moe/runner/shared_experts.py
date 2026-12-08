@@ -23,6 +23,11 @@ from vllm.v1.worker.ubatching import (
 logger = init_logger(__name__)
 
 
+_Q38_PROBE_NO_SHARED = (
+    __import__("os").environ.get("Q38_PROBE_NO_SHARED", "0") == "1"
+)  # q38 P50
+
+
 class SharedExpertsOrder(IntEnum):
     # No shared experts.
     NONE = (0,)
@@ -156,7 +161,14 @@ class SharedExperts(torch.nn.Module):
         self._input_ready_event[idx].record(current_stream())
         with torch.cuda.stream(self._stream):
             self._input_ready_event[idx].wait(self._stream)
-            self._output[idx] = self._layer(shared_experts_input)
+            if (
+                _Q38_PROBE_NO_SHARED and shared_experts_input.shape[0] <= 16
+            ):  # q38 P50 (timing probe)
+                self._output[idx] = shared_experts_input.new_zeros(
+                    shared_experts_input.shape
+                )
+            else:
+                self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)
         return True
 
@@ -188,6 +200,13 @@ class SharedExperts(torch.nn.Module):
 
         assert self._output[self._output_idx] is None
 
-        self._output[self._output_idx] = self._layer(shared_experts_input)
+        if (
+            _Q38_PROBE_NO_SHARED and shared_experts_input.shape[0] <= 16
+        ):  # q38 P50 (timing probe)
+            self._output[self._output_idx] = shared_experts_input.new_zeros(
+                shared_experts_input.shape
+            )
+        else:
+            self._output[self._output_idx] = self._layer(shared_experts_input)
 
         assert self._output[self._output_idx] is not None

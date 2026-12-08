@@ -38,6 +38,7 @@ from vllm.model_executor.models.interfaces import (
     MambaStateShapes,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsHCSP,
     SupportsLoRA,
     SupportsMRoPE,
@@ -262,6 +263,56 @@ def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
     return config.indexer_budget // config.indexer_compress_ratio
 
 
+_Q38_WARM = __import__("os").environ.get("Q38_L2WARM", "0") == "1"
+_Q38_ONEXT = __import__("os").environ.get("Q38_ONEXT", "0") == "1"
+_Q38_ONEXT_HC = __import__("os").environ.get("Q38_ONEXT_HC", "0") == "1"
+_Q38_LAYERS = {}
+_Q38_INEXT = __import__("os").environ.get("Q38_INEXT", "0") == "1"
+# r22 s1 (S1-1): Q38_INEXT_LATE=1 captures the INEXT warm after the HC combine+norm /
+# down / up chain (same dependency: the event recorded after o_proj). At V12 the graph
+# executor used 8 internal streams (V8 / V16: 11) and queued the HC combine+norm behind
+# the 10 us warm on one stream in every layer (0.54 ms / step).
+_Q38_INEXT_LATE = __import__("os").environ.get("Q38_INEXT_LATE", "0") == "1"
+
+
+def _q38_qsa_progs() -> int:
+    """P40: CTA count of the P17 warm in QSA layers (0 = Q38_L2WARM_PROGS)."""
+    return int(__import__("os").environ.get("Q38_L2WARM_PROGS_QSA", "0"))
+
+
+def _q38_inext_plan(layer):
+    """P40: warm plan for the first Q38_INEXT_MB MB of layer L+1's input projection
+    weight (evict_last).
+    """
+    import os
+
+    from vllm.q38_l2warm import L2Warm
+
+    nxt = _Q38_LAYERS.get(layer.layer_idx + 1)
+    if nxt is None or getattr(nxt, "_q38_root", None) != getattr(
+        layer, "_q38_root", None
+    ):
+        return None
+    if nxt.layer_type == "linear_attention":
+        w = getattr(nxt.linear_attn.in_proj_qkvz, "weight", None)
+    else:
+        w = getattr(getattr(nxt.self_attn, "qkv_proj", None), "weight", None)
+    if w is None or not w.is_cuda or not w.is_contiguous() or w.element_size() != 1:
+        return None
+    nbytes = min(int(float(os.environ.get("Q38_INEXT_MB", "8")) * 1e6), w.numel())
+    plan = L2Warm(
+        [w.reshape(-1).view(torch.uint8)[:nbytes]],
+        nprog=int(os.environ.get("Q38_INEXT_PROGS", "64")),
+        evict_last=True,
+    )
+    print(
+        f"q38 P40 inext: layer {layer.layer_idx} -> {nxt.layer_idx} ({nxt.layer_type}) "
+        f"{plan.nbytes / 1e6:.2f} MB, {plan.nprog} CTAs",
+        flush=True,
+    )
+    return plan
+
+
 class Qwen4ExpDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -279,6 +330,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
         self.layer_idx = extract_layer_index(prefix)
+        _Q38_LAYERS[self.layer_idx] = self
+        self._q38_root = prefix.rsplit(".", 1)[0]
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
@@ -404,8 +457,24 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+        if _Q38_WARM and not hasattr(self, "_q38_warm_built"):
+            self._q38_build_warm()
+        q38_postz = (
+            _Q38_POSTZ
+            and self.layer_type == "linear_attention"
+            and block_input.shape[0] <= _Q38_POSTZ_MAXM
+            and getattr(self, "_q38_postz_plan", None) is not None
+        )
         if self.layer_type == "linear_attention":
-            attn_out = self.linear_attn(hidden_states=block_input)
+            if q38_postz:
+                from vllm.q38_mxfp8_gemv import set_postz
+
+                set_postz(self._q38_postz_plan)
+            try:
+                attn_out = self.linear_attn(hidden_states=block_input)
+            finally:
+                if q38_postz:
+                    set_postz(None)
         elif self.layer_type == "indexed_attention":
             attn_out = self.self_attn(
                 hidden_states=block_input,
@@ -414,19 +483,52 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError("Invalid layer_type")
 
+        q38_inext = None
+        q38_inext_ev = None
+        if (
+            _Q38_INEXT
+            and block_input.shape[0] <= _Q38_NEXT_MAXM
+            and getattr(self, "_q38_inext_plan", None) is not None
+        ):
+            if _Q38_INEXT_LATE:
+                # r22 s1 (S1-1): record the fork point (after o_proj / z join) now,
+                # capture the warm after the HC chain
+                q38_inext_ev = torch.cuda.Event()
+                q38_inext_ev.record()
+            else:
+                from vllm.q38_l2warm import fork_warm
+
+                q38_inext = fork_warm(self._q38_inext_plan, key="inext")
         mlp_hc = self.mlp_hyper_connection
         if self.use_hc_sequence_parallel:
             attn_out = sp_reduce_scatter(attn_out)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
+        if q38_inext_ev is not None:
+            from vllm.q38_l2warm import fork_warm_after
+
+            q38_inext = fork_warm_after(self._q38_inext_plan, q38_inext_ev, key="inext")
         if self.use_sequence_parallel:
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
         else:
             if self.use_hc_sequence_parallel:
                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+            onext = (
+                (_Q38_ONEXT or _Q38_ONEXT_HC)
+                and block_input.shape[0] <= _Q38_NEXT_MAXM
+                and getattr(self, "_q38_onext_plan", None) is not None
+            )
+            if onext:
+                from vllm.q38_l2warm import set_pending
+
+                set_pending(self._q38_onext_plan)
             mlp_out = self.mlp(block_input)
+            if onext:
+                from vllm.q38_l2warm import take_event
+
+                self._q38_onext_ev = take_event()
             if self.use_hc_sequence_parallel:
                 assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
                 reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
@@ -434,7 +536,244 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 mlp_out = (
                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                 )
+        prev = _Q38_LAYERS.get(self.layer_idx - 1)
+        ev = getattr(prev, "_q38_onext_ev", None)
+        if ev is not None:
+            torch.cuda.current_stream().wait_event(ev)
+            prev._q38_onext_ev = None
+        if _Q38_WARM:
+            attn = (
+                self.linear_attn
+                if self.layer_type == "linear_attention"
+                else self.self_attn
+            )
+            side = getattr(attn, "_q38_side", None)
+            if side is not None:
+                torch.cuda.current_stream().wait_stream(side)
+                attn._q38_side = None
+            for s in getattr(attn, "_q38_e1_sides", None) or ():  # r22 E1 extra warms
+                torch.cuda.current_stream().wait_stream(s)
+            attn._q38_e1_sides = None
+        if q38_inext is not None:
+            torch.cuda.current_stream().wait_stream(q38_inext)
+        if _Q38_POSTZ:
+            from vllm.q38_mxfp8_gemv import postz_join
+
+            postz_join()
         return hidden_states, mlp_out, injection
+
+    def _q38_build_warm(self) -> None:
+        import os
+
+        from vllm.q38_l2warm import L2Warm
+
+        self._q38_warm_built = True
+        if hasattr(self.mlp, "gate"):
+            self.mlp_hyper_connection._q38_router_w = getattr(
+                self.mlp.gate, "weight", None
+            )
+        attn = (
+            self.linear_attn
+            if self.layer_type == "linear_attention"
+            else self.self_attn
+        )
+        oproj = getattr(attn, "out_proj", None) or getattr(attn, "o_proj", None)
+        sel = os.environ.get("Q38_L2WARM_SET", "oh")
+        if self.layer_type != "linear_attention":
+            sel = os.environ.get("Q38_L2WARM_SET_QSA", sel)
+        ts = (
+            [getattr(oproj, "weight", None), getattr(oproj, "q38_ws", None)]
+            if "o" in sel
+            else []
+        )
+        if "h" in sel:
+            hc = self.mlp_hyper_connection
+            down = getattr(hc, "input_mix_weight_down_block_inject", None) or getattr(
+                hc, "input_mix_weight_down", None
+            )
+            ts += [getattr(down, "weight", None), hc.input_mix_weight_up.weight]
+        if "r" in sel and hasattr(self.mlp, "gate"):
+            ts.append(getattr(self.mlp.gate, "weight", None))
+            se = getattr(self.mlp, "shared_expert", None)
+            if se is not None:
+                ts += [
+                    getattr(se.gate_up_proj, "weight", None),
+                    getattr(se.gate_up_proj, "q38_ws", None),
+                    getattr(se.down_proj, "weight", None),
+                ]
+        attn._q38_plan = L2Warm(
+            ts, nprog=_q38_qsa_progs() if self.layer_type != "linear_attention" else 0
+        )
+        if _q38_qsa_progs() and self.layer_type != "linear_attention":
+            print(
+                f"q38 P40 qsa warm: layer {self.layer_idx} "
+                f"{attn._q38_plan.nbytes / 1e6:.2f} MB, "
+                f"{attn._q38_plan.nprog} CTAs",
+                flush=True,
+            )
+        nxt = _Q38_LAYERS.get(self.layer_idx + 1)
+        if nxt is not None and getattr(nxt, "_q38_root", None) != getattr(
+            self, "_q38_root", None
+        ):
+            nxt = None
+        ts_next = []
+        if _Q38_ONEXT_HC and nxt is not None:
+            hcn = nxt.attn_hyper_connection
+            dn = getattr(hcn, "input_mix_weight_down_block_inject", None) or getattr(
+                hcn, "input_mix_weight_down", None
+            )
+            ts_next += [getattr(dn, "weight", None), hcn.input_mix_weight_up.weight]
+        if _Q38_ONEXT and nxt is not None and nxt.layer_type == "linear_attention":
+            op = nxt.linear_attn.out_proj
+            ts_next += [getattr(op, "weight", None), getattr(op, "q38_ws", None)]
+        if ts_next:
+            self._q38_onext_plan = L2Warm(
+                ts_next,
+                nprog=int(os.environ.get("Q38_ONEXT_PROGS", "64")),
+                evict_last=True,
+            )
+        if _Q38_INEXT:
+            self._q38_inext_plan = _q38_inext_plan(self)
+        attn._q38_e1 = _q38_e1_plans(self)
+        if (
+            _Q38_POSTZ
+            and self.layer_type == "linear_attention"
+            and hasattr(self.mlp, "gate")
+        ):
+            ts = [getattr(self.mlp.gate, "weight", None)]
+            se = getattr(self.mlp, "shared_expert", None)
+            if se is not None:
+                ts += [
+                    getattr(se.gate_up_proj, "weight", None),
+                    getattr(se.gate_up_proj, "q38_ws", None),
+                    getattr(se.down_proj, "weight", None),
+                    getattr(se.down_proj, "q38_ws", None),
+                ]
+            self._q38_postz_plan = L2Warm(
+                ts, nprog=int(os.environ.get("Q38_POSTZ_PROGS", "128")), evict_last=True
+            )
+            if self.layer_idx == 0:
+                print(
+                    f"q38 P47 postz warm: {self._q38_postz_plan.nbytes / 1e6:.2f} MB "
+                    "per GDN layer, "
+                    f"{self._q38_postz_plan.nprog} CTAs",
+                    flush=True,
+                )
+
+
+_Q38_POSTZ = __import__("os").environ.get("Q38_POSTZ", "0") == "1"  # q38 P47
+
+# r22 E1 (plan v6): extra routing-independent L2 warms issued in the dense / latency
+# windows at the P17 fork point (after in_proj in GDN layers, after qkv in QSA layers),
+# each on its own side stream (dedicated with Q38_SIDE_DEDICATED=1) and joined at the
+# end of the decoder layer. Exact "1" compares only (no substring flags). Weights are
+# read, never written. Q38_E1A=1  group (a): this layer's router + shared expert
+# (gate_up / down weights and scales), Q38_E1A_PROGS (32) CTAs Q38_E1B=1  group (b): the
+# next layer's attention-side HC down / up + the next layer's o_proj (weights and
+# scales),
+#              evict_last, Q38_E1B_PROGS (96) CTAs
+# Q38_E1C=1  group (c): the input projection (GDN in_proj_qkvz / QSA qkv_proj) of layer
+# L + Q38_E1C_AHEAD (2), bytes [Q38_E1C_OFF_MB (0), + Q38_E1C_MB (12)) MB, evict_last,
+# Q38_E1C_PROGS (40) CTAs
+_Q38_E1A = __import__("os").environ.get("Q38_E1A", "0") == "1"
+_Q38_E1B = __import__("os").environ.get("Q38_E1B", "0") == "1"
+_Q38_E1C = __import__("os").environ.get("Q38_E1C", "0") == "1"
+
+
+def _q38_e1_plans(layer):
+    import os
+
+    from vllm.q38_l2warm import L2Warm
+
+    def wts(m):
+        return (
+            [getattr(m, "weight", None), getattr(m, "q38_ws", None)]
+            if m is not None
+            else []
+        )
+
+    def peer(off):
+        n = _Q38_LAYERS.get(layer.layer_idx + off)
+        return (
+            n
+            if n is not None
+            and getattr(n, "_q38_root", None) == getattr(layer, "_q38_root", None)
+            else None
+        )
+
+    plans = []
+    if _Q38_E1A and hasattr(layer.mlp, "gate"):
+        ts = [getattr(layer.mlp.gate, "weight", None)]
+        se = getattr(layer.mlp, "shared_expert", None)
+        if se is not None:
+            ts += wts(se.gate_up_proj) + wts(se.down_proj)
+        plans.append(
+            (
+                L2Warm(
+                    ts,
+                    nprog=int(os.environ.get("Q38_E1A_PROGS", "32")),
+                    evict_last=True,
+                ),
+                "e1a",
+            )
+        )
+    nxt = peer(1)
+    if _Q38_E1B and nxt is not None:
+        hcn = nxt.attn_hyper_connection
+        dn = getattr(hcn, "input_mix_weight_down_block_inject", None) or getattr(
+            hcn, "input_mix_weight_down", None
+        )
+        ts = [getattr(dn, "weight", None), hcn.input_mix_weight_up.weight]
+        na = nxt.linear_attn if nxt.layer_type == "linear_attention" else nxt.self_attn
+        ts += wts(getattr(na, "out_proj", None) or getattr(na, "o_proj", None))
+        plans.append(
+            (
+                L2Warm(
+                    ts,
+                    nprog=int(os.environ.get("Q38_E1B_PROGS", "96")),
+                    evict_last=True,
+                ),
+                "e1b",
+            )
+        )
+    far = peer(int(os.environ.get("Q38_E1C_AHEAD", "2")))
+    if _Q38_E1C and far is not None:
+        if far.layer_type == "linear_attention":
+            w = getattr(far.linear_attn.in_proj_qkvz, "weight", None)
+        else:
+            w = getattr(getattr(far.self_attn, "qkv_proj", None), "weight", None)
+        if w is not None and w.is_cuda and w.is_contiguous() and w.element_size() == 1:
+            off = int(float(os.environ.get("Q38_E1C_OFF_MB", "0")) * 1e6)
+            nb = int(float(os.environ.get("Q38_E1C_MB", "12")) * 1e6)
+            seg = w.reshape(-1).view(torch.uint8)[off : off + nb]
+            plans.append(
+                (
+                    L2Warm(
+                        [seg],
+                        nprog=int(os.environ.get("Q38_E1C_PROGS", "40")),
+                        evict_last=True,
+                    ),
+                    "e1c",
+                )
+            )
+    plans = [(p, k) for p, k in plans if p.regs]
+    if plans and layer.layer_idx in (0, 3):
+        print(
+            f"q38 E1 warms: layer {layer.layer_idx} ({layer.layer_type}) "
+            + ", ".join(
+                f"{k} {p.nbytes / 1e6:.2f} MB / {p.nprog} CTAs" for p, k in plans
+            ),
+            flush=True,
+        )
+    return plans or None
+
+
+# r21 dense: INEXT / ONEXT side-stream warms up to Q38_NEXT_MAXM rows (default 16 =
+# round 19; the GDN / QSA warms read Q38_L2WARM_MAXM)
+_Q38_NEXT_MAXM = int(__import__("os").environ.get("Q38_NEXT_MAXM", "16"))
+_Q38_POSTZ_MAXM = min(
+    16, int(__import__("os").environ.get("Q38_POSTZ_MAXM", "16"))
+)  # q38 P49
 
 
 class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
@@ -587,6 +926,10 @@ class Qwen4ExpModel(nn.Module):
             )
         else:
             self._mtp_hidden_buffer = None
+        # q38 r20 DFlash2: layers whose entry stream (the completed output of the layer
+        # before) the forward also returns, averaged over the hyper-connection streams
+        # (set_aux_hidden_state_layers)
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
@@ -660,6 +1003,7 @@ class Qwen4ExpModel(nn.Module):
         block_output = None
         injection = None
         last_layer = None
+        aux_hidden_states: list[torch.Tensor] = []
         if self.start_layer < self.end_layer:
             self._start_layer_ple_prefetch(
                 self.layers[self.start_layer],
@@ -712,6 +1056,30 @@ class Qwen4ExpModel(nn.Module):
                 block_output = None
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
+            if (
+                self.aux_hidden_state_layers
+                and layer_idx + 1 in self.aux_hidden_state_layers
+            ):
+                # q38 r20 DFlash2: the drafter was trained on completed, zero-based
+                # layer outputs averaged over the hyper-connection streams (its SGLang
+                # capture patch). Here the layer's MLP combine is still pending (delayed
+                # into the next layer's mix): materialize it aside, the main path is
+                # unchanged.
+                assert not self.use_hc_sequence_parallel, (
+                    "DFlash2 capture: HC sequence parallel not supported"
+                )
+                done = (
+                    layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
+                    if block_output is not None
+                    else hidden_states
+                )
+                aux_hidden_states.append(
+                    done.unflatten(
+                        -1, (self.config.hc_count, self.config.hidden_size)
+                    ).mean(dim=-2)
+                )
 
         if not get_pp_group().is_last_rank:
             # PP transports one tensor, not the delayed HC tuple. Materialize
@@ -753,6 +1121,8 @@ class Qwen4ExpModel(nn.Module):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -806,6 +1176,7 @@ class Qwen4ExpForCausalLM(
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
+    SupportsEagle3,
     Qwen4ExpMixtureOfExperts,
     IsHybrid,
     SupportsReplaySSM,
@@ -894,6 +1265,14 @@ class Qwen4ExpForCausalLM(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        # q38 r20 DFlash2 (target_layer_ids + 1, vLLM's entry-stream convention)
+        self.model.aux_hidden_state_layers = tuple(layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     @classmethod
     def get_ple_mamba_state_dtype_from_config(
@@ -1211,6 +1590,14 @@ class Qwen4ExpForConditionalGeneration(
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.language_model.get_mtp_target_hidden_states()
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        # q38 r20 DFlash2: the decoder is Qwen4ExpModel (no EagleModelMixin), so
+        # delegate to the language model
+        self.language_model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.language_model.get_eagle3_default_aux_hidden_state_layers()
 
     def forward(
         self,

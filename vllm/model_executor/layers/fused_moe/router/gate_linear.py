@@ -19,7 +19,12 @@ from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
+_Q38_ROUTER = __import__("os").environ.get("Q38_RESROUTER", "0") == "1"
+
 logger = init_logger(__name__)
+
+
+_Q38_D64_ROUTER = __import__("os").environ.get("Q38_D64_ROUTER", "0") == "1"
 
 
 @PluggableLayer.register("gate_linear")
@@ -59,9 +64,10 @@ class GateLinear(ReplicatedLinear):
         (8192, 256),
     }
     FP32_MAX_TOKENS = 32
-    # Largest batch for which tier 1 beats the cuBLAS epilogue. Subclasses
-    # whose router shape stays ahead further up the range may raise it.
-    LL_BF16_MAX_TOKENS = 16
+    # Largest batch for which tier 1 beats the cuBLAS epilogue. Subclasses whose router
+    # shape stays ahead further up the range may raise it. q38 r20: Q38_ROUTER_LL_MAXM
+    # raises it (64-row tree verifies: cuBLAS split-K with 40 CTAs, 9.4 us per layer)
+    LL_BF16_MAX_TOKENS = int(__import__("os").environ.get("Q38_ROUTER_LL_MAXM", "16"))
 
     def __init__(
         self,
@@ -302,6 +308,22 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if (
+            _Q38_ROUTER
+            and x.dtype == torch.bfloat16
+            and x.shape[0] <= __import__("vllm.q38_reshc", fromlist=["MAX_M"]).MAX_M
+        ):
+            from vllm import q38_reshc
+
+            if q38_reshc.router_eligible(x, self.weight):
+                return self._return(q38_reshc.router(x, self.weight))
+        if _Q38_D64_ROUTER:
+            from vllm import q38_dense64
+
+            if q38_dense64.router_ok(
+                x, self.weight
+            ):  # r21 dense: 9..64-row tree verifies, one weight read
+                return self._return(q38_dense64.router(x, self.weight))
         # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
         # any dims w/ K divisible by 8)
         if (

@@ -9,8 +9,12 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode import tree as spec_tree_mod
+from vllm.v1.worker.gpu.spec_decode import tree_dyn
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
@@ -38,6 +42,21 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
 
         self.inputs_embeds: torch.Tensor | None = None
+        self._tree_ws: tree_dyn.DynamicTreeWorkspace | None = None
+        if self._tree_C and self._tree_dynamic:
+            _t = spec_tree_mod.parse_tree_spec(
+                self.speculative_config.speculative_token_tree
+            )
+            self._tree_ws = tree_dyn.DynamicTreeWorkspace(
+                self.max_num_reqs,
+                _t.num_nodes,
+                _t.max_depth,
+                _t.width,
+                self._tree_C,
+                self.hidden_size,
+                self.dtype,
+                device,
+            )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
@@ -256,6 +275,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 input_batch.idx_mapping, num_reqs_padded=num_reqs
             )
 
+        tree = spec_tree_mod.active_tree()
+        if tree is not None and not tree.is_chain and not dummy_run:  # q38 round 19
+            self.on_multi_step_decode_begin(num_reqs)
+            if getattr(tree, "is_dynamic", False):
+                self._tree_levels_dynamic(
+                    tree, num_reqs, input_batch.seq_lens_cpu_upper_bound
+                )
+            else:
+                self._tree_levels(tree, num_reqs, input_batch.seq_lens_cpu_upper_bound)
+            self.on_multi_step_decode_end(num_reqs)
+            return self.draft_tokens[:num_reqs]
+
         self._run_multi_step_decode(
             input_batch,
             num_rejected,
@@ -437,6 +468,309 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_speculative_steps,
             advance_draft_positions=self.advance_draft_positions,
         )
+
+    def _tree_levels(
+        self, tree, num_reqs: int, seq_lens_cpu_upper_bound: torch.Tensor
+    ) -> None:
+        """Draft a static tree level by level.
+
+        Step 0 (the draft prefill on the accepted path) has left per request its
+        feedback hidden state in self.hidden_states[:num_reqs], the position p0 of the
+        last accepted token in input_buffers.positions[:num_reqs] and the drafter's
+        top-C tokens there in self._tree_topk. Level d runs the drafter once on every
+        depth-d node that has children: one query row per node at position p0 + d, input
+        = (its parent's feedback hidden, its token); with MTP index sharing every row
+        attends to step 0's frozen sparse indices (the context up to the last accepted
+        token), so siblings need no mask and their colliding cache writes are never read
+        (the next step 0 rewrites the accepted positions). The children of a node are
+        its top-ranked tokens. Eager; leaves cost no forward.
+        """
+        dev = self.device
+        nv, depth = tree.num_nodes, tree.max_depth
+        c = max(1, tree.max_children)
+        tok = torch.zeros(num_reqs, nv, dtype=torch.int64, device=dev)
+        fb = {0: self.hidden_states[:num_reqs].clone()}
+        top = {0: self._tree_topk[:num_reqs].clone()}
+        p0 = self.input_buffers.positions[:num_reqs].clone()
+        idx = self.idx_mapping[:num_reqs].clone()
+        attns = (
+            list(self.model.model._iter_qsa_attentions())
+            if getattr(self, "share_mtp_topk_indices", False)
+            else []
+        )
+        frozen = [a.topk_indices_buffer[:num_reqs].clone() for a in attns]
+        plan = getattr(self, "_tree_plan", None)
+        if plan is None:
+            # static per-level node lists as device index tensors: indexing a CUDA
+            # tensor with a Python list copies
+            # the list to the GPU synchronously (one cudaStreamSynchronize per level, ~8
+            # ms of lost overlap per step)
+            plan = self._tree_plan = {
+                d: torch.tensor(
+                    [n for n in tree.levels[d] if tree.children[n]],
+                    dtype=torch.long,
+                    device=dev,
+                )
+                for d in range(1, depth + 1)
+            }
+        for d in range(1, depth + 1):
+            for n in tree.levels[d]:
+                tok[:, n] = top[tree.parent[n]][:, tree.rank[n]]
+            expand = [n for n in tree.levels[d] if tree.children[n]]
+            if not expand:
+                break
+            w = len(expand)
+            rows = num_reqs * w
+            self.idx_mapping[:rows] = idx.repeat_interleave(w)
+            self.input_buffers.input_ids[:rows] = (
+                tok.index_select(1, plan[d])
+                .reshape(-1)
+                .to(self.input_buffers.input_ids.dtype)
+            )
+            self.hidden_states[:rows] = torch.stack(
+                [fb[tree.parent[n]] for n in expand], 1
+            ).reshape(rows, -1)
+            pos = (p0 + d).repeat_interleave(w)
+            self.input_buffers.positions[:rows] = pos
+            self.input_buffers.seq_lens[:rows] = (pos + 1).to(
+                self.input_buffers.seq_lens.dtype
+            )
+            self.input_buffers.query_start_loc[: rows + 1] = torch.arange(
+                rows + 1, dtype=self.input_buffers.query_start_loc.dtype, device=dev
+            )
+            self.draft_is_prefilling[:rows] = False
+            # One level = `rows` independent one-token queries, the shape of the chain's
+            # draft decode steps: replay
+            # their FULL graph (_generate_draft: forward, sample_draft, which keeps the
+            # top-C in self._tree_topk, and
+            # update_draft_inputs, which leaves the feedback hidden states in
+            # self.hidden_states; current_draft_step
+            # = 1 is a non-final step). Without a FULL graph for `rows`, the
+            # draft-prefill manager's PIECEWISE graphs
+            # (or eager) run the forward and the top-C is taken here.
+            desc, _ = dispatch_cg_and_sync_dp(
+                self.decode_cudagraph_manager,
+                rows,
+                rows,
+                1,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
+            )
+            if self.decode_cudagraph_manager is not None:
+                desc = self.decode_cudagraph_manager.specialize_spec_tokens(
+                    desc, self.num_speculative_steps
+                )
+            # the FULL graph's sample_draft gives a top-C only on the dense path; with
+            # local argmax (q38 P52's
+            # sparse head) it gives top-1, enough when every node of this level has at
+            # most one child
+            need_topc = (
+                self.use_local_argmax_reduction
+                and max(len(tree.children[n]) for n in expand) > 1
+            )
+            full = (
+                desc.cg_mode == CUDAGraphMode.FULL
+                and self.num_speculative_steps > 2
+                and not need_topc
+            )
+            if not full:
+                desc, _ = dispatch_cg_and_sync_dp(
+                    self.prefill_cudagraph_manager,
+                    rows,
+                    rows,
+                    None,
+                    dp_size=self.dp_size,
+                    dp_rank=self.dp_rank,
+                    max_query_len=None,
+                )
+                if desc.cg_mode == CUDAGraphMode.FULL:
+                    desc = BatchExecutionDescriptor(
+                        cg_mode=CUDAGraphMode.NONE, num_tokens=rows, num_reqs=None
+                    )
+            self.block_tables.gather_block_tables(
+                self.idx_mapping[:rows], num_reqs_padded=desc.num_reqs or rows
+            )
+            slot_mappings = self.block_tables.compute_slot_mappings(
+                self.idx_mapping[:rows],
+                self.input_buffers.query_start_loc[: rows + 1],
+                self.input_buffers.positions[:rows],
+                desc.num_tokens,
+            )
+            slot_mappings_by_layer = build_slot_mappings_by_layer(
+                slot_mappings, self.kv_cache_config
+            )
+            attn_metadata = self._build_uniform_attn_metadata(
+                desc,
+                rows,
+                1,
+                seq_lens_cpu_upper_bound[:num_reqs].repeat_interleave(w),
+                d,
+            )
+            for a, f in zip(attns, frozen):
+                a.topk_indices_buffer[:rows].copy_(f.repeat_interleave(w, dim=0))
+            self._prepare_eplb_forward(rows)
+            if full:
+                self.current_draft_step.fill_(1)
+                self.decode_cudagraph_manager.run_fullgraph(desc)
+                t = self._tree_topk[:rows].view(num_reqs, w, c)
+                h = self.hidden_states[:rows].view(num_reqs, w, -1)
+            else:
+                last_hidden, hidden = self._run_model(
+                    desc.num_tokens,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    None,
+                    desc.cg_mode,
+                )
+                logits = self.compute_draft_logits(last_hidden[:rows], d)
+                t = logits.topk(c, dim=-1).indices.view(num_reqs, w, c)
+                h = hidden[:rows].view(num_reqs, w, -1)
+            for i, n in enumerate(expand):
+                top[n] = t[:, i]
+                fb[n] = h[:, i].clone()
+        self.idx_mapping[:num_reqs] = idx
+        self.draft_tokens[:num_reqs, : nv - 1] = tok[:, 1:]
+
+    def _tree_level_forward(
+        self,
+        rows: int,
+        d: int,
+        seq_ub: torch.Tensor,
+        attns,
+        frozen,
+        w: int,
+        need_topc: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Run one draft level of one-token queries.
+
+        Query inputs occupy self.idx_mapping, input_buffers and self.hidden_states.
+        Use the chain's FULL
+        draft-decode graph when it covers `rows` (top-C tokens and, on the dense path of
+        a dynamic tree, their log-probabilities stashed by sample_draft), else the
+        draft-prefill manager's PIECEWISE graphs or eager with the dense head here.
+        Returns (top-C tokens [rows, C], log-probs or None, feedback hidden states
+        [rows, H]) as views of persistent buffers (copy before the next level).
+        """
+        c = self._tree_C
+        desc, _ = dispatch_cg_and_sync_dp(
+            self.decode_cudagraph_manager,
+            rows,
+            rows,
+            1,
+            dp_size=self.dp_size,
+            dp_rank=self.dp_rank,
+        )
+        if self.decode_cudagraph_manager is not None:
+            desc = self.decode_cudagraph_manager.specialize_spec_tokens(
+                desc, self.num_speculative_steps
+            )
+        full = (
+            desc.cg_mode == CUDAGraphMode.FULL
+            and self.num_speculative_steps > 2
+            and not need_topc
+        )
+        if not full:
+            desc, _ = dispatch_cg_and_sync_dp(
+                self.prefill_cudagraph_manager,
+                rows,
+                rows,
+                None,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
+                max_query_len=None,
+            )
+            if desc.cg_mode == CUDAGraphMode.FULL:
+                desc = BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE, num_tokens=rows, num_reqs=None
+                )
+        self.block_tables.gather_block_tables(
+            self.idx_mapping[:rows], num_reqs_padded=desc.num_reqs or rows
+        )
+        slot_mappings = self.block_tables.compute_slot_mappings(
+            self.idx_mapping[:rows],
+            self.input_buffers.query_start_loc[: rows + 1],
+            self.input_buffers.positions[:rows],
+            desc.num_tokens,
+        )
+        slot_mappings_by_layer = build_slot_mappings_by_layer(
+            slot_mappings, self.kv_cache_config
+        )
+        attn_metadata = self._build_uniform_attn_metadata(desc, rows, 1, seq_ub, d)
+        for a, f in zip(attns, frozen):
+            a.topk_indices_buffer[:rows].copy_(f.repeat_interleave(w, dim=0))
+        self._prepare_eplb_forward(rows)
+        if full:
+            self.current_draft_step.fill_(1)
+            self.decode_cudagraph_manager.run_fullgraph(desc)
+            lp = self._tree_topp[:rows] if self._tree_dynamic else None
+            return self._tree_topk[:rows], lp, self.hidden_states[:rows]
+        last_hidden, hidden = self._run_model(
+            desc.num_tokens, attn_metadata, slot_mappings_by_layer, None, desc.cg_mode
+        )
+        logits = self.compute_draft_logits(last_hidden[:rows], d).float()
+        top = logits.topk(c, dim=-1)
+        return (
+            top.indices,
+            top.values - torch.logsumexp(logits, dim=-1, keepdim=True),
+            hidden[:rows],
+        )
+
+    def _tree_levels_dynamic(
+        self, spec, num_reqs: int, seq_lens_cpu_upper_bound: torch.Tensor
+    ) -> None:
+        """Expand the most probable candidates at each depth.
+
+        Candidates are the root's top-K children (step 0) and, level by level, the top-K
+        children of the W most probable candidates of the deepest level (each expanded
+        candidate is one drafter query row, as in _tree_levels); the N most probable
+        candidates (cumulative draft log-probability, minus a tiny depth term so a child
+        never ties its parent) form an ancestor-closed tree, ordered depth-first with
+        the more probable child first. Writes the draft tokens and the per-request
+        topology rows (self.tree_topo_req, read by the next verify). The bookkeeping
+        (candidates, each level's inputs, the selection) runs in fused kernels
+        (spec_decode/tree_dyn.py; tree.select_dynamic_tree is the torch reference of the
+        selection). No host sync.
+        """
+        n_sel, depth_max, wid = spec.num_nodes - 1, spec.max_depth, spec.width
+        ws = self._tree_ws
+        if n_sel > ws.m:
+            raise ValueError(
+                f"dynamic tree {spec}: {n_sel} nodes but only {ws.m} candidates "
+                f"(K={ws.k}, W={wid})"
+            )
+        b = num_reqs
+        rows = b * wid
+        ws.req[:b] = self.idx_mapping[:b]
+        ws.p0[:b] = self.input_buffers.positions[:b]
+        attns = (
+            list(self.model.model._iter_qsa_attentions())
+            if getattr(self, "share_mtp_topk_indices", False)
+            else []
+        )
+        frozen = [a.topk_indices_buffer[:b].clone() for a in attns]
+        seq_ub = seq_lens_cpu_upper_bound[:b].repeat_interleave(wid)
+        ib = self.input_buffers
+        bufs = (
+            self.hidden_states,
+            ib.input_ids,
+            ib.positions,
+            ib.seq_lens,
+            self.idx_mapping,
+            ib.query_start_loc,
+        )
+        tree_dyn.dyn_init(ws, b, self._tree_topk, self._tree_topp, *bufs)
+        self.draft_is_prefilling[:rows] = False
+        for d in range(1, depth_max):
+            ctok, clp, h = self._tree_level_forward(
+                rows, d, seq_ub, attns, frozen, wid, need_topc=False
+            )
+            if h.data_ptr() != self.hidden_states.data_ptr():
+                self.hidden_states[:rows] = (
+                    h  # PIECEWISE / eager level: its feedback states into the buffer
+                )
+            tree_dyn.dyn_next(ws, b, d, ctok, clp, *bufs)
+        tree_dyn.dyn_select(ws, b, self.tree_topo_req, self.draft_tokens)
+        self.idx_mapping[:b] = ws.req[:b]
 
 
 @triton.jit

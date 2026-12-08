@@ -1135,6 +1135,26 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                 "Accuracy may be affected."
             )
         w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0].contiguous()
+        _q38_raw = None
+        if (
+            __import__("os").environ.get("Q38_MTP_P21", "0") == "1"
+            and self.use_a16
+            and self.nvfp4_backend == NvFp4MoeBackend.MARLIN
+            and self.moe.is_act_and_mul
+        ):
+            # R5-8: checkpoint-format copy for the decode MoE (the Marlin conversion
+            # repacks these tensors)
+            _q38_raw = tuple(
+                t.detach().clone()
+                for t in (
+                    layer.w13_weight,
+                    layer.w13_weight_scale,
+                    w13_weight_scale_2,
+                    layer.w2_weight,
+                    layer.w2_weight_scale,
+                    layer.w2_weight_scale_2,
+                )
+            )
 
         (
             w13,
@@ -1182,6 +1202,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             retire_parameter(layer, "w2_input_scale")
 
         self._build_moe_kernel(layer)
+        if _q38_raw is not None:
+            from vllm.q38_nvfp4_moe import register_raw
+
+            register_raw(layer.w13_weight, *_q38_raw)
 
     def _build_moe_kernel(self, layer: RoutedExperts) -> None:
         """Build the modular MoE kernel from the (already in-format) weights."""

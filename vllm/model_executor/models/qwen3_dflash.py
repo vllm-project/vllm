@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+import os
 from collections.abc import Iterable
 
 import regex as re
@@ -83,6 +84,10 @@ def _load_context_kv_rows(
     copy_weight_(
         param.data.narrow(0, row_offset, loaded_weight.shape[0]), loaded_weight
     )
+
+
+_Q38_DQKNR = os.environ.get("Q38_DQKNR", "0") == "1"  # q38 r22 S3-3b
+_Q38_CTXKV = os.environ.get("Q38_DFP4_CTXKV", "0") == "1"  # q38 r22 S3-1c
 
 
 def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
@@ -297,6 +302,11 @@ class DFlashQwen3Attention(nn.Module):
                     self.attn.segmented_query_limit = (
                         speculative_config.num_speculative_tokens + 1
                     )
+        self._q38_fuse_qk = (
+            _Q38_DQKNR
+            and self.head_dim in (64, 128, 256)
+            and current_platform.is_device_capability(120)
+        )
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
 
@@ -310,6 +320,25 @@ class DFlashQwen3Attention(nn.Module):
         computes attention for the query tokens only.
         See also: precompute_and_store_context_kv"""
         qkv, _ = self.qkv_proj(hidden_states)
+        if self._q38_fuse_qk and qkv.is_contiguous() and qkv.dtype == torch.bfloat16:
+            # Fuse Q/K RMSNorm and RoPE before rounding to BF16.
+            ops.fused_qk_norm_rope(
+                qkv,
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.q_norm.variance_epsilon,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache,
+                self.rotary_emb.is_neox_style,
+                positions,
+            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            if self.v_scale is not None:
+                v = v * self.v_scale
+            return self.o_proj(self.attn(q, k, v))[0]
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Per-head RMSNorm
@@ -717,6 +746,29 @@ class DFlashQwen3Model(nn.Module):
             for proj, q_size in zip(
                 self._context_qkv_projs, self._context_q_sizes, strict=True
             ):
+                f4 = getattr(proj, "q38_f4", None)
+                if (
+                    _Q38_CTXKV
+                    and f4 is not None
+                    and getattr(proj, "bias", None) is None
+                    and 1 <= num_ctx <= proj.q38_f4_max_m
+                    and q_size % 64 == 0
+                    and normed_context_states.dtype == torch.bfloat16
+                    and normed_context_states.is_contiguous()
+                ):
+                    # Context projection only consumes K/V output rows.
+                    from vllm import q38_fp4gemv as _f4
+
+                    t0 = q_size // 16
+                    kv_ = _f4.gemv(
+                        normed_context_states,
+                        f4[0][t0:],
+                        f4[1][t0:],
+                        f4[2],
+                        f4[3] - q_size,
+                    )
+                    layer_kv.append(kv_.view(num_ctx, 2, num_kv_heads, head_dim))
+                    continue
                 qkv, _ = proj(normed_context_states)
                 layer_kv.append(
                     qkv[:, q_size:].view(num_ctx, 2, num_kv_heads, head_dim)

@@ -48,6 +48,7 @@ QuantizationMethods = Literal[
     "int8_per_channel_weight_only",
     "nvfp4_per_token",
     "nvfp4_weight_only",
+    "nvfp4_w4a16",
     "mxfp8",
     "lut_b_moe",
     "mxfp4_hadamard32",

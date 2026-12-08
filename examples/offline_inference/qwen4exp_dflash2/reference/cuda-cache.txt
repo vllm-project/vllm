@@ -1,0 +1,2 @@
+flashinfer-jit-cache==0.7.6.post1+cu130
+flashinfer-jit-cache-sm120f==0.7.6.post1+cu130

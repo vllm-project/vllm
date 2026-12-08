@@ -23,6 +23,7 @@
 # limitations under the License.
 """Inference-only Qwen3MoE model compatible with HuggingFace weights."""
 
+import os
 from collections.abc import Iterable
 from itertools import islice
 from typing import Any
@@ -83,6 +84,8 @@ from .utils import (
     spec_decode_needs_target_embed,
 )
 
+_Q38_FUSED_SHARED_GATE = os.environ.get("Q38_FUSED_SHARED_GATE") == "1"
+
 
 class Qwen3MoeMLP(nn.Module):
     def __init__(
@@ -129,6 +132,25 @@ class Qwen3MoeMLP(nn.Module):
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
+            w = getattr(self.expert_gate, "weight", None)
+            if (
+                _Q38_FUSED_SHARED_GATE
+                and x.is_cuda
+                and torch.cuda.get_device_capability(x.device) == (12, 0)
+                and isinstance(self.expert_gate, ReplicatedLinear)
+                and x.shape[-1] == 2560
+                and x.stride(-1) == out.stride(-1) == 1
+                and w is not None
+                and w.is_contiguous()
+                and w.shape == (1, 2560)
+                and w.dtype == torch.bfloat16 == x.dtype == out.dtype
+                and getattr(self.expert_gate, "bias", None) is None
+                and x.dim() == 2
+                and out.shape == x.shape
+            ):
+                from vllm.q38_shared_gate import shared_gate_mul
+
+                return shared_gate_mul(x, w, out)
             out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out

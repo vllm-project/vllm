@@ -962,6 +962,8 @@ class SamplingParams(
         structured_outputs_config: StructuredOutputsConfig | None,
         tokenizer: TokenizerLike | None,
     ) -> None:
+        if speculative_config is not None and speculative_config.speculative_token_tree:
+            self._validate_tree_sampling()
         self._validate_logprobs(model_config)
         self._validate_logit_bias(model_config)
         self._validate_trace_replay(model_config, speculative_config)
@@ -974,6 +976,27 @@ class SamplingParams(
         self._validate_structured_outputs(
             model_config, structured_outputs_config, tokenizer
         )
+
+    def _validate_tree_sampling(self) -> None:
+        # The tree verifier follows the unmodified target argmax at each node.
+        if (
+            self.temperature != 0
+            or self.presence_penalty != 0
+            or self.frequency_penalty != 0
+            or self.repetition_penalty != 1
+            or self.min_tokens
+            or self.logit_bias
+            or self.bad_words
+            or self.allowed_token_ids is not None
+            or self.watermarking
+            or self.thinking_token_budget is not None
+            or self.structured_outputs is not None
+            or self.num_logprobs is not None
+        ):
+            raise VLLMValidationError(
+                "Tree verification requires greedy sampling without target logits "
+                "modifiers, grammar constraints, or output logprobs."
+            )
 
     def _validate_logprobs(self, model_config: ModelConfig) -> None:
         max_logprobs = model_config.max_logprobs

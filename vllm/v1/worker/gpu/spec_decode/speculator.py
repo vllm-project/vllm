@@ -41,6 +41,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.spec_decode import tree_log
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -250,6 +251,28 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_token_confidence_probs = torch.empty_like(
             self.draft_tokens, dtype=torch.float32
         )
+        # q38 round 19: a branching speculative_token_tree drafts level by level from
+        # the drafter's top-C tokens
+        self._tree_C = 0
+        if self.speculative_config.speculative_token_tree:
+            from vllm.v1.worker.gpu.spec_decode.tree import parse_tree_spec
+
+            _t = parse_tree_spec(self.speculative_config.speculative_token_tree)
+            self._tree_decode_phase = (
+                False  # set by the drafter's lifecycle hooks (capture and run)
+            )
+            self._tree_dynamic = getattr(_t, "is_dynamic", False)
+            if not _t.is_chain:
+                # dynamic trees expand each node into its top-min(4, N) children
+                self._tree_C = (
+                    min(4, _t.max_children) if self._tree_dynamic else _t.max_children
+                )
+                self._tree_topk = torch.zeros(
+                    self.max_num_reqs, self._tree_C, dtype=torch.int64, device=device
+                )
+                self._tree_topp = torch.zeros(
+                    self.max_num_reqs, self._tree_C, dtype=torch.float32, device=device
+                )
         self.enable_adaptive_verification = (
             self.speculative_config.enable_adaptive_verification
         )
@@ -620,7 +643,35 @@ class DraftModelSpeculator(BaseSpeculator):
         num_steps: int = 1,
     ) -> torch.Tensor:
         if draft_logits is None and self.use_local_argmax_reduction:
-            return self.get_draft_top_tokens(hidden_states, spec_step_idx)
+            if self._tree_C and not self._tree_decode_phase:
+                # q38 round 19: the tree root's children are the dense head's top-C
+                # (step 0)
+                logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+                top = logits.topk(self._tree_C, dim=-1)
+                self._tree_topk[: logits.shape[0]] = top.indices
+                if self._tree_dynamic:
+                    self._tree_topp[: logits.shape[0]] = (
+                        top.values.float()
+                        - torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+                    )
+                return top.indices[:, 0]
+            if self._tree_C and self._tree_dynamic:
+                # q38 round 19 lever 2b: the levels of a dynamic tree take the drafter's
+                # top-C with (approximate)
+                # log-probabilities on this path too, e.g. from q38 P52's sparse draft
+                # head
+                tokens, logp = self.model.get_top_k_logprobs(
+                    hidden_states, self._tree_C
+                )
+                self._tree_topk[: tokens.shape[0]] = tokens
+                self._tree_topp[: tokens.shape[0]] = logp
+                return tokens[:, 0]
+            tokens = self.get_draft_top_tokens(hidden_states, spec_step_idx)
+            if self._tree_C:
+                self._tree_topk[: tokens.shape[0], 0] = (
+                    tokens  # levels whose nodes have <= 1 child read column 0
+                )
+            return tokens
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:
@@ -653,6 +704,18 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         else:
             sampled = greedy_argmax(logits)
+            if self._tree_C:
+                top = logits.topk(self._tree_C, dim=-1)
+                self._tree_topk[: logits.shape[0]] = top.indices
+                if (
+                    self._tree_dynamic
+                ):  # log-probabilities for the drafter's cumulative scores
+                    self._tree_topp[: logits.shape[0]] = (
+                        top.values.float()
+                        - torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+                    )
+            if tree_log.TREE_LOG:
+                tree_log.log_draft_topk(self, logits, idx_mapping, draft_step)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
 

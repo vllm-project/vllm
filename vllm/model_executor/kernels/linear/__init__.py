@@ -1137,6 +1137,20 @@ def init_mxfp8_linear_kernel(
         "MXFP8",
         quantization="mxfp8",
     )
+    import os as _os
+
+    _q38_map = _os.environ.get("Q38_MXFP8_KERNEL_MAP")
+    if bmm_batch_size is None and _q38_map:
+        import json as _json
+
+        _cls_name = _json.loads(_q38_map).get(f"{weight_shape[0]}:{weight_shape[1]}")
+        if _cls_name:
+            _cls = globals()[_cls_name]
+            assert _cls.is_supported()[0] and _cls.can_implement(config)[0], _cls_name
+            logger.info(
+                "[q38] MXFP8 %s -> %s (Q38_MXFP8_KERNEL_MAP)", weight_shape, _cls_name
+            )
+            return _cls(config)
 
     kernel_cls, failure_reasons = _first_usable_kernel(
         possible,

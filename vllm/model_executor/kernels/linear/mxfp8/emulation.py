@@ -81,6 +81,16 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
         # Load-time dequant path: weights are already BF16/FP16 (>= 2-byte), so
         # run a plain linear -- no per-step dequant. (MXFP8 weights are 1-byte.)
         if weight.element_size() >= 2:
+            import os as _os
+
+            if (
+                bias is None
+                and x.dim() == 2
+                and weight.dtype == x.dtype == torch.bfloat16
+                and _os.environ.get("Q38_EMULATION_LOWLAT") == "1"
+                and hasattr(torch.ops.vllm, "qwen4_exp_low_latency_gemm")
+            ):
+                return torch.ops.vllm.qwen4_exp_low_latency_gemm(x, weight)
             # F.linear requires x and weight share a dtype; .to() is a no-op when
             # they already match (e.g. both BF16).
             output = torch.nn.functional.linear(x, weight.to(x.dtype), bias)

@@ -880,6 +880,27 @@ QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
 }
 
 
+def _q38_load_sm120_plans() -> None:
+    import json
+    import os
+
+    path = os.environ.get("Q38_SKINNY_PLANS")
+    if not path:
+        return
+    plans = {shape: by_m.copy() for shape, by_m in QWEN4_EXP_SM120_GEMM_PLANS.items()}
+    with open(path) as stream:
+        profile = json.load(stream)
+    for nk, by_m in profile.items():
+        n, k = (int(v) for v in nk.split(":"))
+        plans.setdefault((n, k), {}).update(
+            {int(m): SkinnyGemmConfig(**cfg) for m, cfg in by_m.items()}
+        )
+    QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY[(12, 0)] = plans
+
+
+_q38_load_sm120_plans()
+
+
 def _is_packed_row_major(tensor: torch.Tensor) -> bool:
     return tensor.dim() == 2 and tensor.stride() == (tensor.shape[1], 1)
 
@@ -956,7 +977,21 @@ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.
     ):
         bias = _zero_bias(weight.shape[0], weight.dtype, weight.device)
         return torch.nn.functional.linear(x, weight, bias)
+    if (
+        _Q38_D64_SKINNY
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.get_device_capability() == (12, 0)
+    ):
+        from vllm import q38_dense64
+
+        if q38_dense64.skinny_ok(
+            x, weight
+        ):  # r21 dense: M without a CuTe plan (3, 9..64), one weight read
+            return q38_dense64.skinny(x, weight)
     return torch.nn.functional.linear(x, weight)
+
+
+_Q38_D64_SKINNY = __import__("os").environ.get("Q38_D64_SKINNY", "0") == "1"
 
 
 def _qwen4_exp_low_latency_gemm_fake(

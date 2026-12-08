@@ -172,7 +172,8 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
-from vllm.v1.worker.gpu.spec_decode import init_speculator
+from vllm.v1.worker.gpu.spec_decode import init_speculator, tree_log
+from vllm.v1.worker.gpu.spec_decode import tree as spec_tree_mod
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     maybe_create_adaptive_verification_manager,
@@ -186,6 +187,11 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     get_max_chunk_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.tree_sampler import (
+    gather_accepted_rows,
+    tree_rejection_sample,
+    tree_rope_positions,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -329,6 +335,56 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
             )
+
+        # Each worker owns the topology used by its model's tree-only operators.
+        self.spec_tree = None
+        spec_tree_mod.set_active_tree(None)
+        spec_tree_mod.set_batch_topology(None)
+        spec_tree_mod.set_verify(False)
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.speculative_token_tree
+        ):
+            self.spec_tree = spec_tree_mod.parse_tree_spec(
+                self.speculative_config.speculative_token_tree
+            )
+            spec_tree_mod.set_active_tree(self.spec_tree)
+            if getattr(self.spec_tree, "is_dynamic", False):
+                # per-request topology written by the drafter, gathered into batch rows
+                # before each verify
+                t = self.spec_tree
+                v, d = t.num_nodes, t.max_depth
+                default = spec_tree_mod.SpecTree.parse(
+                    [(0,) * k for k in range(1, d + 1)]
+                    + [(r,) for r in range(1, v - d)]
+                )
+                self.tree_topo_req = spec_tree_mod.TreeTopology.empty(
+                    self.max_num_reqs, v, d, t.max_children, self.device
+                )
+                self.tree_topo_batch = spec_tree_mod.TreeTopology.empty(
+                    self.max_num_reqs, v, d, t.max_children, self.device
+                )
+                self.tree_topo_req.fill_static(default)
+                self.tree_topo_batch.fill_static(default)
+                spec_tree_mod.set_batch_topology(self.tree_topo_batch)
+                if self.speculator is not None:
+                    self.speculator.tree_topo_req = self.tree_topo_req
+                self.spec_tree_tensors = dict(
+                    depth=self.tree_topo_batch.depth,
+                    children=self.tree_topo_batch.children,
+                )
+            else:
+                self.spec_tree_tensors = self.spec_tree.tensors(self.device)
+            self.tree_path = torch.zeros(
+                self.max_num_reqs,
+                self.spec_tree.max_depth + 1,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self.tree_last_plus1 = torch.ones(
+                self.max_num_reqs, dtype=torch.int32, device=self.device
+            )
+        self._tree_rows: torch.Tensor | None = None
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -1791,12 +1847,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
-            sampler_output = self.rejection_sampler(
-                logits,
-                input_batch,
-                # Draft logits are needed for probabilistic rejection sampling.
-                self.speculator.draft_logits,
-            )
+            if self.spec_tree is not None:  # q38 round 19: greedy tree acceptance
+                sampler_output = tree_rejection_sample(
+                    logits,
+                    input_batch,
+                    self.spec_tree,
+                    self.spec_tree_tensors,
+                    self.req_states.prefill_len.gpu,
+                    self.tree_path,
+                    self.tree_last_plus1,
+                )
+            else:
+                sampler_output = self.rejection_sampler(
+                    logits,
+                    input_batch,
+                    # Draft logits are needed for probabilistic rejection sampling.
+                    self.speculator.draft_logits,
+                )
+            if tree_log.TREE_LOG:
+                tree_log.log_verify(self, input_batch, sampler_output)
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -1847,6 +1916,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.draft_tokens,
         )
 
+        if self.spec_tree is not None and self._tree_rows is not None:
+            # q38 round 19: the hybrid (GDN / conv / PLE) state to continue from is the
+            # last accepted node's column
+            num_sampled = self.tree_last_plus1[: idx_mapping.shape[0]]
         self.model_state.postprocess_state(
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
         )
@@ -2172,6 +2245,43 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
+        if self.spec_tree is not None:
+            self.model_state.wait_for_tree_commit()
+        # q38 round 19: a tree-verify batch runs with RoPE positions ctx + depth and the
+        # layers' tree paths.
+        self._tree_rows = None
+        if self.spec_tree is not None and input_batch.num_draft_tokens > 0:
+            counts = input_batch.num_draft_tokens_per_req
+            assert counts is not None
+            if not np.all(counts == self.spec_tree.num_nodes - 1):
+                raise RuntimeError(
+                    "Qwen4Exp tree verification requires a complete tree for each "
+                    "request in the target batch."
+                )
+            self._tree_rows = torch.ones(
+                input_batch.num_reqs, dtype=torch.int32, device=self.device
+            )
+            if getattr(self.spec_tree, "is_dynamic", False):
+                idx = input_batch.idx_mapping[: input_batch.num_reqs]
+                for name in ("parent", "depth", "anc", "children"):
+                    src, dst = (
+                        getattr(self.tree_topo_req, name),
+                        getattr(self.tree_topo_batch, name),
+                    )
+                    dst[: input_batch.num_reqs] = src.index_select(0, idx)
+            tree_rope_positions(
+                input_batch.positions,
+                input_batch.query_start_loc,
+                self._tree_rows,
+                self.spec_tree_tensors["depth"],
+                input_batch.num_reqs,
+                self.spec_tree.num_nodes,
+                to_rope=True,
+            )
+            # chain-shaped trees keep the layers' chain kernels (identical by
+            # construction)
+            spec_tree_mod.set_verify(not self.spec_tree.is_chain)
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2223,6 +2333,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if self._tree_rows is not None:
+            spec_tree_mod.set_verify(False)
+            tree_rope_positions(
+                input_batch.positions,
+                input_batch.query_start_loc,
+                self._tree_rows,
+                self.spec_tree_tensors["depth"],
+                input_batch.num_reqs,
+                self.spec_tree.num_nodes,
+                to_rope=False,
+            )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2336,6 +2457,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if (
+            self.spec_tree is not None
+            and self._tree_rows is not None
+            and not self.spec_tree.is_chain
+        ):
+            self.model_state.commit_tree_path(
+                input_batch, num_sampled, attn_metadata, self.spec_tree, self.tree_path
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2439,6 +2568,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            if self.spec_tree is not None and self._tree_rows is not None:
+                # q38 round 19: rows j <= a of each tree-verify request <- node path[j]
+                # (hidden states and tokens;
+                # q38 r20: and the target features a DFlash drafter reads)
+                for t in (
+                    spec_hidden_states,
+                    input_batch.input_ids,
+                    *(aux_hidden_states or ()),
+                ):
+                    gather_accepted_rows(
+                        t,
+                        input_batch.query_start_loc,
+                        self.tree_path,
+                        num_sampled,
+                        self._tree_rows,
+                        input_batch.num_reqs,
+                        self.spec_tree.max_depth,
+                    )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,

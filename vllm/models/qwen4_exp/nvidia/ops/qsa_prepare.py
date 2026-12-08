@@ -112,6 +112,8 @@ def _store_rotated(dst, y, o1, o2, scale):
         "num_state_blocks",
         "num_compressed_blocks",
         "num_k_work",
+        "num_tree_work",
+        "tree_scratch_stride_row",
     ]
 )
 def _qsa_prepare_kernel(
@@ -178,13 +180,33 @@ def _qsa_prepare_kernel(
     MAIN_PAGE_SIZE: tl.constexpr,
     MAIN_NVFP4: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    # q38 round 19, tree verify (TREE_INTERFACE.md). With the defaults (TREE False)
+    # every tree statement below is compiled out and the chain specialization is the
+    # kernel above unchanged.
+    num_tree_work=0,
+    tree_depth_ptr=None,
+    tree_anc_ptr=None,
+    tree_visible_ptr=None,
+    tree_scratch_ptr=None,
+    tree_scratch_stride_row=0,
+    TREE: tl.constexpr = False,
+    TREE_V: tl.constexpr = 1,
+    TREE_D1: tl.constexpr = 1,
+    # Dynamic trees (round 19 lever 2): the depth / ancestor tables are per verify-batch
+    # request ([R, V] and [R, V, D + 1], row r * V + node = the batch row) instead of
+    # one static tree's ([V], [V, D + 1]).
+    TREE_DYNAMIC: tl.constexpr = False,
 ):
     if launch_pdl:
         # Trigger dependent indexer CTAs on idle SMs immediately; their
         # gdc_wait() still waits for all CTAs of this grid to exit.
         tl.extra.cuda.gdc_launch_dependents()
     pid = tl.program_id(0)
-    num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
+    # Tree mode adds one program per decode row (node) after the chain K work: [0,
+    # num_k_work) chain K work, [num_k_work, num_k_total) tree node work, then Q tiles,
+    # then main heads.
+    num_k_total = num_k_work + num_tree_work if TREE else num_k_work
+    num_index_work = num_k_total + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
     if pid >= num_index_work:
         # Main attention: one program per (token, Q or KV head) after the
         # indexer work. RoPE covers the first D // 2 dims, the width of the
@@ -263,8 +285,8 @@ def _qsa_prepare_kernel(
     # K work occupies the first programs; the remaining programs tile Q. This
     # keeps both paths in one launch while leaving their register shapes
     # independent.
-    if pid >= num_k_work:
-        q_pid = pid - num_k_work
+    if pid >= num_k_total:
+        q_pid = pid - num_k_total
         num_head_tiles: tl.constexpr = tl.cdiv(HQ, TILE_H_Q)
         token_tile = q_pid // num_head_tiles
         head_tile = q_pid % num_head_tiles
@@ -321,6 +343,203 @@ def _qsa_prepare_kernel(
             mask=mask,
         )
 
+    if TREE:
+        in_tree_work = (pid >= num_k_work) & (pid < num_k_total)
+        if in_tree_work:
+            if launch_pdl:
+                tl.extra.cuda.gdc_wait()
+            # One program per decode row = tree node `node` of request `row // TREE_V`
+            # (uniform V-row verify layout, node order). The row's logical (RoPE)
+            # position is ctx + depth(node); the flattened one (metadata) is ctx + node.
+            # Writes the row's visible block count and, when the node closes a group
+            # along its root path, the group's pooled/normed/RoPE'd key to the tree
+            # scratch row (and to the canonical compressed slot for a top-1 chain node,
+            # node == depth, whose flattened slot is the logical one). With TREE_DYNAMIC
+            # the node's depth and root path come from its request's own topology row
+            # (any parent < child tree: the nodes with node == depth are then exactly
+            # the top-1 chain 0..L, one per depth).
+            row = pid - num_k_work
+            node = row % TREE_V
+            # Index of the row's node in the topology tables: the node (static tree) or
+            # the batch row (dynamic).
+            topo = row if TREE_DYNAMIC else node
+            lp_flat = tl.load(logical_positions_ptr + row)
+            ctx = lp_flat - node
+            depth = tl.load(tree_depth_ptr + topo)
+            if TREE_DYNAMIC:
+                # run-time table: keep every table read in bounds whatever a padded
+                # request's row holds
+                depth = tl.minimum(tl.maximum(depth, 0), TREE_D1 - 1)
+            lp_d = ctx + depth
+            valid_row = (lp_flat >= 0) & (row < num_tokens)
+            visible = tl.maximum(
+                0,
+                tl.minimum(
+                    (lp_d + 1) // COMPRESS_RATIO, (ctx + TREE_V) // COMPRESS_RATIO
+                ),
+            )
+            visible = tl.where(valid_row, visible, 0)
+            tl.store(tree_visible_ptr + row, visible.to(tl.int32))
+            closes = valid_row & ((lp_d + 1) % COMPRESS_RATIO == 0)
+            if closes:
+                tree_request = row // TREE_V
+                query_start = row - node
+                dims = tl.arange(0, D)
+                state_block = tl.load(
+                    state_table_ptr + tree_request * state_table_stride_req
+                )
+                state_block_valid = (state_block >= 0) & (
+                    state_block < num_state_blocks
+                )
+                safe_state_block = tl.maximum(state_block, 0).to(tl.int64)
+                group_offsets = tl.arange(0, COMPRESS_RATIO)
+                end_position = lp_d
+                # Group members along the node's root path: positions < ctx from the
+                # committed ring rows, the others are this step's raw keys of the node's
+                # ancestor-or-self at depth position - ctx.
+                source_positions = end_position - (COMPRESS_RATIO - 1) + group_offsets
+                source_in_chunk = source_positions >= ctx
+                source_nodes = tl.load(
+                    tree_anc_ptr
+                    + topo * TREE_D1
+                    + tl.maximum(source_positions - ctx, 0),
+                    mask=source_in_chunk,
+                    other=0,
+                )
+                source_tokens = query_start + source_nodes
+                source_tokens_valid = (
+                    source_in_chunk & (source_nodes >= 0) & (source_tokens < num_tokens)
+                )
+                current_base = (
+                    k_ptr
+                    + tl.maximum(source_tokens, 0).to(tl.int64)[:, None]
+                    * k_stride_token
+                )
+                cached_base = (
+                    state_cache_ptr
+                    + safe_state_block * state_cache_stride_block
+                    + (source_positions % STATE_SIZE)[:, None]
+                    * state_cache_stride_token
+                )
+                source_base = tl.where(
+                    source_in_chunk[:, None], current_base, cached_base
+                )
+                source_base = tl.multiple_of(source_base, (8, 8))
+                source_valid = tl.where(
+                    source_in_chunk, source_tokens_valid, state_block_valid
+                )
+                source = tl.load(
+                    source_base + dims[None, :],
+                    mask=source_valid[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                # Same arithmetic as the chain K work below (bit-identical pooled key
+                # for the same members).
+                pooled = (
+                    (tl.sum(source, axis=0) / COMPRESS_RATIO)
+                    .to(tl.bfloat16)
+                    .to(tl.float32)
+                )
+                first_position = end_position - (COMPRESS_RATIO - 1)
+                if CACHE_HAS_ROPE_POS:
+                    first_in_chunk = first_position >= ctx
+                    first_node = tl.load(
+                        tree_anc_ptr
+                        + topo * TREE_D1
+                        + tl.maximum(first_position - ctx, 0),
+                        mask=first_in_chunk,
+                        other=0,
+                    )
+                    first_token = query_start + first_node
+                    first_token_valid = (first_node >= 0) & (first_token < num_tokens)
+                    safe_first_token = tl.maximum(first_token, 0)
+                    load_current_position = first_in_chunk & first_token_valid
+                    first_pos_t = tl.load(
+                        pos_ptr + safe_first_token * pos_stride_token,
+                        mask=load_current_position,
+                        other=0,
+                    )
+                    if IS_2D_POSITIONS:
+                        first_pos_h = tl.load(
+                            pos_ptr
+                            + pos_stride_axis
+                            + safe_first_token * pos_stride_token,
+                            mask=load_current_position,
+                            other=0,
+                        )
+                        first_pos_w = tl.load(
+                            pos_ptr
+                            + 2 * pos_stride_axis
+                            + safe_first_token * pos_stride_token,
+                            mask=load_current_position,
+                            other=0,
+                        )
+                    else:
+                        first_pos_h = first_pos_t
+                        first_pos_w = first_pos_t
+                    tail = (
+                        state_cache_ptr
+                        + safe_state_block * state_cache_stride_block
+                        + (first_position % STATE_SIZE) * state_cache_stride_token
+                        + D
+                    ).to(tl.pointer_type(tl.int64))
+                    load_cached_position = ~first_in_chunk & state_block_valid
+                    cached_pos_t = tl.load(tail, mask=load_cached_position, other=0)
+                    cached_pos_h = tl.load(tail + 1, mask=load_cached_position, other=0)
+                    cached_pos_w = tl.load(tail + 2, mask=load_cached_position, other=0)
+                    pos_t = tl.where(
+                        first_in_chunk, first_pos_t.to(tl.int64), cached_pos_t
+                    )
+                    pos_h = tl.where(
+                        first_in_chunk, first_pos_h.to(tl.int64), cached_pos_h
+                    )
+                    pos_w = tl.where(
+                        first_in_chunk, first_pos_w.to(tl.int64), cached_pos_w
+                    )
+                else:
+                    pos_t = first_position
+                    pos_h = first_position
+                    pos_w = first_position
+                cos_k, sin_k = _load_cos_sin(
+                    pos_t + tl.arange(0, 1),
+                    pos_h + tl.arange(0, 1),
+                    pos_w + tl.arange(0, 1),
+                    cos_sin_ptr,
+                    D // 2,
+                    D // 4,
+                    IS_K_MROPE,
+                    MROPE_H,
+                    MROPE_W,
+                )
+                k_weight = tl.load(k_norm_weight_ptr + dims).to(tl.float32) + 1.0
+                y = _norm_rope_preloaded(
+                    tl.reshape(pooled, (1, 1, D)), cos_k, sin_k, k_weight, eps
+                )
+                y = tl.reshape(y, (D,))
+                # Implicit store cast to the cache dtype, as the chain's compressed-key
+                # store.
+                tl.store(
+                    tree_scratch_ptr
+                    + row.to(tl.int64) * tree_scratch_stride_row
+                    + dims,
+                    y,
+                )
+                if depth == node:
+                    compressed_slot = tl.load(compressed_slots_ptr + row)
+                    valid = (compressed_slot >= 0) & (
+                        compressed_slot < num_compressed_blocks * COMP_PAGE_SIZE
+                    )
+                    compressed_block = (compressed_slot // COMP_PAGE_SIZE).to(tl.int64)
+                    compressed_row = compressed_slot % COMP_PAGE_SIZE
+                    tl.store(
+                        compressed_cache_ptr
+                        + compressed_block * compressed_cache_stride_block
+                        + compressed_row * compressed_cache_stride_token
+                        + dims,
+                        y,
+                        mask=valid,
+                    )
+
     if pid < num_k_work:
         # One work item owns one completed compression group. Work item zero
         # additionally commits the request's current raw-K suffix below.
@@ -340,7 +559,13 @@ def _qsa_prepare_kernel(
         chunk_start = chunk_end - query_len + 1
         num_groups = (chunk_end + 1) // COMPRESS_RATIO - chunk_start // COMPRESS_RATIO
 
-        if work_in_request < num_groups:
+        pool_groups = work_in_request < num_groups
+        if TREE:
+            # Tree requests (the leading decode requests) pool their groups in the tree
+            # node work above; their chain work item zero still commits the raw keys to
+            # the ring at the FLATTENED positions ctx + node.
+            pool_groups = pool_groups & (request >= num_tree_work // TREE_V)
+        if pool_groups:
             first_boundary = (
                 (chunk_start + COMPRESS_RATIO) // COMPRESS_RATIO
             ) * COMPRESS_RATIO - 1
@@ -563,12 +788,34 @@ def qsa_prepare(
     main_k_scale: float,
     main_v_scale: float,
     main_nvfp4: bool = False,
+    tree_rows: int = 0,
+    tree_num_nodes: int = 1,
+    tree_depth: torch.Tensor | None = None,
+    tree_ancestor_at_depth: torch.Tensor | None = None,
+    tree_visible_out: torch.Tensor | None = None,
+    tree_scratch: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize Q, compress K, then update the circular raw state.
 
-    Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
-    and returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with
-    NVFP4) and gate.
+    Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write) and
+    returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with NVFP4) and
+    gate.
+
+    Tree verify (q38 round 19, ``tree_rows > 0``): the leading ``tree_rows`` rows are
+    uniform ``tree_num_nodes``-row requests in tree node order (``positions`` = RoPE
+    positions ctx + depth; slots and ``logical_positions`` = flattened ctx + node).
+    Their groups are pooled along each node's root path by one extra program per row
+    (``tree_depth`` int32 [V], ``tree_ancestor_at_depth`` int32 [V, D + 1]), stored per
+    closing node in ``tree_scratch`` [>= tree_rows, head_dim] (row = batch row,
+    compressed-cache dtype) and, for top-1 chain nodes (node == depth), also in their
+    canonical compressed slot; ``tree_visible_out`` [>= tree_rows] int32 receives each
+    row's visible block count (ctx + depth + 1) // R. The ring still receives every
+    row's raw key at its flattened position.
+
+    Dynamic trees (a different topology per request): ``tree_depth`` int32 [R, V] and
+    ``tree_ancestor_at_depth`` int32 [R, V, D + 1] (contiguous, R >= tree_rows / V) hold
+    one topology per verify request in batch order (``TreeTopology.depth`` / ``.anc`` of
+    ``batch_topology()``); row b * V + node reads row b. Same outputs.
     """
     num_tokens = q.shape[0]
     main_head_dim = main_q_norm_weight.numel()
@@ -615,7 +862,45 @@ def qsa_prepare(
     num_k_work = k_work_metadata.shape[0]
     num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
     num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
-    grid_size = num_k_work + num_q_work + num_main_work
+    tree_kwargs = {}
+    if tree_rows > 0:
+        assert 0 < tree_rows <= num_tokens and tree_rows % tree_num_nodes == 0
+        assert tree_depth is not None and tree_ancestor_at_depth is not None
+        assert tree_visible_out is not None and tree_scratch is not None
+        assert tree_depth.dtype == tree_ancestor_at_depth.dtype == torch.int32
+        dynamic = tree_depth.dim() == 2
+        if dynamic:
+            # per-request topology rows (batch order)
+            assert tree_ancestor_at_depth.dim() == 3
+            assert tree_depth.shape[1] == tree_num_nodes and tree_depth.is_contiguous()
+            assert tree_ancestor_at_depth.shape[:2] == tree_depth.shape
+            assert tree_depth.shape[0] * tree_num_nodes >= tree_rows
+        else:
+            assert tree_ancestor_at_depth.shape[0] == tree_num_nodes
+        assert tree_ancestor_at_depth.is_contiguous()
+        assert (
+            tree_visible_out.dtype == torch.int32
+            and tree_visible_out.shape[0] >= tree_rows
+        )
+        assert tree_scratch.shape[0] >= tree_rows and tree_scratch.shape[-1] == head_dim
+        assert (
+            tree_scratch.stride(-1) == 1
+            and tree_scratch.dtype == compressed_cache.dtype
+        )
+        tree_kwargs = dict(
+            num_tree_work=tree_rows,
+            tree_depth_ptr=tree_depth,
+            tree_anc_ptr=tree_ancestor_at_depth,
+            tree_visible_ptr=tree_visible_out,
+            tree_scratch_ptr=tree_scratch,
+            tree_scratch_stride_row=tree_scratch.stride(0),
+            TREE=True,
+            TREE_V=tree_num_nodes,
+            TREE_D1=tree_ancestor_at_depth.shape[-1],
+        )
+        if dynamic:
+            tree_kwargs["TREE_DYNAMIC"] = True
+    grid_size = num_k_work + tree_rows + num_q_work + num_main_work
     # ~1 wave at num_warps=1 on B300; larger grids regress in decode (c=64,
     # dql=4 at 4,928 CTAs) and prefill (M >= 384).
     use_pdl = current_platform.is_arch_support_pdl() and grid_size <= 4096
@@ -684,6 +969,7 @@ def qsa_prepare(
         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
         launch_pdl=use_pdl,
         num_warps=1,
+        **tree_kwargs,
     )
     return main_q_out, main_gate_out
 

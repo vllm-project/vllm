@@ -1660,14 +1660,29 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
             )
         spec_config = vllm_config.speculative_config
+        if (
+            spec_config is not None
+            and spec_config.speculative_token_tree
+            and (
+                vllm_config.cache_config.enable_prefix_caching
+                or vllm_config.cache_config.use_replayssm
+            )
+        ):
+            raise ValueError(
+                "Qwen4Exp tree verification requires per-request state. Disable "
+                "prefix caching and ReplaySSM for this configuration."
+            )
+        # q38 r20: DFlash2 drafters read the completed outputs of target layers
+        # averaged over the HC streams (SupportsEagle3 capture in the model).
         if spec_config is not None and spec_config.method not in {
             "mtp",
             "ngram",
             "ngram_gpu",
+            "dflash",
         }:
             raise NotImplementedError(
                 "Qwen4Exp speculative decoding supports only its native MTP "
-                "checkpoint and linear n-gram proposers"
+                "checkpoint, DFlash2 drafters and linear n-gram proposers"
             )
 
 

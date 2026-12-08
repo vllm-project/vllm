@@ -2940,9 +2940,8 @@ def test_draft_model_enables_async_scheduling_by_default():
     assert cfg.scheduler_config.async_scheduling is True
 
 
-def test_dflash_allows_async_scheduling(tmp_path: Path):
-    """DFlash must stay async-schedulable: it was the only parallel-drafting
-    method excluded from the allowlist."""
+@pytest.fixture
+def dflash2_config_kwargs(tmp_path: Path):
     from transformers import LlamaConfig
 
     common = dict(
@@ -2984,25 +2983,47 @@ def test_dflash_allows_async_scheduling(tmp_path: Path):
     model_config = ModelConfig(
         model=str(target_path), tokenizer_mode="skip", max_model_len=2048
     )
-    speculative_config = SpeculativeConfig(
+    return dict(
         method="dflash",
         model=str(draft_path),
         num_speculative_tokens=3,
         target_model_config=model_config,
         target_parallel_config=parallel_config,
     )
+
+
+def test_dflash_allows_async_scheduling(dflash2_config_kwargs):
+    """DFlash must stay async-schedulable: it was the only parallel-drafting
+    method excluded from the allowlist."""
+    speculative_config = SpeculativeConfig(**dflash2_config_kwargs)
     cfg = VllmConfig(
-        model_config=model_config,
+        model_config=speculative_config.target_model_config,
         scheduler_config=SchedulerConfig(
             max_model_len=2048,
             is_encoder_decoder=False,
         ),
-        parallel_config=parallel_config,
+        parallel_config=speculative_config.target_parallel_config,
         speculative_config=speculative_config,
     )
 
     assert speculative_config.method == "dflash"
     assert cfg.scheduler_config.async_scheduling is True
+
+
+def test_dflash_draft_temperature_with_quantized_head(dflash2_config_kwargs):
+    kwargs = dict(dflash2_config_kwargs, draft_lm_head_quantization="nvfp4")
+    for scale, expected in [(0.0, "greedy"), (0.5, "probabilistic")]:
+        config = SpeculativeConfig(
+            **kwargs, draft_sample_method="probabilistic", draft_temperature_scale=scale
+        )
+        assert config.draft_sample_method == expected
+        assert config.draft_lm_head_quantization == "nvfp4"
+        assert config.draft_temperature_scale == scale
+
+    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+        SpeculativeConfig(
+            **kwargs, draft_sample_method="greedy", draft_temperature_scale=0.5
+        )
 
 
 @pytest.mark.skip_global_cleanup

@@ -277,3 +277,194 @@ class DFlash2Speculator(DFlashSpeculator):
         return self.model.model.candidate_selector(
             candidate_ids, unary_logits, hidden_states, anchor_token_ids
         )
+
+
+class DFlash2TreeSpeculator(DFlash2Speculator):
+    """Build a dynamic DDTree from one DFlash2 block.
+
+    q38 r20: DFlash2 + DDTree (speculative_token_tree = "dynamic:N:D[:W]", D <=
+    block_size - 1). One drafter pass over the bonus token + D mask positions gives the
+    per-position top-K candidates and the selector's edge scores; tree_dyn.ddtree_build
+    turns them into the dynamic-tree candidate workspace (children of a node = the KC
+    most probable next-position candidates given the node's candidate, Q38_DDTREE_KC,
+    default 4; W nodes expanded per depth) and dyn_select takes the N most probable
+    nodes as the verify tree (draft tokens in depth-first pre-order plus the request's
+    topology rows, which the runner gathers into the next verify). The context rows are
+    all V verify rows of a request (the runner has moved the accepted path to the first
+    rows, so the drafter sees a chain); greedy only.
+    """
+
+    _speculator_name = "DFlash2-DDTree"
+
+    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        import os
+
+        from vllm.v1.worker.gpu.spec_decode import tree_dyn
+        from vllm.v1.worker.gpu.spec_decode.tree import parse_tree_spec
+
+        tree = parse_tree_spec(vllm_config.speculative_config.speculative_token_tree)
+        assert getattr(tree, "is_dynamic", False)
+        super().__init__(
+            vllm_config, device
+        )  # buffers for N = num_speculative_steps draft tokens
+        draft_config = self.draft_model_config.hf_config.dflash_config
+        block = int(draft_config.get("block_size", 8))
+        depth = tree.max_depth
+        if depth > block - 1:
+            raise ValueError(
+                f"DDTree depth {depth} exceeds the DFlash2 block "
+                f"({block} positions incl. the anchor)"
+            )
+        self.tree_nodes = tree.num_nodes - 1
+        self._ctx_per_req = (
+            tree.num_nodes
+        )  # context rows: every verify row of a request
+        # the drafter's query: the bonus token + depth mask positions
+        self.num_speculative_steps = depth
+        self.num_query_per_req = 1 + depth
+        self.sample_col = torch.arange(depth, dtype=torch.int32, device=device).repeat(
+            self.max_num_reqs
+        )
+        self.candidate_sampler = CandidateSampler(
+            self.max_num_reqs, depth, self.top_k, device
+        )
+        kc = min(self.top_k, int(os.environ.get("Q38_DDTREE_KC", "4")))
+        self.dd_ws = tree_dyn.DynamicTreeWorkspace(
+            self.max_num_reqs,
+            tree.num_nodes,
+            depth,
+            tree.width,
+            kc,
+            1,
+            self.dtype,
+            device,
+        )
+        self.dd_cand = torch.zeros(
+            self.max_num_reqs, depth, self.top_k, dtype=torch.int64, device=device
+        )
+        import os
+
+        from vllm.v1.worker.gpu.spec_decode.dflash2.native_ddtree import NativeDDTree
+
+        self.native_ddtree = (
+            None
+            if os.getenv("Q38_HYBRID_DDTREE") == "1"
+            else NativeDDTree.for_model(self.dd_ws, self.dd_cand)
+        )
+        self.dd_score = torch.zeros(
+            self.max_num_reqs,
+            depth,
+            self.top_k,
+            self.top_k,
+            dtype=torch.float32,
+            device=device,
+        )
+        self.dd_cix = torch.zeros(
+            self.max_num_reqs, self.dd_ws.m, dtype=torch.int32, device=device
+        )
+        from vllm.v1.worker.gpu.spec_decode.dflash2.fused_ddtree import FusedV8Tree
+        from vllm.v1.worker.gpu.spec_decode.dflash2.hybrid_ddtree import HybridV8Tree
+
+        self.fused_ddtree = FusedV8Tree.for_model(
+            self.dd_ws, self.dd_cand, self.dd_score, self.dd_cix
+        )
+        self.hybrid_ddtree = HybridV8Tree.for_model(
+            self.dd_ws, self.dd_cand, self.dd_score, self.dd_cix
+        )
+        from vllm.v1.worker.gpu.spec_decode.dflash2.v16_device_ddtree import (
+            DeviceGuardV16,
+        )
+
+        self.v16_device_ddtree = DeviceGuardV16.for_model(
+            self.dd_ws, self.dd_cand, self.dd_score, self.dd_cix
+        )
+        self.tree_topo_req = getattr(
+            self, "tree_topo_req", None
+        )  # the runner's per-request topology rows
+
+    def _num_graph_context_tokens(self, num_reqs: int) -> int:
+        return min(
+            num_reqs * getattr(self, "_ctx_per_req", self.num_speculative_steps + 1),
+            self.max_num_tokens,
+        )
+
+    def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        last_hidden_states = self._run_model(
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        candidate_ids, scores = self._prepare_candidates(last_hidden_states, num_reqs)
+        self.dd_cand[:num_reqs].copy_(candidate_ids)
+        self.dd_score[:num_reqs].copy_(scores)
+
+    @torch.inference_mode()
+    def propose(self, input_batch, *args, **kwargs) -> torch.Tensor:
+        from vllm.v1.worker.gpu.spec_decode import tree_dyn
+
+        out = super().propose(input_batch, *args, **kwargs)
+        if (
+            kwargs.get("dummy_run", False)
+            or kwargs.get("num_speculative_tokens") == 0
+            or self.context_kv_only
+            or self.tree_topo_req is None
+        ):
+            # The parent may have stored only context KV. No fresh scores exist.
+            return out
+        num_reqs = input_batch.num_reqs
+        if self.fused_ddtree is not None and self.fused_ddtree.try_build(
+            num_reqs,
+            self.dd_cand,
+            self.dd_score,
+            input_batch.idx_mapping,
+            self.tree_topo_req,
+            self.draft_tokens,
+        ):
+            return self.draft_tokens[:num_reqs]
+        if self.v16_device_ddtree is not None and self.v16_device_ddtree.try_build(
+            num_reqs,
+            self.dd_cand,
+            self.dd_score,
+            input_batch.idx_mapping,
+            self.tree_topo_req,
+            self.draft_tokens,
+        ):
+            return self.draft_tokens[:num_reqs]
+        if self.hybrid_ddtree is not None and self.hybrid_ddtree.try_build(
+            num_reqs,
+            self.dd_cand,
+            self.dd_score,
+            input_batch.idx_mapping,
+            self.tree_topo_req,
+            self.draft_tokens,
+        ):
+            return self.draft_tokens[:num_reqs]
+        if self.native_ddtree is not None and self.native_ddtree.try_build(
+            num_reqs,
+            self.dd_cand,
+            self.dd_score,
+            input_batch.idx_mapping,
+            self.tree_topo_req,
+            self.draft_tokens,
+        ):
+            return self.draft_tokens[:num_reqs]
+        tree_dyn.ddtree_build(
+            self.dd_ws,
+            num_reqs,
+            self.dd_cand,
+            self.dd_score,
+            input_batch.idx_mapping,
+            self.dd_cix,
+        )
+        tree_dyn.dyn_select(self.dd_ws, num_reqs, self.tree_topo_req, self.draft_tokens)
+        return self.draft_tokens[:num_reqs]

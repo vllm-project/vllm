@@ -105,6 +105,14 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
 
         scale_k = K // MXFP8_BLOCK_SIZE
         weight_scale_2d = layer.weight_scale.data[:N, :scale_k].contiguous()
+        if current_platform.get_device_capability() == (12, 0):
+            from vllm.q38_mxfp8_gemv import plan_for
+
+            self.q38_gemv_plan = plan_for(N, K)
+            if self.q38_gemv_plan:
+                layer.register_buffer(
+                    "q38_ws", weight_scale_2d.clone(), persistent=False
+                )
         weight, weight_scale_2d = _pad_n(
             weight, weight_scale_2d, self._N_ALIGNMENT, "FlashInfer CUTLASS"
         )
@@ -126,6 +134,19 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         padded_n, K = weight.shape
         N = layer.output_size_per_partition
 
+        plan = getattr(self, "q38_gemv_plan", None)
+        if (
+            plan
+            and bias is None
+            and isinstance(x, torch.Tensor)
+            and x.dtype == torch.bfloat16
+        ):
+            cfg = plan.get(x.numel() // K)
+            if cfg is not None:
+                from vllm.q38_mxfp8_gemv import mxfp8_gemv
+
+                y = mxfp8_gemv(x.reshape(-1, K), weight[:N], layer.q38_ws, **cfg)
+                return y.view(*x.shape[:-1], N)
         qa = as_quantized_activation(x, self.input_quant_key())
         if qa is not None:
             input_mxfp8, input_scale = qa.data, qa.scale

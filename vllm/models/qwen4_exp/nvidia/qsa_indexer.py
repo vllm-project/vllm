@@ -15,6 +15,12 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.tree import (
+    active_tree,
+    batch_topology,
+    parse_tree_spec,
+    verify_tree,
+)
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
@@ -26,6 +32,85 @@ from .ops.qsa_prepare import qsa_prepare
 
 if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
+
+# Device copies of tree tables, keyed by tree shape and device (created outside
+# CUDA-graph capture).
+_TREE_TENSORS: dict[tuple, dict[str, torch.Tensor]] = {}
+
+
+def is_dynamic_tree(tree) -> bool:
+    """True for a ``DynamicTreeSpec`` (``speculative_token_tree = "dynamic:N:D[:W]"``):
+    the topology of each request is read at run time from ``batch_topology()``; a
+    ``SpecTree`` is one static topology.
+    """
+    return bool(getattr(tree, "is_dynamic", False))
+
+
+def qsa_tree_topology_tensors(tree, num_requests: int) -> dict[str, torch.Tensor]:
+    """Per-request tables of a dynamic tree verify batch (``batch_topology()``, row b =
+    the batch's b-th request): ``depth`` int32 [R, V] and ``ancestor_at_depth`` int32
+    [R, V, D + 1] (persistent runner buffers, so CUDA graphs keep reading the current
+    step's topology). Checks shapes only (no device sync).
+    """
+    topo = batch_topology()
+    if topo is None:
+        raise RuntimeError(
+            "QSA dynamic tree verify needs the batch topology "
+            "(vllm.v1.worker.gpu.spec_decode.tree."
+            "set_batch_topology) before the target forward"
+        )
+    num_nodes, depth1 = tree.num_nodes, tree.max_depth + 1
+    depth, anc = topo.depth, topo.anc
+    if (
+        depth.dim() != 2
+        or depth.shape[1] != num_nodes
+        or tuple(anc.shape) != (depth.shape[0], num_nodes, depth1)
+        or depth.dtype != torch.int32
+        or anc.dtype != torch.int32
+        or not depth.is_contiguous()
+        or not anc.is_contiguous()
+    ):
+        raise RuntimeError(
+            f"QSA dynamic tree: batch topology depth {tuple(depth.shape)} "
+            f"{depth.dtype} / anc {tuple(anc.shape)} "
+            f"{anc.dtype} do not match V = {num_nodes}, D + 1 = {depth1} (contiguous "
+            "int32 [R, V], [R, V, D + 1])"
+        )
+    if depth.shape[0] < num_requests:
+        raise RuntimeError(
+            f"QSA dynamic tree: batch topology has {depth.shape[0]} rows for "
+            f"{num_requests} verify requests"
+        )
+    return {"depth": depth, "ancestor_at_depth": anc}
+
+
+def qsa_tree_tensors(tree, device: torch.device) -> dict[str, torch.Tensor]:
+    """``tree.tensors(device)`` shared by every QSA layer (depth, ancestor_at_depth,
+    ancestor_mask, ...).
+    """
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+    key = (tuple(tree.parent), tuple(tree.rank), str(device))
+    tensors = _TREE_TENSORS.get(key)
+    if tensors is None:
+        # SpecTree caches its device tables per str(device); reuse them when the runner
+        # already made them.
+        cached = getattr(tree, "_tensors", {}).get(str(device))
+        if (
+            cached is None
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "QSA tree tables must be created before CUDA-graph capture: call "
+                "QSAIndexer.prepare_tree(tree) (or tree.tensors(device), or run an "
+                "eager tree verify step) first"
+            )
+        tensors = cached if cached is not None else tree.tensors(device)
+        assert all(t.is_contiguous() for t in tensors.values())
+        _TREE_TENSORS[key] = tensors
+    return tensors
 
 
 def apply_qsa_rope(
@@ -202,6 +287,94 @@ class QSAIndexer(nn.Module):
             vllm_config=vllm_config,
         )
 
+        # q38 round 19 tree verify: per verify row, the pooled key of a group the row's
+        # node closes along its root path (read by the tree scoring fix-up and by
+        # qsa_tree_compact after acceptance) and the row's visible block count.
+        # Allocated here when the engine runs a static tree, else on the first tree
+        # verify step.
+        self.tree_scratch: torch.Tensor | None = None
+        self.tree_visible_blocks: torch.Tensor | None = None
+        scheduler_config = vllm_config.scheduler_config
+        self._max_batched_tokens = int(scheduler_config.max_num_batched_tokens)
+        self._max_num_seqs = int(scheduler_config.max_num_seqs)
+        tree = active_tree()
+        spec_config = vllm_config.speculative_config
+        tree_spec = getattr(spec_config, "speculative_token_tree", None)
+        if tree is None and tree_spec:
+            tree = parse_tree_spec(tree_spec)
+        if tree is not None:
+            self.prepare_tree(tree)
+
+    def prepare_tree(self, tree, device: torch.device | None = None) -> None:
+        """Allocate the tree buffers for ``max_num_seqs`` verify requests of ``tree``
+        and its device tables (call outside CUDA-graph capture; the constructor does it
+        when the engine's tree is known). A dynamic tree (``DynamicTreeSpec``) sizes the
+        buffers for its bound V; its tables are the runner's batch topology.
+        """
+        if device is None:
+            device = torch.empty(0).device
+            if device.type != "cuda" and torch.cuda.is_available():
+                device = torch.device("cuda", torch.accelerator.current_device_index())
+        self._ensure_tree_buffers(self._tree_capacity(tree), device)
+        if not is_dynamic_tree(tree):
+            qsa_tree_tensors(tree, device)
+
+    def _tree_capacity(self, tree) -> int:
+        return min(self._max_batched_tokens, self._max_num_seqs * tree.num_nodes)
+
+    def _ensure_tree_buffers(self, rows: int, device: torch.device) -> None:
+        # The scratch must stay the same tensor once a CUDA graph captured it
+        # (qsa_tree_compact reads self.tree_scratch), so it is allocated at full
+        # capacity and never shrunk.
+        if (
+            self.tree_scratch is not None
+            and self.tree_scratch.shape[0] >= rows
+            and self.tree_scratch.device == torch.device(device)
+        ):
+            return
+        self.tree_scratch = torch.empty(
+            rows, self.index_head_dim, dtype=self.indexer_dtype, device=device
+        )
+        self.tree_visible_blocks = torch.zeros(rows, dtype=torch.int32, device=device)
+
+    def _tree_rows(self, tree, compressed_metadata: QSAIndexerMetadata, attn) -> int:
+        """Rows handled as tree rows in this batch (its uniform decode rows), after
+        checking the tree contract.
+        """
+        num_decode_tokens = compressed_metadata.num_decode_tokens
+        if tree is None or not compressed_metadata.num_actual_tokens:
+            return 0
+        if not num_decode_tokens:
+            raise ValueError(
+                "Tree verification requires a leading uniform decode group."
+            )
+        num_nodes = tree.num_nodes
+        if compressed_metadata.decode_query_len != num_nodes or (
+            compressed_metadata.num_decodes * num_nodes != num_decode_tokens
+        ):
+            raise RuntimeError(
+                f"QSA tree verify expects {num_nodes} rows per decode request, got "
+                f"{compressed_metadata.num_decodes} requests / {num_decode_tokens} rows"
+            )
+        if attn.index_group is not None or attn.impl.is_nvfp4:
+            raise NotImplementedError(
+                "Tree verification requires the resident BF16 or FP8 QSA KV cache."
+            )
+        if not attn.use_fused_qsa_prepare:
+            raise NotImplementedError(
+                "QSA tree verify is implemented for the fused prepare path only"
+            )
+        ring_capacity = self.raw_key_cache.kv_cache.shape[1]
+        if ring_capacity < self.compress_ratio - 1 + num_nodes:
+            raise RuntimeError(
+                f"QSA ring capacity {ring_capacity} < R - 1 + V = "
+                f"{self.compress_ratio - 1 + num_nodes}: a tree row would overwrite "
+                "a committed key of the open group"
+            )
+        if num_nodes > 64:
+            raise NotImplementedError("QSA tree verify supports at most 64 nodes")
+        return num_decode_tokens
+
     @property
     def block_topk(self) -> int:
         """Compressed blocks selected per row (the top-k buffer width)."""
@@ -277,6 +450,34 @@ class QSAIndexer(nn.Module):
         projected_qk = projected_qk[:num_tokens]
         positions = positions[..., :num_tokens]
 
+        # Tree verify (q38 round 19): the leading uniform decode rows are tree nodes;
+        # see ops/qsa_tree.py. A static tree (SpecTree) gives one [V] / [V, D + 1] table
+        # set; a dynamic tree (DynamicTreeSpec) the verify batch's per-request tables
+        # [R, V] / [R, V, D + 1] (batch_topology()), which select the kernels'
+        # TREE_DYNAMIC paths.
+        tree = verify_tree()
+        tree_rows = self._tree_rows(tree, compressed_metadata, attn)
+        tree_tensors: dict[str, torch.Tensor] = {}
+        tree_kwargs = {}
+        if tree_rows:
+            if is_dynamic_tree(tree):
+                tree_tensors = qsa_tree_topology_tensors(
+                    tree, compressed_metadata.num_decodes
+                )
+            else:
+                tree_tensors = qsa_tree_tensors(tree, projected_qk.device)
+            self._ensure_tree_buffers(
+                max(tree_rows, self._tree_capacity(tree)), projected_qk.device
+            )
+            tree_kwargs = dict(
+                tree_rows=tree_rows,
+                tree_num_nodes=tree.num_nodes,
+                tree_depth=tree_tensors["depth"],
+                tree_ancestor_at_depth=tree_tensors["ancestor_at_depth"],
+                tree_visible_out=self.tree_visible_blocks,
+                tree_scratch=self.tree_scratch,
+            )
+
         projected_q, raw_keys = projected_qk.split(
             (
                 self.index_n_heads * self.index_head_dim,
@@ -335,6 +536,7 @@ class QSAIndexer(nn.Module):
                 main_k_scale=attn._k_scale_float,
                 main_v_scale=attn._v_scale_float,
                 main_nvfp4=attn.kv_cache_dtype == "nvfp4",
+                **tree_kwargs,
             )
         else:
             # Unfused reference path
@@ -416,17 +618,42 @@ class QSAIndexer(nn.Module):
             if num_decodes * decode_query_len != num_decode_tokens:
                 raise ValueError("QSA decode rows must form a uniform request batch")
             decode_slice = slice(0, num_decode_tokens)
-            qsa_select_paged_decode(
-                q[decode_slice],
-                compressed_key_cache,
-                compressed_metadata.block_table[:num_decodes],
-                visible_blocks[decode_slice],
-                self.token_topk,
-                self.compress_ratio,
-                decode_query_len,
-                block_indices[decode_slice],
-                self.topk_backend,
-            )
+            if tree_rows:
+                from .ops.qsa_tree import qsa_tree_select_paged_decode
+
+                qsa_tree_select_paged_decode(
+                    q[decode_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[:num_decodes],
+                    self.tree_visible_blocks[:tree_rows],
+                    compressed_metadata.logical_positions,
+                    self.tree_scratch,
+                    tree_tensors["depth"],
+                    tree_tensors.get("ancestor_mask"),
+                    self.token_topk,
+                    self.compress_ratio,
+                    tree.num_nodes,
+                    block_indices[decode_slice],
+                    topk_backend=self.topk_backend,
+                    fix_up=not tree.is_chain,
+                    tree_ancestor_at_depth=(
+                        tree_tensors["ancestor_at_depth"]
+                        if is_dynamic_tree(tree)
+                        else None
+                    ),
+                )
+            else:
+                qsa_select_paged_decode(
+                    q[decode_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[:num_decodes],
+                    visible_blocks[decode_slice],
+                    self.token_topk,
+                    self.compress_ratio,
+                    decode_query_len,
+                    block_indices[decode_slice],
+                    self.topk_backend,
+                )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
         if num_decode_tokens < num_tokens:

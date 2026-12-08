@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernels for Qwen4Exp QSA index selection."""
 
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -15,6 +17,128 @@ from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
+# The legacy override uses zero to select the original GB300 tuning.
+_BIGQ_WARPS = (
+    int(os.environ["Q38_QSA_IDX_BIGQ_WARPS"])
+    if "Q38_QSA_IDX_BIGQ_WARPS" in os.environ
+    else None
+)
+
+
+def _decode_num_warps(k_dtype: torch.dtype, decode_query_len: int) -> int:
+    stock = 1 if k_dtype == torch.float8_e4m3fn else 2
+    if decode_query_len < 32:
+        return stock
+    if _BIGQ_WARPS is not None:
+        return _BIGQ_WARPS or stock
+    return 4 if current_platform.is_device_capability(120) else stock
+
+
+@triton.jit
+def _qsa_tree_fixup_tiles(
+    query,
+    valid_query,
+    request,
+    rows,
+    query_offsets,
+    valid_query_offsets,
+    dims,
+    logits_ptr,
+    stride_logits_row,
+    column_start,
+    column_end,
+    tree_scratch_ptr,
+    tree_positions_ptr,
+    tree_depth_ptr,
+    tree_mask_ptr,
+    stride_tree_scratch_row,
+    tree_anc_ptr,
+    NUM_COLUMNS: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    DECODE_QUERY_LEN: tl.constexpr,
+    DECODE_QUERY_LEN_PADDED: tl.constexpr,
+    NUM_HEADS_PADDED: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    TREE_DYNAMIC: tl.constexpr,
+    TREE_D1: tl.constexpr,
+):
+    """q38 round 19 tree verify (ops/qsa_tree.py): re-score, inside [column_start,
+    column_end), the columns of the groups closed in this step by off-chain tree nodes m
+    (depth(m) != m; their keys are in the tree scratch row of m) for the rows n that
+    descend from m (bit m of n's ancestor mask). The canonical slot of such a group
+    holds the top-1 chain node's key. Same dot / ReLU / head-sum lines as the tile loop,
+    so the scores equal the chain's.
+    TREE_DYNAMIC: depths from the request's own topology row (tree_depth_ptr [R, V]) and
+    "n descends from m" read as anc[request, n, depth(m)] == m (tree_anc_ptr [R, V,
+    TREE_D1]) instead of the static tree's ancestor masks.
+    """
+    ctx = tl.load(
+        tree_positions_ptr + request * DECODE_QUERY_LEN
+    )  # root row: flattened position = ctx
+    nodes = tl.arange(0, BLOCK_N)
+    valid_nodes = nodes < DECODE_QUERY_LEN
+    if TREE_DYNAMIC:
+        node_depth = tl.load(
+            tree_depth_ptr + request * DECODE_QUERY_LEN + nodes,
+            mask=valid_nodes,
+            other=0,
+        )
+        node_depth = tl.minimum(tl.maximum(node_depth, 0), TREE_D1 - 1)
+    else:
+        node_depth = tl.load(tree_depth_ptr + nodes, mask=valid_nodes, other=0)
+    columns = (ctx + node_depth + 1) // COMPRESS_RATIO - 1
+    closing = (
+        valid_nodes
+        & (ctx >= 0)
+        & (node_depth != nodes)
+        & ((ctx + node_depth + 1) % COMPRESS_RATIO == 0)
+        & (columns >= column_start)
+        & (columns < column_end)
+    )
+    if tl.max(closing.to(tl.int32), axis=0) > 0:
+        # The tile loop of this program stored the same (row, column) entries from the
+        # canonical slots.
+        tl.debug_barrier()
+        keys = tl.load(
+            tree_scratch_ptr
+            + (request * DECODE_QUERY_LEN + nodes)[:, None].to(tl.int64)
+            * stride_tree_scratch_row
+            + dims[None, :],
+            mask=closing[:, None] & (dims[None, :] < HEAD_DIM),
+            other=0.0,
+        )
+        scores = tl.dot(keys, query, out_dtype=tl.float32)
+        scores = tl.where(valid_query[None, :], tl.maximum(scores, 0.0), 0.0)
+        scores = tl.reshape(
+            scores,
+            (BLOCK_N, DECODE_QUERY_LEN_PADDED, NUM_HEADS_PADDED),
+        )
+        score = tl.sum(scores, axis=2)
+        if TREE_DYNAMIC:
+            # row n sees m's group iff m is n's ancestor-or-self: the node at depth(m)
+            # on n's root path is m
+            path_node = tl.load(
+                tree_anc_ptr
+                + (request * DECODE_QUERY_LEN + query_offsets)[None, :] * TREE_D1
+                + node_depth[:, None],
+                mask=closing[:, None] & valid_query_offsets[None, :],
+                other=-1,
+            )
+            sees = path_node == nodes[:, None]
+        else:
+            masks = tl.load(
+                tree_mask_ptr + query_offsets, mask=valid_query_offsets, other=0
+            )
+            sees = ((masks[None, :] >> nodes[:, None].to(tl.int64)) & 1) != 0
+        tl.store(
+            logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
+            score,
+            mask=closing[:, None]
+            & sees
+            & valid_query_offsets[None, :]
+            & (columns[:, None] < NUM_COLUMNS),
+        )
 
 
 @triton.jit
@@ -39,17 +163,39 @@ def _qsa_mqa_paged_uniform_kernel(
     TILES_PER_PROG: tl.constexpr,
     STAGES: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    # q38 round 19 tree verify (rows = tree nodes, see ops/qsa_tree.py); compiled out
+    # with the default TREE_FIXUP.
+    tree_scratch_ptr=None,
+    tree_positions_ptr=None,
+    tree_depth_ptr=None,
+    tree_mask_ptr=None,
+    stride_tree_scratch_row=0,
+    TREE_FIXUP: tl.constexpr = False,
+    TREE_COMPRESS_RATIO: tl.constexpr = 1,
+    # dynamic trees (TREE_FIXUP only): per-request topology rows (tree_depth_ptr [R, V],
+    # tree_anc_ptr [R, V, TREE_D1]) instead of the static tree's depth [V] / ancestor
+    # masks [V]
+    tree_anc_ptr=None,
+    TREE_DYNAMIC: tl.constexpr = False,
+    TREE_D1: tl.constexpr = 1,
+    # q38 r20: rows per program (a power of two; 0 = all DECODE_QUERY_LEN rows in one
+    # program). The query block of all rows x heads and its score tile live in
+    # registers; with 64 tree rows they spill, so a third grid axis splits rows.
+    ROW_CHUNK: tl.constexpr = 0,
 ) -> None:
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
     NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
-    DECODE_QUERY_LEN_PADDED: tl.constexpr = triton.next_power_of_2(DECODE_QUERY_LEN)
+    DECODE_QUERY_LEN_PADDED: tl.constexpr = (
+        ROW_CHUNK if ROW_CHUNK else triton.next_power_of_2(DECODE_QUERY_LEN)
+    )
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
     # tl.dot requires a reduction dimension of at least 16.
     BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
     request = tl.program_id(0)
     tile_start = tl.program_id(1) * TILES_PER_PROG
-    query_offsets = tl.arange(0, DECODE_QUERY_LEN_PADDED)
+    row0 = tl.program_id(2) * ROW_CHUNK if ROW_CHUNK else 0
+    query_offsets = row0 + tl.arange(0, DECODE_QUERY_LEN_PADDED)
     valid_query_offsets = query_offsets < DECODE_QUERY_LEN
     rows = request * DECODE_QUERY_LEN + query_offsets
     visible = tl.load(
@@ -65,7 +211,7 @@ def _qsa_mqa_paged_uniform_kernel(
 
     dims = tl.arange(0, BLOCK_D)
     n = tl.arange(0, DECODE_QUERY_LEN_PADDED * NUM_HEADS_PADDED)
-    query_offset = n // NUM_HEADS_PADDED
+    query_offset = row0 + n // NUM_HEADS_PADDED
     head = n % NUM_HEADS_PADDED
     valid_query = (query_offset < DECODE_QUERY_LEN) & (head < NUM_HEADS)
     if launch_pdl:
@@ -111,6 +257,35 @@ def _qsa_mqa_paged_uniform_kernel(
             mask=valid_query_offsets[None, :]
             & (columns[:, None] < NUM_COLUMNS)
             & (columns[:, None] < visible[None, :]),
+        )
+    if TREE_FIXUP:
+        _qsa_tree_fixup_tiles(
+            query,
+            valid_query,
+            request,
+            rows,
+            query_offsets,
+            valid_query_offsets,
+            dims,
+            logits_ptr,
+            stride_logits_row,
+            tile_start * BLOCK_N,
+            tile_end * BLOCK_N,
+            tree_scratch_ptr,
+            tree_positions_ptr,
+            tree_depth_ptr,
+            tree_mask_ptr,
+            stride_tree_scratch_row,
+            tree_anc_ptr,
+            NUM_COLUMNS,
+            TREE_COMPRESS_RATIO,
+            HEAD_DIM,
+            DECODE_QUERY_LEN,
+            DECODE_QUERY_LEN_PADDED,
+            NUM_HEADS_PADDED,
+            BLOCK_N,
+            TREE_DYNAMIC,
+            TREE_D1,
         )
 
 
@@ -387,8 +562,7 @@ def warmup_qsa_mqa_paged_decode(
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
             launch_pdl=use_pdl,
-            # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            num_warps=_decode_num_warps(k_cache.dtype, decode_query_len),
             grid=(
                 num_requests,
                 triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
@@ -675,8 +849,7 @@ def qsa_select_paged_decode(
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
         launch_pdl=use_pdl,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        num_warps=_decode_num_warps(k_cache.dtype, decode_query_len),
     )
     _topk(
         logits,

@@ -1,0 +1,32 @@
+{
+ "12": {
+  "block_d": 16,
+  "block_r": 64,
+  "num_warps": 8
+ },
+ "16": {
+  "block_d": 16,
+  "block_r": 64,
+  "num_warps": 4
+ },
+ "24": {
+  "block_d": 16,
+  "block_r": 64,
+  "num_warps": 4
+ },
+ "32": {
+  "block_d": 16,
+  "block_r": 64,
+  "num_warps": 4
+ },
+ "48": {
+  "block_d": 16,
+  "block_r": 64,
+  "num_warps": 4
+ },
+ "64": {
+  "block_d": 16,
+  "block_r": 64,
+  "num_warps": 8
+ }
+}

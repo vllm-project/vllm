@@ -701,6 +701,11 @@ def _get_sliding_window_configs(
     return sliding_window_configs
 
 
+_Q38_DFA = (
+    __import__("os").environ.get("Q38_DFA", "0") == "1"
+)  # q38 r22 S3-2 (vllm/q38_dfa.py)
+
+
 def _maybe_symmetrize_window(
     window: tuple[int, int] | None,
     causal: bool | torch.Tensor,
@@ -888,7 +893,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # The +1 is for the tile_count_semaphore (synchronization).
             # The 4 slots per batch element (num_prepare_batch_vectors) are:
             #   prepare_varlen + dynamic_split + sort_batches + head_swizzle
-            # See: https://github.com/vllm-project/flash-attention/blob/5824e6e/hopper/flash_api.cpp#L664-L671
+            # See:
+            # https://github.com/vllm-project/flash-attention/blob/5824e6e/hopper/flash_api.cpp#L664-L671
             max_batch_size = max(
                 vllm_config.scheduler_config.max_num_seqs,
                 self.max_cudagraph_size or 0,
@@ -1544,6 +1550,57 @@ class FlashAttentionImpl(AttentionImpl):
                 )
                 causal = not has_window
 
+            if (
+                _Q38_DFA
+                and causal is False
+                and dynamic_causal is None
+                and mm_mask_mod is None
+                and rswa_mask_mod_fn is None
+                and self.alibi_slopes is None
+                and not self.logits_soft_cap
+                and self.sinks is None
+                and not is_quantized_kv_cache(self.kv_cache_dtype)
+                and (
+                    sliding_window_size is None
+                    or sliding_window_size[1] < 0
+                    or sliding_window_size[1] >= max_seqlen_q - 1
+                )
+            ):
+                # q38 r22 S3-2: drafter query blocks (non-causal, <= 16 queries):
+                # split-KV Triton kernel
+                from vllm import q38_dfa
+
+                if q38_dfa.eligible(
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_size,
+                    max_seqlen_q,
+                    key_cache.dtype,
+                ):
+                    o = output[:num_actual_tokens]
+                    if o.dim() == 2:
+                        o = o.view(-1, self.num_heads, self.head_size)
+                    q = query[:num_actual_tokens]
+                    if q.dim() == 2:
+                        q = q.view(-1, self.num_heads, self.head_size)
+                    left = (
+                        sliding_window_size[0]
+                        if sliding_window_size is not None
+                        else -1
+                    )
+                    q38_dfa.dfa(
+                        q,
+                        key_cache,
+                        value_cache,
+                        block_table,
+                        cu_seqlens_q,
+                        seqused_k,
+                        max_seqlen_q,
+                        left,
+                        self.scale,
+                        o,
+                    )
+                    return output
             _FA4_DENSE_ATTENTION_KERNEL(
                 q=query[:num_actual_tokens],
                 k=key_cache,

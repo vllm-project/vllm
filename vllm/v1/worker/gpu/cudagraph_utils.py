@@ -55,6 +55,7 @@ from vllm.v1.worker.gpu.input_batch import (
     set_dummy_context,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.spec_decode import tree as spec_tree_mod
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
@@ -518,6 +519,16 @@ class CudaGraphManager:
                             f"Graph already captured for {desc}"
                         )
                         graph = torch.cuda.CUDAGraph()
+                        # q38 s1 diagnostic: Q38_GRAPH_DOT=<dir> +
+                        # Q38_GRAPH_DOT_N=<num_tokens,...>: DOT dump of the FULL
+                        # graphs of those sizes (edges incl. programmatic ones)
+                        _q38_dot = __import__("os").environ.get("Q38_GRAPH_DOT", "")
+                        if _q38_dot and str(desc.num_tokens) not in __import__(
+                            "os"
+                        ).environ.get("Q38_GRAPH_DOT_N", "").split(","):
+                            _q38_dot = ""
+                        if _q38_dot:
+                            graph.enable_debug_mode()
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
@@ -541,6 +552,11 @@ class CudaGraphManager:
                             free_after = torch.accelerator.get_memory_info()[0]
                             self._capture_mem_samples.append(free_before - free_after)
                         self.graphs[desc] = graph
+                        if _q38_dot:
+                            __import__("os").makedirs(_q38_dot, exist_ok=True)
+                            graph.debug_dump(
+                                f"{_q38_dot}/g{desc.num_tokens}_{desc.num_reqs}_{len(__import__('os').listdir(_q38_dot))}.dot"
+                            )
                         compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
@@ -843,7 +859,23 @@ class ModelCudaGraphManager(CudaGraphManager):
             if pcp_manager is not None:
                 is_padding = pcp_manager.moe_is_padding(is_padding)
 
+            # q38 round 19: the tree-verify shape (V rows per request) is captured with
+            # the layers' tree paths on
+            _tree = spec_tree_mod.active_tree()
+            tree_verify = (
+                _tree is not None
+                and not _tree.is_chain
+                and (desc.uniform_token_count or desc.max_query_len) == _tree.num_nodes
+            )
+
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
+                spec_tree_mod.set_verify(tree_verify)
+                try:
+                    _forward(cg_mode)
+                finally:
+                    spec_tree_mod.set_verify(False)
+
+            def _forward(cg_mode: CUDAGraphMode) -> None:
                 batch_descriptor = None
                 if cg_mode == CUDAGraphMode.PIECEWISE:
                     batch_descriptor = BatchDescriptor(

@@ -8,6 +8,15 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
+_Q38_SPH_STEPS = __import__("os").environ.get(
+    "Q38_SPH_STEPS", "all"
+)  # q38 P53: all | decode
+
+
+def _q38_sph_mode(model, on: bool) -> None:
+    if _Q38_SPH_STEPS == "decode" and getattr(model, "_q38_sph", None) is not None:
+        model._q38_sph_on = on
+
 
 class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
@@ -22,6 +31,12 @@ class MTPSpeculator(TargetDependentARSpeculator):
             # bind before capture; replay reads the indices updated in place
             # by prepare_prefill_inputs, including rejected and padded rows.
             draft_model.model.set_prefill_rows(self.last_token_indices)
+        if hasattr(
+            draft_model, "q38_build_sparse_head"
+        ):  # q38 P52: before any CUDA graph capture
+            draft_model.q38_build_sparse_head(
+                target_model
+            )  # q38 P54: the builder finds the BF16 head
         spec_config = self.vllm_config.speculative_config
         draft_hf_config = (
             spec_config.draft_model_config.hf_config
@@ -40,6 +55,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
         return draft_model
 
     def on_prefill_begin(self, num_reqs: int) -> None:
+        _q38_sph_mode(
+            self.model, False
+        )  # q38 P53: the first draft token through the dense draft head
+        self._tree_decode_phase = False  # q38 round 19
         # Step 0 computes its own top-k. Unconditional, so a step that died
         # midway cannot leave reuse mode on.
         if self.share_mtp_topk_indices:
@@ -53,6 +72,10 @@ class MTPSpeculator(TargetDependentARSpeculator):
             self.model.model.compact_topk_indices(self.last_token_indices[:num_reqs])
 
     def on_multi_step_decode_begin(self, num_reqs: int) -> None:
+        _q38_sph_mode(
+            self.model, True
+        )  # q38 P53: draft steps 1+ through the sparse head
+        self._tree_decode_phase = True  # q38 round 19
         # Switch to reuse mode so draft steps 1+ skip the indexer op and read
         # the indices that step 0 wrote into the shared buffer.
         if self.share_mtp_topk_indices:

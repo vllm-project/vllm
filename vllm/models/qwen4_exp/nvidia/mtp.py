@@ -17,6 +17,21 @@ from collections.abc import Iterable
 
 import regex as re
 import torch
+
+from ._mtp_runtime import (
+    _Q38_DUMP_DRAFT_H,
+    _Q38_LMH_MB,
+    _Q38_MTP_NORM,
+    _Q38_SPH,
+    _q38_dump_draft,
+)
+from ._mtp_runtime import _q38_dump as _q38_dump
+from ._mtp_runtime import _q38_dump_flush as _q38_dump_flush
+
+# Register calibration cleanup before the model dependencies register their own
+# exit hooks. Python executes these hooks in reverse registration order.
+# isort: split
+
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
@@ -61,6 +76,130 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
 )
+
+
+def _q38_find_bf16_head(
+    mtp, target
+):  # q38 P54: the BF16 lm_head for the sparse draft head
+    def ok(t):
+        return (
+            t is not None
+            and isinstance(t, torch.Tensor)
+            and t.dtype == torch.bfloat16
+            and t.dim() == 2
+        )
+
+    if isinstance(target, torch.Tensor):
+        if ok(target):
+            return target, "tensor argument"
+        target = None
+    notes = []
+    if target is not None:
+        from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
+
+        lang = (
+            target.get_language_model()
+            if hasattr(target, "get_language_model")
+            else target
+        )
+        head = get_target_lm_head(target, lang)
+        w = getattr(head, "weight", None)
+        notes.append(
+            f"target head {type(head).__name__} weight "
+            f"{None if w is None else (w.dtype, tuple(w.shape))}"
+        )
+        if ok(w):
+            return w, "target lm_head (" + notes[-1] + ")"
+    own = getattr(mtp.lm_head, "weight", None)
+    notes.append(
+        f"draft head {type(mtp.lm_head).__name__} weight "
+        f"{None if own is None else (own.dtype, tuple(getattr(own, 'shape', ())))}"
+    )
+    if ok(own):
+        return own, "draft lm_head (" + notes[-1] + ")"
+    import json
+    from pathlib import Path
+
+    from huggingface_hub import hf_hub_download
+    from safetensors import safe_open
+
+    config = mtp.vllm_config
+    model = config.model_config
+
+    def weight_file(name):
+        local = Path(model.model)
+        if local.is_dir():
+            return local / name
+        return Path(
+            hf_hub_download(
+                model.model,
+                name,
+                revision=model.revision,
+                cache_dir=config.load_config.download_dir,
+            )
+        )
+
+    index = weight_file("model.safetensors.index.json")
+    with index.open() as stream:
+        shard = json.load(stream)["weight_map"]["lm_head.weight"]
+    dev = next(mtp.parameters()).device
+    with safe_open(weight_file(shard), "pt", device=str(dev)) as f:
+        w = f.get_tensor("lm_head.weight")
+        if not ok(w):
+            raise ValueError(
+                "The sparse MTP head needs unquantized BF16 vocabulary weights"
+            )
+        w = w.contiguous()
+    return w, "checkpoint lm_head.weight (" + "; ".join(notes) + ")"
+
+
+def _q38_lmh_fork(model):
+    plan = getattr(model, "_q38_lmh_plan", None)
+    if plan is None:
+        import os
+
+        from vllm.q38_l2warm import L2Warm
+
+        head = model.lm_head
+        ts = [
+            t
+            for t in list(head.parameters(recurse=False))
+            + list(head.buffers(recurse=False))
+            if t is not None and t.is_cuda and t.dim() == 2 and t.is_contiguous()
+        ]
+        ts = sorted(ts, key=lambda t: t.numel() * t.element_size(), reverse=True)[:2]
+        total = sum(t.numel() * t.element_size() for t in ts)
+        frac = min(1.0, _Q38_LMH_MB * 1e6 / total) if total else 0.0
+        parts = [t[: max(1, int(t.shape[0] * frac))] for t in ts]
+        plan = L2Warm(
+            parts,
+            nprog=int(os.environ.get("Q38_LMH_WARM_PROGS", "64")),
+            evict_last=True,
+        )
+        model._q38_lmh_plan = plan
+        print(
+            f"q38 P51 draft lm_head warm: {plan.nbytes / 1e6:.1f} MB of "
+            f"{total / 1e6:.1f} MB "
+            f"({[tuple(t.shape) for t in ts]}, {plan.nprog} CTAs)",
+            flush=True,
+        )
+    from vllm.q38_l2warm import fork_warm
+
+    return fork_warm(plan, key="lmh")
+
+
+def _q38_norm(norm, x):
+    if (
+        _Q38_MTP_NORM
+        and x.dim() == 2
+        and x.shape[0] <= 64
+        and x.dtype == torch.bfloat16
+        and x.stride(-1) == 1
+    ):
+        from vllm.q38_gemma_norm import gemma_rms_norm
+
+        return gemma_rms_norm(norm, x)
+    return norm(x)
 
 
 def _remap_ignored_layers(
@@ -348,13 +487,24 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # Both pre-FC norms in one launch; the hidden norm is independent of
         # fc_embedding, so it can be hoisted above it.
         num_tokens = hidden_states.shape[0]
-        inputs_embeds, hidden_states = fused_pre_fc_norms_split(
-            inputs_embeds,
-            hidden_states.view(num_tokens, hc_count * hidden_size),
-            self.pre_fc_norm_embedding.weight,
-            self.pre_fc_norm_hidden.weight,
-            self.pre_fc_norm_embedding.variance_epsilon,
-        )
+        hidden_states = hidden_states.view(num_tokens, hc_count * hidden_size)
+        if (
+            _Q38_MTP_NORM
+            and 1 <= num_tokens <= 64
+            and not envs.VLLM_BATCH_INVARIANT
+            and inputs_embeds.is_cuda
+            and torch.cuda.get_device_capability(inputs_embeds.device) == (12, 0)
+        ):
+            inputs_embeds = _q38_norm(self.pre_fc_norm_embedding, inputs_embeds)
+            hidden_states = _q38_norm(self.pre_fc_norm_hidden, hidden_states)
+        else:
+            inputs_embeds, hidden_states = fused_pre_fc_norms_split(
+                inputs_embeds,
+                hidden_states,
+                self.pre_fc_norm_embedding.weight,
+                self.pre_fc_norm_hidden.weight,
+                self.pre_fc_norm_embedding.variance_epsilon,
+            )
         # Embedding branch: pre-norm -> fc_embedding -> [T, H].
         inputs_embeds = self.fc_embedding(inputs_embeds)
 
@@ -487,7 +637,14 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
-        return self.model(
+        # q38 P51: fork and join inside forward, so every capture that runs the MTP
+        # layer also closes the warm
+        side = (
+            _q38_lmh_fork(self)
+            if _Q38_LMH_MB > 0 and positions.shape[-1] <= 16
+            else None
+        )
+        out = self.model(
             input_ids,
             positions,
             hidden_states,
@@ -495,11 +652,78 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             inputs_embeds,
             spec_step_idx=spec_step_idx,
         )
+        if side is not None:
+            from vllm.q38_l2warm import join
+
+            join(side)
+        return out
 
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        if (
+            _Q38_DUMP_DRAFT_H
+            and logits is not None
+            and not torch.cuda.is_current_stream_capturing()
+        ):  # q38 P52
+            _q38_dump_draft(hidden_states, logits)
+        return logits
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # q38 P52: greedy draft tokens for the local-argmax path; Q38_SPH=1 -> sparse
+        # draft head
+        sph = getattr(self, "_q38_sph", None)
+        if sph is not None and getattr(
+            self, "_q38_sph_on", True
+        ):  # q38 P53: off for the first draft step
+            return sph.top_tokens(hidden_states)
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
+    def get_top_k_logprobs(
+        self, hidden_states: torch.Tensor, k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # q38 r19 lever 2b: a dynamic draft tree's top-k children and their
+        # log-probabilities on the local-argmax path: the sparse draft head's candidates
+        # (approximate normaliser) when it is on, else the dense head
+        sph = getattr(self, "_q38_sph", None)
+        if sph is not None and getattr(self, "_q38_sph_on", True):
+            return sph.top_k_logprobs(hidden_states, k)
+        logits = self.compute_logits(hidden_states).float()
+        top = logits.topk(k, dim=-1)
+        return top.indices, top.values - torch.logsumexp(logits, dim=-1, keepdim=True)
+
+    def q38_build_sparse_head(
+        self, target_weight=None
+    ) -> None:  # q38 P53: the target's BF16 head
+        # q38 P52: called by the MTP speculator right after the lm_head is shared,
+        # before any graph capture
+        if not _Q38_SPH or getattr(self, "_q38_sph", None) is not None:
+            return
+        import os
+
+        from vllm.q38_sparse_head import SparseDraftHead
+
+        w, src = _q38_find_bf16_head(self, target_weight)  # q38 P54
+        print(f"q38 P54 sparse head weight source: {src}", flush=True)
+        if w is None or w.dtype != torch.bfloat16 or w.dim() != 2:
+            raise RuntimeError(
+                "q38 P52: Q38_SPH=1 needs the shared BF16 lm_head (leave "
+                "draft_lm_head_quantization unset)"
+            )
+        self._q38_sph = SparseDraftHead(
+            w,
+            rank=int(os.environ.get("Q38_SPH_RANK", "64")),
+            chunk=int(os.environ.get("Q38_SPH_CHUNK", "256")),
+            cand=int(os.environ.get("Q38_SPH_CAND", "2")),
+        )
+        print(
+            f"q38 P52 sparse draft head: vocab {self._q38_sph.vocab}, rank "
+            f"{self._q38_sph.rank} "
+            f"(energy {self._q38_sph.energy:.4f}), chunk {self._q38_sph.chunk}, cand "
+            f"{self._q38_sph.cand}",
+            flush=True,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():

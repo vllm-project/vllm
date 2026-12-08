@@ -357,6 +357,14 @@ can occur due to following factors:
 
 For mitigation strategies, please refer to the FAQ entry *Can the output of a prompt vary across runs in vLLM?* in the [FAQs](../../usage/faq.md).
 
+## Qwen4Exp with DFlash2 trees
+
+This single-GPU example serves a Qwen4Exp target with a DFlash2 drafter and
+greedy tree verification. Choose the draft weight format, vocabulary head,
+tree builder and verification width for the same OpenAI-compatible endpoint.
+It includes reproducible weight revisions, CUDA source and a service smoke test.
+See the [Qwen4Exp DFlash2 example](../../../examples/offline_inference/qwen4exp_dflash2/README.md).
+
 ## Known Feature Incompatibility
 
 1. Pipeline parallelism is not composable with speculative decoding as of `vllm<=0.15.0`

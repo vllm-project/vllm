@@ -327,6 +327,10 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
 }
 
 
+# Compatibility spelling used by Qwen3.8 draft checkpoints.
+_ONLINE_SHORTHANDS["nvfp4_w4a16"] = _ONLINE_SHORTHANDS["nvfp4_weight_only"]
+
+
 # Names accepted by `--quantization`; "online" means "use quantization_config".
 ONLINE_QUANT_SHORTHAND_NAMES: tuple[str, ...] = (
     *_ONLINE_SHORTHANDS.keys(),

@@ -2,16 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GPU-resident Qwen4Exp position-learning enhancement layers."""
 
+import os
 from collections.abc import Sequence
+from pathlib import Path
 
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
@@ -27,9 +34,13 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
     PleShortConvAttentionMetadata,
 )
+from vllm.v1.worker.gpu.spec_decode.tree import active_tree
 
-from ..common.ops.ple import ple_conv, ple_gate
+from ..common.ops.ple import ple_conv, ple_conv_tree, ple_gate
 from .ngram_embedding import Qwen4ExpNGramEmbedding
+from .ple_tree import tree_conv_kwargs, tree_state_indices
+
+logger = init_logger(__name__)
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -63,6 +74,52 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
             variance = grouped.square().mean(dim=-1, keepdim=True)
             normalized = (grouped * torch.rsqrt(variance + self.eps)).flatten(-2)
         return (normalized * (1.0 + self.weight.float())).to(input_dtype)
+
+
+class Qwen4ExpPLEV8Projection(MergedColumnParallelLinear):
+    """Keep the optional packed BF16 weights with the replicated K/V projection."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ple_v8 = None
+        self.register_buffer("_ple_v8_packed", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if (
+            type(self.quant_method) is not UnquantizedLinearMethod
+            or self.bias is not None
+        ):
+            self._ple_v8 = None
+            return
+        weight = getattr(self, "weight", None)
+        if not (
+            weight is not None
+            and weight.is_cuda
+            and not torch.version.hip
+            and weight.dtype == torch.bfloat16
+            and weight.shape == (12800, 2560)
+            and weight.is_contiguous()
+            and torch.cuda.get_device_capability(weight.device) == (12, 0)
+            and torch.cuda.get_device_properties(weight.device).multi_processor_count
+            == 188
+        ):
+            self._ple_v8 = None
+            return
+        from vllm.models.qwen4_exp.nvidia.ops.ple_kv_v8 import Projection, pack_weights
+
+        if self._ple_v8 is None:
+            import vllm
+
+            image = Path(vllm.__file__).resolve().parent / "q38_ple_kv_v8.cubin"
+            if not image.is_file():
+                return
+            try:
+                self._ple_v8 = Projection(weight.device, image)
+            except (OSError, RuntimeError) as error:
+                logger.warning("Could not load optional V8 PLE projection: %s", error)
+                return
+        # Preserve the destination address used by graphs across a weight update.
+        self._ple_v8_packed = pack_weights(weight.detach(), self._ple_v8_packed)
 
 
 class Qwen4ExpPLELayer(nn.Module, MambaBase):
@@ -113,7 +170,25 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             use_sequence_parallel=self.use_sequence_parallel,
         )
         # Projection weights stay replicated even when their token rows are sharded.
-        self.kv_proj = MergedColumnParallelLinear(
+        enable_v8_projection = (
+            os.getenv("Q38_PLE_KV_V8") == "1"
+            and self.layer_idx == 1
+            and not self.use_sequence_parallel
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and vllm_config.lora_config is None
+            and not envs.VLLM_BATCH_INVARIANT
+            and vllm_config.offload_config.uva.cpu_offload_gb == 0
+            and vllm_config.offload_config.prefetch.offload_group_size == 0
+            and os.getenv("Q38_DDTREE_KC") == "6"
+            and getattr(vllm_config.speculative_config, "speculative_token_tree", None)
+            == "dynamic:7:7:2"
+        )
+        projection_cls = (
+            Qwen4ExpPLEV8Projection
+            if enable_v8_projection
+            else MergedColumnParallelLinear
+        )
+        self.kv_proj = projection_cls(
             int(config.ple_embed_dim),
             [self.hc_hidden_size, self.hidden_size],
             bias=False,
@@ -148,6 +223,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    @property
+    def _ple_v8(self):
+        return getattr(self.kv_proj, "_ple_v8", None)
 
     def _dequantize_embeddings(
         self,
@@ -232,25 +311,50 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             num_accepted_tokens = metadata.num_accepted_tokens
             assert query_start_loc is not None
             assert num_accepted_tokens is not None
-            spec_state_indices = metadata.spec_state_indices_tensor[
-                : metadata.num_spec_decodes
-            ]
-            # Mixed batches stay in their original row order; the kernels map
-            # logical spec/non-spec rows instead of materializing both groups.
-            ple_conv(
-                inputs=inputs,
-                residual=residual,
-                conv_state=conv_state,
-                conv_weights=conv_weights,
-                state_indices=spec_state_indices,
-                outer_residual=outer_residual,
-                mode="spec",
-                dilation=self.short_conv_dilation,
-                query_start_loc=query_start_loc,
-                num_accepted_tokens=num_accepted_tokens,
-                spec_query_len=metadata.spec_query_len,
-                token_indices=spec_token_indices,
-            )
+            spec_tree = active_tree()
+            if spec_tree is not None:
+                # Tree speculative decoding (q38 r19): every spec step keeps one
+                # state column per draft node, so the next step can continue
+                # from any accepted node. Tree verify batches take their taps
+                # along each node's root path (static tree, or the per-request
+                # run-time topology of a dynamic tree); other spec steps (e.g.
+                # decode rows without drafts) are chains in the same column
+                # layout.
+                ple_conv_tree(
+                    inputs=inputs,
+                    residual=residual,
+                    conv_state=conv_state,
+                    conv_weights=conv_weights,
+                    state_indices=tree_state_indices(metadata, spec_tree.num_nodes),
+                    outer_residual=outer_residual,
+                    dilation=self.short_conv_dilation,
+                    query_start_loc=query_start_loc,
+                    num_accepted_tokens=num_accepted_tokens,
+                    num_nodes=spec_tree.num_nodes,
+                    token_indices=spec_token_indices,
+                    **tree_conv_kwargs(metadata),
+                )
+            else:
+                spec_state_indices = metadata.spec_state_indices_tensor[
+                    : metadata.num_spec_decodes
+                ]
+                # Mixed batches stay in their original row order; the kernels
+                # map logical spec/non-spec rows instead of materializing both
+                # groups.
+                ple_conv(
+                    inputs=inputs,
+                    residual=residual,
+                    conv_state=conv_state,
+                    conv_weights=conv_weights,
+                    state_indices=spec_state_indices,
+                    outer_residual=outer_residual,
+                    mode="spec",
+                    dilation=self.short_conv_dilation,
+                    query_start_loc=query_start_loc,
+                    num_accepted_tokens=num_accepted_tokens,
+                    spec_query_len=metadata.spec_query_len,
+                    token_indices=spec_token_indices,
+                )
 
         if not has_non_spec:
             return
@@ -437,7 +541,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         )
         assert embeddings.shape[0] == hidden_states.shape[0]
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
-        kv, _ = self.kv_proj(embeddings)
+        if self._ple_v8 is None:
+            kv, _ = self.kv_proj(embeddings)
+        else:
+            kv = torch.ops.vllm.qwen4exp_ple_kv_v8(
+                embeddings,
+                self.kv_proj.weight,
+                self.kv_proj._ple_v8_packed,
+                self.prefix,
+            )
         key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
         gated_output, conv_input = ple_gate(
             key,

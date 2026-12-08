@@ -40,6 +40,7 @@ from .host_staged_embedding import (
     Qwen4ExpPLEHostMemoryEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
 )
+from .ple_tree import verify_tree_kwargs
 
 logger = init_logger(__name__)
 
@@ -548,10 +549,17 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_context: torch.Tensor,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute n-gram embedding indices for the current request layout."""
+        """Compute n-gram embedding indices for the current request layout.
+
+        In a tree verify batch (q38 r19) every request with exactly V rows holds
+        the draft tree's nodes in order (the static tree, or for dynamic trees
+        the request's row of the batch topology); a node's predecessors are its
+        ancestors, then the context before the root.
+        """
         input_ids = input_ids.reshape(-1)
         num_reqs = query_start_loc.numel() - 1
         num_tokens = input_ids.shape[0]
+        tree_kwargs = verify_tree_kwargs()
 
         if input_ids.is_cuda:
             return ple_ngram_ids(
@@ -564,7 +572,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 eos_token_id=self.eos_token_id,
                 heads_per_ngram=self.heads_per_ngram,
                 output=output,
+                **tree_kwargs,
             )
+        if tree_kwargs:
+            raise NotImplementedError("Tree verify n-gram ids need CUDA input_ids")
         input_ids = input_ids.long()
         query_start_loc = query_start_loc.long()
         positions = torch.arange(num_tokens, device=input_ids.device, dtype=torch.int64)

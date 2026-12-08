@@ -18,6 +18,8 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+_Q38_QSA_RES = __import__("os").environ.get("Q38_QSA_RESGEMV", "0") == "1"
+
 
 @lru_cache(maxsize=1)
 def _is_sm120() -> bool:
@@ -328,7 +330,10 @@ def _qsa_merge_splitk_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
     launch_pdl: tl.constexpr = False,
+    Q38_EARLY: tl.constexpr = False,
 ) -> None:
+    if Q38_EARLY:
+        tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     head = tl.program_id(1)
     split_offsets = tl.arange(0, BLOCK_SPLITS)
@@ -975,6 +980,12 @@ def _qsa_sparse_paged_splitk(
         num_warps=2,
         num_stages=1,
         launch_pdl=use_pdl,
+        **(
+            {"Q38_EARLY": True}
+            if _Q38_QSA_RES
+            and q.shape[0] <= __import__("vllm.q38_resgemv", fromlist=["MAX_M"]).MAX_M
+            else {}
+        ),
     )
     return out
 

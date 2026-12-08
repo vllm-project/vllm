@@ -12,6 +12,20 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
+_Q38_LATE = __import__("os").environ.get("Q38_MOE_LATE_JOIN", "0") == "1"
+_Q38_HCN_EARLY_W = __import__("os").environ.get("Q38_HCN_EARLY_W", "0") == "1"
+
+
+def _q38_take_late(t):
+    """R5-4b: the side-stream shared-expert output still to be added to MoE output `t`
+    (once), else None.
+    """
+    if not _Q38_LATE:
+        return None
+    from vllm.q38_nvfp4_moe import take_late
+
+    return take_late(t)
+
 
 @dataclass(slots=True)
 class GatedSharedMoEOutput:
@@ -540,6 +554,8 @@ def _hc_combine_kernel(
     HC: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    sh_ptr=None,
+    stride_sh=0,
 ) -> None:
     HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
 
@@ -559,6 +575,14 @@ def _hc_combine_kernel(
     if inj_ptr is not None:
         inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
     block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
+    if sh_ptr is not None:
+        # R5-4b: the MoE shared-expert add (bf16 + bf16 in fp32, one rounding)
+        block = (
+            block.to(tl.float32)
+            + tl.load(sh_ptr + row * stride_sh + offs_inner, mask_inner, other=0.0).to(
+                tl.float32
+            )
+        ).to(block_ptr.dtype.element_ty)
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
     if shared_ptr is not None:
         shared = tl.load(
@@ -615,6 +639,7 @@ def hc_combine(
 
     stride_injection = injection_logits.stride(0) if injection_logits is not None else 0
 
+    _q38_sh = _q38_take_late(block_output)
     out = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
     _hc_combine_kernel[(N, triton.cdiv(hc_dim, BLOCK_SIZE))](
@@ -633,6 +658,11 @@ def hc_combine(
         hc_count,
         BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        **(
+            {"sh_ptr": _q38_sh, "stride_sh": _q38_sh.stride(0)}
+            if _q38_sh is not None
+            else {}
+        ),
     )
     return out
 
@@ -659,6 +689,10 @@ def _hc_combine_norm_kernel(
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    Q38_EARLY: tl.constexpr = False,
+    sh_ptr=None,
+    stride_sh=0,
+    Q38_EARLY_W: tl.constexpr = False,
 ) -> None:
     pid = tl.program_id(0)
     row = (pid // HC).to(tl.int64)
@@ -670,10 +704,14 @@ def _hc_combine_norm_kernel(
     # same flattened HC layout as the residual.
     w_offs = offs_inner if W_SHARED else offs
 
+    if Q38_EARLY and launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+    if Q38_EARLY_W:
+        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
-        # Early at every M on purpose: neutral at large M, faster at small M.
-        tl.extra.cuda.gdc_launch_dependents()
+        if not Q38_EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
 
     # Start the uncached residual load first, then issue the other combine
     # loads before consuming any of them.
@@ -685,7 +723,15 @@ def _hc_combine_norm_kernel(
         mask_inner,
         other=0.0,
     )
-    if shared_ptr is not None:
+    if sh_ptr is not None:
+        # R5-4b: the MoE shared-expert add (bf16 + bf16 in fp32, one rounding)
+        block = (
+            block.to(tl.float32)
+            + tl.load(sh_ptr + row * stride_sh + offs_inner, mask_inner, other=0.0).to(
+                tl.float32
+            )
+        ).to(block_ptr.dtype.element_ty)
+    elif shared_ptr is not None:
         shared = tl.load(
             shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
         )
@@ -697,14 +743,14 @@ def _hc_combine_norm_kernel(
     # Round the materialized combine result before normalization. This matches
     # the unfused combine -> RMSNorm boundary.
     out = (res.to(tl.float32) + block.to(tl.float32)).to(out_ptr.dtype.element_ty)
-    if inj_ptr is None:
+    if inj_ptr is None and not Q38_EARLY_W:
         w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
     tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
 
     out = out.to(tl.float32)
     rrms = tl.rsqrt(tl.sum(out * out) / HC_DIM + EPS)
 
-    if inj_ptr is not None:
+    if inj_ptr is not None and not Q38_EARLY_W:
         # Loading the weight earlier helps decode but keeps the tile live across
         # the reduction and regresses larger batches, so defer it to the norm.
         w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
@@ -720,6 +766,7 @@ def hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    q38_early: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
     N, DIM = residual.shape
@@ -736,6 +783,7 @@ def hc_combine_norm(
 
     stride_injection = injection_logits.stride(0) if injection_logits is not None else 0
 
+    _q38_sh = _q38_take_late(block_output)
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
     BLOCK_SIZE = triton.next_power_of_2(hc_dim)
@@ -766,6 +814,18 @@ def hc_combine_norm(
         BLOCK_SIZE=BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
         num_warps=num_warps,
+        **({"Q38_EARLY": True} if q38_early else {}),
+        **(
+            {"sh_ptr": _q38_sh, "stride_sh": _q38_sh.stride(0)}
+            if _q38_sh is not None
+            else {}
+        ),
+        **(
+            {"Q38_EARLY_W": True}
+            if _Q38_HCN_EARLY_W
+            and N <= __import__("vllm.q38_reshc", fromlist=["MAX_M"]).MAX_M
+            else {}
+        ),
     )
     return out, y
 

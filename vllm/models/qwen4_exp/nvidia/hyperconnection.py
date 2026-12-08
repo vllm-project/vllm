@@ -22,6 +22,8 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
+import os
+
 import torch
 from torch import nn
 
@@ -56,6 +58,11 @@ from .ops.hc import (
     hc_up_gate_mix_triton,
     hc_up_gate_mix_triton_supported,
 )
+
+_Q38_RESHC = os.environ.get("Q38_RESHC") == "1"
+_Q38_D64_HC = os.environ.get("Q38_D64_HC") == "1"
+_Q38_UPMIX = os.environ.get("Q38_HC_UPMIX", "0") == "1"
+_Q38_UPMIX_MAXM = min(64, int(os.environ.get("Q38_HC_UPMIX_MAXM", "16")))
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +204,26 @@ class GatedResidual(nn.Module):
         if not self.use_combine:
             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
 
+        if (
+            (_Q38_RESHC or _Q38_D64_HC)
+            and self._use_hc_down_silu
+            and not envs.VLLM_BATCH_INVARIANT
+            and isinstance(
+                self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+            )
+            and current_platform.get_device_capability() == (12, 0)
+        ):
+            from vllm import q38_dense64, q38_reshc
+
+            w_down = self.input_mix_weight_down_block_inject.weight
+            lo = q38_reshc.MAX_M if q38_reshc.ENABLED else 0
+            if q38_dense64.hc_down_ok(xn, w_down, lo):
+                return q38_dense64.hc_down(xn, w_down, self.hc_lowrank, self.hc_count)
+            if q38_reshc.ENABLED and q38_reshc.down_eligible(
+                xn, w_down, self.hc_lowrank, self.hc_count
+            ):
+                q38_reshc.preload()
+                return q38_reshc.hc_down(xn, w_down, self.hc_lowrank, self.hc_count)
         num_tokens = xn.shape[0]
         use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
@@ -242,6 +269,17 @@ class GatedResidual(nn.Module):
         sm90 = current_platform.is_device_capability(90)
         sm120 = current_platform.is_device_capability_family(120)
         sm80 = current_platform.is_device_capability_family(80)
+
+        if (
+            (_Q38_RESHC or _Q38_UPMIX)
+            and not lora
+            and sm120
+            and not envs.VLLM_BATCH_INVARIANT
+            and (self.hc_count, self.hidden_size) == (4, 2560)
+        ):
+            result = self._q38_up_mix(lowrank, xn)
+            if result is not None:
+                return result
 
         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
             if num_tokens <= 32:
@@ -298,6 +336,11 @@ class GatedResidual(nn.Module):
         module's input RMSNorm. A missing injection applies the block output
         to every stream with unit weight.
         """
+        q38_early = False
+        if _Q38_RESHC and current_platform.get_device_capability() == (12, 0):
+            from vllm import q38_reshc
+
+            q38_early = q38_reshc.early_ok(self, hidden_states.shape[0])
         hidden_states, xn = hc_combine_norm(
             hidden_states,
             prev_block_output,
@@ -305,6 +348,7 @@ class GatedResidual(nn.Module):
             self.hc_norm.weight,
             self.config.rms_norm_eps,
             self.hc_count,
+            q38_early=q38_early,
         )
 
         lowrank, injection = self._down_and_inject(xn)
@@ -319,6 +363,35 @@ class GatedResidual(nn.Module):
         injection: torch.Tensor | None,
     ) -> torch.Tensor:
         return hc_combine(hidden_states, block_output, injection, self.hc_count)
+
+    def _q38_up_mix(
+        self, lowrank: torch.Tensor, xn: torch.Tensor
+    ) -> torch.Tensor | None:
+        w = self.input_mix_weight_up.weight
+        from vllm import q38_reshc
+
+        if q38_reshc.ENABLED and q38_reshc.up_eligible(lowrank, w, xn, self.hc_count):
+            return q38_reshc.hc_up_mix(
+                lowrank,
+                w,
+                xn,
+                self.hc_count,
+                early=q38_reshc.router_ok(
+                    lowrank.shape[0], getattr(self, "_q38_router_w", None)
+                ),
+            )
+        if (
+            _Q38_UPMIX
+            and lowrank.shape[0] <= _Q38_UPMIX_MAXM
+            and w.dtype == torch.bfloat16 == xn.dtype == lowrank.dtype
+            and self.hc_count == 4
+        ):
+            from vllm.q38_hc_up_mix import hc_up_mix, plan_for
+
+            return hc_up_mix(
+                lowrank, w, xn, self.hc_count, **plan_for(lowrank.shape[0])
+            )
+        return None
 
     @property
     def hyper_hidden_size(self) -> int:

@@ -1229,6 +1229,25 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
 ################################################################################
 
 
+_Q38_MOE_IDLOG = bool(
+    __import__("os").environ.get("Q38_MOE_IDLOG", "")
+)  # q38 r19 MoE profiling
+_Q38_MOE_DEC = __import__("os").environ.get("Q38_MOE_DECODE", "0") == "1"
+_Q38_MTP_P21 = __import__("os").environ.get("Q38_MTP_P21", "0") == "1"
+_Q38_MOE_DEC_MAXM = min(
+    16, int(__import__("os").environ.get("Q38_MOE_DECODE_MAXM", "16"))
+)
+# q38 r21: the expert-compacted decode MoE (Q38_MOE_CMP=1) takes FlashInfer NVFP4 layers
+# up to Q38_MOE_CMP_MAXM rows
+if __import__("os").environ.get("Q38_MOE_CMP", "0") == "1":
+    _Q38_MOE_DEC_MAXM_FI = max(
+        _Q38_MOE_DEC_MAXM,
+        min(64, int(__import__("os").environ.get("Q38_MOE_CMP_MAXM", "64"))),
+    )
+else:
+    _Q38_MOE_DEC_MAXM_FI = _Q38_MOE_DEC_MAXM
+
+
 @final
 class FusedMoEKernelModularImpl:
     def __init__(
@@ -1683,6 +1702,62 @@ class FusedMoEKernelModularImpl:
                 self.fused_experts.output_hidden_dim(hidden_states.size(-1)),
             )
         )
+
+        if _Q38_MOE_IDLOG and type(self.fused_experts).__name__ == "FlashInferExperts":
+            # q38 r19 MoE profiling: routing of every target-model MoE call with M <= 64
+            # (the MTP drafter's experts run on Marlin and are not logged: the log's
+            # step counter follows the target's first MoE layer)
+            from vllm.q38_nvfp4_moe import idlog
+
+            idlog(topk_ids, w1)
+        if (
+            _Q38_MOE_DEC
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] <= _Q38_MOE_DEC_MAXM_FI
+            and type(self.fused_experts).__name__ == "FlashInferExperts"
+            and getattr(self.fused_experts, "quant_dtype", None) == "nvfp4"
+            and expert_map is None
+            and not apply_router_weight_on_input
+            and activation == MoEActivation.SILU
+            and hidden_states.dtype == torch.bfloat16
+            and output.shape == hidden_states.shape
+        ):
+            from vllm.q38_nvfp4_moe import moe_decode_flashinfer
+
+            return moe_decode_flashinfer(
+                self.fused_experts,
+                hidden_states,
+                w1,
+                w2,
+                topk_ids,
+                topk_weights,
+                output,
+                shared_experts=shared_experts,
+            )
+
+        if (
+            _Q38_MTP_P21
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] <= _Q38_MOE_DEC_MAXM
+            and type(self.fused_experts).__name__ == "MarlinExperts"
+            and expert_map is None
+            and not apply_router_weight_on_input
+            and activation == MoEActivation.SILU
+            and hidden_states.dtype == torch.bfloat16
+            and output.shape == hidden_states.shape
+        ):
+            from vllm.q38_nvfp4_moe import moe_decode_raw
+
+            _q38_out = moe_decode_raw(
+                w1,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                output,
+                shared_experts=shared_experts,
+            )
+            if _q38_out is not None:
+                return _q38_out
 
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:

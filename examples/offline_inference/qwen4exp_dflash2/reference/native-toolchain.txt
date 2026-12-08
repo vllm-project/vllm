@@ -1,0 +1,7 @@
+nvidia-cuda-nvcc==13.4.59
+nvidia-cuda-crt==13.4.59
+nvidia-cuda-runtime==13.4.49
+nvidia-cuda-cccl==13.3.4.2.1
+nvidia-nvvm==13.4.59
+nvidia-cuda-cuobjdump==13.4.49
+nvidia-cuda-nvdisasm==13.4.49

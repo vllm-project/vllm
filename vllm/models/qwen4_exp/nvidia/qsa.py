@@ -90,7 +90,17 @@ from .qsa_hisparse import (
     build_qsa_hisparse_index_group,
     run_hisparse_qsa_attention,
 )
-from .qsa_indexer import QSAIndexer
+from .qsa_indexer import (
+    QSAIndexer,
+    is_dynamic_tree,
+    qsa_tree_tensors,
+    qsa_tree_topology_tensors,
+    verify_tree,
+)
+
+_Q38_WARM = __import__("os").environ.get("Q38_L2WARM", "0") == "1"
+_Q38_WARM_MAXM = int(__import__("os").environ.get("Q38_L2WARM_MAXM", "16"))
+_Q38_QSA_RES = __import__("os").environ.get("Q38_QSA_RESGEMV", "0") == "1"
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -590,18 +600,67 @@ class Qwen4ExpQSAImpl(
         if self.index_group is None:
             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
             num_decode_tokens = nvidia_metadata.num_decode_tokens
-            self.attend(
-                layer,
-                query[:num_decode_tokens],
-                kv_cache,
-                block_indices[:num_decode_tokens],
-                nvidia_metadata.block_table,
-                token_to_req[:num_decode_tokens],
-                False,
-                out[:num_decode_tokens],
-                output_gate[:num_decode_tokens],
-                positions=positions[:num_decode_tokens],
-            )
+            tree = verify_tree()
+            if tree is not None and num_decode_tokens:
+                from .ops.qsa_tree import qsa_tree_expand_block_indices
+
+                rows = slice(0, num_decode_tokens)
+                indexer = layer.indexer
+                if num_decode_tokens % tree.num_nodes:
+                    raise RuntimeError("Tree QSA requires whole verify requests")
+                topology = (
+                    qsa_tree_topology_tensors(tree, num_decode_tokens // tree.num_nodes)
+                    if is_dynamic_tree(tree)
+                    else qsa_tree_tensors(tree, query.device)
+                )
+                # Each row holds expanded ancestor/cache indices and its valid count.
+                expanded = torch.empty(
+                    (num_decode_tokens, indexer.output_width + 1),
+                    dtype=torch.int32,
+                    device=query.device,
+                )
+                visible = indexer.tree_visible_blocks[:num_decode_tokens]
+                qsa_tree_expand_block_indices(
+                    block_indices[rows],
+                    positions[rows],
+                    visible,
+                    visible,
+                    num_decode_tokens,
+                    topology["depth"],
+                    topology["ancestor_at_depth"],
+                    indexer.compress_ratio,
+                    indexer.token_topk,
+                    expanded,
+                    main_table=nvidia_metadata.block_table,
+                    token_to_req=token_to_req[rows],
+                    page_size=kv_cache.shape[2],
+                    physical_stride=kv_cache.stride(0) // kv_cache.stride(2),
+                )
+                self.attend(
+                    layer,
+                    query[rows],
+                    kv_cache,
+                    expanded[:, :-1],
+                    nvidia_metadata.block_table,
+                    token_to_req[rows],
+                    False,
+                    out[rows],
+                    output_gate[rows],
+                    valid_counts=expanded[:, -1],
+                )
+            else:
+                self.attend(
+                    layer,
+                    query[:num_decode_tokens],
+                    kv_cache,
+                    block_indices[:num_decode_tokens],
+                    nvidia_metadata.block_table,
+                    token_to_req[:num_decode_tokens],
+                    False,
+                    out[:num_decode_tokens],
+                    output_gate[:num_decode_tokens],
+                    positions=positions[:num_decode_tokens],
+                )
             if num_decode_tokens == num_tokens:
                 return output
             prefill_rows = slice(num_decode_tokens, num_tokens)
@@ -1064,6 +1123,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             QSAIndexerMetadata,
             metadata[self.indexer.raw_key_cache.prefix],
         )
+        if (
+            verify_tree() is not None
+            and isinstance(main_metadata, Qwen4ExpQSANvidiaMetadata)
+            and main_metadata.num_decode_tokens != indexer_metadata.num_decode_tokens
+        ):
+            raise ValueError(
+                "Tree attention and the QSA indexer require the same uniform "
+                "decode rows."
+            )
         main_kv_cache = self.kv_cache
         slot_mapping = main_metadata.slot_mapping
         if self.index_group is not None:
@@ -1126,6 +1194,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            _Q38_WARM
+            and hidden_states.shape[0] <= _Q38_WARM_MAXM
+            and getattr(self, "_q38_plan", None) is not None
+        ):
+            from vllm.q38_l2warm import fork_warm
+
+            self._q38_side = fork_warm(self._q38_plan)
+            if getattr(
+                self, "_q38_e1", None
+            ):  # r22 E1: extra warms at the P17 fork point
+                from vllm.q38_l2warm import fork_extra
+
+                self._q38_e1_sides = fork_extra(self._q38_e1)
         if self.fuse_indexer_projection:
             qkv, projected_qk = qkv.split(
                 [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
@@ -1154,6 +1236,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv,
         )
         flat_output = attn_output.view(num_tokens, -1)
+        if (
+            _Q38_QSA_RES
+            and num_tokens <= __import__("vllm.q38_resgemv", fromlist=["MAX_M"]).MAX_M
+        ):
+            from vllm import q38_resgemv
+
+            q38_resgemv.arm()
         output, _ = self.o_proj(flat_output)
         return output
 

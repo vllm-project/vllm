@@ -279,6 +279,21 @@ class CUDAGraphWrapper:
             ]
             entry.input_addresses = input_addresses
             cudagraph = torch.cuda.CUDAGraph()
+            # Dump FULL graphs for the sizes in Q38_GRAPH_DOT_N to Q38_GRAPH_DOT.
+            # DOT output includes programmatic edges.
+            _q38_dot = __import__("os").environ.get("Q38_GRAPH_DOT", "")
+            _q38_dot = (
+                _q38_dot
+                if (
+                    _q38_dot
+                    and self.runtime_mode == CUDAGraphMode.FULL
+                    and str(entry.batch_descriptor.num_tokens)
+                    in __import__("os").environ.get("Q38_GRAPH_DOT_N", "").split(",")
+                )
+                else ""
+            )
+            if _q38_dot:
+                cudagraph.enable_debug_mode()
 
             with ExitStack() as stack:
                 if self.cudagraph_options.gc_disable:
@@ -345,6 +360,12 @@ class CUDAGraphWrapper:
             # to save memory
             entry.output = weak_ref_tensors(output)
             entry.cudagraph = cudagraph
+            if _q38_dot:
+                __import__("os").makedirs(_q38_dot, exist_ok=True)
+                cudagraph.debug_dump(
+                    f"{_q38_dot}/g{entry.batch_descriptor.num_tokens}_"
+                    f"{entry.batch_descriptor.num_reqs}.dot"
+                )
 
             compilation_counter.num_cudagraph_captured += 1
 
