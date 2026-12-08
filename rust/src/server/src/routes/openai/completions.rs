@@ -1337,6 +1337,7 @@ mod tests {
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
+                prompt_cache_usage: Default::default(),
             }),
             Ok(decoded_delta("a", vec![7], None, None)),
             Ok(decoded_delta(

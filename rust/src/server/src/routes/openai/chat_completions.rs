@@ -1092,14 +1092,8 @@ mod tests {
 
     #[test]
     fn final_chunk_maps_length_finish_reason() {
-        let chunk = final_chunk(
-            &stream_envelope(),
-            FinishReason::Length,
-            false,
-            None,
-            None,
-        )
-        .expect("finish reason is valid");
+        let chunk = final_chunk(&stream_envelope(), FinishReason::Length, false, None, None)
+            .expect("finish reason is valid");
 
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
         assert_eq!(chunk.choices[0].stop_reason, Some(None));
@@ -1107,14 +1101,8 @@ mod tests {
 
     #[test]
     fn final_chunk_maps_abort_finish_reason() {
-        let chunk = final_chunk(
-            &stream_envelope(),
-            FinishReason::Abort,
-            false,
-            None,
-            None,
-        )
-        .expect("abort is a valid finish reason");
+        let chunk = final_chunk(&stream_envelope(), FinishReason::Abort, false, None, None)
+            .expect("abort is a valid finish reason");
 
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("abort"));
         assert_eq!(chunk.choices[0].stop_reason, Some(None));
@@ -2106,6 +2094,7 @@ mod tests {
             Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
                 prompt_logprobs: None,
+                prompt_cache_usage: Default::default(),
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 0,

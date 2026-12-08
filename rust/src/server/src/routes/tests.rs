@@ -5653,17 +5653,15 @@ async fn openai_return_weight_versions_reports_spans_on_final_choice() {
                     let (finished, unfinished): (Vec<_>, Vec<_>) =
                         choices.iter().partition(|choice| !choice["finish_reason"].is_null());
                     assert_eq!(finished.len(), 1, "{case}");
-                    // Like Python, the chat stream's final chunk serializes an
-                    // explicit null when the request does not opt in. The
-                    // completions stream still omits the field there.
-                    let expected: Option<serde_json::Value> = if opt_in {
-                        Some(expected)
-                    } else if endpoint.starts_with("/v1/chat") {
-                        Some(json!(null))
-                    } else {
-                        None
-                    };
-                    assert_eq!(finished[0].get("weight_versions"), expected.as_ref(), "{case}");
+                    // Python passes the field explicitly on every choice
+                    // chunk, so an unset value serializes as an explicit
+                    // null on both endpoints.
+                    let expected = if opt_in { expected } else { json!(null) };
+                    assert_eq!(
+                        finished[0].get("weight_versions"),
+                        Some(&expected),
+                        "{case}"
+                    );
                     for choice in unfinished {
                         // Chat omits the field from the initial role chunk; every
                         // other choice chunk serializes an explicit null.
