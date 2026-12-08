@@ -6,11 +6,15 @@ This runner asks a reader, per unit, to copy that passage, and appends one answe
 per unit in the form `s1_copy_bench.py score --answers` expects.
 
     python -I copy_bench_reader.py --bench BENCH.jsonl --out ANSWERS.jsonl \
-        [--model NAME] [--base-url URL] [--env-file FILE]
+        [--model NAME] [--base-url URL] [--env-file FILE] [--window N]
 
 The credential is read from `VLLM_API_KEY` in the environment, or from the first
 `VLLM_API_KEY=` line of `--env-file`. It is never printed. Thread text is never
 printed either: the bench is private in two of its four corpora.
+
+`--window N` shows a reader only the N last passages of each thread, under
+their ids from the bench: the task becomes "which of these" instead of "which
+of all".
 """
 import argparse
 import json
@@ -26,9 +30,6 @@ Recopie le passage qui justifie cette décision. Ne le reformule pas, ne le rés
 Réponds par un seul objet JSON : {"id": "<issue>", "passage_id": "<C3>"} ou {"id": "<issue>", "text": "<texte>"}.
 """
 
-JSON_RE = re.compile(r"\{.*\}", re.S)
-
-
 def read_key(path=None):
     if path:
         with open(path, encoding="utf-8") as handle:
@@ -41,10 +42,11 @@ def read_key(path=None):
     raise SystemExit("no VLLM_API_KEY in the environment or in --env-file")
 
 
-def build_prompt(row):
+def build_prompt(row, window=0):
+    passages = row["passages"][-window:] if window > 0 else row["passages"]
     lines = [INSTRUCTION, "", "Issue : %s" % row["id"],
              "Décision prise : %s" % row["decision"], "", "Passages :"]
-    for pid, text in row["passages"]:
+    for pid, text in passages:
         lines.append("[%s] %s" % (pid, text))
     lines += ["", "Réponds par un seul objet JSON, rien d'autre."]
     return "\n".join(lines)
@@ -97,6 +99,7 @@ def main(argv=None):
     p.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     p.add_argument("--env-file", default=None)
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--window", type=int, default=0)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--timeout", type=float, default=240.0)
     a = p.parse_args(argv)
@@ -111,7 +114,8 @@ def main(argv=None):
         for index, row in enumerate(rows, 1):
             t0 = time.time()
             try:
-                content, usage = call(a.base_url, key, a.model, build_prompt(row),
+                content, usage = call(a.base_url, key, a.model,
+                                      build_prompt(row, a.window),
                                       a.temperature, a.timeout)
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError,
                     KeyError) as exc:

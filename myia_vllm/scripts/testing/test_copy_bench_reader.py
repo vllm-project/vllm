@@ -53,6 +53,17 @@ def test_no_usable_answer():
     assert reader.parse_answer('{"other": 1}', "u#1") is None
 
 
+def test_window_shows_only_the_last_passages_under_their_ids():
+    prompt = reader.build_prompt(ROW, window=2)
+    assert "[C1] Premier commentaire" in prompt
+    assert "[C2] Le commentaire qui porte la preuve" in prompt
+    assert "[T] Titre du fil" not in prompt and "[B1] Corps du fil" not in prompt
+
+
+def test_without_a_window_every_passage_is_shown():
+    assert reader.build_prompt(ROW, window=0) == reader.build_prompt(ROW)
+
+
 def test_a_first_broken_object_does_not_hide_the_answer():
     content = '{"broken": \n{"passage_id": "C2"}'
     assert reader.parse_answer(content, "u#1")["passage_id"] == "C2"
