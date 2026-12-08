@@ -339,6 +339,9 @@ class NIXLConsumerAPI(ConsumerAPI):
         self._stall_s = float(init_info.stall_timeout_s)
         return len(self._producers)
 
+    def num_producers(self, init_info: Any) -> int:
+        return len(init_info.trainer_blobs)
+
     def close(self) -> None:
         if self._agent is not None:
             self._agent.close()

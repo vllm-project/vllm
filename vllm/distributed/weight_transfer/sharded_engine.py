@@ -208,6 +208,10 @@ class ConsumerAPI(ABC):
         """
 
     @abstractmethod
+    def num_producers(self, init_info: Any) -> int:
+        """How many producers `init_info` names, without reaching them."""
+
+    @abstractmethod
     def close(self) -> None:
         """Undo `connect`: let go of the producers."""
 
@@ -337,9 +341,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 f"{num_consumers} workers, {per_replica} per deployment; check "
                 "num_consumers, workers_per_replica and replica_rank"
             )
-        num_producers = self._api.connect(init_info, consumer_id)
         router = ShardedRouter(
-            num_producers,
+            self._api.num_producers(init_info),
             num_consumers,
             init_info.owner_sets or None,
             init_info.name_owner_class or None,
@@ -347,6 +350,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             workers_per_replica=per_replica,
         )
         router.validate()
+        num_producers = self._api.connect(init_info, consumer_id)
 
         self._drop_plan()
         self._metas = metas

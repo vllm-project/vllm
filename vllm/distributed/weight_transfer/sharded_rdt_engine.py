@@ -102,6 +102,9 @@ class RDTConsumerAPI(ConsumerAPI):
         self._consumer_id = consumer_id
         return len(self._producers)
 
+    def num_producers(self, init_info: Any) -> int:
+        return len(init_info.trainer_actor_names)
+
     def close(self) -> None:
         """Drop the producers' actor handles."""
         self._producers = []
