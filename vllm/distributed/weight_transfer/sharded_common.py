@@ -244,6 +244,6 @@ class ServerAPI(ABC):
         there to serve."""
 
     @abstractmethod
-    def release(self, offset: int) -> None:
-        """A reader is done with the served copy at `offset`; called once per
-        reader."""
+    def release(self, offset: int, sync_idx: int) -> None:
+        """A reader is done with the copy at `offset` served in sync
+        `sync_idx`; called once per reader."""

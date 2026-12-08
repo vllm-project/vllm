@@ -235,7 +235,7 @@ class _NIXLTrainerServer(_TrainerServer):
         if kind == "issue":
             self._pulls.submit(self._serve_pull, sender, *fields)
         elif kind == "release":
-            self.release(fields[0])
+            self.release(fields[0], fields[1])
         elif kind == "abort":
             self.set_gather_error(body.decode(), fields[0])
         elif kind == "register":
@@ -295,7 +295,7 @@ class _NIXLTrainerServer(_TrainerServer):
         except Exception:
             logger.exception("Sharded NIXL: a pull's answer was not sent")
 
-    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
+    def _track_free(self, flat: torch.Tensor, offset: int, sync_idx: int) -> None:
         """Nothing to arrange: the worker's read carries the release, which
         comes back as a message."""
 

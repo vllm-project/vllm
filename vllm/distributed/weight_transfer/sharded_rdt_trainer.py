@@ -92,10 +92,10 @@ class _RDTProducerServer(_TrainerServer):
     def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
         return super().bucket(consumer_id, seq, sync_idx)
 
-    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
+    def _track_free(self, flat: torch.Tensor, offset: int, sync_idx: int) -> None:
         """Release this copy of the block at `offset` once Ray drops its last
         reference to `flat` (the consumer's read is done)."""
-        weakref.finalize(flat, self.release, offset)
+        weakref.finalize(flat, self.release, offset, sync_idx)
 
     def shutdown(self) -> None:
         if self._arena is not None and self._arena.is_cuda:

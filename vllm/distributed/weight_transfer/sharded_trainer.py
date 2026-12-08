@@ -18,7 +18,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Self
 
 import torch
@@ -117,6 +117,7 @@ class _Block:
     pending: int  # live sharers yet to pull it
     out: int = 0  # served copies their readers still hold
     flat: torch.Tensor | None = None  # None while its pack is in flight
+    readers: list[int] = field(default_factory=list)  # consumers it was served to
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,6 +368,9 @@ class _TrainerServer(ServerAPI):
             self._reused_count = 0
             self._shared = {}
             for block in list(self._holds.values()):  # left by an earlier sync
+                # a copy never read keeps `out` up; free it unless still packing
+                if block.sync_idx < self._sync_idx and block.flat is not None:
+                    block.out = 0
                 self._maybe_free(block)
             for unit in self._resident:  # left by a failed sync
                 self._drop_import(unit)
@@ -472,7 +476,10 @@ class _TrainerServer(ServerAPI):
             )
             self._wait_for(
                 self._room,
-                lambda: any(b.out > 0 for b in self._holds.values()),
+                lambda: any(
+                    b.out > 0 and b.sync_idx == self._sync_idx
+                    for b in self._holds.values()
+                ),
                 "the readers' frees of the served buckets",
             )
             freed, self._freed_pending = self._freed_pending, []
@@ -638,6 +645,7 @@ class _TrainerServer(ServerAPI):
                 self._packed_count += 1
             block.pending -= 1
             block.out += 1
+            block.readers.append(consumer_id)
             flat = block.flat
             self._serve_wait += time.perf_counter() - t0
             self._served_count += 1
@@ -669,7 +677,7 @@ class _TrainerServer(ServerAPI):
                     self._release_if_done(spec.unit)
         del published, tensors
         served = flat.view(flat.shape)  # its own object, for its own free
-        self._track_free(served, block.offset)
+        self._track_free(served, block.offset, sync_idx)
         return [served]
 
     def _share_key(self, consumer_id: int) -> int:
@@ -758,16 +766,17 @@ class _TrainerServer(ServerAPI):
             torch.cuda.current_stream(flat.device).synchronize()
         return flat
 
-    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
-        """Arrange for `release(offset)` to run once the consumer's read
-        of `flat` is done. The transport's."""
+    def _track_free(self, flat: torch.Tensor, offset: int, sync_idx: int) -> None:
+        """Arrange for `release(offset, sync_idx)` to run once the consumer's
+        read of `flat` is done. The transport's."""
         raise NotImplementedError
 
-    def release(self, offset: int) -> None:
-        """A reader is done with a served copy of the block at `offset`."""
+    def release(self, offset: int, sync_idx: int) -> None:
+        """A reader is done with a served copy of sync `sync_idx`'s block at
+        `offset`; a no-op if that block was freed (its offset may be reused)."""
         with self._lock:
             block = self._holds.get(offset)
-            if block is not None:
+            if block is not None and block.sync_idx == sync_idx:
                 block.out -= 1
                 self._maybe_free(block)
                 self._room.notify_all()  # end_sync waits for every free

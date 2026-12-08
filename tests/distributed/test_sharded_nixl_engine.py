@@ -368,6 +368,31 @@ def test_a_pull_lands_in_its_slot_and_its_read_frees_the_block(startup):
     assert not server._holds
 
 
+def test_a_ready_never_read_does_not_stall_the_next_sync(startup):
+    """Sync 0 fails with a served block its worker never reads; sync 1
+    reuses that block's offset and must still finish with its own weights."""
+    server, api, info = startup
+    api.connect(info, 3)
+    arena = torch.zeros(64, dtype=torch.uint8)
+    api.pin(arena)
+    api.register([[[("w", ((0, 8),))]]])
+    target = arena[:32]
+    server.begin_sync([3], 0)
+    pull = api.issue(_bucket(), 0, target)
+    server._publish(0, {"w": torch.zeros(8)})
+    assert api.wait([pull]) == [pull]  # ready, never read
+    with pytest.raises(RuntimeError, match="never registered"):
+        api.wait([api.issue(_bucket(5), 0, arena[32:])])
+    weights = torch.arange(8, dtype=torch.float32)
+    server.begin_sync([3], 1)
+    pull = api.issue(_bucket(), 1, target)
+    server._publish(0, {"w": weights})
+    assert api.wait([pull]) == [pull]
+    api.get([pull], [target])
+    assert torch.equal(target.view(torch.float32), weights)
+    assert server.end_sync() == [0] and not server._holds
+
+
 def test_a_pull_its_source_refuses_fails_on_the_worker(startup):
     server, api, info = startup
     api.connect(info, 3)

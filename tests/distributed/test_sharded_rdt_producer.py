@@ -405,15 +405,21 @@ def test_an_unregistered_live_consumer_holds_every_unit(server):
 
 
 def test_a_free_from_the_previous_sync_does_not_count(server):
+    """A block of a failed sync never freed is dropped at the next sync, and
+    its late free leaves the new block at the same offset alone."""
     s = server()
     s.register_consumer(0, [WHOLE_N])
     s.begin_sync([0], 0)
     _publish(s, _weights(), 0)
     s.bucket(0, 0, 0)
     s.begin_sync([0], 1)
+    assert s._blocks == {}
     _publish(s, _weights(1), 0)
+    s.bucket(0, 0, 1)
+    s.free(1)  # sync 0's late free
+    assert s._blocks, "a late free freed sync 1's block"
     s.free()
-    assert 0 in s._resident and s._blocks == {}
+    assert s.end_sync() == [0] and s._blocks == {}
 
 
 def test_a_gather_error_releases_every_wait(server):
