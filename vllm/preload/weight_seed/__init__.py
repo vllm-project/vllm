@@ -5,11 +5,14 @@
 from vllm.preload.weight_seed.core import (
     MOONCAKE_BACKEND,
     PEER_IPC_BACKEND,
+    VMM_FABRIC_BACKEND,
     WeightMover,
+    acknowledge_lease,
     get_mover,
 )
 from vllm.preload.weight_seed.seed import WeightShardSeed
 from vllm.preload.weight_seed.utils import (
+    allocate_storages,
     build_manifest,
     manifest_dtype,
     manifest_nbytes,
@@ -19,8 +22,11 @@ from vllm.preload.weight_seed.utils import (
 __all__ = [
     "PEER_IPC_BACKEND",
     "MOONCAKE_BACKEND",
+    "VMM_FABRIC_BACKEND",
     "WeightMover",
     "WeightShardSeed",
+    "acknowledge_lease",
+    "allocate_storages",
     "build_manifest",
     "get_mover",
     "manifest_dtype",

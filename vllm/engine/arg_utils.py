@@ -59,6 +59,7 @@ from vllm.config import (
     ObservabilityConfig,
     OffloadConfig,
     ParallelConfig,
+    PeerWeightsConfig,
     PoolerConfig,
     PrefetchOffloadConfig,
     ProfilerConfig,
@@ -870,6 +871,10 @@ class EngineArgs:
         VllmConfig,
         "weight_transfer_config",
     )
+    peer_weights_config: PeerWeightsConfig | None = get_field(
+        VllmConfig,
+        "peer_weights_config",
+    )
 
     fail_on_environ_validation: bool = False
     gdn_prefill_backend: (
@@ -906,6 +911,8 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        if isinstance(self.peer_weights_config, dict):
+            self.peer_weights_config = PeerWeightsConfig(**self.peer_weights_config)
         if isinstance(self.fault_tolerance_config, dict):
             if not self.enable_fault_tolerance:
                 logger.warning(
@@ -1969,6 +1976,9 @@ class EngineArgs:
         vllm_group.add_argument(
             "--weight-transfer-config", **vllm_kwargs["weight_transfer_config"]
         )
+        vllm_group.add_argument(
+            "--peer-weights-config", **vllm_kwargs["peer_weights_config"]
+        )
 
         # Other arguments
         parser.add_argument(
@@ -2995,6 +3005,7 @@ class EngineArgs:
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             weight_transfer_config=self.weight_transfer_config,
+            peer_weights_config=self.peer_weights_config,
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,
         )

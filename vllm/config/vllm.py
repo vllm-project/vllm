@@ -54,6 +54,7 @@ from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ParallelConfig
+from .peer_weights import PeerWeightsConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -550,6 +551,9 @@ class VllmConfig:
 
     weight_transfer_config: WeightTransferConfig | None = None
     """The configurations for weight transfer during RL training."""
+
+    peer_weights_config: PeerWeightsConfig | None = None
+    """Configuration for copying weights from live peer vLLM engines."""
 
     watchdog_config: WatchdogConfig = Field(default_factory=WatchdogConfig)
     """Configuration for the stack-dump watchdog."""
@@ -1711,6 +1715,19 @@ class VllmConfig:
 
         if self.performance_mode != "balanced":
             logger.info_once("Performance mode set to '%s'.", self.performance_mode)
+
+        if self.peer_weights_config is not None:
+            if self.peer_weights_config.seed_port is None:
+                self.peer_weights_config.seed_port = envs.VLLM_WEIGHT_SEED_PORT
+            if (
+                self.peer_weights_config.has_source
+                and self.load_config.load_format == "auto"
+            ):
+                logger.info(
+                    "Peer weights source configured; overriding `load_format` "
+                    "to 'peer_weights'."
+                )
+                self.load_config.load_format = "peer_weights"
 
         # Model hooks derive values from max_model_len, so apply the draft's
         # limit first.

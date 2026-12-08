@@ -20,7 +20,7 @@ import functools
 import gc
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -385,6 +385,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
+        self._peer_weights: Any = None
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
@@ -395,6 +396,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.req_states.max_model_len = max_model_len
         if self.speculator is not None:
             self.speculator.update_max_model_len(max_model_len)
+
+    def wait_for_peer_weights(self) -> None:
+        if self._peer_weights is not None:
+            self._peer_weights.wait_for_peer_weights()
+
+    def share_weights_when_ready(self, *, after_kv_extend: bool = False) -> None:
+        if self._peer_weights is not None:
+            self._peer_weights.share_weights_when_ready(after_kv_extend=after_kv_extend)
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks: list[SupportedTask] = []
@@ -417,9 +426,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         time_before_load = time.perf_counter()
         if model is None and load_dummy_weights:
             self.load_config.load_format = "dummy"
+        if self._peer_weights is not None:
+            self._peer_weights.close()
+            self._peer_weights = None
+        pw_cfg = self.vllm_config.peer_weights_config
+        if self.load_config.load_format == "peer_weights" or (
+            pw_cfg is not None and pw_cfg.export
+        ):
+            from vllm.preload.peer_weights.session import PeerWeightsSession
+
+            self._peer_weights = PeerWeightsSession.maybe_create(self.vllm_config)
         self.eplb.prepare_load()
         eplb_models_added = False
-        with DeviceMemoryProfiler() as m:
+        draft_on_eplb = False
+        peer_loading = (
+            self._peer_weights.loading(load_dummy_weights=load_dummy_weights)
+            if self._peer_weights is not None
+            else nullcontext()
+        )
+        with DeviceMemoryProfiler() as m, peer_loading:
             model_loader = get_model_loader(self.vllm_config.load_config)
             logger.info_once("Loading model from scratch...")
 
@@ -457,6 +482,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             self.speculative_config,
                             load_dummy_weights,
                         )
+                        draft_on_eplb = eplb_models_added
                     self.speculator.free_unused_weights(self.model)
         time_after_load = time.perf_counter()
 
@@ -585,6 +611,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         eplb_models_added |= self.eplb.maybe_register_model(
             self.model, self.model_config
         )
+        if self._peer_weights is not None:
+            self._peer_weights.after_load_model(
+                self.model,
+                draft_model=self.get_draft_model(),
+                eplb=self.eplb,
+                draft_on_eplb=draft_on_eplb,
+                load_dummy_weights=load_dummy_weights,
+            )
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
 
         if not self.is_first_pp_rank:
@@ -1152,6 +1186,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return 0
         # Runs before the KV cache exists, outside compile_or_warm_up_model.
         with self.eplb.suppress():
+            if self._peer_weights is not None:
+                self._peer_weights.on_before_cudagraph_capture()
             return _profile_cudagraph_memory(self)
 
     def needs_cudagraph_capture(self) -> bool:
@@ -1167,6 +1203,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
+        if self._peer_weights is not None:
+            self._peer_weights.on_before_cudagraph_capture()
         capture_encoder = (
             self.model_state.supports_mm_inputs
             and self.model_state.encoder_runner.has_cudagraph()
@@ -2568,6 +2606,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         memory is reclaimable when running in the same process."""
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
+        if self._peer_weights is not None:
+            self._peer_weights.close()
+            self._peer_weights = None
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:

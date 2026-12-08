@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Helpers for weight shard seeding (manifest format, fingerprint, launcher logic)."""
 
+import bisect
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import fields
 from typing import Any, TypedDict, cast
 
@@ -11,15 +12,18 @@ import torch
 from pydantic import TypeAdapter
 
 from vllm.platforms import current_platform
-from vllm.preload.ipc_backends.base import TensorKind
+from vllm.preload.ipc_backends.base import StorageRecord, TensorKind
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 from vllm.preload.protocol import (
     WeightCacheKey,
     parse_seed_address,
     verify_socket_owner,
 )
+from vllm.utils.math_utils import round_up
 
 _CONNECT_TIMEOUT_S = 5.0
+SLAB_MAX_BYTES = 64 << 20
+SLAB_ALIGN = 4096
 
 
 class WeightsSeedPayload(TypedDict):
@@ -92,8 +96,21 @@ def _view_extent(view: Mapping[str, Any], itemsize: int) -> int:
     return (last + 1) * itemsize
 
 
+def _view_of(buffer: torch.Tensor, view: Mapping[str, Any], name: str) -> torch.Tensor:
+    """Recreate a manifest tensor view inside `buffer` (which may be a slab slice)."""
+    dtype = manifest_dtype(view["dtype"])
+    start, rest = divmod(int(buffer.storage_offset()), dtype.itemsize)
+    if rest:
+        raise RuntimeError(f"{name}: buffer not aligned for {dtype}")
+    if view["offset"] < 0 or _view_extent(view, dtype.itemsize) > buffer.nbytes:
+        raise RuntimeError(f"Seed manifest entry {name!r} overruns its storage")
+    return torch.empty(0, dtype=dtype, device=buffer.device).set_(
+        buffer.untyped_storage(), view["offset"] + start, view["shape"], view["stride"]
+    )
+
+
 def rebuild_tensors(
-    manifest: Mapping[str, Any], buffers: list[torch.Tensor]
+    manifest: Mapping[str, Any], buffers: Sequence[torch.Tensor]
 ) -> dict[str, torch.Tensor]:
     """Recreate every manifest tensor on the mirror's copies; bounds-checked first."""
     tensors: dict[str, torch.Tensor] = {}
@@ -101,21 +118,89 @@ def rebuild_tensors(
         index = view["storage"]
         if not isinstance(index, int) or not 0 <= index < len(buffers):
             raise RuntimeError(f"Seed manifest entry {name!r} names no storage")
-        buffer = buffers[index]
-        dtype = manifest_dtype(view["dtype"])
-        if _view_extent(view, dtype.itemsize) > buffer.nbytes:
-            raise RuntimeError(f"Seed manifest entry {name!r} overruns its storage")
-        offset = view["offset"] + buffer.storage_offset() // dtype.itemsize
-        tensors[name] = torch.empty(0, dtype=dtype, device=buffer.device).set_(
-            buffer.untyped_storage(), offset, view["shape"], view["stride"]
-        )
+        tensors[name] = _view_of(buffers[index], view, name)
     return tensors
 
 
-def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.Tensor:
-    """A fresh byte buffer for one manifest storage, on the source's device type."""
-    target = torch.device("cpu") if storage["device"] == "cpu" else device
-    return torch.empty(storage["nbytes"], dtype=torch.uint8, device=target)
+def allocate_storages(
+    storages: Sequence[Mapping[str, Any]],
+    device: torch.device,
+    *,
+    slab: bool = False,
+    slab_max_bytes: int = SLAB_MAX_BYTES,
+    slab_align: int = SLAB_ALIGN,
+    preallocated: Mapping[int, torch.Tensor] | None = None,
+    host_allocator: Callable[[int], torch.Tensor] | None = None,
+) -> list[torch.Tensor]:
+    """Allocate byte buffers for manifest storages, optionally packing small
+    device storages into one `slab_align`-aligned allocation."""
+    existing = preallocated or {}
+    small = [
+        i
+        for i, s in enumerate(storages)
+        if slab
+        and s["device"] != "cpu"
+        and 0 < s["nbytes"] < slab_max_bytes
+        and i not in existing
+    ]
+    sliced: dict[int, torch.Tensor] = {}
+    if len(small) > 1:
+        starts: dict[int, int] = {}
+        end = 0
+        for i in small:
+            starts[i] = end
+            end += round_up(storages[i]["nbytes"], slab_align)
+        slab_buf = torch.empty(end, dtype=torch.uint8, device=device)
+        sliced = {
+            i: slab_buf[starts[i] : starts[i] + storages[i]["nbytes"]] for i in small
+        }
+    buffers: list[torch.Tensor] = []
+    for i, s in enumerate(storages):
+        if i in existing:
+            buffers.append(existing[i])
+        elif i in sliced:
+            buffers.append(sliced[i])
+        elif s["device"] == "cpu":
+            nbytes = s["nbytes"]
+            if host_allocator is not None and nbytes:
+                buffers.append(host_allocator(nbytes))
+            else:
+                buffers.append(torch.empty(nbytes, dtype=torch.uint8, device="cpu"))
+        else:
+            buffers.append(torch.empty(s["nbytes"], dtype=torch.uint8, device=device))
+    return buffers
+
+
+def as_storage_records(
+    storages: Sequence[StorageRecord | torch.UntypedStorage],
+) -> list[StorageRecord]:
+    """Normalize raw storages or `StorageRecord`s into `StorageRecord`s."""
+    return [
+        s if isinstance(s, StorageRecord) else StorageRecord(owner=s, storage=s)
+        for s in storages
+    ]
+
+
+def cumem_segments() -> list[tuple[int, int]]:
+    """Sorted `(base_ptr, size)` segments of `CuMemAllocator`, if active."""
+    try:
+        from vllm.device_allocator.cumem import CuMemAllocator
+    except ImportError:
+        return []
+    instance = CuMemAllocator.instance
+    if instance is None:
+        return []
+    return sorted((d.handle[2], d.handle[1]) for d in instance.pointer_to_data.values())
+
+
+def segment_of(segments: list[tuple[int, int]], ptr: int, nbytes: int) -> int:
+    """Index of the cuMem segment enclosing `[ptr, ptr + nbytes)`, or `-1`."""
+    i = bisect.bisect_right(segments, (ptr, float("inf"))) - 1
+    if i >= 0:
+        base, size = segments[i]
+        if base <= ptr and ptr + nbytes <= base + size:
+            return i
+    return -1
 
 
 def seed_mismatches(

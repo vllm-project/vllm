@@ -40,6 +40,10 @@ class LoadConfig:
     - "ipc_cache" will map post-quantized weights from a local weight cache
       daemon via CUDA IPC for fast engine restarts. Launch the daemon with
       `vllm preload` first.
+    - "peer_weights" will copy post-quantized weights (and optional compile
+      caches) from a running peer vLLM engine over NVLink (`vmm_fabric`) or
+      RDMA (`mooncake`), falling back to disk when no peer is available.
+      Configure via `--peer-weights-config` or `--model-loader-extra-config`.
     - "npcache" will load the weights in pytorch format and store a numpy cache
       to speed up the loading.
     - "dummy" will initialize the weights with random values, which is mainly

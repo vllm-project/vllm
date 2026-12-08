@@ -359,6 +359,87 @@ Mooncake RDMA and requires `--seed-token`.
     use it only on a trusted network and keep the token secret. Exporting IPC
     handles remains a local operation over the owner-verified Unix socket.
 
+## Copying weights from a running engine (`peer_weights`)
+
+`--load-format peer_weights` copies a running `vllm serve` engine's
+post-processed weights directly into a newly starting engine instead of reading
+the checkpoint from disk. The serving engine owns its weights in place — no
+separate weight-holding daemon is required.
+
+Configure it directly on `vllm serve` with `--peer-weights-config` (JSON or
+dot-notation flags like `--peer-weights-config.peers ...`). Whenever static
+`peers` are configured and `--load-format` is `auto`, vLLM automatically
+selects `--load-format peer_weights` and exports weights after warmup by
+default (`export=true`) so each newly started replica can serve as a source for
+the next.
+
+Keep the shared secret in `VLLM_WEIGHT_SEED_TOKEN` rather than passing it on
+the command line.
+
+### Direct `vllm serve` to `vllm serve` (static peers)
+
+Every exporting rank runs an in-process `SeedTransport` on
+`seed_port + local_gpu_index` (default base port `29700`, overridable via
+`--peer-weights-config.seed_port` or `VLLM_WEIGHT_SEED_PORT`), sharing the
+same JSON/TCP control plane and `weight_seed` movers (`EngineWeightSeed`,
+`VmmFabricMover`, `MooncakeMover`, and `CompileCacheSeed`) as `vllm preload`
+D2D seeding. No standalone broker process is needed.
+
+Source engine (loads from disk, then exports its post-processed weights in the
+background after warmup):
+
+```bash
+VLLM_WEIGHT_SEED_TOKEN="$TOKEN" vllm serve <model> \
+    --tensor-parallel-size 8 \
+    --enable-cumem-allocator \
+    --peer-weights-config.export true
+```
+
+Target engine (same model, parallel layout and kernel config; pulls from the
+source and then exports to subsequent replicas):
+
+```bash
+VLLM_WEIGHT_SEED_TOKEN="$TOKEN" vllm serve <model> \
+    --tensor-parallel-size 8 \
+    --enable-cumem-allocator \
+    --peer-weights-config.peers <source-host>:29700
+```
+
+- `peers`: one `host:base_port` per source node (comma-separated or JSON list);
+  `ranks_per_node` maps global ranks to source nodes (defaults to visible
+  device count).
+- `transport`: `auto` (default: NVLink `vmm_fabric`, then RDMA `mooncake`),
+  `vmm_fabric`, or `mooncake`. Host-offloaded tables move over RDMA.
+- `overlap` (default `true`): copies large RDMA weight/scale storages
+  (>= 64 MiB) on a background thread while the engine profiles, warms up and
+  captures CUDA graphs, then waits before serving. A failure in the deferred
+  transfer stops the engine because the model is already built on those
+  buffers.
+- `slab` (default `true`): packs small GPU storages (< 64 MiB) into one
+  4 KiB-aligned slab to cut RDMA memory-registration overhead.
+- `compile_caches` (default `false`): packs the source's local JIT/compile
+  caches once after warmup and replicates them to target peers over RDMA before
+  warmup.
+- `fallback` (default `true`): any control-plane or immediate-copy failure
+  falls back to loading from disk collectively across all ranks (`false` raises
+  instead).
+- `timeout_s` (default `60.0`) and `rdma_gbps`: control-plane socket timeout
+  and optional per-rank RDMA read rate cap (in GB/s).
+- **EPLB**: the target adopts the source's expert placement. While a peer holds
+  a copy lease, the source defers expert rearrangements via
+  `EplbState.rearrangement_hold`; if experts moved anyway, the version check
+  rejects the copy and falls back.
+- **Speculative drafts**: exporting engines share their draft alongside the
+  target (even when the draft came from disk). Targets copy the draft from the
+  same source engine before building it, falling back to disk on failure.
+- Limitations: elastic EP is not supported; `vmm_fabric` requires CUDA with
+  `--enable-cumem-allocator`.
+
+!!! warning
+    The in-process `SeedTransport` TCP control plane uses unencrypted JSON
+    authenticated with `VLLM_WEIGHT_SEED_TOKEN` (required for remote seeding).
+    Run it only on a trusted network and keep the token secret.
+
 ## Sharing warmup caches through Mooncake (optional)
 
 For autotune tables, pluggable shared stores are an alternative to D2D seeding

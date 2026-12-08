@@ -7,7 +7,7 @@ draft is cached, or how a daemon group is named, do not have to import the
 wire format.
 """
 
-from collections.abc import Generator, Iterable
+from collections.abc import Collection, Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -177,8 +177,9 @@ def build_warmup_runner(
 
 def collect_tensors(
     model: torch.nn.Module,
+    exclude: Collection[int] = (),
 ) -> tuple[dict[str, torch.Tensor], dict[str, "TensorKind"], dict[str, str]]:
-    """Collect a model's tensors, preserving tied-parameter aliases.
+    """Collect a model's materialized tensors, preserving tied-parameter aliases.
 
     `named_parameters`/`named_buffers` are iterated with
     `remove_duplicate=False` so tied weights (e.g. `lm_head.weight` sharing
@@ -186,7 +187,8 @@ def collect_tensors(
     tensor is kept once; every additional name that refers to the same tensor
     object is recorded in the returned alias map so the client can
     re-establish the shared identity instead of allocating uninitialized
-    memory for it.
+    memory for it. Tensors on `meta` or with `id(tensor)` in `exclude` are
+    skipped.
 
     Returns:
         A `(tensors, kinds, aliases)` triple: `tensors` maps a canonical
@@ -198,8 +200,11 @@ def collect_tensors(
     kinds: dict[str, TensorKind] = {}
     aliases: dict[str, str] = {}
     canonical_by_id: dict[int, str] = {}
+    excluded = set(exclude) if exclude else ()
 
     def _add(name: str, tensor: torch.Tensor, kind: "TensorKind") -> None:
+        if tensor is None or tensor.device.type == "meta" or id(tensor) in excluded:
+            return
         canonical = canonical_by_id.get(id(tensor))
         if canonical is not None:
             aliases[name] = canonical
