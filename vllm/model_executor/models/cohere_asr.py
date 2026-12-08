@@ -3170,6 +3170,15 @@ class CohereAsrForConditionalGeneration(
                 "Language must be specified when creating the CohereASR prompt"
             )
 
+        # A clip shorter than one feature frame has no encoder frames, so no
+        # audio placeholder; pad it with silence to one frame.
+        min_samples = math.ceil(
+            _window_stride_s(model_config.hf_config) * stt_config.sample_rate
+        )
+        if audio.shape[-1] < min_samples:
+            pad = [(0, 0)] * (audio.ndim - 1) + [(0, min_samples - audio.shape[-1])]
+            audio = np.pad(audio, pad)
+
         tokenizer = cached_tokenizer_from_config(model_config)
 
         # prompt_text is None because CoherASR uses fast implementation of
