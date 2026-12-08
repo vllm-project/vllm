@@ -108,13 +108,17 @@ def dflash_has_any_non_causal(config: Qwen3Config) -> bool:
 
 
 def dflash_has_any_sliding(config: Qwen3Config) -> bool:
-    """Whether any draft layer uses sliding-window attention, resolved from config
-    (config mirror of `_resolve_layer_attention`, usable pre-build)."""
-    dflash_config = getattr(config, "dflash_config", None) or {}
-    layer_types = getattr(config, "layer_types", None) or ()
-    return bool(dflash_config.get("use_swa", False)) or (
-        _SLIDING_ATTENTION in layer_types
-    )
+    """Whether any draft layer attends over a bounded context window, resolved
+    from config (config mirror of `_resolve_layer_attention`, usable pre-build)."""
+    for layer_idx in range(config.num_hidden_layers):
+        try:
+            window, _ = _resolve_layer_attention(config, layer_idx)
+        except ValueError:
+            # Windowed without a window size; it fails when the layer is built.
+            return True
+        if window is not None:
+            return True
+    return False
 
 
 def _reads_raw_weights(projs: list[nn.Module]) -> bool:
@@ -185,6 +189,15 @@ def _resolve_layer_attention(
                 "DFlash sliding attention requires a window size configured in "
                 "dflash_config.swa_window_size or the top-level sliding_window."
             )
+    else:
+        # Some exports state the window per layer and leave `layer_types` at
+        # full attention (Qwen3.8-27B-DMTP). A window shorter than the trained
+        # context is what the layer was trained with, so honor it.
+        windows = dflash_config.get("draft_layer_context_windows")
+        window = windows[layer_idx] if windows else None
+        max_positions = getattr(config, "max_position_embeddings", None)
+        if window is not None and (max_positions is None or window < max_positions):
+            sliding_window = window
 
     return sliding_window, _dflash_layer_causal(config, layer_idx)
 
