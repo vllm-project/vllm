@@ -5,6 +5,7 @@ import gzip
 import json
 import threading
 from collections.abc import Iterator
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
@@ -39,18 +40,30 @@ image_base64 = {"url": encode_image_url(fetch_image(image_url))}
 
 
 @pytest.fixture
-def gzip_image_server() -> Iterator[str]:
+def gzip_image_server() -> Iterator[tuple[str, dict[str, int]]]:
     _, encoded_image = image_base64["url"].split(",", 1)
     body = gzip.compress(pybase64.b64decode(encoded_image))
     stop = threading.Event()
+    request_ports: dict[str, int] = {}
 
     class ImageHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def handle(self) -> None:
+            with suppress(ConnectionResetError):
+                super().handle()
+
         def do_GET(self) -> None:
-            if self.path.endswith("/redirect"):
+            path = self.path.rsplit("/", 1)[-1]
+            request_ports[path] = self.client_address[1]
+            if path == "redirect":
+                redirect_body = b"See image.png.\n"
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", "image.png")
-                self.send_header("Content-Length", "0")
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(redirect_body)))
                 self.end_headers()
+                self.wfile.write(redirect_body)
                 return
 
             self.send_response(200)
@@ -67,7 +80,7 @@ def gzip_image_server() -> Iterator[str]:
         thread = threading.Thread(target=http_server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{http_server.server_port}/{uuid4()}"
+            yield f"http://127.0.0.1:{http_server.server_port}/{uuid4()}", request_ports
         finally:
             stop.set()
             http_server.shutdown()
@@ -145,11 +158,13 @@ def _request_image_embedding(
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 @pytest.mark.parametrize("path", ["image.png", "redirect"])
 def test_chat_gzip_image_url_request(
-    server: RemoteOpenAIServer, model_name: str, gzip_image_server: str, path: str
+    server: RemoteOpenAIServer,
+    model_name: str,
+    gzip_image_server: tuple[str, dict[str, int]],
+    path: str,
 ):
-    response = _request_image_embedding(
-        server, model_name, f"{gzip_image_server}/{path}"
-    )
+    base_url, request_ports = gzip_image_server
+    response = _request_image_embedding(server, model_name, f"{base_url}/{path}")
     response.raise_for_status()
 
     output = EmbeddingResponse.model_validate(response.json())
@@ -157,22 +172,22 @@ def test_chat_gzip_image_url_request(
     assert output.model == MODEL_NAME
     assert len(output.data[0].embedding) == 3072
     assert output.usage.prompt_tokens == 767
+    if path == "redirect":
+        # A drained response lets Requests reuse the HTTP/1.1 connection.
+        assert request_ports["redirect"] != request_ports["image.png"]
 
 
 def test_chat_media_timeout_recovers(
-    server: RemoteOpenAIServer, gzip_image_server: str
+    server: RemoteOpenAIServer, gzip_image_server: tuple[str, dict[str, int]]
 ) -> None:
-    response = _request_image_embedding(
-        server, MODEL_NAME, f"{gzip_image_server}/delayed.png"
-    )
+    base_url, _ = gzip_image_server
+    response = _request_image_embedding(server, MODEL_NAME, f"{base_url}/delayed.png")
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
     error = response.json()["error"]
     assert error["param"] == "image_url"
     assert "Media fetch exceeded its time limit" in error["message"]
 
-    response = _request_image_embedding(
-        server, MODEL_NAME, f"{gzip_image_server}/image.png"
-    )
+    response = _request_image_embedding(server, MODEL_NAME, f"{base_url}/image.png")
     response.raise_for_status()
     output = EmbeddingResponse.model_validate(response.json())
     assert len(output.data) == 1

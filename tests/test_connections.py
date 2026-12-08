@@ -7,7 +7,7 @@ import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import pytest
@@ -149,25 +149,14 @@ def test_get_bytes_with_limit_streams_instead_of_materializing() -> None:
     connection = HTTPConnection()
 
     with (
-        patch.object(
-            connection,
-            "get_response",
-            return_value=response,
-        ) as get_response,
+        patch.object(requests.Session, "get", return_value=response) as get,
         pytest.raises(HTTPResponseSizeExceededError, match="maximum size") as exc_info,
     ):
         connection.get_bytes("http://example.com/media", max_bytes=4)
 
     assert exc_info.value.parameter == "max_filesize_mb"
 
-    get_response.assert_called_once_with(
-        "http://example.com/media",
-        stream=True,
-        timeout=None,
-        allow_redirects=True,
-        deadline=None,
-        response_hook=ANY,
-    )
+    assert get.call_args.kwargs["stream"] is True
     assert response.content_accessed is False
     assert response.iterated == 2
 
@@ -257,7 +246,7 @@ def test_request_download_budget_counts_across_responses(
     first = _SyncResponse([b"a" * (3 * _ONE_MIB // 4)])
     second = _SyncResponse([b"b" * (_ONE_MIB // 2)])
 
-    with patch.object(connection, "get_response", side_effect=[first, second]):
+    with patch.object(requests.Session, "get", side_effect=[first, second]):
         connection.get_bytes("http://example.com/one", request_budget=budget)
         with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB"):
             connection.get_bytes("http://example.com/two", request_budget=budget)
@@ -303,9 +292,7 @@ def test_request_download_budget_counts_retried_attempts(
 
     with (
         patch.object(
-            connection,
-            "get_response",
-            side_effect=[interrupted, _SyncResponse([body])],
+            requests.Session, "get", side_effect=[interrupted, _SyncResponse([body])]
         ),
         pytest.raises(ValueError, match="including retried attempts"),
     ):

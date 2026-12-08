@@ -23,11 +23,16 @@ from urllib3.response import HTTPResponse
 
 import vllm.envs as envs
 from vllm.assets.base import VLLM_S3_BUCKET_URL
-from vllm.connections import HTTPConnection, MediaRequestDownloadBudget
+from vllm.connections import (
+    HTTPConnection,
+    HTTPResponseSizeExceededError,
+    MediaRequestDownloadBudget,
+)
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.multimodal.media import MediaConnector
+from vllm.utils.mem_constants import MiB_bytes
 
 # Test different image extensions (JPG/PNG) and formats (gray/RGB/RGBA)
 TEST_IMAGE_ASSETS = [
@@ -77,9 +82,12 @@ async def test_fetch_image_http(image_url: str):
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("follow_redirects", [True, False])
+@pytest.mark.parametrize(
+    ("follow_redirects", "max_bytes"),
+    [(True, None), (False, None), (False, 32)],
+)
 def test_fetch_image_http_redirect(
-    monkeypatch: pytest.MonkeyPatch, follow_redirects: bool
+    monkeypatch: pytest.MonkeyPatch, follow_redirects: bool, max_bytes: int | None
 ) -> None:
     def image_buffer(color: str) -> BytesIO:
         buffer = BytesIO()
@@ -110,7 +118,23 @@ def test_fetch_image_http_redirect(
     monkeypatch.setitem(vars(envs), "VLLM_MEDIA_URL_ALLOW_REDIRECTS", follow_redirects)
     monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", 1)
     budget = MediaRequestDownloadBudget()
-    connector = MediaConnector(connection=HTTPConnection(), download_budget=budget)
+    connector = MediaConnector(
+        connection=HTTPConnection(),
+        download_budget=budget,
+        media_io_kwargs={"image": {"max_filesize_mb": max_bytes / MiB_bytes}}
+        if max_bytes is not None
+        else None,
+    )
+    if max_bytes is not None:
+        with pytest.raises(HTTPResponseSizeExceededError) as exc_info:
+            connector.fetch_image(redirect_url)
+        assert exc_info.value.max_bytes == max_bytes
+        assert exc_info.value.received_bytes == redirect_size
+        assert budget.used == 0
+        assert redirect.closed
+        assert image_url in responses
+        return
+
     image = connector.fetch_image(redirect_url)
 
     assert redirect.closed

@@ -510,6 +510,25 @@ class HTTPConnection:
         extra_headers: Mapping[str, str] | None = None,
         allow_redirects: bool = True,
         deadline: float | None = None,
+    ):
+        return self._get_response(
+            url,
+            stream=stream,
+            timeout=timeout,
+            extra_headers=extra_headers,
+            allow_redirects=allow_redirects,
+            deadline=deadline,
+        )
+
+    def _get_response(
+        self,
+        url: str,
+        *,
+        stream: bool,
+        timeout: float | None,
+        allow_redirects: bool,
+        deadline: float | None,
+        extra_headers: Mapping[str, str] | None = None,
         response_hook: Callable[..., None] | None = None,
     ):
         self._validate_http_url(url)
@@ -587,7 +606,7 @@ class HTTPConnection:
                     redirect_body = body
             response._content = body
 
-        with self.get_response(
+        with self._get_response(
             url,
             stream=True,
             timeout=timeout,
