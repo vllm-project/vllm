@@ -6,6 +6,7 @@ import itertools
 import logging
 import os
 import queue
+import resource
 import secrets
 import threading
 import time
@@ -2277,7 +2278,7 @@ class MooncakeConnectorWorker:
             attn_backends=self.attn_backends,
         )
 
-        self.async_zmq_ctx = zmq.asyncio.Context()
+        self.async_zmq_ctx = _make_async_zmq_ctx()
         self._encoder = msgspec.msgpack.Encoder()
         self._xfer_meta_decoder = msgspec.msgpack.Decoder(MooncakeXferMetadata)
         self._xfer_resp_decoder = msgspec.msgpack.Decoder(MooncakeXferResponse)
@@ -5296,6 +5297,27 @@ def get_mooncake_side_channel_port(vllm_config: VllmConfig) -> int:
         + vllm_config.parallel_config.data_parallel_index
         * vllm_config.parallel_config.tensor_parallel_size
     )
+
+
+def _make_async_zmq_ctx() -> zmq.asyncio.Context:
+    """Make a ZMQ context that fits one socket set per in-flight pull.
+
+    A pull holds a DEALER socket and a lost-peer monitor pair (three ZMQ
+    sockets) until P has prefilled the request and sent its KV, so a busy D
+    worker has many pulls in flight. libzmq's default of 1023 sockets per
+    context caps that at 341 pulls; past it, opening a socket fails with
+    EMFILE and the request fails. Raise the cap to what the process's file
+    descriptor limit can back: a pull uses one descriptor per socket plus its
+    TCP connection.
+    """
+    ctx = zmq.asyncio.Context()
+    soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    max_sockets = ctx.get(zmq.SOCKET_LIMIT)
+    if soft_limit != resource.RLIM_INFINITY:
+        max_sockets = min(max_sockets, soft_limit // 2)
+    if max_sockets > ctx.get(zmq.MAX_SOCKETS):
+        ctx.set(zmq.MAX_SOCKETS, max_sockets)
+    return ctx
 
 
 @contextlib.contextmanager
