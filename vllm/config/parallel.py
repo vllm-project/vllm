@@ -3,8 +3,9 @@
 
 import os
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
+from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import regex as re
@@ -17,7 +18,7 @@ from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
+from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.network_utils import get_open_ports_list
 
 if TYPE_CHECKING:
@@ -60,13 +61,111 @@ All2AllBackend = Literal[
     "moonep",
     "mori",
     "nixl_ep",
+    "mooncake_ep",
     "allgather_reducescatter",
     "alltoall_batched",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
     "flashinfer_nvlink_two_sided",
     "flashinfer_nvlink_one_sided",
     "passthrough",
+    "auto",
 ]
+
+
+@cache
+def _is_gb200_gb300_or_vr200() -> bool:
+    """Whether this is an ARM NVL rack: GB200 and GB300 (10.0, 10.3) or VR200
+    (10.7). All of them are Blackwell/Rubin 10.x parts on a Grace or Vera host."""
+    if not current_platform.is_cuda():
+        return False
+    if current_platform.get_cpu_architecture() != CpuArchEnum.ARM:
+        # Corner case to distinguish x86 HGX B200/B300 from ARM GB200/GB300/VR200
+        return False
+    try:
+        return current_platform.is_device_capability_family(100)
+    except Exception:
+        return False
+
+
+@cache
+def _is_hgx_b200_or_b300() -> bool:
+    """Whether this is an x86 HGX B200 (10.0) or HGX B300 (10.3)."""
+    if not current_platform.is_cuda():
+        return False
+    if current_platform.get_cpu_architecture() != CpuArchEnum.X86:
+        return False
+    try:
+        return current_platform.is_device_capability(
+            100
+        ) or current_platform.is_device_capability(103)
+    except Exception:
+        return False
+
+
+def _prefers_one_sided_all2all(config: "ParallelConfig") -> bool:
+    """Whether "auto" picks flashinfer_nvlink_one_sided: only where it was
+    measured to beat allgather_reducescatter."""
+    # The one-sided manager is not wired for elastic EP's stateless groups.
+    if not config.enable_expert_parallel or config.enable_elastic_ep:
+        return False
+    # GB200/GB300/VR200 carry NVLink between hosts over MNNVL, so the EP group
+    # may span nodes and any data-parallel size is served.
+    if _is_gb200_gb300_or_vr200():
+        return True
+    # HGX has no NVLink between hosts, so the whole deployment must sit on one
+    # physical node, placed by vLLM's own launcher or by Ray. Parallelism layout
+    # (DP, TP, EP size) does not matter. An API-server-only process has no local
+    # ranks and must agree with engines that do. With Ray the placement is only
+    # known once the workers start, so the one-sided manager checks the node
+    # count then and fails with a clear error if the ranks span several hosts.
+    return (
+        config.nnodes == 1
+        and config.data_parallel_size_local in (0, config.data_parallel_size)
+        and config.distributed_executor_backend in ("mp", "uni", "ray")
+        and _is_hgx_b200_or_b300()
+    )
+
+
+def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
+    """Pick the all2all backend, resolving "auto" against the deployment.
+
+    Returns:
+        A concrete backend; never "auto".
+
+    """
+    requested = config.all2all_backend
+    if requested in ("pplx", "naive"):
+        logger.warning(
+            "The '%s' all2all backend has been removed. "
+            "Falling back to 'allgather_reducescatter'.",
+            requested,
+        )
+        return "allgather_reducescatter"
+
+    if requested == "auto":
+        if not _prefers_one_sided_all2all(config):
+            return "allgather_reducescatter"
+        requested = "flashinfer_nvlink_one_sided"
+
+    if requested == "flashinfer_nvlink_one_sided":
+        if not config.enable_expert_parallel:
+            logger.debug(
+                "Expert parallel is disabled; using the "
+                "'allgather_reducescatter' all2all backend instead of "
+                "'flashinfer_nvlink_one_sided'."
+            )
+            return "allgather_reducescatter"
+        # Deferred so the ~3s FlashInfer import stays off non-EP paths.
+        from vllm.utils.flashinfer import has_flashinfer_nvlink_one_sided
+
+        if not has_flashinfer_nvlink_one_sided():
+            logger.warning_once(
+                "FlashInfer NVLink one-sided all2all is unavailable; falling "
+                "back to the 'allgather_reducescatter' all2all backend."
+            )
+            return "allgather_reducescatter"
+
+    return requested
 
 
 @config
@@ -111,14 +210,16 @@ class EPLBConfig:
     Interval for logging the balancedness.
     """
     use_async: bool = True
-    """
-    Whether to use non-blocking EPLB.
+    """Whether to use non-blocking EPLB. Async policy computation runs in a
+    persistent CPU subprocess per worker. The policy and its CPU inputs must
+    be serializable. Synchronous and profiling calls stay in the worker."""
+
+    policy: EPLBPolicyOption | str | None = None
+    """Built-in or platform-defined policy name. None selects the platform default
+    ("default" on built-in platforms). Validated by the platform.
     """
 
-    policy: EPLBPolicyOption = "default"
-    """The policy type for expert parallel load balancing (EPLB)."""
-
-    communicator: EPLBCommunicatorBackend | None = None
+    communicator: EPLBCommunicatorBackend | str | None = None
     """
     Backend for EPLB expert weight communication:
     - "torch_nccl": Use torch.distributed on the device process group
@@ -142,21 +243,6 @@ class EPLBConfig:
     def migration_batching_enabled(self) -> bool:
         """Whether contention-aware batching is active for this configuration."""
         return self.use_async and self.enable_migration_batching
-
-    @model_validator(mode="after")
-    def _validate_eplb_config(self) -> Self:
-        if self.use_async and self.policy != "default":
-            raise ValueError("Async EPLB is only supported with the default policy.")
-        if self.use_async and self.communicator in ("torch_nccl", "pynccl"):
-            raise ValueError(
-                f"{self.communicator} communicator is incompatible with "
-                "async EPLB due to NCCL multi-stream conflicts. Use "
-                "'torch_gloo' or 'nixl' instead, or leave communicator "
-                "unset for automatic selection."
-            )
-        if self.log_balancedness and self.log_balancedness_interval <= 0:
-            raise ValueError("log_balancedness_interval must be greater than 0.")
-        return self
 
 
 @config
@@ -186,6 +272,12 @@ class ParallelConfig:
     """IP of the data parallel master."""
     data_parallel_rpc_port: int = Field(default=29550, ge=1, le=65535)
     """Fixed port for data parallel messaging, shared by all nodes."""
+    data_parallel_coordinator_startup_timeout_seconds: int = Field(
+        default=120, gt=0, le=2_147_483
+    )
+    """Seconds the frontend waits for the DP coordinator to report its ZMQ
+    socket addresses at startup. The wait must fit in a signed 32-bit
+    millisecond count."""
     dp_sync_interval: int = Field(default=16, ge=1)
     """Steps between DP finish-sync all-reduces; must match across DP ranks."""
     data_parallel_master_port: int = 29500
@@ -244,8 +336,14 @@ class ParallelConfig:
       with 4 experts and 2 ranks, rank 0 will have experts [0, 2] and rank 1
       will have experts [1, 3]. This strategy can help improve load balancing
       for grouped expert models with no redundant experts."""
-    all2all_backend: All2AllBackend = "allgather_reducescatter"
+    all2all_backend: All2AllBackend = "auto"
     """All2All backend for MoE expert parallel communication. Available options:
+
+    - "auto": "flashinfer_nvlink_one_sided" for expert parallelism without
+      elastic EP, with any data-parallel size on GB200/GB300/VR200 or on a
+      single HGX B200/B300 node launched by vLLM (any parallel layout), for
+      BF16/FP16, ModelOpt NVFP4 or 128x128 block FP8 models without LoRA or a
+      MoE-EP backend; "allgather_reducescatter" otherwise
 
     - "allgather_reducescatter": All2all based on allgather and reducescatter
     - "alltoall_batched": All2all based on all_to_all_single, routing each
@@ -261,11 +359,16 @@ class ParallelConfig:
       EPv1 otherwise, picking the EPv1 inter-node kernel from the token budget
       (see `VLLM_MORI_DISPATCH_INTER_KERNEL_SWITCH_THRESHOLD`)
     - "nixl_ep": Use nixl-ep kernels
+    - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
       itself (e.g. the FlashInfer MoE-EP megakernels). Bound automatically for
       such MoE backends; not selectable from the CLI."""
+    _all2all_backend_auto_one_sided: bool = Field(default=False, repr=False)
+    """Whether "auto" picked "flashinfer_nvlink_one_sided"; VllmConfig falls
+    back to "allgather_reducescatter" for models it does not support."""
+
     mori_ep_v2: bool | None = None
     """Whether the "mori" all2all backend runs MoRI EPv2. Resolved from
     `VLLM_MORI_EP_V2` and the deployment by `resolve_mori_all2all`; not meant
@@ -454,7 +557,9 @@ class ParallelConfig:
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block."""
+    either spans the PCP axis or the full TP x PCP block. GQA models whose
+    attention kernels and KV cache layout support groups spanning whole KV
+    heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -498,12 +603,12 @@ class ParallelConfig:
     Block_size should be divisible by cp_kv_cache_interleave_size.
 
     When --cp-kv-cache-interleave-size is omitted (None), the interleave size
-    is resolved automatically based on NIXL transfer requirements.
+    is resolved automatically based on NIXL or MoRIIO transfer requirements.
     Explicit settings take priority.
     """
 
     _allow_auto_resolve_cp_interleave_size: bool = True
-    """Whether NIXL may select the interleave size automatically."""
+    """Whether NIXL or MoRIIO may select the interleave size automatically."""
 
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
@@ -599,13 +704,12 @@ class ParallelConfig:
                 "The FT system assumes one AsyncMPClient manages all engines."
             )
 
-        if self.all2all_backend in ["pplx", "naive"]:
-            logger.warning(
-                "The '%s' all2all backend has been removed. "
-                "Falling back to 'allgather_reducescatter'.",
-                self.all2all_backend,
+        picked_by_auto = self.all2all_backend == "auto"
+        self.all2all_backend = _resolve_all2all_backend(self)
+        if picked_by_auto:
+            self._all2all_backend_auto_one_sided = (
+                self.all2all_backend == "flashinfer_nvlink_one_sided"
             )
-            self.all2all_backend = "allgather_reducescatter"
 
         if self.data_parallel_size_local > self.data_parallel_size:
             raise ValueError(
@@ -626,10 +730,10 @@ class ParallelConfig:
             self.numa_bind = True
 
         if self.enable_eplb:
-            if not current_platform.is_cuda_alike() and not current_platform.is_xpu():
+            if not current_platform.supports_eplb():
                 raise ValueError(
-                    "Expert parallelism load balancing is only supported on "
-                    "CUDA devices or ROCm devices or XPU devices now."
+                    "Expert parallelism load balancing is not supported "
+                    "on this platform."
                 )
             if not self.enable_expert_parallel:
                 raise ValueError("enable_expert_parallel must be True to use EPLB.")
@@ -829,15 +933,6 @@ class ParallelConfig:
     def stateless_init_dp_group(
         self, return_store: bool = False
     ) -> ProcessGroup | tuple[ProcessGroup, Store]:
-        # NOTE: In high-concurrency scenarios multiple processes
-        # can pick the same (currently free) port through a race
-        # condition when calling `get_open_port()`. When the first
-        # process binds the port the others will subsequently fail
-        # with `torch.distributed.DistNetworkError: EADDRINUSE`.
-        # To make the initialization more robust we retry a few times
-        # with a fresh port whenever this specific error is observed.
-        from torch.distributed import DistNetworkError
-
         from vllm.distributed.utils import (
             stateless_init_torch_distributed_process_group,
         )
@@ -846,33 +941,21 @@ class ParallelConfig:
         # rank startup would trip it. The sentinel applies it after startup.
         timeout = self.effective_cpu_distributed_timeout
 
-        max_retries = 5
-        last_exc: Exception | None = None
-        for _ in range(max_retries):
-            try:
-                port, listen_socket = self._pick_stateless_dp_port()
-                # use gloo since the engine process might not have cuda device
-                return stateless_init_torch_distributed_process_group(
-                    self.data_parallel_master_ip,
-                    port,
-                    self.data_parallel_rank,
-                    self.data_parallel_size,
-                    backend="gloo",
-                    return_store=return_store,
-                    listen_socket=listen_socket,
-                    timeout=timeout,
-                )
-            except DistNetworkError as e:
-                # We only want to retry when the root cause is EADDRINUSE.
-                if "EADDRINUSE" in str(e):
-                    logger.warning("Address already in use. Retrying with a new port.")
-                    last_exc = e
-                    continue  # try again with a new port
-                raise e
-
-        # If we get here all retries have failed.
-        assert last_exc is not None
-        raise last_exc
+        # Without a coordination store every rank derives the same initial
+        # port. Rebinding on the leader would leave peers waiting on the stale
+        # port, so fail fast rather than allowing a leader-only retry.
+        port, listen_socket = self._pick_stateless_dp_port()
+        # use gloo since the engine process might not have cuda device
+        return stateless_init_torch_distributed_process_group(
+            self.data_parallel_master_ip,
+            port,
+            self.data_parallel_rank,
+            self.data_parallel_size,
+            backend="gloo",
+            return_store=return_store,
+            listen_socket=listen_socket,
+            timeout=timeout,
+        )
 
     # The all_reduce at the end of attention (during o_proj) means that
     # inputs are replicated across each rank of the tensor parallel group.
@@ -897,6 +980,7 @@ class ParallelConfig:
                 "mori_low_latency",
                 "mori",
                 "nixl_ep",
+                "mooncake_ep",
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
@@ -919,6 +1003,7 @@ class ParallelConfig:
             in (
                 "deepep_low_latency",
                 "nixl_ep",
+                "mooncake_ep",
                 "alltoall_batched",
             )
             and self.enable_expert_parallel
@@ -988,31 +1073,56 @@ class ParallelConfig:
         return aggregated_has_unfinished
 
     def sync_dp_state(
-        self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
-    ) -> tuple[bool, bool]:
+        self,
+        dp_group: ProcessGroup,
+        has_unfinished: bool,
+        pending_pause: bool,
+        scheduler_state: Sequence[float] | None = None,
+    ) -> tuple[bool, bool, list[list[float]] | None]:
         """Combined all-reduce for DP state synchronization.
 
         Uses a single SUM all-reduce on a 2-element tensor:
-          [0] = 1 if this rank has unfinished work, else 0.
-                SUM > 0 ≡ logical OR across ranks → any rank has work.
-          [1] = 1 if this rank has a pending pause request, else 0.
+          `[0]` = 1 if this rank has unfinished work, else 0.
+                SUM > 0 ≡ logical OR across ranks -> any rank has work.
+          `[1]` = 1 if this rank has a pending pause request, else 0.
                 SUM == dp_size ≡ all ranks reached pause consensus.
 
         has_unfinished_global is true if any rank has unfinished work,
         or if some ranks are waiting for a pause consensus.
 
+        `scheduler_state`, if given, is all-gathered in the same all-reduce:
+        each rank writes it into its own slot of a zeroed
+        `[dp_size, len(scheduler_state)]` block appended to the tensor. Every
+        rank must pass a sequence of the same length.
+
         Returns:
-            (has_unfinished_global, pause_consensus)
+            (has_unfinished_global, pause_consensus, scheduler_states), where
+            scheduler_states holds every rank's `scheduler_state` in rank
+            order, or is None when not given.
 
         """
-        tensor = torch.tensor(
-            [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
-        )
-        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         dp_size = dp_group.size()
-        pause_count = tensor[1].item()
+        if scheduler_state is None:
+            tensor = torch.tensor(
+                [int(has_unfinished), int(pending_pause)],
+                dtype=torch.int32,
+                device="cpu",
+            )
+        else:
+            n = len(scheduler_state)
+            buf = [0.0] * (2 + dp_size * n)
+            buf[0] = float(has_unfinished)
+            buf[1] = float(pending_pause)
+            start = 2 + dp_group.rank() * n
+            buf[start : start + n] = scheduler_state
+            tensor = torch.tensor(buf, dtype=torch.float64, device="cpu")
+        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
+        scheduler_states = (
+            None if scheduler_state is None else tensor[2:].view(dp_size, n).tolist()
+        )
+        pause_count = int(tensor[1].item())
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
-        return has_unfinished_global, pause_count == dp_size
+        return has_unfinished_global, pause_count == dp_size, scheduler_states
 
     @staticmethod
     def sync_kv_cache_memory_size(dp_group: ProcessGroup, kv_cache_memory: int) -> int:
@@ -1051,12 +1161,15 @@ class ParallelConfig:
             "_data_parallel_master_port_list",
             "_coord_store_port",
             "data_parallel_rpc_port",
+            "data_parallel_coordinator_startup_timeout_seconds",
             "rank",
             "master_addr",
             "master_port",
             "node_rank",
             "nnodes",
             "max_parallel_loading_workers",
+            "distributed_timeout_seconds",
+            "cpu_distributed_timeout_seconds",
             "disable_custom_all_reduce",
             "enable_shm_tensor_arena",
             "ray_workers_use_nsight",
@@ -1074,6 +1187,8 @@ class ParallelConfig:
             # `_get_numa_node`), which would otherwise diverge the DP hash.
             "numa_bind",
             "_numa_bind_auto",
+            # all2all_backend itself is hashed.
+            "_all2all_backend_auto_one_sided",
             "numa_bind_nodes",
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",
@@ -1235,25 +1350,8 @@ class ParallelConfig:
                 "backend is mp, uni or external_launcher."
             )
 
-        if self.enable_eplb and self.eplb_config.communicator is None:
-            # Prefer NIXL when available: zero-copy RDMA reads, compatible
-            # with both async EPLB and elastic EP.
-            # Fallbacks: pynccl for elastic EP (stateless groups need it),
-            # torch_gloo for static EP.  torch_nccl is avoided because NCCL
-            # is incompatible with async EPLB (multi-stream conflicts) and
-            # batched isend/irecv hangs under high load.
-            # See https://github.com/pytorch/pytorch/issues/174288
-            from vllm.distributed.nixl_utils import is_nixl_available
-
-            if current_platform.is_xpu():
-                # On XPU, use the device-native XCCL P2P backend.
-                self.eplb_config.communicator = "torch_xccl"
-            elif is_nixl_available():
-                self.eplb_config.communicator = "nixl"
-            elif self.enable_elastic_ep:
-                self.eplb_config.communicator = "pynccl"
-            else:
-                self.eplb_config.communicator = "torch_gloo"
+        if self.enable_eplb:
+            current_platform.check_and_update_eplb_config(self)
 
     @property
     def use_ray(self) -> bool:
