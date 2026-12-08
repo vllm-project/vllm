@@ -285,6 +285,94 @@ steps:
   commands:
     - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
 
+- label: ":intel: (BMG) NixlConnector PD accuracy (2 GPUs)"
+  key: xpu-nixlconnector-pd-accuracy-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+
+- label: ":intel: (BMG) NixlConnector PD edge cases (2 GPUs)"
+  key: xpu-nixlconnector-pd-edge-cases-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/v1/core/sched/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases
+
+- label: ":intel: (BMG) MultiConnector (Nixl+Offloading) PD accuracy (2 GPUs)"
+  key: xpu-multiconnector-nixl-offloading-pd-accuracy-2-gpus
+  timeout_in_minutes: 40
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
+
+- label: ":intel: (BMG) MultiConnector (Nixl+Offloading) PD edge cases (2 GPUs)"
+  key: xpu-multiconnector-nixl-offloading-pd-edge-cases-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
+
+- label: ":intel: (BMG) NixlConnector PD + Spec Decode acceptance (2 GPUs)"
+  key: xpu-nixlconnector-pd-spec-decode-acceptance-2-gpus
+  timeout_in_minutes: 45
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/v1/spec_decode/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - bash tests/v1/kv_connector/nixl_integration/config_sweep_spec_decode_test.sh xpu
+
 - label: ":intel: (BMG) EPD Correctness (4 GPUs)"
   key: epd-correctness-4-gpus
   timeout_in_minutes: 60

@@ -2,9 +2,7 @@
 set -xe
 
 # Parse command line arguments
-KV_BUFFER_DEVICE="cuda"  # Default to cuda
-PREFILL_GPU_ID="${PREFILL_GPU_ID:-4}"  # Default GPU IDs
-DECODE_GPU_ID="${DECODE_GPU_ID:-5}"
+KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-}"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --kv_buffer_device)
@@ -13,11 +11,26 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown option $1"
-      echo "Usage: $0 [--kv_buffer_device <cuda|cpu>]"
+      echo "Usage: $0 [--kv_buffer_device <cuda|xpu|cpu>]"
       exit 1
       ;;
   esac
 done
+
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || command -v xpu-smi || echo "")
+if [[ "$SMI_BIN" == *xpu-smi ]]; then
+  GPU_DEVICE_VAR="ZE_AFFINITY_MASK"
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
+  KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-xpu}"
+  PREFILL_GPU_ID="${PREFILL_GPU_ID:-0}"
+  DECODE_GPU_ID="${DECODE_GPU_ID:-1}"
+else
+  GPU_DEVICE_VAR="CUDA_VISIBLE_DEVICES"
+  KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-cuda}"
+  PREFILL_GPU_ID="${PREFILL_GPU_ID:-4}"  # Default GPU IDs
+  DECODE_GPU_ID="${DECODE_GPU_ID:-5}"
+fi
 
 echo "Running edge case tests with kv_buffer_device=$KV_BUFFER_DEVICE (GPUs: $PREFILL_GPU_ID, $DECODE_GPU_ID)"
 
@@ -38,7 +51,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
 # Trap the SIGINT signal (triggered by Ctrl+C)
-trap 'kill $(jobs -pr)' SIGINT SIGTERM EXIT
+trap 'kill $(jobs -pr) 2>/dev/null || true' SIGINT SIGTERM EXIT
 
 # Waits for vLLM to start.
 wait_for_server() {
@@ -53,6 +66,7 @@ wait_for_server() {
 cleanup_instances() {
   echo "Cleaning up any running vLLM instances..."
   pkill -f "vllm serve" || true
+  pkill -f "toy_proxy_server.py" || true
   sleep 2
 }
 
@@ -66,7 +80,7 @@ run_tests_for_model() {
   # Start prefill instance
   PREFILL_PORT=8001
 
-  BASE_CMD="CUDA_VISIBLE_DEVICES=$PREFILL_GPU_ID VLLM_NIXL_SIDE_CHANNEL_PORT=5559 vllm serve $model_name \
+  BASE_CMD="${GPU_DEVICE_VAR}=$PREFILL_GPU_ID VLLM_NIXL_SIDE_CHANNEL_PORT=5559 vllm serve $model_name \
   --port $PREFILL_PORT \
   --enforce-eager \
   --gpu-memory-utilization 0.2 \
@@ -81,7 +95,7 @@ run_tests_for_model() {
   DECODE_PORT=8002
 
   # Build the command with or without model-specific args
-  BASE_CMD="CUDA_VISIBLE_DEVICES=$DECODE_GPU_ID VLLM_NIXL_SIDE_CHANNEL_PORT=6000 vllm serve $model_name \
+  BASE_CMD="${GPU_DEVICE_VAR}=$DECODE_GPU_ID VLLM_NIXL_SIDE_CHANNEL_PORT=6000 vllm serve $model_name \
   --port $DECODE_PORT \
   --enforce-eager \
   --gpu-memory-utilization 0.2 \
