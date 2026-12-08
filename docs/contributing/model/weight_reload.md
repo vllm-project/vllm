@@ -1,5 +1,9 @@
 # Reload-Safe Weights
 
+This guide is for authors of models, layers, quantization methods, kernel
+backends and weight-transfer engines. It states what your code must do so
+that a running model's weights can be updated in place, and how to test it.
+
 RL frameworks update a running model's weights many times without restarting
 vLLM. By default (`VLLM_RELOAD_MODE=auto`) these updates
 [reload directly](../../training/weight_updates/direct_reload.md), unless the
