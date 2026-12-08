@@ -4,7 +4,7 @@ meta:
   provider: "Google"
   description: "Google's compact Gemma 4 multimodal model (effective 2B) with native text, image, and audio, plus thinking mode and tool-use protocol."
   date_added: 2026-04-02
-  date_updated: 2026-09-12
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -18,8 +18,11 @@ meta:
     mi300x: verified
     mi325x: verified
     mi355x: verified
-    trillium: verified
-    ironwood: verified
+    # tpu-recipes covers only the 31B and 26B-A4B on TPU ("Gemma 4 E2B IT,
+    # Gemma 4 E4B IT are currently not verified for TPU deployment"), so
+    # the TPU profiles are offered without a verified claim.
+    trillium: supported
+    ironwood: supported
     xeon6: verified
 
 model:
@@ -46,6 +49,15 @@ features:
       - "gemma4"
       - "--chat-template"
       - "examples/tool_chat_template_gemma4.jinja"
+    # vLLM-TorchTPU installs vLLM as a package, so the source tree's
+    # examples/ template isn't there; tpu-recipes serves Gemma 4 tool
+    # calling with the parser alone.
+    hardware_overrides:
+      tpu:
+        args:
+          - "--enable-auto-tool-choice"
+          - "--tool-call-parser"
+          - "gemma4"
   reasoning:
     description: "Enable structured thinking/reasoning output"
     args:
@@ -116,7 +128,7 @@ guide: |
   - **Function Calling**: Custom tool-call protocol with dedicated special tokens.
   - **Dynamic Vision Resolution**: Per-request configurable vision token budget (70, 140, 280, 560, 1120 tokens).
 
-  TPU support is provided through [vLLM TPU](https://github.com/vllm-project/tpu-inference) with recipes for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/).
+  On Cloud TPU, Gemma 4 is served by [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu). The tpu-recipes deployments for [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) and [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/) cover the 31B and 26B-A4B models; E2B is not yet verified on TPU.
 
   ## Prerequisites
 
@@ -210,15 +222,16 @@ guide: |
   ```
 
   ### Docker (Cloud TPU — Trillium / Ironwood)
-  TPU uses the separate `vllm/vllm-tpu` image (no pip wheel). Pull the tag specified by the upstream [Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4) or [Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/) recipe, then run:
+  TPU serves through the vLLM-TorchTPU image. Its default command is a shell, so pass `vllm serve` explicitly:
   ```bash
   docker run -itd --name gemma4-tpu \
-    --privileged --network host --shm-size 16G \
-    -v /dev/shm:/dev/shm -e HF_TOKEN=$HF_TOKEN \
-    vllm/vllm-tpu:latest \
-      --model google/gemma-4-E2B-it \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve google/gemma-4-E2B-it \
       --max-model-len 16384 \
-      --disable_chunked_mm_input \
       --host 0.0.0.0 --port 8000
   ```
 
@@ -319,3 +332,4 @@ guide: |
   - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_gemma4.jinja)
   - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4)
   - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)
