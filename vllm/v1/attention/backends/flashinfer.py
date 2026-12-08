@@ -2590,7 +2590,7 @@ class FlashInferImpl(AttentionImpl):
             return layer._q_scale_float
         return 1.0
 
-    def get_xqa_bmm1_scale(self, layer: torch.nn.Module, q_data_type: torch.dtype):
+    def get_bmm1_scale(self, layer: torch.nn.Module, q_data_type: torch.dtype) -> float:
         bmm1_scale = self.scale
         if is_quantized_kv_cache(self.kv_cache_dtype):
             bmm1_scale *= self.get_q_scale(layer, q_data_type)
@@ -2657,8 +2657,7 @@ class FlashInferImpl(AttentionImpl):
             # Profiling run.
             return output.fill_(0)
 
-        # Only SM100 reads this (TRTLLM prefill, trtllm-gen decode), where
-        # prefill and decode share one query dtype.
+        # TRTLLM prefill uses its own query dtype to scale the QK product.
         if self.bmm1_scale is None:
             self.bmm1_scale = self.scale
             if is_quantized_kv_cache(self.kv_cache_dtype):
@@ -3219,10 +3218,8 @@ class FlashInferImpl(AttentionImpl):
                     )
                     decode_query = canonicalize_singleton_dim_strides(decode_query)
 
+                bmm1_scale = self.get_bmm1_scale(layer, decode_query.dtype)
                 if decode_with_xqa:
-                    bmm1_scale = self.get_xqa_bmm1_scale(
-                        layer, attn_metadata.q_data_type_decode
-                    )
                     q_len_per_req: int | None = attn_metadata.decode.q_len_per_req
 
                     flashinfer_xqa_batch_decode_with_kv_cache(
@@ -3301,7 +3298,7 @@ class FlashInferImpl(AttentionImpl):
                     block_tables=block_tables_decode,
                     seq_lens=seq_lens_decode,
                     max_seq_len=attn_metadata.decode.max_seq_len,
-                    bmm1_scale=self.bmm1_scale,
+                    bmm1_scale=bmm1_scale,
                     bmm2_scale=self.bmm2_scale,
                     window_left=self.window_left,
                     sinks=self.sinks,
