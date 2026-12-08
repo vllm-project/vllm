@@ -301,7 +301,11 @@ class AsyncLookupManager(ABC):
             for req_context, entries in batches.values():
                 keys = [key for key, _ in entries]
                 try:
-                    hits: Iterable[bool] = list(self.batch_lookup(keys, req_context))
+                    hits = self.batch_lookup(keys, req_context)
+                    group_results = [
+                        (key, generation, hit)
+                        for (key, generation), hit in zip(entries, hits, strict=True)
+                    ]
                 except Exception as exc:
                     logger.warning(
                         "batch_lookup failed on tier %s for %d keys: %s",
@@ -309,13 +313,10 @@ class AsyncLookupManager(ABC):
                         len(keys),
                         exc,
                     )
-                    hits = (False for _ in keys)
-
-                group_results: list[tuple[OffloadKey, int, bool]] = []
-                for (key, generation), hit in zip(entries, hits):
-                    group_results.append((key, generation, hit))
+                    group_results = [
+                        (key, generation, False) for key, generation in entries
+                    ]
 
                 # Post each completed request group before processing the next
                 # group. The list is not modified after it is enqueued.
-                if group_results:
-                    self._pending_results.put(group_results)
+                self._pending_results.put(group_results)
