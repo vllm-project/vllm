@@ -1199,4 +1199,60 @@ Records: the four answer files, their scoring outputs and the counting script st
 preserved with the bench. Instruments: `copy_bench_reader.py --window N [--reverse]`,
 `.tmp/s1/window-analysis.py`.
 
+### The evidence is not retrievable from the decision — a model-free retriever scores 11/96 (2026-12-08)
+
+The copy task asks a reader to name the passage that justifies a decided thread. Every reader measured so far
+fails it (7 to 18/96 on the full thread; 22 to 31/96 in a four-passage window), and the window test showed the
+picks follow the display order. Fourth pre-registration (vllm#663 `7529338061`, result `7529573679`), written
+before any scored call: **remove the reader**. Rank the passages by embedding similarity to the *decision* and
+see whether the gold comes first. If it does, the evidence stage of the S1 harness is a retriever, a component
+with no reading at all.
+
+**Facts of the bench, recomputed here.** 96 units, 4 031 passages (7 to 89 per thread, median 31), three
+decisions (`relancer` 68, `pause` 21, `registre` 7). Gold rank from the end: 1 → 24, 2 to 4 → 39, 5 to 10 → 24,
+11+ → 9; in the last four for 63 units; never the title. Random floor 3.93/96 on the full thread, 15.75 in the
+window.
+
+**Instrument.** `qwen3-4b-awq-embedding` (2 560 dimensions) on the fleet's embedding service, LAN address,
+`/v1/embeddings` only — nothing written to Qdrant. One vector per passage (its text alone, no id), one query per
+unit and per arm, cosine similarity. Three arms, all declared up front: **B** (primary) instruction + decision
+over every passage; **A** the decision alone; **C** B's query over the last four passages only. B was sent twice:
+identical choice on **96/96**, so the instrument is deterministic.
+
+| Arm | exact on 96 | gold in top-2 | top-4 | top-8 | median gold rank |
+|---|:--:|:--:|:--:|:--:|:--:|
+| **B — instruction + decision, full thread** | **11** | 19 | 26 | 46 | 9.0 |
+| A — decision alone | 0 | 0 | 4 | 27 | 17.0 |
+| C — B's query, last four passages only | 28 | — | — | — | — |
+
+By decision, arm B: `relancer` 9/68, `pause` 1/21, `registre` 1/7; arm C: 23, 4, 1. By corpus, B / C: `bl`
+1 / 6, `c3` 2 / 4, `c4` 2 / 9, `c5` 6 / 9.
+
+**Read against the pre-registered bars.** B at 11 is below the "copy the last passage" floor (24, +1 sd = 28.2),
+which is the branch written in advance: **the mechanism is closed on this bench**. The "retriever then reader on
+its top four" branch is not reached either — B's top-4 holds the gold for 26 units, 64 were required. C at 28 is
+under the 48 bar and claims nothing; it is worth recording that, inside the position window, a model-free ranking
+scores the same as the best readers measured (FrogNano-4B 26 to 28, Mellum 23 to 29) and above the window's
+chance (15.75) — yet within one sd of the 24 floor. No tested method clearly beats "always the last one" in that
+window.
+
+**What this closes and what it leaves.** Every candidate for the evidence stage of S1 has now been measured and
+none holds: readers (7 to 31/96 depending on the window), this retriever (11 full thread, 28 windowed), and the
+assembly montages before them. It does **not** say the evidence is unfindable: the gold is in B's top-8 for 46/96
+and in the last four passages for 63/96 — two different content windows, neither carrying the majority. The
+difficulty is the choice, not access to the text. Named, never tested: a query carrying the *reasoning* of the
+decision rather than its label (it needs a producer that emits one, and the producer already fails S1's bar 1), a
+closed-field instruction, a larger reader (Swift has never been run on this bench).
+
+The reasoning-on full-thread passes of the third pre-registration were still running when this measurement was
+made; their result is reported separately.
+
+**Limits.** One bench, one way of querying, one embedding service. The instruction was fixed in advance and no
+query variant will be tried on this bench without a new mechanism. Service latency under the burst: 0.09 to
+1.68 s per thread (median 0.50 s), 69.6 s for the 4 031 passages plus 12.3 s for the queries; 1.5 min total.
+
+Records: the per-unit ranking file (it carries the issue ids) and the script stay outside the repository, in the
+same preservation folder as the bench, with `SHA256SUMS.txt` alongside. Instrument:
+`.tmp/s1/retrieval-baseline.py` (preserved).
+
 
