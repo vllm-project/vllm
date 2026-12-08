@@ -42,10 +42,11 @@ Audio encoders use the same manager and protocol:
 
 | Architecture | Models | Graph scope | Attention backends |
 | ------------ | ------ | ----------- | ------------------ |
+| `GlmAsrForConditionalGeneration` | `GLM-ASR` | Packed transformer layers, per-chunk 4:1 merge, and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3ASRForConditionalGeneration` | `Qwen3-ASR` | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | `Qwen3-Omni` (audio tower) | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 
-For these audio towers the conv frontend runs eagerly before each replay; token budgets count encoder output tokens, and the smallest budget is one attention window (104 tokens, 8 s of audio). Other attention backends keep the audio tower eager. `encoder_cudagraph_max_vision_items_per_batch` also caps the number of audio clips per graph.
+For these audio towers the conv frontend runs eagerly before each replay; token budgets count encoder output tokens (for `Qwen3-ASR` / `Qwen3-Omni`, the smallest budget is one attention window of 104 tokens / 8 s of audio; for `GLM-ASR`, the smallest default budget is 64 post-merge tokens / ~5.1 s of audio with pre-merge buffers sized for per-chunk `4:1` remainders). Other attention backends keep the audio tower eager. `encoder_cudagraph_max_vision_items_per_batch` also caps the number of audio clips per graph.
 
 Audio frontend optimizations also apply when encoder graphs are disabled.
 
