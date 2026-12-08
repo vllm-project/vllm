@@ -255,9 +255,6 @@ struct ShmHandle {
 }
 
 fn parse_handle(key: &str, item: &MmKwargsItem) -> Option<ShmHandle> {
-    if item.len() != 3 {
-        return None;
-    }
     let int = |name| match item.get(name)?.data.as_ref()? {
         MmKwargValue::Int(v) => Some(*v),
         _ => None,
@@ -563,7 +560,16 @@ mod tests {
             (item_with_tensor(8), ()),
             NonZeroUsize::new(2).unwrap(),
         );
-        let (hit_item, ()) = cache.get_cached("hash-a").expect("hit");
+        let (mut hit_item, ()) = cache.get_cached("hash-a").expect("hit");
+        // Address items carrying extra `keep_on_cpu` fields (`item.len() > 3`)
+        // must still parse and release cleanly.
+        hit_item.insert(
+            "image_grid_thw".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Int(1)),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+            },
+        );
         let mut forged = put_item.clone();
         if let Some(MmKwargValue::List(sig)) = forged.get_mut("signature").unwrap().data.as_mut() {
             sig[0] = MmKwargValue::Int(match sig[0] {
