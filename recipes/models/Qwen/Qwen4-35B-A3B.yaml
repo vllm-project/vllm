@@ -43,7 +43,7 @@ model:
     docker:
       note: "Use the dedicated Qwen4 image"
     pip:
-      note: "vLLM 0.36.0 isn't released yet, so use a nightly wheel. Nightly wheels are built for CUDA 13.2; GB200 and H200 also served this recipe on CUDA 13.0 and 13.1 drivers, while DGX Spark needs a CUDA 13.2 driver for the vision encoder (see Troubleshooting)."
+      note: "vLLM 0.36.0 isn't released yet, so use a nightly wheel."
   default_frontend: rust
   architecture: moe
   parameter_count: "35B"
@@ -221,12 +221,9 @@ troubleshooting:
   - title: "the provided PTX was compiled with an unsupported toolchain"
     when: { hardware: [dgx_spark_gb10] }
     body: |
-      The nightly wheel has no GB10 build of the vision encoder's FlashAttention
-      kernel, so the driver compiles it from PTX at load time. That PTX comes
-      from CUDA 13.2, which a CUDA 13.0 driver cannot compile. Upgrade to a
-      driver that supports CUDA 13.2 (R595 or later), or enable **Text only**
-      (`--language-model-only`): on driver 580.159, text-only serving with the
-      NVFP4 K/V cache, tool calling and MTP worked.
+      The vision encoder's FlashAttention kernel has no GB10 build, so the
+      driver JIT-compiles its CUDA 13.2 PTX, which needs an R595+ driver.
+      Upgrade the driver, or enable **Text only** (`--language-model-only`).
 
 guide: |
   ## Overview
@@ -277,10 +274,9 @@ guide: |
     startup; remove it for the best prefill speed.
   - **DGX Spark (GB10):** the NVFP4 K/V cache needs a nightly build, so the
     Docker command uses a pinned nightly image; the `qwen4` image predates
-    NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. With the
-    vision encoder on, a driver that supports CUDA 13.2 is required (see
-    Troubleshooting). GPU and CPU
-    share memory, so `--gpu-memory-utilization 0.75` leaves room for the host.
+    NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. The vision
+    encoder needs an R595+ driver (CUDA 13.2). GPU and CPU share memory, so
+    `--gpu-memory-utilization 0.75` leaves room for the host.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
     which quantizes them at load; its `--quantization-config` keeps attention
