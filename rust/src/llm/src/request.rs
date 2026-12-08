@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use uuid::Uuid;
@@ -14,7 +15,7 @@ use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use crate::error::{Error, Result};
 use crate::request_metrics::current_unix_timestamp_secs;
 
-/// Tokenized decoder-only generate request accepted by [`crate::Llm`].
+/// Tokenized decoder-only generate request accepted by [`crate::EngineCoreLlm`].
 ///
 /// This is the first-stage Rust subset of the inputs that eventually flow into
 /// Python `AsyncLLM.generate()`. The boundary is intentionally above
@@ -62,11 +63,31 @@ pub struct GenerateRequest {
     pub reasoning_ended: Option<bool>,
     /// Optional LoRA adapter request applied to this generation.
     pub lora_request: Option<LoraRequest>,
+    /// Stop strings that the text layer above matches on the decoded output.
+    ///
+    /// [`crate::EngineCoreLlm`] ignores them: the text layer aborts the request
+    /// on a match. A remote [`crate::Llm`] forwards them, so that the remote
+    /// server, which decodes with the same tokenizer, ends the request itself
+    /// on the same token instead of having the request cancelled.
+    pub stop_strings: Option<StopStrings>,
+}
+
+/// Nonempty stop strings, with the decode option their matching depends on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StopStrings {
+    /// The strings to stop at.
+    pub strings: Vec<String>,
+    /// Whether special tokens are left out of the decoded text that is matched.
+    /// `None` leaves it to the default: the model's generation config, else
+    /// `true`.
+    pub skip_special_tokens: Option<bool>,
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedGenerateRequest {
     pub engine_request: EngineCoreRequest,
+    /// The original prompt token IDs, also moved into the raw engine request.
+    pub prompt_token_ids: Arc<[u32]>,
 }
 
 impl GenerateRequest {
@@ -92,6 +113,8 @@ impl GenerateRequest {
             reasoning_parser_kwargs,
             reasoning_ended,
             lora_request,
+            // Matched by the text layer above, which aborts the request on a match.
+            stop_strings: _,
         } = self;
 
         let external_request_id = request_id;
@@ -102,9 +125,10 @@ impl GenerateRequest {
             external_request_id.clone()
         };
         Ok(PreparedGenerateRequest {
+            prompt_token_ids: prompt_token_ids.as_slice().into(),
             engine_request: EngineCoreRequest {
                 request_id: engine_request_id,
-                prompt_token_ids: Some(prompt_token_ids),
+                prompt_token_ids: Some(prompt_token_ids.into()),
                 mm_features,
                 sampling_params: Some(sampling_params),
                 pooling_params: None,
@@ -159,14 +183,6 @@ impl PreparedGenerateRequest {
             None
         }
     }
-
-    /// Return the original prompt token IDs copied into the raw engine request.
-    pub fn prompt_token_ids(&self) -> &[u32] {
-        self.engine_request
-            .prompt_token_ids
-            .as_ref()
-            .expect("prepared request must have prompt token ids")
-    }
 }
 
 #[cfg(test)]
@@ -177,6 +193,7 @@ mod tests {
     use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
     use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
     use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
+    use vllm_engine_core_client::test_utils::decode_prompt_token_ids;
 
     use super::GenerateRequest;
     use crate::error::Error;
@@ -217,6 +234,7 @@ mod tests {
             }),
             reasoning_ended: None,
             lora_request: None,
+            stop_strings: None,
         }
     }
 
@@ -224,13 +242,16 @@ mod tests {
     fn prepare_builds_engine_core_request() {
         let prepared = sample_request().prepare(true).unwrap();
 
-        assert_eq!(prepared.prompt_token_ids(), &[11, 22, 33]);
+        assert_eq!(&*prepared.prompt_token_ids, &[11, 22, 33]);
 
         let request = prepared.engine_request;
         assert_eq!(request.external_req_id.as_deref(), Some("req-1"));
         assert!(request.request_id.starts_with("req-1-"));
         assert_ne!(request.request_id, "req-1");
-        assert_eq!(request.prompt_token_ids.as_deref(), Some(&[11, 22, 33][..]));
+        assert_eq!(
+            decode_prompt_token_ids(&request).as_deref(),
+            Some(&[11, 22, 33][..])
+        );
         assert_eq!(request.arrival_time, 42.5);
         assert_eq!(request.cache_salt.as_deref(), Some("salt"));
         assert_eq!(request.data_parallel_rank, Some(2));

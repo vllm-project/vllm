@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def make_cos_sin_cache(max_pos, rotary_dim, base, device, dtype=torch.float32):
-    """The table ``RotaryEmbedding`` builds: cos||sin, fp32 for Muse-Spark."""
+    """The table `RotaryEmbedding` builds: cos||sin, fp32 for Muse-Spark."""
     inv_freq = 1.0 / (
         base
         ** (
@@ -453,7 +453,6 @@ def test_query_fusion_respects_attention_metadata(
     metadata = FlashInferMetadata(
         kv_cache_layout=None,
         num_actual_tokens=2,
-        slot_mapping=None,
         q_data_type_prefill=prefill_dtype,
         q_data_type_decode=decode_dtype,
         num_decodes=decode_tokens,
@@ -528,3 +527,89 @@ def test_attention_accepts_fused_fp8_query_without_requantizing(monkeypatch):
     monkeypatch.setattr(attention_module, "unified_attention_with_output", attend)
     result = layer(query, None, None, output_dtype=torch.bfloat16)
     torch.testing.assert_close(result, query.bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    current_platform.is_rocm() and current_platform.fp8_dtype() != torch.float8_e4m3fn,
+    reason="Fused E4M3FN Q output cannot be compared with ROCm FNUZ quantization",
+)
+@pytest.mark.parametrize("num_tokens", [1, 37, 3073])
+@pytest.mark.parametrize("use_rope", [True, False], ids=["rope", "nope"])
+def test_norm_weights_match_qk_norm_rope_then_cache(num_tokens, use_rope):
+    """With fp32 norm weights the fused op reproduces the path it replaces:
+    fused_qk_norm_rope, reshape_and_cache_flash and the attention layer's Q
+    quantization."""
+    torch.manual_seed(0)
+    head_dim, nq, nkv, block_size, eps, max_pos = 128, 8, 1, 16, 1e-6, 4096
+    qsz, kvsz = nq * head_dim, nkv * head_dim
+    qkv = torch.randn(num_tokens, qsz + 2 * kvsz, device="cuda", dtype=torch.bfloat16)
+    reference = qkv.clone()
+    q_weight = torch.rand(head_dim, device="cuda") + 0.5
+    k_weight = torch.rand(head_dim, device="cuda") + 0.5
+    cos_sin = make_cos_sin_cache(max_pos, head_dim, 1e6, "cuda") if use_rope else None
+    positions = torch.randint(
+        0, max_pos, (num_tokens,), dtype=torch.int64, device="cuda"
+    )
+    num_blocks = (num_tokens + block_size - 1) // block_size + 1
+    slots = torch.randperm(num_blocks * block_size, device="cuda")[:num_tokens]
+    slots[::3] = -1
+    k_scale = torch.tensor(0.37, device="cuda")
+    v_scale = torch.tensor(1.83, device="cuda")
+    q_scale = torch.tensor(0.05, device="cuda")
+    cache = torch.zeros(
+        num_blocks, nkv, block_size, 2 * head_dim, device="cuda", dtype=torch.uint8
+    )
+    q_fp8 = torch.empty(num_tokens, qsz, device="cuda", dtype=torch.float8_e4m3fn)
+
+    ops.fused_muse_spark_qknorm_rope_kv_insert(
+        qkv,
+        positions,
+        nq,
+        nkv,
+        head_dim,
+        eps,
+        cos_sin_cache=cos_sin,
+        rotary_dim=head_dim if use_rope else 0,
+        slot_mapping=slots,
+        kv_cache=cache,
+        block_size=block_size,
+        kv_cache_dtype="fp8",
+        k_scale=k_scale,
+        v_scale=v_scale,
+        q_fp8_out=q_fp8,
+        q_scale=q_scale,
+        q_weight=q_weight,
+        k_weight=k_weight,
+    )
+
+    ops.fused_qk_norm_rope(
+        reference,
+        nq,
+        nkv,
+        nkv,
+        head_dim,
+        eps,
+        q_weight,
+        k_weight,
+        cos_sin,
+        False,
+        positions if use_rope else None,
+    )
+    expected_q, _ = ops.scaled_fp8_quant(reference[:, :qsz], scale=q_scale)
+    expected_cache = torch.zeros_like(cache)
+    exp_k, exp_v = expected_cache.transpose(1, 2).split(head_dim, dim=-1)
+    ops.reshape_and_cache_flash(
+        reference[:, qsz : qsz + kvsz].view(num_tokens, nkv, head_dim),
+        reference[:, qsz + kvsz :].view(num_tokens, nkv, head_dim),
+        exp_k,
+        exp_v,
+        slots,
+        "fp8",
+        k_scale,
+        v_scale,
+    )
+
+    # The two kernels sum the norm's squares in different orders.
+    torch.testing.assert_close(qkv[:, qsz:], reference[:, qsz:])
+    assert_fp8_cache_close(q_fp8.view(torch.uint8), expected_q.view(torch.uint8))
+    assert_fp8_cache_close(cache, expected_cache)

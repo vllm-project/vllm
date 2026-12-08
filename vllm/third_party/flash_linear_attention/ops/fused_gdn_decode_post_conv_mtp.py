@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton port of the fused GDN MTP decode kernel (``fused_gdn_decode_post_conv_mtp``).
+"""Triton port of the fused GDN MTP decode kernel (`fused_gdn_decode_post_conv_mtp`).
 
 The CUDA kernel in csrc only builds for CUDA 13, so on ROCm every Qwen3.5 GDN layer's
 speculative-decode step runs the unfused path: ~8 small copy/cat/fill kernels around the
 recurrent kernel plus the gated RMSNorm. This does the post-conv work in two launches.
 The update kernel reads q/k/v and a/b in place from the projections and runs the gated
 delta-rule update over each request's tokens (same state reads and writes as
-``fused_sigmoid_gating_delta_rule_update``: start from the state of the last accepted token,
+`fused_sigmoid_gating_delta_rule_update`: start from the state of the last accepted token,
 store the state after every token, slot index <= 0 means no state). Like that kernel it tiles
 the value dimension, so a small batch still fills the GPU; every tile writes its outputs and
 their sum of squares. The epilogue then applies the gated RMSNorm, the only step that needs
@@ -150,9 +150,9 @@ def fused_gdn_decode_post_conv_mtp_triton(
     norm_eps: float,
     output_gate_activation: str,
 ) -> torch.Tensor:
-    """Same arguments and result as ``ops.fused_gdn_decode_post_conv_mtp``.
+    """Same arguments and result as `ops.fused_gdn_decode_post_conv_mtp`.
 
-    ``out`` and ``output_gate`` are [tokens, HV, V]; ``state`` is [slots, HV, V, K].
+    `out` and `output_gate` are [tokens, HV, V]; `state` is [slots, HV, V, K].
     """
     HV, V = out.shape[-2:]
     K = state.shape[-1]
@@ -178,10 +178,12 @@ def fused_gdn_decode_post_conv_mtp_triton(
     assert norm_weight.is_contiguous() and norm_weight.numel() == V
     assert output_gate_activation in ("silu", "sigmoid")
     # Tile V only while the GPU needs more programs: 32 rows per program while there are fewer
-    # (request, value head) pairs than CUs, 64 up to 4x the CUs, else one tile per value head
-    # (tuned on MI300X and MI350X).
+    # (request, value head) pairs than CUs, else 64 (tuned on MI300X and MI350X). Past 4x the
+    # CUs, 64 rows on 2 warps (MI355X, 64 requests x 32 value heads x 4 tokens: 65.7 us vs
+    # 69.4 us with one 128-row tile per value head on 4 warps).
     heads, num_cus = num_requests * HV, num_compute_units(out.device.index)
-    BV = 32 if heads < num_cus else 64 if heads <= 4 * num_cus else V
+    BV = 32 if heads < num_cus else 64
+    update_warps = 2 if heads > 4 * num_cus else 4
     sum_sq = torch.empty(
         (out.shape[0], HV, V // BV), dtype=torch.float32, device=out.device
     )
@@ -209,7 +211,7 @@ def fused_gdn_decode_post_conv_mtp_triton(
         K=K,
         V=V,
         BV=BV,
-        num_warps=4,
+        num_warps=update_warps,
     )
     _gdn_mtp_gated_rmsnorm_kernel[(num_requests, HV, state_indices.shape[1])](
         out,

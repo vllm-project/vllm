@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from weakref import WeakValueDictionary
 
@@ -189,7 +189,7 @@ class All2AllManagerBase:
         pass
 
     @contextmanager
-    def mask_remote_ranks(self) -> Iterator[None]:
+    def mask_remote_ranks(self) -> Generator[None]:
         yield
 
 
@@ -250,6 +250,11 @@ class DeviceCommunicatorBase:
         self.all2all_backend = all2all_backend
         self.all2all_manager: All2AllManagerBase | None = None
 
+    @property
+    def supports_sharded_sequential_sampling(self) -> bool:
+        """Whether TP can exchange vocab shards and gather sequential drafts."""
+        return False
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         dist.all_reduce(input_, group=self.device_group)
         return input_
@@ -264,7 +269,7 @@ class DeviceCommunicatorBase:
         """Release reclaimable communicator memory (default: no-op)."""
 
     def resume(self) -> None:
-        """Restore memory released by ``suspend`` (default: no-op)."""
+        """Restore memory released by `suspend` (default: no-op)."""
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
@@ -355,6 +360,33 @@ class DeviceCommunicatorBase:
         device: torch.device,
     ) -> torch.Tensor | None:
         return None
+
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        """All-to-all over dim 0, split evenly across ranks if sizes are None."""
+        if self.world_size == 1:
+            return input_
+        input_ = input_.contiguous()
+        if output_split_sizes is None:
+            output = torch.empty_like(input_)
+        else:
+            output = torch.empty(
+                (sum(output_split_sizes), *tuple(input_.shape[1:])),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+        torch.distributed.all_to_all_single(
+            output,
+            input_,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=self.device_group,
+        )
+        return output
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
