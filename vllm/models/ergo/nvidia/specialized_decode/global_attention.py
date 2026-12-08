@@ -117,11 +117,10 @@ GROUPS = SOFT // 4
 RH = ROWS // GROUPS  # 18 rows per softmax warp
 # Named barriers: 0 the CTA, 1 .. GROUPS a row group of softmax warps, then
 BAR_SOFT = 1 + GROUPS  # all softmax warps
-BAR_TMEM = 2 + GROUPS  # tensor memory allocated: QK warp arrives; PV, softmax wait
+BAR_TMEM = 2 + GROUPS  # tensor memory allocated: MMA warp arrives, softmax waits
 PRODUCER = SOFT
-MMA_WARP = SOFT + 1  # QK issuer, owns the tensor memory
-PV_WARP = SOFT + 2  # PV issuer
-WARPS = SOFT + 3
+MMA_WARP = SOFT + 1  # QK and PV issuer, owns the tensor memory
+WARPS = SOFT + 2
 THREADS = 32 * WARPS
 NEG_BIG = -1e30
 NEG_INF = float("-inf")
@@ -356,10 +355,13 @@ class ErgoGlobalAttnKernel:
                 cute.arch.mbarrier_init(b_odone, 1)
                 cute.arch.mbarrier_init(b_recv, 1)
                 cute.arch.mbarrier_init_fence()
+                # Armed now: the 8 peers' partials complete it in the merge tail.
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     b_recv, CLUSTER * QT * SLOT_BYTES
                 )
         cute.arch.barrier()
+        # Pairs with the cluster_wait before the merge tail's copies: a peer
+        # copies into this CTA only once its b_recv is initialized and armed.
         cute.arch.cluster_arrive_relaxed()
 
         seq_len = load_global_nc_s32_or(seq_len_ptr, Int32(1), Int32(0))
@@ -371,6 +373,7 @@ class ErgoGlobalAttnKernel:
         new_from = seq_len - QT
 
         if warp == Int32(PRODUCER):
+            # Ring row of each of this CTA's tiles, from the block table.
             tiles_per_page = self.page // TILE
             for base in range(0, count, 32):
                 idx = base + lane
@@ -388,6 +391,8 @@ class ErgoGlobalAttnKernel:
                 if i >= STAGES:
                     cute.arch.mbarrier_wait(b_empty + s, ((i // STAGES) - 1) & 1)
                 tile = t_begin + i
+                # Tiles before the QT new tokens hold KV no running kernel
+                # writes: load them before the PDL wait, the rest after it.
                 if (tile + 1) * TILE > new_from:
                     cute.arch.griddepcontrol_wait()
                 row = Int32(s_bt[i])
@@ -399,43 +404,24 @@ class ErgoGlobalAttnKernel:
                     tma_load_2d(dst, tm_ptr, Int32(0), row, bar_addr)
                     tma_load_2d(dst + TILE * 128, tm_ptr, Int32(D), row, bar_addr)
         elif warp == Int32(MMA_WARP):
-            # QK: S(i) = K(i) Q^T into the S double buffer.
+            # S(i) = K(i) Q^T into the S double buffer, O += V(i)^T P(i)^T.
+            # Order: QK(0), QK(1), then per tile PV(i), QK(i + 2). Softmax frees
+            # S(i) before it publishes P(i), so QK(i + 2) never waits behind PV.
+            # Tensor memory is allocated after the PDL wait: a CTA launched
+            # early must not hold columns an earlier kernel may still need.
             cute.arch.griddepcontrol_wait()
             tcgen05.alloc(s_taddr.iterator)
             cute.arch.relinquish_tmem_alloc_permit()
             tcgen05.fence_before_thread_sync()
             cute.arch.barrier_arrive(
-                barrier_id=BAR_TMEM, number_of_threads=32 * (SOFT + 2)
+                barrier_id=BAR_TMEM, number_of_threads=32 * (SOFT + 1)
             )
             tbase = s_taddr[0]
             q_desc = Int64(DESC_KMAJ) | Int64(((smem + S_Q) >> 4) & 0x3FFF)
             cute.arch.mbarrier_wait(b_qfull, 0)
             tcgen05.fence_after_thread_sync()
-            for i in range(count):
-                s = i % STAGES
-                b = i % 2
-                if i >= 2:
-                    cute.arch.mbarrier_wait(b_sempty + b, ((i - 2) // 2) & 1)
-                cute.arch.mbarrier_wait(b_full + s, (i // STAGES) & 1)
-                tcgen05.fence_after_thread_sync()
-                k_desc = Int64(DESC_KMAJ) | Int64(
-                    ((ring + s * STAGE_BYTES) >> 4) & 0x3FFF
-                )
-                with cute.arch.elect_one():
-                    for k in cutlass.range_constexpr(4):
-                        umma(
-                            tbase + T_S + b * NCOL,
-                            k_desc + 2 * k,
-                            q_desc + 2 * k,
-                            IDESC_QK,
-                            Int32(k > 0),
-                        )
-                tcgen05.commit(b_sfull + b)
-        elif warp == Int32(PV_WARP):
-            # PV: O += V(i)^T P(i)^T, freeing the ring stage and the P buffer.
-            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=32 * (SOFT + 2))
-            tcgen05.fence_after_thread_sync()
-            tbase = s_taddr[0]
+            for i in range(cutlass.min(count, 2)):
+                self.issue_qk(ring, tbase, q_desc, i, b_full, b_sfull)
             for i in range(count):
                 s = i % STAGES
                 b = i % PBUF
@@ -459,13 +445,18 @@ class ErgoGlobalAttnKernel:
                         )
                 tcgen05.commit(b_empty + s)
                 tcgen05.commit(b_pempty + b)
+                if i + 2 < count:
+                    # S buffer i % 2 is free once softmax(i) has read S(i).
+                    cute.arch.mbarrier_wait(b_sempty + i % 2, (i // 2) & 1)
+                    self.issue_qk(ring, tbase, q_desc, i + 2, b_full, b_sfull)
             tcgen05.commit(b_odone)
         else:
+            # Softmax warps: q is written by the front, so after the PDL wait.
             cute.arch.griddepcontrol_wait()
             c = self.prep_q(smem, q, tid, warp, lane, scale_log2)
             cute.arch.fence_view_async_shared()
             cute.arch.mbarrier_arrive(b_qfull)
-            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=32 * (SOFT + 2))
+            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=32 * (SOFT + 1))
             tcgen05.fence_after_thread_sync()
             self.softmax(
                 smem,
@@ -479,7 +470,11 @@ class ErgoGlobalAttnKernel:
                 (b_sfull, b_sempty, b_pfull, b_pempty, b_odone),
             )
 
+        # Dependents (wo) launch now: their prologue overlaps the merge tail.
+        # Triggering after the output was written measured slower.
         cute.arch.griddepcontrol_launch_dependents()
+        # The softmax warps' partials (staged in the ring) are complete, and
+        # the last tensor memory read is done before the dealloc.
         cute.arch.fence_view_async_shared()
         tcgen05.fence_before_thread_sync()
         cute.arch.barrier()
@@ -491,19 +486,22 @@ class ErgoGlobalAttnKernel:
         # Each CTA's partial for head h goes to CTA h of the cluster, which
         # merges the 8 into the workspace; the last cluster to finish a head
         # merges the ncl cluster partials into the output.
-        stage_a = ring
-        cute.arch.cluster_wait()
-        if tid == Int32(0):
-            for h in cutlass.range_constexpr(HEADS):
-                bulk_copy_to_peer(
-                    map_shared_address_to_peer(
-                        smem + S_RECV + rank * (QT * SLOT_BYTES), Int32(h)
-                    ),
-                    stage_a + h * (QT * SLOT_BYTES),
-                    Int32(QT * SLOT_BYTES),
-                    map_shared_address_to_peer(recv_bar, Int32(h)),
-                )
-        cute.arch.mbarrier_wait(b_recv, 0)
+        stage_a = ring  # softmax staged this CTA's partial by head here
+        cute.arch.cluster_wait()  # every peer's b_recv is armed (setup arrive)
+        if warp == Int32(0):
+            with cute.arch.elect_one():
+                for h in cutlass.range_constexpr(HEADS):
+                    bulk_copy_to_peer(
+                        map_shared_address_to_peer(
+                            smem + S_RECV + rank * (QT * SLOT_BYTES), Int32(h)
+                        ),
+                        stage_a + h * (QT * SLOT_BYTES),
+                        Int32(QT * SLOT_BYTES),
+                        map_shared_address_to_peer(recv_bar, Int32(h)),
+                    )
+        cute.arch.mbarrier_wait(b_recv, 0)  # all 8 partials of head `rank` in
+        # Our partials reached every peer, so our outgoing copies are done
+        # reading stage_a: pairs with the final cluster_wait before exit.
         cute.arch.cluster_arrive_relaxed()
         part = workspace + 64 + (Int64(rank) * self.ncl + Int64(cl)) * (QT * SLOT_BYTES)
         for item in cutlass.range(tid, QT * 16, THREADS, unroll=1):
@@ -529,6 +527,9 @@ class ErgoGlobalAttnKernel:
                 mx + cute.math.log2(sw, fastmath=True),
                 Int32(d8 == Int32(0)),
             )
+        # Count this cluster's head-`rank` partial in; the cluster that
+        # arrives last merges all ncl of them (acq_rel: it sees their stores)
+        # and resets the counter for the next call.
         cute.arch.barrier()
         counter = workspace + Int64(4 * rank)
         if tid == Int32(0):
@@ -588,6 +589,24 @@ class ErgoGlobalAttnKernel:
             if tid == Int32(0):
                 atomic_exch_zero_u32_address(counter)
         cute.arch.cluster_wait()  # no CTA exits while a peer's copy reads it
+
+    @cute.jit
+    def issue_qk(self, ring, tbase, q_desc, i, b_full, b_sfull) -> None:
+        s = i % STAGES
+        b = i % 2
+        cute.arch.mbarrier_wait(b_full + s, (i // STAGES) & 1)
+        tcgen05.fence_after_thread_sync()
+        k_desc = Int64(DESC_KMAJ) | Int64(((ring + s * STAGE_BYTES) >> 4) & 0x3FFF)
+        with cute.arch.elect_one():
+            for k in cutlass.range_constexpr(4):
+                umma(
+                    tbase + T_S + b * NCOL,
+                    k_desc + 2 * k,
+                    q_desc + 2 * k,
+                    IDESC_QK,
+                    Int32(k > 0),
+                )
+        tcgen05.commit(b_sfull + b)
 
     # --- softmax warps ----------------------------------------------------------
 
@@ -725,6 +744,10 @@ class ErgoGlobalAttnKernel:
             worst = Float32(NEG_INF)
             for jp in cutlass.range_constexpr(RH // 2):
                 worst = cute.arch.fmax(cute.arch.fmax(worst, s[2 * jp]), s[2 * jp + 1])
+            # Lazy rescale: s is relative to the running max m, so P <= 2^s.
+            # Keep m while every row's new scores stay within 2^RESCALE (P
+            # still fits E4M3); otherwise all 4 warps of the row group move m
+            # together (vote through smem, parity-double-buffered by tile).
             need = Int32(worst > Float32(RESCALE))
             if i == 0:
                 need = Int32(1)

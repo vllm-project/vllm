@@ -218,6 +218,8 @@ class ErgoSwaKernel:
         if tid == Int32(0):
             cute.arch.mbarrier_init(mbar_ptr, 1)
             cute.arch.mbarrier_init_fence()
+        # Pairs with the cluster wait before the pushes: a peer pushes into
+        # this CTA only once its mbarrier is initialized.
         cluster_arrive_relaxed_aligned()
 
         # Static step metadata — safe before griddepcontrol.wait()
@@ -233,10 +235,14 @@ class ErgoSwaKernel:
         pg = first_page + gw
         has_page = gw < num_pages
 
+        # Ranks with at least one page (WARPS sub-pages per rank).
         n_active = cutlass.min(
             Int32(self.cluster),
             Int32(Uint32(num_pages + WARPS - 1) // Uint32(WARPS)),
         )
+        # Each active rank pushes rows_per_rank rows here. A peer's bytes may
+        # land before this expect_tx; the phase still cannot complete before
+        # this (its only) arrive.
         if tid == Int32(0):
             cute.arch.mbarrier_arrive_and_expect_tx(
                 mbar_ptr, n_active * (self.rows_per_rank * self.push_bytes)
@@ -262,6 +268,7 @@ class ErgoSwaKernel:
             )
 
         cute.arch.griddepcontrol_wait()
+        # wo may launch now; it waits (PDL) before reading our output.
         cute.arch.griddepcontrol_launch_dependents()
 
         # Load tail page(s) written by qkv_front (zero V beyond seq_len)
@@ -482,7 +489,7 @@ class ErgoSwaKernel:
                     Int32(i8 == 0),
                     clobber_memory=True,
                 )
-        else:
+        else:  # no pages for this rank: it only receives and merges
             cluster_wait_aligned()
 
         # Parallel row merge: warps 0..1 each merge one row owned by this rank
