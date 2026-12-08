@@ -179,6 +179,7 @@ other than its path live there:
 | `carry_top_k` | `8` | Width of the verifier distribution that seeds each carry row. `0` drafts from mask tokens only. |
 | `carry_last_verify_row` | `true` | Whether the carry also seeds the draft row that the last verify row predicts. Some training recipes leave that row a mask token; their adapters set `false`. |
 | `skip_layers` | `[]` | Decoder blocks that the draft pass leaves out, for an adapter trained without them (`model.layers.<index>`). |
+| `adapter_format` | `model` | `model`: the adapter's factors in the model dtype. `nvfp4`: in NVFP4, multiplied by Marlin's weight-only GEMM, for ranks that are multiples of 16; about a quarter of the bytes, for GPUs where the draft pass is bound by memory bandwidth (DGX Spark). The drafts can change. |
 | `moe_routing` | `per_token` | `per_token`: MoE layers route each draft row as the target routes a token. `shared`: shared routing. |
 | `moe_top_k` | the target's | `shared`: the experts of a block's set, at most the target's experts per token. |
 | `moe_shared_row_weights` | first draft rows weigh most | `shared`: the weight of each block row in the block's expert score, the pending token's row first. |

@@ -69,7 +69,9 @@ class NemotronHSoloSpecDraft:
                 reserved=settings.moe_shared_reserved,
                 weight_power=settings.moe_shared_weight_power,
             )
-        draft_model = NemotronHDraftModel(target, lora, kept, routing)
+        draft_model = NemotronHDraftModel(
+            target, lora, kept, routing, settings.adapter_format == "nvfp4"
+        )
         self.model: nn.Module = draft_model
         replay = vllm_config.cache_config.use_replayssm and bool(self.draft_mixers)
         logger.info(

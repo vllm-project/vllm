@@ -21,6 +21,14 @@ import torch.nn.functional as F
 
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.peft_helper import PEFTHelper
+from vllm.model_executor.layers.quantization.online.nvfp4 import _quantize_nvfp4
+from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    marlin_make_workspace_new,
+)
+from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+    apply_fp4_marlin_linear,
+    prepare_fp4_layer_for_marlin,
+)
 
 
 class LoRAFactors(NamedTuple):
@@ -134,20 +142,38 @@ class LoRALinear(nn.Module):
     product, plus (x Aᵀ) Bᵀ of each adapter module in the output columns that
     the module updates. The layer computes its product with its own weight and
     kernel, in its own format; the update reads the same plain input. The A of
-    all modules are stacked, so x Aᵀ is one product."""
+    all modules are stacked, so x Aᵀ is one product. With `nvfp4`, the factors
+    are `NVFP4Factor`s and no copy in the model dtype stays."""
 
-    def __init__(self, linear: nn.Module, factors: list[LoRAFactors]) -> None:
+    def __init__(
+        self, linear: nn.Module, factors: list[LoRAFactors], nvfp4: bool = False
+    ) -> None:
         super().__init__()
         self.linear = linear
         device = next(linear.parameters()).device
-        lora_a = torch.cat([f.lora_a for f in factors]) if factors else None
-        self.register_buffer(
-            "lora_a", None if lora_a is None else lora_a.to(device), persistent=False
-        )
-        for i, factor in enumerate(factors):
-            self.register_buffer(
-                f"lora_b_{i}", factor.lora_b.to(device), persistent=False
+        self.nvfp4 = nvfp4 and bool(factors)
+        lora_a, factors_b = None, []
+        if self.nvfp4:
+            # The stacked A has one global scale: each module's A is scaled up
+            # by a power of 2 towards the largest A, and its B's global scale
+            # by the inverse, so B A is kept and no value outgrows the largest.
+            dtype = factors[0].lora_a.dtype
+            peaks = torch.stack([f.lora_a.abs().amax().float() for f in factors])
+            ups = (peaks.amax() / peaks.clamp(min=1e-30)).log2().floor().exp2()
+            self.lora_a_nvfp4 = NVFP4Factor(
+                torch.cat([f.lora_a.to(device) * up for f, up in zip(factors, ups)]),
+                dtype,
             )
+            self.lora_b_nvfp4 = nn.ModuleList(
+                NVFP4Factor(f.lora_b.to(device), dtype, 1 / up)
+                for f, up in zip(factors, ups.tolist())
+            )
+        elif factors:
+            lora_a = torch.cat([f.lora_a for f in factors]).to(device)
+            factors_b = [f.lora_b for f in factors]
+        self.register_buffer("lora_a", lora_a, persistent=False)
+        for i, lora_b in enumerate(factors_b):
+            self.register_buffer(f"lora_b_{i}", lora_b.to(device), persistent=False)
         ranks = [0, *accumulate(f.lora_a.shape[0] for f in factors)]
         # (first and last column of x Aᵀ, first output column) of each module.
         self.parts = tuple(
@@ -158,6 +184,13 @@ class LoRALinear(nn.Module):
         """The layer's output with the adapter's update added in place, and the
         layer's output bias, as vLLM's linear layers return them."""
         output, bias = self.linear(x)
+        if self.nvfp4:
+            projected = self.lora_a_nvfp4(x)
+            for (start, end, offset), lora_b in zip(self.parts, self.lora_b_nvfp4):
+                output[:, offset : offset + lora_b.size_n] += lora_b(
+                    projected[:, start:end]
+                )
+            return output, bias
         if self.lora_a is None:
             return output, bias
         projected = F.linear(x, self.lora_a)
@@ -169,24 +202,70 @@ class LoRALinear(nn.Module):
         return output, bias
 
 
+class NVFP4Factor(nn.Module):
+    """A factor of the adapter (outputs x inputs, inputs a multiple of 16) in
+    NVFP4, for inputs in `dtype`: E2M1 codes, an E4M3 scale for each 16 inputs
+    and an FP32 scale for the factor, times `scale`. Marlin's weight-only GEMM
+    multiplies it with the plain input."""
+
+    def __init__(
+        self, weight: torch.Tensor, dtype: torch.dtype, scale: float = 1.0
+    ) -> None:
+        super().__init__()
+        self.size_n, self.size_k = weight.shape
+        if self.size_k % 16:
+            raise ValueError(
+                "SoloSpec's adapter_format nvfp4 needs factors with a multiple of "
+                f"16 inputs (the adapter rank too), not {self.size_k}."
+            )
+        # The attributes that `prepare_fp4_layer_for_marlin` reads.
+        self.output_size_per_partition = self.size_n
+        self.input_size_per_partition = self.size_k
+        self.params_dtype = dtype
+        codes, scales, global_scale = _quantize_nvfp4(weight, weight.abs().amax())
+        self.weight = nn.Parameter(codes, requires_grad=False)
+        self.weight_scale = nn.Parameter(scales, requires_grad=False)
+        self.weight_global_scale = nn.Parameter(
+            global_scale * scale, requires_grad=False
+        )
+        prepare_fp4_layer_for_marlin(self)
+        self.register_buffer(
+            "workspace", marlin_make_workspace_new(weight.device), persistent=False
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return apply_fp4_marlin_linear(
+            x,
+            self.weight,
+            self.weight_scale,
+            self.weight_global_scale,
+            self.workspace,
+            self.size_n,
+            self.size_k,
+        )
+
+
 def with_lora(
-    module: nn.Module, name: str, factors: dict[str, list[LoRAFactors]]
+    module: nn.Module,
+    name: str,
+    factors: dict[str, list[LoRAFactors]],
+    nvfp4: bool = False,
 ) -> nn.Module:
     """`module`, named `name` in the model, with the adapter's update on its
-    adapted linear layers (`factors`, as in `SoloSpecLoRA`). A module without
-    adapted layers comes back as it is. Otherwise the result is a shallow copy
-    of the module, with its own forward and the module's parameters, buffers
-    and attributes, whose submodules are treated the same way. The module
-    stays unchanged."""
+    adapted linear layers (`factors`, as in `SoloSpecLoRA`; in NVFP4 with
+    `nvfp4`). A module without adapted layers comes back as it is. Otherwise
+    the result is a shallow copy of the module, with its own forward and the
+    module's parameters, buffers and attributes, whose submodules are treated
+    the same way. The module stays unchanged."""
     if name in factors:
-        return LoRALinear(module, factors[name])
+        return LoRALinear(module, factors[name], nvfp4)
     if not any(key.startswith(f"{name}.") for key in factors):
         return module
     adapted = copy.copy(module)
     adapted._modules = {
         child_name: None
         if child is None
-        else with_lora(child, f"{name}.{child_name}", factors)
+        else with_lora(child, f"{name}.{child_name}", factors, nvfp4)
         for child_name, child in module._modules.items()
     }
     return adapted

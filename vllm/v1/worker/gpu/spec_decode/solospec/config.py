@@ -54,6 +54,12 @@ class SoloSpecSettings(BaseModel):
     """Decoder blocks that the draft pass leaves out, by module name in the
     language model (`model.layers.<index>`), for an adapter trained without
     them."""
+    adapter_format: Literal["model", "nvfp4"] = "model"
+    """The format of the adapter's factors in the draft pass: the model's
+    dtype (`model`), or NVFP4 for Marlin's weight-only GEMM (`nvfp4`, for
+    ranks that are multiples of 16). NVFP4 factors take about a quarter of
+    the bytes, which pays off where the draft pass is bound by memory
+    bandwidth. The drafts can change."""
     moe_routing: Literal["per_token", "shared"] = "per_token"
     """How the draft pass routes MoE layers: each row as the target routes a
     token (`per_token`), or one set of experts for each draft block
@@ -208,13 +214,13 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """What sets the draft model: the adapter's skipped layers and MoE
-        routing, the names and shapes of its LoRA factors, which give the
-        adapted layers and their ranks, the scale settings of its PEFT config
-        (the adapter path is in the speculator options), and whether CuTe DSL
-        is installed: with it, the draft model's graph can call a fused kernel
-        in place of a layer's own (the compiler's factors have the GPU). Reads
-        the tensor file's header only."""
+        """What sets the draft model: the adapter's skipped layers, factor
+        format and MoE routing, the names and shapes of its LoRA factors,
+        which give the adapted layers and their ranks, the scale settings of
+        its PEFT config (the adapter path is in the speculator options), and
+        whether CuTe DSL is installed: with it, the draft model's graph can
+        call a fused kernel in place of a layer's own (the compiler's factors
+        have the GPU). Reads the tensor file's header only."""
         # Imported here, as in adapter_dir: every process imports this module.
         import safetensors
 
@@ -228,6 +234,7 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
             factors = [(name, f.get_slice(name).get_shape()) for name in names]
         return [
             self.settings.skip_layers,
+            self.settings.adapter_format,
             self.settings.moe_routing,
             scale,
             factors,

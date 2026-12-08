@@ -4,6 +4,7 @@
 an adapted layer computes what the layer with merged weights computes."""
 
 import json
+import math
 
 import pytest
 import safetensors.torch
@@ -15,6 +16,7 @@ from vllm import SamplingParams
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
+from vllm.model_executor.layers.quantization.online.nvfp4 import _quantize_nvfp4
 from vllm.models.nemotron_h.common.model import NemotronHForCausalLM
 from vllm.models.nemotron_h.common.solospec_draft import (
     NemotronHDraftModel,
@@ -350,6 +352,83 @@ def test_adapted_fp8_layer_keeps_its_own_product(vllm_config):
     torch.testing.assert_close(
         adapted.float() - own.float(), update, rtol=1.6e-2, atol=3e-2
     )
+
+
+# The magnitudes of the E2M1 (FP4) codes 0 to 7.
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _nvfp4_values(weight: torch.Tensor) -> torch.Tensor:
+    """The values that NVFP4 stores for `weight` (outputs x inputs): each is
+    the nearest code times its stored group scale."""
+    codes, scales, global_scale = _quantize_nvfp4(weight, weight.abs().amax())
+    n = codes.shape[0]
+    pairs = torch.stack([codes & 15, codes >> 4], dim=-1).view(n, -1).long()
+    grid = torch.tensor(_E2M1, device=codes.device)
+    values = grid[pairs & 7] * (1 - 2 * (pairs >> 3)).float()
+    group_scales = (scales.float() * global_scale)[..., None]
+    groups = weight.float().view(n, -1, 16)
+    # Nearest code: no other value of the group's grid is closer.
+    nearest = (groups[..., None].abs() - grid * group_scales[..., None]).abs()
+    error = (values.view(n, -1, 16) * group_scales - groups).abs()
+    assert (error <= nearest.amin(-1) * (1 + 1e-6) + 1e-30).all()
+    return (values.view(n, -1, 16) * group_scales).view(n, -1)
+
+
+@torch.inference_mode()
+def test_nvfp4_factors_add_the_update_of_their_codes(vllm_config):
+    """With `nvfp4`, the factors take about a quarter of their BF16 bytes and
+    the update is the sum of (x Âᵀ) B̂ᵀ over the modules, with Â and B̂ the
+    NVFP4 values of each module's A and B, A scaled up by a power of 2 towards
+    the largest A so that the stacked A shares one global scale, and B scaled
+    down by the same power: the codes' layout is the one Marlin reads, and a
+    module with small A values keeps its update."""
+    torch.manual_seed(0)
+    config = vllm_config.model_config.hf_config
+    inner, hidden = config.mamba_num_heads * config.mamba_head_dim, config.hidden_size
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        layer = RowParallelLinear(inner, hidden, bias=False)
+        layer.weight.data.copy_(0.02 * torch.randn(layer.weight.shape))
+    half = hidden // 2
+    # Two modules on the two halves of the output; the second has an A 2^-20
+    # times smaller and a B 2^20 times larger.
+    factors = [
+        LoRAFactors(
+            (0.02 * torch.randn(RANK, inner, device="cuda") * a_scale).bfloat16(),
+            (0.04 * torch.randn(half, RANK, device="cuda") / a_scale).bfloat16(),
+            i * half,
+        )
+        for i, a_scale in enumerate((1.0, 2.0**-20))
+    ]
+
+    adapted_layer = LoRALinear(layer, factors, nvfp4=True)
+    adapter_bytes = sum(
+        t.nbytes
+        for name, t in [
+            *adapted_layer.named_parameters(),
+            *adapted_layer.named_buffers(),
+        ]
+        if not name.startswith("linear.")
+    )
+    bf16_bytes = sum(f.lora_a.nbytes + f.lora_b.nbytes for f in factors)
+    assert adapter_bytes < 0.3 * bf16_bytes
+
+    x = torch.randn(12, inner, device="cuda").bfloat16()
+    expected = layer(x)[0].float()
+    peaks = [f.lora_a.abs().amax().item() for f in factors]
+    ups = [2.0 ** math.floor(math.log2(max(peaks) / p)) for p in peaks]
+    assert ups[0] == 1 and ups[1] >= 2.0**19
+    stacked_a = torch.cat([f.lora_a * up for f, up in zip(factors, ups)])
+    for f, up, a in zip(factors, ups, _nvfp4_values(stacked_a).split(RANK)):
+        b = _nvfp4_values(f.lora_b) / up
+        update = (x.float() @ a.T).bfloat16().float() @ b.T
+        expected[:, f.offset : f.offset + half] += update
+    # BF16 rounds the layer's output and the two products; wrong code, scale
+    # or column layouts move outputs by the size of the update, which is as
+    # large as the layer's own output here.
+    atol = 2**-6 * expected.abs().max().item()
+    adapted, _ = adapted_layer(x)
+    torch.testing.assert_close(adapted.float(), expected, rtol=0, atol=atol)
 
 
 @pytest.mark.skipif(

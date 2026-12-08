@@ -136,8 +136,8 @@ class NemotronHDraftModel(nn.Module):
     runs the target layer's own forward; a layer with adapted linear layers is
     a copy of it (`with_lora`). A Mamba layer with a fused kernel and, with
     shared routing (`routing`), a MoE layer run a draft mixer in a copy of the
-    layer. The adapter's factors are non-persistent buffers of this module;
-    the target's modules stay unchanged."""
+    layer. The adapter's factors are non-persistent buffers of this module, or
+    with `nvfp4` NVFP4 parameters; the target's modules stay unchanged."""
 
     def __init__(
         self,
@@ -145,6 +145,7 @@ class NemotronHDraftModel(nn.Module):
         lora: SoloSpecLoRA,
         kept_layers: list[int],
         routing: "SharedRouting | None" = None,
+        nvfp4: bool = False,
     ) -> None:
         super().__init__()
         model = language_model.model
@@ -154,7 +155,7 @@ class NemotronHDraftModel(nn.Module):
         layers = []
         for i in kept_layers:
             target_mixer = model.layers[i].mixer
-            layer = with_lora(model.layers[i], f"model.layers.{i}", lora.factors)
+            layer = with_lora(model.layers[i], f"model.layers.{i}", lora.factors, nvfp4)
             if pattern[i] == "M":
                 fused_core = _fused_mamba_core(target_mixer, vllm_config)
                 if fused_core is not None:
@@ -167,6 +168,7 @@ class NemotronHDraftModel(nn.Module):
             layers.append(layer)
         self.layers = nn.ModuleList(layers)
         self.norm_f = model.norm_f
+        self.nvfp4 = nvfp4
 
     def describe(self) -> str:
         """What the draft pass runs, for the log."""
@@ -180,7 +182,8 @@ class NemotronHDraftModel(nn.Module):
         fused_moe = sum(mixer.fused for mixer in moe)
         return (
             f"{len(self.layers)} decoder layers; {routing}; fused Mamba kernel "
-            f"in {fused_mamba} layers, fused MoE kernel in {fused_moe} layers"
+            f"in {fused_mamba} layers, fused MoE kernel in {fused_moe} layers; "
+            f"adapter factors in {'NVFP4' if self.nvfp4 else 'the model dtype'}"
         )
 
     def forward(
