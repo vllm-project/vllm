@@ -1568,12 +1568,7 @@ def get_rocm_device_requirements() -> list[str]:
 
 ext_modules = []
 
-if sys.platform.startswith("linux") and platform.machine().lower() in (
-    "x86_64",
-    "amd64",
-    "aarch64",
-    "arm64",
-):
+if sys.platform.startswith("linux") and platform.machine() in ("x86_64", "aarch64"):
     ext_modules.append(CMakeExtension(name="vllm._shm_wait"))
 
 if _is_cuda() or _is_hip():
@@ -1630,8 +1625,6 @@ if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
 
 if _is_cpu():
-    import platform
-
     if platform.machine() in ("x86_64", "AMD64"):
         ext_modules.append(CMakeExtension(name="vllm._C"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX512"))
