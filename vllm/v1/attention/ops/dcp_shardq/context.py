@@ -268,7 +268,7 @@ class DcpShardQContext:
     ) -> torch.Tensor:
         """Push this rank's KV shard of one layer into every rank's workspace
         and return the workspace's indexer view once every shard landed.
-        `mla_new_tokens` is for a layer reading another layer's MLA cache,
+        `mla_new_tokens` is for a layer that does not write its MLA cache,
         which holds the new tokens' entries in place of the layer's writes."""
         index_view = self.index_view(index_cache)
         self._exchange(
@@ -443,12 +443,12 @@ def make_dcp_shardq_planner(
     vllm_config = mla_layers[0]._vllm_config
     world = get_dcp_group().world_size
     # A layer pushes with its indexer or without one (reusing another layer's
-    # top-k), and the new tokens' MLA entries when it reads another layer's cache.
+    # top-k), and the new tokens' MLA entries when it does not write its KV cache.
     for has_indexer, mla_new_tokens in sorted(
         {
             (
                 layer.shardq_index_entry_bytes > 0,
-                layer.kv_sharing_target_layer_name is not None,
+                not layer.writes_kv_cache,
             )
             for layer in mla_layers
             if layer.use_shardq
