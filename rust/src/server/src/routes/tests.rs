@@ -6468,6 +6468,52 @@ async fn render_refuses_media_host_off_allowed_domains() {
         .assert_eq(result["error"]["message"].as_str().unwrap());
 }
 
+/// A loopback media host is fetched only when `--allowed-media-domains`
+/// lists it: without a list only public addresses are fetched.
+#[tokio::test]
+async fn render_fetches_loopback_media_host_only_when_listed() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                png.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&png).await;
+        }
+    });
+    let render = async |app: &mut axum::Router, url: &str| {
+        post_json(
+            app,
+            "/v1/chat/completions/render",
+            render_image_request(url),
+        )
+        .await
+    };
+
+    let (status, result) = render(&mut multimodal_render_app(), &url).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+        ..Default::default()
+    });
+    let (status, inline) = render(&mut app, TINY_PNG_DATA_URI).await;
+    assert_eq!(status, StatusCode::OK, "{inline}");
+    let (status, fetched) = render(&mut app, &url).await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["features"], inline["features"]);
+}
+
 /// `file:` URLs are read only under `--allowed-local-media-path`: a file under
 /// it renders as the same image sent inline, and one outside it is refused
 /// with Python's 400.

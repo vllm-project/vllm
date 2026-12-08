@@ -66,8 +66,8 @@ pub type MmProcessorCache = MmProcessorShmCache<(MmKwargsItem, Arc<PromptReplace
 /// Which media sources a request may name besides inline data.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MediaAccess {
-    /// Hosts media URLs may name, every redirect hop included; `None` is any
-    /// host.
+    /// Hosts media URLs may name, every redirect hop included, private or
+    /// loopback ones too; `None` is any public host.
     pub allowed_domains: Option<Vec<String>>,
     /// Directory whose files `file:` URLs may name; `None` refuses every
     /// `file:` URL.
@@ -697,8 +697,12 @@ impl MultimodalModelInfo {
                 path.display()
             );
         }
+        // Hosts the operator listed may be private or loopback, as in Python.
+        let allowed_domains =
+            llm_multimodal::effective_allowed_domains(media_access.allowed_domains.as_deref());
         let media_connector = Arc::new(new_media_connector(MediaConnectorConfig {
-            allowed_domains: media_access.allowed_domains.clone(),
+            allow_private_hosts: allowed_domains.is_some(),
+            allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
             ..MediaConnectorConfig::default()
         })?);
