@@ -4,6 +4,7 @@
 from functools import lru_cache
 
 import torch
+import torch.distributed as dist
 
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -12,7 +13,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
@@ -56,6 +60,44 @@ def _has_fused_all_gather_matmul() -> bool:
     except ImportError:
         return False
     return hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
+
+
+def _all_tp_ranks(ok: bool) -> bool:
+    flag = torch.tensor([int(ok)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_tp_group().cpu_group)
+    return bool(flag.item())
+
+
+@lru_cache
+def has_symm_mem_support() -> bool:
+    """Whether every TP rank can map its peers' symmetric memory.
+
+    `fused_all_gather_matmul` rendezvouses lazily on its first call, so
+    probe here instead. Collective: call it on all TP ranks, e.g. at model
+    init. Each step is agreed on before the next so that a failing rank
+    cannot leave the others waiting.
+    """
+    if get_tensor_model_parallel_world_size() == 1:
+        return False
+    import torch.distributed._symmetric_memory as symm_mem
+
+    group_name = get_tp_group().device_group.group_name
+    buf = None
+    try:
+        buf = symm_mem.empty(1, dtype=torch.uint8, device=get_tp_group().device)
+    except Exception as e:
+        logger.warning("Symmetric memory allocation failed: %s", e)
+    ok = _all_tp_ranks(buf is not None)
+    if ok:
+        try:
+            symm_mem.rendezvous(buf, group_name).barrier()
+        except Exception as e:
+            logger.warning("Symmetric memory rendezvous failed: %s", e)
+            ok = False
+        ok = _all_tp_ranks(ok)
+    if not ok:
+        logger.warning_once("Symmetric memory is unusable; using unfused AG-GEMM.")
+    return ok
 
 
 def can_sp_all_gather_matmul(

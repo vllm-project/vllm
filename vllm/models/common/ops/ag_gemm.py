@@ -14,6 +14,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.models.common.ops.sequence_parallel import (
     _has_fused_all_gather_matmul,
     can_sp_all_gather_matmul,
+    has_symm_mem_support,
     sp_all_gather,
     sp_all_gather_matmul,
 )
@@ -70,6 +71,8 @@ class SymmAgGemm(AgGemm, ABC):
             return False, reason
         if not _has_fused_all_gather_matmul():
             return False, "fused_all_gather_matmul op is not registered"
+        if not has_symm_mem_support():
+            return False, "symmetric memory is unusable on this TP group"
         return True, ""
 
     @abstractmethod
