@@ -229,6 +229,53 @@ fn render_args_select_native_glm5_next() {
     );
 }
 
+/// `serve`, `render` and the `--args-json` Python passes read the media flags
+/// into one access policy.
+#[test]
+fn serve_render_and_args_json_read_media_access_flags() {
+    let parse = |subcommand| {
+        let flags = [
+            "--allowed-media-domains",
+            "media.example",
+            "cdn.example",
+            "--allowed-local-media-path",
+            "/srv/media",
+        ];
+        let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+        Cli::try_parse_from(args.chain(flags)).unwrap().command
+    };
+    let Command::Serve(serve) = parse("serve") else {
+        panic!("expected serve args");
+    };
+    let Command::Render(render) = parse("render") else {
+        panic!("expected render args");
+    };
+    let media_access = serve.to_server_config().media_access;
+
+    expect![[r#"
+        MediaAccess {
+            allowed_domains: Some(
+                [
+                    "media.example",
+                    "cdn.example",
+                ],
+            ),
+            allowed_local_media_path: Some(
+                "/srv/media",
+            ),
+        }
+    "#]]
+    .assert_debug_eq(&media_access);
+    assert_eq!(render.into_config().media_access, media_access);
+    let args = parse_runtime_args_json(
+        r#"{"model_tag": "Qwen/Qwen3-0.6B",
+            "allowed_media_domains": ["media.example", "cdn.example"],
+            "allowed_local_media_path": "/srv/media"}"#,
+    )
+    .unwrap();
+    assert_eq!(args.media.media_access(), media_access);
+}
+
 #[test]
 fn render_args_build_config_with_tls() {
     let cli = Cli::try_parse_from([
@@ -369,6 +416,8 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
                         media: MediaArgs {
+                            allowed_local_media_path: None,
+                            allowed_media_domains: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -4272,6 +4321,8 @@ fn serve_args_accept_handshake_aliases() {
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
                         media: MediaArgs {
+                            allowed_local_media_path: None,
+                            allowed_media_domains: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -4593,6 +4644,10 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                media_access: MediaAccess {
+                    allowed_domains: None,
+                    allowed_local_media_path: None,
+                },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4755,6 +4810,10 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                media_access: MediaAccess {
+                    allowed_domains: None,
+                    allowed_local_media_path: None,
+                },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5023,6 +5082,10 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                media_access: MediaAccess {
+                    allowed_domains: None,
+                    allowed_local_media_path: None,
+                },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
