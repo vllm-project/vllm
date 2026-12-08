@@ -23,6 +23,7 @@ import zmq
 
 import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
+from vllm.config.parallel import LocalDPState, SyncedDPState
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
@@ -240,6 +241,12 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+        # Without DP there is no DP state sync to drive the prefill hold;
+        # `post_step` feeds it this engine's own state instead.
+        self.sync_local_dp_state = (
+            vllm_config.parallel_config.data_parallel_size == 1
+            and vllm_config.scheduler_config.enable_prefill_hold
+        )
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -711,6 +718,22 @@ class EngineCore:
             draft_token_ids = self.model_executor.take_draft_token_ids()
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
+        if self.sync_local_dp_state:
+            self._sync_local_dp_state()
+
+    def _sync_local_dp_state(self) -> None:
+        """Feed the scheduler its own DP state as a single-rank sync, once per
+        step, as `DPEngineCoreProc` does across ranks after each step."""
+        scheduler_state = self.scheduler.collect_dp_state()
+        if scheduler_state is None:
+            return
+        self.scheduler.update_dp_state(
+            SyncedDPState(
+                has_unfinished=self.scheduler.has_unfinished_requests(),
+                pause_consensus=False,
+                scheduler_states=[list(scheduler_state)],
+            )
+        )
 
     def step_with_batch_queue(
         self,
@@ -2656,22 +2679,26 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        scheduler_state = self.scheduler.collect_dp_state()
+        if (
+            scheduler_state is None
+            and self.step_counter != 1
+            and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
 
-        parallel_config = self.vllm_config.parallel_config
-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
+        dp_state = self.vllm_config.parallel_config.sync_dp_state(
             self.dp_group,
-            has_unfinished=local_unfinished,
-            pending_pause=self.pending_pause,
+            LocalDPState(local_unfinished, self.pending_pause, scheduler_state),
         )
+        self.scheduler.update_dp_state(dp_state)
 
-        if pause_consensus:
+        if dp_state.pause_consensus:
             self.ignore_start_dp_wave = True
             self.pending_pause = False
             logger.debug("DP pause consensus reached, ignoring START_DP_WAVE.")
 
-        return has_unfinished
+        return dp_state.has_unfinished
 
     def reinitialize_distributed(
         self, reconfig_request: ReconfigureDistributedRequest

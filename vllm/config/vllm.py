@@ -1354,6 +1354,45 @@ class VllmConfig:
         if not self.use_v2_model_runner:
             raise ValueError("trace replay requires Model Runner V2")
 
+    def _verify_prefill_hold(self) -> None:
+        # The DP engine core feeds the hold every rank's state; without DP the
+        # engine core feeds it this engine's own (see `EngineCore.post_step`).
+        if not self.scheduler_config.enable_prefill_hold:
+            return
+        if self.parallel_config.data_parallel_size > 1 and (
+            self.model_config is not None and not self.model_config.is_moe
+        ):
+            raise ValueError(
+                "enable_prefill_hold with data parallelism "
+                "(data_parallel_size > 1) requires a MoE model."
+            )
+        if (
+            self.parallel_config.data_parallel_size > 1
+            and self.parallel_config.distributed_executor_backend
+            == "external_launcher"
+        ):
+            # Each DP rank runs a plain engine core, which feeds the hold
+            # neither the other ranks' state nor its own.
+            raise ValueError(
+                "enable_prefill_hold with data parallelism "
+                "(data_parallel_size > 1) is not supported with the "
+                "external_launcher backend."
+            )
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "pipeline_parallel_size > 1."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is not None and (
+            kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
+        ):
+            logger.warning(
+                "enable_prefill_hold has no effect on a prefill-only or "
+                "decode-only instance: it holds prefills only while they would "
+                "stall running decodes."
+            )
+
     def _check_supports_watermarking(
         self,
         config: "SamplingParams | BeamSearchParams | None" = None,
@@ -1584,6 +1623,7 @@ class VllmConfig:
 
         self._verify_sampling_replay_config()
         self._verify_trace_replay_config()
+        self._verify_prefill_hold()
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
