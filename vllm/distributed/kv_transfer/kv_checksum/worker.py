@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side KV checksum computation.
 
-Each worker computes its part of a block's checksum: the slices (layer, KV
-head) it holds, each weighed by its global layer and head (see
-`checksum.py`). Parts from all TP ranks and PP stages add up to the block's
-checksum. Drafter (speculative decoding) layers are not checksummed.
+Each worker weighs the KV it holds by global layer, head and token position
+(see `checksum.py`). Parts across TP, PCP and PP sum to the block's checksum.
+Drafter (speculative decoding) layers are not checksummed.
 
 The results stay on the device until the model runner copies them to host
 memory with the step's other outputs, on its output copy stream (see
@@ -28,11 +27,14 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumRecord,
     KVChecksumScheduled,
     ReplicaKey,
+    WorkerRank,
     kv_checksum_enabled,
 )
-from vllm.distributed.kv_transfer.kv_checksum.kernels import layers_checksum
+from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout, layers_checksum
 from vllm.distributed.kv_transfer.kv_connector.utils import draft_layer_names
 from vllm.distributed.parallel_state import (
+    get_dcp_world_size_and_rank,
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -40,6 +42,7 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.core.kv_cache_planning import layer_tp_replicas
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     ComponentSpec,
@@ -58,6 +61,8 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_NO_DCP = DCPLayout(0, 1, 1)
 
 # The integer pieces Mamba states are read as, by the size of their dtype.
 _MAMBA_PIECE_DTYPES = {2: torch.int16, 4: torch.int32}
@@ -85,7 +90,10 @@ class _FusedLayers:
     dtype), each adding into its column of the group's checksums in one
     Triton launch."""
 
-    def __init__(self, views: list[_LayerView], columns: list[int]) -> None:
+    def __init__(
+        self, views: list[_LayerView], columns: list[int], dcp: DCPLayout = _NO_DCP
+    ) -> None:
+        self.dcp = dcp
         self.views = views
         self.aligned = all(view.pieces.data_ptr() % 16 == 0 for view in views)
         self.layers = torch.tensor(
@@ -124,6 +132,7 @@ class _FusedLayers:
             valid_tokens,
             out,
             self.aligned,
+            self.dcp,
         )
 
     def warm_up(self, num_columns: int) -> None:
@@ -143,7 +152,7 @@ class _GroupPlan:
     launches: list[_FusedLayers]
 
     @classmethod
-    def create(cls, views: list[_LayerView]) -> "_GroupPlan | None":
+    def create(cls, views: list[_LayerView], dcp: DCPLayout) -> "_GroupPlan | None":
         if not views:
             return None
         replica_keys = list(dict.fromkeys(view.replica_key for view in views))
@@ -156,6 +165,7 @@ class _GroupPlan:
             _FusedLayers(
                 same_layout,
                 [replica_keys.index(view.replica_key) for view in same_layout],
+                dcp,
             )
             for same_layout in layouts.values()
         ]
@@ -363,9 +373,14 @@ def _build_layer_views(
     group: KVCacheGroup,
     kv_caches: dict[str, torch.Tensor],
     num_blocks: int,
+    uniform_kv_heads: int | None,
+    *,
     tp_rank: int,
     tp_size: int,
-    uniform_kv_heads: int | None,
+    pcp_rank: int,
+    pcp_size: int,
+    dcp_size: int,
+    cp_interleave: int,
 ) -> list[_LayerView]:
     """The views of a group's layers, each KV cache counted once.
 
@@ -375,6 +390,11 @@ def _build_layer_views(
     """
     if group.host_resident:
         raise _UnsupportedGroupError("its KV is host-resident")
+    if dcp_size > 1 and (cp_interleave <= 0 or group.block_size % cp_interleave):
+        raise _UnsupportedGroupError(
+            f"its block size {group.block_size} is not a multiple of "
+            f"cp_kv_cache_interleave_size {cp_interleave}"
+        )
     # KV-sharing layers alias their target's cache: count each cache once,
     # under the lowest (layer number, name) that uses it.
     owners: dict[tuple[int, tuple[int, ...]], tuple[int, str]] = {}
@@ -422,14 +442,27 @@ def _build_layer_views(
         )
     views = []
     for layer in layers:
-        shard, replica = divmod(tp_rank, layer.replicas)
+        replicas = layer.replicas
+        shard, replica = divmod(tp_rank, replicas)
+        # DCP shards tokens across PCP first, then across TP copies of a head.
+        if dcp_size == 1:
+            replica += pcp_rank * replicas
+            replicas *= pcp_size
+        elif dcp_size > pcp_size:
+            dcp_tp = dcp_size // pcp_size
+            if replicas % dcp_tp:
+                raise _UnsupportedGroupError(
+                    f"DCP spans {dcp_tp} TP ranks but a head has {replicas} TP copies"
+                )
+            replica //= dcp_tp
+            replicas //= dcp_tp
         views.append(
             _LayerView(
                 layer.pieces,
                 first_slice=layer.number * MAX_KV_HEADS_PER_LAYER
                 + layer.first_head
                 + shard * layer.heads,
-                replica_key=(layer.replicas, replica),
+                replica_key=(replicas, replica),
             )
         )
     return views
@@ -469,13 +502,12 @@ class PendingKVChecksums:
 
     def __init__(
         self,
-        pp_rank: int,
-        tp_rank: int,
+        rank: WorkerRank,
         skipped_groups: frozenset[int],
         fingerprints: dict[int, int],
         received: dict[str, bytes],
     ):
-        self._rank = (pp_rank, tp_rank)
+        self._rank = rank
         self._skipped_groups = skipped_groups
         self._fingerprints = fingerprints
         self._received = received
@@ -521,7 +553,7 @@ class PendingKVChecksums:
                 )
                 row += num_rows
         return KVChecksumRecord(
-            *self._rank,
+            self._rank,
             checksums,
             self._skipped_groups,
             self._fingerprints,
@@ -546,9 +578,14 @@ class KVChecksumWorker:
         pp_rank: int,
         uniform_kv_heads: int | None,
         draft_layer_names: frozenset[str] = frozenset(),
+        pcp_rank: int = 0,
+        pcp_size: int = 1,
+        dcp_rank: int = 0,
+        dcp_size: int = 1,
+        cp_interleave: int = 1,
     ):
-        self.tp_rank = tp_rank
-        self.pp_rank = pp_rank
+        self._rank = (pp_rank, pcp_rank, tp_rank)
+        dcp = DCPLayout(dcp_rank, dcp_size, cp_interleave)
         # Per group: loads check every replica of this worker's layers, while
         # a producer only needs the first replica of each layer, as any replica
         # describes the same KV and consumers check each of theirs against it.
@@ -569,14 +606,19 @@ class KVChecksumWorker:
                     if name not in draft_layer_names
                 },
             )
+            layout = dcp if group.dcp_sharded else _NO_DCP
             try:
                 views = _build_layer_views(
                     group,
                     kv_caches,
                     kv_cache_config.num_blocks,
-                    tp_rank,
-                    tp_size,
                     uniform_kv_heads,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    pcp_rank=pcp_rank,
+                    pcp_size=pcp_size,
+                    dcp_size=layout.size,
+                    cp_interleave=layout.interleave,
                 )
             except _UnsupportedGroupError as e:
                 logger.warning(
@@ -587,11 +629,11 @@ class KVChecksumWorker:
                 skipped_groups.add(group_id)
                 continue
             self._fingerprints[group_id] = _group_fingerprint(group, tp_size)
-            self._block_sizes[group_id] = group.block_size
-            if recv_plan := _GroupPlan.create(views):
+            self._block_sizes[group_id] = resolve_dcp_kv_block_size(group, dcp_size)
+            if recv_plan := _GroupPlan.create(views, layout):
                 self._recv_plans[group_id] = recv_plan
             if send_plan := _GroupPlan.create(
-                [view for view in views if view.replica_key[1] == 0]
+                [view for view in views if view.replica_key[1] == 0], layout
             ):
                 self._send_plans[group_id] = send_plan
 
@@ -637,13 +679,12 @@ class KVChecksumWorker:
         }
 
         pending = PendingKVChecksums(
-            self.pp_rank,
-            self.tp_rank,
+            self._rank,
             self._skipped_groups,
             self._fingerprints,
             # Every worker's connector receives the producer's checksums, so
             # the first worker passes them on for all.
-            transfer_results.kv_checksums if self.pp_rank == self.tp_rank == 0 else {},
+            transfer_results.kv_checksums if self._rank == (0, 0, 0) else {},
         )
         self._compute(loaded, pending, self._recv_plans)
         self._compute(self._reqs_to_send, pending, self._send_plans)
@@ -709,12 +750,19 @@ def create_kv_checksum_worker(
     """This worker's KV checksum worker, or None if KV checksums are off."""
     if not kv_checksum_enabled(vllm_config):
         return None
+    pcp = get_pcp_group()
+    dcp_size, dcp_rank = get_dcp_world_size_and_rank()
     return KVChecksumWorker(
         kv_cache_config,
         kv_caches,
         tp_rank=get_tensor_model_parallel_rank(),
         tp_size=get_tensor_model_parallel_world_size(),
         pp_rank=get_pp_group().rank_in_group,
+        pcp_rank=pcp.rank_in_group,
+        pcp_size=pcp.world_size,
+        dcp_rank=dcp_rank,
+        dcp_size=dcp_size,
+        cp_interleave=vllm_config.parallel_config.cp_kv_cache_interleave_size,
         uniform_kv_heads=_uniform_kv_heads(vllm_config),
         draft_layer_names=draft_layer_names(vllm_config),
     )

@@ -31,15 +31,13 @@ it too. Numbering pieces from the request's start makes the checksums of
 consecutive blocks add up to that of the tokens they hold, so a producer and
 a consumer with different block sizes compare sums over the same tokens.
 
-A slice always lies whole on one TP rank, and each worker weighs its slices
-by their global layer and head, whatever its shard or memory layout. The
-parts from all TP ranks and PP stages therefore sum to `c`, and a producer
-and a consumer can compare one value per (group, block position) regardless
-of their TP sizes, PP sizes or KV cache layouts.
+Workers weigh their pieces by global layer, head and token position. For a
+DCP-sharded group, each block spans `block_size * dcp_size` tokens. The
+interleaved token shards therefore sum to the same checksum as a whole block.
 
-Replicated KV (MLA, or GQA with more TP ranks than KV heads) is tracked per
-replica: a partial checksum is keyed by `(replicas, replica_index)` of the
-layers it covers, so each consumer replica can be checked on its own.
+Replicated KV (MLA, GQA with more TP ranks than KV heads, or replicated PCP)
+is tracked per replica. A partial checksum is keyed by `(replicas, replica_index)`
+of the layers it covers, so each consumer replica can be checked on its own.
 
 Mamba state is not per token: a group's block is the request's state slot, at
 position 0. Each global head of each of a layer's `MambaSpec.components` is one
@@ -62,6 +60,11 @@ if TYPE_CHECKING:
 MAX_KV_HEADS_PER_LAYER = 1 << 16
 """`H` in the slice factor; groups with more KV heads per layer are not
 checksummed."""
+
+WorkerRank = tuple[int, int, int]
+"""`(pp_rank, pcp_rank, tp_rank)` identifies a worker. DCP groups existing
+workers, and the kernel uses `DCPLayout.rank` to map local token indices to
+global positions."""
 
 ReplicaKey = tuple[int, int]
 """`(replicas, replica_index)` of the layers a partial checksum covers."""
@@ -105,8 +108,7 @@ class KVChecksumGroup:
 class KVChecksumRecord:
     """One worker's checksums for one step."""
 
-    pp_rank: int
-    tp_rank: int
+    rank: WorkerRank
     # Partial checksums per request and group. Every request the worker
     # processed this step has an entry, empty if none of its groups is here.
     checksums: dict[str, dict[int, KVChecksumGroup]]
