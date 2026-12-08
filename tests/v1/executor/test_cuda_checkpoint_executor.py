@@ -7,7 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -15,7 +15,7 @@ import pytest
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.executor.cuda_checkpoint_executor import CUDACheckpointExecutor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 
 @pytest.fixture
@@ -30,11 +30,16 @@ def executor():
     obj.is_failed = False
     obj.sleeping_tags = set()
     obj.failure_callback = None
-    obj.workers = [SimpleNamespace(proc=SimpleNamespace(pid=p)) for p in (11, 22)]
-    obj._checkpoint = SimpleNamespace(
-        suspend=lambda pids: calls.append(("checkpoint", pids)),
-        resume=lambda: calls.append(("restore",)),
-        close=lambda: calls.append(("close",)),
+    obj.workers = cast(
+        Any, [SimpleNamespace(proc=SimpleNamespace(pid=p)) for p in (11, 22)]
+    )
+    obj._checkpoint = cast(
+        Any,
+        SimpleNamespace(
+            suspend=lambda pids: calls.append(("checkpoint", pids)),
+            resume=lambda: calls.append(("restore",)),
+            close=lambda: calls.append(("close",)),
+        ),
     )
 
     def sleep(self, level=1):
@@ -138,28 +143,47 @@ def test_checkpointed_worker_rejects_cuda_rpc_without_blocking_wake(executor):
     obj.wake_up()
 
 
-def test_finished_request_cleanup_is_deferred_until_after_wake(executor):
+def test_finished_request_cleanups_replay_in_order_after_wake(executor):
     obj, calls = executor
     obj.output_rank = 0
     obj.kv_output_aggregator = obj.ec_output_aggregator = None
     obj.sleep()
-    scheduler_output = SchedulerOutput.make_empty()
-    scheduler_output.finished_req_ids.add("cancelled-request")
+    first = SchedulerOutput.make_empty()
+    first.finished_req_ids.add("first-cancelled-request")
+    second = SchedulerOutput.make_empty()
+    second.finished_req_ids.add("second-cancelled-request")
 
-    result = obj.execute_model(scheduler_output, non_block=True)
-
+    result = obj.execute_model(first, non_block=True)
     assert result.result() is EMPTY_MODEL_RUNNER_OUTPUT
+    assert obj.execute_model(second) is EMPTY_MODEL_RUNNER_OUTPUT
 
-    def rpc(self, method, args=(), **kwargs):
-        calls.append((method, args[0].finished_req_ids))
+    def execute_model(
+        self, scheduler_output: SchedulerOutput, non_block: bool = False
+    ) -> ModelRunnerOutput:
+        assert not self._checkpoint_active
+        assert not non_block
+        calls.append(("execute_model", scheduler_output.finished_req_ids))
+        return EMPTY_MODEL_RUNNER_OUTPUT
 
-    with patch.object(MultiprocExecutor, "collective_rpc", rpc):
+    with patch.object(MultiprocExecutor, "execute_model", execute_model):
         obj.wake_up()
-    assert calls[-2:] == [
+    assert calls[-3:] == [
         ("wake", None),
-        ("execute_model", {"cancelled-request"}),
+        ("execute_model", {"first-cancelled-request"}),
+        ("execute_model", {"second-cancelled-request"}),
     ]
     assert not obj._deferred_cleanups
+
+
+def test_checkpointed_executor_rejects_token_work(executor):
+    obj, _ = executor
+    obj.sleep()
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.total_num_scheduled_tokens = 1
+    with pytest.raises(RuntimeError, match="checkpointed"):
+        obj.execute_model(scheduler_output)
+    assert not obj._deferred_cleanups
+    obj.wake_up()
 
 
 def test_monitor_shutdown_waits_for_inflight_checkpoint(executor):
@@ -356,7 +380,7 @@ def test_worker_termination_reaps_real_processes():
     try:
         for proc in processes:
             proc.start()
-        CUDACheckpointExecutor._ensure_worker_termination(processes)
+        CUDACheckpointExecutor._ensure_worker_termination(cast(Any, processes))
         assert all(proc.exitcode is not None for proc in processes)
         assert not any(proc.is_alive() for proc in processes)
     finally:

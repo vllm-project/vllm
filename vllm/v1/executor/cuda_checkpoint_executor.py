@@ -15,8 +15,9 @@ from typing import Any, cast
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.cuda_process_checkpoint import CudaProcessCheckpoint
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 logger = init_logger(__name__)
 
@@ -54,7 +55,7 @@ class CUDACheckpointExecutor(MultiprocExecutor):
         self._checkpoint_lock = threading.RLock()
         self._checkpoint = None
         self._checkpoint_active = False
-        self._deferred_cleanups: list[Any] = []
+        self._deferred_cleanups: list[SchedulerOutput] = []
         parallel = vllm_config.parallel_config
         if sys.platform != "linux" or not current_platform.is_cuda():
             raise ValueError("CUDA checkpoint requires Linux and NVIDIA CUDA")
@@ -149,6 +150,26 @@ class CUDACheckpointExecutor(MultiprocExecutor):
         event["monotonic_s"] = time.monotonic()
         logger.info("CUDA_PROCESS_CHECKPOINT %s", json.dumps(event))
 
+    def execute_model(
+        self, scheduler_output: SchedulerOutput, non_block: bool = False
+    ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        if not self._checkpoint_active:
+            return super().execute_model(scheduler_output, non_block)
+        if self.is_failed:
+            raise RuntimeError("CUDA checkpoint executor failed")
+        if scheduler_output.total_num_scheduled_tokens:
+            raise RuntimeError(
+                "Workers are checkpointed; wake them before issuing RPCs"
+            )
+        # A step with no tokens only releases finished requests' worker state,
+        # e.g. after a client disconnects. Deliver it on wake.
+        self._deferred_cleanups.append(scheduler_output)
+        if non_block:
+            future: Future[ModelRunnerOutput | None] = Future()
+            future.set_result(EMPTY_MODEL_RUNNER_OUTPUT)
+            return future
+        return EMPTY_MODEL_RUNNER_OUTPUT
+
     def collective_rpc(
         self,
         method,
@@ -177,11 +198,6 @@ class CUDACheckpointExecutor(MultiprocExecutor):
                 and ec_output_aggregator is None
             ):
                 result = [None] * len(self.workers)
-            elif method == "execute_model" and not args[0].total_num_scheduled_tokens:
-                # A step with no tokens only releases finished requests' worker
-                # state, e.g. after a client disconnects. Deliver it on wake.
-                self._deferred_cleanups.append(args[0])
-                result = EMPTY_MODEL_RUNNER_OUTPUT
             else:
                 raise RuntimeError(
                     "Workers are checkpointed; wake them before issuing RPCs"
