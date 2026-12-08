@@ -480,7 +480,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         self.decode_query_len = (
-            self.num_speculative_steps
+            self.vllm_config.num_spec_tokens_for_verification
             + self.model_state.num_new_sampled_tokens_per_step
         )
 
