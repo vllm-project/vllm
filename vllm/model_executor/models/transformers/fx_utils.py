@@ -448,10 +448,10 @@ def compile_forward(funcdef: ast.FunctionDef, fn: Callable) -> Callable:
 def self_call_and_refs(
     funcdef: ast.FunctionDef, name: str
 ) -> tuple[ast.Call, list[ast.Attribute]]:
-    """The unique `self.<name>(arg)` call, plus every other `self.<name>` reference.
+    """The unique `self.<name>(...)` call, plus every other `self.<name>` reference.
 
-    Raises unless exactly one single-argument `self.<name>(arg)` call exists, so
-    one fx `call_module` node maps to one syntactic call site. The remaining
+    Raises unless exactly one `self.<name>(...)` call with plain positional arguments
+    exists, so one fx `call_module` node maps to one syntactic call site. The remaining
     references (e.g. `is not None` guards) are returned for the caller to resolve.
     """
     uses = [
@@ -467,19 +467,18 @@ def self_call_and_refs(
         for node in ast.walk(funcdef)
         if isinstance(node, ast.Call)
         and any(node.func is use for use in uses)
-        and len(node.args) == 1
-        and not isinstance(node.args[0], ast.Starred)
+        and not any(isinstance(arg, ast.Starred) for arg in node.args)
         and not node.keywords
     ]
     if len(calls) != 1:
-        raise ValueError(f"{name} is not called exactly once as self.{name}(arg)")
+        raise ValueError(f"{name} is not called exactly once as self.{name}(...)")
     call = calls[0]
     other_refs = [use for use in uses if use is not call.func]
     return call, other_refs
 
 
 def single_self_call(funcdef: ast.FunctionDef, name: str) -> ast.Call:
-    """The unique `self.<name>(arg)` call in `funcdef`.
+    """The unique `self.<name>(...)` call in `funcdef`.
 
     Raises unless `name` appears exactly once, as such a call, so the source
     rewrite agrees with the fx match.
