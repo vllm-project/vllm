@@ -29,10 +29,11 @@ sparse_decode         16-CTA cluster FP8 sparse decode with MXFP8 output
                       (TP8: 8 query heads per KV head, the MMA tile's other 8
                       rows zero; TP2: two KV heads, twice the clusters)
 o_proj                MXFP8 o_proj GEMV + router CTAs, Lamport push (TP8:
-                      K 1024, 768 residual columns per rank, 8-way pushes)
+                      K 1024, 768 residual columns per rank, 8-way pushes;
+                      TP2: K 4096, 3072 residual columns, 2-way pushes)
 allreduce_norm        AR land + residual + norm + NVFP4/MXFP8 quant + top-4
 moe                   fused NVFP4 routed + MXFP8 shared experts, push (TP8:
-                      I = 384 per rank)
+                      I = 384 per rank; TP2: I = 1536)
 dense_mlp             stock (no entry)
 ====================  =======================================================
 
@@ -197,7 +198,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "mxfp8-gemv-router",
             "o_proj:OProjRouterStage",
             BLACKWELL,
-            (4, 8),
+            (2, 4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
             pow2_rows=True,
@@ -222,7 +223,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "route-warp-fc1-per-token",
             "allreduce_norm:PostRouteStage",
             BLACKWELL,
-            (4, 8),
+            (2, 4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
         ),
@@ -233,7 +234,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "fused-nvfp4-shared-mxfp8",
             "moe:FusedMoeStage",
             BLACKWELL,
-            (4, 8),
+            (2, 4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
         ),

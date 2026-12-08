@@ -278,8 +278,8 @@ warm-up and keep the NCCL gather on every rank if their setup fails anywhere.
 | --- | --- | --- |
 | front | kernel, 1..8 rows (12 head clusters: bucket 8 only; 9..64 rows stock), unicast push | stock |
 | index_score, page_topk, sparse_decode | kernel, 1..64 rows (per rank the same KV and index head as at TP4; the sparse decode's 8-head build) | kernel, 1..64 rows (two KV and index heads: twice the grid) |
-| o_proj + allreduce_norm (pair) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 1024: router CTAs with 32 KB of folded W'' and 32 KB of W' each; post at world 8) | stock |
-| moe | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 384: FC2 K is one full and one half 256-K tile; 24 shared CTAs) | stock |
+| o_proj + allreduce_norm (pair) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 1024: router CTAs with 32 KB of folded W'' and 32 KB of W' each; post at world 8) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 4096: 128 KB of W'' and 96 KB of W' per router CTA, two W'' experts loaded with W' and six over it; post at world 2) |
+| moe | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 384: FC2 K is one full and one half 256-K tile; 24 shared CTAs) | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 1536: six full FC2 tiles; 24 or 48 shared CTAs) |
 | wide front / o_proj | stock (TP4 only) | stock |
 
 Serving at TP2: the TP4 command with `-tp 2` and `FULL_DECODE_ONLY` graphs.

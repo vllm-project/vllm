@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Router-hoist weights of the o_proj router CTAs (TP4; TP8 with `r_geom`).
+"""Router-hoist weights of the o_proj router CTAs (TP4; TP8 and TP2 with `r_geom`).
 
 The MoE router runs on the post-attention normed row, `logits = W_r n` with
 `n = h * rstd * (1 + g)` and `h = residual + sum_k o_k` (o_k = rank k's
@@ -23,6 +23,10 @@ TP8 (`r_geom(8)`): KO = 1024 and 768 residual columns per rank padded to
 1024, so blob_a `[r][e][tid][4]` = W''_k[8 r + e, 4 tid + j] and blob_r
 `[r][e][tid][4]` = W'[8 r + e, rank * 768 + 4 tid + j] (columns >= 768 zero), 1 MB
 each.
+
+TP2 (`r_geom(2)`): KO = 4096 and 3072 residual columns per rank (none padded), so
+blob_a `[r][e][m][tid][4]` = W''_k[8 r + e, 16 tid + 4 m + j] (4 MB) and blob_r
+`[r][e][m][tid][4]` = W'[8 r + e, rank * 3072 + 1024 m + 4 tid + j] (3 MB).
 """
 
 from __future__ import annotations
@@ -126,7 +130,8 @@ def r_cols(rank: int, world: int) -> tuple[int, int]:
 
 def r_geom(world: int) -> tuple[int, int, int]:
     """(KO, HK, HKP) of a TP `world` rank: o_proj input width, residual columns,
-    padded r-part columns (TP4: 2048, 1536, 2048; TP8: 1024, 768, 1024)."""
+    padded r-part columns (TP4: 2048, 1536, 2048; TP8: 1024, 768, 1024; TP2: 4096,
+    3072, 3072)."""
     if world == 4:
         return KO, HK, HKP
     hk = H // world
@@ -155,7 +160,7 @@ def emulate(blob_a, blob_r, xq_f, sc, res, rank: int, t: int, world: int = 4):
     xq_f `[t][KO]` e4m3 values, sc `[t][KO / 32]` scale factors, res `[t][H]`.
     Returns (z_a, z_r) `[t][E]`."""
     KO, HK, HKP = r_geom(world)  # noqa: N806 (the module constants' names, per world)
-    kpt = KO // THR  # a-part columns per thread: 8 at TP4, 4 at TP8
+    kpt = KO // THR  # a-part columns per thread: 8 at TP4, 4 at TP8, 16 at TP2
     ba, br = blob_a.reshape(-1).double(), blob_r.reshape(-1).double()
     za = torch.zeros(t, E, dtype=torch.float64)
     zr = torch.zeros(t, E, dtype=torch.float64)

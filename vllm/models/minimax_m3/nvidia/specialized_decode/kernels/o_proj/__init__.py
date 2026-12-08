@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""o_proj stage (TP4, TP8): MXFP8 o_proj GEMV + router CTAs, one CuTe DSL launch.
+"""o_proj stage (TP2, TP4, TP8): MXFP8 o_proj GEMV + router CTAs, one CuTe DSL launch.
 
 Grid = 16 router CTAs + (6144 / 128) x split GEMV CTAs (split 2: 112 CTAs),
 fixed by the layer shapes, not by the SM count. The GEMV CTAs (2-CTA clusters,
@@ -15,6 +15,11 @@ TP8 (world 8): the same grid on K = 1024 (4 k-tiles per CTA); the router CTAs
 hold 32 KB of W'' and 32 KB of W' (768 residual columns per rank padded to
 1024, `weights.r_geom`); both pushes go to the 8 ranks (unicast: the GEMV rows
 into the boundary exchange, the router partials into the rx slots).
+
+TP2 (world 2): K = 4096 (16 k-tiles per CTA through the same ring of 8); the router
+CTAs hold 128 KB of W'' and 96 KB of W' (3072 residual columns, none padded): the ring
+takes W' and two W'' experts at entry, the other six go over W' after the residual
+part.
 
 Nothing in this grid waits on another CTA outside its own cluster, so it has
 no co-residency precondition; dependents launch after each CTA's push. The
@@ -38,7 +43,7 @@ from . import host as gemv
 from . import weights as hw
 
 H, KO, NR = hw.H, hw.KO, hw.NR
-WORLDS = (4, 8)  # TP4 (K 2048); TP8 (K 1024)
+WORLDS = (2, 4, 8)  # TP2 (K 4096); TP4 (K 2048); TP8 (K 1024)
 SPLIT = 2
 # (split, ring, contig, nacc, a_tmem, st_async, stagger, early_w, qfirst, burst, ptrig,
 # pfx): the shipped TP4 o_proj config (K 2048: 8 k-tiles per CTA, ring 8 = 128 KB).
@@ -61,10 +66,10 @@ class OProjRouterStage:
 
     Build-time inputs (addresses are baked into the router table, so the
     activation buffers are fixed for the stage's lifetime, as in a CUDA graph):
-        transport: peer transport (world 4 or 8).
+        transport: peer transport (world 2, 4 or 8).
         rx: the layer's RouterExchangeSlot (shared with PostRouteStage).
         o_weight: e4m3 [6144, KO] (this rank's column slice of W_o; KO = 2048 at
-            TP4, 1024 at TP8).
+            TP4, 1024 at TP8, 4096 at TP2).
         o_weight_scale: uint8 UE8M0, 128x4-swizzled (FlashInfer F8_128x4, as
             vLLM's MXFP8 linear stores it).
         router_weight: [128, 6144] (fp32 or bf16), post_norm_weight: bf16 [6144].

@@ -52,6 +52,9 @@ TP2_KERNELS: dict[tuple[str, str], int] = {
     ("index_score", ""): 64,
     ("page_topk", ""): 64,
     ("sparse_decode", ""): 64,
+    ("o_proj", ""): 8,
+    ("allreduce_norm", ""): 8,
+    ("moe", ""): 8,
 }
 
 
@@ -601,6 +604,248 @@ def test_moe_engine_tp2_matches_stock(moe_rank_tp2, rows):
         float((out[r].float() - want[r]).norm() / want[r].norm()) for r in range(rows)
     ]
     print(f"moe tp2 rows {rows} (n_shared {stage.n_shared}): rel. L2 per row {errs}")
+
+
+# ======================================================================================
+# o_proj (GEMV + router CTAs at K 4096) + post at world 2, on one GPU
+# ======================================================================================
+# One GPU stands in for both ranks (the TP8 module's `_FakeRank`: rank r's peer
+# buffers are arenas on the device), with the TP8 module's comparator: each rank's GEMV
+# partial against a float64 MXFP8 product, its router partials against the float64
+# fold of the folded weights (`weights.emulate`), every post against the rank-order
+# reference (residual bit for bit; normed within one BF16 step; the MiniMax2 top-4),
+# both ranks' posts bit for bit equal. TP4 and TP8 run the same checks as controls (the
+# router CTAs' shared-memory plan is now derived per geometry).
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_o_proj_post_fake_world2(rows):
+    """TP2's o_proj (K 4096, 3072 residual columns, the router CTAs' W''
+    split over the entry burst and the consumed W') and the world-2 post on
+    one GPU, three calls (both exchange parities, rx tags 1..3), outputs the
+    same on every call."""
+    T8 = _t8()
+    c = T8._pair_case(rows, seed=5000 + rows, world=WORLD)
+    steps = T8._pair_fake_world(c, steps=3)
+    for st in steps[1:]:
+        for name, v in st.items():
+            if name != "route":
+                assert torch.equal(v, steps[0][name]), name
+
+
+@pytest.mark.parametrize("world", [4, 8])
+def test_o_proj_post_fake_world_controls(world):
+    """The same checks at TP4 (K 2048) and TP8 (K 1024), one GPU."""
+    T8 = _t8()
+    T8._pair_fake_world(T8._pair_case(8, seed=5100 + world, world=world), steps=2)
+
+
+def _pair_world2_worker(rank: int, port: int, rows_list: tuple[int, ...]) -> None:
+    from vllm.distributed import get_tp_group
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _comm
+
+    T8 = _t8()
+    _tp2_env(rank, port)
+    group = get_tp_group()
+    for rows in rows_list:
+        c = T8._pair_case(rows, seed=5200 + rows, world=WORLD)
+        want = T8._pair_fake_world(c, steps=3)
+        torch.accelerator.synchronize()
+        t = _comm.make_transport(
+            "auto",
+            group=group.device_group,
+            cpu_group=group.cpu_group,
+            rank=rank,
+            world=WORLD,
+            capacity=16 << 20,
+        )
+        slot, post, o, residual = T8._pair_rank(c, t, rank, layer=rows)
+        torch.accelerator.synchronize()
+        t.barrier()
+        for step in range(3):
+            o()
+            post(residual)
+            torch.accelerator.synchronize()
+            got = T8._post_snapshot(post.out, rows)
+            for name, v in got.items():
+                assert torch.equal(v, want[step][name]), (rows, step, name)
+        t.barrier()
+        t.close()
+
+
+def test_o_proj_post_world2():
+    """The o_proj + post pair on two GPUs (CUDA IPC, unicast pushes), three
+    calls per row count: every rank's post output is the one-GPU emulation's,
+    bit for bit."""
+    _run_tp2(_pair_world2_worker, (1, 8))
+
+
+# ======================================================================================
+# the post-attention chain on two GPUs against the stock TP2 ops
+# ======================================================================================
+
+
+def _chain_worker(rank: int, port: int, rows_list: tuple[int, ...]) -> None:
+    """test_kernels' TP4 chain at TP2: o_proj GEMV + router CTAs, the post and
+    the fused MoE engine (I = 1536) against the stock o_proj linear,
+    FlashInfer all-reduce + Gemma norm, FP32 router and TRT-LLM-gen + shared
+    experts on vLLM's TP2 group."""
+    from tests.models.minimax_m3.nvidia.specialized_decode import test_kernels as TK
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import get_tp_group
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+        fused_allreduce_gemma_rms_norm,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels._comm import (
+        make_transport,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels._exchange import (
+        exchange_words,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.allreduce_norm import (  # noqa: E501
+        NPART,
+        RX_PARITIES,
+        PostRouteStage,
+        RouterExchangeSlot,
+        unpack_route,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.moe import (
+        FusedMoeConfig,
+        FusedMoeStage,
+        from_vllm_moe,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        OProjRouterStage,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    h, ko, top_k, eps = 6144, 4096, 4, 1e-6
+    config = _tp2_env(rank, port)
+    dev = torch.device("cuda", rank)
+    rx_bytes = RX_PARITIES * 8 * WORLD * NPART * 128 * 8
+    transport = make_transport(
+        "cuda_ipc",
+        cpu_group=get_tp_group().cpu_group,
+        rank=rank,
+        world=WORLD,
+        capacity=4 * exchange_words(WORLD, 8) + len(rows_list) * rx_bytes + 4096,
+    )
+    with set_current_vllm_config(config):
+        moe = TK._build_moe(MOE_INTER * WORLD, seed=0)  # vLLM shards it: 1536 per rank
+    shared = TK._gen(2, dev)
+    mine = TK._gen(20 + rank, dev)
+    lin = TK._Mxfp8Linear(h, ko, mine)  # this rank's o_proj columns
+    o_w, o_s = lin.nk()
+    post_w = (torch.randn(h, generator=shared, device=dev) * 0.1).to(torch.bfloat16)
+    norm = TK._gemma_norm_module(post_w, config)
+    weights = from_vllm_moe(moe)
+    assert weights.inter == MOE_INTER
+    sf = hw.unswizzle_128x4(o_s, h, ko // 32)
+    a, r, _, _ = hw.blobs(moe.gate.weight.detach(), post_w, o_w, sf, rank, WORLD)
+    blobs = (a.to(dev), r.to(dev))
+    for rows in rows_list:
+        what = f"rank {rank} rows {rows}"
+        rx = RouterExchangeSlot(transport, layer_idx=3 * 16 + rows, maxt=8)
+        residual = (torch.randn(rows, h, generator=shared, device=dev)).to(
+            torch.bfloat16
+        )
+        attn = (torch.randn(rows, ko, generator=mine, device=dev)).to(torch.bfloat16)
+        qa = TK._quantized(attn)
+        post = PostRouteStage(
+            transport=transport, rx=rx, post_norm_weight=post_w,
+            router_bias=moe.e_score_correction_bias.detach(), rows=rows, eps=eps,
+        )  # fmt: skip
+        post.build()
+        o_proj = OProjRouterStage(
+            transport=transport, rx=rx, o_weight=o_w, o_weight_scale=o_s,
+            router_weight=moe.gate.weight.detach(), post_norm_weight=post_w,
+            residual_mid=residual, xq=qa.data.contiguous(), xsf=qa.scale, rows=rows,
+            blobs=blobs,
+        )  # fmt: skip
+        o_proj.build()
+        engine = FusedMoeStage(
+            FusedMoeConfig(rows=rows, push=False),
+            weights,
+            transport=transport,
+            handoff=post.out,
+            co_resident=(post.grid_use(),),
+        )
+        engine.warmup()
+        for call in range(2):
+            transport.barrier()
+            o_proj()
+            hand = post(residual)
+            out = torch.empty(rows, h, dtype=torch.bfloat16, device=dev)
+            engine(out=out)
+            torch.accelerator.synchronize()
+            if call == 0:
+                first = out.clone()
+            else:
+                assert torch.equal(out, first), f"{what}: the second call differs"
+        res_out, normed_out = hand.residual_out.clone(), hand.normed.clone()
+        _, ids, w = unpack_route(hand.route[0, :rows, :top_k])
+        with (
+            set_current_vllm_config(config),
+            set_forward_context(None, config),
+            torch.inference_mode(),
+        ):
+            partial = lin(qa)
+            normed, res_ref = fused_allreduce_gemma_rms_norm(
+                partial.clone(), residual.clone(), norm
+            )
+            want, _ = TK._stock_moe(moe, normed)
+            logits, _ = moe.gate(normed)
+        torch.accelerator.synchronize()
+        err = (res_out.double() - res_ref.double()).abs()
+        assert bool((err <= TK._boundary_bound(_gather(partial), res_ref)).all()), (
+            f"{what}: residual off by {err.max()}"
+        )
+        # At K 4096 the GEMV and the stock MXFP8 GEMM sum the same products in another
+        # order, so a residual element may differ by an ulp of the partials (within
+        # the bound above), and its normed value with it. The post's norm is checked
+        # on its own residual (one BF16 step), and against stock where the residuals
+        # agree bit for bit.
+        same = res_out == res_ref
+        uf = res_out.float()
+        rstd = torch.rsqrt(uf.pow(2).mean(-1, keepdim=True) + eps)
+        own = (uf * rstd * (1.0 + post_w.float())).to(torch.bfloat16).float()
+        d = (normed_out.float() - own).abs()
+        assert bool((d <= own.abs() * 2.0**-7 + 1e-6).all()), f"{what}: normed"
+        torch.testing.assert_close(
+            normed_out[same].float(), normed[same].float(), rtol=2.0**-6, atol=2.0**-10
+        )
+        print(
+            f"{what}: {int((~same).sum())} of {same.numel()} residual values differ "
+            f"from stock (max {float(err.max()):.3g}, within the bound)"
+        )
+        want_ids, want_wts, keys = hw.route_minimax2(
+            logits, moe.e_score_correction_bias
+        )
+        top5 = keys.sort(-1, descending=True).values[:, top_k - 1 : top_k + 1]
+        clear = (top5[:, 0] - top5[:, 1]) > 1e-3
+        assert bool(clear.any()), f"{what}: every row has a near tie"
+        for t in range(rows):
+            if bool(clear[t]):
+                assert sorted(ids[t].tolist()) == sorted(want_ids[t].tolist()), what
+                torch.testing.assert_close(
+                    w[t].sort().values, want_wts[t].sort().values, rtol=0, atol=2.0**-7
+                )
+        TK._assert_moe_close(out[clear], want[clear], f"{what} moe")
+        transport.barrier()
+    transport.close()
+
+
+def test_post_attention_chain_tp2_matches_stock():
+    """The post-attention chain on two GPUs at the pair's row counts (1, 2, 4,
+    8): o_proj (K 4096) + router CTAs, the world-2 post and the fused MoE
+    engine (I = 1536) on the post's hand-off, called twice (the same bytes),
+    against the stock o_proj, FlashInfer all-reduce + Gemma norm, FP32 router
+    and TRT-LLM-gen + shared experts on vLLM's TP2 group (test_kernels'
+    tolerances)."""
+    _run_tp2(_chain_worker, (1, 2, 4, 8))
 
 
 # ======================================================================================

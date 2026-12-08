@@ -32,7 +32,7 @@ E = 128
 TOPK = 4
 LINE_U64 = 16
 RCTR_STRIDE = 32
-WORLDS = (4, 8)
+WORLDS = (2, 4, 8)
 # cluster width -> row threads (TH_A); the routing warp adds 32
 TH_A = {4: 192, 8: 96, 16: 64}
 
@@ -142,7 +142,7 @@ _POST_SIG = (
 
 
 class PostOps:
-    """The allreduce_norm stage's kernels for one world size (4 or 8)."""
+    """The allreduce_norm stage's kernels for one world size (2, 4 or 8)."""
 
     def __init__(self, world: int):
         if world not in WORLDS:
