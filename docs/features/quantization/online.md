@@ -66,6 +66,7 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `mxfp4` | fp4_e2m1 data, e8m0 per-1x32-block scale ([OCP MX specs](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)) | - linear: fp4_e2m1 data, e8m0 per-1x32-block scale in some backends, or BF16. <br> - MOE: fp4_e2m1 data, e8m0 per-1x32-block scale. | Linear MXFP4 backend is auto-selected per platform, not enforcing activation dtype. Some use BF16 activation. Use `--linear-backend` to pin one (e.g. `--linear-backend flashinfer`). |
 | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
+| `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
 
 ## RL Weight Updates with Direct Reload
@@ -77,7 +78,7 @@ is quantized as it is loaded;
 `fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel` and `mxfp8` are supported
 on linear and MoE layers, and `mxfp4` (`--quantization-config.moe mxfp4`)
 and `nvfp4_per_token` on MoE layers. See
-[Direct Weight Reload](../../training/direct_reload.md#online-quantization)
+[Direct Weight Reload](../../training/weight_updates/direct_reload.md#online-quantization)
 for the refused schemes and the NVFP4 delivery rule.
 
 ## Advanced Configuration
@@ -107,7 +108,7 @@ declares. An explicitly configured `activation: null` is not the same as an
 omitted activation: it requests unquantized (BF16) activations instead of the
 method's default.
 
-On XPU, non-block FP8 scaled-mm linear layers default to W8A16; setting `--linear-backend xpu` forces W8A8. Use `--linear-backend xpu_woq` to explicitly select weight-only quantization (W8A16). Setting `--linear-backend torch` also forces W8A8 but runs the GEMM through `torch._scaled_mm` instead of the custom XPU kernel.
+On XPU, FP8 scaled-mm linear layers (both non-block and block) use W8A8 on Xe3p (native FP8) and default to W8A16 elsewhere; on XPUs without native FP8, setting `--linear-backend xpu` forces W8A8 and `--linear-backend xpu_woq` explicitly selects weight-only quantization (W8A16). Setting `--linear-backend torch` also forces W8A8 but runs the GEMM through `torch._scaled_mm` instead of the custom XPU kernel.
 
 The CLI accepts the same shape as JSON or as dotted keys:
 
@@ -120,8 +121,9 @@ vllm serve <model> --quantization-config.moe.activation mxfp8
 
 `quantization_config` lets you select an activation format independently of
 the weight format. For online quantization, it can be used to override the
-default activation quantization of MXFP4 layers; other online weight formats
-reject an activation override.
+default activation quantization of MXFP4 layers. Online MXFP8 MoE layers accept
+only `"activation": "mxfp8"`, their default; other online weight formats reject
+an activation override.
 
 For example, to enable MXFP4 MoE weights along MXFP8 activations:
 
@@ -176,6 +178,7 @@ Currently supported combinations are:
 | Serialized ModelOpt NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized Quark NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized FP8 MoE with dynamic activation quantization (`fp8`, compressed-tensors, Quark; per-tensor, per-channel or block weight scales) | any online MoE method | Target-specific hardware requirements |
+| Serialized MXFP4 MoE (`mxfp4` such as Kimi-K3's, and compressed-tensors W4A8 MXFP4; not GPT-OSS) | any online MoE method | Target-specific hardware requirements |
 
 For example, serialized ModelOpt MXFP8 linears can be converted to
 per-channel-weight/per-token-activation FP8 at load time:
@@ -208,6 +211,16 @@ Unconverted checkpoint-quantized layers require native support for their
 checkpoint format. NVFP4-to-MXFP4 conversion can reduce accuracy; validate it
 per model or consider MXFP8 for dense and attention linears.
 
+The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
+symmetric int4 with one scale per 32 input channels and BF16 activations. It
+runs on AITER's a16wi4 kernels on gfx942 with `VLLM_ROCM_USE_AITER=1`, and on
+Triton otherwise:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve mistralai/Mistral-Large-4-1T-A52B \
+  --tensor-parallel-size 4 --quantization-config.moe.weight int4_per_group_32
+```
+
 !!! info
 
     Re-quantization is available for both linear and MoE layers.
@@ -228,6 +241,15 @@ vllm serve amd/Qwen3.5-35B-A3B-MXFP4 \
 ```
 
 adds MXFP8 quantization to the dense linear layers of a Quark checkpoint where only MOE experts are quantized.
+
+Online quantization targets can also select specific layers left unquantized in an otherwise quantized checkpoint. For example, the Muse Spark Open ModelOpt NVFP4 checkpoint retains BF16 routed experts in layers 0 and 61. The following command quantizes those experts to NVFP4 at load time using per-token activation scales:
+
+```bash
+vllm serve meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
+  --quantization-config '{"targets":{"*layers.0.feed_forward.experts*":"nvfp4_per_token","*layers.61.feed_forward.experts*":"nvfp4_per_token"}}'
+```
+
+This example requires a supported Blackwell GPU and the FlashInfer TRT-LLM backend. Targets must match only the BF16 experts; re-quantizing Muse Spark's existing NVFP4 experts is not supported.
 
 Similarly, the Quark MXFP4 checkpoint of Muse Spark Open keeps the routed experts of layers 0 and 61 in BF16. On ROCm, this rounds them to OCP MXFP4 at load, so every MoE layer runs the same AITER W4A4 experts (an opt-in numerics change):
 
@@ -258,6 +280,8 @@ example:
 | ------------ | ------ | ----- |
 | `{"weight": "fp8_per_channel_static", "activation": null}` | fp8_e4m3 data, per-output-channel scale, BF16 activations | `"fp8_per_channel"` (W8A8) is also accepted; other FP8 schemes are not. CUDA and XPU only, use `"fp8_per_channel"` on ROCm. |
 | `{"weight": "int4_per_group_32_asym"}` | uint4 data, one scale and zero point per 32 input channels, BF16 activations | lm_head only. Weight-only: `"activation"` may be omitted or `null`. Runs on the platform's mixed-precision (W4A16) linear kernel, e.g. `RDNAHybridW4A16LinearKernel` on gfx11/gfx12. |
+| `{"weight": "int8_per_channel_static"}` | int8 data, per-output-channel scale, BF16 activations | lm_head only, weight-only like `int4_per_group_32_asym`. Twice its bytes, with logits much closer to the BF16 lm_head. Runs on the platform's mixed-precision (W8A16) linear kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
+| `{"weight": "int8_per_group_32"}` | int8 data, one scale per 32 input channels, BF16 activations | lm_head only, weight-only. Closer to the BF16 lm_head than `int8_per_channel_static`, for 1/16 more bytes. Same kernels. |
 
 ```bash
 # Quark int4 checkpoint whose lm_head (language_model.lm_head) is left in bf16
@@ -279,7 +303,8 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
 
 !!! warning
     A lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
-    keeps the embeddings' fp16/bf16 weight and adds the `int4_per_group_32_asym`
+    keeps the embeddings' fp16/bf16 weight and adds the lm_head-only
+    (`int4_per_group_32_asym`, `int8_per_channel_static` or `int8_per_group_32`)
     copy next to it. It reduces the weight bytes read per decode step, but
     increases memory instead of saving it; the extra size is logged at load.
     The other online methods reject a tied lm_head.
@@ -394,12 +419,13 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
       weight-only FP8:
       `"re:.*lm_head$": {"weight": "fp8_per_channel_static", "activation": None}`.
       See [Quantizing the lm_head](#quantizing-the-lm_head).
-    - The lm_head supports per-channel FP8 and `int4_per_group_32_asym` only:
-      `fp8_per_channel` (W8A8), `fp8_per_channel_static` with
+    - The lm_head supports per-channel FP8 and the lm_head-only weight-only
+      formats only: `fp8_per_channel` (W8A8), `fp8_per_channel_static` with
       `"activation": None` (weight-only; CUDA and XPU only, use
-      `fp8_per_channel` on ROCm), or `int4_per_group_32_asym` (weight-only).
+      `fp8_per_channel` on ROCm), `int4_per_group_32_asym`,
+      `int8_per_channel_static` or `int8_per_group_32`.
       Other schemes, and a lm_head the checkpoint already quantizes, raise an
-      error; so does a tied lm_head, except with `int4_per_group_32_asym`. It
+      error; so does a tied lm_head, except with the lm_head-only formats. It
       cannot be combined with `draft_lm_head_quantization` or with models that
       read `lm_head.weight` directly (Gemma4 MTP, DiffusionGemma, K2Horizon).
       Models converted to sequence classification raise an error.
