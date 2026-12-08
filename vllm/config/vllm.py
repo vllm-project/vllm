@@ -818,6 +818,9 @@ class VllmConfig:
         max_num_seqs = self.scheduler_config.max_num_seqs
         speculative_config = self.speculative_config
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
+        if speculative_config is not None and speculative_config.ngram_abstain_on_miss:
+            # A lookup miss schedules a single target token even when K > 0.
+            return {1: max_num_seqs, decode_query_len: max_num_seqs}
         if (
             speculative_config is None
             or not speculative_config.uses_dynamic_speculative_decoding()
@@ -1912,6 +1915,26 @@ class VllmConfig:
                 self.scheduler_config.async_scheduling = False
             else:
                 self.scheduler_config.async_scheduling = True
+
+        spec = self.speculative_config
+        if (
+            spec is not None
+            and spec.ngram_abstain_on_miss
+            and (
+                spec.method not in ("ngram", "ngram_gpu")
+                or spec.custom_method is not None
+                or spec.uses_dynamic_speculative_decoding()
+                or self.scheduler_config.async_scheduling
+                or self.scheduler_config.max_num_seqs != 1
+                or self.parallel_config.pipeline_parallel_size != 1
+                or self.parallel_config.tensor_parallel_size != 1
+                or self.parallel_config.data_parallel_size != 1
+            )
+        ):
+            raise ValueError(
+                "ngram_abstain_on_miss requires ngram or ngram_gpu with fixed "
+                "draft width, --no-async-scheduling, --max-num-seqs 1 and TP=PP=DP=1."
+            )
 
         if self.parallel_config.disable_nccl_for_dp_synchronization is None:
             if self.scheduler_config.async_scheduling:

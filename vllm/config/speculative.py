@@ -550,6 +550,10 @@ class SpeculativeConfig:
     prompt_lookup_min: int | None = Field(default=None, ge=1)
     """Minimum size of ngram token window when using Ngram proposer. Defaults
     to `prompt_lookup_max` if set, otherwise 5."""
+    ngram_abstain_on_miss: bool = False
+    """Skip draft verification if the committed suffix has no earlier
+    continuation. Requires synchronous, single-request, fixed-width GPU
+    n-gram decoding on a single device."""
 
     # Alternative drafting strategies
     parallel_drafting: bool | None = None
@@ -757,6 +761,7 @@ class SpeculativeConfig:
             "use_local_argmax_reduction",
             "prompt_lookup_max",
             "prompt_lookup_min",
+            "ngram_abstain_on_miss",
             "parallel_drafting",
             "target_model_config",
             "target_parallel_config",

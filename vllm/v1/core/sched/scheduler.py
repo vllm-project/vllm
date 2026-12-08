@@ -346,6 +346,12 @@ class Scheduler(SchedulerInterface):
             )
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
+        self.ngram_abstain_lookup_size = (
+            speculative_config.prompt_lookup_min
+            if speculative_config is not None
+            and speculative_config.ngram_abstain_on_miss
+            else None
+        )
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window
@@ -2063,6 +2069,7 @@ class Scheduler(SchedulerInterface):
         keep_end = session.num_tokens - 1
         assert keep_end >= session.num_computed_tokens
         del session._all_token_ids[keep_end:]
+        session._ngram_seen = None
         del session.block_hashes[keep_end // self.hash_block_size :]
         session._output_token_ids.clear()
         assert session.prompt_token_ids is not None
@@ -3317,6 +3324,13 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Add newly generated spec token ids to the request.
+            if (
+                spec_token_ids
+                and self.ngram_abstain_lookup_size is not None
+                and not request.has_ngram_continuation(self.ngram_abstain_lookup_size)
+            ):
+                request.spec_token_ids = []
+                continue
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
                 request, spec_token_ids
             )

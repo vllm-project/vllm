@@ -119,6 +119,57 @@ from .utils import (
 pytestmark = pytest.mark.cpu_test
 
 
+@pytest.mark.parametrize("abstain", [False, True])
+def test_ngram_lookup_miss_schedules_one_target_token(abstain):
+    scheduler = create_scheduler(
+        max_num_seqs=1,
+        speculative_config=SpeculativeConfig(
+            method="ngram_gpu",
+            num_speculative_tokens=3,
+            prompt_lookup_min=2,
+            prompt_lookup_max=3,
+            ngram_abstain_on_miss=abstain,
+        ),
+    )
+    config = scheduler.vllm_config
+    assert config.get_decode_cudagraph_query_lens(4) == (
+        {1: 1, 4: 1} if abstain else {4: 1}
+    )
+    (req,) = create_requests(num_requests=1, num_tokens=16, ignore_eos=True)
+    scheduler.add_request(req)
+    step = scheduler.schedule()
+    # The prompt is all zeroes. The next suffixes (0, 1), (1, 0), (0, 0)
+    # exercise two misses followed by a hit on an overlapping prompt window.
+    for sampled, width in [(1, 1), (0, 1), (0, 4)]:
+        scheduler.update_from_output(
+            step,
+            ModelRunnerOutput(req_ids=[req.request_id], sampled_token_ids=[[sampled]]),
+        )
+        # MRv2 leaves the actual draft IDs on device for unconstrained requests.
+        scheduler.update_draft_token_ids(DraftTokenIds([req.request_id], [[-1] * 3]))
+        step = scheduler.schedule()
+        expected = width if abstain else 4
+        assert step.num_scheduled_tokens[req.request_id] == expected
+        assert (
+            len(step.scheduled_spec_decode_tokens.get(req.request_id, []))
+            == expected - 1
+        )
+
+
+@pytest.mark.parametrize("async_scheduling, max_num_seqs", [(True, 1), (False, 2)])
+def test_ngram_abstention_requires_single_request_sync_scheduler(
+    async_scheduling, max_num_seqs
+):
+    with pytest.raises(ValueError, match="ngram_abstain_on_miss requires"):
+        create_scheduler(
+            async_scheduling=async_scheduling,
+            max_num_seqs=max_num_seqs,
+            speculative_config=SpeculativeConfig(
+                method="ngram", num_speculative_tokens=3, ngram_abstain_on_miss=True
+            ),
+        )
+
+
 @pytest.mark.parametrize(
     ("async_scheduling", "outcome", "num_speculative_tokens"),
     [
