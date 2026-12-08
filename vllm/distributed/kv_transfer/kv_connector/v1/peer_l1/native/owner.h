@@ -608,6 +608,32 @@ class Owner {
     for (auto& [fd, client] : clients) close(fd);
   }
 
+  int retire_locked(int64_t row_id, int mode) {
+    auto& row = rows_.at(row_id);
+    for (const auto& key : row.aliases) {
+      directory_.erase(key);
+      event(key, false);
+    }
+    row.aliases.clear();
+    row.served = false;
+    published_[row_id] = 0;
+    // ABI retirement modes: 0 = aliases only, 1 = withhold, 2 = adopt pool ref.
+    if (row.pins && mode == 1 && !row.withheld) {
+      row.withheld = true;
+      ++withheld_;
+      if (withheld_ > window_)
+        throw std::logic_error("peer L1 window overflow");
+      changed(row_id);
+      budget_stats();
+    }
+    if (row.pins && mode == 2 && !row.absorbed) {
+      // Protect an in-use row before its local reference can be freed.
+      row.absorbed = true;
+      return 2;
+    }
+    return row.pins != 0;
+  }
+
  public:
   Owner(const char* endpoint, uint64_t epoch, size_t rows, uint64_t cap,
         uint64_t window, int lease_ms, size_t log_capacity,
@@ -697,30 +723,21 @@ class Owner {
   }
   int retire(int64_t row_id, int mode) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto& row = rows_.at(row_id);
-    for (const auto& key : row.aliases) {
-      directory_.erase(key);
-      event(key, false);
-    }
-    row.aliases.clear();
-    row.served = false;
-    published_[row_id] = 0;
-    // ABI retirement modes: 0 = aliases only, 1 = withhold, 2 = adopt pool ref.
-    if (row.pins && mode == 1 && !row.withheld) {
-      row.withheld = true;
-      ++withheld_;
-      if (withheld_ > window_)
-        throw std::logic_error("peer L1 window overflow");
-      changed(row_id);
-      budget_stats();
-    }
-    if (row.pins && mode == 2 && !row.absorbed) {
-      // Protect an in-use row before its local reference can be freed.
-      row.absorbed = true;
-      return 2;
-    }
-    return row.pins != 0;
+    return retire_locked(row_id, mode);
   }
+  size_t retire_popped(int64_t* rows, size_t n) {
+    size_t withheld = 0;
+    // Give grant and release RPCs a lock boundary even during large evictions.
+    constexpr size_t chunk = 64;
+    for (size_t start = 0; start < n; start += chunk) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (size_t i = start; i < std::min(start + chunk, n); ++i) {
+        if (retire_locked(rows[i], 1)) rows[withheld++] = rows[i];
+      }
+    }
+    return withheld;
+  }
+
   size_t deferred_rows(int64_t* out, size_t capacity) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::set<int64_t> rows;

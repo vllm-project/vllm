@@ -68,6 +68,9 @@ int64_t l1_owner_publish(void* owner, const Key* keys, const int64_t* rows,
 int64_t l1_owner_retire(void* owner, int64_t row, int withhold) noexcept {
   return checked([&] { return handle<Owner>(owner)->retire(row, withhold); });
 }
+int64_t l1_owner_retire_popped(void* owner, int64_t* rows, size_t n) noexcept {
+  return checked([&] { return handle<Owner>(owner)->retire_popped(rows, n); });
+}
 int64_t l1_owner_absorb(void* owner, int64_t* out, size_t n, uint64_t* stats,
                         uint64_t free_blocks, const int64_t* in_use,
                         size_t n_in_use, uint64_t deferred_snapshot) noexcept {

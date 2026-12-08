@@ -37,7 +37,12 @@ logger = init_logger(__name__)
 
 
 class BlockLeaseGuard(Protocol):
-    """Protect cached blocks while external readers access their contents."""
+    """Protect cached blocks while external readers access their contents.
+
+    A guard may also implement `on_uncached_batch(blocks)`. It receives
+    cached blocks already popped for reuse, in FIFO order, and returns the
+    block IDs to withhold.
+    """
 
     def on_cached(
         self,
@@ -780,12 +785,22 @@ class BlockPool:
 
     def _get_new_blocks_guarded(self, num_blocks: int) -> list[KVCacheBlock]:
         # Retirement can withhold rows, so guarded allocation may need another batch.
+        assert self.lease_guard is not None
+        retire_batch = getattr(self.lease_guard, "on_uncached_batch", None)
         ret: list[KVCacheBlock] = []
         while len(ret) < num_blocks:
             batch = self.free_block_queue.popleft_n(num_blocks - len(ret))
+            withheld = None
+            if retire_batch is not None and len(batch) > 1:
+                withheld = retire_batch([b for b in batch if b.block_hash is not None])
             for block in batch:
                 if block.block_hash is not None:
-                    _, pinned = self._retire_cached_block(block, popped=True)
+                    pinned = (
+                        self.lease_guard.on_uncached(block, popped=True)
+                        if withheld is None
+                        else block.block_id in withheld
+                    )
+                    self._evict_cached_block(block)
                     if pinned:
                         continue
                 assert block.ref_cnt == 0
@@ -840,29 +855,13 @@ class BlockPool:
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """Reset cached hash metadata and return whether a key was evicted."""
-        evicted, _ = self._retire_cached_block(block, popped=False)
-        return evicted
-
-    def _retire_cached_block(
-        self, block: KVCacheBlock, *, popped: bool
-    ) -> tuple[bool, bool]:
-        """If a block is cached in `cached_block_hash_to_block`, we reset its hash
-        metadata and evict it from the cache.
-
-        Args:
-            block: The block to evict.
-            popped: Whether allocation already removed it from the free queue.
-
-        Returns:
-            Whether a key was evicted and whether a reader still pins the row.
-
-        """
-        pinned = False
         if self.lease_guard is not None and block.block_hash is not None:
-            pinned = self.lease_guard.on_uncached(block, popped=popped)
-            if pinned and not popped and block.ref_cnt == 0:
+            pinned = self.lease_guard.on_uncached(block, popped=False)
+            if pinned and block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+        return self._evict_cached_block(block)
 
+    def _evict_cached_block(self, block: KVCacheBlock) -> bool:
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
@@ -870,10 +869,10 @@ class BlockPool:
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
-            return False, pinned
+            return False
 
         self._emit_block_removed_events(evicted_hashes)
-        return True, pinned
+        return True
 
     def return_withheld(self, blocks: list[KVCacheBlock]) -> None:
         """Return retired, unreferenced blocks withheld by a lease guard."""

@@ -470,6 +470,23 @@ class PeerScheduler:
             assert self._reserve >= 0
         return pinned
 
+    def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
+        """Retire cached rows already popped from the free queue."""
+        if len(blocks) < 8:
+            return {b.block_id for b in blocks if self.on_uncached(b, popped=True)}
+        for block in blocks:
+            if self._decode_order is not None:
+                self._decode_order.forget(block)
+            self._pending.pop(block.block_id, None)
+        published = self._published
+        if self._owner is None or published is None:
+            return set()
+        rows = [b.block_id for b in blocks if published[b.block_id]]
+        withheld = self._owner.retire_popped(rows) if rows else set()
+        self._reserve -= len(withheld)
+        assert self._reserve >= 0
+        return withheld
+
     def admission_reserve(self) -> int:
         return self._reserve
 

@@ -1159,6 +1159,26 @@ def test_adaptive_window_preserves_multigroup_allocation(
     assert pool.reset_prefix_cache()
 
 
+def test_batch_eviction_withholds_only_pinned_rows_in_pool_order(adaptive_peer):
+    peer, pool, channel = adaptive_peer(300, 32)
+    blocks, keys = _publish_blocks(peer, pool, 130)
+    pool.free_blocks(blocks, evict_first=True)
+    pinned = (0, 64, 129)
+    grant = channel.acquire_exact([keys[i] for i in pinned])
+    reserve = peer.admission_reserve()
+    allocated = pool.get_new_blocks(len(blocks))
+    reusable = [b for i, b in enumerate(blocks) if i not in pinned]
+    assert allocated[: len(reusable)] == reusable
+    assert all(blocks[i] not in allocated for i in pinned)
+    assert all(b.block_hash is None for b in blocks)
+    assert peer.admission_reserve() == reserve - len(pinned)
+    assert channel.acquire_exact([keys[64]]) is None
+    channel.cancel_unsubmitted(grant.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
+    peer.build()
+    assert pool.get_new_blocks(len(pinned)) == [blocks[i] for i in pinned]
+
+
 def test_pinned_in_use_invalidation_adopts_a_pool_lease(adaptive_peer):
     peer, pool, channel = adaptive_peer(100, 10)
     blocks, keys = _publish_blocks(peer, pool, 1)

@@ -82,6 +82,7 @@ def library():
         "owner_describe": [ptr, ptr, size, ptr, size],
         "owner_publish": [ptr, ptr, ptr, size],
         "owner_retire": [ptr, ctypes.c_int64, integer],
+        "owner_retire_popped": [ptr, ptr, size],
         "owner_absorb": [ptr, ptr, size, ptr, u64, ptr, size, u64],
         "owner_deferred_rows": [ptr, ptr, size],
         "owner_complete_absorb": [ptr, u64, ptr],
@@ -275,6 +276,14 @@ class NativeOwner:
         2 requires the scheduler to take a pool reference before local free.
         """
         return self._lib.l1_owner_retire(self._handle, row, 1 if withhold else 2)
+
+    def retire_popped(self, rows: list[int]) -> set[int]:
+        """Retire free rows in pool order and return the ones still pinned."""
+        row_ids = np.asarray(rows, dtype=np.int64)
+        n = self._lib.l1_owner_retire_popped(
+            self._handle, row_ids.ctypes.data, len(row_ids)
+        )
+        return set(row_ids[:n].tolist())
 
     def absorb(
         self,
