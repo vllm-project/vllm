@@ -1377,6 +1377,8 @@ def test_kernel_block_sizes_follow_each_groups_layers():
         _DraftAwareBackend, full_layer(spec), "target"
     )
     draft_config = customize_layer_config(_DraftAwareBackend, full_layer(spec), "draft")
+    assert target_config.native_block_sizes == (64, 512)
+    assert draft_config.native_block_sizes == (64,)
     assert target_config.supports_native_block_size
     assert not draft_config.supports_native_block_size
     assert target_config == draft_config

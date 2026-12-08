@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_config_builder import (
 )
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
+    resolve_dcp_kv_block_size,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1038,6 +1039,7 @@ def get_kv_cache_groups_from_builder(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
+    workers: list[dict[str, KVCacheLayerConfig]] | None = None,
 ) -> list[KVCacheGroup]:
     """Group the layers with the builder and check the result.
 
@@ -1045,6 +1047,21 @@ def get_kv_cache_groups_from_builder(
     model's `SupportsKVCacheGrouping` or a platform builder.
     """
     groups = builder.get_kv_cache_groups(vllm_config, layer_configs)
+    cache = vllm_config.cache_config
+    if (
+        len(groups) > 1
+        and cache.cache_dtype == "auto"
+        and vllm_config.quant_config is not None
+        and vllm_config.quant_config.has_layerwise_kv_cache()
+        and type(builder) is DefaultKVCacheConfigBuilder
+        and not vllm_config.model_config.supports_kv_cache_grouping
+        and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        and cache.num_gpu_blocks_override is None
+        and cache.get_resolved_kv_cache_layout().is_block_outermost
+    ):
+        groups = _plan_mixed_attention_rows(
+            vllm_config, layer_configs, workers or [layer_configs], groups
+        )
     _check_exact_partition(groups, layer_configs)
     return groups
 
@@ -1335,6 +1352,147 @@ def _project_kv_cache_groups_to_worker(
     return projected_groups
 
 
+def _attention_plan_costs(
+    config: VllmConfig,
+    groups: list[KVCacheGroup],
+    stages: Sequence[dict[str, KVCacheLayerConfig]],
+) -> list[tuple[int, int]]:
+    """Physical row width and bytes per max-length request on each PP stage."""
+    blocks = sum(group.max_allocated_blocks_per_request(config) for group in groups)
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    result = []
+    for worker in stages:
+        projected = _project_kv_cache_groups_to_worker(groups, worker)
+        row = _get_kv_cache_bytes_per_block(projected, layout)
+        result.append((row, row * blocks))
+    return result
+
+
+def _plan_mixed_attention_rows(
+    config: VllmConfig,
+    layers: dict[str, KVCacheLayerConfig],
+    workers: list[dict[str, KVCacheLayerConfig]],
+    original: list[KVCacheGroup],
+) -> list[KVCacheGroup]:
+    """Choose a row width and stripe each allocation policy across block tables."""
+    policies: dict[ManagerConfig, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+    quant_modes = set()
+    for name, layer in layers.items():
+        spec = layer.spec
+        if (
+            type(spec) is not AttentionSpec
+            or spec.page_size_padded is not None
+            or spec.tokens_per_state != 1
+            or layer.manager_cls not in (FullAttentionManager, SlidingWindowManager)
+        ):
+            return original
+        policies[layer.manager_config][name] = layer
+        quant_modes.add(spec.kv_quant_mode)
+
+    if len(quant_modes) < 2:
+        return original
+
+    # A smaller native page must work on every rank that owns the layer.
+    # Keep an explicit block or hash granularity and any connector's geometry.
+    cache = config.cache_config
+    keep_sizes = (
+        cache.user_specified_block_size
+        or cache.prefix_match_unit is not None
+        or config.kv_transfer_config is not None
+    )
+    parallel = config.parallel_config
+    interleave = (
+        parallel.cp_kv_cache_interleave_size
+        if max(
+            parallel.decode_context_parallel_size,
+            parallel.prefill_context_parallel_size,
+        )
+        > 1
+        else 1
+    )
+    widths: set[int] = set()
+    options: list[list[tuple[KVCacheGroup, int, int]]] = []
+    for policy, bucket in policies.items():
+        first = next(iter(bucket.values()))
+        if any(layer.spec != first.spec for layer in bucket.values()):
+            return original
+        block_size = first.spec.block_size
+        sizes = set(first.native_block_sizes)
+        for worker in workers:
+            for name in bucket.keys() & worker.keys():
+                sizes.intersection_update(worker[name].native_block_sizes)
+        if first.spec.dcp_sharded:
+            sizes = {size for size in sizes if size % interleave == 0}
+        if block_size not in sizes:
+            return original
+        variants = []
+        for size in sorted({block_size} if keep_sizes else sizes, reverse=True):
+            spec = first.spec.copy_with_new_block_size(size)
+            group = KVCacheGroup(
+                dict.fromkeys(bucket, spec), policy, size, spec.dcp_sharded
+            )
+            page = spec.page_size_bytes
+            variants.append(
+                (group, page, group.max_allocated_blocks_per_request(config))
+            )
+            widths.update(page * count for count in range(1, len(bucket) + 1))
+        options.append(variants)
+
+    stages = list({frozenset(worker): worker for worker in workers if worker}.values())
+    dcp = config.parallel_config.decode_context_parallel_size
+    grid = math.lcm(*(resolve_dcp_kv_block_size(group, dcp) for group in original))
+
+    def costs(groups: list[KVCacheGroup]) -> list[tuple[int, int, int]]:
+        # Include the reserved null row for admission. The last term measures
+        # the storage for a complete grid of cacheable history across policies.
+        prefix_rows = sum(grid // resolve_dcp_kv_block_size(g, dcp) for g in groups)
+        return [
+            (cost, cost + row, prefix_rows * row)
+            for row, cost in _attention_plan_costs(config, groups, stages)
+        ]
+
+    baseline = costs(original)
+
+    def score(costs: list[tuple[int, int, int]], count: int) -> tuple[int, int, int]:
+        return max(c[0] for c in costs), max(c[2] for c in costs), count
+
+    best, best_score = original, score(baseline, len(original))
+    seen = set()
+    for width in sorted(widths):
+        # Under a fixed width each policy can independently minimize the number
+        # of block IDs it needs. Only widths at the end of a layer page matter.
+        chosen = []
+        for variants in options:
+            best_policy = None
+            for group, page, blocks in variants:
+                if width < page:
+                    continue
+                count = cdiv(len(group.kv_cache_specs), width // page)
+                key = (count * blocks, count * (grid // group.block_size), count)
+                if best_policy is None or key < best_policy[0]:
+                    best_policy = (key, group, count)
+            if best_policy is None:
+                break
+            chosen.append((best_policy[1], best_policy[2]))
+        signature = tuple((group.block_size, count) for group, count in chosen)
+        if len(chosen) != len(options) or signature in seen:
+            continue
+        seen.add(signature)
+        groups = []
+        for group, count in chosen:
+            names = group.layer_names
+            for i in range(count):
+                specs = {name: group.kv_cache_specs[name] for name in names[i::count]}
+                groups.append(replace(group, kv_cache_specs=specs))
+        candidate = costs(groups)
+        rank = score(candidate, len(groups))
+        if rank < best_score and all(
+            a <= b for new, old in zip(candidate, baseline) for a, b in zip(new, old)
+        ):
+            best, best_score = groups, rank
+    return best
+
+
 def prefer_packed_attention_layout(
     vllm_config: VllmConfig,
     workers: list[dict[str, KVCacheLayerConfig]],
@@ -1375,24 +1533,18 @@ def prefer_packed_attention_layout(
     # both alternatives. TP replicas can share the same projected cost.
     probe = copy(vllm_config)
     probe.cache_config = copy(vllm_config.cache_config)
-    stages = {frozenset(worker): worker for worker in workers if worker}
+    stages = list({frozenset(worker): worker for worker in workers if worker}.values())
 
     def costs(layout: KVCacheLayout) -> list[tuple[int, int]]:
         probe.cache_config.kv_cache_layout = layout.name
         groups = get_global_kv_cache_groups(probe, workers)
-        blocks = sum(group.max_allocated_blocks_per_request(probe) for group in groups)
-        costs_by_stage = []
-        for worker in stages.values():
-            projected = _project_kv_cache_groups_to_worker(groups, worker)
-            row = _get_kv_cache_bytes_per_block(projected, layout)
-            costs_by_stage.append((row, row * blocks))
-        return costs_by_stage
+        return _attention_plan_costs(probe, groups, stages)
 
     # A narrower row can still consume more memory if a request needs more
     # block IDs. Also account for the permanently reserved null row.
     baseline, candidate = costs(default), costs(packed)
     return all(
-        row <= old_row and cost <= old_cost
+        cost + row <= old_cost + old_row and cost <= old_cost
         for (row, cost), (old_row, old_cost) in zip(candidate, baseline)
     ) and any(cost < old_cost for (_, cost), (_, old_cost) in zip(candidate, baseline))
 
@@ -1628,7 +1780,9 @@ def get_global_kv_cache_groups(
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
+    return get_kv_cache_groups_from_builder(
+        builder, vllm_config, merged_layer_configs, workers=layer_configs
+    )
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
