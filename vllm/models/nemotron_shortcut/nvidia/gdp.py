@@ -449,9 +449,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             prefix=f"{prefix}.in_proj",
         )
         install_gdp_in_proj_loaders(self.in_proj, in_proj_blocks, tp_size, tp_rank)
-        # The GDP op reads strided rows, so an NVFP4 linear that pads its output
-        # may hand it back as a view instead of a sliced copy.
-        self.in_proj._nvfp4_slice_view = True
         self.conv1d = nn.Conv1d(
             self.conv_dim,
             self.conv_dim,
