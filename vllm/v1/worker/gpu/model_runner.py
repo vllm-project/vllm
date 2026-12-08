@@ -181,6 +181,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
+from vllm.v1.worker.gpu.spec_decode.profiling import profile_rejection_sampling
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
@@ -1115,9 +1116,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
         if self.is_last_pp_rank:
+            assert hidden_states is not None
             assert sample_hidden_states is not None
             if self.pooling_runner is None:
                 self._dummy_sampler_run(sample_hidden_states)
+                profile_rejection_sampling(
+                    self, hidden_states, sample_hidden_states.shape[0]
+                )
             else:
                 self._dummy_pooler_run(hidden_states)
 
