@@ -1130,12 +1130,17 @@ class RoutedExperts(PluggableLayer):
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
                 if is_fused:
+                    num_logical = self.moe_config.num_logical_experts
+                    num_redundant = self.moe_config.num_experts - num_logical
+                    if num_redundant and len(loaded_experts) != num_logical:
+                        raise ValueError(
+                            f"Stacked weight {qual_name!r} holds "
+                            f"{len(loaded_experts)} experts, expected {num_logical}"
+                        )
                     # Redundant physical experts replicate their logical one.
                     physical_to_logical = (
                         EplbState.build_initial_global_physical_to_logical_map(
-                            len(loaded_experts),
-                            self.moe_config.num_experts
-                            - self.moe_config.num_logical_experts,
+                            len(loaded_experts), num_redundant
                         )
                     )
                     loaded_experts = [loaded_experts[i] for i in physical_to_logical]
