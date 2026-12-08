@@ -19,6 +19,7 @@ import pytest
 import requests
 import torch
 from PIL import Image, ImageChops
+from requests.adapters import HTTPAdapter
 from urllib3.response import HTTPResponse
 
 import vllm.envs as envs
@@ -113,7 +114,7 @@ def test_fetch_image_http_redirect(
     def send(adapter, request, **kwargs):
         return adapter.build_response(request, responses.pop(request.url))
 
-    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr(HTTPAdapter, "send", send)
     monkeypatch.setitem(vars(envs), "VLLM_MEDIA_CACHE", "")
     monkeypatch.setitem(vars(envs), "VLLM_MEDIA_URL_ALLOW_REDIRECTS", follow_redirects)
     monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", 1)
