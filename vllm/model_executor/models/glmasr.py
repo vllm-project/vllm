@@ -382,7 +382,6 @@ class GlmAsrEncoderLayer(nn.Module):
 
 _MAX_GRAPH_TOKENS = 4096
 _MAX_GRAPH_SEGS = 64
-_GRAPH_SEG_LADDER = (1, 2, 4, 8, 16, 32, 64)
 
 
 def _graph_tok_ladder(max_tokens: int = _MAX_GRAPH_TOKENS) -> list[int]:
@@ -495,13 +494,6 @@ class GlmAsrEncoder(nn.Module):
         return output_lengths_conv1, output_lengths_conv2
 
     # ---------- CUDA graphs ----------
-    @staticmethod
-    def _seg_bucket(n: int) -> int | None:
-        for bucket in _GRAPH_SEG_LADDER:
-            if bucket >= n:
-                return bucket
-        return None
-
     def _tok_bucket(self, n: int) -> int | None:
         for bucket in self._graph_tok_ladder:
             if bucket >= n:
@@ -567,22 +559,23 @@ class GlmAsrEncoder(nn.Module):
         hidden = self.config.hidden_size
         rotary_half = self.rotary_emb(1).size(-1)
         for tokens in self._graph_tok_ladder:
-            for segments in _GRAPH_SEG_LADDER:
-                x = torch.zeros(tokens, hidden, dtype=dtype, device=device)
-                cos = torch.zeros(tokens, rotary_half, dtype=dtype, device=device)
-                sin = torch.zeros_like(cos)
-                cu_seqlens = torch.zeros(segments + 2, dtype=torch.int32, device=device)
-                cu_seqlens[1:] = tokens
-                max_seqlen = self._graph_maxlen(tokens)
-                for _ in range(2):
-                    self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
-                torch.accelerator.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=self._graph_pool):
-                    out = self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
-                if self._graph_pool is None:
-                    self._graph_pool = graph.pool()
-                self._graphs[(tokens, segments)] = (graph, x, cos, sin, cu_seqlens, out)
+            x = torch.zeros(tokens, hidden, dtype=dtype, device=device)
+            cos = torch.zeros(tokens, rotary_half, dtype=dtype, device=device)
+            sin = torch.zeros_like(cos)
+            cu_seqlens = torch.zeros(
+                _MAX_GRAPH_SEGS + 2, dtype=torch.int32, device=device
+            )
+            cu_seqlens[1:] = tokens
+            max_seqlen = self._graph_maxlen(tokens)
+            for _ in range(2):
+                self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
+            torch.accelerator.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._graph_pool):
+                out = self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
+            if self._graph_pool is None:
+                self._graph_pool = graph.pool()
+            self._graphs[tokens] = (graph, x, cos, sin, cu_seqlens, out)
         torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
 
@@ -606,6 +599,26 @@ class GlmAsrEncoder(nn.Module):
             self._graphs = {}
             self._use_graph = False
             torch.accelerator.empty_cache()
+        for item in self._full_graphs.values():
+            item[0].replay()
+        for item in self._graphs.values():
+            item[0].replay()
+        torch.accelerator.synchronize()
+        try:
+            warm_items = 32
+            warm_frames = 400
+            feats = torch.zeros(
+                warm_items,
+                self.conv1.in_channels,
+                warm_frames + 2,
+                dtype=self.conv1.weight.dtype,
+                device=self.conv1.weight.device,
+            )
+            lens = torch.full((warm_items,), warm_frames, dtype=torch.long)
+            self.forward(feats, lens)
+            torch.accelerator.synchronize()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GLM-ASR graph warmup failed: %s", exc)
         logger.info(
             "GLM-ASR packed graphs: full=%d transformer=%d",
             len(self._full_graphs),
@@ -627,17 +640,12 @@ class GlmAsrEncoder(nn.Module):
         graph.replay()
         return out[:n].clone()
 
-    def _run_transformer(self, packed, cos, sin, cu_seqlens, max_seqlen, lengths):
+    def _run_transformer(self, packed, cos, sin, cu_seqlens, max_seqlen):
         if not self._use_graph or not self._graphs:
             return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
         num_tokens = packed.size(0)
         tokens = self._tok_bucket(num_tokens)
-        segments = self._seg_bucket(sum(1 for n in lengths if n > 0))
-        item = (
-            self._graphs.get((tokens, segments))
-            if tokens is not None and segments is not None
-            else None
-        )
+        item = self._graphs.get(tokens) if tokens is not None else None
         if item is None:
             return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
         graph, x_buf, cos_buf, sin_buf, cu_buf, out = item
@@ -742,7 +750,6 @@ class GlmAsrEncoder(nn.Module):
                     rotary_sin,
                     cu_seqlens,
                     max_seqlen,
-                    chunk_lengths,
                 )
             )
         return torch.cat(outputs, dim=0), lengths
