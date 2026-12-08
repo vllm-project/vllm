@@ -938,16 +938,21 @@ RUN --mount=type=cache,target=/opt/pip/cache \
 # TODO (huydhn): There is no prebuilt gdrcopy package on 12.9 at the moment
 ARG GDRCOPY_CUDA_VERSION=12.8
 ARG GDRCOPY_OS_VERSION=Ubuntu24_04
+ARG INSTALL_GDRCOPY=true
 ARG TARGETPLATFORM
 COPY tools/install_gdrcopy.sh /tmp/install_gdrcopy.sh
 RUN set -eux; \
-    case "${TARGETPLATFORM}" in \
-      linux/arm64) UUARCH="aarch64" ;; \
-      linux/amd64) UUARCH="x64" ;; \
-      *) echo "Unsupported TARGETPLATFORM: ${TARGETPLATFORM}" >&2; exit 1 ;; \
-    esac; \
-    /tmp/install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "${GDRCOPY_CUDA_VERSION}" "${UUARCH}" && \
-    rm /tmp/install_gdrcopy.sh
+    if [ "${INSTALL_GDRCOPY}" != "true" ]; then \
+      echo "Skipping gdrcopy (INSTALL_GDRCOPY=${INSTALL_GDRCOPY})"; \
+    else \
+      case "${TARGETPLATFORM}" in \
+        linux/arm64) UUARCH="aarch64" ;; \
+        linux/amd64) UUARCH="x64" ;; \
+        *) echo "Unsupported TARGETPLATFORM: ${TARGETPLATFORM}" >&2; exit 1 ;; \
+      esac; \
+      /tmp/install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "${GDRCOPY_CUDA_VERSION}" "${UUARCH}" && \
+      rm /tmp/install_gdrcopy.sh; \
+    fi
 
 # Install vllm-openai dependencies (saves ~2.6s per build)
 # These are stable packages that don't depend on vLLM itself

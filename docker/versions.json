@@ -82,6 +82,9 @@
     "GDRCOPY_OS_VERSION": {
       "default": "Ubuntu24_04"
     },
+    "INSTALL_GDRCOPY": {
+      "default": "true"
+    },
     "TIMM_VERSION": {
       "default": ">=1.0.17"
     },

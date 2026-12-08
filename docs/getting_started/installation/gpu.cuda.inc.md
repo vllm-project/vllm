@@ -290,6 +290,17 @@ release tags are no longer published. Use `latest` or `v<version>` instead of
 use `latest-x86_64` / `latest-aarch64` or `v<version>-x86_64` /
 `v<version>-aarch64`.
 
+To build an image on Ubuntu 26.04 instead, use the `openai-ubuntu2604` bake
+target:
+
+```bash
+cd docker && docker buildx bake openai-ubuntu2604
+```
+
+Ubuntu 26.04 images are currently built without gdrcopy because NVIDIA does
+not publish a 26.04 package yet. GPUDirect RDMA through gdrcopy is therefore
+unavailable in that image; everything else is unchanged.
+
 ```bash
 docker run --runtime nvidia --gpus all \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
