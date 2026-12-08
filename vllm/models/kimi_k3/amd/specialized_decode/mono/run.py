@@ -301,6 +301,11 @@ PIN_K2 = (
 )  # fmt: skip
 
 
+# the widest step whose K1 x copy is issued whole (``RunBuild.xbn``): 0 VGPR
+# spills at every AttnRes source count up to here
+XB_ALL = 10
+
+
 @dataclass(frozen=True)
 class RunBuild:
     tokens: int  # S
@@ -313,7 +318,8 @@ class RunBuild:
     onorm_eps: float = 1e-5
     lower_bound: float = -5.0
     stream_states: bool = False
-    inproj: int = 3
+    # -1: by width, with ``xbn`` (``__post_init__``)
+    inproj: int = -1
     lines: bool = True
     kda0: int = 0
     # K2's
@@ -337,7 +343,7 @@ class RunBuild:
     # the core hand-off's wait on an o_proj CTA: 1 the KDA tasks' flags (a
     # thread a flag), then the tagged rows; 0 the tagged rows alone; 2 as 1
     # behind one thread's wait for one of the last tasks' flags
-    cflag: int = 1
+    cflag: int = 0
     # the core wait's cadence: 0 the mailbox's spin (a poll a ~30 ns), n > 0
     # a re-load every n x 64 clocks until the flag is up (then the mailbox's
     # poll: its fail-stop). CTAs that spin on a flag while the KDA tasks run
@@ -354,8 +360,11 @@ class RunBuild:
     # chunk, every wait behind the weight loads in flight
     xb: int = 1
     # K1's x copy: loads a batch (0: all 14 at 8 rows; a batch's 4 registers a
-    # load are held next to the in_proj operands in flight)
-    xbn: int = 7
+    # load are held next to the in_proj operands in flight). -1: by width,
+    # with ``inproj``: up to ``XB_ALL`` rows the whole copy at once and one
+    # in_proj chunk less in front of it (0, 2), wider 7 and the standalone
+    # K1's 3 (there the whole copy at once spills VGPRs)
+    xbn: int = -1
     # a layer's row fields read once where a body starts (``RowArgs.pin``): 1
     # the KDA tasks', 2 K1's slices' and K2's too; 0 where a stage reads them
     pre: int = 1
@@ -368,7 +377,7 @@ class RunBuild:
     # weights are issued when its KDA task ends and its core poll waits behind
     # them: 2.7 us on the last CTA), 1 on the CTAs behind the KDA tasks' only
     # (``omap_of``), their weights in flight from their gemv's end
-    omap: int = 0
+    omap: int = 1
     # a thread's wave / lane index: 1 the wave a scalar (the wave's first
     # thread is wave-uniform), the lane ``lane_iota``; 0 both from the rebuilt
     # thread index (per-lane arithmetic where the standalone bodies' is scalar)
@@ -376,27 +385,34 @@ class RunBuild:
     # a CTA's K2 work ends with its stores drained (1): what a wave still has
     # in flight where the next layer's K1 starts counts against that K1's
     # first loads (``vmcnt`` counts stores)
-    kdr: int = 0
+    kdr: int = 1
     # ug's LDS operand addresses: 1 one base a region + a constant a step, 2
     # the base also made inside the task (``moe.stage_ug``); 0 as written for
     # the standalone K2 (there the compiler gets to the same form by itself)
-    ugp: int = 0
+    ugp: int = 1
     # a thread's indices rebuilt behind a fresh read of the row's opaque zero:
     # 1 where K2 starts, 2 also in front of and behind the routed experts' ug
     # loop. What a stage derives from the thread index is then not the value
     # an earlier stage derived (one register held from that stage to this
     # one's last use): the ug loop's register pressure is the standalone K2's,
     # and its MFMA chain's LDS reads go a step ahead again
-    fw: int = 0
+    fw: int = 2
     # the gated norm's weight loaded in front of its poll (1), not behind it
-    nwp: int = 0
+    nwp: int = 1
     # the recurrence's state stores issued behind the task's core rows (1), not
     # in front of its ONRM put: a wave's stores retire in order
-    std: int = 0
+    std: int = 1
     # K2's shared gate / up x copy: 1 loads-first when ``xb`` is (as K1's x), 0
     # as the standalone K2 writes it (that copy hides behind the w_sgu stream:
     # loads-first costs the standalone K2 0.2 us, rootcause.md "Stream test")
     gx: int = 1
+
+    def __post_init__(self):
+        wide = self.tokens > XB_ALL
+        if self.xbn < 0:
+            object.__setattr__(self, "xbn", 7 if wide else 0)
+        if self.inproj < 0:
+            object.__setattr__(self, "inproj", 3 if wide else 2)
 
 
 ABI = KernelAbi(
