@@ -551,7 +551,8 @@ def rocm_unquantized_gemm_impl(
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
     # RDNA4 skips this path when the variable is unset: disabling it measured
-    # 3.4 -> 17.4 tok/s decode on gfx1201. An explicit setting always wins.
+    # 3.4 -> 17.4 tok/s decode on gfx1201 with --enforce-eager. An explicit
+    # setting always wins.
     skinny_gemm_enabled = (
         (
             envs.VLLM_ROCM_USE_SKINNY_GEMM
