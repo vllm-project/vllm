@@ -55,10 +55,12 @@ steps:
   - vllm/v1/worker/gpu/pp_utils.py
   - tests/basic_correctness/
   - tests/model_executor/model_loader/test_sharded_state_loader.py
+  - tests/model_executor/test_minicpmv4_7.py
   - tests/models/
   commands:
   - TARGET_TEST_SUITE=L4 pytest tests/basic_correctness/ -v -s -m 'distributed(num_gpus=2)'
   - CUDA_VISIBLE_DEVICES=0,1 pytest -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)'
+  - pytest -v -s tests/model_executor/test_minicpmv4_7.py -m 'distributed(num_gpus=2)'
   - pytest tests/models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)'
   - pytest tests/models/language -v -s -m 'distributed(num_gpus=2)'
   - pytest tests/models/multimodal -v -s -m 'distributed(num_gpus=2)' --ignore tests/models/multimodal/generation/test_whisper.py
@@ -90,10 +92,12 @@ steps:
       - vllm/platforms/rocm.py
       - tests/basic_correctness/
       - tests/model_executor/model_loader/test_sharded_state_loader.py
+      - tests/model_executor/test_minicpmv4_7.py
       - tests/models/
       commands:
       - TARGET_TEST_SUITE=MI300 pytest tests/basic_correctness/ -v -s -m 'distributed(num_gpus=2)'
       - HIP_VISIBLE_DEVICES=0,1 pytest -v -s tests/model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)'
+      - pytest -v -s tests/model_executor/test_minicpmv4_7.py -m 'distributed(num_gpus=2)'
       - pytest tests/models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)'
       - pytest tests/models/language -v -s -m 'distributed(num_gpus=2)'
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'

@@ -509,6 +509,30 @@ def _slice_dp_worker(
         cleanup_dist_env_and_memory()
 
 
+def _run_and_join_workers(procs: list, timeout: float = 60.0) -> None:
+    """Start workers, wait up to `timeout` seconds, and clean up any stragglers."""
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=timeout)
+        timed_out = [p for p in procs if p.is_alive()]
+        assert not timed_out, f"Worker(s) timed out after {timeout}s"
+        for p in procs:
+            assert p.exitcode == 0, f"Worker exited with code {p.exitcode}"
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            if p.is_alive():
+                p.join(timeout=5.0)
+        for p in procs:
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5.0)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_vision_encode_trims_inherited_padding(tmp_path):
     """Slices carrying trailing padding wider than their own `tgt_sizes` must
@@ -524,9 +548,7 @@ def test_vision_encode_trims_inherited_padding(tmp_path):
         target=_slice_dp_worker,
         args=(0, 1, get_open_port(), str(tmp_path), out_path),
     )
-    p.start()
-    p.join(timeout=60)
-    assert p.exitcode == 0
+    _run_and_join_workers([p])
     res = torch.load(out_path, weights_only=True)
     assert res["err"] is None, res["err"]
     out_16x, out_4x, out_single = res["payload"]
@@ -548,6 +570,7 @@ def test_vision_encode_trims_inherited_padding(tmp_path):
     torch.testing.assert_close(out_single[0], out_16x[0], atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.distributed(num_gpus=2)
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.accelerator.device_count() < 2,
     reason="requires at least 2 GPUs",
@@ -568,9 +591,7 @@ def test_vision_slice_dp_tp2_matches_unsharded(tmp_path):
         target=_slice_dp_worker,
         args=(0, 1, get_open_port(), str(tmp_path), ref_path),
     )
-    p_ref.start()
-    p_ref.join(timeout=60)
-    assert p_ref.exitcode == 0
+    _run_and_join_workers([p_ref])
     ref_res = torch.load(ref_path, weights_only=True)
     assert ref_res["err"] is None, ref_res["err"]
     ref_payload = ref_res["payload"]
@@ -585,12 +606,7 @@ def test_vision_slice_dp_tp2_matches_unsharded(tmp_path):
         )
         for r in range(2)
     ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=60)
-    for p in procs:
-        assert p.exitcode == 0
+    _run_and_join_workers(procs)
 
     for r in range(2):
         res = torch.load(dp_paths[r], weights_only=True)
