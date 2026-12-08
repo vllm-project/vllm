@@ -4092,104 +4092,104 @@
     "vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py": [
       {
         "rule": "missing-argument",
-        "startColumn": 11,
-        "endColumn": 5,
+        "startColumn": 15,
+        "endColumn": 9,
         "lineCount": 8
       },
       {
         "rule": "unknown-argument",
-        "startColumn": 8,
-        "endColumn": 37,
+        "startColumn": 12,
+        "endColumn": 41,
         "lineCount": 1
       },
       {
         "rule": "unknown-argument",
-        "startColumn": 8,
-        "endColumn": 30,
+        "startColumn": 12,
+        "endColumn": 34,
         "lineCount": 1
       },
       {
         "rule": "unknown-argument",
-        "startColumn": 8,
-        "endColumn": 27,
+        "startColumn": 12,
+        "endColumn": 31,
         "lineCount": 1
       },
       {
         "rule": "unknown-argument",
-        "startColumn": 8,
-        "endColumn": 63,
+        "startColumn": 12,
+        "endColumn": 67,
         "lineCount": 1
       },
       {
         "rule": "unsupported-base",
-        "startColumn": 53,
-        "endColumn": 64,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 25,
-        "endColumn": 51,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 27,
-        "endColumn": 55,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-argument",
-        "startColumn": 37,
-        "endColumn": 13,
-        "lineCount": 10
-      },
-      {
-        "rule": "unknown-argument",
-        "startColumn": 16,
-        "endColumn": 39,
-        "lineCount": 1
-      },
-      {
-        "rule": "unknown-argument",
-        "startColumn": 16,
-        "endColumn": 85,
-        "lineCount": 1
-      },
-      {
-        "rule": "unknown-argument",
-        "startColumn": 16,
-        "endColumn": 61,
-        "lineCount": 1
-      },
-      {
-        "rule": "unknown-argument",
-        "startColumn": 16,
-        "endColumn": 55,
+        "startColumn": 57,
+        "endColumn": 68,
         "lineCount": 1
       },
       {
         "rule": "missing-union-attribute",
         "startColumn": 29,
-        "endColumn": 62,
+        "endColumn": 55,
         "lineCount": 1
       },
       {
         "rule": "missing-union-attribute",
-        "startColumn": 16,
-        "endColumn": 48,
+        "startColumn": 31,
+        "endColumn": 59,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-argument",
+        "startColumn": 41,
+        "endColumn": 17,
+        "lineCount": 10
+      },
+      {
+        "rule": "unknown-argument",
+        "startColumn": 20,
+        "endColumn": 43,
+        "lineCount": 1
+      },
+      {
+        "rule": "unknown-argument",
+        "startColumn": 20,
+        "endColumn": 89,
+        "lineCount": 1
+      },
+      {
+        "rule": "unknown-argument",
+        "startColumn": 20,
+        "endColumn": 65,
+        "lineCount": 1
+      },
+      {
+        "rule": "unknown-argument",
+        "startColumn": 20,
+        "endColumn": 59,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 33,
+        "endColumn": 66,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 20,
+        "endColumn": 52,
         "lineCount": 1
       },
       {
         "rule": "invalid-assignment",
-        "startColumn": 16,
-        "endColumn": 46,
+        "startColumn": 20,
+        "endColumn": 50,
         "lineCount": 1
       },
       {
         "rule": "missing-union-attribute",
-        "startColumn": 39,
-        "endColumn": 86,
+        "startColumn": 20,
+        "endColumn": 67,
         "lineCount": 1
       }
     ],
