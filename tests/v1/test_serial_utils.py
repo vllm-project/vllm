@@ -584,3 +584,54 @@ def test_zero_copy_frames_survive_without_caller_side_references():
         assert torch.equal(decoded.prompt_embeds, expected)
         push.close(linger=0)
         pull.close(linger=0)
+
+
+@pytest.mark.parametrize(
+    "rows_per_output",
+    [
+        # Outputs without logprobs before, between and after ones with them,
+        # and multi-position (spec decode) outputs.
+        [None, 1, None, 3, 1, None, 2, None],
+        [1, 1, 1],
+    ],
+)
+@pytest.mark.parametrize("width", [1, 6])
+def test_packed_logprobs_roundtrip(rows_per_output, width):
+    from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+    from vllm.v1.outputs import LogprobsLists
+
+    # The step's batch holds one request with no output, then one per output
+    # in reverse output order: output i is request num_outputs - i.
+    num_outputs = len(rows_per_output)
+    num_positions = [3] + [n or 1 for n in reversed(rows_per_output)]
+    total = sum(num_positions)
+    rng = np.random.default_rng(0)
+    batch = LogprobsLists(
+        rng.integers(0, 1000, (total, width), dtype=np.int32),
+        rng.standard_normal((total, width)).astype(np.float32),
+        rng.integers(0, 10, total, dtype=np.int32),
+        np.cumsum([0] + num_positions[:-1]).tolist(),
+    )
+    requests = [
+        (i, num_outputs - i, n) for i, n in enumerate(rows_per_output) if n is not None
+    ]
+    sent = EngineCoreOutputs(
+        outputs=[
+            EngineCoreOutput(request_id=f"r{i}", new_token_ids=[i])
+            for i in range(num_outputs)
+        ],
+        packed_logprobs=batch.gather_requests(requests, num_outputs),
+    )
+
+    received = MsgpackDecoder(EngineCoreOutputs).decode(MsgpackEncoder().encode(sent))
+
+    assert received.packed_logprobs is not None
+    for i, n in enumerate(rows_per_output):
+        got = received.packed_logprobs.slice_request(i)
+        if n is None:
+            assert len(got.logprobs) == 0
+            continue
+        want = batch.slice_request(num_outputs - i, n)
+        for want_arr, got_arr in zip(want[:3], got[:3]):
+            assert got_arr.dtype == want_arr.dtype
+            np.testing.assert_array_equal(got_arr, want_arr)

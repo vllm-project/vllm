@@ -301,6 +301,16 @@ Now, you can specify a base_model_name alongside the name and path using JSON fo
 
 To provide the backward compatibility support, you can still use the old key-value format (name=path), but the `base_model_name` will remain unspecified in that case.
 
+## MoE LoRA on Intel XPU
+
+The native XPU expert backends support LoRA with unquantized, per-tensor FP8,
+128-block FP8, symmetric INT4 W4A16 and MXFP4 expert weights. Enable adapters
+with `--enable-lora` and configure them as described above.
+
+This path applies routing weights to expert outputs. MXFP8 experts are not
+supported yet. Adapter checkpoint naming and 2D/3D layout requirements still
+apply.
+
 ## Mixing 2D and 3D MoE LoRA Adapters
 
 To serve 2D-format(based on `megatron`) and 3D-format (based on `peft`) adapters from the same engine instance, start the server with `--enable-mixed-moe-lora-format`
@@ -405,6 +415,8 @@ The new format of `--lora-modules` is mainly to support the display of parent mo
 ## LoRA Support for Tower and Connector of Multi-Modal Model
 
 Currently, vLLM experimentally supports LoRA for the Tower and Connector components of multi-modal models. To enable this feature, you need to implement the corresponding token helper functions for the tower and connector. For more details on the rationale behind this approach, please refer to [PR 26674](https://github.com/vllm-project/vllm/pull/26674). We welcome contributions to extend LoRA support to additional models' tower and connector. Please refer to [Issue 31479](https://github.com/vllm-project/vllm/issues/31479) to check the current model support status.
+
+This feature does not support batch-level DP for the multi-modal encoder (`mm_encoder_tp_mode="data"`).
 
 ## Default LoRA Models For Multimodal Models
 
@@ -594,3 +606,7 @@ vllm serve model --enable-lora --enable-lora-embedding-modules
 If an adapter contains weights for an embedding module excluded by default, vLLM logs a warning, skips those weights, and applies the remaining enabled weights. Use an explicit `--lora-target-modules` list for finer control, such as enabling input embedding LoRA without `lm_head`.
 
 Enabling `lm_head` LoRA through either option disables prompt scoring for the deployment. Requests using `prompt_logprobs` (including `0`) or `prompt_logprob_token_ids` receive a validation error. This restriction also applies to base-model requests because they can be batched with LoRA requests. Input embedding LoRA supports prompt scoring when `lm_head` LoRA is disabled.
+
+### EPLB Compatibility
+
+LoRA is not supported with EPLB because LoRA adapter weights are not migrated with the experts.

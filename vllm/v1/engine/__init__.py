@@ -4,7 +4,7 @@
 import enum
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -115,6 +115,18 @@ class PrefixHashConfig:
 
 
 @dataclass(slots=True)
+class KVCacheGroupMetadata:
+    """Layout of one KV cache group after initialization."""
+
+    group_idx: int
+    # `KVCacheSpecKind` value, e.g. "full_attention" or "mamba".
+    kind: str
+    # Tokens per block as the scheduler sees it (scaled under DCP).
+    block_size: int
+    sliding_window: int | None = None
+
+
+@dataclass(slots=True)
 class EngineCoreReadyResponse:
     """Sent from EngineCore to each frontend at the end of engine startup.
 
@@ -184,6 +196,8 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # Empty for models without a KV cache.
+    kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
 
 
 class EngineCoreRequest(
@@ -295,7 +309,6 @@ class EngineCoreOutput(
     request_id: str
     new_token_ids: list[int]
 
-    new_logprobs: LogprobsLists | None = None
     new_prompt_logprobs_tensors: LogprobsTensors | None = None
 
     pooling_output: torch.Tensor | None = None
@@ -384,6 +397,11 @@ class EngineCoreOutputs(
 
     # Weight version used for this step.
     weight_version: str | None = None
+
+    # The outputs' sample logprobs, gathered into one batch by the scheduler:
+    # each output's rows in output order, with its first row in
+    # cu_num_generated_tokens; slice_request(i) gives output i's rows.
+    packed_logprobs: LogprobsLists | None = None
 
     def __post_init__(self):
         if self.timestamp == 0.0:
