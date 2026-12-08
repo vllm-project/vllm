@@ -170,7 +170,11 @@ class ErgoMoE(nn.Module):
         vllm_config: VllmConfig,
         config: ErgoConfig,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
+        """With `sequence_parallel` (FlashInfer MoE-EP only), `forward` can
+        take and return token shards: the routed experts run on the shard and
+        the shared expert gathers its input and reduce-scatters its output."""
         super().__init__()
         hidden_size = config.hidden_size
         num_experts = config.num_experts
@@ -253,9 +257,14 @@ class ErgoMoE(nn.Module):
             and get_tensor_model_parallel_world_size() > 1
             and not self.is_sequence_parallel
         )
+        if sequence_parallel and not self.chunk_routes_over_tp:
+            raise ValueError(
+                "Ergo's token-sharded residual needs FlashInfer MoE-EP experts "
+                "with EP, TP > 1 and no DP."
+            )
         if self.chunk_routes_over_tp:
-            # A rank routes at most its slice of the batch; the kernel sizes
-            # its symmetric workspace by this count.
+            # A rank routes at most its slice (or token shard) of the batch;
+            # the kernel sizes its symmetric workspace by this count.
             routed_experts.moe_config.max_num_tokens = cdiv(
                 routed_experts.moe_config.max_num_tokens,
                 get_tensor_model_parallel_world_size(),
@@ -413,27 +422,40 @@ class ErgoMoE(nn.Module):
             round_routes=True,
         )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, sequence_parallel: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
-        which the block boundary applies."""
+        which the block boundary applies. Under sequence parallelism `x` and
+        both outputs are token shards."""
         if self.tp_experts:
             # The hook swaps the partial shared row for the reduced one.
             self._tp_shared = self.shared_expert(x)
-            routed = self._routed(x)
+            routed = self._routed(x, False)
             shared, self._tp_shared = self._tp_shared, None
             return routed, shared
-        overlap = x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+        # The TP-sharded shared expert runs on every token of the step; its
+        # collectives stay on the main stream, outside the overlap.
+        shared_input = sp_all_gather(x) if sequence_parallel else x
+        overlap = (
+            shared_input.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+        )
         routed, shared = maybe_execute_in_parallel(
-            lambda: self._routed(x),
-            lambda: self.shared_expert(x),
+            lambda: self._routed(x, sequence_parallel),
+            lambda: self.shared_expert(shared_input),
             *self._events,
             self._aux_stream if overlap else None,
         )
+        if sequence_parallel:
+            return routed, sp_reduce_scatter(shared)
         return routed, tensor_model_parallel_all_reduce(shared)
 
-    def _routed(self, x: torch.Tensor) -> torch.Tensor:
+    def _routed(self, x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
         num_tokens = x.shape[0]
-        chunked = self.is_sequence_parallel or self.chunk_routes_over_tp
+        # A token shard is already this rank's routes.
+        chunked = not sequence_parallel and (
+            self.is_sequence_parallel or self.chunk_routes_over_tp
+        )
         routed_input = sequence_parallel_chunk(x) if chunked else x
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)

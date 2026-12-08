@@ -5,11 +5,13 @@
 The residual stream stays in fp32 and is rounded to the model dtype only at
 projection inputs. Module names follow the checkpoint.
 
-On MegaMoE with TP > 1 the residual stream is token-sharded over the TP group:
-each rank holds its `sp_shard` rows of the batch padded to a multiple of the TP
-size. TP-sharded projections all-gather their normed input and reduce-scatter
-their output; the norms, residual mixes and MoE layers run on the shard. With
-`VLLM_ENABLE_GEMM_RS=1` attention's `wo` runs fused with the reduce-scatter.
+On MegaMoE or FlashInfer MoE-EP with TP > 1 the residual stream is
+token-sharded over the TP group: each rank holds its `sp_shard` rows of the
+batch padded to a multiple of the TP size. TP-sharded projections all-gather
+their normed input and reduce-scatter their output; the norms, residual mixes
+and MoE layers run on the shard. With `VLLM_ENABLE_GEMM_RS=1` attention's `wo`
+runs fused with the reduce-scatter. On FlashInfer MoE-EP, steps below
+`VLLM_ERGO_SP_MIN_TOKENS` tokens keep the replicated stream.
 """
 
 from collections.abc import Iterable
@@ -20,6 +22,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -56,14 +59,22 @@ if TYPE_CHECKING:
 
 
 def use_sequence_parallel(vllm_config: VllmConfig) -> bool:
-    """Whether the residual stream is token-sharded: MegaMoE routes each TP
-    rank's token shard, so the decoder keeps that shard between layers."""
+    """Whether the residual stream is token-sharded: MegaMoE and FlashInfer
+    MoE-EP (without DP) route each TP rank's token shard, so the decoder keeps
+    that shard between layers."""
     parallel_config = vllm_config.parallel_config
-    return (
-        vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
-        and parallel_config.enable_expert_parallel
+    moe_backend = vllm_config.kernel_config.moe_backend
+    if not (
+        parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
-    )
+    ):
+        return False
+    if moe_backend in FLASHINFER_MOE_EP_BACKENDS:
+        return (
+            parallel_config.data_parallel_size == 1
+            and envs.VLLM_ERGO_SP_MIN_TOKENS >= 0
+        )
+    return moe_backend == "deep_gemm_mega_moe"
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -109,6 +120,7 @@ class ErgoDecoderLayer(nn.Module):
                 vllm_config,
                 config,
                 prefix=f"{prefix}.feed_forward",
+                sequence_parallel=sequence_parallel,
             )
         else:
             self.feed_forward = ErgoMegaMoE(
@@ -139,7 +151,7 @@ class ErgoDecoderLayer(nn.Module):
         )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
-            ffn_output, shared = self.feed_forward(ffn_input)
+            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         elif isinstance(self.feed_forward, ErgoMegaMoE):
             ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
@@ -169,8 +181,13 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
         self.sequence_parallel = use_sequence_parallel(vllm_config)
-        # Smaller steps stay replicated (hybrid MoE).
-        self.sp_min_tokens = trtllm_max_tokens(vllm_config) + 1
+        # Smaller steps stay replicated: MegaMoE's TRT-LLM range (hybrid MoE),
+        # FlashInfer MoE-EP's below `VLLM_ERGO_SP_MIN_TOKENS`.
+        self.sp_min_tokens = (
+            envs.VLLM_ERGO_SP_MIN_TOKENS
+            if vllm_config.kernel_config.moe_backend in FLASHINFER_MOE_EP_BACKENDS
+            else trtllm_max_tokens(vllm_config) + 1
+        )
         gemm_rs = self.sequence_parallel and envs.VLLM_ENABLE_GEMM_RS
         if gemm_rs:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (

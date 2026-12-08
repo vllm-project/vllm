@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
+    VLLM_ERGO_SP_MIN_TOKENS: int = 0
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
@@ -1863,6 +1864,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``, Ergo
     # attention ``wo``). All TP ranks must belong to one NVLink domain.
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
+    # Ergo on FlashInfer MoE-EP with TP > 1 (no DP) token-shards its residual
+    # stream over the TP group for steps of at least this many tokens (and at
+    # least the TP size); smaller steps keep the replicated stream. A negative
+    # value never shards.
+    "VLLM_ERGO_SP_MIN_TOKENS": lambda: int(os.getenv("VLLM_ERGO_SP_MIN_TOKENS", "0")),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
     "VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER": lambda: bool(
