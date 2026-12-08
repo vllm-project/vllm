@@ -4,7 +4,6 @@
 import pytest
 import torch
 
-from vllm.model_executor.models.deepseek_ocr import NoRepeatNGramLogitsProcessor
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.no_repeat_ngram import (
     NoRepeatNGramState,
@@ -184,7 +183,7 @@ def test_no_repeat_ngram_honors_window_and_whitelist():
         (5, 1024, set(), 10, 768, True),
     ],
 )
-def test_no_repeat_ngram_matches_legacy_ocr_processor(
+def test_no_repeat_ngram_ocr_window_and_whitelist(
     ngram_size: int,
     window_size: int,
     whitelist: set[int],
@@ -198,12 +197,8 @@ def test_no_repeat_ngram_matches_legacy_ocr_processor(
     output_ids = prefix + [candidate, 12, 11] + [12] * gap + prefix
 
     expected = torch.zeros(vocab_size, device=device)
-    legacy = NoRepeatNGramLogitsProcessor(
-        ngram_size=ngram_size,
-        window_size=window_size,
-        whitelist_token_ids=whitelist,
-    )
-    legacy(output_ids, expected)
+    if masked:
+        expected[candidate] = -float("inf")
 
     all_token_ids = torch.tensor([output_ids], dtype=torch.int32, device=device)
     prompt_lens = torch.zeros(1, dtype=torch.int32, device=device)
@@ -231,7 +226,6 @@ def test_no_repeat_ngram_matches_legacy_ocr_processor(
     torch.accelerator.synchronize()
 
     torch.testing.assert_close(actual[0], expected)
-    assert bool(torch.isneginf(actual[0, candidate])) == masked
 
 
 @pytest.mark.parametrize("ngram_size", [2, 3, 5, 17, 100])
