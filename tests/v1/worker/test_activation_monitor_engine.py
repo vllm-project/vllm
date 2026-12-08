@@ -265,7 +265,7 @@ def _speculative_config(tmp_path, method, **kwargs):
         (
             "extract_hidden_states",
             {"num_speculative_tokens": 1},
-            "cannot share aux hidden states",
+            "support only DFlash and EAGLE-3",
         ),
     ],
 )
@@ -387,7 +387,7 @@ def test_vllm_config_checks_monitor_with_speculative_config(tmp_path, gpu_platfo
     spec_config = _speculative_config(
         tmp_path, "extract_hidden_states", num_speculative_tokens=1
     )
-    with pytest.raises(NotImplementedError, match="cannot share aux hidden states"):
+    with pytest.raises(NotImplementedError, match="support only DFlash and EAGLE-3"):
         VllmConfig(
             model_config=spec_config.target_model_config,
             speculative_config=spec_config,

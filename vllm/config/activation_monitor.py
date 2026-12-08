@@ -317,8 +317,8 @@ class ActivationMonitorConfig:
         ):
             method = spec_config.custom_method or spec_config.method
             raise NotImplementedError(
-                "Activation monitors cannot share aux hidden states with "
-                f"speculative method {method!r}"
+                "Activation monitors support only DFlash and EAGLE-3 among "
+                f"speculative methods that use aux hidden states, not {method!r}"
             )
 
     def compile_factors(self) -> CompileFactors:
