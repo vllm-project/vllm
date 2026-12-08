@@ -85,6 +85,14 @@ def _channel_fp8_weight(layer: nn.Module) -> tuple[torch.Tensor, torch.Tensor] |
     return weight, scale.reshape(rows)
 
 
+def _unquantized_weight(layer: nn.Module, dtype: torch.dtype) -> torch.Tensor | None:
+    """`layer.weight` if it holds unquantized `dtype` values, else None."""
+    weight = getattr(layer, "weight", None)
+    if isinstance(weight, torch.Tensor) and weight.dtype == dtype:
+        return weight
+    return None
+
+
 def _replace_with_unquantized(
     layer: nn.Module, weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype
 ) -> None:
@@ -188,12 +196,24 @@ class GatedResidual(nn.Module):
         self._select_bf16_kernels()
 
     def _select_bf16_kernels(self) -> None:
-        """Enable the fused HC kernels that support the current weights."""
+        """Enable the fused HC kernels that support the current weights. They
+        read each projection's unquantized `weight`; projections whose quant
+        method stores other parameters (e.g. WNA16 `weight_packed`) keep them
+        off."""
         batch_invariant = envs.VLLM_BATCH_INVARIANT
+        dtype = self.config.params_dtype
+        self._use_hc_down_silu = False
         self._use_hc_down_silu_sm100 = False
         self._use_hc_down_silu_triton = False
-        if self.use_combine:
-            weight = self.input_mix_weight_down_block_inject.weight
+        self._use_hc_up_gate_mix_small_m = False
+        self._use_hc_up_gate_mix_tcgen05 = False
+        self._use_hc_up_gate_mix_triton = False
+        weight = (
+            _unquantized_weight(self.input_mix_weight_down_block_inject, dtype)
+            if self.use_combine
+            else None
+        )
+        if weight is not None:
             self._use_hc_down_silu = (
                 weight.shape[1] % 8 == 0
                 and weight.dtype == torch.bfloat16
@@ -211,7 +231,9 @@ class GatedResidual(nn.Module):
             # never slower than Linear + hc_silu up to these M, and cuBLAS wins
             # at most M above them on the datacenter GPUs.
             self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
-        w_up = self.input_mix_weight_up.weight
+        w_up = _unquantized_weight(self.input_mix_weight_up, dtype)
+        if w_up is None:
+            return
         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
         )
@@ -284,7 +306,8 @@ class GatedResidual(nn.Module):
     def _up_gate_mix(self, lowrank: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
         """Up projection, sigmoid gate and gated mean over the HC streams."""
         num_tokens = xn.shape[0]
-        w_up = self.input_mix_weight_up.weight
+        # Only read by the fused kernels, which require an unquantized weight.
+        w_up = getattr(self.input_mix_weight_up, "weight", None)
         # LoRA wraps the module after __init__; its delta must not be skipped.
         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
         sm100 = current_platform.is_device_capability_family(100)

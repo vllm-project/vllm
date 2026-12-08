@@ -349,6 +349,7 @@ def test_hc_quantized_projections_skip_bf16_fused_kernels(dist_init) -> None:
     flags = (
         "_use_hc_down_silu",
         "_use_hc_down_silu_sm100",
+        "_use_hc_down_silu_triton",
         "_use_hc_up_gate_mix_small_m",
         "_use_hc_up_gate_mix_tcgen05",
         "_use_hc_up_gate_mix_triton",
@@ -367,6 +368,72 @@ def test_hc_quantized_projections_skip_bf16_fused_kernels(dist_init) -> None:
     assert not any(getattr(hc, flag) for flag in flags)
 
 
+def test_hc_packed_weight_projections_use_linear_quant_method(dist_init) -> None:
+    """A quant method that stores no `weight` (like compressed-tensors WNA16
+    `weight_packed`) builds and runs HC through the Linear quant method."""
+    from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizationConfig,
+    )
+    from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    class PackedMethod(LinearMethodBase):
+        def create_weights(
+            self, layer, input_size_per_partition, output_partition_sizes, *a, **kw
+        ):
+            rows = sum(output_partition_sizes)
+            packed = torch.zeros(rows, input_size_per_partition // 8, dtype=torch.int32)
+            layer.weight_packed = torch.nn.Parameter(packed, requires_grad=False)
+
+        def apply(self, layer, x, bias=None):
+            rows = layer.weight_packed.shape[0]
+            return x.new_ones(*x.shape[:-1], rows)
+
+    class PackedConfig(QuantizationConfig):
+        def get_name(self):
+            return "packed_test"
+
+        def get_supported_act_dtypes(self):
+            return [torch.bfloat16]
+
+        @classmethod
+        def get_min_capability(cls):
+            return 0
+
+        @staticmethod
+        def get_config_filenames():
+            return []
+
+        @classmethod
+        def from_config(cls, config):
+            return cls()
+
+        def get_quant_method(self, layer, prefix):
+            return PackedMethod() if isinstance(layer, LinearBase) else None
+
+    config = HyperConnectionConfig()
+    hc = GatedResidual(config, quant_config=PackedConfig()).cuda()
+    flags = (
+        "_use_hc_down_silu",
+        "_use_hc_down_silu_sm100",
+        "_use_hc_down_silu_triton",
+        "_use_hc_up_gate_mix_small_m",
+        "_use_hc_up_gate_mix_tcgen05",
+        "_use_hc_up_gate_mix_triton",
+    )
+    assert not any(getattr(hc, flag) for flag in flags)
+    hc.process_weights_after_loading()
+    assert not any(getattr(hc, flag) for flag in flags)
+
+    kwargs = dict(dtype=config.params_dtype, device="cuda")
+    xn = torch.randn(4, hc.hyper_hidden_size, **kwargs)
+    lowrank, injection = hc._down_and_inject(xn)
+    assert lowrank.shape[-1] == hc.hc_lowrank and injection.shape[-1] == hc.hc_count
+    expected = hc_gate_mix(xn, torch.ones(4, hc.hyper_hidden_size, **kwargs), HC)
+    torch.testing.assert_close(hc._up_gate_mix(lowrank, xn), expected)
+
+
 @pytest.mark.parametrize("transposed", [False, True])
 def test_hc_channel_fp8_projections_dequantize_to_bf16(dist_init, transposed) -> None:
     """Channel-wise FP8 HC projections are dequantized back to BF16 at load and
@@ -382,6 +449,7 @@ def test_hc_channel_fp8_projections_dequantize_to_bf16(dist_init, transposed) ->
     flags = (
         "_use_hc_down_silu",
         "_use_hc_down_silu_sm100",
+        "_use_hc_down_silu_triton",
         "_use_hc_up_gate_mix_small_m",
         "_use_hc_up_gate_mix_tcgen05",
         "_use_hc_up_gate_mix_triton",
