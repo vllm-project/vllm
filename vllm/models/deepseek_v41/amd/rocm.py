@@ -1177,8 +1177,6 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
         finally:
             if self.akr is not None and self.indexer is not None:
-                # `dispatch` sets it for this call's stock op only: the mono
-                # decode select runs the same op without `dispatch`
                 self.indexer.indexer_op.skip_decode = False
 
     def _split_qkv_and_norm(

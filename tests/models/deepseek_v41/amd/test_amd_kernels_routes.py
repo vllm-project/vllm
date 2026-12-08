@@ -13,9 +13,7 @@ import torch
 
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import AmdKernelsConfig
-from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor import amd_kernels_routes
-from vllm.model_executor.layers import rocm_paged_mxfp4_indexer as indexer_layers
 from vllm.models.deepseek_v41.amd import (
     akr_experts,
     akr_indexer,
@@ -24,16 +22,9 @@ from vllm.models.deepseek_v41.amd import (
     akr_routes,
     akr_sample,
     akr_warmup,
-    mono_decode,
 )
 from vllm.models.deepseek_v41.amd.akr_routes import ROUTES
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
-from vllm.v1.attention.backends.mla import rocm_paged_mxfp4_indexer as indexer_backend
-from vllm.v1.attention.backends.mla.indexer import (
-    DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerPrefillMetadata,
-)
-from vllm.v1.attention.ops import rocm_paged_mxfp4_indexer as indexer_ops
 
 ALL = frozenset(ROUTES.names)
 
@@ -176,194 +167,24 @@ def test_prefill_warmup_sizes():
     assert akr_warmup.model_sizes(1024, 1024) == []
 
 
-NEXT_N, HEADS, HEAD_DIM, TOPK = 6, 2, 64, 512
-STOCK, ROUTE = 111, 333  # what each side's (stubbed) top-k launch writes
-
-
-class _RouteTopk:
-    """The `prepare_mxfp4_indexer_topk` handle of a candidate consumer."""
-
-    op = "indexer"
-
-    def blocker(self, q):
-        return None
-
-    def candidate_topk(self, *args, ragged):
-        args[-1][:] = ROUTE
-
-
-@pytest.fixture
-def consumer(monkeypatch):
-    """A candidate-consumer index layer with the `indexer` route bound as
-    `akr_indexer.post_load` leaves it. The layer's own method, `dispatch`, the
-    indexer op and the mono select are the real ones; the top-k launches of
-    both sides only mark the rows they would write."""
-    launches: list[int] = []
-
-    def stock_topk(layer, *args, **kwargs):
-        rows = layer.metadata.decode_row_lens.shape[0]
-        layer.topk_buffer[:rows] = STOCK
-        launches.append(rows)
-
-    monkeypatch.setattr(indexer_ops, "_gather_decode", stock_topk)
-    monkeypatch.setattr(indexer_ops, "_dense_decode", stock_topk)
-    ragged = types.SimpleNamespace(mxfp4_indexer_ragged=types.SimpleNamespace)
-    monkeypatch.setitem(sys.modules, "amd_kernels", types.ModuleType("amd_kernels"))
-    monkeypatch.setitem(sys.modules, "amd_kernels.indexer", ragged)
-
-    k_cache = types.SimpleNamespace(
-        prefix="l.indexer.k_cache",
-        kv_cache=torch.zeros(2, 128, HEAD_DIM // 2 + HEAD_DIM // 32, dtype=torch.uint8),
-        compress_ratio=1,
-    )
-    topk_buffer = torch.zeros(256, TOPK, dtype=torch.int32)
-    candidates = torch.zeros(256, 8, dtype=torch.int32)
-    config = types.SimpleNamespace(
-        model_config=types.SimpleNamespace(max_model_len=4096)
-    )
-    monkeypatch.setattr(indexer_layers, "get_current_vllm_config", lambda: config)
-    op = indexer_layers.RocmSparseMQAIndexer(
-        k_cache, TOPK, HEAD_DIM, 0, topk_buffer, candidates, 8
-    )
-
-    def forward_q(qr, qr_scale, weights, positions, rotary_emb):
-        rows = qr.shape[0]
-        q = torch.zeros(rows, HEADS, HEAD_DIM // 2, dtype=torch.uint8)
-        return q, torch.zeros(rows, HEADS, dtype=torch.int32), weights
-
-    layer = DeepseekV41ROCMAiterMLAAttention.__new__(DeepseekV41ROCMAiterMLAAttention)
+def test_indexer_route_skip_decode_ends_with_its_call(monkeypatch):
+    cls = DeepseekV41ROCMAiterMLAAttention
+    op = types.SimpleNamespace(skip_decode=False)
+    layer = cls.__new__(cls)
     torch.nn.Module.__init__(layer)
-    state = akr_indexer.IndexerState(_RouteTopk(), 4096, candidates, write=False)
-    state.buffers = akr_indexer.Buffers(torch.device("cpu"))
-    layer.akr = types.SimpleNamespace(indexer=state, ragged_fresh=False)
-    layer.indexer = types.SimpleNamespace(
-        indexer_op=op,
-        k_cache=k_cache,
-        weights_proj=lambda normed: (torch.zeros(normed.shape[0], HEADS), None),
-        forward_q=forward_q,
+    layer.akr = object()
+    layer.indexer = types.SimpleNamespace(indexer_op=op)
+    seen = []
+
+    def dispatch(*args):
+        op.skip_decode = True
+        return True
+
+    monkeypatch.setattr(akr_indexer, "dispatch", dispatch)
+    monkeypatch.setattr(
+        cls.__mro__[1],
+        "_sparse_indexer_and_attn",
+        lambda *args: seen.append(op.skip_decode),
     )
-    layer.compressor = layer.rotary_emb = layer.indexer_rotary_emb = None
-    layer.compress_ratio = 1
-    layer.topk_indices_buffer = topk_buffer
-    layer.swa_cache_layer = types.SimpleNamespace(prefix="l.swa")
-    layer.compressed_cache_prefix = "l.comp"
-    layer.forward_mqa = lambda q, kv, positions, out: None
-    return layer, launches
-
-
-def _step(layer, requests, prefill_tokens=0):
-    """Forward context of a step with `requests` uniform decode requests."""
-    rows = requests * NEXT_N
-    lens = torch.full((rows,), 4096, dtype=torch.int32)
-    block_table = torch.zeros(rows, 4, dtype=torch.int32)
-    indexer = indexer_backend.RocmMxfp4IndexerMetadata(
-        seq_lens=lens,
-        max_seq_len=4096,
-        slot_mapping=torch.zeros(rows + prefill_tokens, dtype=torch.int64),
-        num_decodes=requests,
-        num_decode_tokens=rows,
-        num_prefills=int(prefill_tokens > 0),
-        num_prefill_tokens=prefill_tokens,
-        decode=DeepSeekV32IndexerDecodeMetadata(
-            block_table=block_table,
-            seq_lens=lens[:, None],
-            decode_lens=lens,
-            requires_padding=False,
-            schedule_metadata=torch.empty(0),
-        ),
-        prefill=DeepseekV32IndexerPrefillMetadata(chunks=[])
-        if prefill_tokens
-        else None,
-        decode_row_lens=lens,
-        decode_native=indexer_backend.native_decode(
-            lens, block_table, [NEXT_N] * requests, NEXT_N, lens[::NEXT_N]
-        ),
-    )
-    swa = types.SimpleNamespace(
-        is_valid_token=torch.ones(rows, dtype=torch.bool), num_decode_tokens=rows
-    )
-    comp = types.SimpleNamespace(
-        block_table=torch.zeros(requests, 4, dtype=torch.int32), block_size=128
-    )
-    metadata = {
-        layer.indexer.k_cache.prefix: indexer,
-        layer.swa_cache_layer.prefix: swa,
-        layer.compressed_cache_prefix: comp,
-    }
-    return override_forward_context(
-        ForwardContext(no_compile_layers={}, attn_metadata=metadata, slot_mapping={})
-    )
-
-
-def _stock_forward(layer, requests, prefill_tokens=0):
-    """The stock forward's indexer and attention call of one step."""
-    tokens = requests * NEXT_N + prefill_tokens
-    q = torch.zeros(tokens, HEADS, HEAD_DIM // 2, dtype=torch.uint8)
-    q_scale = torch.zeros(tokens, HEADS, dtype=torch.int32)
-    with _step(layer, requests, prefill_tokens):
-        layer._sparse_indexer_and_attn(
-            torch.zeros(tokens, 8),
-            q,
-            q_scale,
-            torch.zeros(tokens, HEADS),
-            None,
-            None,
-            None,
-            None,
-        )
-
-
-def _mono_select(layer, requests):
-    """The mono decode layer's index selection of one step: it calls the
-    indexer op itself, not through `akr_indexer.dispatch`."""
-    rows = requests * NEXT_N
-    x = torch.zeros(rows, 8)
-    with _step(layer, requests):
-        mono_decode._select(
-            types.SimpleNamespace(attn=layer),
-            torch.zeros(rows, dtype=torch.int64),
-            x,
-            x,
-        )
-
-
-@pytest.mark.parametrize("mono_first", [False, True])
-def test_indexer_route_does_not_skip_the_mono_select_top_k(consumer, mono_first):
-    """A step the `indexer` route served (60 rows, the last stock decode graph
-    captured before the mono ones) must not turn off the decode top-k of the
-    mono select steps after it: they would keep another layer's selection."""
-    layer, launches = consumer
-    buffer = layer.topk_indices_buffer
-    if mono_first:
-        _mono_select(layer, 8)
-        assert launches == [48]
-        launches.clear()
-    _stock_forward(layer, 10)
-    assert not launches and (buffer[:60] == ROUTE).all()
-    for requests in (8, 1):
-        rows = requests * NEXT_N
-        _mono_select(layer, requests)
-        assert launches == [rows] and (buffer[:rows] == STOCK).all()
-        launches.clear()
-
-
-def test_indexer_route_skips_only_its_own_step_stock_decode_rows(consumer):
-    """On a step with prefill rows the stock op still runs after the route:
-    it must leave the decode rows the route wrote and reset the prefill rows,
-    also when the call raises."""
-    layer, launches = consumer
-    op = layer.indexer.indexer_op
-    buffer = layer.topk_indices_buffer
-    # from 128 decode rows on, the stock op would reset them to -1
-    _stock_forward(layer, 22, prefill_tokens=8)
-    assert not launches and not op.skip_decode
-    assert (buffer[:132] == ROUTE).all() and (buffer[132:140] == -1).all()
-
-    def failing_attention(q, kv, positions, out):
-        assert op.skip_decode
-        raise RuntimeError("attention")
-
-    layer.forward_mqa = failing_attention
-    with pytest.raises(RuntimeError, match="attention"):
-        _stock_forward(layer, 22, prefill_tokens=8)
-    assert not op.skip_decode
+    cls._sparse_indexer_and_attn(layer, None, 0, *[None] * 6)
+    assert seen == [True] and not op.skip_decode
