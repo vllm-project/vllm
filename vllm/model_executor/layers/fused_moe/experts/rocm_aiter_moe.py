@@ -398,8 +398,7 @@ def mxfp4_w4a16_extra_kwargs(
     use_mxfp8: bool = False,
     q_dtype_a: torch.dtype | None = None,
 ) -> dict:
-    """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it;
-    `q_dtype_a` from `aiter_mxfp4_q_dtype_a`."""
+    """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it."""
     if not quant_config.use_mxfp4_w4a16:
         return {}
 
@@ -421,12 +420,10 @@ def mxfp4_w4a16_extra_kwargs(
         "bias2": quant_config.w2_bias,
     }
     if moe_config.activation != MoEActivation.SITU:
-        if quant_config.deferred_activation_key == kMxfp8Dynamic:
-            # MoRI EPv1 already quantized the activations before dispatch.
-            q_dtype_a = kMxfp8Dynamic.dtype
-        elif use_mxfp8:
-            q_dtype_a = kMxfp8Dynamic.dtype
-        if q_dtype_a is not None:
+        if use_mxfp8 or quant_config.deferred_activation_key == kMxfp8Dynamic:
+            kwargs["q_dtype_a"] = kMxfp8Dynamic.dtype
+        elif q_dtype_a is not None:
+            # The dtype backend selection picked, e.g. BF16 for `AITER_MXFP4_BF16`.
             kwargs["q_dtype_a"] = q_dtype_a
     return kwargs
 
@@ -879,14 +876,8 @@ class AiterFp8ChannelExperts(AiterExperts):
 
 
 class AiterMxfp4Experts(AiterExperts):
-    """Interleaved MXFP4 weights on the AITER CK kernels (gfx950, not gfx1250).
-
-    The kernels take their activation dtype per call (`quant_dtype_a`), so one
-    class serves every `AITER_MXFP4_*` backend: BF16, MXFP8, MXFP4 activations (the
-    separated DeepSeek-V4 A4W4 path) or AITER's own BF16/MXFP8 token-count policy.
-    The dtype is decided at backend selection and stamped in
-    `make_mxfp4_moe_kernel`.
-    """
+    """MXFP4 weights on AITER's interleaved kernels, running the dtype its
+    `AITER_MXFP4_*` backend selects (`q_dtype_a`). gfx950-only (not gfx1250)."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
 

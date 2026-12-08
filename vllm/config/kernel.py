@@ -473,11 +473,11 @@ class KernelConfig:
     - "humming": Use Humming Mixed Precision kernels
     - "triton_unfused": Use Triton unfused MoE kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
-    - "aiter_mxfp4_bf16": Use the AITER MXFP4 CK kernels with BF16 activations
+    - "aiter_mxfp4_bf16": Use the AITER MXFP4 kernels with BF16 activations
       (ROCm gfx950)
-    - "aiter_mxfp4_mxfp8": Use the AITER MXFP4 CK kernels with MXFP8 activations
+    - "aiter_mxfp4_mxfp8": Use the AITER MXFP4 kernels with MXFP8 activations
       (ROCm gfx950)
-    - "aiter_mxfp4_a_mixed": Use the AITER MXFP4 CK kernels and let AITER choose
+    - "aiter_mxfp4_a_mixed": Use the AITER MXFP4 kernels and let AITER choose
       between BF16 and MXFP8 activations from the token count (the gpt-oss
       default; ROCm gfx950)
     - "aiter_mega_moe": Use the AITER MegaMoE fused dispatch/GEMM/combine

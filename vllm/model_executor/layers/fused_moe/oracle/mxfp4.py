@@ -167,11 +167,11 @@ class Mxfp4MoeBackend(Enum):
     BATCHED_MARLIN = "BATCHED_MARLIN"
     MARLIN = "MARLIN"
     # ROCm AITER backends
-    AITER_MXFP4_BF16 = "AITER_MXFP4_BF16"  # CK, BF16 activations (pinned)
-    AITER_MXFP4_MXFP8 = "AITER_MXFP4_MXFP8"  # CK, fixed MXFP8 (gfx950)
-    AITER_MXFP4_A_MIXED = "AITER_MXFP4_A_MIXED"  # CK, AITER token-count policy
-    # Legacy alias, resolves to AITER_MXFP4_BF16 (CK, BF16 activations). New code
-    # should name the backend, or AITER_MXFP4_A_MIXED for AITER's policy.
+    AITER_MXFP4_BF16 = "AITER_MXFP4_BF16"  # BF16 activations (pinned)
+    AITER_MXFP4_MXFP8 = "AITER_MXFP4_MXFP8"  # MXFP8 activations (pinned)
+    AITER_MXFP4_A_MIXED = "AITER_MXFP4_A_MIXED"  # AITER token-count policy
+    # Legacy alias, resolves to the CK kernel. New code should name
+    # aiter backends explicitly.
     AITER = "AITER_MXFP4_BF16"
     # W4A16: aiter Triton moe_gemm_a16w4 kernel (gfx942/gfx950/gfx1250)
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
