@@ -3,19 +3,35 @@
 import numpy as np
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+logger = init_logger(__name__)
+
 
 class StructuredOutputsWorker:
-    def __init__(self, vocab_size: int, mask_stride: int):
+    def __init__(
+        self,
+        max_num_logits: int,
+        vocab_size: int,
+        device: torch.device,
+        mask_stride: int,
+    ):
         # The kernel reads each bitmask word once, so it reads them over UVA.
         # Start at one row: the pools grow to the largest batch actually seen.
         self.logits_indices = UvaBufferPool(1, torch.int32)
         self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
         self.mask_stride = mask_stride
+        # DO NOT MERGE: unused, keeps the device allocations from before #71717.
+        self._old_logits_indices = torch.zeros(
+            max_num_logits, dtype=torch.int32, device=device
+        )
+        self._old_grammar_bitmask = torch.zeros(
+            (max_num_logits, cdiv(vocab_size, 32)), dtype=torch.int32, device=device
+        )
 
     def apply_grammar_bitmask(
         self,
@@ -40,6 +56,22 @@ class StructuredOutputsWorker:
         assert num_masks == len(mapping)
         logits_indices = self.logits_indices.copy_to_uva(mapping)
         bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
+        # DO NOT MERGE: compare with the address in a GPU memory access fault.
+        logger.warning_once(
+            "grammar bitmask: logits=%#x+%d logits_indices=%#x+%d bitmask=%#x+%d "
+            "cu_num_logits=%#x num_masks=%d logits_shape=%s old_buffers=%#x,%#x",
+            logits.data_ptr(),
+            logits.numel() * logits.element_size(),
+            logits_indices.data_ptr(),
+            logits_indices.numel() * logits_indices.element_size(),
+            bitmask.data_ptr(),
+            bitmask.numel() * bitmask.element_size(),
+            input_batch.cu_num_logits.data_ptr(),
+            num_masks,
+            tuple(logits.shape),
+            self._old_logits_indices.data_ptr(),
+            self._old_grammar_bitmask.data_ptr(),
+        )
 
         vocab_size = logits.shape[-1]
         grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
