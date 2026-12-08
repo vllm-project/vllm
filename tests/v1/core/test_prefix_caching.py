@@ -4928,7 +4928,6 @@ def test_lookahead_prefix_lookup_does_not_index_past_block_hashes(
     assert manager.get_num_cached_tokens(request) == 0
 
 
-
 @pytest.mark.parametrize("layout", ["sliding_window", "dflash"])
 def test_lookahead_prefix_lookup_populated_cache_hit(layout):
     """On a populated cache the bounded lookup must return the real hit, not
