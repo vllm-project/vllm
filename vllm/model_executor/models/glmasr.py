@@ -74,6 +74,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -470,20 +471,32 @@ class GlmAsrEncoder(nn.Module):
 
         return output_lengths_conv1, output_lengths_conv2
 
-    def forward(
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.conv1.weight.dtype
+
+    @property
+    def attn_backend(self) -> AttentionBackendEnum | None:
+        if not self.layers:
+            return None
+        return self.layers[0].self_attn.attn.attn_backend
+
+    def _embed_conv_and_pack_3d(
         self,
         input_features: torch.Tensor,
-        input_lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[int]]:
-        """Encode padded chunks as one packed sequence of valid conv tokens."""
-        _, output_lengths = self._get_feat_extract_output_lengths(input_lengths)
-        lengths: list[int] = output_lengths.tolist()
+        input_lengths_cpu: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        """Run the conv stem on a 3D batch and pack valid tokens + RoPE."""
+        _, output_lengths = self._get_feat_extract_output_lengths(input_lengths_cpu)
+        lengths = [max(int(length), 0) for length in output_lengths.tolist()]
         if not lengths or max(lengths) <= 0:
-            return input_features.new_empty((0, self.config.hidden_size)), lengths
+            hidden = input_features.new_empty((0, self.config.hidden_size))
+            rotary = input_features.new_empty((0, self.rotary_emb.dim // 2))
+            return hidden, rotary, rotary, lengths
 
         # Crop to the batch's longest valid frame plus 2 extra frames so conv1
         # (k=3, s=1, p=1) and conv2 (k=3, s=2, p=1) match uncropped valid tokens.
-        max_input_len = int(input_lengths.max().item())
+        max_input_len = int(input_lengths_cpu.max().item())
         hidden_states = torch.nn.functional.gelu(
             self.conv1(input_features[:, :, : max_input_len + 2])
         )
@@ -520,15 +533,59 @@ class GlmAsrEncoder(nn.Module):
             positions = async_tensor_h2d(positions_cpu, device=device)
             rotary_cos = rotary_cos[positions]
             rotary_sin = rotary_sin[positions]
+        return packed, rotary_cos, rotary_sin, lengths
 
-        cu_seqlens = async_tensor_h2d(
-            torch.tensor([0, *non_empty], dtype=torch.int32, device="cpu").cumsum(
-                0, dtype=torch.int32
-            ),
-            device=device,
+    def embed_conv_and_pack(
+        self,
+        input_features: torch.Tensor | list[torch.Tensor],
+        input_lengths_cpu: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        """Run the conv stem eagerly and pack valid tokens and rotary tables."""
+        if isinstance(input_features, torch.Tensor):
+            return self._embed_conv_and_pack_3d(input_features, input_lengths_cpu)
+
+        packed_parts: list[torch.Tensor] = []
+        cos_parts: list[torch.Tensor] = []
+        sin_parts: list[torch.Tensor] = []
+        lengths: list[int] = []
+        offset = 0
+        for features in input_features:
+            if features.ndim == 2:
+                features = features.unsqueeze(0)
+            chunk_count = int(features.shape[0])
+            chunk_lengths = input_lengths_cpu[offset : offset + chunk_count]
+            offset += chunk_count
+            packed, cos, sin, chunk_token_lengths = self._embed_conv_and_pack_3d(
+                features, chunk_lengths
+            )
+            lengths.extend(chunk_token_lengths)
+            if packed.size(0) > 0:
+                packed_parts.append(packed)
+                cos_parts.append(cos)
+                sin_parts.append(sin)
+
+        if not packed_parts:
+            ref = self.conv1.weight
+            empty_hidden = ref.new_empty((0, self.config.hidden_size))
+            empty_rotary = ref.new_empty((0, self.rotary_emb.dim // 2))
+            return empty_hidden, empty_rotary, empty_rotary, lengths
+
+        return (
+            torch.cat(packed_parts, dim=0),
+            torch.cat(cos_parts, dim=0),
+            torch.cat(sin_parts, dim=0),
+            lengths,
         )
-        max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32, device="cpu")
 
+    def forward_transformer(
+        self,
+        packed: torch.Tensor,
+        rotary_cos: torch.Tensor,
+        rotary_sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run transformer layers + final LayerNorm on packed tokens."""
         for encoder_layer in self.layers:
             packed = encoder_layer(
                 packed,
@@ -537,7 +594,41 @@ class GlmAsrEncoder(nn.Module):
                 cu_seqlens,
                 max_seqlen,
             )
-        return self.norm(packed), lengths
+        return self.norm(packed)
+
+    def forward(
+        self,
+        input_features: torch.Tensor | list[torch.Tensor],
+        input_lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[int]]:
+        """Encode padded chunks as one packed sequence of valid conv tokens."""
+        input_lengths_cpu = (
+            input_lengths.cpu() if input_lengths.device.type != "cpu" else input_lengths
+        )
+        packed, rotary_cos, rotary_sin, lengths = self.embed_conv_and_pack(
+            input_features, input_lengths_cpu
+        )
+        if packed.size(0) == 0:
+            return packed, lengths
+
+        non_empty = [length for length in lengths if length > 0]
+        cu_seqlens = async_tensor_h2d(
+            torch.tensor([0, *non_empty], dtype=torch.int32, device="cpu").cumsum(
+                0, dtype=torch.int32
+            ),
+            device=packed.device,
+        )
+        max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32, device="cpu")
+        return (
+            self.forward_transformer(
+                packed,
+                rotary_cos,
+                rotary_sin,
+                cu_seqlens,
+                max_seqlen,
+            ),
+            lengths,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         weights = _create_fake_bias_for_k_proj(weights, ".k_proj.weight")
@@ -569,39 +660,98 @@ class GlmAsrEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     multi_modal_projector: nn.Module
 
     @staticmethod
-    def _chunk_lengths(mm_kwargs: dict[str, Any]) -> torch.Tensor:
+    def _extract_input_lengths(
+        input_features: torch.Tensor | list[torch.Tensor],
+        feature_attention_mask: torch.Tensor | list[torch.Tensor] | None,
+    ) -> torch.Tensor:
+        """Compute per-chunk valid mel lengths on host without padding features."""
+        if feature_attention_mask is not None:
+            if isinstance(feature_attention_mask, list):
+                if not feature_attention_mask:
+                    return torch.empty((0,), dtype=torch.long)
+                return torch.cat(
+                    [
+                        mask.sum(dim=-1, dtype=torch.long).reshape(-1).cpu()
+                        for mask in feature_attention_mask
+                    ]
+                )
+            lengths = feature_attention_mask.sum(-1, dtype=torch.long)
+            return lengths.cpu() if lengths.device.type != "cpu" else lengths
+
+        if isinstance(input_features, list):
+            flat_lengths: list[int] = []
+            for features in input_features:
+                if features.ndim == 2:
+                    flat_lengths.append(int(features.shape[-1]))
+                else:
+                    flat_lengths.extend(
+                        [int(features.shape[-1])] * int(features.shape[0])
+                    )
+            return torch.tensor(flat_lengths, dtype=torch.long)
+
+        return torch.full(
+            (int(input_features.shape[0]),),
+            int(input_features.shape[-1]),
+            dtype=torch.long,
+        )
+
+    @staticmethod
+    def _normalize_audio_features(
+        input_features: torch.Tensor | list[torch.Tensor],
+        dtype: torch.dtype,
+    ) -> torch.Tensor | list[torch.Tensor]:
+        """Batch equal-width chunks into 3D; keep ragged widths unpadded."""
+        if isinstance(input_features, torch.Tensor):
+            return input_features.to(dtype=dtype)
+        if not input_features:
+            return []
+
+        chunks_3d = [f.unsqueeze(0) if f.ndim == 2 else f for f in input_features]
+        first_width = int(chunks_3d[0].shape[-1])
+        if all(int(chunk.shape[-1]) == first_width for chunk in chunks_3d):
+            return torch.cat(chunks_3d, dim=0).to(dtype=dtype)
+        return [chunk.to(dtype=dtype) for chunk in chunks_3d]
+
+    @classmethod
+    def _chunk_lengths(cls, mm_kwargs: dict[str, Any]) -> torch.Tensor:
         lengths = mm_kwargs.get(_GLM_CHUNK_LENGTHS_KEY)
         if lengths is not None:
             return torch.as_tensor(lengths, dtype=torch.long).reshape(-1)
-        mask = mm_kwargs.get("feature_attention_mask")
-        if mask is not None:
-            if isinstance(mask, torch.Tensor):
-                return mask.sum(-1, dtype=torch.long).reshape(-1)
-            return torch.cat(
-                [item.sum(-1, dtype=torch.long).reshape(-1) for item in mask]
-            )
-        features = mm_kwargs["input_features"]
-        if isinstance(features, torch.Tensor):
-            return torch.full(
-                (features.shape[0],), features.shape[-1], dtype=torch.long
-            )
-        return torch.cat(
-            [
-                torch.full((feat.shape[0],), feat.shape[-1], dtype=torch.long)
-                for feat in features
-            ]
+        return cls._extract_input_lengths(
+            mm_kwargs["input_features"], mm_kwargs.get("feature_attention_mask")
         )
 
     @classmethod
     def _chunk_counts(cls, mm_kwargs: dict[str, Any]) -> list[int]:
         num_chunks = int(cls._chunk_lengths(mm_kwargs).numel())
         return _normalize_chunk_counts(
-            mm_kwargs.get("chunk_counts"), num_chunks=num_chunks
+            mm_kwargs.get(_GLM_CHUNK_COUNTS_KEY, mm_kwargs.get("chunk_counts")),
+            num_chunks=num_chunks,
         )
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
-        backend = self.audio_tower.layers[0].self_attn.attn.attn_backend
-        supported = backend in _GLM_AUDIO_CUDAGRAPH_BACKENDS
+        out_hidden_size = int(self.config.audio_config.hidden_size)
+        if isinstance(self.audio_tower, StageMissingLayer) or isinstance(
+            self.multi_modal_projector, StageMissingLayer
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[], buffer_keys=[], out_hidden_size=out_hidden_size
+            )
+
+        weights_on_accelerator = all(
+            parameter.device.type != "cpu"
+            for module in (self.audio_tower, self.multi_modal_projector)
+            for parameter in module.parameters()
+        )
+        has_dynamic_fp8 = any(
+            bool(getattr(layer.self_attn.attn, "_fp8_dynamic_scale", False))
+            for layer in self.audio_tower.layers
+        )
+        supported = (
+            weights_on_accelerator
+            and not has_dynamic_fp8
+            and self.audio_tower.attn_backend in _GLM_AUDIO_CUDAGRAPH_BACKENDS
+        )
         return EncoderCudaGraphConfig(
             modalities=["audio"] if supported else [],
             buffer_keys=[
@@ -611,7 +761,7 @@ class GlmAsrEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
                 "rotary_cos",
                 "rotary_sin",
             ],
-            out_hidden_size=self.config.audio_config.hidden_size,
+            out_hidden_size=out_hidden_size,
             eager_fallback_fast_path=True,
         )
 
@@ -657,82 +807,86 @@ class GlmAsrEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         indices: list[int],
     ) -> dict[str, Any]:
         features = mm_kwargs["input_features"]
-        if isinstance(features, list):
-            features = torch.cat(features, dim=0)
+        mask = mm_kwargs.get("feature_attention_mask")
         lengths = self._chunk_lengths(mm_kwargs)
         counts = self._chunk_counts(mm_kwargs)
         offsets = [0]
         for count in counts:
             offsets.append(offsets[-1] + count)
-        rows: list[int] = []
-        selected_counts: list[int] = []
-        for index in indices:
-            rows.extend(range(offsets[index], offsets[index + 1]))
-            selected_counts.append(counts[index])
+
+        if not indices:
+            selected: dict[str, Any] = {
+                "input_features": ([] if isinstance(features, list) else features[:0]),
+                _GLM_CHUNK_LENGTHS_KEY: lengths[:0],
+                _GLM_CHUNK_COUNTS_KEY: [],
+            }
+            if mask is not None:
+                selected["feature_attention_mask"] = (
+                    [] if isinstance(mask, list) else mask[:0]
+                )
+            return selected
+
+        rows = [
+            row
+            for index in indices
+            for row in range(offsets[index], offsets[index + 1])
+        ]
+
+        def _slice_per_audio(
+            field: torch.Tensor | list[torch.Tensor],
+        ) -> torch.Tensor | list[torch.Tensor]:
+            if isinstance(field, list):
+                if len(field) == offsets[-1]:
+                    return [
+                        chunk
+                        for index in indices
+                        for chunk in field[offsets[index] : offsets[index + 1]]
+                    ]
+                if len(field) == len(counts) and all(
+                    int(field[index].shape[0]) == counts[index]
+                    for index in range(len(counts))
+                ):
+                    return [field[index] for index in indices]
+                field = torch.cat(
+                    [
+                        chunk.unsqueeze(0) if chunk.ndim == 2 else chunk
+                        for chunk in field
+                    ],
+                    dim=0,
+                )
+            return torch.cat(
+                [field[offsets[index] : offsets[index + 1]] for index in indices],
+                dim=0,
+            )
+
         selected: dict[str, Any] = {
-            "input_features": features[rows],
+            "input_features": _slice_per_audio(features),
             _GLM_CHUNK_LENGTHS_KEY: lengths[rows],
-            _GLM_CHUNK_COUNTS_KEY: selected_counts,
+            _GLM_CHUNK_COUNTS_KEY: [counts[index] for index in indices],
         }
-        mask = mm_kwargs.get("feature_attention_mask")
         if mask is not None:
-            if isinstance(mask, torch.Tensor):
-                selected["feature_attention_mask"] = mask[rows]
-            else:
-                flat_mask = [m for item in mask for m in item]
-                selected["feature_attention_mask"] = [flat_mask[i] for i in rows]
+            selected["feature_attention_mask"] = _slice_per_audio(mask)
         return selected
 
     def _encode_raw(
         self, mm_kwargs: dict[str, Any]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        audio_tower = self.audio_tower
         features = mm_kwargs["input_features"]
-        if isinstance(features, list):
-            features = torch.cat(features, dim=0)
         input_lengths = self._chunk_lengths(mm_kwargs)
-        _, output_lengths = audio_tower._get_feat_extract_output_lengths(input_lengths)
-        lengths = output_lengths.tolist()
-        if not lengths or max(lengths) <= 0:
-            hidden = features.new_empty((0, self.config.audio_config.hidden_size))
-            empty = features.new_empty((0, 1))
-            return hidden, empty, empty, empty, empty
-
-        max_input_len = int(input_lengths.max().item())
-        hidden_states = torch.nn.functional.gelu(
-            audio_tower.conv1(features[:, :, : max_input_len + 2])
+        features = self._normalize_audio_features(features, self.audio_tower.dtype)
+        packed, cos, sin, lengths = self.audio_tower.embed_conv_and_pack(
+            features, input_lengths
         )
-        hidden_states = torch.nn.functional.gelu(audio_tower.conv2(hidden_states))
-        hidden_states = hidden_states.transpose(1, 2)
-        time_extent = hidden_states.size(1)
-        device = hidden_states.device
-        valid: torch.Tensor | None = None
-        if hidden_states.size(0) == 1:
-            packed = hidden_states[0, : lengths[0]]
-        elif all(length == time_extent for length in lengths):
-            packed = hidden_states.reshape(-1, hidden_states.size(-1))
-        else:
-            valid = torch.arange(time_extent, device="cpu") < output_lengths.unsqueeze(
-                1
-            )
-            keep = async_tensor_h2d(valid.flatten().nonzero().squeeze(1), device=device)
-            packed = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(
-                0, keep
-            )
+        if packed.size(0) == 0:
+            empty = torch.empty(0, dtype=torch.int32, device=packed.device)
+            return packed, cos, sin, empty, empty
 
         non_empty = [length for length in lengths if length > 0]
-        rotary = audio_tower.rotary_emb(max(non_empty))
-        positions_cpu = torch.cat(
-            [torch.arange(length, dtype=torch.long) for length in non_empty]
-        )
-        positions = async_tensor_h2d(positions_cpu, device=device)
-        cos = rotary.cos().to(dtype=packed.dtype)[positions]
-        sin = rotary.sin().to(dtype=packed.dtype)[positions]
         cu_seqlens = async_tensor_h2d(
             torch.tensor([0, *non_empty], dtype=torch.int32, device="cpu").cumsum(
                 0, dtype=torch.int32
             ),
-            device=device,
+            device=packed.device,
         )
         max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32)
         return packed, cos, sin, cu_seqlens, max_seqlen
@@ -802,14 +956,13 @@ class GlmAsrEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         self, values: dict[str, torch.Tensor], path: str = "default"
     ) -> torch.Tensor:
         del path
-        hidden_states = values["hidden_states"]
-        cos = values["rotary_cos"]
-        sin = values["rotary_sin"]
-        cu_seqlens = values["cu_seqlens"]
-        max_seqlen = values["max_seqlen"]
-        for layer in self.audio_tower.layers:
-            hidden_states = layer(hidden_states, cos, sin, cu_seqlens, max_seqlen)
-        return self.audio_tower.norm(hidden_states)
+        return self.audio_tower.forward_transformer(
+            values["hidden_states"],
+            values["rotary_cos"],
+            values["rotary_sin"],
+            values["cu_seqlens"],
+            values["max_seqlen"],
+        )
 
     def encoder_eager_forward(
         self, mm_kwargs: dict[str, Any], path: str = "default"
@@ -1351,29 +1504,17 @@ class GlmAsrForConditionalGeneration(
 
         input_features = audio_input["input_features"]
         feature_attention_mask = audio_input["feature_attention_mask"]
-
-        if isinstance(input_features, list):
-            input_features = torch.cat(input_features, dim=0)
-            feature_attention_mask = torch.cat(feature_attention_mask, dim=0)
-
-        num_chunks = input_features.shape[0]
+        input_lengths = self._extract_input_lengths(
+            input_features, feature_attention_mask
+        )
+        num_chunks = int(input_lengths.numel())
         chunk_counts = _normalize_chunk_counts(
             audio_input.get("chunk_counts"), num_chunks=num_chunks
         )
 
-        # Convert input_features to model dtype (e.g., bfloat16) to match model weights
-        input_features = input_features.to(dtype=self.audio_tower.conv1.weight.dtype)
-
-        if feature_attention_mask is None:
-            input_lengths = torch.full(
-                (num_chunks,),
-                input_features.shape[-1],
-                dtype=torch.long,
-                device="cpu",
-            )
-        else:
-            input_lengths = feature_attention_mask.sum(-1, dtype=torch.long)
-
+        input_features = self._normalize_audio_features(
+            input_features, self.audio_tower.dtype
+        )
         packed, token_lengths = self.audio_tower(input_features, input_lengths)
 
         # GLM-ASR merges consecutive frames: 4 frames with hidden_size=1280
