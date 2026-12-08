@@ -640,7 +640,22 @@ def _rank_bounded(mki, mk, me, n_c):
 
 
 @traced
-def stage_route(c, t):
+def route_bias(c):
+    """(layer.OPT_WAITS, with OPT_RLOG_PARTS) ``stage_route``'s bias loads
+    (wave 0, 14 a lane), issued before ``route_parts`` polls: in flight across
+    that poll, as they were across ``stage_route``'s own before the parts."""
+    per = E // 64
+    lane, wave, bias = c["lane"], c["wave"], c["args"]["bias"]
+    bv = fx.Vector.filled(per, 0.0, fx.Float32)
+    if wave == 0:
+        bv = fx.Vector.from_elements(
+            [bo_ld_f32(bias, lane + 64 * i) for i in range(per)], fx.Float32
+        )
+    return bv
+
+
+@traced
+def stage_route(c, t, bias_v=None):
     """Token t (wave 0): 896 logits, 14 a lane (expert lane + 64 i) -> sigmoid
     (v_rcp) + bias -> the top-16 by (key desc, lower expert first) -> the
     pre-bias sigmoids renormalized in that order (IEEE 1 / sum). The top-16 is
@@ -655,7 +670,10 @@ def stage_route(c, t):
         s = c["S"]
         per = E // 64
         # the bias loads in flight across the poll
-        bias = [bo_ld_f32(a["bias"], lane + 64 * i) for i in range(per)]
+        if const_expr(bias_v is None):
+            bias = [bo_ld_f32(a["bias"], lane + 64 * i) for i in range(per)]
+        else:
+            bias = [fx.Float32(bias_v[i]) for i in range(per)]
         if const_expr(rlogp_on(c)):
             # (OPT_RLOG_PARTS) The parts' sums from LDS (``route_parts``)
             lgs = []
@@ -1812,6 +1830,22 @@ def up_tile(c, j, ops, t0, n):
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     row0 = c["rank"] * UP_N + j * ROWS  # the hidden column; w_up is the shard
     lrow = LAT + gemv.LDS_PAD
+    early_shp = c.get("waits", False)
+    if const_expr(early_shp):
+        # (layer.OPT_WAITS) the SHP word (SHRDY polled in ``stage_up``) in
+        # flight under the LN rows and the MFMAs, not a round trip after them
+        shp_w = fx.Int32(0)
+        if tid < (ROWS // 2) * n:
+            shp_at = (t0 + tid // (ROWS // 2)) * UP_N + j * ROWS
+            shp_w = fx.Int32(
+                bo.buffer_load(
+                    rsrc(c["shp"]),
+                    (shp_at + 2 * (tid % (ROWS // 2))) // 2,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
     gemv.dev_rows_to_lds(tid, c["ln"], LAT, n, c["xl"], lrow, t0=t0)
     acc = gemv.mfmas(lane, wave, c["xl"], lrow, LAT, n, ops)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
@@ -1820,15 +1854,18 @@ def up_tile(c, j, ops, t0, n):
         rp = tid % (ROWS // 2)
         tl = tid // (ROWS // 2)
         tt = t0 + tl
-        w = fx.Int32(
-            bo.buffer_load(
-                rsrc(c["shp"]),
-                (tt * UP_N + j * ROWS + 2 * rp) // 2,
-                vec_width=1,
-                dtype=T.i32,
-                cache_modifier=CM_DEV,
+        if const_expr(early_shp):
+            w = shp_w
+        else:
+            w = fx.Int32(
+                bo.buffer_load(
+                    rsrc(c["shp"]),
+                    (tt * UP_N + j * ROWS + 2 * rp) // 2,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
             )
-        )
         v0 = bf16_round(bf_lo(w) + row_sum(red, 2 * rp, tl))
         v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tl))
         at = (c["rank"] * s + tt) * HIDDEN + row0 + 2 * rp

@@ -451,6 +451,15 @@ def stage_mix(c, task):
     # read here, not in a traced branch (a method call on ``c`` there makes
     # FlyDSL carry ``c`` as branch state)
     tag_x = c.get("tag_x", False)
+    early_w = c.get("waits", False)
+    if const_expr(early_w):
+        # (layer.OPT_WAITS) the norm weight's load in flight across the
+        # stage's polls, not a memory round trip behind the MSQ poll
+        wn_w = fx.Vector(
+            bo.buffer_load(
+                rsrc(a["in_nw"]), (c0 + (tid % QC) * 4) // 2, vec_width=2, dtype=T.i32
+            )
+        )
     for i in range_constexpr((nw + THREADS - 1) // THREADS):
         w = tid + THREADS * i
         if w < nw:
@@ -488,7 +497,10 @@ def stage_mix(c, task):
         vals = c["poll"]([(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)])
         fx.ptr_store(sum_polled(vals), red + (MSQ0 + g * s + tt))
     gpu.barrier()
-    wn = ld_bf4(a["in_nw"], c0 + cc)
+    if const_expr(early_w):
+        wn = [bf_lo(wn_w[0]), bf_hi(wn_w[0]), bf_lo(wn_w[1]), bf_hi(wn_w[1])]
+    else:
+        wn = ld_bf4(a["in_nw"], c0 + cc)
     for mine, t, mixed in rounds:
         tot = fx.ptr_load(red + (MSQ0 + t))
         for g in range_constexpr(1, 8):

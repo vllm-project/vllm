@@ -180,6 +180,11 @@ OPT_LEAN = 134217728
 # the light poll's waves; 1 scale dword, 2 pairs, 4 down, 8 ug; tiles a down
 # batch under the bit (0: as OPT_DOWN2 says)
 LEAN_ON = (0, 15, 3)
+# 268435456 (megakernel/rootcause.md P6) statement order only, the same loads,
+#        stores and arithmetic: four loads issued ahead of the poll or barrier
+#        they sat behind (stage_mix in_nw, the route bias, up's SHP word, the
+#        DSA stage's prologue)
+OPT_WAITS = 268435456
 AR_TOK_MODE = 4
 K2_OPT = (
     OPT_SENTS
@@ -200,7 +205,7 @@ K2_OPT_NEW = (
     OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
 )
 # bits the switch may add that are not in K2_OPT (off at -1)
-K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN
+K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN | OPT_WAITS
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
 
 _STREAM = fx.Stream(None)
@@ -481,7 +486,8 @@ def dsa_build(key: K2Build) -> dsa.DsaAttnBuild:
         part_fp32=key.part_fp32,
         qlen=key.dsa_qlen,
         groups=key.dsa_groups,
-        ibatch=key.dsa_ib,
+        # (OPT_WAITS) + the stage's first loads issued before their first use
+        ibatch=key.dsa_ib | (4 if key.opt & OPT_WAITS else 0),
     )
 
 
@@ -924,6 +930,7 @@ def build(key: K2Build):
             and k2_sent(key)
             and bool(key.opt & OPT_SENT_FINAL)
         )
+        c["waits"] = bool(key.opt & OPT_WAITS)
         rlogp = k2_rlogp(key)
         c["rlog_parts"] = rlogp
         if const_expr(rlogp):
@@ -1143,10 +1150,17 @@ def build(key: K2Build):
                 stamp(on, tls, tid, 13)
             for rr in range_constexpr((s + NA - 1) // NA):
                 if bid + NA * rr < s:
-                    if const_expr(rlogp):
+                    if const_expr(rlogp and (key.opt & OPT_WAITS)):
+                        # (OPT_WAITS) the bias loads before the parts' poll
+                        bias_v = k2b.route_bias(c)
                         k2b.route_parts(c, bid + NA * rr)
                         stamp(on, tls, tid, 19)
-                    k2b.stage_route(c, bid + NA * rr)
+                        k2b.stage_route(c, bid + NA * rr, bias_v)
+                    else:
+                        if const_expr(rlogp):
+                            k2b.route_parts(c, bid + NA * rr)
+                            stamp(on, tls, tid, 19)
+                        k2b.stage_route(c, bid + NA * rr)
             stamp(on, tls, tid, 10)
         if bid >= NA:
             stamp(on, tls, tid, 2)

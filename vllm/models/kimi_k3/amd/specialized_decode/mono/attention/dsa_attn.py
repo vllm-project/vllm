@@ -86,6 +86,8 @@ from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla_gfx950 import (
     _pv_mfma,
     _pv_operands,
     _q_prologue,
+    _q_prologue_load,
+    _q_prologue_quant,
     _readfirstlane,
     _tr8,
     _xmax,
@@ -135,7 +137,11 @@ class DsaAttnBuild:
     # index loads (bit-exact; ``VLLM_KIMI_SD_DSA_IBATCH``): 1 a group's top-k
     # entries loaded before its block-table entries (two memory round trips a
     # group, not two a position); 2 no look-ahead loads when a slice is at
-    # most one tile (the next tiles' indices and side data are never read)
+    # most one tile (the next tiles' indices and side data are never read);
+    # 4 (``layer.OPT_WAITS``, ``fold``) the slice's iptr words, the q row and
+    # the first group's top-k entries issued before the first use of any of
+    # them, the q row quantized behind the first tile's DMA (the prologue's
+    # memory round trips 5 -> 3; the same loads and arithmetic)
     ibatch: int = 0
 
 
@@ -207,11 +213,12 @@ def _bar(bars: dict, phase: str) -> None:
 
 
 @traced
-def _slice(c, key: DsaAttnBuild, v):
+def _slice(c, key: DsaAttnBuild, v, early=None):
     """Item v's row qi, head group gi, slice sj, its indices' first position
     r_beg in ``src`` (the converter's rows, or with ``fold`` the logical
     top-k), r_len of them and nt tiles (wave-uniform). The body's and
-    ``_shadow``'s, the same loads."""
+    ``_shadow``'s, the same loads. ``early(qi, gi, src, r_beg)`` (``ibatch``
+    4): the body's loads issued behind the iptr loads, before their use."""
     P, C, G = key.splits, key.chunk, key.groups
     a = c["args"]
     lane = fx.Int32(c["tid"]) % 64
@@ -229,7 +236,12 @@ def _slice(c, key: DsaAttnBuild, v):
     else:
         src = _BoundedI32(a["idx"], a["idx_bytes"])
         row_beg = _readfirstlane(ip_t[qi])
-    row_len = _readfirstlane(ip_t[qi + 1]) - _readfirstlane(ip_t[qi])
+    if const_expr(early is not None):
+        ip_hi, ip_lo = ip_t[qi + 1], ip_t[qi]
+        early(qi, gi, src, row_beg + sj * C)
+        row_len = _readfirstlane(ip_hi) - _readfirstlane(ip_lo)
+    else:
+        row_len = _readfirstlane(ip_t[qi + 1]) - _readfirstlane(ip_t[qi])
     r_beg = row_beg + sj * C
     r_len = _imin(row_len - sj * C, fx.Int32(C))
     r_len = (r_len < 0).select(fx.Int32(0), r_len)
@@ -312,7 +324,26 @@ def _body(c, key: DsaAttnBuild, v):
     base = _readfirstlane(fx.ptrtoint(c["lds"]))
     c_log2 = fx.Int32(a["c_log2"]).bitcast(fx.Float32)
     stride_q, stride_qh = a["stride_q"], a["stride_qh"]
-    qi, gi, sj, src, r_beg, r_len, nt = _slice(c, key, v)
+    pre = {}
+    if const_expr(key.ibatch & 4):
+        # (ibatch 4) behind the iptr loads, before their first use: the q
+        # row and the first group's top-k entries (none depends on a load)
+        def early(qi, gi, src, r_beg):
+            h_safe = (t < H).select(t, fx.Int32(0))
+            hq = h_safe if const_expr(G == 1) else gi * H + h_safe
+            q_row = (qi * stride_q + hq * stride_qh) // 2
+            pre["q"] = _q_prologue_load(q_t, q_row, g)
+            pre["qr"] = [
+                Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4))
+                for i in range_constexpr(2)
+            ]
+            ps = [w * 32 + t + 16 * s for s in range(2)]
+            ps += [lane + 64 * hh for hh in range(2)]
+            pre["ix"] = [fx.Int32(src[r_beg + p]) for p in ps]
+
+        qi, gi, sj, src, r_beg, r_len, nt = _slice(c, key, v, early)
+    else:
+        qi, gi, sj, src, r_beg, r_len, nt = _slice(c, key, v)
     if const_expr(key.fold):
         # the request's block table row: idx_bytes / 4 blocks, or with qlen
         # row qi / qlen of bt_st blocks each
@@ -336,11 +367,14 @@ def _body(c, key: DsaAttnBuild, v):
     # the item's heads: group gi's, gi H .. of the token's G H
     hq = h_safe if const_expr(G == 1) else gi * H + h_safe
     q_row = (qi * stride_q + hq * stride_qh) // 2  # i32 units (bf16 pairs)
-    q8, qs, q8l, qsl = _q_prologue(q_t, q_row, g, h_ok)
-    qr = [
-        Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4))
-        for i in range_constexpr(2)
-    ]
+    if const_expr(key.ibatch & 4):
+        qr = pre["qr"]  # quantized behind the first tile's DMA
+    else:
+        q8, qs, q8l, qsl = _q_prologue(q_t, q_row, g, h_ok)
+        qr = [
+            Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4))
+            for i in range_constexpr(2)
+        ]
 
     # Latent tile in LDS: 4 column blocks (bytes 128b..+128 of the record),
     # each [128 tokens][8 x 16 B] row-major with the 16-B chunk
@@ -409,8 +443,9 @@ def _body(c, key: DsaAttnBuild, v):
     ib = key.ibatch
     look = not (ib & 2 and key.chunk <= _TILE)
 
-    def ld_idxs(ps):
-        raw = [fx.Int32(src[r_beg + p]) for p in ps]
+    def ld_idxs(ps, raw=None):
+        if const_expr(raw is None):
+            raw = [fx.Int32(src[r_beg + p]) for p in ps]
         if const_expr(key.fold):
             blks = [fx.Int32((fx.Int64(ix) * mag) >> bs_sh) for ix in raw]
             oks = [(ix >= 0) & (blk < nblk) for ix, blk in zip(raw, blks)]
@@ -473,7 +508,10 @@ def _body(c, key: DsaAttnBuild, v):
 
     # Prologue: tile 0 latent via DMA, tile 0 side data, indices of tile 1.
     t1 = (nt > 1).select(fx.Int32(_TILE), fx.Int32(0))
-    if const_expr(ib & 1):
+    if const_expr(ib & 4):
+        ix0 = ld_idxs(q_pos(fx.Int32(0)) + d_pos(fx.Int32(0)), pre["ix"])
+        ixq0, ixd0 = ix0[:2], ix0[2:]
+    elif const_expr(ib & 1):
         ix0 = ld_idxs(q_pos(fx.Int32(0)) + d_pos(fx.Int32(0)))
         ixq0, ixd0 = ix0[:2], ix0[2:]
     else:
@@ -481,6 +519,8 @@ def _body(c, key: DsaAttnBuild, v):
         ixd0 = ld_d_idx(fx.Int32(0))
     dma(ixd0)
     side0 = ld_side(ixq0)
+    if const_expr(ib & 4):
+        q8, qs, q8l, qsl = _q_prologue_quant(pre["q"], g, h_ok)
     if const_expr(not look):
         ixq1, ixd1 = ixq0, ixd0
     elif const_expr(ib & 1):
