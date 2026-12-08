@@ -469,13 +469,18 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             if result.success and job is not None:
                 self._lookup_manager.mark_present(job.keys)
                 if self.events is not None and job.keys:
+                    keys = list(job.keys)
                     self.events.append(
                         OffloadingEvent(
-                            keys=list(job.keys),
+                            keys=keys,
                             medium=self.medium,
                             removed=False,
                             locality=self.locality,
-                            req_context=job.req_context,
+                            req_id=job.req_context.req_id,
+                            positions=[
+                                job.req_context.get_offload_key_position(k)
+                                for k in keys
+                            ],
                         )
                     )
             # Mark only the keys that did not load as a miss; the request

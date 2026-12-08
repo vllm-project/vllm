@@ -9,7 +9,7 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use vllm_text::{DynTextBackend, GenerationConfigMode, TextBackend};
 
 use crate::error::Result;
-use crate::multimodal::{MmLimitPerPrompt, MultimodalModelInfo};
+use crate::multimodal::{MediaAccess, MmLimitPerPrompt, MultimodalModelInfo};
 use crate::output::DynChatOutputProcessor;
 use crate::registry::ModelRegistry;
 use crate::renderer::DynChatRenderer;
@@ -119,6 +119,8 @@ pub struct LoadModelBackendsOptions {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Which media sources a request may name besides inline data.
+    pub media_access: MediaAccess,
 }
 
 /// Shared backends loaded from a model id.
