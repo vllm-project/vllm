@@ -48,7 +48,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 # The kernel stages that run at TP2 (registry `tps`), with their largest rows.
-TP2_KERNELS: dict[tuple[str, str], int] = {}
+TP2_KERNELS: dict[tuple[str, str], int] = {
+    ("index_score", ""): 64,
+    ("page_topk", ""): 64,
+    ("sparse_decode", ""): 64,
+}
 
 
 # ======================================================================================
@@ -145,6 +149,218 @@ def test_envelope_tp2():
             )
     for stage in ("front_wide", "o_proj_wide"):
         assert not any(ctx._envelope(stage, r) for r in (9, 16, 17, 64))
+
+
+# ======================================================================================
+# attention at TP2 shapes (one GPU): per rank two KV heads and two index heads, 16
+# query heads per KV head
+# ======================================================================================
+
+HKV = 2  # KV heads (= index query heads) per rank at TP2
+HQ_PER_KV = 16
+
+
+def _e4m3(*shape, scale=1.0, gen=None):
+    x = torch.randn(*shape, generator=gen, device="cuda") * scale
+    return x.clamp(-448, 448).to(torch.float8_e4m3fn)
+
+
+@pytest.mark.parametrize("rows", [8, 64])
+def test_index_score_tp2_matches_stock_op(rows):
+    """The kernel stage's scorer is the stock op (upstream CuTe DSL decode
+    score) at two index heads x query length 8 (a 16-row tile): bit for bit,
+    including the multi-request split it uses above 8 rows."""
+    from vllm.models.minimax_m3.nvidia.ops import (
+        minimax_m3_index_decode_score_cutedsl,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.index_score import (
+        StockIndexScoreStage,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    qlen, pages, cols = 8, 400, 64
+    reqs = rows // qlen
+    q = _e4m3(rows, HKV, 128, gen=gen)
+    cache = _e4m3(pages, 128, 128, gen=gen)
+    bt = torch.stack(
+        [torch.randperm(pages, device="cuda")[:cols] for _ in range(reqs)]
+    ).to(torch.int32)
+    seq = torch.randint(qlen, cols * 128, (reqs,), device="cuda", dtype=torch.int32)
+    seq[0] = cols * 128 - 5  # one request that spans every column
+    nan = torch.full((rows, HKV, cols), float("nan"), device="cuda")
+    want, got = nan.clone(), nan.clone()
+    minimax_m3_index_decode_score_cutedsl(
+        q, cache, bt, seq, int(seq.max()), 0, 0, 1, qlen, qlen,
+        score_out=want.transpose(0, 1),
+    )  # fmt: skip
+    stage = StockIndexScoreStage(
+        num_index_heads=HKV, max_decode_query_len=qlen, max_rows=64
+    ).build()
+    stage(q, cache, bt, seq, got.transpose(0, 1), decode_query_len=qlen)
+    torch.accelerator.synchronize()
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    assert torch.isfinite(want[0, :, : cols - 1]).all()
+    # The two heads score differently (each reads its own query).
+    assert not torch.equal(want[0, 0, : cols - 1], want[0, 1, : cols - 1])
+
+
+@pytest.mark.parametrize("init_local", [(0, 1), (1, 2), (4, 4)])
+@pytest.mark.parametrize("rows,cols", [(8, 1600), (8, 8192), (64, 300), (64, 6000)])
+def test_page_topk_tp2_matches_stock_op(rows, cols, init_local):
+    """The kernel page top-k selects the stock `sparse_topk_select` pages
+    (forced first / last pages, then the 16 best) for each of two index
+    heads; it writes them in ascending page order."""
+    from vllm.third_party.fmha_sm100.api import sparse_topk_select
+
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.page_topk import (
+        PageTopkStage,
+    )
+
+    init, local = init_local
+    gen = torch.Generator(device="cuda").manual_seed(rows * 7 + cols)
+    scores = torch.randn(rows, HKV, cols, generator=gen, device="cuda")
+    n_valid = torch.randint(1, cols + 1, (rows,), generator=gen, device="cuda")
+    n_valid[0] = cols
+    n_valid = n_valid.to(torch.int32)
+    want = torch.full((rows, HKV, 16), -7, dtype=torch.int32, device="cuda")
+    sparse_topk_select(
+        scores,
+        16,
+        num_valid_pages=n_valid,
+        force_begin_blocks=init,
+        force_end_blocks=local,
+        output=want,
+        max_score_layout="THK",
+    )
+    stage = PageTopkStage(init_blocks=init, local_blocks=local, max_rows=64).build()
+    ident = torch.arange(cols, dtype=torch.int32, device="cuda").repeat(rows, 1)
+    table = torch.full((HKV, rows, 16), -7, dtype=torch.int32, device="cuda")
+    stage(scores, n_valid, ident, table)
+    torch.accelerator.synchronize()
+    for h in range(HKV):
+        for t in range(rows):
+            w = sorted(int(x) for x in want[t, h] if x >= 0)
+            g = [int(x) for x in table[h, t]]
+            n = min(16, int(n_valid[t]))
+            assert len(w) == n, (h, t, w)
+            assert g[:n] == w and all(x == -1 for x in g[n:]), (h, t, g, w)
+
+
+def _sparse_inputs(rows: int, gen):
+    """Two KV heads: q [rows, 32, 128], k / v [pages, 2, 128, 128], each
+    (head, row) its own 16 pages; every head of a row attends to the same
+    length (the executor's `begin_step`)."""
+    pages = 64
+    k = _e4m3(pages, HKV, 128, 128, gen=gen)
+    v = _e4m3(pages, HKV, 128, 128, gen=gen)
+    q = _e4m3(rows, HKV * HQ_PER_KV, 128, gen=gen)
+    tables = torch.stack(
+        [
+            torch.stack(
+                [
+                    torch.randperm(pages, generator=gen, device="cuda")[:16]
+                    .sort()
+                    .values
+                    for _ in range(rows)
+                ]
+            )
+            for _ in range(HKV)
+        ]
+    ).to(torch.int32)
+    lens = torch.randint(1, 16 * 128 + 1, (1, rows), generator=gen, device="cuda")
+    lens[0, 0] = 16 * 128
+    lens = lens.to(torch.int32).expand(HKV, rows).contiguous()
+    return q, k, v, tables, lens
+
+
+def _sparse_run(q, k, v, tables, lens, cl, scale):
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import (
+        sparse_decode as SD,
+    )
+
+    rows, hq = q.shape[0], q.shape[1]
+    out = torch.empty(rows, hq * 128, dtype=torch.bfloat16, device="cuda")
+    q8 = torch.empty(rows, hq * 128, dtype=torch.uint8, device="cuda")
+    sf = torch.zeros(128 * hq * 4, dtype=torch.uint8, device="cuda")
+    sfp = torch.empty(rows, hq * 4, dtype=torch.uint8, device="cuda")
+    SD.launch(
+        q, k, v, tables, lens, out, q8, sf, sfp,
+        qk_scale_log2=scale * 1.4426950408889634, v_scale=1.0, cl=cl,
+        min_blocks=1, prewait=0, heads_per_kv=HQ_PER_KV,
+    )  # fmt: skip
+    torch.accelerator.synchronize()
+    return out, q8, sf, sfp
+
+
+def _sparse_ref(q, k, v, tables, lens, scale):
+    """fp32 attention of each (row, query head) over its `lens` tokens of its
+    KV head's pages (the reference only; the kernel rounds P to fp16)."""
+    rows, hq = q.shape[0], q.shape[1]
+    out = torch.zeros(rows, hq, 128, device="cuda")
+    for h in range(hq // HQ_PER_KV):
+        heads = slice(h * HQ_PER_KV, (h + 1) * HQ_PER_KV)
+        for t in range(rows):
+            n = int(lens[h, t])
+            pg = tables[h, t, : (n + 127) // 128].long()
+            kk = k[pg, h].float().reshape(-1, 128)[:n]
+            vv = v[pg, h].float().reshape(-1, 128)[:n]
+            p = torch.softmax(q[t, heads].float() @ kk.t() * scale, dim=-1)
+            out[t, heads] = p @ vv
+    return out.reshape(rows, hq * 128)
+
+
+@pytest.mark.parametrize("cl", [16, 8])
+@pytest.mark.parametrize("rows", [1, 8, 16, 64])
+def test_sparse_decode_two_kv_heads_bitwise(rows, cl):
+    """TP2's two KV heads in one launch are the TP4 (one KV head) launch on
+    each head alone, bit for bit: the BF16 output, the MXFP8 values and both
+    scale copies of that head's 16 query heads (the same clusters, merge CTAs
+    and quantizer, twice the grid)."""
+    gen = torch.Generator(device="cuda").manual_seed(100 * rows + cl)
+    q, k, v, tables, lens = _sparse_inputs(rows, gen)
+    scale = 128**-0.5
+    o2, x2, sf2, sp2 = _sparse_run(q, k, v, tables, lens, cl, scale)
+    w = HQ_PER_KV * 128  # output columns of one KV head's query heads
+    for h in range(HKV):
+        heads = slice(h * HQ_PER_KV, (h + 1) * HQ_PER_KV)
+        o1, x1, sf1, sp1 = _sparse_run(
+            q[:, heads].contiguous(),
+            k[:, h : h + 1].contiguous(),
+            v[:, h : h + 1].contiguous(),
+            tables[h : h + 1].contiguous(),
+            lens[h : h + 1].contiguous(),
+            cl,
+            scale,
+        )
+        cols = slice(h * w, (h + 1) * w)
+        assert torch.equal(o2[:, cols].view(torch.int16), o1.view(torch.int16)), h
+        assert torch.equal(x2[:, cols], x1), h
+        assert torch.equal(sp2[:, h * w // 32 : (h + 1) * w // 32], sp1), h
+        # 128x4 swizzle: below 128 rows a scale's index does not depend on K, and
+        # head h's 64 K blocks start at block 64 h (atom 16 h).
+        atoms = w // 32 // 4 * 512
+        assert torch.equal(sf2[h * atoms : (h + 1) * atoms], sf1[:atoms]), h
+    ref = _sparse_ref(q, k, v, tables, lens, scale)
+    err = (o2.float() - ref).abs().amax() / ref.abs().amax()
+    assert err < 1e-2, float(err)
+
+
+def test_sparse_decode_tp2_stage_one_wave():
+    """The TP2 stage builds (two KV heads, 16 query heads each) and runs the
+    8-row step (16 clusters) in one wave of clusters on this device."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.sparse_decode import (  # noqa: E501
+        ClusterSparseDecodeStage,
+    )
+
+    stage = ClusterSparseDecodeStage(
+        num_kv_heads=HKV,
+        heads_per_kv=HQ_PER_KV,
+        sm_scale=128**-0.5,
+        kv_cache_dtype="fp8",
+        max_rows=64,
+    ).build()
+    assert 8 not in stage.multi_wave_rows
+    print(f"tp2 sparse decode: multi-wave rows from {stage.multi_wave_rows[:1]}")
 
 
 # ======================================================================================
