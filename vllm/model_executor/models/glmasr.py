@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAlias
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import BatchFeature
 from transformers.models.glmasr import GlmAsrConfig, GlmAsrProcessor
 from transformers.models.whisper import WhisperFeatureExtractor
@@ -15,6 +17,7 @@ from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
 from vllm.inputs import ModalityData, MultiModalDataDict, PromptType, TokensPrompt
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import (
@@ -50,6 +53,7 @@ from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .glmasr_utils import (
     DEFAULT_CONV_PARAMS,
@@ -71,6 +75,8 @@ from .utils import (
     maybe_prefix,
 )
 from .whisper import ISO639_1_SUPPORTED_LANGS, _create_fake_bias_for_k_proj
+
+logger = init_logger(__name__)
 
 
 class GlmAsrEncoderRotaryEmbedding(nn.Module):
@@ -374,6 +380,19 @@ class GlmAsrEncoderLayer(nn.Module):
         return hidden_states
 
 
+_MAX_GRAPH_TOKENS = 4096
+_MAX_GRAPH_SEGS = 64
+_GRAPH_SEG_LADDER = (1, 2, 4, 8, 16, 32, 64)
+
+
+def _graph_tok_ladder(max_tokens: int = _MAX_GRAPH_TOKENS) -> list[int]:
+    ladder = list(range(128, min(2048, max_tokens) + 1, 256))
+    ladder += list(range(2304, min(4096, max_tokens) + 1, 512))
+    if ladder[-1] < max_tokens:
+        ladder.append(max_tokens)
+    return ladder
+
+
 class GlmAsrEncoder(nn.Module):
     """Optimized GLM-ASR Audio Encoder with vLLM native implementation.
 
@@ -441,6 +460,19 @@ class GlmAsrEncoder(nn.Module):
 
         # Rotary position embeddings
         self.rotary_emb = GlmAsrEncoderRotaryEmbedding(config)
+        self._graph_tok_ladder = _graph_tok_ladder()
+        self._graphs: dict[tuple[int, int], tuple[Any, ...]] = {}
+        self._full_graphs: dict[int, tuple[Any, ...]] = {}
+        self._graph_pool = None
+        self._graphs_ready = False
+        self._use_graph = os.environ.get(
+            "GLMASR_PACKED_GRAPH", "1"
+        ).strip().lower() not in ("0", "false", "off", "no")
+        if self.layers[0].self_attn.attn.attn_backend not in (
+            AttentionBackendEnum.FLASH_ATTN,
+            AttentionBackendEnum.TORCH_SDPA,
+        ):
+            self._use_graph = False
 
     def _get_feat_extract_output_lengths(
         self, input_lengths: torch.Tensor
@@ -462,7 +494,260 @@ class GlmAsrEncoder(nn.Module):
 
         return output_lengths_conv1, output_lengths_conv2
 
+    # ---------- CUDA graphs ----------
+    @staticmethod
+    def _seg_bucket(n: int) -> int | None:
+        for bucket in _GRAPH_SEG_LADDER:
+            if bucket >= n:
+                return bucket
+        return None
+
+    def _tok_bucket(self, n: int) -> int | None:
+        for bucket in self._graph_tok_ladder:
+            if bucket >= n:
+                return bucket
+        return None
+
+    def _graph_maxlen(self, n: int) -> torch.Tensor:
+        return torch.tensor(n, dtype=torch.int32)
+
+    def _layers_forward(self, x, cos, sin, cu_seqlens, max_seqlen):
+        for layer in self.layers:
+            x = layer(x, cos, sin, cu_seqlens, max_seqlen)
+        return self.norm(x)
+
+    def _full_forward(self, feats, cos, sin, cu_seqlens, max_seqlen, tokens):
+        hidden_states = F.gelu(self.conv1(feats))
+        hidden_states = F.gelu(self.conv2(hidden_states)).transpose(1, 2)
+        packed = hidden_states[0, :tokens]
+        return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
+
+    @torch.inference_mode()
+    def _capture_full_graphs(self) -> None:
+        mel_bins = self.conv1.in_channels
+        device = self.conv1.weight.device
+        dtype = self.conv1.weight.dtype
+        for tokens in reversed(self._graph_tok_ladder):
+            if tokens > 2048:
+                continue
+            feats = torch.zeros(1, mel_bins, 2 * tokens + 2, dtype=dtype, device=device)
+            rotary = self.rotary_emb(tokens)
+            cos = rotary.cos().to(dtype=dtype)
+            sin = rotary.sin().to(dtype=dtype)
+            cu_seqlens = torch.tensor(
+                [0, tokens, tokens], dtype=torch.int32, device=device
+            )
+            max_seqlen = self._graph_maxlen(tokens)
+            for _ in range(2):
+                self._full_forward(feats, cos, sin, cu_seqlens, max_seqlen, tokens)
+            torch.accelerator.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._graph_pool):
+                out = self._full_forward(
+                    feats, cos, sin, cu_seqlens, max_seqlen, tokens
+                )
+            if self._graph_pool is None:
+                self._graph_pool = graph.pool()
+            self._full_graphs[tokens] = (
+                graph,
+                feats,
+                cos,
+                sin,
+                cu_seqlens,
+                max_seqlen,
+                out,
+            )
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
+
+    @torch.inference_mode()
+    def _capture_transformer_graphs(self) -> None:
+        device = self.conv1.weight.device
+        dtype = self.conv1.weight.dtype
+        hidden = self.config.hidden_size
+        rotary_half = self.rotary_emb(1).size(-1)
+        for tokens in self._graph_tok_ladder:
+            for segments in _GRAPH_SEG_LADDER:
+                x = torch.zeros(tokens, hidden, dtype=dtype, device=device)
+                cos = torch.zeros(tokens, rotary_half, dtype=dtype, device=device)
+                sin = torch.zeros_like(cos)
+                cu_seqlens = torch.zeros(segments + 2, dtype=torch.int32, device=device)
+                cu_seqlens[1:] = tokens
+                max_seqlen = self._graph_maxlen(tokens)
+                for _ in range(2):
+                    self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
+                torch.accelerator.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=self._graph_pool):
+                    out = self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
+                if self._graph_pool is None:
+                    self._graph_pool = graph.pool()
+                self._graphs[(tokens, segments)] = (graph, x, cos, sin, cu_seqlens, out)
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
+
+    def _ensure_graphs(self) -> None:
+        if self._graphs_ready or not self._use_graph:
+            return
+        self._graphs_ready = True
+        if torch.cuda.is_current_stream_capturing():
+            self._use_graph = False
+            return
+        try:
+            self._capture_full_graphs()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GLM-ASR full graph capture failed: %s", exc)
+            self._full_graphs = {}
+            torch.accelerator.empty_cache()
+        try:
+            self._capture_transformer_graphs()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GLM-ASR packed graph capture failed: %s", exc)
+            self._graphs = {}
+            self._use_graph = False
+            torch.accelerator.empty_cache()
+        logger.info(
+            "GLM-ASR packed graphs: full=%d transformer=%d",
+            len(self._full_graphs),
+            len(self._graphs),
+        )
+
+    def _run_full_graph(self, input_features: torch.Tensor, n: int):
+        tokens = self._tok_bucket(n)
+        item = self._full_graphs.get(tokens) if tokens is not None else None
+        if item is None:
+            return None
+        graph, feats, cos, sin, cu_seqlens, _, out = item
+        if input_features.size(2) > feats.size(2):
+            return None
+        feats.zero_()
+        feats[:, :, : input_features.size(2)].copy_(input_features)
+        cu_seqlens[1] = n
+        cu_seqlens[2] = tokens
+        graph.replay()
+        return out[:n].clone()
+
+    def _run_transformer(self, packed, cos, sin, cu_seqlens, max_seqlen, lengths):
+        if not self._use_graph or not self._graphs:
+            return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
+        num_tokens = packed.size(0)
+        tokens = self._tok_bucket(num_tokens)
+        segments = self._seg_bucket(sum(1 for n in lengths if n > 0))
+        item = (
+            self._graphs.get((tokens, segments))
+            if tokens is not None and segments is not None
+            else None
+        )
+        if item is None:
+            return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
+        graph, x_buf, cos_buf, sin_buf, cu_buf, out = item
+        x_buf.zero_()
+        x_buf[:num_tokens].copy_(packed)
+        cos_buf.zero_()
+        sin_buf.zero_()
+        cos_buf[:num_tokens].copy_(cos)
+        sin_buf[:num_tokens].copy_(sin)
+        cu_buf.zero_()
+        cu_buf[: cu_seqlens.numel()].copy_(cu_seqlens)
+        cu_buf[cu_seqlens.numel() :].fill_(num_tokens)
+        graph.replay()
+        return out[:num_tokens].clone()
+
     def forward(
+        self,
+        input_features: torch.Tensor,
+        input_lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[int]]:
+        _, output_lengths = self._get_feat_extract_output_lengths(input_lengths)
+        lengths: list[int] = output_lengths.tolist()
+        if not lengths or max(lengths) <= 0:
+            return input_features.new_empty((0, self.config.hidden_size)), lengths
+        if self._use_graph and not self._graphs_ready:
+            self._ensure_graphs()
+        if not self._use_graph:
+            return self._forward_eager(input_features, input_lengths)
+        if len(lengths) == 1 and self._full_graphs:
+            out = self._run_full_graph(input_features, lengths[0])
+            if out is not None:
+                return out, lengths
+        if sum(lengths) > 2 * _MAX_GRAPH_TOKENS or len(lengths) > 2 * _MAX_GRAPH_SEGS:
+            # Large batches lose more to chunking than the graphs save.
+            return self._forward_eager(input_features, input_lengths)
+
+        raw_input_lengths = (
+            input_lengths.tolist()
+            if isinstance(input_lengths, torch.Tensor)
+            else [int(n) for n in input_lengths]
+        )
+        chunks: list[list[int]] = []
+        current: list[int] = []
+        total = 0
+        for index, n in enumerate(lengths):
+            if current and (
+                total + n > _MAX_GRAPH_TOKENS or len(current) >= _MAX_GRAPH_SEGS
+            ):
+                chunks.append(current)
+                current = []
+                total = 0
+            current.append(index)
+            total += n
+        if current:
+            chunks.append(current)
+
+        outputs: list[torch.Tensor] = []
+        for chunk in chunks:
+            chunk_lengths = [lengths[i] for i in chunk]
+            chunk_input_lengths = [raw_input_lengths[i] for i in chunk]
+            max_input_len = max(chunk_input_lengths)
+            hidden_states = F.gelu(
+                self.conv1(input_features[chunk][:, :, : max_input_len + 2])
+            )
+            hidden_states = F.gelu(self.conv2(hidden_states)).transpose(1, 2)
+            time_extent = hidden_states.size(1)
+            if len(chunk) == 1:
+                packed = hidden_states[0, : chunk_lengths[0]]
+            elif all(n == time_extent for n in chunk_lengths):
+                packed = hidden_states.reshape(-1, hidden_states.size(-1))
+            else:
+                valid = torch.arange(time_extent, device="cpu") < torch.tensor(
+                    chunk_lengths
+                ).unsqueeze(1)
+                keep = async_tensor_h2d(
+                    valid.flatten().nonzero().squeeze(1),
+                    device=hidden_states.device,
+                )
+                packed = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(
+                    0, keep
+                )
+
+            non_empty = [n for n in chunk_lengths if n > 0]
+            rotary = self.rotary_emb(max(non_empty))
+            positions_cpu = torch.cat(
+                [torch.arange(n, dtype=torch.long) for n in non_empty]
+            )
+            positions = async_tensor_h2d(positions_cpu, device=hidden_states.device)
+            rotary_cos = rotary.cos().to(dtype=packed.dtype)[positions]
+            rotary_sin = rotary.sin().to(dtype=packed.dtype)[positions]
+            cu_seqlens = async_tensor_h2d(
+                torch.tensor([0, *non_empty], dtype=torch.int32, device="cpu").cumsum(
+                    0, dtype=torch.int32
+                ),
+                device=hidden_states.device,
+            )
+            max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32)
+            outputs.append(
+                self._run_transformer(
+                    packed,
+                    rotary_cos,
+                    rotary_sin,
+                    cu_seqlens,
+                    max_seqlen,
+                    chunk_lengths,
+                )
+            )
+        return torch.cat(outputs, dim=0), lengths
+
+    def _forward_eager(
         self,
         input_features: torch.Tensor,
         input_lengths: torch.Tensor,
