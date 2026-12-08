@@ -196,7 +196,8 @@ def _fusable_shared_expert(
     names = (glu.gate_name, glu.up_name, glu.down_name)
     if names != ("gate_proj", "up_proj", "down_proj"):
         return False
-    if get_act_names(shared.get_submodule(glu.act_name))[0] not in ("silu", "swish"):
+    act = shared.get_submodule(glu.act_name)
+    if not (isinstance(act, nn.SiLU) or type(act).__name__ == "SiLUActivation"):
         return False
     gate, up, down = (shared.get_submodule(name) for name in names)
     if any(getattr(linear, "bias", None) is not None for linear in (gate, up, down)):
@@ -255,7 +256,8 @@ def moe_activation_kwargs(
             )
     name = get_act_names(act_fn)[0]
     try:
-        activation = MoEActivation.from_str(name)
+        # "swish" is `nn.SiLU`'s Transformers name
+        activation = MoEActivation.from_str("silu" if name == "swish" else name)
     except ValueError as e:
         raise ValueError(
             f"{type(expert).__name__} runs {name!r}, which `FusedMoE` doesn't have"
