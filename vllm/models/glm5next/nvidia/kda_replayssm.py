@@ -27,7 +27,6 @@ from vllm.v1.worker.replayssm_utils import _store_trackers, _tracker_row
 
 RING_LEN = 32
 WINDOW = 16
-RING_DTYPES = (torch.float32, torch.float32, torch.float32)
 MATERIALIZE_LAYERS = 8
 _OPS = Path(__file__).parent / "ops"
 
@@ -36,14 +35,10 @@ def ring_views(
     pages: torch.Tensor, num_heads: int, head_dim: int
 ) -> tuple[torch.Tensor, ...]:
     """The u, k and g rings `[H, R, D]` from the start of each `[S, C]` int8 page."""
-    shape = (num_heads, RING_LEN, head_dim)
-    views, offset = [], 0
-    for dtype in RING_DTYPES:
-        nbytes = math.prod(shape) * dtype.itemsize
-        views.append(pages[:, offset : offset + nbytes].view(dtype).view(-1, *shape))
-        offset += nbytes
-    assert offset <= pages.size(1), "the rings must fit in one Mamba page"
-    return tuple(views)
+    shape = (3, num_heads, RING_LEN, head_dim)
+    nbytes = math.prod(shape) * torch.float32.itemsize
+    assert nbytes <= pages.size(1), "the rings must fit in one Mamba page"
+    return pages[:, :nbytes].view(torch.float32).unflatten(1, shape).unbind(1)
 
 
 class _VerifyMetadataBuilder(GDNAttentionMetadataBuilder):

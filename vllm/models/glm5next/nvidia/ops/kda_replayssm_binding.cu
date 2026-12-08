@@ -39,6 +39,28 @@ void check_tensor(const TensorView& t, const char* name,
       << name << ": must be on the same CUDA device as the first tensor";
 }
 
+template <typename T>
+T* ptr_at(const TensorView& t) {
+  return reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(t.data_ptr()) +
+                              t.byte_offset());
+}
+
+template <size_t K>
+void copy_strides(const TensorView& t, int64_t (&strides)[K]) {
+  for (size_t i = 0; i < K; ++i) strides[i] = t.stride(i);
+}
+
+void check_ring(const TensorView& t, const char* name, int64_t S, int64_t H,
+                int64_t R, int64_t D, int device) {
+  check_tensor(t, name, {S, H, R, D}, kDLFloat, 32, device, true);
+  TVM_FFI_CHECK(t.stride(1) == R * D && t.stride(2) == D, ValueError)
+      << name << ": inner dims not contiguous";
+  TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(ptr_at<float>(t)) % 16 == 0 &&
+                    t.stride(0) % 4 == 0,
+                ValueError)
+      << name << ": base and slot stride must be 16-byte aligned";
+}
+
 void step_impl(TensorView x, TensorView beta, TensorView f_a, TensorView g_a,
                TensorView conv_weight, TensorView A_log, TensorView dt_bias,
                TensorView f_b_weight, TensorView g_b_weight,
@@ -87,23 +109,9 @@ void step_impl(TensorView x, TensorView beta, TensorView f_a, TensorView g_a,
                device, true);
   check_tensor(checkpoint, "checkpoint", {S, H, D, D}, kDLFloat, 32, device,
                true);
-  check_tensor(u_ring, "u_ring", {S, H, R, D}, kDLFloat, 32, device, true);
-  TVM_FFI_CHECK(u_ring.stride(1) == R * D && u_ring.stride(2) == D, ValueError)
-      << "u_ring: inner dims not contiguous";
-  check_tensor(k_ring, "k_ring", {S, H, R, D}, kDLFloat, 32, device, true);
-  TVM_FFI_CHECK(k_ring.stride(1) == R * D && k_ring.stride(2) == D, ValueError)
-      << "k_ring: inner dims not contiguous";
-  check_tensor(g_ring, "g_ring", {S, H, R, D}, kDLFloat, 32, device, true);
-  TVM_FFI_CHECK(g_ring.stride(1) == R * D && g_ring.stride(2) == D, ValueError)
-      << "g_ring: inner dims not contiguous";
-  auto aligned16 = [](const TensorView& t) {
-    return (reinterpret_cast<uintptr_t>(t.data_ptr()) + t.byte_offset()) % 16 ==
-               0 &&
-           t.stride(0) * t.dtype().bits / 8 % 16 == 0;
-  };
-  TVM_FFI_CHECK(aligned16(u_ring) && aligned16(k_ring) && aligned16(g_ring),
-                ValueError)
-      << "rings: base and slot stride must be 16-byte aligned";
+  check_ring(u_ring, "u_ring", S, H, R, D, device);
+  check_ring(k_ring, "k_ring", S, H, R, D, device);
+  check_ring(g_ring, "g_ring", S, H, R, D, device);
   check_tensor(out, "out", {MO, H, D}, kDLBfloat, 16, device);
   const kda_replayssm::Dims dims{N, T, H, D, P, W, S, R, M, MO};
   size_t scratch_need = 0;
@@ -115,67 +123,44 @@ void step_impl(TensorView x, TensorView beta, TensorView f_a, TensorView g_a,
       << "scratch too small";
   kda_replayssm::Args args;
   args.dims = dims;
-  args.x = reinterpret_cast<const __nv_bfloat16*>(
-      static_cast<char*>(x.data_ptr()) + x.byte_offset());
-  args.x_stride[0] = x.stride(0);
-  args.x_stride[1] = x.stride(1);
-  args.x_stride[2] = x.stride(2);
-  args.x_stride[3] = x.stride(3);
-  args.beta = reinterpret_cast<const __nv_bfloat16*>(
-      static_cast<char*>(beta.data_ptr()) + beta.byte_offset());
-  args.beta_stride[0] = beta.stride(0);
-  args.beta_stride[1] = beta.stride(1);
-  args.f_a = reinterpret_cast<const __nv_bfloat16*>(
-      static_cast<char*>(f_a.data_ptr()) + f_a.byte_offset());
-  args.f_a_stride[0] = f_a.stride(0);
-  args.f_a_stride[1] = f_a.stride(1);
-  args.g_a = reinterpret_cast<const __nv_bfloat16*>(
-      static_cast<char*>(g_a.data_ptr()) + g_a.byte_offset());
-  args.g_a_stride[0] = g_a.stride(0);
-  args.g_a_stride[1] = g_a.stride(1);
-  args.conv_weight = static_cast<const float*>(conv_weight.data_ptr());
-  args.A_log = static_cast<const float*>(A_log.data_ptr());
-  args.dt_bias = static_cast<const float*>(dt_bias.data_ptr());
-  args.f_b_weight = static_cast<const __nv_bfloat16*>(f_b_weight.data_ptr());
-  args.g_b_weight = static_cast<const __nv_bfloat16*>(g_b_weight.data_ptr());
-  args.norm_weight = static_cast<const float*>(norm_weight.data_ptr());
-  args.query_start_loc =
-      static_cast<const int32_t*>(query_start_loc.data_ptr());
-  args.slot = static_cast<const int32_t*>(slot.data_ptr());
-  args.ring_slot = static_cast<const int32_t*>(ring_slot.data_ptr());
-  args.num_accepted = static_cast<const int32_t*>(num_accepted.data_ptr());
-  args.ring_start = static_cast<const int32_t*>(ring_start.data_ptr());
-  args.num_committed = static_cast<const int32_t*>(num_committed.data_ptr());
-  args.conv_state = reinterpret_cast<__nv_bfloat16*>(
-      static_cast<char*>(conv_state.data_ptr()) + conv_state.byte_offset());
-  args.conv_state_stride[0] = conv_state.stride(0);
-  args.conv_state_stride[1] = conv_state.stride(1);
-  args.conv_state_stride[2] = conv_state.stride(2);
-  args.conv_state_stride[3] = conv_state.stride(3);
-  args.conv_state_stride[4] = conv_state.stride(4);
-  args.checkpoint = reinterpret_cast<float*>(
-      static_cast<char*>(checkpoint.data_ptr()) + checkpoint.byte_offset());
-  args.checkpoint_stride[0] = checkpoint.stride(0);
-  args.checkpoint_stride[1] = checkpoint.stride(1);
-  args.checkpoint_stride[2] = checkpoint.stride(2);
-  args.checkpoint_stride[3] = checkpoint.stride(3);
-  args.u_ring = reinterpret_cast<float*>(static_cast<char*>(u_ring.data_ptr()) +
-                                         u_ring.byte_offset());
+  args.x = ptr_at<const __nv_bfloat16>(x);
+  copy_strides(x, args.x_stride);
+  args.beta = ptr_at<const __nv_bfloat16>(beta);
+  copy_strides(beta, args.beta_stride);
+  args.f_a = ptr_at<const __nv_bfloat16>(f_a);
+  copy_strides(f_a, args.f_a_stride);
+  args.g_a = ptr_at<const __nv_bfloat16>(g_a);
+  copy_strides(g_a, args.g_a_stride);
+  args.conv_weight = ptr_at<const float>(conv_weight);
+  args.A_log = ptr_at<const float>(A_log);
+  args.dt_bias = ptr_at<const float>(dt_bias);
+  args.f_b_weight = ptr_at<const __nv_bfloat16>(f_b_weight);
+  args.g_b_weight = ptr_at<const __nv_bfloat16>(g_b_weight);
+  args.norm_weight = ptr_at<const float>(norm_weight);
+  args.query_start_loc = ptr_at<const int32_t>(query_start_loc);
+  args.slot = ptr_at<const int32_t>(slot);
+  args.ring_slot = ptr_at<const int32_t>(ring_slot);
+  args.num_accepted = ptr_at<const int32_t>(num_accepted);
+  args.ring_start = ptr_at<const int32_t>(ring_start);
+  args.num_committed = ptr_at<const int32_t>(num_committed);
+  args.conv_state = ptr_at<__nv_bfloat16>(conv_state);
+  copy_strides(conv_state, args.conv_state_stride);
+  args.checkpoint = ptr_at<float>(checkpoint);
+  copy_strides(checkpoint, args.checkpoint_stride);
+  args.u_ring = ptr_at<float>(u_ring);
   args.u_ring_stride0 = u_ring.stride(0);
-  args.k_ring = reinterpret_cast<float*>(static_cast<char*>(k_ring.data_ptr()) +
-                                         k_ring.byte_offset());
+  args.k_ring = ptr_at<float>(k_ring);
   args.k_ring_stride0 = k_ring.stride(0);
-  args.g_ring = reinterpret_cast<float*>(static_cast<char*>(g_ring.data_ptr()) +
-                                         g_ring.byte_offset());
+  args.g_ring = ptr_at<float>(g_ring);
   args.g_ring_stride0 = g_ring.stride(0);
-  args.out = static_cast<__nv_bfloat16*>(out.data_ptr());
+  args.out = ptr_at<__nv_bfloat16>(out);
   args.lower_bound = static_cast<float>(lower_bound);
   args.scale = static_cast<float>(scale);
   args.norm_eps = static_cast<float>(norm_eps);
   kda_replayssm::Ctx ctx;
   ctx.stream = static_cast<cudaStream_t>(
       TVMFFIEnvGetStream(x.device().device_type, device));
-  ctx.scratch = scratch.data_ptr();
+  ctx.scratch = ptr_at<void>(scratch);
   ctx.num_sms = num_sms;
   kda_replayssm::kernel_run(args, ctx);
   cudaError_t err = cudaGetLastError();
