@@ -262,12 +262,12 @@ def _trainer_server(name):
     """A trainer server with a CPU arena, and its blob."""
     server = _NIXLTrainerServer(
         name=name,
+        pull_threads=2,
         served={"w": ("float32", (8,))},
         units={"w": 0},
         arena_bytes=1 << 10,
         bucket_bytes=64,
         stall_timeout_s=WAIT_S,
-        pull_threads=2,
     )
     return server, server._serve(torch.zeros(1 << 10, dtype=torch.uint8))
 
@@ -459,6 +459,13 @@ def test_a_failed_sync_stops_every_trainer_server_at_once(startup):
         api.pin(arena)
         api.register([[[("w", ((0, 8),))]]])
         pull = api.issue(_bucket(), 0, arena[:32])
+        # the waiting pull must not hold up the exit of a trainer that never
+        # calls shutdown()
+        deadline = time.monotonic() + WAIT_S
+        while not (pulls := [t for t in threading.enumerate() if t.name == "pull"]):
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        assert all(t.daemon for t in pulls)
         first.fail_sync("update_weights failed: boom", 0)
         with pytest.raises(RuntimeError, match="boom"):
             second.wait_freed()

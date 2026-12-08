@@ -8,8 +8,9 @@ in its own process, as threads that serve the workers' pulls over NIXL.
 
 import contextlib
 import json
+import queue
+import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -56,9 +57,12 @@ class _NIXLTrainerServer(_TrainerServer):
         self._agent: _NIXLAgent | None = None
         self._pinned: Any = None
         self._others: list[str] = []  # the other ranks' trainer servers
-        # A pull waits for its unit and for arena room, so each runs on a
-        # thread of its own, off the reader thread.
-        self._pulls = ThreadPoolExecutor(pull_threads, thread_name_prefix="pull")
+        # A pull waits for its unit and arena room, so each runs on a thread
+        # of its own; daemons, so a trainer exiting without shutdown() is not held.
+        self._issues: queue.SimpleQueue = queue.SimpleQueue()
+        self._pull_threads = pull_threads
+        for _ in range(pull_threads):
+            threading.Thread(target=self._pull_loop, name="pull", daemon=True).start()
 
     def warmup_nixl(self) -> bytes:
         """Create the NIXL agent and register the arena with it, while the
@@ -78,7 +82,7 @@ class _NIXLTrainerServer(_TrainerServer):
         self, sender: str, kind: str, fields: list[int], body: bytes
     ) -> None:
         if kind == "issue":
-            self._pulls.submit(self._serve_pull, sender, *fields)
+            self._issues.put((sender, *fields))
         elif kind == "release":
             self.release(fields[0], fields[1])
         elif kind == "abort":
@@ -117,6 +121,10 @@ class _NIXLTrainerServer(_TrainerServer):
             self._agent.send(peer, "refused", consumer_id, body=str(e).encode())
             return
         self._agent.send(peer, "registered", consumer_id)
+
+    def _pull_loop(self) -> None:
+        while (issue := self._issues.get()) is not None:
+            self._serve_pull(*issue)
 
     def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
         """Pack one bucket and tell its reader where it is, or why not."""
@@ -173,7 +181,8 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def shutdown(self) -> None:
         self.set_gather_error("the trainer server shut down")  # wake waiting pulls
-        self._pulls.shutdown(wait=False, cancel_futures=True)
+        for _ in range(self._pull_threads):
+            self._issues.put(None)
         if self._agent is not None:
             with contextlib.suppress(Exception):
                 self._agent.unpin(self._pinned)
@@ -197,11 +206,10 @@ class ShardedNIXLTrainerWeightTransferEngine(
         return dict(trainer_blobs=self._server_names)
 
     def _spawn_server(self) -> None:
-        ii = self._init_info
         self._server = _NIXLTrainerServer(
-            name=f"vllm_nixl_producer_{uuid.uuid4().hex[:12]}_rk{ii.rank}",
+            name=f"vllm_nixl_producer_{uuid.uuid4().hex[:12]}_rk{self.rank}",
             # every pull in flight may wait in the server for its unit
-            pull_threads=max(1, len(self._pullers()) * ii.num_buffers),
+            pull_threads=max(1, len(self._pullers()) * self._init_info.num_buffers),
             **self._server_settings(),
         )
         try:
