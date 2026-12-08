@@ -311,7 +311,7 @@ class _EplbTestGroup:
 
 
 class _EplbTestEvent:
-    def record(self, stream: torch.Stream | None = None, *, context=None) -> None:
+    def record(self) -> None:
         pass
 
 
@@ -333,7 +333,8 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
             communicator="torch_gloo",
         ),
     )
-    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    if use_async:
+        monkeypatch.setattr(torch, "Event", _EplbTestEvent)
     state = EplbState(parallel_config, torch.device("cpu"))
     group = _EplbTestGroup()
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
@@ -492,7 +493,7 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(dist_init):
         # Play the async worker: publish one layer every steps_per_layer steps.
         if model_state.rebalanced and step % steps_per_layer == 0:
             if next_layer == 0:
-                state.rearrange_event.wait()
+                state.rearrange_queue.get_nowait()
             model_state.pending_result = AsyncEplbLayerResult(
                 layer_idx=next_layer,
                 new_physical_to_logical_map=phy2log[next_layer],
@@ -671,7 +672,6 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
             window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
         ),
     )
-    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
     state = EplbState(parallel_config, torch.device("cpu"))
     group = _EplbTestGroup()
     monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)

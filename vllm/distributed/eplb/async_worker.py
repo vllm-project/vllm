@@ -4,6 +4,7 @@
 
 import threading
 import time
+from queue import Empty
 from typing import TYPE_CHECKING
 
 import torch
@@ -94,13 +95,12 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while not state.async_worker_stop.is_set():
-        # Preserve the rearrangement epoch even if the device wait raises.
-        context = state.rearrange_event.wait_for_record(timeout=0.1)
-        if context is None:
-            continue
-        reset_epoch, eplb_cpu_group = context
         try:
-            state.rearrange_event.wait(stream=stream)
+            reset_epoch, eplb_cpu_group, event = state.rearrange_queue.get(timeout=0.1)
+        except Empty:
+            continue
+        try:
+            event.wait(stream)
             if state.async_worker_stop.is_set():
                 return
             if eplb_cpu_group is None:
@@ -148,8 +148,7 @@ def _transfer_cycle(
         policy_error = None
         new_physical_to_logical_map = None
         if state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set():
-            # Snapshot the physical_to_logical_map (synchronized with
-            # rearrange_event) and copy it to CPU
+            # Copy the mapping after waiting for the producer's device event.
             with device_stream(stream):
                 physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
             try:
@@ -270,7 +269,7 @@ def _transfer_cycle(
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
-                consumed_event: CpuGpuEvent[None] = CpuGpuEvent()
+                consumed_event = CpuGpuEvent()
                 model_state.pending_result = AsyncEplbLayerResult(
                     layer_idx=layer_idx,
                     new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],

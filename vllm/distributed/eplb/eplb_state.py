@@ -30,6 +30,7 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from queue import SimpleQueue
 
 import torch
 from torch.distributed import ProcessGroup, all_reduce
@@ -53,7 +54,6 @@ from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
-from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
@@ -414,12 +414,9 @@ class EplbState:
         """
         The flag indicates whether the EPLB is running in async mode.
         """
-        self.rearrange_event: CpuGpuEvent[tuple[int, ProcessGroup | None]] = (
-            CpuGpuEvent()
-        )
-        """
-        Event to signal when a new rearrangement is needed for the async thread.
-        """
+        self.rearrange_queue = SimpleQueue[
+            tuple[int, ProcessGroup | None, torch.Event]
+        ]()
         self.ft_reset_epoch: int = 0
         """
         Incremented by FT recovery (reset_eplb_async_state). The async worker
@@ -1166,15 +1163,17 @@ class EplbState:
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
-        # Signal async thread to start transferring layers
         if self.is_async and (not is_profile):
-            # Preserve the rearrangement epoch and group across a retry in wait().
+            # Preserve the rearrangement epoch through a retry, including
+            # when the worker is still waiting on an earlier device event.
             group = (
                 get_eplb_group().cpu_group
                 if self.parallel_config.enable_fault_tolerance
                 else None
             )
-            self.rearrange_event.record(context=(self.ft_reset_epoch, group))
+            event = torch.Event()
+            event.record()
+            self.rearrange_queue.put((self.ft_reset_epoch, group, event))
         return None
 
     def start_async_loop(

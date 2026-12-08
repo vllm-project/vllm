@@ -531,11 +531,7 @@ def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
     worker.start()
     try:
         if in_flight:
-            model.rebalanced = True
-            model.eplb_stats = EplbStats(torch.tensor([[9, 1, 2, 1]]), 4, 1, 1, 1)
-            state.rearrange_event.record(
-                context=(state.ft_reset_epoch, get_eplb_group().cpu_group)
-            )
+            state.rearrange(use_last_expert_load=True)
             deadline = time.monotonic() + 10
             while model.pending_result is None:
                 assert time.monotonic() < deadline
@@ -707,7 +703,7 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
 ):
     """A reset invalidates a queued signal and suppresses its late wait error."""
     waiting, release = threading.Event(), threading.Event()
-    planned = threading.Event()
+    plans = []
 
     class DeviceEvent:
         def record(self, stream=None):
@@ -721,7 +717,7 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
 
     class Policy(DefaultEplbPolicy):
         def rebalance_experts(self, stats, old_global_expert_indices=None):
-            planned.set()
+            plans.append(stats)
             return old_global_expert_indices.flip(-1)
 
     monkeypatch.setattr(torch, "Event", DeviceEvent)
@@ -741,13 +737,16 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
         reset_eplb_async_state(state)
         if wait_fails:
             release.set()
-            expected_log = "continuing under fault tolerance"
-        else:
+            _wait_for(lambda: "continuing under fault tolerance" in caplog.text)
+        state.step()
+        if not wait_fails:
             worker.start()
-            expected_log = "coordinated stop"
-        _wait_for(lambda: expected_log in caplog.text)
-        assert not planned.is_set()
-        _complete_rearrangement(state, model)
+        _wait_for(lambda: model.pending_result is not None)
+        state.step()
+        torch.testing.assert_close(
+            model.physical_to_logical_map, torch.tensor([[3, 2, 1, 0]])
+        )
+        assert len(plans) == 1
     finally:
         release.set()
         state.async_worker_stop.set()

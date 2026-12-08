@@ -57,7 +57,7 @@ class AsyncEplbLayerResult:
     """
     transfer_metadata: TransferMetadata
     """Metadata describing what was received during transfer_layer."""
-    consumed_event: CpuGpuEvent[None]
+    consumed_event: CpuGpuEvent
     """
     Event used to synchronize access to the intermediate buffer. The async worker calls
     wait() after it finishes transferring weights to the intermediate buffer. The main
