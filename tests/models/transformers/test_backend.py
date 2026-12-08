@@ -1032,6 +1032,30 @@ def test_attention_scale_rejects_unresolvable_expression():
         fuser.scale(Attention())
 
 
+MOE_HIDDEN_SIZES = [
+    # Transposed weights
+    ("aria_text", {}, 64),
+    # Non-gated experts in a latent space
+    ("nemotron_h", {"layers_block_type": ["moe"], "moe_latent_size": 32}, 32),
+]
+
+
+@pytest.mark.parametrize(
+    ("model_type", "overrides", "expected"),
+    MOE_HIDDEN_SIZES,
+    ids=[model_type for model_type, *_ in MOE_HIDDEN_SIZES],
+)
+def test_moe_hidden_size_is_the_experts_own(model_type, overrides, expected):
+    """The experts' width is read from their weights, in either layout."""
+    from vllm.model_executor.models.transformers.moe import moe_hidden_size
+
+    model = build_model(model_type, **overrides)
+    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
+    is_transposed = getattr(experts, "is_transposed", False)
+    hidden_size = model.config.get_text_config().hidden_size
+    assert moe_hidden_size(experts, is_transposed, hidden_size) == expected
+
+
 class _ImageOnlyMRoPEModel:
     """`get_rope_index` without `video_grid_thw` or `**kwargs` (e.g. HunYuanVL)."""
 
