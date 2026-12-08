@@ -7,17 +7,25 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.quantization.online import loading
 from vllm.platforms import current_platform
 
 
 class _Experts(torch.nn.Module):
-    """Local experts 0 and 1; records what the checkpoint loaders receive."""
+    """Local slots 0 and 1 of 6, for 4 logical experts; records what the
+    checkpoint loaders receive."""
+
+    _eplb_slots = RoutedExperts._eplb_slots
+    _has_local_slot = RoutedExperts._has_local_slot
 
     def __init__(self):
         super().__init__()
         self.params_dtype = torch.bfloat16
-        self.moe_config = SimpleNamespace(is_act_and_mul=True)
+        self.moe_config = SimpleNamespace(
+            is_act_and_mul=True, num_experts=6, num_logical_experts=4
+        )
+        self.eplb_state = None
         self.layer_name = "experts"
         self.loaded: dict[tuple[str, str, int], torch.Tensor] = {}
         for p in ("w13_", "w2_"):
@@ -78,9 +86,22 @@ class TestNvfp4Pairing:
             assert scale_2.item() == max(expected.values())
         experts.method.process_weights_after_loading(experts)
 
-    def test_other_rank_expert_is_not_buffered(self, experts):
-        assert experts.send("w1", 5, 1.0) is False
-        assert not experts.loaded
+    @pytest.mark.parametrize(
+        "logical_to_physical,local",
+        [(None, {0, 1}), ([[2, -1], [3, -1], [4, 1], [0, 5]], {2, 3})],
+        # after EPLB, slot 0 holds moved expert 3 and slot 1 a replica of 2
+        ids=["initial", "eplb-moved"],
+    )
+    def test_only_local_experts_load(self, experts, logical_to_physical, local):
+        if logical_to_physical is not None:
+            experts.eplb_state = SimpleNamespace(
+                logical_to_physical_map=torch.tensor(logical_to_physical)
+            )
+        for expert_id in range(6):
+            # other ranks' experts are neither buffered nor loaded
+            assert experts.send("w1", expert_id, 1.0) is (expert_id in local)
+            experts.send("w3", expert_id, 3.0)
+        assert {expert_id for *_, expert_id in experts.loaded} == local
         experts.method.process_weights_after_loading(experts)
 
     def test_lone_half_fails_post_load(self, experts):

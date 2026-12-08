@@ -741,6 +741,14 @@ class RoutedExperts(PluggableLayer):
         slots = state.logical_to_physical_map[expert_id]
         return slots[slots >= 0].tolist()
 
+    def _has_local_slot(self, expert_id: int) -> bool:
+        """Whether this rank holds checkpoint expert `expert_id` in any slot."""
+        slots = self._eplb_slots(expert_id)
+        return any(
+            self._map_global_expert_id_to_local_expert_id(slot) != -1
+            for slot in ([expert_id] if slots is None else slots)
+        )
+
     def _load_expert_weight(
         self,
         param: torch.nn.Parameter,
@@ -1110,7 +1118,7 @@ class RoutedExperts(PluggableLayer):
                 if (
                     named_expert is not None
                     and source_method is not None
-                    and self._map_global_expert_id_to_local_expert_id(expert_id) == -1
+                    and not self._has_local_slot(expert_id)
                     and not _uses_global_input_scale(source_method, weight_name)
                 ):
                     continue
