@@ -695,6 +695,27 @@ def test_hisparse_skips_sliding_window_sparse_layers(
     assert layer.hisparse_cache is None
 
 
+def test_flashmla_sparse_rejects_nvfp4_with_hisparse():
+    """HiSparse prefill gathers FP8 KV rows, so nvfp4 has no host path."""
+    vllm_config = create_vllm_config(
+        model_name="deepseek-ai/DeepSeek-V3.2",
+        max_model_len=4096,
+        num_gpu_blocks=128,
+        block_size=64,
+        dtype="bfloat16",
+    )
+    vllm_config.attention_config.hisparse_config = HiSparseConfig()
+    vllm_config.cache_config.cache_dtype = "nvfp4_ds_mla"
+
+    with pytest.raises(NotImplementedError, match="nvfp4_ds_mla"):
+        FlashMLASparseMetadataBuilder(
+            create_standard_kv_cache_spec(vllm_config),
+            ["layer"],
+            vllm_config,
+            "cpu",
+        )
+
+
 def test_unified_mla_prepares_batch_without_slot_mapping(monkeypatch):
     layer = SimpleNamespace(
         prepare_kv_cache_update=MagicMock(),

@@ -438,6 +438,14 @@ class FlashMLASparseMetadataBuilder(
         vllm_config: VllmConfig,
         device: torch.device,
     ) -> None:
+        if (
+            vllm_config.attention_config.hisparse_config is not None
+            and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla"
+        ):
+            raise NotImplementedError(
+                "HiSparse does not support nvfp4_ds_mla; the host gather is "
+                "fp8-specific."
+            )
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         cache_config = vllm_config.cache_config
         parallel_config = vllm_config.parallel_config
