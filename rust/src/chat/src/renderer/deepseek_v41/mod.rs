@@ -7,8 +7,9 @@ use std::sync::Arc;
 use serde_json::Value;
 use vllm_text::tokenizer::DynTokenizer;
 
-use super::deepseek::{self, DsDialect, SpecialTokenizer};
-use super::{ChatRenderer, RenderedPrompt};
+use super::deepseek::{self, DsDialect};
+use super::prompt_writer::SpecialTokenizer;
+use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::Result;
 use crate::reasoning::ReasoningControl;
 use crate::request::ChatRequest;
@@ -31,8 +32,17 @@ impl DeepSeekV41ChatRenderer {
     /// Render token IDs in which special-token spellings in client text are
     /// plain text, as in deepseek-recipe.
     pub fn with_tokenizer(mut self, tokenizer: DynTokenizer) -> Result<Self> {
-        self.tokenizer = Some(Arc::new(SpecialTokenizer::new(tokenizer)?));
+        self.tokenizer = Some(Arc::new(deepseek::special_tokenizer(
+            tokenizer,
+            DsDialect::V41,
+        )?));
         Ok(self)
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(
+            Self::new(ctx.default_chat_template_kwargs).with_tokenizer(ctx.tokenizer)?,
+        ))
     }
 }
 
