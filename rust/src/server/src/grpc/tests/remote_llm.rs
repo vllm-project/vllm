@@ -364,12 +364,8 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
     ];
     let (received_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
     let num_requests = cases.len();
-    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
-        b"engine-remote-llm-structured-outputs",
-        default_ready_response(),
-        Arc::new(FakeTextBackend::default()),
-        None,
-        move |dealer, push| {
+    let (llm, server_task, engine_task) =
+        remote_llm(FakeTextBackend::default(), true, move |dealer, push| {
             boxed_test_future(async move {
                 for _ in 0..num_requests {
                     let request = decode_add_request(&recv_engine_message(dealer).await);
@@ -387,12 +383,8 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
                     received_tx.send(request).expect("test receives the request");
                 }
             })
-        },
-    )
-    .await;
-    let (channel, server_task) =
-        start_grpc_test_server(inference, control, health, Default::default()).await;
-    let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
+        })
+        .await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
 
     for (sent, parsed) in cases {
