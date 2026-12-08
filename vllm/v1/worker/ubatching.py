@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 import torch
@@ -202,7 +202,7 @@ dbo_switch_to_compute_sync = _register_ubatch_function(
 
 
 @contextmanager
-def dbo_comm_region() -> Iterator[None]:
+def dbo_comm_region() -> Generator[None]:
     """Run a dispatch/combine collective on the comm stream under DBO.
 
     The peer microbatch computes while it is in flight, and the compute stream
