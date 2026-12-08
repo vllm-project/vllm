@@ -53,7 +53,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             and speculator_config.pcp_unsupported_reason(parallel_config) is None
         )
         if (
-            self._replicated_pcp_draft
+            self._has_target_pcp
             and parallel_config.enable_eplb
             and parallel_config.tensor_parallel_size == 1
             and parallel_config.data_parallel_size == 1

@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer
-from vllm.config import ParallelConfig
+from vllm.config import EPLBConfig, ParallelConfig, SpeculativeConfig
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import model_runner
@@ -346,3 +346,56 @@ def test_dspark_pcp_dummy_run_resets_block_tables(monkeypatch):
     )
 
     assert dummy_calls == [2]
+
+
+@pytest.mark.parametrize(
+    ("draft_enable_eplb", "model_type"),
+    [(False, "deepseek_v41"), (True, "mistral_large_4")],
+)
+def test_dspark_pcp_only_disables_unused_draft_eplb(
+    monkeypatch, draft_enable_eplb: bool, model_type: str
+):
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=4),
+        distributed_executor_backend="mp",
+    )
+
+    class _FakeSpecConfig(SpeculativeConfig):
+        @property
+        def speculator_config(self):
+            return DSparkSpeculatorConfig(self)
+
+    speculative_config = object.__new__(_FakeSpecConfig)
+    speculative_config.draft_enable_eplb = draft_enable_eplb
+    speculative_config.draft_decode_context_parallel_size = 1
+    speculative_config.enable_adaptive_verification = False
+    speculative_config.resolved_draft_num_redundant_experts = None
+    speculative_config.draft_model_config = _FakeModelConfig(
+        hf_config=_FakeHFConfig(model_type=model_type)
+    )
+    target_config = SimpleNamespace(
+        parallel_config=target_parallel, speculative_config=speculative_config
+    )
+
+    class _CapturedConfig(Exception):
+        pass
+
+    def _capture_init(self, config, device):
+        raise _CapturedConfig(config)
+
+    monkeypatch.setattr(DraftModelSpeculator, "__init__", _capture_init)
+    with pytest.raises(_CapturedConfig) as captured:
+        DSparkSpeculator(target_config, device=torch.device("cpu"))
+
+    draft_parallel = captured.value.args[0].parallel_config
+    assert draft_parallel.prefill_context_parallel_size == 1
+    assert not draft_parallel.enable_eplb
+    assert draft_parallel.eplb_config.num_redundant_experts == 0
+    assert target_parallel.prefill_context_parallel_size == 4
+    assert target_parallel.enable_eplb
+    assert target_parallel.eplb_config.num_redundant_experts == 4
