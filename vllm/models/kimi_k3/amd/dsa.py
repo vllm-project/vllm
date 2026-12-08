@@ -29,10 +29,7 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.mla import (
-    MLAModules,
-    MultiHeadLatentAttentionWrapper,
-)
+from vllm.model_executor.layers.mla import MLAModules
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -41,6 +38,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     _merge_dcp_topk_global,
 )
+from vllm.models.kimi_k3.amd.mla import KimiK31DSAMultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
@@ -797,10 +795,10 @@ class KimiK3DSAAttention(nn.Module):
             is_sparse=True,
             topk_indices_buffer=self.topk_indices_buffer,
         )
-        # The plain wrapper, not the AMD KimiK3MultiHeadLatentAttentionWrapper:
-        # its fused decode Q-prep path writes dense 576-wide rows, which the
-        # 656-byte fp8_ds_mla records cannot take.
-        self.mla_attn = MultiHeadLatentAttentionWrapper(
+        # Not KimiK3MultiHeadLatentAttentionWrapper: its fused decode Q-prep
+        # path writes dense 576-wide rows, which the 656-byte fp8_ds_mla
+        # records cannot take.
+        self.mla_attn = KimiK31DSAMultiHeadLatentAttentionWrapper(
             self.hidden_size,
             self.num_local_heads,
             self.scaling,
@@ -814,9 +812,6 @@ class KimiK3DSAAttention(nn.Module):
             quant_config,
             prefix,
         )
-        # Decode builds the absorbed query with one GEMM (#60110's fold).
-        if rocm_aiter_ops.is_enabled() and self.q_lora_rank is not None:
-            self.mla_attn.mla_attn.wuk_fold_q_b = self.mla_attn.q_b_proj
 
     def get_input_quant_key(self) -> None:
         # The generic MLA wrapper also feeds these activations to the gate.
