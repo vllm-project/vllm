@@ -683,13 +683,15 @@ class FlashInferMoeEp:
         Contiguous per-expert views alias the memory read by the megakernel.
         FP4 data and scales use uint8. Block-FP8 weights keep FP8.
         """
-        if self._mega_layer is None:
+        layer = self._mega_layer
+        if layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
+        get_weights = getattr(layer, "get_transformed_weights", None)
+        # FlashInfer 0.7.3–0.7.5 predate the public accessor.
+        weights = get_weights() if get_weights is not None else layer._transformed
         # The SM90 legs end in two scale slots: unused by blockwise FP8, while
         # MXFP4 keeps a per-expert scale there (hence no EPLB).
-        (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = (
-            self._mega_layer._transformed
-        )
+        (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = weights
         # Block-FP8 weights keep their dtype, so the layer holds the kernel's
         # FP8 runtime layout that preprocessed-weight loading rebuilds from.
         as_bytes = self._sm90_format != "fp8_block"
