@@ -31,6 +31,7 @@ use serde_with::{DefaultOnNull, OneOrMany, serde_as};
 use thiserror_ext::AsReport as _;
 use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
+use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
 use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_engine_core_client::TransportMode;
@@ -162,10 +163,6 @@ pub struct RenderArgs {
     /// HTTP bind port.
     #[arg(long, default_value_t = 8000)]
     port: u16,
-    /// TCP port for the gRPC Render service, bound on the HTTP host. When not
-    /// set, no gRPC server is started.
-    #[arg(long)]
-    grpc_port: Option<u16>,
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
@@ -303,11 +300,10 @@ impl RenderArgs {
             skip_model_name_validation: self.skip_model_name_validation,
             host: self.host,
             port: self.port,
-            grpc_port: self.grpc_port,
             tool_call_parser: self.tool_call_parser,
             reasoning_parser: self.reasoning_parser,
             tool_strict_level: self.tool_strict_level,
-            renderer: self.renderer,
+            renderer: self.renderer.clone(),
             chat_template: self.chat_template,
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
             reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
@@ -1029,9 +1025,14 @@ pub struct FrontendConfig {
 }
 
 impl FrontendConfig {
-    /// Build the server that serves this engine-core engine.
-    pub fn into_server(self) -> Server {
-        Server::new(self.server, LlmSource::EngineCore(self.engine_core))
+    /// Build the server that serves this engine-core engine with the model
+    /// families in `registry`.
+    pub fn into_server(self, registry: ModelRegistry) -> Server {
+        Server::new(
+            self.server,
+            LlmSource::EngineCore(self.engine_core),
+            registry,
+        )
     }
 }
 
@@ -1235,7 +1236,7 @@ impl SharedRuntimeArgs {
             reasoning_parser: self.reasoning_parser.clone(),
             tool_strict_level: self.tool_strict_level,
             structured_outputs_backend: self.structured_outputs_backend(),
-            renderer: self.renderer,
+            renderer: self.renderer.clone(),
             language_model_only: self.language_model_only,
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
@@ -1746,9 +1747,8 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference and Render services, and Control and
-    /// KvEvents when the server drives engine-core. When not set, no gRPC
-    /// server is started.
+    /// TCP port for the gRPC Inference service, and Control and KvEvents when
+    /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
     /// Send token generation to a vllm.Inference gRPC endpoint. Set
@@ -1875,10 +1875,12 @@ impl ServeArgs {
         topology: &DataParallelTopology,
         client_handshake_address: Option<String>,
         mm_cache: Option<&MmCacheConfig>,
+        registry: &ModelRegistry,
     ) -> ManagedEngineConfig {
         let reasoning_parser = effective_engine_reasoning_parser(
             &self.runtime.reasoning_parser,
             &self.runtime.model.id,
+            registry,
         );
         let profiler_config = self.runtime.profiler_config_json();
         let hf_overrides = (!self.runtime.hf_overrides.is_empty()).then(|| {
@@ -1945,8 +1947,12 @@ impl ServeArgs {
     }
 }
 
-fn effective_engine_reasoning_parser(selection: &ParserSelection, model: &str) -> Option<String> {
-    selection.resolve_reasoning_name(model).map(str::to_owned)
+fn effective_engine_reasoning_parser(
+    selection: &ParserSelection,
+    model: &str,
+    registry: &ModelRegistry,
+) -> Option<String> {
+    registry.resolve_reasoning_parser(selection, model).map(str::to_owned)
 }
 
 /// Allocate a fresh IPC handshake endpoint for a frontend that serves only its

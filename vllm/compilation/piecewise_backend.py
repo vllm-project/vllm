@@ -80,7 +80,7 @@ def create_concrete_args(graph: fx.GraphModule, size: int) -> list[Any]:
 class RangeEntry:
     compile_range: Range
     compiled: bool = False
-    runnable: Callable[..., Any] = None  # type: ignore
+    runnable: Callable[..., Any] = None
 
 
 class PiecewiseBackend:
