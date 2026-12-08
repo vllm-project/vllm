@@ -19,7 +19,7 @@ from vllm.utils import wait_slice
 from vllm.utils.wait_slice import DeadlineSlice, slice_seconds
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as engine_core
-from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
 from vllm.v1.metrics.stats import SchedulerStats
 
 ADD = EngineCoreRequestType.ADD
@@ -357,6 +357,7 @@ def make_idle_engine(wakeup_events: bool, idle_until_wakeup: bool):
     engine.input_queue = queue.Queue()
     engine._deferred_inputs = deque()
     engine._wakeup_events = wakeup_events
+    engine.shutdown_state = EngineShutdownState.RUNNING
     engine.scheduler = mock.Mock()
     engine.scheduler.has_requests.return_value = True
     engine.scheduler.is_idle_until_wakeup.return_value = idle_until_wakeup
@@ -418,6 +419,17 @@ def test_idle_engine_does_not_sleep_with_a_deferred_input():
         assert engine._process_engine_step() is False
     sleep.assert_not_called()
     assert list(engine._deferred_inputs) == [(UTILITY, "u")]
+
+
+def test_idle_engine_does_not_sleep_after_shutdown_is_requested():
+    """A shutdown whose wake-up was taken during a step is seen before the
+    engine blocks in the input queue until an unrelated input comes."""
+    engine = make_idle_engine(wakeup_events=True, idle_until_wakeup=True)
+    engine.shutdown_state = EngineShutdownState.REQUESTED
+    with mock.patch.object(
+        engine.input_queue, "get", side_effect=AssertionError("blocked")
+    ):
+        assert engine._process_engine_step() is False
 
 
 @pytest.mark.parametrize(
