@@ -252,6 +252,7 @@ class ShardedMarkovHead:
         self.lanes = MAX_ROWS  # request lanes of a mailbox word group
         words = steps * tp * self.ctas * self.lanes
         self.peer = PeerBuffer(words * 8, group, rank, tp, device)
+        assert self.peer.bytes is not None
         self.mail = self.peer.bytes.view(torch.int64)
         # the kernel's p0 .. p7
         self.addresses = (self.peer.addresses.tolist() + [0] * MAX_PEERS)[:MAX_PEERS]

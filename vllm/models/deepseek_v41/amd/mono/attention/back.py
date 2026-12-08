@@ -27,6 +27,7 @@ reads a bf16 pool and ends in a peer all-reduce.
 """
 
 from dataclasses import dataclass
+from typing import cast
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -707,7 +708,7 @@ def stage_split_plain(c, unit, pre=None, rows=None):
     qrow = d.heads * HEAD_DIM // 16
     key = k0 + kt * 16 + r16
     if const_expr(rows is not None):
-        okv, early = rows
+        okv, early = cast(tuple, rows)
     else:
         data, _, okv = key_rec(c, val)
     kscale = ld_f32(a["kv_scale"], 0)

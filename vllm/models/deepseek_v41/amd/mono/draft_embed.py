@@ -92,7 +92,9 @@ class DraftEmbedGather:
         self.weight = weight
         self.source = (weight.data_ptr(), weight._version)
         self.peer = PeerBuffer(weight.nbytes, group, rank, tp, self.device)
-        self.peer.bytes.view(weight.dtype).view_as(weight).copy_(weight)
+        peer = self.peer.bytes
+        assert peer is not None
+        peer.view(weight.dtype).view_as(weight).copy_(weight)
         self.addresses = (self.peer.addresses.tolist() + [0] * MAX_PEERS)[:MAX_PEERS]
         # no rank may read a peer's copy before every rank has made it
         torch.accelerator.synchronize()
