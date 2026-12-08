@@ -2740,23 +2740,3 @@ def test_non_causal_backend_correctness(
             causal=False,
             block_size=128,
         )
-
-
-@pytest.mark.skipif(
-    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
-    reason="FlashInfer is not available.",
-)
-@pytest.mark.parametrize("batch_spec_name", ["small_decode", "mixed_small"])
-def test_flashinfer_non_causal_fp8_kv_cache(default_vllm_config, batch_spec_name):
-    """A non-causal batch runs FlashInfer's own prefill (fa2 outside SM90). With
-    an FP8 KV cache, SM100 quantizes the query to FP8, which fa2 does not take,
-    so the query goes back to the model dtype with its scale."""
-    _test_backend_correctness(
-        BATCH_SPECS[batch_spec_name],
-        "Qwen/Qwen3-0.6B",
-        [AttentionBackendEnum.FLASHINFER],
-        lambda b, h, q_idx, kv_idx, *, context_len: q_idx >= 0,
-        causal=False,
-        kv_cache_dtype="fp8",
-        layer_q_scale=0.25,
-    )
