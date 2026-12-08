@@ -22,11 +22,13 @@ Sorted alphabetically by GitHub handle:
 - [@DarkLight1337](https://github.com/DarkLight1337): Multimodality, API server
 - [@dllehr-amd](https://github.com/dllehr-amd): AMD integration
 - [@esmeetu](https://github.com/esmeetu): developer marketing, community
+- [@Fangzhou-Ai](https://github.com/Fangzhou-Ai): AMD GPU / ROCm integration, performance
 - [@gau-nernst](https://github.com/gau-nernst): Kernels and performance
 - [@gshtras](https://github.com/gshtras): ROCm / AMD GPU integration
 - [@gty111](https://github.com/gty111): Multimodal EPD, encoder cache transfer
 - [@Harry-Chen](https://github.com/Harry-Chen): Build, CI, CUDA architecture
 - [@heheda12345](https://github.com/heheda12345): Hybrid memory allocator
+- [@hickeyma](https://github.com/hickeyma): API server
 - [@hmellor](https://github.com/hmellor): Hugging Face integration, documentation
 - [@hongxiayang](https://github.com/hongxiayang): AMD GPU / ROCm integration
 - [@houseroad](https://github.com/houseroad): Engine core and Llama models
@@ -197,7 +199,7 @@ If you have PRs touching the area, please feel free to ping the area owner for r
 
 - Plugin Interface: @youkaichao, @Yikun, @wangxiyuan
 - NVIDIA GPU: @pavanimajety, @wzhao18
-- AMD GPU: @gshtras, @tjtanaa, @hongxiayang, @shen-shanshan, @AndreasKaratzas
+- AMD GPU: @gshtras, @tjtanaa, @hongxiayang, @shen-shanshan, @AndreasKaratzas, @Fangzhou-Ai
 - Intel CPU/GPU: @jikunshang, @bigPYJ1151, @xuechendi
 - Google TPU: @yaochengji
 
