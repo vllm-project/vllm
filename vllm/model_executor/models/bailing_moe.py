@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # Adapted from
-# https://github.com/inclusionAI/Ling/blob/master/models/modeling_bailing_moe.py
+# https://huggingface.co/inclusionAI/Ling-mini-2.0/blob/main/modeling_bailing_moe_v2.py
 # Copyright 2023 The vLLM team.
 # Copyright 2023 Antgroup and The HuggingFace Inc. team. All rights reserved.
 #
@@ -22,13 +22,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Inference-only BailingMoE model compatible with HuggingFace weights."""
+"""Inference-only BailingMoeV2 model compatible with HuggingFace weights."""
 
 from collections.abc import Iterable
 from itertools import islice
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers.configuration_utils import PreTrainedConfig
 
@@ -90,13 +89,12 @@ class BailingAttention(nn.Module):
         assert self.total_num_heads >= self.total_kv_heads
 
         self.num_heads = self.total_num_heads // tp_size
-        self.head_dim = config.head_dim or (self.hidden_size // self.total_num_heads)
+        self.head_dim = config.head_dim
         self.q_size_per_rank = self.head_dim * self.num_heads
         self.num_kv_heads = max(1, self.total_kv_heads // tp_size)
         self.kv_size_per_rank = self.num_kv_heads * self.head_dim
         self.scale = self.head_dim**-0.5
-        self.use_qk_norm = getattr(config, "use_qk_norm", False)
-        self.use_rmsnorm = getattr(config, "use_rmsnorm", False)
+        self.use_qk_norm = config.use_qk_norm
 
         self.query_key_value = QKVParallelLinear(
             self.hidden_size,
@@ -109,16 +107,8 @@ class BailingAttention(nn.Module):
         )
 
         if self.use_qk_norm:
-            self.query_layernorm = (
-                RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-                if self.use_rmsnorm
-                else nn.LayerNorm(self.head_dim, eps=1e-6)
-            )
-            self.key_layernorm = (
-                RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-                if self.use_rmsnorm
-                else nn.LayerNorm(self.head_dim, eps=1e-6)
-            )
+            self.query_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.key_layernorm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
         self.dense = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -232,50 +222,17 @@ class BailingMoE(nn.Module):
         self.hidden_size = config.hidden_size
         self.quant_config = quant_config
         self.num_shared_experts = config.num_shared_experts
-        self.score_function = getattr(config, "score_function", None)
-        self.n_group = getattr(config, "n_group", None)
-        self.topk_group = getattr(config, "topk_group", None)
-        self.use_grouped_topk = self.n_group is not None and self.topk_group is not None
-        self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
-
-        router_dtype = getattr(config, "router_dtype", None)
-        if router_dtype is None:
-            self.router_dtype = None
-        elif router_dtype == "fp32":
-            self.router_dtype = torch.float32
-        else:
-            self.router_dtype = torch.bfloat16
 
         self.gate = GateLinear(
             self.hidden_size,
             self.num_experts,
-            out_dtype=self.router_dtype,
-            params_dtype=self.router_dtype,
+            out_dtype=torch.float32,
+            params_dtype=torch.float32,
             prefix=f"{prefix}.gate",
         )
-
-        if getattr(config, "moe_router_enable_expert_bias", False):
-            self.gate.expert_bias = nn.Parameter(
-                torch.empty((config.num_experts,), dtype=torch.float32)
-            )
-        else:
-            self.gate.expert_bias = None
-
-        self.correction_bias = (
-            self.gate.expert_bias.data if self.gate.expert_bias is not None else None
+        self.gate.expert_bias = nn.Parameter(
+            torch.empty((config.num_experts,), dtype=torch.float32)
         )
-
-        if self.score_function is not None:
-            assert (
-                self.score_function == "softmax" and self.correction_bias is None
-            ) or (
-                self.score_function == "sigmoid" and self.correction_bias is not None
-            ), (
-                "score_function and correction_bias should be in 2 combination (softmax, None) or (sigmoid, not None)"  # noqa: E501
-            )
-        else:
-            # default value for scoring_func
-            self.score_function = "softmax"
 
         if self.num_shared_experts > 0:
             if hasattr(config, "moe_shared_expert_intermediate_size"):
@@ -302,13 +259,13 @@ class BailingMoE(nn.Module):
             renormalize=self.norm_expert_prob,
             quant_config=quant_config,
             prefix=f"{prefix}.experts",
-            scoring_func=self.score_function,
+            scoring_func="sigmoid",
             e_score_correction_bias=self.gate.expert_bias,
-            num_expert_group=self.n_group,
-            topk_group=self.topk_group,
-            use_grouped_topk=self.use_grouped_topk,
-            router_logits_dtype=self.router_dtype,
-            routed_scaling_factor=self.routed_scaling_factor,
+            num_expert_group=config.n_group,
+            topk_group=config.topk_group,
+            use_grouped_topk=True,
+            router_logits_dtype=torch.float32,
+            routed_scaling_factor=config.routed_scaling_factor,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -483,7 +440,7 @@ class BailingMoeModel(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
-class BailingMoeForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
+class BailingMoeV2ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
     packed_modules_mapping = {
         "query_key_value": ["query_key_value"],
         "gate_up_proj": [
@@ -551,19 +508,6 @@ class BailingMoeForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
         logits = self.logits_processor(self.lm_head, hidden_states)
         return logits
 
-    def _normalize_lm_head(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[tuple[str, torch.Tensor]]:
-        norm_head = getattr(self.config, "norm_head", False)
-        for name, loaded_weight in weights:
-            if norm_head and "lm_head.weight" in name:
-                loaded_weight = F.normalize(loaded_weight, dim=0, p=2, eps=1e-7)
-            yield name, loaded_weight
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(self._normalize_lm_head(weights))
-
-
-class BailingMoeV2ForCausalLM(BailingMoeForCausalLM):
-    pass
+        return loader.load_weights(weights)
