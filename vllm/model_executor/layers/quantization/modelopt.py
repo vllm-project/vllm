@@ -919,8 +919,8 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
 
 _HYBRID_RELOAD_ERROR = (
     "Weight reloading is not supported for NVFP4 MoE layers that run decode "
-    "rows on B12X W4A16 (SM12x). Set VLLM_STRICT_QUANT_SCHEME=1 to keep the "
-    "W4A4 kernel for these layers."
+    "rows on W4A16 (B12X on SM12x, CuTe DSL on SM100). Set "
+    "VLLM_STRICT_QUANT_SCHEME=1 to keep the W4A4 kernel for these layers."
 )
 
 
@@ -986,6 +986,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         self.nvfp4_hybrid_reason: str | None = "not created"
         self.nvfp4_hybrid = None
         self.nvfp4_hybrid_loaded = False
+        # SM100 CuTe DSL backend: W4A16 decode rows on the W4A4 weights
+        # (prq_cutedsl.NvFp4CuteDslA16); decided in create_weights.
+        self.cutedsl_a16_reason: str | None = "not created"
+        self.cutedsl_a16 = None
 
     def uses_weight_scale_2_pattern(self) -> bool:
         """FP4 variants use 'weight_scale_2' pattern for per-tensor weight scales."""
@@ -1136,32 +1140,51 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         self._select_nvfp4_hybrid(layer)
 
     def _select_nvfp4_hybrid(self, layer: RoutedExperts) -> None:
+        """W4A16 decode rows on the W4A4 weights, one rule per backend (each
+        reason function rejects the other backend): FlashInfer CUTLASS on SM12x
+        runs them on B12X (nvfp4_hybrid; the layer enters through the PRQ
+        splitting op), FlashInfer CuTe DSL on SM100/SM103 on the CuTe DSL W4A16
+        runner (prq_cutedsl; inside the piecewise graphs, split by the GPU
+        decode count). VLLM_STRICT_QUANT_SCHEME=1 keeps W4A4 for both."""
         from vllm.config import get_current_vllm_config_or_none
-        from vllm.model_executor.layers.fused_moe import nvfp4_hybrid
+        from vllm.model_executor.layers.fused_moe import nvfp4_hybrid, prq_cutedsl
 
         config = get_current_vllm_config_or_none()
-        reason = nvfp4_hybrid.unsupported_reason(self, config)
-        if reason is None and layer.apply_router_weight_on_input:
-            reason = "router weight on input"
-        self.nvfp4_hybrid_reason = reason
+        hybrid = nvfp4_hybrid.unsupported_reason(self, config)
+        cutedsl = prq_cutedsl.nvfp4_a16_reason(self, config)
+        if layer.apply_router_weight_on_input:
+            # The W4A16 calls weight the expert outputs, not the inputs.
+            hybrid = hybrid or "router weight on input"
+            cutedsl = cutedsl or "router weight on input"
+        self.nvfp4_hybrid_reason, self.cutedsl_a16_reason = hybrid, cutedsl
+        if self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+            reason = cutedsl
+        elif self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTLASS and (
+            current_platform.is_device_capability_family(120)
+        ):
+            reason = hybrid
+        else:
+            reason = None  # no W4A16 decode path for this backend
         if reason is not None:
-            if self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTLASS and (
-                current_platform.is_device_capability_family(120)
-            ):
-                logger.warning_once(
-                    "NVFP4 MoE decode rows run W4A4 on SM12x (%s)", reason
-                )
-            return
-        if config is not None:
+            logger.warning_once("NVFP4 MoE decode rows run W4A4 (%s)", reason)
+        if hybrid is None and config is not None:
             from vllm.model_executor.kernels.linear.nvfp4.hybrid import (
                 _add_splitting_op,
             )
 
             _add_splitting_op(config, nvfp4_hybrid.SPLITTING_OP)
+        if cutedsl is None:
+            from vllm.model_executor.layers.quantization.modelopt_prq import (
+                _graph_sizes,
+            )
+
+            # FULL graph sizes to warm (and the engine checks of PRQ graphs).
+            self.cutedsl_a16_sizes = _graph_sizes(config, splitting_ops=False)
 
     def moe_forward_entry(self, has_shared_experts: bool):
-        """Hybrid layers enter through vllm::prq_moe_forward_out (a piecewise
-        splitting op); None keeps the default MoE forward op."""
+        """SM12x hybrid layers enter through vllm::prq_moe_forward_out (a
+        piecewise splitting op); None keeps the default MoE forward op (also
+        for the SM100 CuTe DSL A16 layers, which run inside the graphs)."""
         if self.nvfp4_hybrid_reason is None and has_shared_experts:
             from vllm.config import get_current_vllm_config_or_none
 
@@ -1190,7 +1213,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
-        if self.nvfp4_hybrid is not None:
+        if (
+            self.nvfp4_hybrid is not None
+            or getattr(self, "cutedsl_a16", None) is not None
+        ):
             raise RuntimeError(_HYBRID_RELOAD_ERROR)
         if is_weights_pre_processed():
             if self.nvfp4_backend not in (
@@ -1273,6 +1299,8 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         self._build_moe_kernel(layer)
         if hybrid:
             self._build_nvfp4_hybrid(layer, w13_global_scale, w2_global_scale)
+        if self.cutedsl_a16_reason is None:
+            self._build_cutedsl_a16(layer)
 
     def _build_nvfp4_hybrid(
         self,
@@ -1340,9 +1368,38 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         )
 
     def check_weight_reload(self) -> None:
-        """Called by the reload entry before any parameter is written."""
-        if self.nvfp4_hybrid is not None:
+        """Called by the reload entry before any parameter is written. The
+        W4A16 decode objects keep derived scales that a reload (in particular
+        a kernel-format one, which skips process_weights_after_loading) would
+        leave stale."""
+        if (
+            self.nvfp4_hybrid is not None
+            or getattr(self, "cutedsl_a16", None) is not None
+        ):
             raise RuntimeError(_HYBRID_RELOAD_ERROR)
+
+    def _build_cutedsl_a16(self, layer) -> None:
+        from vllm.model_executor.layers.fused_moe.prq_cutedsl import NvFp4CuteDslA16
+        from vllm.model_executor.layers.quantization.utils.phase_split import (
+            enable_device_split,
+        )
+
+        assert self.moe_kernel is not None
+        if self.moe_kernel.can_overlap_shared_experts or getattr(
+            layer, "localized_shards", None
+        ):
+            # The A16 call runs no shared experts and no localized shards.
+            logger.warning_once(
+                "NVFP4 CuTe DSL MoE decode rows run W4A4 (shared-expert overlap "
+                "or localized shards)"
+            )
+            return
+        a16 = NvFp4CuteDslA16(layer, self, get_current_vllm_config_or_none())
+        a16.warmup(self.cutedsl_a16_sizes)
+        # The split runs inside the piecewise graphs (every-step GPU count).
+        enable_device_split(layer, every_step=True)
+        self.cutedsl_a16 = a16
+        logger.info_once("NVFP4 CuTe DSL MoE: prefill rows W4A4, decode rows W4A16")
 
     def _build_moe_kernel(self, layer: RoutedExperts) -> None:
         """Build the modular MoE kernel from the (already in-format) weights."""
@@ -1426,9 +1483,12 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
+        # W4A16 decode rows (SM12x B12X hybrid or SM100 CuTe DSL A16). The
+        # kernel is synchronous: shared experts run outside it.
         if self.nvfp4_hybrid is not None:
-            # The kernel is synchronous: shared experts run outside it.
             return self.nvfp4_hybrid(x, topk_weights, topk_ids)
+        if self.cutedsl_a16 is not None:
+            return self.cutedsl_a16(x, topk_weights, topk_ids)
         return self.apply_a4(
             layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
         )

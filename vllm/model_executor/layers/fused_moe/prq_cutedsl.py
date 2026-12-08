@@ -30,6 +30,11 @@ top-k IDs of its decode rows; after it, the flag gives the decode mask of
 every gathered row, and the IDs are restored (no extra collective). A stable
 sort puts the decode rows first for one A16 call on at most `bound` x DP
 rows. A FULL decode graph runs every gathered row A16, without marks.
+
+ModelOpt NVFP4 (W4A4) experts on the CuTe DSL backend use the same split
+(`NvFp4CuteDslA16`): decode rows run the W4A16 runner on the same NVFP4
+weights and block scales, the other rows the W4A4 modular kernel. It is on
+by default where supported; `VLLM_STRICT_QUANT_SCHEME=1` keeps W4A4.
 """
 
 import inspect
@@ -520,3 +525,192 @@ def dp_gathered_moe(runtime: PrqCuteDslMoE, x, topk_weights, topk_ids):
     x, topk_weights, marked = group.dispatch(x, topk_weights, marked)
     topk_ids, mask = unmark_decode_rows(marked)
     return group.combine(runtime(x, topk_weights, topk_ids, mask))
+
+
+# ------------------------------------------------- NVFP4 A16 decode rows
+def nvfp4_a16_reason(method, config) -> str | None:
+    """Why ModelOpt NVFP4 experts on the FlashInfer CuTe DSL backend keep W4A4
+    decode rows; None when decode rows run W4A16 on the same weights (the
+    W4A16 runner reads the NVFP4 weights and block scales as they are)."""
+    import vllm.envs as envs
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+
+    if method.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+        return f"backend {getattr(method.nvfp4_backend, 'value', method.nvfp4_backend)}"
+    if method.use_a16 or method.per_token_activation or method.csf_scales:
+        return "not a per-tensor W4A4 checkpoint with plain scales"
+    if envs.VLLM_STRICT_QUANT_SCHEME:
+        return "VLLM_STRICT_QUANT_SCHEME"
+    if envs.VLLM_BATCH_INVARIANT:
+        # The activation format of a row depends on the other rows of the step.
+        return "VLLM_BATCH_INVARIANT"
+    if envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY:
+        return "routing simulation"
+    if not cutedsl_moe_supported():
+        return "no FlashInfer CuTe DSL W4A16 MoE on this device"
+    moe = method.moe
+    if moe.in_dtype != torch.bfloat16 or moe.has_bias:
+        return "not BF16 bias-free experts"
+    if moe.activation == MoEActivation.SITU:
+        return "SiTU activation"
+    parallel = moe.moe_parallel_config
+    if parallel.dp_size != 1 or parallel.pcp_size != 1 or parallel.enable_eplb:
+        # The A4 call runs the modular kernel's own DP dispatch.
+        return "data or context parallelism, or EPLB"
+    if config is None:
+        return "no engine config"
+    if getattr(config.parallel_config, "decode_context_parallel_size", 1) != 1:
+        return "decode context parallelism"
+    if getattr(config.compilation_config.cudagraph_mode, "name", None) == "FULL":
+        return "cudagraph_mode=FULL captures mixed batches"
+    if config.lora_config is not None:
+        return "LoRA"
+    from vllm.model_executor.model_loader.reload.lifecycle import weight_update_reason
+
+    # Weight updates are refused with W4A16 decode rows (check_weight_reload).
+    if (reason := weight_update_reason(config)) is not None:
+        return reason
+    reason = runner_count_reason(config)
+    if reason is not None:
+        return f"no GPU decode count: {reason}"
+    if getattr(config, "speculative_config", None) is not None:
+        # A draft model step has no GPU decode count, and the calls run inside
+        # the piecewise graphs, which need one.
+        return "speculative decoding"
+    if getattr(config.compilation_config, "use_breakable_cudagraph", False):
+        # A breakable graph would capture the split of one step.
+        return "breakable CUDA graphs"
+    return None
+
+
+class NvFp4CuteDslA16:
+    """W4A16 decode rows over the NVFP4 CuTe DSL expert tensors; the other rows
+    run the method's W4A4 modular kernel."""
+
+    def __init__(self, layer, method, config):
+        from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoEW4A16Runner
+
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+        from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+            activation_to_flashinfer_int,
+        )
+
+        moe, quant = method.moe, method.moe_quant_config
+        self.layer, self.method, self.split = layer, method, RowSplit(config)
+        swiglu: dict = {}
+        if moe.activation == MoEActivation.SILU:
+            swiglu = {"swiglu_limit": quant.gemm1_clamp_limit}
+        elif moe.activation in (
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        ):
+            swiglu = {
+                "swiglu_alpha": quant.gemm1_alpha,
+                "swiglu_beta": quant.gemm1_beta,
+                "swiglu_limit": quant.gemm1_clamp_limit,
+            }
+        local = moe.num_local_experts
+        self.runner = graph_tuned_a16(
+            CuteDslFusedMoEW4A16Runner(
+                num_experts=moe.num_experts,
+                top_k=moe.experts_per_token,
+                num_local_experts=local,
+                local_expert_offset=moe.moe_parallel_config.ep_rank * local,
+                use_fused_finalize=False,
+                output_dtype=torch.bfloat16,
+                activation_type=activation_to_flashinfer_int(moe.activation),
+                **{k: v for k, v in swiglu.items() if v is not None},
+            )
+        )
+        self.op = f"vllm::nvfp4_cutedsl::w4a16::{moe.activation.name}"
+        self.tuned = False
+        self.w13_alpha: torch.Tensor | None = None
+        self.w2_alpha: torch.Tensor | None = None
+        self.refresh_alphas()
+
+    def refresh_alphas(self) -> None:
+        """Weight-only global scales of the A16 runner. The A4 kernel folds the
+        input scales into weight_scale_2, so these divide them out. Computed
+        when the runner is built (weight reloads are refused, see
+        ModelOptNvFp4FusedMoE.check_weight_reload); a refresh writes in place,
+        so captured graphs read the new values."""
+        layer = self.layer
+        alphas = [
+            (scale_2 / input_scale).float().reshape(-1).contiguous()
+            for scale_2, input_scale in (
+                (layer.w13_weight_scale_2, layer.w13_input_scale),
+                (layer.w2_weight_scale_2, layer.w2_input_scale),
+            )
+        ]
+        if self.w13_alpha is None or self.w2_alpha is None:
+            self.w13_alpha, self.w2_alpha = alphas
+            return
+        self.w13_alpha.copy_(alphas[0])
+        self.w2_alpha.copy_(alphas[1])
+
+    def run_a16(self, x, topk_weights, topk_ids):
+        quant, out, layer = (
+            self.method.moe_quant_config,
+            torch.empty_like(x),
+            self.layer,
+        )
+        inputs = [
+            x,
+            topk_ids,
+            topk_weights,
+            layer.w13_weight,
+            quant.w1_scale,
+            self.w13_alpha,
+            layer.w2_weight,
+            quant.w2_scale,
+            self.w2_alpha,
+            out,
+        ]
+        return self.runner(
+            inputs, tactic=choose_a16_tactic(self.op, self.runner, inputs)
+        )
+
+    def run_a4(self, x, topk_weights, topk_ids):
+        if not self.tuned and tuning():
+            rows = min(x.shape[0], self.split.bound)
+            self.run_a16(x[:rows], topk_weights[:rows], topk_ids[:rows])
+            self.tuned = True
+        out = self.method.apply_a4(self.layer, x, topk_weights, topk_ids)
+        if not isinstance(out, torch.Tensor):
+            raise RuntimeError("NVFP4 CuTe DSL A16 decode needs a finalized MoE output")
+        return out
+
+    def __call__(self, x, topk_weights, topk_ids):
+        if not x.shape[0]:
+            return torch.empty_like(x)
+        # FlashInfer reads contiguous routing tensors (a router may return a
+        # strided view).
+        return self.split.run(
+            x.contiguous(),
+            topk_weights.to(torch.float32).contiguous(),
+            topk_ids.to(torch.int32).contiguous(),
+            self.run_a4,
+            self.run_a16,
+        )
+
+    def warmup(self, sizes) -> None:
+        """Compile and run A16 at every FULL (decode) graph size before capture."""
+        moe = self.method.moe
+        device, top_k = self.layer.w13_weight.device, moe.experts_per_token
+        offset = moe.moe_parallel_config.ep_rank * moe.num_local_experts
+        sizes = {s for s in sizes if s <= self.split.capacity}
+        for rows in sorted(sizes | {1}):
+            x = torch.zeros(rows, moe.hidden_dim, dtype=torch.bfloat16, device=device)
+            ids = (
+                (
+                    torch.arange(rows * top_k, device=device) % moe.num_local_experts
+                    + offset
+                )
+                .to(torch.int32)
+                .reshape(rows, top_k)
+            )
+            weights = torch.full(
+                (rows, top_k), 1 / top_k, dtype=torch.float32, device=device
+            )
+            self.run_a16(x, weights, ids)
