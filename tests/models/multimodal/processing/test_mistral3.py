@@ -9,16 +9,22 @@ from PIL import Image
 from transformers import AutoProcessor, BatchFeature, PreTrainedConfig
 from transformers.models.pixtral import PixtralProcessor
 
+from vllm.config import VllmConfig
+from vllm.lora.utils import get_supported_lora_modules
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
     IdentityInputNorm,
     build_mm_input_norm,
 )
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.lightonocr import (
     LightOnOCRForConditionalGeneration,
     LightOnOCRProcessingInfo,
 )
-from vllm.model_executor.models.mistral3 import Mistral3HFEncoderInfo
+from vllm.model_executor.models.mistral3 import (
+    Mistral3ForConditionalGeneration,
+    Mistral3HFEncoderInfo,
+)
 from vllm.model_executor.models.pixtral import (
     PixtralHFEncoderInfo,
     pixtral_patch_embed,
@@ -364,6 +370,41 @@ def test_scoped_request_size_overrides_configured_flat_size():
     assert expected_from_pixel_values == 1656
     assert hf_placeholder_tokens.count(hf_processor.image_token_id) == 1656
     assert prompt_update_tokens == hf_placeholder_tokens
+
+
+def test_tower_connector_lora_counts_match_image_rows(dist_init):
+    ctx = build_model_context(
+        _MODEL_ID,
+        limit_mm_per_prompt={"image": 2},
+        model_config_kwargs=_MODEL_CONFIG_KWARGS,
+    )
+    config = VllmConfig(model_config=ctx.model_config)
+    with torch.device("meta"):
+        model = initialize_model(config)
+    assert isinstance(model, Mistral3ForConditionalGeneration)
+    assert model.supports_tower_connector_lora
+    assert "merging_layer" in get_supported_lora_modules(model)
+
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", (57, 31)), Image.new("RGB", (41, 85))]
+    mm_items = processor.info.parse_mm_data({"image": images})
+    result = processor([model.config.image_token_index] * 2, mm_items=mm_items)
+    for item, position in zip(
+        result["mm_kwargs"]["image"], result["mm_placeholders"]["image"], strict=True
+    ):
+        assert item is not None
+        pixels = item["pixel_values"].data
+        assert isinstance(pixels, torch.Tensor)
+        height, width = pixels.shape[-2:]
+        patch = model.config.vision_config.patch_size
+        num_embeds = position.get_num_embeds()
+        assert model.get_mm_lora_token_counts(
+            modality="image", mm_kwargs=item, num_mm_embeds=num_embeds
+        ) == ((height // patch) * (width // patch), num_embeds)
+
+    assert model.get_mm_lora_token_counts(
+        modality="image", mm_kwargs=None, num_mm_embeds=14
+    ) == (56, 14)
 
 
 def test_lightonocr_keeps_vision_config_image_size():
