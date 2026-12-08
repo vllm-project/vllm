@@ -289,7 +289,9 @@ def _llm_etp_allreduce_worker(rank: int, port: int, checkpoint: str) -> None:
         observations: list[list[int]] = []
 
         class ObserveETP(TorchDispatchMode):
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            def __torch_dispatch__(
+                self, func, types, args: tuple[typing.Any, ...] = (), kwargs=None
+            ):
                 kwargs = kwargs or {}
                 if func is not all_reduce:
                     return func(*args, **kwargs)
