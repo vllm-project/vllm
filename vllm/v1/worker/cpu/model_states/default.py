@@ -46,7 +46,6 @@ class DefaultModelState(ModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.rope_state is not None:
-            assert new_req_data.prefill_token_ids is not None
             # `prompt_embeds` is a passthrough modality with no grid info, but
             # M-RoPE assumes per-feature grids. Filter it out.
             mm_features = [
@@ -162,5 +161,6 @@ class DefaultModelState(ModelState):
             req_idx=input_batch.idx_mapping_np,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
         return attn_metadata

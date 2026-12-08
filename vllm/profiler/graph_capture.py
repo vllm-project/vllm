@@ -4,8 +4,8 @@
 
 Graph capture is driven by three subsystems (encoder, decoder and speculator)
 that reach the same handful of capture loops by different routes.
-``graph_capture_profiler`` binds one profiler around a subsystem's capture,
-and ``graph_capture_step`` picks that binding up inside whichever capture loop
+`graph_capture_profiler` binds one profiler around a subsystem's capture,
+and `graph_capture_step` picks that binding up inside whichever capture loop
 ends up running. Capture loops therefore carry no profiler plumbing, and a new
 speculator built on an existing capture loop is traced without further changes.
 """
@@ -13,7 +13,7 @@ speculator built on an existing capture loop is traced without further changes.
 from __future__ import annotations
 
 import contextvars
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -47,7 +47,7 @@ _skip_capture_tracing: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 @contextmanager
-def skip_graph_capture_tracing() -> Iterator[None]:
+def skip_graph_capture_tracing() -> Generator[None]:
     """Disable capture tracing for the throwaway memory-estimate capture."""
     token = _skip_capture_tracing.set(True)
     try:
@@ -60,7 +60,7 @@ def make_graph_capture_profiler(
     vllm_config: VllmConfig,
     subsystem: str | None = None,
 ) -> torch.profiler.profile | None:
-    """Build the one-shot capture profiler, or ``None`` when disabled."""
+    """Build the one-shot capture profiler, or `None` when disabled."""
     profiler_config = vllm_config.profiler_config
     local_rank = get_world_group().local_rank
     if local_rank != 0 or not profiler_config.capture_torch_profiler:
@@ -87,18 +87,18 @@ def graph_capture_profiler(
     vllm_config: VllmConfig,
     subsystem: str | None = None,
     label_prefix: str | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Bind a graph-capture profiler for one subsystem's capture.
 
     Args:
         vllm_config: Engine config; used for profiler settings and device type.
-        subsystem: Suffix for the trace file name. ``"encoder"`` writes
-            ``graph_capture_rank_0_encoder.<timestamp>.pt.trace.json.gz``;
-            the main decoder passes ``None`` and keeps the unsuffixed name.
+        subsystem: Suffix for the trace file name. `"encoder"` writes
+            `graph_capture_rank_0_encoder.<timestamp>.pt.trace.json.gz`;
+            the main decoder passes `None` and keeps the unsuffixed name.
         label_prefix: Inserted into every annotation recorded inside the
             block, so that e.g. speculator graphs are labelled
-            ``capture_32_draft_FULL`` rather than reusing the decoder's
-            ``capture_32_FULL``.
+            `capture_32_draft_FULL` rather than reusing the decoder's
+            `capture_32_FULL`.
 
     """
     if _skip_capture_tracing.get() or _active_binding.get() is not None:
@@ -118,12 +118,12 @@ def graph_capture_profiler(
 
 
 @contextmanager
-def graph_capture_step(num_tokens: int, mode: str) -> Iterator[None]:
+def graph_capture_step(num_tokens: int, mode: str) -> Generator[None]:
     """Profile the capture of a single graph shape.
 
-    Records a ``capture_{num_tokens}_{mode}`` annotation, or
-    ``capture_{num_tokens}_{label_prefix}_{mode}`` when the active binding
-    sets a prefix. Does nothing unless a ``graph_capture_profiler`` block is
+    Records a `capture_{num_tokens}_{mode}` annotation, or
+    `capture_{num_tokens}_{label_prefix}_{mode}` when the active binding
+    sets a prefix. Does nothing unless a `graph_capture_profiler` block is
     actively profiling, so capture loops can call this unconditionally.
     """
     binding = _active_binding.get()
