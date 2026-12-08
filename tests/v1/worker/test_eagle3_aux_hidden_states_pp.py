@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.distributed import parallel_state
+from vllm.model_executor.models import interfaces
 from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.model_executor.models.mimo import MiMoModel
 from vllm.models.minimax_m3.nvidia import model as minimax_m3
@@ -155,6 +156,39 @@ def test_last_stage_missing_its_own_taps_fails(monkeypatch):
 
     with pytest.raises(RuntimeError, match="2 aux hidden states for 3"):
         handler.add_upstream_aux_hidden_states(received, torch.zeros(1))
+
+
+@pytest.mark.parametrize(
+    ("aux_dtype", "expected"),
+    [
+        (torch.float32, torch.float32),  # taps from a wider residual stream
+        (None, torch.bfloat16),  # undeclared: model dtype
+    ],
+)
+def test_aux_buffers_use_declared_dtype(monkeypatch, aux_dtype, expected):
+    """The receive buffers take the decoder's declared aux dtype, whatever the
+    dtype of the model's own intermediate tensors."""
+    keys = ("aux_hidden_states_0", "aux_hidden_states_1")
+    decoder = SimpleNamespace(
+        aux_hidden_state_dtype=aux_dtype, config=SimpleNamespace(hidden_size=16)
+    )
+    monkeypatch.setattr(interfaces, "get_eagle_decoder", lambda model: decoder)
+
+    def make_empty(batch_size, dtype, device):
+        return IntermediateTensors(
+            {"hidden_states": torch.zeros(batch_size, 16, dtype=dtype)}
+        )
+
+    handler = PPHandler.__new__(PPHandler)
+    handler.device = torch.device("cpu")
+    handler.relay_positions = False
+    handler.upstream_aux_keys = keys
+    target = SimpleNamespace(make_empty_intermediate_tensors=make_empty)
+    tensors = handler.allocate_intermediate_tensors(target, torch.bfloat16, 4, 0)
+    assert tensors["hidden_states"].dtype == torch.bfloat16
+    for key in keys:
+        assert tensors[key].dtype == expected
+        assert tensors[key].shape == (4, 16)
 
 
 def test_mimo_does_not_inherit_aux_hidden_state_pp_support():
