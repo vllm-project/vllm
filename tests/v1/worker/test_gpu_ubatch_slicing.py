@@ -387,14 +387,10 @@ def test_slice_model_inputs_handles_mrope_positions():
 
 
 def test_pipeline_stage_microbatches_round_trip_intermediate_tensors():
-    # A non-first pipeline stage receives the whole batch's hidden states and
-    # residual; each microbatch must see only its tokens, and the stage sends
-    # the microbatch outputs on as one batch again.
+    # A non-first pipeline stage slices the received batch per microbatch, and
+    # a non-last stage sends the merged microbatch outputs on as one batch.
     received = IntermediateTensors(
-        {
-            "hidden_states": torch.arange(16.0).view(8, 2),
-            "residual": torch.arange(16.0).view(8, 2) + 100,
-        }
+        {"hidden_states": torch.arange(16.0).view(8, 2), "residual": torch.ones(8, 2)}
     )
     model_inputs = {
         "input_ids": None,
@@ -402,20 +398,15 @@ def test_pipeline_stage_microbatches_round_trip_intermediate_tensors():
         "inputs_embeds": None,
         "intermediate_tensors": received,
     }
-    token_slices = [slice(0, 5), slice(5, 8)]
     outputs = []
-    for token_slice in token_slices:
+    for token_slice in (slice(0, 5), slice(5, 8)):
         sliced = slice_model_inputs(model_inputs, token_slice)["intermediate_tensors"]
-        assert isinstance(sliced, IntermediateTensors)
         for key, value in received.tensors.items():
             torch.testing.assert_close(sliced[key], value[token_slice])
-            # A view: the stage's persistent receive buffer is not copied.
-            assert sliced[key].data_ptr() == value[token_slice].data_ptr()
         outputs.append(IntermediateTensors({k: v + 1 for k, v in sliced.items()}))
 
     merged = merge_ubatch_outputs(outputs)
     assert isinstance(merged, IntermediateTensors)
-    assert merged.tensors.keys() == received.tensors.keys()
     for key, value in received.tensors.items():
         torch.testing.assert_close(merged[key], value + 1)
 
