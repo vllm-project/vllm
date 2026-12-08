@@ -915,13 +915,13 @@
       {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
-        "endColumn": 87,
+        "endColumn": 79,
         "lineCount": 1
       },
       {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
-        "endColumn": 86,
+        "endColumn": 78,
         "lineCount": 1
       }
     ],
@@ -5361,6 +5361,250 @@
         "lineCount": 1
       }
     ],
+    "vllm/model_executor/kernels/linear/fp8/aiter.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/cpu.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 11,
+        "endColumn": 17,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 17,
+        "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 13,
+        "endColumn": 19,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 15,
+        "endColumn": 23,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 21,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 17,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 21,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 29,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 11,
+        "endColumn": 18,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 15,
+        "endColumn": 22,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 21,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 34,
+        "endColumn": 41,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 31,
+        "endColumn": 38,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/cutlass.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/flashinfer.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 4,
+        "endColumn": 13,
+        "lineCount": 1
+      },
+      {
+        "rule": "incompatible-mutable-override",
+        "startColumn": 4,
+        "endColumn": 17,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/marlin.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/pytorch.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/rocm.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/triton.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/fp8/xpu.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      },
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 78,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/aiter.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/cpu.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 31,
+        "endColumn": 48,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 31,
+        "endColumn": 48,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/cutlass.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/triton.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/kernels/linear/int8/zentorch.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 8,
+        "endColumn": 79,
+        "lineCount": 1
+      }
+    ],
     "vllm/model_executor/kernels/linear/mixed_precision/conch.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
@@ -5544,242 +5788,6 @@
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 80,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/aiter.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/cpu.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 11,
-        "endColumn": 17,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 17,
-        "endColumn": 24,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 13,
-        "endColumn": 19,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 23,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 21,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 17,
-        "endColumn": 25,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 21,
-        "endColumn": 33,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 29,
-        "endColumn": 37,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 11,
-        "endColumn": 18,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 22,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 21,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 34,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 38,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/cutlass.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 87,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/flashinfer.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 13,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 17,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/marlin.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/pytorch.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/rocm.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/triton.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 31,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/xpu.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      },
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 86,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/kernels/linear/scaled_mm/zentorch.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 87,
         "lineCount": 1
       }
     ],
@@ -6817,6 +6825,14 @@
       {
         "rule": "missing-attribute",
         "startColumn": 16,
+        "endColumn": 61,
+        "lineCount": 1
+      }
+    ],
+    "vllm/model_executor/layers/quantization/utils/w8a8_utils.py": [
+      {
+        "rule": "missing-union-attribute",
+        "startColumn": 44,
         "endColumn": 61,
         "lineCount": 1
       }
