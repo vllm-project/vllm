@@ -245,10 +245,13 @@ def test_swa_tail_v_nan_and_inactive_ranks():
 def _run_global(q, kv_fp8, bt, seq_len, ncl, scales=(128.0**-0.5, 1.0, 1.0)):
     from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
-    ws = torch.zeros(ga.workspace_bytes(ncl), dtype=torch.uint8, device=q.device)
+    shape = (q.shape[0], 8, 128)  # query rows, heads, head_dim
+    ws = torch.zeros(
+        ga.workspace_bytes(ncl, *shape), dtype=torch.uint8, device=q.device
+    )
     out = torch.full_like(q, float("nan"))
     sl = torch.tensor([seq_len], dtype=torch.int32, device=q.device)
-    ga.prepare(ncl, kv_fp8.shape[2])
+    ga.prepare(ncl, kv_fp8.shape[2], *shape)
 
     def run():
         return ga.ergo_global_attn(q, kv_fp8, bt, sl, out, ws, *scales, ncl=ncl)
@@ -270,7 +273,7 @@ def test_global_attention(page, seq_len):
 
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(page * 10000 + seq_len)
-    ncl = ga.default_ncl(current_platform.num_compute_units())
+    ncl = ga.default_ncl(current_platform.num_compute_units(), 8)
     pages = (seq_len + page - 1) // page + 1
     q = torch.randn(9, 1024, device=dev, generator=gen).bfloat16() * 0.25
     kv = _fp8_cache(pages, page, gen)

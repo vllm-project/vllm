@@ -13,6 +13,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import (
+    BFloat16,
     Boolean,
     Float16,
     Float32,
@@ -25,7 +26,7 @@ from cutlass import (
 )
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
-from cutlass.cute.runtime import make_fake_stream
+from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental.cuda import (
     TensorMap,
@@ -56,9 +57,6 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
     store_shared_f32_address,
     tma_load_2d,
 )
-
-SLOT_BYTES = 272
-LSE = 256
 
 
 @dsl_user_op
@@ -104,52 +102,29 @@ def bulk_copy_to_peer(
     )
 
 
-D = 128
-HEADS = 8
-QT = 9
-ROWS = QT * HEADS  # 72
-NCOL = 2 * ROWS  # 144: (hi, lo) per row
-TILE = 128
-STAGES = 4
-CLUSTER = HEADS
-SOFT = 16  # softmax warps: warp w owns lanes 32*(w%4)+[0,32), rows RH*(w//4)+[0,RH)
-GROUPS = SOFT // 4
-RH = ROWS // GROUPS  # 18 rows per softmax warp
-# Named barriers: 0 the CTA, 1 .. GROUPS a row group of softmax warps, then
-BAR_SOFT = 1 + GROUPS  # all softmax warps
-BAR_TMEM = 2 + GROUPS  # tensor memory allocated: MMA warp arrives, softmax waits
-PRODUCER = SOFT
+# Design choices (the shapes come from the inputs, see ErgoGlobalAttnKernel).
+TILE = 128  # tokens a tile: the MMA M
+STAGES = 4  # K | V tiles in the TMA ring
+SOFT = 16  # softmax warps: warp w owns lanes 32*(w%4)+[0,32), rows rh*(w//4)+[0,rh)
+GROUPS = SOFT // 4  # row groups of 4 softmax warps (all 128 token lanes)
+PBUF = 2  # P buffers: softmax(i) waits only for PV(i - PBUF)
+MAX_TILES = 256  # tiles a CTA (its block-table slice in shared memory)
+RESCALE = 8.0  # lazy rescale threshold in log2 units: P <= 256 < 448 (E4M3 max)
+PRODUCER = SOFT  # TMA warp
 MMA_WARP = SOFT + 1  # QK and PV issuer, owns the tensor memory
 WARPS = SOFT + 2
 THREADS = 32 * WARPS
+# Named barriers: 0 the CTA, 1 .. GROUPS a row group of softmax warps, then
+BAR_SOFT = 1 + GROUPS  # all softmax warps
+BAR_TMEM = 2 + GROUPS  # tensor memory allocated: MMA warp arrives, softmax waits
 NEG_BIG = -1e30
 NEG_INF = float("-inf")
-RESCALE = 8.0  # P <= 256 < 448 (E4M3 max)
 LOG2E = 1.4426950408889634
+COUNTER_BYTES = 64  # workspace head: one u32 counter a head
 
-# Shared memory (1024-aligned base).
-STAGE_BYTES = 2 * TILE * 128  # K | V, 16 KiB each
-P_BYTES = 9 * 2048  # P^T: [9 chunks of 16 columns][128 tokens][16 B]
-PBUF = 2  # P buffers: softmax(i) waits only for PV(i - PBUF)
-S_RING = 0
-S_Q = S_RING + STAGES * STAGE_BYTES  # [144 rows][128 B] SW128 K-major
-S_P = S_Q + NCOL * 128
-S_RECV = S_P + PBUF * P_BYTES
-S_AMAX = S_RECV + CLUSTER * QT * SLOT_BYTES  # [SOFT] per-warp max |q|, f32
-S_VOTE = S_AMAX + 4 * SOFT  # [2 parity][GROUPS][4 warps] u32
-S_RMAX = S_VOTE + 2 * GROUPS * 16  # [GROUPS][RH][4 warps] f32
-S_LSUM = S_RMAX + GROUPS * 4 * RH * 4  # [ROWS] f32
-MAX_TILES = 256  # tiles a CTA: seq_len <= 256 * 128 * 8 NCL
-S_DATA_BYTES = S_LSUM + 4 * ROWS
-assert S_Q % 1024 == 0 and S_P % 1024 == 0
-assert CLUSTER * QT * SLOT_BYTES <= STAGES * STAGE_BYTES
-
-# Tensor memory columns: S double buffer, then O.
-T_S = 0
-T_O = 2 * NCOL
-
-IDESC_QK = (1 << 4) | ((NCOL >> 3) << 17) | ((TILE >> 4) << 24)  # E4M3 x E4M3 -> F32
-IDESC_PV = IDESC_QK | (1 << 15) | (1 << 16)  # A, B MN-major
+# One FP8 head-dim row of K, V and Q is one 128-byte swizzle row: the shared
+# memory layouts and descriptors below need head_dim == SW128_ROW.
+SW128_ROW = 128
 SW128 = 2
 
 
@@ -157,10 +132,9 @@ def _desc(lbo: int, sbo: int, swizzle: int) -> int:
     return ((lbo >> 4) << 16) | ((sbo >> 4) << 32) | (1 << 46) | (swizzle << 61)
 
 
-DESC_KMAJ = _desc(16, 1024, SW128)  # K tile, Q: 8-row groups 1024 B apart
-DESC_V = _desc(8192, 1024, SW128)  # V^T: dims contiguous, 8 tokens 1024 B apart
-# P^T: 8-token core matrices 128 B, 16-column chunks 2048 B
-DESC_P = _desc(128, 2048, 0)
+DESC_KMAJ = _desc(16, 8 * SW128_ROW, SW128)  # K tile, Q: 8-row groups 1024 B apart
+DESC_V = _desc(TILE * SW128_ROW // 2, 8 * SW128_ROW, SW128)  # V^T: dims contiguous
+DESC_P = _desc(128, TILE * 16, 0)  # P^T: 8-token core matrices, 16-column chunks
 
 
 # --- PTX wrappers ------------------------------------------------------------
@@ -263,38 +237,86 @@ def lse_merge(lses, words) -> tuple:
 
 
 class ErgoGlobalAttnKernel:
-    def __init__(self, ncl: int, page: int) -> None:
-        assert page % TILE == 0
-        self.ncl, self.page = ncl, page
+    """`qt` query tokens of one request, `heads` query heads on one KV head
+    (also the cluster size: CTA h merges head h), `ncl` clusters."""
+
+    def __init__(self, ncl: int, page: int, qt: int, heads: int, head_dim: int):
+        assert page % TILE == 0 and head_dim == SW128_ROW
+        self.ncl, self.page, self.qt, self.heads, self.d = (
+            ncl,
+            page,
+            qt,
+            heads,
+            head_dim,
+        )
+        self.rows = qt * heads  # query rows, row r = token * heads + head
+        self.ncol = 2 * self.rows  # MMA N: (hi, lo) per row
+        self.rh = self.rows // GROUPS  # rows a softmax warp
+        assert self.rows % GROUPS == 0 and self.rh % 2 == 0 and self.ncol <= 256
+        self.slot_bytes, self.lse = slot_bytes(head_dim), 2 * head_dim
+        assert 4 * heads <= COUNTER_BYTES
+        # Shared memory, 1024-aligned base: the K | V ring (later the merge
+        # staging), Q hi/lo, P^T buffers, then the merge inbox and scratch.
+        self.stage_bytes = 2 * TILE * head_dim  # K | V
+        self.p_bytes = (self.ncol // 16) * TILE * 16  # [ncol / 16][TILE][16 B]
+        self.s_q = STAGES * self.stage_bytes  # [ncol][128 B] SW128 K-major
+        self.s_p = self.s_q + self.ncol * head_dim
+        self.s_recv = self.s_p + PBUF * self.p_bytes  # [heads][qt] slots
+        self.s_amax = self.s_recv + heads * qt * self.slot_bytes  # [SOFT] f32
+        self.s_vote = self.s_amax + 4 * SOFT  # [2 parity][GROUPS][4 warps] u32
+        self.s_rmax = self.s_vote + 2 * GROUPS * 16  # [GROUPS][rh][4 warps] f32
+        self.s_lsum = self.s_rmax + GROUPS * 4 * self.rh * 4  # [rows] f32
+        self.smem_bytes = self.s_lsum + 4 * self.rows
+        # Row sums go through the ring past the staged partials, 1024-aligned.
+        self.s_lscratch = -(-heads * qt * self.slot_bytes // 1024) * 1024
+        assert self.s_q % 1024 == 0 and self.s_p % 1024 == 0
+        assert (
+            self.s_lscratch + GROUPS * self.rh * TILE * 4 <= STAGES * self.stage_bytes
+        )
+        # Tensor memory columns: S double buffer, then O.
+        self.t_o = 2 * self.ncol
+        # E4M3 x E4M3 -> F32, N = ncol, M = TILE; PV: A, B MN-major.
+        self.idesc_qk = (1 << 4) | ((self.ncol >> 3) << 17) | ((TILE >> 4) << 24)
+        self.idesc_pv = self.idesc_qk | (1 << 15) | (1 << 16)
 
     @cute.jit
     def __call__(
         self,
-        q: Int64,
-        kv: Int64,
-        kv_rows: Int32,
-        bt: Int64,
-        seq_len: Int64,
-        out: Int64,
-        workspace: Int64,
+        q: cute.Tensor,
+        kv: cute.Tensor,
+        bt: cute.Tensor,
+        seq_lens: cute.Tensor,
+        out: cute.Tensor,
+        workspace: cute.Tensor,
         scale_log2: Float32,
         v_scale: Float32,
         stream: cuda.CUstream,
     ) -> None:
+        # The cache as [pages * page][2 * head_dim] bytes: a box is one tile's
+        # K (or V) half.
         tm = create_tensor_map_tiled(
-            kv,
+            kv.iterator.toint(),
             Uint8,
-            [2 * D, kv_rows],
-            [2 * D // 16],
-            [D, TILE],
+            [2 * self.d, kv.shape[0] * self.page],
+            [2 * self.d // 16],
+            [self.d, TILE],
             swizzle=TensorMapSwizzle.s128b,
             l2_promotion=TensorMapL2Promotion.l2_256b,
             oob_fill=TensorMapFloatOOBFill.none,
         )
-        self.kernel(tm, q, bt, seq_len, out, workspace, scale_log2, v_scale).launch(
-            grid=(CLUSTER * self.ncl, 1, 1),
+        self.kernel(
+            tm,
+            q.iterator.toint(),
+            bt.iterator.toint(),
+            seq_lens.iterator.toint(),
+            out.iterator.toint(),
+            workspace.iterator.toint(),
+            scale_log2,
+            v_scale,
+        ).launch(
+            grid=(self.heads * self.ncl, 1, 1),
             block=(THREADS, 1, 1),
-            cluster=(CLUSTER, 1, 1),
+            cluster=(self.heads, 1, 1),
             stream=stream,
             use_pdl=True,
             min_blocks_per_mp=1,
@@ -317,9 +339,9 @@ class ErgoGlobalAttnKernel:
         warp = tid >> 5
         lane = tid & 31
         rank = cute.arch.block_idx_in_cluster()
-        cl = bidx // CLUSTER
+        cl = bidx // self.heads
         alloc = cutlass.memory.SmemAllocator()
-        data_ptr = alloc.allocate(S_DATA_BYTES, byte_alignment=1024)
+        data_ptr = alloc.allocate(self.smem_bytes, byte_alignment=1024)
         s_bt = alloc.allocate_tensor(
             Uint32, cute.make_layout(MAX_TILES), byte_alignment=4
         )
@@ -336,7 +358,7 @@ class ErgoGlobalAttnKernel:
         b_recv = alloc.allocate_array(Int64, 1, byte_alignment=8)
 
         smem = Int32(data_ptr.toint())
-        ring = smem + S_RING
+        ring = smem
         recv_bar = Int32(b_recv.toint())
         tm_ptr = tm.get_ptr().toint()
 
@@ -357,7 +379,7 @@ class ErgoGlobalAttnKernel:
                 cute.arch.mbarrier_init_fence()
                 # Armed now: the 8 peers' partials complete it in the merge tail.
                 cute.arch.mbarrier_arrive_and_expect_tx(
-                    b_recv, CLUSTER * QT * SLOT_BYTES
+                    b_recv, self.heads * self.qt * self.slot_bytes
                 )
         cute.arch.barrier()
         # Pairs with the cluster_wait before the merge tail's copies: a peer
@@ -366,11 +388,11 @@ class ErgoGlobalAttnKernel:
 
         seq_len = load_global_nc_s32_or(seq_len_ptr, Int32(1), Int32(0))
         ntiles = (seq_len + TILE - 1) // TILE
-        nctas = Int32(CLUSTER * self.ncl)
+        nctas = Int32(self.heads * self.ncl)
         t_begin = (bidx * ntiles) // nctas
         t_end = ((bidx + 1) * ntiles) // nctas
         count = t_end - t_begin
-        new_from = seq_len - QT
+        new_from = seq_len - self.qt
 
         if warp == Int32(PRODUCER):
             # Ring row of each of this CTA's tiles, from the block table.
@@ -391,18 +413,20 @@ class ErgoGlobalAttnKernel:
                 if i >= STAGES:
                     cute.arch.mbarrier_wait(b_empty + s, ((i // STAGES) - 1) & 1)
                 tile = t_begin + i
-                # Tiles before the QT new tokens hold KV no running kernel
+                # Tiles before the qt new tokens hold KV no running kernel
                 # writes: load them before the PDL wait, the rest after it.
                 if (tile + 1) * TILE > new_from:
                     cute.arch.griddepcontrol_wait()
                 row = Int32(s_bt[i])
                 bar = b_full + s
                 bar_addr = Int32(bar.toint())
-                dst = ring + s * STAGE_BYTES
+                dst = ring + s * self.stage_bytes
                 with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(bar, STAGE_BYTES)
+                    cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
                     tma_load_2d(dst, tm_ptr, Int32(0), row, bar_addr)
-                    tma_load_2d(dst + TILE * 128, tm_ptr, Int32(D), row, bar_addr)
+                    tma_load_2d(
+                        dst + TILE * self.d, tm_ptr, Int32(self.d), row, bar_addr
+                    )
         elif warp == Int32(MMA_WARP):
             # S(i) = K(i) Q^T into the S double buffer, O += V(i)^T P(i)^T.
             # Order: QK(0), QK(1), then per tile PV(i), QK(i + 2). Softmax frees
@@ -417,7 +441,7 @@ class ErgoGlobalAttnKernel:
                 barrier_id=BAR_TMEM, number_of_threads=32 * (SOFT + 1)
             )
             tbase = s_taddr[0]
-            q_desc = Int64(DESC_KMAJ) | Int64(((smem + S_Q) >> 4) & 0x3FFF)
+            q_desc = Int64(DESC_KMAJ) | Int64(((smem + self.s_q) >> 4) & 0x3FFF)
             cute.arch.mbarrier_wait(b_qfull, 0)
             tcgen05.fence_after_thread_sync()
             for i in range(cutlass.min(count, 2)):
@@ -428,19 +452,19 @@ class ErgoGlobalAttnKernel:
                 cute.arch.mbarrier_wait(b_pfull + b, (i // PBUF) & 1)
                 tcgen05.fence_after_thread_sync()
                 v_desc = Int64(DESC_V) | Int64(
-                    ((ring + s * STAGE_BYTES + TILE * 128) >> 4) & 0x3FFF
+                    ((ring + s * self.stage_bytes + TILE * self.d) >> 4) & 0x3FFF
                 )
                 p_desc = Int64(DESC_P) | Int64(
-                    ((smem + S_P + b * P_BYTES) >> 4) & 0x3FFF
+                    ((smem + self.s_p + b * self.p_bytes) >> 4) & 0x3FFF
                 )
                 with cute.arch.elect_one():
                     for k in cutlass.range_constexpr(4):
                         acc = Int32(1) if const_expr(k > 0) else Int32(i > 0)
                         umma(
-                            tbase + T_O,
+                            tbase + self.t_o,
                             v_desc + 256 * k,
                             p_desc + 32 * k,
-                            IDESC_PV,
+                            self.idesc_pv,
                             acc,
                         )
                 tcgen05.commit(b_empty + s)
@@ -490,28 +514,35 @@ class ErgoGlobalAttnKernel:
         cute.arch.cluster_wait()  # every peer's b_recv is armed (setup arrive)
         if warp == Int32(0):
             with cute.arch.elect_one():
-                for h in cutlass.range_constexpr(HEADS):
+                for h in cutlass.range_constexpr(self.heads):
                     bulk_copy_to_peer(
                         map_shared_address_to_peer(
-                            smem + S_RECV + rank * (QT * SLOT_BYTES), Int32(h)
+                            smem + self.s_recv + rank * (self.qt * self.slot_bytes),
+                            Int32(h),
                         ),
-                        stage_a + h * (QT * SLOT_BYTES),
-                        Int32(QT * SLOT_BYTES),
+                        stage_a + h * (self.qt * self.slot_bytes),
+                        Int32(self.qt * self.slot_bytes),
                         map_shared_address_to_peer(recv_bar, Int32(h)),
                     )
         cute.arch.mbarrier_wait(b_recv, 0)  # all 8 partials of head `rank` in
         # Our partials reached every peer, so our outgoing copies are done
         # reading stage_a: pairs with the final cluster_wait before exit.
         cute.arch.cluster_arrive_relaxed()
-        part = workspace + 64 + (Int64(rank) * self.ncl + Int64(cl)) * (QT * SLOT_BYTES)
-        for item in cutlass.range(tid, QT * 16, THREADS, unroll=1):
-            qt = item // 16
-            d8 = item % 16
+        part = (
+            workspace
+            + COUNTER_BYTES
+            + (Int64(rank) * self.ncl + Int64(cl)) * (self.qt * self.slot_bytes)
+        )
+        chunks = self.d // 8  # 8 dims (one 16-byte F16 word group) an item
+        for item in cutlass.range(tid, self.qt * chunks, THREADS, unroll=1):
+            qt = item // chunks
+            d8 = item % chunks
             rows = [
-                smem + S_RECV + (src * QT + qt) * SLOT_BYTES for src in range(CLUSTER)
+                smem + self.s_recv + (src * self.qt + qt) * self.slot_bytes
+                for src in range(self.heads)
             ]
             mx, sw, acc = lse_merge(
-                [load_shared_f32_address(row + LSE) for row in rows],
+                [load_shared_f32_address(row + self.lse) for row in rows],
                 [load_shared_u32x4_unpacked(row + 16 * d8) for row in rows],
             )
             inv = cutlass.select_(
@@ -520,10 +551,10 @@ class ErgoGlobalAttnKernel:
             packed = [
                 pack_f16x2_rn(acc[2 * k] * inv, acc[2 * k + 1] * inv) for k in range(4)
             ]
-            dst = part + Int64(qt * SLOT_BYTES)
+            dst = part + Int64(qt * self.slot_bytes)
             st_global_v4(dst + Int64(16 * d8), *packed)
             store_global_f32_address(
-                dst + LSE,
+                dst + self.lse,
                 mx + cute.math.log2(sw, fastmath=True),
                 Int32(d8 == Int32(0)),
             )
@@ -537,19 +568,25 @@ class ErgoGlobalAttnKernel:
             s_last[0] = Int32(arrived == Uint32(self.ncl - 1))
         cute.arch.barrier()
         if s_last[0] != Int32(0):
-            head_parts = workspace + 64 + Int64(rank) * self.ncl * (QT * SLOT_BYTES)
-            for item in cutlass.range(tid, QT * 16, THREADS, unroll=1):
-                qt = item // 16
-                d8 = item % 16
+            head_parts = (
+                workspace
+                + COUNTER_BYTES
+                + Int64(rank) * self.ncl * (self.qt * self.slot_bytes)
+            )
+            for item in cutlass.range(tid, self.qt * chunks, THREADS, unroll=1):
+                qt = item // chunks
+                d8 = item % chunks
                 rows = [
-                    head_parts + Int64(z * QT + qt) * SLOT_BYTES
+                    head_parts + Int64(z * self.qt + qt) * self.slot_bytes
                     for z in range(self.ncl)
                 ]
                 # .cg: written by other CTAs during this kernel.
                 lses = [
                     Float32(
                         cute.arch.load(
-                            cute.make_ptr(Float32, row + LSE, cute.AddressSpace.gmem),
+                            cute.make_ptr(
+                                Float32, row + self.lse, cute.AddressSpace.gmem
+                            ),
                             Float32,
                             cop="cg",
                         )
@@ -580,7 +617,14 @@ class ErgoGlobalAttnKernel:
                     )
                 _, sw, acc = lse_merge(lses, words)
                 inv = cute.arch.rcp_approx(sw) * v_scale
-                dst = out + (Int64(qt) * (HEADS * D) + Int64(rank * D + 8 * d8)) * 2
+                dst = (
+                    out
+                    + (
+                        Int64(qt) * (self.heads * self.d)
+                        + Int64(rank * self.d + 8 * d8)
+                    )
+                    * 2
+                )
                 packed = [
                     pack_bf16x2_rn(acc[2 * k] * inv, acc[2 * k + 1] * inv)
                     for k in range(4)
@@ -596,14 +640,14 @@ class ErgoGlobalAttnKernel:
         b = i % 2
         cute.arch.mbarrier_wait(b_full + s, (i // STAGES) & 1)
         tcgen05.fence_after_thread_sync()
-        k_desc = Int64(DESC_KMAJ) | Int64(((ring + s * STAGE_BYTES) >> 4) & 0x3FFF)
+        k_desc = Int64(DESC_KMAJ) | Int64(((ring + s * self.stage_bytes) >> 4) & 0x3FFF)
         with cute.arch.elect_one():
             for k in cutlass.range_constexpr(4):
                 umma(
-                    tbase + T_S + b * NCOL,
+                    tbase + b * self.ncol,
                     k_desc + 2 * k,
                     q_desc + 2 * k,
-                    IDESC_QK,
+                    self.idesc_qk,
                     Int32(k > 0),
                 )
         tcgen05.commit(b_sfull + b)
@@ -612,17 +656,17 @@ class ErgoGlobalAttnKernel:
 
     @cute.jit
     def prep_q(self, smem, q, tid, warp, lane, scale_log2) -> Float32:
-        """Q rows (hi, lo) into `[144][128 B]` (SW128 K-major, column order
+        """Q rows (hi, lo) into `[ncol][128 B]` (SW128 K-major, column order
         above), all scaled by one power of two sigma (max |x sigma| in
         [128, 256)): every BF16 value within 13 binades of the max is exact as
         hi + lo / 16. Returns the score factor c = scale_log2 / sigma (the
         same in every thread)."""
-        item = tid  # (row, 32-dim quarter): 288 of the softmax threads
+        item = tid  # (row, 32-dim quarter): 4 * rows of the softmax threads
         r = item // 4
-        if item >= Int32(4 * ROWS):
+        if item >= Int32(4 * self.rows):
             r = Int32(0)
         qc = item % 4
-        src = q + Int64(r * D + 32 * qc) * 2  # row r = qt * 8 + h
+        src = q + Int64(r * self.d + 32 * qc) * 2  # row r = token * heads + h
         words = []
         for j in cutlass.range_constexpr(4):
             words.extend(ld_global_v4(src + 16 * j))
@@ -633,15 +677,15 @@ class ErgoGlobalAttnKernel:
         amax = Float32(0.0)
         for k in cutlass.range_constexpr(32):
             amax = cute.arch.fmax(amax, cute.math.absf(xs[k]))
-        if item >= Int32(4 * ROWS):
+        if item >= Int32(4 * self.rows):
             amax = Float32(0.0)
         amax = Float32(cute.arch.warp_redux_sync(amax, "fmax"))
         if lane == Int32(0):
-            store_shared_f32_address(smem + S_AMAX + 4 * warp, amax, Int32(1))
+            store_shared_f32_address(smem + self.s_amax + 4 * warp, amax, Int32(1))
         cute.arch.barrier(barrier_id=Int32(BAR_SOFT), number_of_threads=32 * SOFT)
         am = []
         for k in cutlass.range_constexpr(SOFT // 4):
-            am.extend(load_shared_f32x4_address(smem + S_AMAX + 16 * k))
+            am.extend(load_shared_f32x4_address(smem + self.s_amax + 16 * k))
         gm = Float32(0.0)
         for k in cutlass.range_constexpr(SOFT // 2):
             gm = cute.arch.fmax(cute.arch.fmax(gm, am[2 * k]), am[2 * k + 1])
@@ -650,7 +694,7 @@ class ErgoGlobalAttnKernel:
         if sig_e > Int32(254):
             sig_e = Int32(254)
         sigma = Int32(sig_e << 23).bitcast(Float32)
-        if item < Int32(4 * ROWS):
+        if item < Int32(4 * self.rows):
             his = []
             los = []
             for k in cutlass.range_constexpr(16):
@@ -667,7 +711,9 @@ class ErgoGlobalAttnKernel:
             ]
             for part, ws in ((0, hw), (2, lw)):
                 n = 4 * (r // 2) + (r % 2) + part
-                rowbase = smem + S_Q + (n // 8) * 1024 + (n % 8) * 128
+                rowbase = (
+                    smem + self.s_q + (n // 8) * (8 * SW128_ROW) + (n % 8) * SW128_ROW
+                )
                 for jj in cutlass.range_constexpr(2):
                     chunk = 2 * qc + jj
                     dst_q = cute.make_tensor(
@@ -685,11 +731,11 @@ class ErgoGlobalAttnKernel:
 
     def ld_rows(self, row, col) -> list:
         v = []
-        for k in range(2 * RH // 8):
+        for k in range(2 * self.rh // 8):
             r = tcgen05.ld(row, col + 8 * k, "32x32b", 8)
             v.extend(r[e] for e in range(8))
-        if (2 * RH) % 8:
-            r = tcgen05.ld(row, col + 8 * (2 * RH // 8), "32x32b", 4)
+        if (2 * self.rh) % 8:
+            r = tcgen05.ld(row, col + 8 * (2 * self.rh // 8), "32x32b", 4)
             v.extend(r[e] for e in range(4))
         return v
 
@@ -702,28 +748,28 @@ class ErgoGlobalAttnKernel:
         rg = warp // 4
         t = 32 * qw + lane
         trow = 32 * qw
-        negm = cute.make_rmem_tensor(cute.make_layout((RH,)), Float32)
-        lsum = cute.make_rmem_tensor(cute.make_layout((RH,)), Float32)
-        s = cute.make_rmem_tensor(cute.make_layout((RH,)), Float32)
-        for j in cutlass.range_constexpr(RH):
+        negm = cute.make_rmem_tensor(cute.make_layout((self.rh,)), Float32)
+        lsum = cute.make_rmem_tensor(cute.make_layout((self.rh,)), Float32)
+        s = cute.make_rmem_tensor(cute.make_layout((self.rh,)), Float32)
+        for j in cutlass.range_constexpr(self.rh):
             negm[j] = Float32(0.0)
             lsum[j] = Float32(0.0)
         c16 = c * Float32(1.0 / 16)
         k16 = Uint32(0x4C004C00)  # 16.0 in F16 x2
-        vote_at = smem + S_VOTE + rg * 16
+        vote_at = smem + self.s_vote + rg * 16
         p_off = []  # P^T byte offset of each row pair (column bytes 4 pair .. + 3)
-        for jp in cutlass.range_constexpr(RH // 2):
-            n0 = 2 * RH * rg + 4 * jp
-            p_off.append(t * 16 + (n0 // 16) * 2048 + (n0 % 16))
+        for jp in cutlass.range_constexpr(self.rh // 2):
+            n0 = 2 * self.rh * rg + 4 * jp
+            p_off.append(t * 16 + (n0 // 16) * (TILE * 16) + (n0 % 16))
         for i in range(count):
             b = i % 2
             cute.arch.mbarrier_wait(b_sfull + b, (i // 2) & 1)
             tcgen05.fence_after_thread_sync()
-            v = self.ld_rows(trow, tbase + T_S + b * NCOL + 2 * RH * rg)
+            v = self.ld_rows(trow, tbase + b * self.ncol + 2 * self.rh * rg)
             tcgen05.wait_ld()
             tcgen05.fence_before_thread_sync()
             cute.arch.mbarrier_arrive(b_sempty + b)
-            for jp in cutlass.range_constexpr(RH // 2):
+            for jp in cutlass.range_constexpr(self.rh // 2):
                 j = 2 * jp
                 a0, a1 = cute.arch.fma_packed_f32x2(
                     (v[4 * jp], v[4 * jp + 1]),
@@ -737,12 +783,14 @@ class ErgoGlobalAttnKernel:
                 s[j + 1] = x1
             key = (t_begin + i) * TILE + t
             if (t_begin + i + 1) * TILE > new_from:
-                for j in cutlass.range_constexpr(RH):
+                for j in cutlass.range_constexpr(self.rh):
                     s[j] = cutlass.select_(
-                        key <= new_from + (RH * rg + j) // 8, s[j], Float32(NEG_INF)
+                        key <= new_from + (self.rh * rg + j) // 8,
+                        s[j],
+                        Float32(NEG_INF),
                     )
             worst = Float32(NEG_INF)
-            for jp in cutlass.range_constexpr(RH // 2):
+            for jp in cutlass.range_constexpr(self.rh // 2):
                 worst = cute.arch.fmax(cute.arch.fmax(worst, s[2 * jp]), s[2 * jp + 1])
             # Lazy rescale: s is relative to the running max m, so P <= 2^s.
             # Keep m while every row's new scores stay within 2^RESCALE (P
@@ -771,8 +819,8 @@ class ErgoGlobalAttnKernel:
             pb = i % PBUF
             if i >= PBUF:
                 cute.arch.mbarrier_wait(b_pempty + pb, ((i - PBUF) // PBUF) & 1)
-            pbase = smem + S_P + pb * P_BYTES
-            for jp in cutlass.range_constexpr(RH // 2):
+            pbase = smem + self.s_p + pb * self.p_bytes
+            for jp in cutlass.range_constexpr(self.rh // 2):
                 j = 2 * jp
                 w, l0, l1 = p_ex2_hilo(s[j], s[j + 1], lsum[j], lsum[j + 1], k16)
                 word = Float32(w).bitcast(Uint32)
@@ -783,17 +831,18 @@ class ErgoGlobalAttnKernel:
                     word,
                 )
             # Zero V rows past seq_len (unwritten slots of the last page) so PV
-            # never computes 0 * NaN: thread t owns key row t, its group 32 B.
-            if key >= new_from + QT:
+            # never computes 0 * NaN: thread t owns key row t, row group rg
+            # its quarter of the row.
+            if key >= new_from + self.qt:
+                quarter = self.d // GROUPS
                 v_row = (
                     smem
-                    + S_RING
-                    + (i % STAGES) * STAGE_BYTES
-                    + TILE * 128
-                    + t * 128
-                    + rg * 32
+                    + (i % STAGES) * self.stage_bytes
+                    + TILE * self.d
+                    + t * self.d
+                    + rg * quarter
                 )
-                for k in cutlass.range_constexpr(8):
+                for k in cutlass.range_constexpr(quarter // 4):
                     cute.arch.store(
                         cute.make_ptr(Uint32, v_row + 4 * k, cute.AddressSpace.smem),
                         Uint32(0),
@@ -805,18 +854,18 @@ class ErgoGlobalAttnKernel:
         # then O / l (F16) and lse into stage_a.
         cute.arch.mbarrier_wait(b_odone, 0)
         tcgen05.fence_after_thread_sync()
-        lt = smem + S_RING + 32768 + rg * (RH * 128 * 4)
-        for j in cutlass.range_constexpr(RH):
-            store_shared_f32_address(lt + (j * 128 + t) * 4, lsum[j], Int32(1))
+        lt = smem + self.s_lscratch + rg * (self.rh * TILE * 4)
+        for j in cutlass.range_constexpr(self.rh):
+            store_shared_f32_address(lt + (j * TILE + t) * 4, lsum[j], Int32(1))
         cute.arch.barrier(barrier_id=1 + rg, number_of_threads=128)
         # Row sums: 4 threads a row (32 tokens each, 8 LDS.128), two shuffle
-        # levels; 1 / l and log2 l once per row (S_LSUM, S_RMAX). Shuffles
+        # levels; 1 / l and log2 l once per row (s_lsum, s_rmax). Shuffles
         # and LDS share the MIO pipe, so fewer shuffles is the point.
         item = 32 * qw + lane
         jr = item // 4
         x = Float32(0.0)
-        if item < Int32(4 * RH):
-            row = lt + (jr * 128 + 32 * (item % 4)) * 4
+        if item < Int32(4 * self.rh):
+            row = lt + (jr * TILE + 32 * (item % 4)) * 4
             rot = lane % 8  # lanes of one LDS phase on distinct banks
             v = []
             for k in cutlass.range_constexpr(8):
@@ -826,38 +875,44 @@ class ErgoGlobalAttnKernel:
             x = v[0]
         x = x + cute.arch.shuffle_sync_bfly(x, offset=1)
         x = x + cute.arch.shuffle_sync_bfly(x, offset=2)
-        ok = Int32((item % 4 == Int32(0)) & (item < Int32(4 * RH)))
+        ok = Int32((item % 4 == Int32(0)) & (item < Int32(4 * self.rh)))
         inv = cutlass.select_(x > Float32(0.0), cute.arch.rcp_approx(x), Float32(0.0))
-        store_shared_f32_address(smem + S_LSUM + 4 * (RH * rg + jr), inv, ok)
+        store_shared_f32_address(smem + self.s_lsum + 4 * (self.rh * rg + jr), inv, ok)
         # log2 l into this group's own (now idle) row-max scratch
         store_shared_f32_address(
-            smem + S_RMAX + 4 * (4 * RH * rg + jr), cute.math.log2(x, fastmath=True), ok
+            smem + self.s_rmax + 4 * (4 * self.rh * rg + jr),
+            cute.math.log2(x, fastmath=True),
+            ok,
         )
         cute.arch.barrier(barrier_id=1 + rg, number_of_threads=128)
         invs = []
-        for k in cutlass.range_constexpr(RH // 2):
+        for k in cutlass.range_constexpr(self.rh // 2):
             invs.extend(
-                load_shared_f32x2_address(smem + S_LSUM + 4 * (RH * rg + 2 * k))
+                load_shared_f32x2_address(
+                    smem + self.s_lsum + 4 * (self.rh * rg + 2 * k)
+                )
             )
-        o = self.ld_rows(trow, tbase + T_O + 2 * RH * rg)
+        o = self.ld_rows(trow, tbase + self.t_o + 2 * self.rh * rg)
         tcgen05.wait_ld()
-        stage_a = smem + S_RING
-        for j in cutlass.range_constexpr(RH):
-            r = RH * rg + j
+        stage_a = smem
+        for j in cutlass.range_constexpr(self.rh):
+            r = self.rh * rg + j
             hi_at = 4 * (j // 2) + (j % 2)
             val = (o[hi_at + 2] * Float32(1.0 / 16) + o[hi_at]) * invs[j]
             val = cutlass.select_(count > 0, val, Float32(0.0))  # no tile: O unset
-            slot = stage_a + ((r % 8) * QT + r // 8) * SLOT_BYTES
+            slot = stage_a + ((r % 8) * self.qt + r // 8) * self.slot_bytes
             cute.arch.store(
                 cute.make_ptr(Uint16, slot + 2 * t, cute.AddressSpace.smem),
                 Float16(val).bitcast(Uint16),
             )
         if t == Int32(0):
-            for j in cutlass.range_constexpr(RH):
-                r = RH * rg + j
-                slot = stage_a + ((r % 8) * QT + r // 8) * SLOT_BYTES
-                lg2l = load_shared_f32_address(smem + S_RMAX + 4 * (4 * RH * rg + j))
-                store_shared_f32_address(slot + LSE, lg2l - negm[j], Int32(1))
+            for j in cutlass.range_constexpr(self.rh):
+                r = self.rh * rg + j
+                slot = stage_a + ((r % 8) * self.qt + r // 8) * self.slot_bytes
+                lg2l = load_shared_f32_address(
+                    smem + self.s_rmax + 4 * (4 * self.rh * rg + j)
+                )
+                store_shared_f32_address(slot + self.lse, lg2l - negm[j], Int32(1))
 
     @cute.jit
     def rescale(
@@ -865,14 +920,14 @@ class ErgoGlobalAttnKernel:
     ) -> None:
         """Exact tile max per row over the 128 tokens; move m (from scratch on
         the first tile), rescale l and (after PV(i - 1)) this group's O."""
-        rmax = smem + S_RMAX + 4 * (rg * 4 * RH)
-        for j in cutlass.range_constexpr(RH):
+        rmax = smem + self.s_rmax + 4 * (rg * 4 * self.rh)
+        for j in cutlass.range_constexpr(self.rh):
             mx = Float32(cute.arch.warp_redux_sync(s[j] - negm[j], "fmax"))
             store_shared_f32_address(rmax + 4 * (4 * j + qw), mx, Int32(lane == 0))
         cute.arch.barrier(barrier_id=1 + rg, number_of_threads=128)
         first = i == 0
         corr = []
-        for j in cutlass.range_constexpr(RH):
+        for j in cutlass.range_constexpr(self.rh):
             parts = load_shared_f32x4_address(rmax + 16 * j)
             tmax = cute.arch.fmax(
                 cute.arch.fmax(parts[0], parts[1]), cute.arch.fmax(parts[2], parts[3])
@@ -895,17 +950,17 @@ class ErgoGlobalAttnKernel:
         if i > 0:
             cute.arch.mbarrier_wait(b_pempty + ((i - 1) % PBUF), ((i - 1) // PBUF) & 1)
             tcgen05.fence_after_thread_sync()
-            ocol = tbase + T_O + 2 * RH * rg
+            ocol = tbase + self.t_o + 2 * self.rh * rg
             o = self.ld_rows(trow, ocol)
             tcgen05.wait_ld()
-            row_of = [2 * (q // 4) + q % 2 for q in range(2 * RH)]
+            row_of = [2 * (q // 4) + q % 2 for q in range(2 * self.rh)]
             buf8 = cute.make_rmem_tensor(cute.make_layout((8,)), Float32)
-            for k in cutlass.range_constexpr(2 * RH // 8):
+            for k in cutlass.range_constexpr(2 * self.rh // 8):
                 for e in cutlass.range_constexpr(8):
                     buf8[e] = o[8 * k + e] * corr[row_of[8 * k + e]]
                 tcgen05.st(trow, ocol + 8 * k, "32x32b", 8, buf8)
-            if const_expr((2 * RH) % 8):
-                k = 2 * RH // 8
+            if const_expr((2 * self.rh) % 8):
+                k = 2 * self.rh // 8
                 buf4 = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
                 for e in cutlass.range_constexpr(4):
                     buf4[e] = o[8 * k + e] * corr[row_of[8 * k + e]]
@@ -914,47 +969,65 @@ class ErgoGlobalAttnKernel:
 
 
 @cache
-def compile_global_attn(ncl: int, page: int):
-    address = Int64(0)
+def compile_global_attn(ncl: int, page: int, qt: int, heads: int, head_dim: int):
+    width = heads * head_dim
+    rows = make_fake_tensor(BFloat16, (qt, width), (width, 1), assumed_align=16)
+    row_bytes = 2 * head_dim
+    kv = make_fake_tensor(
+        Uint8,
+        (cute.sym_int32(), 1, page, row_bytes),
+        (page * row_bytes, page * row_bytes, row_bytes, 1),
+        assumed_align=16,
+    )
     return cute.compile(
-        ErgoGlobalAttnKernel(ncl, page),
-        address,
-        address,
-        Int32(1),
-        address,
-        address,
-        address,
-        address,
+        ErgoGlobalAttnKernel(ncl, page, qt, heads, head_dim),
+        rows,
+        kv,
+        make_fake_tensor(
+            Int32, (cute.sym_int32(), cute.sym_int32()), (cute.sym_int64(), 1)
+        ),
+        make_fake_tensor(Int32, (cute.sym_int32(),), (cute.sym_int64(),)),
+        rows,
+        make_fake_tensor(Uint8, (cute.sym_int32(),), (1,), assumed_align=16),
         Float32(1.0),
         Float32(1.0),
-        make_fake_stream(),
+        make_fake_stream(use_tvm_ffi_env_stream=True),
         # ptxas 13.3/13.4 segfault on this kernel at -O3 (the default).
         options="--enable-tvm-ffi --ptxas-options=-O2",
     )
 
 
-def workspace_bytes(ncl: int) -> int:
-    return 64 + HEADS * ncl * QT * SLOT_BYTES
+def slot_bytes(head_dim: int) -> int:
+    """A merge slot: one row's normalized F16 partial, then its log2-sum-exp."""
+    return 2 * head_dim + 16
 
 
-def default_ncl(num_sms: int) -> int:
-    return min(15, max(1, (num_sms // CLUSTER) - 1))
+def workspace_bytes(ncl: int, query_rows: int, heads: int, head_dim: int) -> int:
+    """A counter a head, then `[heads][ncl][query_rows]` merge slots."""
+    return COUNTER_BYTES + heads * ncl * query_rows * slot_bytes(head_dim)
 
 
-def max_supported_seq_len(ncl: int) -> int:
-    return 256 * TILE * CLUSTER * ncl
+def default_ncl(num_sms: int, heads: int) -> int:
+    """Clusters of `heads` CTAs (~210 KB shared memory each) that run at once."""
+    return min(15, max(1, num_sms // heads - 1))
 
 
-def unsupported(kv_cache: torch.Tensor, query_rows: int) -> str | None:
-    if query_rows != QT:
-        return f"query_rows={query_rows} != {QT}"
+def max_supported_seq_len(ncl: int, heads: int) -> int:
+    return MAX_TILES * TILE * heads * ncl
+
+
+def unsupported(kv_cache: torch.Tensor, query_rows: int, heads: int) -> str | None:
+    # Validated shape: 9 query tokens over 8 heads (other counts may fit the
+    # layout but are untested).
+    if query_rows != 9 or heads != 8:
+        return f"query_rows={query_rows}, heads={heads} (supported: 9, 8)"
     if kv_cache.dim() != 4 or kv_cache.dtype not in (torch.float8_e4m3fn, torch.uint8):
         return f"kv_cache {kv_cache.dtype} {tuple(kv_cache.shape)}"
     _, hkv, page, row = kv_cache.shape
     stride = kv_cache.stride()
     if not (
         hkv == 1
-        and row == 2 * D
+        and row == 2 * SW128_ROW
         and page >= TILE
         and page % TILE == 0
         and stride == (page * row, page * row, row, 1)
@@ -964,8 +1037,8 @@ def unsupported(kv_cache: torch.Tensor, query_rows: int) -> str | None:
     return None
 
 
-def prepare(ncl: int, page: int) -> None:
-    compile_global_attn(ncl, page)
+def prepare(ncl: int, page: int, query_rows: int, heads: int, head_dim: int) -> None:
+    compile_global_attn(ncl, page, query_rows, heads, head_dim)
 
 
 def ergo_global_attn(
@@ -980,22 +1053,22 @@ def ergo_global_attn(
     v_scale: float,
     ncl: int,
 ) -> torch.Tensor:
-    """One request of QT tokens: block_table [reqs, pages] (row 0 is read),
-    seq_lens [reqs]; `workspace` (workspace_bytes(ncl)) is zeroed once and
-    kept, its counters reset themselves."""
-    assert kv_cache.shape[1] == 1 and kv_cache.shape[3] == 2 * D
-    page = kv_cache.shape[2]
-    assert kv_cache.stride(0) == page * 2 * D, "pages must be dense (HKV = 1)"
-    compile_global_attn(ncl, page)(
-        q.data_ptr(),
-        kv_cache.data_ptr(),
-        kv_cache.shape[0] * page,
-        block_table.data_ptr(),
-        seq_lens.data_ptr(),
-        out.data_ptr(),
-        workspace.data_ptr(),
+    """One request of q.shape[0] tokens: q and out [tokens, heads * head_dim]
+    with contiguous rows, kv_cache [pages, 1, page, 2 * head_dim] FP8 (or its
+    uint8 view), block_table [reqs, pages] (row 0 is read), seq_lens [reqs];
+    `workspace` (workspace_bytes) is zeroed once and kept, its counters
+    reset themselves."""
+    head_dim = kv_cache.shape[3] // 2
+    qt, heads = q.shape[0], q.shape[1] // head_dim
+    assert workspace.numel() >= workspace_bytes(ncl, qt, heads, head_dim)
+    compile_global_attn(ncl, kv_cache.shape[2], qt, heads, head_dim)(
+        q,
+        kv_cache.view(torch.uint8),
+        block_table,
+        seq_lens,
+        out,
+        workspace,
         scale * k_scale * LOG2E,
         v_scale,
-        torch.cuda.current_stream().cuda_stream,
     )
     return out

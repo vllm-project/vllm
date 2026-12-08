@@ -206,12 +206,11 @@ class SpecializedDecode:
         self.ffn_input = buffer("ffn_input", H, torch.bfloat16)
         self.query = buffer("query", layers[0].attention.q_size, torch.bfloat16)
         self.attn_out = buffer("attn_out", layers[0].attention.q_size, torch.bfloat16)
-        self.global_ncl = ga.default_ncl(current_platform.num_compute_units())
         # Per attention layer: why it runs the stock attention (None: ours).
         self.attn_fallback: dict[str, str | None] = {}
-        self.global_ws = torch.zeros(
-            ga.workspace_bytes(self.global_ncl), dtype=torch.uint8, device=self.device
-        )
+        # Global attention clusters and workspace, set by prepare_kv.
+        self.global_ncl = 0
+        self.global_ws = torch.empty(0, dtype=torch.uint8, device=self.device)
         qf.prepare(rows=(self.q,))
         shared = layers[-1].feed_forward.shared_up_proj.weight.shape[0]
         self.shared_up = buffer("shared_up", shared, torch.bfloat16)
@@ -271,20 +270,30 @@ class SpecializedDecode:
     def prepare_kv(self, max_model_len: int) -> None:
         """Compiles the attention kernels the KV caches allow and records why
         any other layer keeps the stock attention."""
-        max_global = ga.max_supported_seq_len(self.global_ncl)
         for layer in self.layers:
             attn = layer.attention.attn
             kv_cache, window = attn.kv_cache, attn.sliding_window
+            head_dim = kv_cache.shape[-1] // 2
+            heads = layer.attention.q_size // head_dim
             if window is not None:
                 reason = swa.unsupported(kv_cache, window, self.q)
                 if reason is None:
-                    swa.prepare(window, kv_cache.shape[2], self.q)
-            elif max_model_len > max_global:
-                reason = f"max_model_len {max_model_len} > {max_global}"
-            else:
-                reason = ga.unsupported(kv_cache, self.q)
-                if reason is None:
-                    ga.prepare(self.global_ncl, kv_cache.shape[2])
+                    swa.prepare(window, kv_cache.shape[2], self.q, head_dim, heads)
+                self.attn_fallback[attn.layer_name] = reason
+                continue
+            ncl = ga.default_ncl(current_platform.num_compute_units(), heads)
+            max_len = ga.max_supported_seq_len(ncl, heads)
+            reason = ga.unsupported(kv_cache, self.q, heads)
+            if reason is None and max_model_len > max_len:
+                reason = f"max_model_len {max_model_len} > {max_len}"
+            if reason is None:
+                ga.prepare(ncl, kv_cache.shape[2], self.q, heads, head_dim)
+                size = ga.workspace_bytes(ncl, self.q, heads, head_dim)
+                if self.global_ws.numel() < size:
+                    self.global_ws = torch.zeros(
+                        size, dtype=torch.uint8, device=self.device
+                    )
+                self.global_ncl = ncl
             self.attn_fallback[attn.layer_name] = reason
 
     def plan(self, positions: torch.Tensor) -> bool:
