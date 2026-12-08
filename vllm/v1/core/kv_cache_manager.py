@@ -195,6 +195,19 @@ class KVCacheManager:
             if manager.retains_longer_hit
         )
         self.kv_cache_config = kv_cache_config
+        self._mamba_group_ids = [
+            manager.kv_cache_group_id
+            for manager in self.coordinator.single_type_managers
+            if isinstance(manager, MambaManager) and manager.prefix_caching
+        ]
+        if self.coordinator.enable_partial_hash_hits and not enable_kv_cache_events:
+            self.block_pool.prefix_alias_group_ids.update(
+                manager.kv_cache_group_id
+                for manager in self.coordinator.single_type_managers
+                if isinstance(manager, FullAttentionManager)
+                and manager.dcp_world_size > 1
+                and manager.supports_fine_grained_hash_lookup
+            )
         # Full-attention groups hashed per block: their cached prefix of a
         # request grows one hash block at a time.
         self.prefix_probe_group_ids = [
@@ -850,6 +863,30 @@ class KVCacheManager:
             )
 
         return cached_tokens or 0
+
+    def cache_dcp_prefill_checkpoint(self, request: Request) -> None:
+        """Index the completed chunk if its Mamba state can be reused."""
+        groups = self.block_pool.prefix_alias_group_ids
+        end = request.num_computed_tokens - request.num_in_flight_tokens
+        if not groups or not 0 < end <= request.num_prompt_tokens:
+            return
+        num_hashes, remainder = divmod(end, self.block_pool.hash_block_size)
+        if remainder or num_hashes > len(request.block_hashes):
+            return
+        if not self.block_pool.get_cached_block(
+            request.block_hashes[num_hashes - 1], self._mamba_group_ids
+        ):
+            return
+        for group_id in groups:
+            manager = self.coordinator.single_type_managers[group_id]
+            block_idx, offset = divmod(end, manager.block_size)
+            if not offset:
+                continue
+            blocks = manager.req_to_blocks.get(request.request_id)
+            if blocks is not None and block_idx < len(blocks):
+                self.block_pool.cache_partial_block(
+                    request, blocks[block_idx], end, group_id, manager.block_size
+                )
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request, if enabled.

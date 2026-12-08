@@ -157,6 +157,7 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        self.prefix_alias_group_ids: set[int] = set()
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -267,12 +268,11 @@ class BlockPool:
                     blk.block_hash_num_tokens is not None
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
-                removed_hashes = self._remove_cached_block_hashes(blk)
-                self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
                 num_tokens=num_hash_tokens,
+                replace_primary=True,
             )
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
@@ -501,7 +501,6 @@ class BlockPool:
 
         assert block_size % self.hash_block_size == 0
         block_hash = self._get_partial_block_hash(request, num_tokens)
-        num_hash_blocks = num_tokens // self.hash_block_size
         block_hash_with_group_id = make_block_hash_with_group_id(
             block_hash, kv_cache_group_id
         )
@@ -510,18 +509,16 @@ class BlockPool:
                 block_hash_with_group_id, block.block_id
             )
         )
-        if (
+        replace_primary = (
             not already_cached
-            and block.block_hash is not None
             and block.block_hash_num_tokens is not None
-            and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
-        ):
-            removed_hashes = self._remove_cached_block_hashes(block)
-            self._emit_block_removed_events(removed_hashes)
+            and block.block_hash_num_tokens < num_tokens
+        )
         self._insert_block_hash(
             block_hash_with_group_id,
             block,
-            num_tokens=num_hash_blocks * self.hash_block_size,
+            num_tokens=num_tokens,
+            replace_primary=replace_primary,
         )
         if self.enable_kv_cache_events and not already_cached:
             parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
@@ -635,9 +632,19 @@ class BlockPool:
         block_hash_with_group_id: BlockHashWithGroupId,
         block: KVCacheBlock,
         num_tokens: int | None,
+        *,
+        replace_primary: bool = False,
     ) -> None:
+        if replace_primary and block.block_hash is not None:
+            if get_group_id(block.block_hash) in self.prefix_alias_group_ids:
+                self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
+                    block.block_hash
+                )
+                block.reset_hash()
+            else:
+                self._emit_block_removed_events(self._remove_cached_block_hashes(block))
+
         if block.block_hash is None:
-            # A block without a hash has no entries in the cache yet.
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
         elif (
             block.block_hash == block_hash_with_group_id

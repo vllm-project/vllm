@@ -2565,7 +2565,7 @@ def test_dcp_joint_hit_is_bounded_by_replicated_mamba_snapshots():
         mamba_block_size=block_size,
     )
     prefix = list(range(12))
-    req0 = make_request("joint-owner", prefix + [12], block_size, sha256)
+    req0 = make_request("joint-owner", prefix, block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
     manager.new_step_starts()
@@ -2578,6 +2578,9 @@ def test_dcp_joint_hit_is_bounded_by_replicated_mamba_snapshots():
 
     req0.num_computed_tokens = 8
     assert manager.allocate_slots(req0, 4) is not None
+    assert manager.get_computed_blocks(req1)[1] == 8
+    req0.num_computed_tokens += 4
+    manager.cache_dcp_prefill_checkpoint(req0)
     manager.new_step_starts()
 
     req2 = make_request("joint-after", replay_tokens, block_size, sha256)

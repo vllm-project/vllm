@@ -2748,6 +2748,14 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
+            if (
+                self.dcp_world_size > 1
+                and self.mamba_partial_cache_hit
+                and not output_is_stale
+                and status_before_stop == RequestStatus.RUNNING
+            ):
+                self.kv_cache_manager.cache_dcp_prefill_checkpoint(request)
+
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
             ):
