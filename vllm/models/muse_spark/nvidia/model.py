@@ -1066,7 +1066,7 @@ class MuseSparkAttention(nn.Module):
         prefix: str = "",
         is_sequence_parallel_output: bool = False,
         sp_min_tokens: int = 0,
-        fused_gemm_comms: bool = False,
+        o_fused_gemm_comms: bool = False,
         qkv_fused_gemm_comms: bool = False,
     ) -> None:
         super().__init__()
@@ -1202,7 +1202,7 @@ class MuseSparkAttention(nn.Module):
             # batches are reduce-scattered, small replicated batches fall
             # back to the layer's partial output plus an all-reduce.
             reduce_results=not is_sequence_parallel_output,
-            fused_gemm_comms=fused_gemm_comms,
+            fused_gemm_comms=o_fused_gemm_comms,
             prefix=f"{prefix}.o_proj",
         )
         self.is_sequence_parallel_output = is_sequence_parallel_output
@@ -1485,7 +1485,7 @@ class MuseSparkDecoderLayer(nn.Module):
             sp_min_tokens=self.sp_min_tokens,
             # Draft layers keep the unfused reduce-scatter; only the target
             # model's attention o_proj opts into the shared GEMM-RS workspace.
-            fused_gemm_comms=self.is_sequence_parallel and not is_draft,
+            o_fused_gemm_comms=self.is_sequence_parallel and not is_draft,
             # The AGMM kernel is a pure perf fusion (unlike the o_proj
             # workspace), so draft layers opt in too; a quantized qkv_proj
             # simply gets no kernel from the factory and stays unfused.
