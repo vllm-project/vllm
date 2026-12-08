@@ -42,8 +42,8 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem, MmModality,
 };
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
-    StopReason, UtilityCallOutput,
+    EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
+    EngineCoreOutputs, RequestBatchOutputs, RequestError, StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
@@ -18452,5 +18452,201 @@ mod beam_search {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["choices"].as_array().unwrap().len(), 1);
         engine_task.abort_and_join().await;
+    }
+}
+
+/// `X-Vllm-Trace: 1`/`true` attaches a per-request `trace` object only when
+/// `--enable-per-request-metrics` is enabled, gates prefill cache counts on
+/// `--enable-prompt-tokens-details`, and correlates `trace_id` from W3C
+/// `traceparent` without auto-enabling tracing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_trace_header_attaches_trace_for_chat_and_completions() {
+    let build_outputs = |request_id: &str| {
+        let mut first = request_output(request_id, vec![b'h' as u32], None);
+        first.events = Some(vec![
+            EngineCoreEvent {
+                r#type: EngineCoreEventType::Queued,
+                timestamp: 10.0,
+            },
+            EngineCoreEvent {
+                r#type: EngineCoreEventType::Scheduled,
+                timestamp: 10.2,
+            },
+        ]);
+        first.prefill_stats = Some(Box::new(PrefillStats {
+            num_prompt_tokens: 16,
+            num_computed_tokens: 6,
+            num_cached_tokens: 10,
+            num_local_cached_tokens: 8,
+            num_external_cached_tokens: 2,
+            num_cache_creation_tokens: 6,
+        }));
+        let mut second = request_output(
+            request_id,
+            vec![b'i' as u32],
+            Some(EngineCoreFinishReason::Stop),
+        );
+        second.events = Some(vec![EngineCoreEvent {
+            r#type: EngineCoreEventType::Preempted,
+            timestamp: 10.5,
+        }]);
+        RequestBatchOutputs {
+            outputs: vec![first, second],
+            timestamp: 10.6,
+            ..Default::default()
+        }
+        .into()
+    };
+
+    let send = |options: ApiServerOptions,
+                uri: &'static str,
+                headers: &'static [(&'static str, &'static str)],
+                body: serde_json::Value| async move {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+            b"engine-trace",
+            build_outputs,
+            |_| {},
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let state = AppState::new(vec!["model".to_string()], chat).with_api_server_options(options);
+        let mut app = build_router(Arc::new(state));
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        for &(name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let response = app
+            .call(builder.body(Body::from(body.to_string())).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        bytes
+    };
+
+    const SAMPLED_TP: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let chat_body = json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]});
+    let metrics_only = ApiServerOptions {
+        enable_per_request_metrics: true,
+        ..ApiServerOptions::default()
+    };
+    let metrics_and_cache = ApiServerOptions {
+        enable_per_request_metrics: true,
+        enable_prompt_tokens_details: true,
+        ..ApiServerOptions::default()
+    };
+
+    // 1. Suppressed when server flag is off, header is absent, or only `traceparent` is sent.
+    for (options, headers) in [
+        (
+            ApiServerOptions::default(),
+            &[("x-vllm-trace", "1"), ("traceparent", SAMPLED_TP)][..],
+        ),
+        (metrics_only, &[][..]),
+        (metrics_only, &[("traceparent", SAMPLED_TP)][..]),
+    ] {
+        let bytes = send(options, "/v1/chat/completions", headers, chat_body.clone()).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+        assert!(json.get("trace").is_none(), "expected no trace: {json}");
+    }
+
+    // 2. Non-streaming chat & completions: timings emitted with `--enable-per-request-metrics`;
+    //    cache counts emitted only when `--enable-prompt-tokens-details` is also enabled.
+    for (options, uri, body, headers, expect_cache, expect_trace_id) in [
+        (
+            metrics_only,
+            "/v1/chat/completions",
+            chat_body.clone(),
+            &[("x-vllm-trace", "1")][..],
+            false,
+            false,
+        ),
+        (
+            metrics_only,
+            "/v1/completions",
+            json!({"model": "model", "prompt": "hi"}),
+            &[("x-vllm-trace", "1")][..],
+            false,
+            false,
+        ),
+        (
+            metrics_and_cache,
+            "/v1/chat/completions",
+            chat_body.clone(),
+            &[("x-vllm-trace", "1"), ("traceparent", SAMPLED_TP)][..],
+            true,
+            true,
+        ),
+    ] {
+        let bytes = send(options, uri, headers, body).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+        let trace = json.get("trace").expect("traced response must include `trace`");
+        assert!(trace["engine"].is_u64());
+        assert_eq!(trace["latency_ms"]["queue"], json!(200.0));
+        assert_eq!(trace["latency_ms"]["prefill"], json!(400.0));
+        assert_eq!(trace["latency_ms"]["decode"], json!(0.0));
+        assert!(trace["latency_ms"]["ttft"].as_f64().is_some());
+        assert!(trace["latency_ms"]["e2e"].as_f64().is_some());
+        assert_eq!(trace["decode"]["output_tokens"], json!(2));
+        assert_eq!(trace["preemptions"], json!(1));
+        assert!(trace.get("span_id").is_none());
+        assert!(trace.get("parent_span_id").is_none());
+        if expect_trace_id {
+            assert_eq!(trace["trace_id"], json!("4bf92f3577b34da6a3ce929d0e0e4736"));
+        } else {
+            assert!(trace.get("trace_id").is_none());
+        }
+        if expect_cache {
+            assert_eq!(
+                trace["prefill"],
+                json!({
+                    "prompt_tokens": 16,
+                    "computed_tokens": 6,
+                    "prefix_hit_tokens": 8,
+                    "external_hit_tokens": 2,
+                    "cache_write_tokens": 6,
+                })
+            );
+        } else {
+            assert_eq!(trace["prefill"], json!({"prompt_tokens": 16}));
+        }
+    }
+
+    // 3. Streaming chat: trace rides only on the terminal chunk with or without `include_usage`.
+    for include_usage in [false, true] {
+        let bytes = send(
+            metrics_and_cache,
+            "/v1/chat/completions",
+            &[("x-vllm-trace", "true")],
+            json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "stream_options": {"include_usage": include_usage},
+            }),
+        )
+        .await;
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8 sse");
+        let chunks: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).expect("chunk json"))
+            .collect();
+        assert!(!chunks.is_empty(), "expected SSE chunks");
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(
+                chunk.get("trace").is_none(),
+                "non-final chunk had trace: {chunk}"
+            );
+        }
+        let last = chunks.last().expect("last chunk");
+        assert_eq!(last["trace"]["prefill"]["prefix_hit_tokens"], json!(8));
+        assert_eq!(last["trace"]["preemptions"], json!(1));
     }
 }

@@ -15,6 +15,7 @@ use vllm_metrics::{
 };
 
 use crate::FinishReason;
+use crate::trace::{TraceSlot, current_trace_slot};
 
 const PROMPT_TOKEN_SOURCE_LOCAL_COMPUTE: &str = "local_compute";
 const PROMPT_TOKEN_SOURCE_LOCAL_CACHE_HIT: &str = "local_cache_hit";
@@ -40,7 +41,6 @@ pub struct RequestTimestamps {
 ///
 /// Original Python update flow:
 /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/v1/engine/output_processor.py#L600-L677>
-#[derive(Clone)]
 pub(crate) struct RequestMetricsTracker {
     /// Cached request metric handles for this request's model and engine index.
     handles: Arc<RequestMetricHandles>,
@@ -65,6 +65,8 @@ pub(crate) struct RequestMetricsTracker {
     /// `vllm:watermark_requests` series to count at finish, resolved when the
     /// engine reports the request's watermarking.
     watermark_requests: Option<U64Counter>,
+    /// Populated only when the caller opted into per-request tracing.
+    trace: Option<Arc<TraceSlot>>,
 }
 
 /// Request-level metric state shared by the `n` children of one
@@ -283,6 +285,10 @@ impl RequestMetricsTracker {
         parallel_sampling: Option<Arc<ParallelSamplingStats>>,
         watermark_requested: bool,
     ) -> Self {
+        let trace = current_trace_slot();
+        if let Some(slot) = &trace {
+            slot.bind_engine(handles.labels.engine);
+        }
         Self {
             handles,
             arrival_time,
@@ -301,6 +307,7 @@ impl RequestMetricsTracker {
             latest_num_cached_tokens: 0,
             is_corrupted: false,
             watermark_requests: None,
+            trace,
         }
     }
 
@@ -316,6 +323,9 @@ impl RequestMetricsTracker {
     ) {
         if let Some(prefill_stats) = &output.prefill_stats {
             self.latest_num_cached_tokens = prefill_stats.num_cached_tokens;
+            if let Some(trace) = &self.trace {
+                trace.observe_prefill(prefill_stats);
+            }
         }
         self.num_generation_tokens += output.new_token_ids.len() as u32;
         self.handles.generation_tokens.inc_by(output.new_token_ids.len() as u64);
@@ -343,11 +353,16 @@ impl RequestMetricsTracker {
                 self.first_token_latency = received_at - self.arrival_time;
                 self.handles.time_to_first_token_seconds.observe(self.first_token_latency);
                 self.first_token_ts = batch_timestamp;
+                if let Some(trace) = &self.trace {
+                    trace.observe_first_token();
+                }
                 self.is_prefilling = false;
             } else if self.last_token_ts > 0.0 {
-                self.handles
-                    .inter_token_latency_seconds
-                    .observe(batch_timestamp - self.last_token_ts);
+                let itl_secs = batch_timestamp - self.last_token_ts;
+                self.handles.inter_token_latency_seconds.observe(itl_secs);
+                if let Some(trace) = &self.trace {
+                    trace.observe_itl_secs(itl_secs);
+                }
             }
 
             self.last_token_ts = batch_timestamp;
@@ -359,7 +374,8 @@ impl RequestMetricsTracker {
     ///
     /// Original Python finished-request stats:
     /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/v1/metrics/stats.py#L222-L237>
-    pub(crate) fn record_finished(&self, received_at: f64, finish_reason: FinishReason) {
+    pub(crate) fn record_finished(&mut self, received_at: f64, finish_reason: FinishReason) {
+        self.flush_trace();
         let prefill_kv_computed_tokens =
             self.prompt_len.saturating_sub(self.latest_num_cached_tokens);
         let e2e_latency_seconds = received_at - self.arrival_time;
@@ -445,6 +461,18 @@ impl RequestMetricsTracker {
         self.handles.prompt_tokens_cached.inc_by(prefill_stats.num_cached_tokens as u64);
     }
 
+    fn flush_trace(&mut self) {
+        if let Some(trace) = self.trace.take() {
+            trace.flush(
+                self.timestamps(),
+                self.prompt_len,
+                self.latest_num_cached_tokens,
+                self.num_generation_tokens,
+                self.num_preemptions,
+            );
+        }
+    }
+
     /// Record request event counters through cached metric handles.
     fn observe_events(&mut self, events: &[EngineCoreEvent]) {
         for event in events {
@@ -462,6 +490,12 @@ impl RequestMetricsTracker {
                 EngineCoreEventType::Preempted => self.num_preemptions += 1,
             }
         }
+    }
+}
+
+impl Drop for RequestMetricsTracker {
+    fn drop(&mut self) {
+        self.flush_trace();
     }
 }
 

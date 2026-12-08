@@ -12,7 +12,7 @@ use serde_with::{DefaultOnNull, SerializeDisplay};
 use vllm_chat::ChatDocument;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
-use vllm_llm::WeightVersionSpan;
+use vllm_llm::{RequestTrace, WeightVersionSpan};
 use vllm_text::TruncationSide;
 
 use crate::routes::inference::generate::MmPayload;
@@ -384,6 +384,8 @@ pub(super) struct ChatCompletionResponse {
     pub service_tier: Option<String>,
     pub usage: Option<Usage>,
     pub metrics: Option<PerRequestMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<RequestTrace>,
     pub system_fingerprint: Option<String>,
     pub prompt_logprobs: Option<PromptLogprobs>,
     pub prompt_token_ids: Option<Vec<u32>>,
@@ -447,6 +449,7 @@ pub(super) struct ChatCompletionStreamResponse {
     pub choices: Vec<ChatCompletionStreamChoice>,
     pub usage: Option<Usage>,
     pub metrics: Option<StreamPerRequestMetrics>,
+    pub trace: Option<RequestTrace>,
     /// Set only on the last chunk.
     pub system_fingerprint: Option<String>,
     /// Set only on the first chunk.
@@ -464,6 +467,7 @@ impl ChatCompletionStreamResponse {
             choices: Vec::new(),
             usage: None,
             metrics: None,
+            trace: None,
             system_fingerprint: None,
             prompt: None,
             kv_transfer_params: None,

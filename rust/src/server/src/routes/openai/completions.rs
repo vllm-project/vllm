@@ -15,13 +15,13 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::future::Either;
-use futures::{StreamExt as _, future, pin_mut};
+use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{debug, error, info};
 use tracing_futures::Instrument as _;
 use vllm_engine_core_client::protocol::output::StopReason;
-use vllm_llm::WeightVersionSpan;
+use vllm_llm::{WeightVersionSpan, with_request_trace};
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_text::{
     DecodedPromptLogprobs, DecodedTextEvent, FinishReason, SampledDelta, TextOutputStream,
@@ -34,7 +34,7 @@ use super::utils::logprobs::{
     collected_logprobs_to_openai, decoded_logprobs_to_openai, decoded_prompt_logprobs_to_openai,
     prompt_logprobs_to_maps, text_end_offset, text_len,
 };
-use super::utils::metrics::PerRequestMetrics;
+use super::utils::metrics::{PerRequestMetrics, start_request_trace};
 use super::utils::types::{StreamResponseEnvelope, Usage};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_request_error};
@@ -76,6 +76,7 @@ pub async fn completions(
     headers: HeaderMap,
     body: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let trace_slot = start_request_trace(&headers, state.api_server_options);
     let Json(body) = body?;
     let stream = body.stream;
     let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
@@ -158,21 +159,28 @@ pub async fn completions(
         .await?;
         return Ok(Json(merge_batch_choice_responses(responses)).into_response());
     }
+    let trace_slot = trace_slot.filter(|_| prepared.prompts.len() == 1 && prepared.n.get() == 1);
     // A failed submission drops the streams of the earlier prompts, which
     // aborts them.
     let mut streams_by_prompt = Vec::with_capacity(prepared.prompts.len());
     for PreparedPrompt { text_request, echo } in prepared.prompts {
-        let text_streams = state
-            .chat
-            .text()
-            .generate_n(text_request, prepared.n)
-            .instrument(request_span.clone())
-            .await
-            .map_err(|error| text_request_error("failed to submit completion request", error))?;
+        let text_streams = with_request_trace(
+            trace_slot.as_ref(),
+            state
+                .chat
+                .text()
+                .generate_n(text_request, prepared.n)
+                .instrument(request_span.clone()),
+        )
+        .await
+        .map_err(|error| text_request_error("failed to submit completion request", error))?;
         streams_by_prompt.push((echo, text_streams));
     }
 
     if stream {
+        let expect_usage_chunk =
+            prepared.options.include_usage || api_server_options.force_include_usage;
+        let mut trace_slot = trace_slot;
         let chunk_streams = streams_by_prompt
             .into_iter()
             .map(|(echo, text_streams)| {
@@ -194,8 +202,22 @@ pub async fn completions(
                     .collect()
             })
             .collect();
-        let sse_stream = openai_sse_stream(merge_batch_choice_chunk_streams(chunk_streams))
-            .instrument(request_span);
+        let merged = merge_batch_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+            let is_terminal = match &chunk {
+                CompletionSseChunk::Usage(_) => expect_usage_chunk,
+                CompletionSseChunk::Chunk(body) => {
+                    !expect_usage_chunk
+                        && body.choices.first().is_some_and(|choice| choice.finish_reason.is_some())
+                }
+            };
+            if is_terminal && let Some(slot) = trace_slot.take() {
+                let (CompletionSseChunk::Chunk(body) | CompletionSseChunk::Usage(body)) =
+                    &mut chunk;
+                body.trace = slot.finish();
+            }
+            chunk
+        });
+        let sse_stream = openai_sse_stream(merged).instrument(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -211,7 +233,9 @@ pub async fn completions(
             }))
             .instrument(request_span.clone())
             .await?;
-        Ok(Json(merge_batch_choice_responses(responses)).into_response())
+        let mut response = merge_batch_choice_responses(responses);
+        response.trace = trace_slot.and_then(|slot| slot.finish());
+        Ok(Json(response).into_response())
     }
 }
 
@@ -383,6 +407,7 @@ async fn collect_completion(
         service_tier: None,
         usage: Some(usage),
         metrics,
+        trace: None,
         system_fingerprint,
         kv_transfer_params: collected.kv_transfer_params,
         ec_transfer_params: collected.ec_transfer_params,
