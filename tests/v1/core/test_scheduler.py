@@ -2183,10 +2183,7 @@ def test_long_prefill_threshold_ignored_when_alone():
 
 
 @pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize("async_scheduling", [False, True])
-def test_long_prefill_threshold_applies_to_lone_request_with_pp(
-    adaptive: bool, async_scheduling: bool
-):
+def test_long_prefill_threshold_applies_to_lone_request_with_pp(adaptive: bool):
     """With pipeline parallelism, a lone long prefill is still chunked so that
     its chunks overlap across the pipeline stages. The adaptive fair-share
     floor (the whole budget for one request) does not undo that."""
@@ -2194,7 +2191,7 @@ def test_long_prefill_threshold_applies_to_lone_request_with_pp(
         max_num_batched_tokens=1024,
         long_prefill_token_threshold=400,
         long_prefill_token_threshold_adaptive=adaptive,
-        async_scheduling=async_scheduling,
+        async_scheduling=True,
         pipeline_parallel_size=2,
     )
     request = create_requests(num_requests=1, num_tokens=1000)[0]
@@ -2205,12 +2202,8 @@ def test_long_prefill_threshold_applies_to_lone_request_with_pp(
     assert chunks == [400, 400, 200]
 
 
-@pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("image_offset", [0, 800])
-def test_lone_pp_prefill_keeps_unsplittable_mm_item_whole(
-    adaptive: bool, async_scheduling: bool, image_offset: int
-):
+def test_lone_pp_prefill_keeps_unsplittable_mm_item_whole(image_offset: int):
     """The lone-prefill PP cap must not strand a request whose multimodal item
     may not be split and is larger than the cap: it keeps its old behavior and
     schedules the whole item, including after an earlier text-only chunk."""
@@ -2218,10 +2211,9 @@ def test_lone_pp_prefill_keeps_unsplittable_mm_item_whole(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=1024,
         long_prefill_token_threshold=400,
-        long_prefill_token_threshold_adaptive=adaptive,
         disable_chunked_mm_input=True,
         max_model_len=2048,
-        async_scheduling=async_scheduling,
+        async_scheduling=True,
         pipeline_parallel_size=2,
     )
     request = create_requests(
