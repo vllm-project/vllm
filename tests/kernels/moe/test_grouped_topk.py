@@ -575,9 +575,9 @@ def test_grouped_topk_single_group_warp_no_bias_cancellation(
     """Recomputing unbiased scores in single_group_topk_warp_kernel avoids
     (unbiased + bias) - bias cancellation when bias dominates sigmoid(logit)."""
     logits = torch.full(
-        (num_tokens, num_experts), -20.0, dtype=torch.float32, device="cuda"
+        (num_tokens, num_experts), -17.0, dtype=torch.float32, device="cuda"
     )
-    logits[:, :8] = -18.0
+    logits[:, :8] = -15.0
     bias = torch.zeros((num_experts,), dtype=torch.float32, device="cuda")
     bias[:8] = 10.0
 
