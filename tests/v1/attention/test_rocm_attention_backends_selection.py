@@ -587,6 +587,47 @@ def test_rdna_prefers_triton_attn(
     assert backend_path == expected_backend.get_path()
 
 
+@pytest.mark.parametrize(
+    "model, disable_sliding_window, expected_backend",
+    [
+        # 24 sliding-window + 8 full-attention layers.
+        (
+            "allenai/Olmo-3-7B-Instruct",
+            False,
+            AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+        ),
+        ("allenai/Olmo-3-7B-Instruct", True, AttentionBackendEnum.ROCM_ATTN),
+        ("Qwen/Qwen3-0.6B", False, AttentionBackendEnum.ROCM_ATTN),
+    ],
+)
+def test_sliding_window_model_prefers_aiter_unified_attn(
+    model,
+    disable_sliding_window,
+    expected_backend,
+    mock_get_cdna_version,
+    cleared_attention_selector_cache,
+    monkeypatch,
+):
+    """ROCM_ATTN's custom kernel rejects sliding windows and every layer shares
+    one KV cache layout, so a model with any sliding-window layer ranks unified
+    attention first, including for its full-attention layers."""
+    import vllm.platforms.rocm as rocm
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    model_config = ModelConfig(model, disable_sliding_window=disable_sliding_window)
+    with (
+        patch("vllm._aiter_ops.is_aiter_found_and_supported", return_value=True),
+        set_current_vllm_config(VllmConfig(model_config=model_config)),
+    ):
+        backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+            selected_backend=None,
+            attn_selector_config=AttentionSelectorConfig(**_AUTO_KV),
+        )
+    assert backend_path == expected_backend.get_path()
+
+
 @pytest.mark.parametrize("use_dcp", [False, True])
 @pytest.mark.parametrize(
     "env_vars, selected_backend, block_size, expected_backend_path, should_raise",

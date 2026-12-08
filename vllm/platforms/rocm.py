@@ -519,6 +519,7 @@ def _get_backend_priorities(
     use_mla: bool,
     use_sparse: bool,
     use_kv_connector: bool = False,
+    has_sliding_window: bool = False,
 ) -> list[AttentionBackendEnum]:
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 
@@ -545,7 +546,13 @@ def _get_backend_priorities(
     if rocm_aiter_ops.is_mha_enabled():
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     if is_aiter_found_and_supported():
-        backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
+        # ROCM_ATTN's custom kernel rejects sliding windows, and one KV cache
+        # layout serves every layer, so a model with any sliding-window layer
+        # would leave ROCM_ATTN on its Triton fallback.
+        if has_sliding_window and not use_kv_connector:
+            backends.insert(0, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
+        else:
+            backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     if rocm_aiter_ops.is_rdna_aiter_enabled():
         if on_rdna4():
             backends.insert(0, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
@@ -732,14 +739,17 @@ class RocmPlatform(Platform):
         valid_backends_priorities = []
         invalid_reasons = {}
 
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        model_config = getattr(vllm_config, "model_config", None)
         backend_priorities = _get_backend_priorities(
             attn_selector_config.use_mla,
             attn_selector_config.use_sparse,
             attn_selector_config.use_kv_connector,
+            has_sliding_window=model_config is not None
+            and model_config.get_sliding_window() is not None,
         )
-        from vllm.config import get_current_vllm_config_or_none
-
-        vllm_config = get_current_vllm_config_or_none()
         is_encoder_decoder = (
             getattr(getattr(vllm_config, "model_config", None), "attn_type", None)
             == "encoder_decoder"
