@@ -10,11 +10,14 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
 class StructuredOutputsWorker:
-    def __init__(self, vocab_size: int, mask_stride: int):
+    def __init__(self, max_num_logits: int, vocab_size: int, mask_stride: int):
         # The kernel reads each bitmask word once, so it reads them over UVA.
-        # Start at one row: the pools grow to the largest batch actually seen.
-        self.logits_indices = UvaBufferPool(1, torch.int32)
-        self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
+        # Size the pools up front, like the other UVA buffers, so they are
+        # mapped before the KV cache is allocated.
+        self.logits_indices = UvaBufferPool(max_num_logits, torch.int32)
+        self.grammar_bitmask = UvaBufferPool(
+            (max_num_logits, cdiv(vocab_size, 32)), torch.int32
+        )
         self.mask_stride = mask_stride
 
     def apply_grammar_bitmask(
