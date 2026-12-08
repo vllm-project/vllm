@@ -402,11 +402,9 @@ class _RouteOutputHandoff:
         return expert_map
 
 
-class _MuseSparkRouteExpertsMixin(_RouteOutputHandoff):
+class _MuseSparkRouteExpertsMixin(_RouteOutputHandoff, mk.FusedMoEExpertsModular):
     """Quant config validation and route finalize shared by AITER experts."""
 
-    moe_config: FusedMoEConfig
-    quant_config: FusedMoEQuantConfig
     _MUSE_QUANT_CONFIG: (
         type[MuseSparkQuarkOCPMXMoEQuantConfig] | type[MuseSparkQuarkFp8MoEQuantConfig]
     )
@@ -416,7 +414,7 @@ class _MuseSparkRouteExpertsMixin(_RouteOutputHandoff):
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
     ) -> None:
-        super().__init__(moe_config, quant_config)  # type: ignore[call-arg]
+        super().__init__(moe_config, quant_config)
         if not isinstance(quant_config, self._MUSE_QUANT_CONFIG):
             raise TypeError(
                 f"{type(self).__name__} requires {self._MUSE_QUANT_CONFIG.__name__}."
@@ -690,9 +688,7 @@ def _use_w4a16_mxfp4_experts() -> bool:
     return get_cdna_version() == 3 and rocm_aiter_ops.is_enabled()
 
 
-class MuseSparkAiterW4A16Experts(
-    _MuseSparkRouteExpertsMixin, mk.FusedMoEExpertsModular
-):
+class MuseSparkAiterW4A16Experts(_MuseSparkRouteExpertsMixin):
     """gfx942 MXFP4 experts (AITER Triton W4A16), unweighted output per route."""
 
     _MUSE_QUANT_CONFIG = MuseSparkQuarkOCPMXMoEQuantConfig
