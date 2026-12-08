@@ -131,10 +131,9 @@ from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
 
-from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
+from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm_quant
 from .ops.fused_allreduce_norm_quant import fused_allreduce_gemma_rms_norm_quant
 from .ops.fused_norm_quant import (
-    FP8_DTYPE,
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
@@ -161,29 +160,6 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     ):
         return key
     return None
-
-
-def _fused_gdn_gated_rms_norm_quant(
-    *,
-    x: torch.Tensor,
-    out: torch.Tensor,
-    out_proj: LinearBase,
-    **kwargs,
-) -> torch.Tensor | QuantizedActivation:
-    """GDN gated norm, quantized for out_proj when it takes static FP8."""
-    if get_input_quant_key(out_proj) != kFp8StaticTensorSym:
-        fused_gdn_gated_rms_norm(x=x, out=out, **kwargs)
-        return out
-    scale = out_proj.input_scale
-    q = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
-    fused_gdn_gated_rms_norm(x=x, out=q, scale=scale, **kwargs)
-    return QuantizedActivation(
-        data=q,
-        scale=scale,
-        orig_dtype=x.dtype,
-        orig_shape=x.shape,
-        quant_key=kFp8StaticTensorSym,
-    )
 
 
 class Qwen3_5RMSNorm(nn.Module):
@@ -334,7 +310,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 overlap_ba_proj=True,
                 # Recover the inductor gated-norm fusion (z read strided
                 # from packed qkvz), with out_proj's input quant fused in.
-                fused_gdn_gated_rms_norm=_fused_gdn_gated_rms_norm_quant,
+                fused_gdn_gated_rms_norm=fused_gdn_gated_rms_norm_quant,
             )
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
