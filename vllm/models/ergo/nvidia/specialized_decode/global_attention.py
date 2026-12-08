@@ -334,16 +334,9 @@ def p_ex2_hilo(s0, s1, l0, l1, k16: Uint32, *, loc=None, ip=None) -> tuple:
 
 
 class ErgoAttnTcKernel:
-    def __init__(
-        self,
-        ncl: int,
-        page: int,
-        early_trigger: bool,
-        trigger_end: bool = False,
-    ) -> None:
+    def __init__(self, ncl: int, page: int) -> None:
         assert page % TILE == 0
-        self.ncl, self.page, self.early = ncl, page, early_trigger
-        self.end = trigger_end  # trigger dependents only after the output is written
+        self.ncl, self.page = ncl, page
 
     @cute.jit
     def __call__(
@@ -441,8 +434,6 @@ class ErgoAttnTcKernel:
                 )
         cute.arch.barrier()
         cute.arch.cluster_arrive_relaxed()
-        if const_expr(self.early):
-            cute.arch.griddepcontrol_launch_dependents()
 
         seq_len = load_global_nc_s32_or(seq_len_ptr, Int32(1), Int32(0))
         ntiles = (seq_len + TILE - 1) // TILE
@@ -504,8 +495,7 @@ class ErgoAttnTcKernel:
             tcgen05.fence_after_thread_sync()
             self.softmax(smem, s_taddr[0], warp, lane, count, t_begin, new_from, bars)
 
-        if const_expr(not self.early and not self.end):
-            cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.griddepcontrol_launch_dependents()
         cute.arch.fence_view_async_shared()
         tcgen05.fence_before_thread_sync()
         cute.arch.barrier()
@@ -590,8 +580,6 @@ class ErgoAttnTcKernel:
                 store_global_u32x4_words(dst, packed)
             if tid == Int32(0):
                 atomic_exch_zero_u32_address(counter)
-        if const_expr(self.end):
-            cute.arch.griddepcontrol_launch_dependents()
         cute.arch.cluster_wait()  # no CTA exits while a peer's copy reads it
 
     # --- roles ----------------------------------------------------------------
@@ -986,15 +974,10 @@ class ErgoAttnTcKernel:
 
 
 @cache
-def compile_ergo_attn(
-    ncl: int,
-    page: int,
-    early_trigger: bool = False,
-    trigger_end: bool = False,
-):
+def compile_ergo_attn(ncl: int, page: int):
     address = Int64(0)
     return cute.compile(
-        ErgoAttnTcKernel(ncl, page, early_trigger, trigger_end),
+        ErgoAttnTcKernel(ncl, page),
         address,
         address,
         Int32(1),
@@ -1012,39 +995,6 @@ def compile_ergo_attn(
 
 def workspace_bytes(ncl: int) -> int:
     return 64 + HEADS * ncl * QT * SLOT_BYTES
-
-
-def ergo_attn(
-    q: torch.Tensor,
-    kv_cache: torch.Tensor,
-    block_table: torch.Tensor,
-    seq_lens: torch.Tensor,
-    out: torch.Tensor,
-    workspace: torch.Tensor,
-    scale: float,
-    k_scale: float,
-    v_scale: float,
-    ncl: int,
-    early_trigger: bool = False,
-    trigger_end: bool = False,
-) -> torch.Tensor:
-    assert kv_cache.shape[1] == 1 and kv_cache.shape[3] == 2 * D
-    page = kv_cache.shape[2]
-    assert kv_cache.stride(0) == page * 2 * D, "pages must be dense (HKV = 1)"
-    kernel = compile_ergo_attn(ncl, page, early_trigger, trigger_end)
-    kernel(
-        q.data_ptr(),
-        kv_cache.data_ptr(),
-        kv_cache.shape[0] * page,
-        block_table.data_ptr(),
-        seq_lens.data_ptr(),
-        out.data_ptr(),
-        workspace.data_ptr(),
-        scale * k_scale * LOG2E,
-        v_scale,
-        torch.cuda.current_stream().cuda_stream,
-    )
-    return out
 
 
 def default_ncl(num_sms: int) -> int:
@@ -1075,7 +1025,7 @@ def unsupported(kv_cache: torch.Tensor, query_rows: int) -> str | None:
 
 
 def prepare(ncl: int, page: int) -> None:
-    compile_ergo_attn(ncl, page, False, False)
+    compile_ergo_attn(ncl, page)
 
 
 def ergo_global_attn(
@@ -1090,17 +1040,19 @@ def ergo_global_attn(
     v_scale: float,
     ncl: int,
 ) -> torch.Tensor:
-    return ergo_attn(
-        q,
-        kv_cache,
-        block_table,
-        seq_lens,
-        out,
-        workspace,
-        scale,
-        k_scale,
+    assert kv_cache.shape[1] == 1 and kv_cache.shape[3] == 2 * D
+    page = kv_cache.shape[2]
+    assert kv_cache.stride(0) == page * 2 * D, "pages must be dense (HKV = 1)"
+    compile_ergo_attn(ncl, page)(
+        q.data_ptr(),
+        kv_cache.data_ptr(),
+        kv_cache.shape[0] * page,
+        block_table.data_ptr(),
+        seq_lens.data_ptr(),
+        out.data_ptr(),
+        workspace.data_ptr(),
+        scale * k_scale * LOG2E,
         v_scale,
-        ncl,
-        early_trigger=False,
-        trigger_end=False,
+        torch.cuda.current_stream().cuda_stream,
     )
+    return out
