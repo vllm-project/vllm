@@ -159,230 +159,173 @@ def test_qkv_front(m, kind, use_rope):
     assert torch.equal(cache, cache_ref)
 
 
-def _fp32_decode_attn_ref(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    seq_len: int,
-    scale: float,
-    window: int | None = None,
-) -> torch.Tensor:
-    """Exact FP32 reference for verify-decode attention (1 req, 8 Q, 1 KV head)."""
+def _fp32_decode_attn_ref(q, k, v, seq_len, scale, window=None):
+    """FP32 verify-decode attention: m query tokens (the last m positions),
+    8 query heads over one KV head, head_dim 128."""
     m = q.shape[0]
-    qf = q.view(m, 8, 128).float()
-    kf = k[:seq_len].float()
-    vf = v[:seq_len].float()
-    scores = torch.einsum("mhd,sd->mhs", qf, kf) * scale
+    scores = torch.einsum("mhd,sd->mhs", q.view(m, 8, 128).float(), k[:seq_len].float())
     pos = torch.arange(seq_len, device=q.device)[None, :]
     lim = torch.arange(seq_len - m, seq_len, device=q.device)[:, None]
     mask = pos <= lim
     if window is not None:
-        mask = mask & (pos >= lim - window + 1)
-    scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
-    probs = torch.softmax(scores, dim=-1)
-    return torch.einsum("mhs,sd->mhd", probs, vf).reshape(m, 1024).bfloat16()
+        mask &= pos >= lim - window + 1
+    scores = (scores * scale).masked_fill(~mask[:, None, :], float("-inf"))
+    out = torch.einsum("mhs,sd->mhd", scores.softmax(-1), v[:seq_len].float())
+    return out.reshape(m, 1024)
+
+
+def _assert_close(out, ref):
+    assert not out.isnan().any()
+    rel = (out.float() - ref).norm() / ref.norm()
+    assert rel.item() < 5e-3, f"rel_err={rel.item():.5f}"
+
+
+def _assert_graph_replays(run, out):
+    """`run()` captured in a CUDA graph rewrites `out` with the same bits."""
+    expected = out.clone()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        run()
+    out.fill_(float("nan"))
+    g.replay()
+    assert torch.equal(out, expected)
+
+
+def _run_swa(q, kv, bt, seq_len, m):
+    from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
+
+    m_pad = swa.padded_tokens(m)
+    q_pad = torch.zeros(m_pad, 1024, dtype=torch.bfloat16, device=q.device)
+    q_pad[:m] = q
+    out_pad = torch.full_like(q_pad, float("nan"))
+    sl = torch.tensor([seq_len], dtype=torch.int32, device=q.device)
+    swa.prepare(512, kv.shape[2], m)
+
+    def run():
+        return swa.ergo_swa(q_pad, kv, bt, sl, out_pad, 128.0**-0.5, 512, m)
+
+    return run, out_pad[:m]
 
 
 @pytest.mark.parametrize("m", [1, 8, 9, 16])
 @pytest.mark.parametrize("page", [16, 64])
 @pytest.mark.parametrize("seq_len", [16, 519, 520, 521, 1024])
 def test_swa_attention(m, page, seq_len):
-    """Ergo SWA kernel vs FP32 reference across M, page sizes, and window edges."""
-    from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
-
+    """SWA kernel vs FP32 across M, page sizes and the window edges."""
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(m * 1000 + page * 10 + seq_len)
-    m_pad = swa.padded_tokens(m)
     pages = (seq_len + page - 1) // page + 1
-    q_pad = torch.zeros(m_pad, 1024, dtype=torch.bfloat16, device=dev)
-    q_pad[:m] = (
-        torch.randn(m, 1024, dtype=torch.bfloat16, device=dev, generator=gen) * 0.25
-    )
-    kv = (
-        torch.randn(
-            pages, 1, page, 256, dtype=torch.bfloat16, device=dev, generator=gen
-        )
-        * 0.25
-    )
+    q = torch.randn(m, 1024, device=dev, generator=gen).bfloat16() * 0.25
+    kv = torch.randn(pages, 1, page, 256, device=dev, generator=gen).bfloat16() * 0.25
     perm = torch.randperm(pages, dtype=torch.int32, device=dev, generator=gen)
-    bt = perm.unsqueeze(0).contiguous()
-    sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
-    scale = 128.0**-0.5
-
-    out_pad = torch.full((m_pad, 1024), float("nan"), dtype=torch.bfloat16, device=dev)
-    swa.prepare(512, page, m)
-    out = swa.ergo_swa(q_pad, kv, bt, sl, out_pad, scale, window=512, query_rows=m)
-
-    flat_k = kv[perm, 0, :, :128].reshape(-1, 128)
-    flat_v = kv[perm, 0, :, 128:].reshape(-1, 128)
-    ref = _fp32_decode_attn_ref(q_pad[:m], flat_k, flat_v, seq_len, scale, window=512)
-    rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
-    assert rel.item() < 5e-3, f"SWA rel_err={rel.item():.5f}"
-
-    out_ref = out.clone()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        swa.ergo_swa(q_pad, kv, bt, sl, out_pad, scale, window=512, query_rows=m)
-    out_pad.fill_(float("nan"))
-    g.replay()
-    assert torch.equal(out_pad[:m], out_ref)
+    run, out = _run_swa(q, kv, perm[None].contiguous(), seq_len, m)
+    run()
+    k, v = kv[perm, 0].reshape(-1, 256).split(128, dim=-1)
+    _assert_close(out, _fp32_decode_attn_ref(q, k, v, seq_len, 128.0**-0.5, 512))
+    _assert_graph_replays(run, out)
 
 
-@pytest.mark.parametrize("page", [128])
-@pytest.mark.parametrize("seq_len", [9, 129, 8192])
+def test_swa_tail_v_nan_and_inactive_ranks():
+    """NaN in unwritten V slots past seq_len and in unused pages stays out."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(777)
+    m, page, seq_len = 9, 64, 9
+    q = torch.randn(m, 1024, device=dev, generator=gen).bfloat16() * 0.25
+    kv = torch.full((2, 1, page, 256), float("nan"), dtype=torch.bfloat16, device=dev)
+    kv[0, 0, :seq_len] = (
+        torch.randn(seq_len, 256, device=dev, generator=gen).bfloat16() * 0.25
+    )
+    bt = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
+    run, out = _run_swa(q, kv, bt, seq_len, m)
+    run()
+    k, v = kv[0, 0].split(128, dim=-1)
+    _assert_close(out, _fp32_decode_attn_ref(q, k, v, seq_len, 128.0**-0.5, 512))
+
+
+def _run_global(q, kv_fp8, bt, seq_len, ncl, scales=(128.0**-0.5, 1.0, 1.0)):
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    ws = torch.zeros(ga.workspace_bytes(ncl), dtype=torch.uint8, device=q.device)
+    out = torch.full_like(q, float("nan"))
+    sl = torch.tensor([seq_len], dtype=torch.int32, device=q.device)
+    ga.prepare(ncl, kv_fp8.shape[2])
+
+    def run():
+        return ga.ergo_global_attn(q, kv_fp8, bt, sl, out, ws, *scales, ncl=ncl)
+
+    return run, out
+
+
+def _fp8_cache(pages, page, gen):
+    kv = torch.randn(pages, 1, page, 256, device="cuda", generator=gen) * 0.3
+    return kv.clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+
+
+@pytest.mark.parametrize("page", [128, 256])
+@pytest.mark.parametrize("seq_len", [9, 129, 8192, 100_000, 219_000])
 def test_global_attention(page, seq_len):
-    """Ergo FP8 global tcgen05 attention vs FP32 reference, scales, and graph replay."""
+    """FP8 global kernel vs FP32 with non-unit scales: one tile up to every
+    CTA of every cluster busy; reruns and graph replays are bitwise equal."""
     from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(page * 10000 + seq_len)
     ncl = ga.default_ncl(current_platform.num_compute_units())
     pages = (seq_len + page - 1) // page + 1
-    q = torch.randn(9, 1024, dtype=torch.bfloat16, device=dev, generator=gen) * 0.25
-    kv_bf16 = (
-        torch.randn(
-            pages, 1, page, 256, dtype=torch.bfloat16, device=dev, generator=gen
-        )
-        * 0.3
-    ).clamp(-4.0, 4.0)
-    kv_fp8 = kv_bf16.to(torch.float8_e4m3fn)
+    q = torch.randn(9, 1024, device=dev, generator=gen).bfloat16() * 0.25
+    kv = _fp8_cache(pages, page, gen)
     perm = torch.randperm(pages, dtype=torch.int32, device=dev, generator=gen)
-    sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
     scale, k_scale, v_scale = 128.0**-0.5 * 1.1, 0.75, 1.25
-
-    ws = torch.zeros(ga.workspace_bytes(ncl), dtype=torch.uint8, device=dev)
-    out = torch.full((9, 1024), float("nan"), dtype=torch.bfloat16, device=dev)
-    ga.prepare(ncl, page)
-    ga.ergo_global_attn(q, kv_fp8, perm, sl, out, ws, scale, k_scale, v_scale, ncl=ncl)
-
-    flat_k = kv_fp8[perm, 0, :, :128].reshape(-1, 128).float() * k_scale
-    flat_v = kv_fp8[perm, 0, :, 128:].reshape(-1, 128).float() * v_scale
-    ref = _fp32_decode_attn_ref(q, flat_k, flat_v, seq_len, scale, window=None)
-    rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
-    assert rel.item() < 5e-3, f"Global rel_err={rel.item():.5f}"
-
-    out2 = torch.full_like(out, float("nan"))
-    ga.ergo_global_attn(q, kv_fp8, perm, sl, out2, ws, scale, k_scale, v_scale, ncl=ncl)
-    assert torch.equal(out, out2)
-
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        ga.ergo_global_attn(
-            q, kv_fp8, perm, sl, out2, ws, scale, k_scale, v_scale, ncl=ncl
-        )
-    out2.fill_(float("nan"))
-    g.replay()
-    assert torch.equal(out, out2)
-
-
-def test_swa_tail_v_nan_and_inactive_ranks():
-    """SWA ignores NaNs in unused tail V slots and never reads inactive DSMEM ranks."""
-    from vllm.models.ergo.nvidia.specialized_decode import swa_attention as swa
-
-    dev = torch.device("cuda")
-    gen = torch.Generator(device=dev).manual_seed(777)
-    m, page, seq_len = 9, 64, 9
-    m_pad = swa.padded_tokens(m)
-    q_pad = torch.zeros(m_pad, 1024, dtype=torch.bfloat16, device=dev)
-    q_pad[:m] = (
-        torch.randn(m, 1024, dtype=torch.bfloat16, device=dev, generator=gen) * 0.25
+    run, out = _run_global(
+        q, kv, perm[None].contiguous(), seq_len, ncl, (scale, k_scale, v_scale)
     )
-    kv = torch.full((2, 1, page, 256), float("nan"), dtype=torch.bfloat16, device=dev)
-    kv[0, 0, :seq_len] = (
-        torch.randn(seq_len, 256, dtype=torch.bfloat16, device=dev, generator=gen)
-        * 0.25
+    run()
+    k, v = kv[perm, 0].reshape(-1, 256).float().split(128, dim=-1)
+    _assert_close(
+        out, _fp32_decode_attn_ref(q, k * k_scale, v * v_scale, seq_len, scale)
     )
-    bt = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
-    sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
-    out_pad = torch.full((m_pad, 1024), float("nan"), dtype=torch.bfloat16, device=dev)
-    swa.prepare(512, page, m)
-    out = swa.ergo_swa(
-        q_pad, kv, bt, sl, out_pad, 128.0**-0.5, window=512, query_rows=m
-    )
-    assert not torch.isnan(out).any(), (
-        "NaN leaked from unused tail V or inactive DSMEM ranks!"
-    )
-    ref = _fp32_decode_attn_ref(
-        q_pad[:m],
-        kv[0, 0, :, :128],
-        kv[0, 0, :, 128:],
-        seq_len,
-        128.0**-0.5,
-        window=512,
-    )
-    rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
-    assert rel.item() < 5e-3
+    first = out.clone()
+    out.fill_(float("nan"))
+    run()
+    assert torch.equal(out, first)
+    _assert_graph_replays(run, out)
 
 
 @pytest.mark.parametrize("page", [128, 256])
 def test_global_attention_multitile_and_late_peak(page):
-    """Force >32 tiles/cluster (ncl=1, ring reuse + O rescale on late peak tile)."""
-    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
-
+    """One cluster (ncl = 1): 36 tiles over 8 CTAs reuse the TMA ring, and a
+    key aligned with q in the last tile forces an O rescale."""
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(9000 + page)
-    ncl, seq_len = (
-        1,
-        4608,
-    )  # 36 tiles across 8 CTAs -> 4-5 tiles/CTA (> ring reuse + O rescale)
+    seq_len = 4608
     pages = (seq_len + page - 1) // page + 1
-    q = torch.randn(9, 1024, dtype=torch.bfloat16, device=dev, generator=gen) * 0.5
-    kv_bf16 = (
-        torch.randn(
-            pages, 1, page, 256, dtype=torch.bfloat16, device=dev, generator=gen
-        )
-        * 0.3
-    ).clamp(-4.0, 4.0)
+    q = torch.randn(9, 1024, device=dev, generator=gen).bfloat16() * 0.5
+    kv = torch.randn(pages, 1, page, 256, device=dev, generator=gen) * 0.3
     perm = torch.randperm(pages, dtype=torch.int32, device=dev, generator=gen)
-    # Place a Q-aligned key on the physical page mapped to the last logical tile
-    # to deterministically exceed the online O-rescale threshold (>8 log2 units).
-    late_phys = int(perm[(seq_len - 1) // page].item())
+    # The last 16 keys of the last logical page point along q: a late peak
+    # beyond the rescale threshold (8 log2 units).
     q_dir = q[0, :128].float()
-    q_dir = (q_dir / (q_dir.norm() + 1e-6) * 32.0).clamp(-4.0, 4.0).to(torch.bfloat16)
-    kv_bf16[late_phys, 0, -16:, :128] = q_dir
-    kv_fp8 = kv_bf16.clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
-    sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
-    ws = torch.zeros(ga.workspace_bytes(ncl), dtype=torch.uint8, device=dev)
-    out = torch.full((9, 1024), float("nan"), dtype=torch.bfloat16, device=dev)
-    ga.prepare(ncl, page)
-    ga.ergo_global_attn(q, kv_fp8, perm, sl, out, ws, 128.0**-0.5, 1.0, 1.0, ncl=ncl)
-
-    flat_k = kv_fp8[perm, 0, :, :128].reshape(-1, 128).float()
-    flat_v = kv_fp8[perm, 0, :, 128:].reshape(-1, 128).float()
-    ref = _fp32_decode_attn_ref(q, flat_k, flat_v, seq_len, 128.0**-0.5, window=None)
-    rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
-    assert rel.item() < 5e-3, f"Multi-tile global rel_err={rel.item():.5f}"
+    kv[int(perm[(seq_len - 1) // page]), 0, -16:, :128] = q_dir / q_dir.norm() * 32.0
+    kv = kv.clamp(-4.0, 4.0).to(torch.float8_e4m3fn)
+    run, out = _run_global(q, kv, perm[None].contiguous(), seq_len, ncl=1)
+    run()
+    k, v = kv[perm, 0].reshape(-1, 256).float().split(128, dim=-1)
+    _assert_close(out, _fp32_decode_attn_ref(q, k, v, seq_len, 128.0**-0.5))
 
 
 def test_global_attention_tail_v_nan():
-    """Global FP8 attention ignores NaNs in unused tail V slots beyond seq_len."""
-    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
-
+    """NaN (0x7F) in unwritten FP8 slots past seq_len stays out."""
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(4242)
-    ncl, page, seq_len = 2, 128, 129
-    q = torch.randn(9, 1024, dtype=torch.bfloat16, device=dev, generator=gen) * 0.25
-    kv_u8 = torch.full((2, 1, page, 256), 0x7F, dtype=torch.uint8, device=dev)
-    kv_fp8 = kv_u8.view(torch.float8_e4m3fn)
-    valid = (
-        (
-            torch.randn(seq_len, 256, dtype=torch.bfloat16, device=dev, generator=gen)
-            * 0.3
-        )
-        .clamp(-4.0, 4.0)
-        .to(torch.float8_e4m3fn)
-    )
-    kv_fp8[0, 0, :128] = valid[:128]
-    kv_fp8[1, 0, :1] = valid[128:129]
-    bt = torch.tensor([0, 1], dtype=torch.int32, device=dev)
-    sl = torch.tensor([seq_len], dtype=torch.int32, device=dev)
-    ws = torch.zeros(ga.workspace_bytes(ncl), dtype=torch.uint8, device=dev)
-    out = torch.full((9, 1024), float("nan"), dtype=torch.bfloat16, device=dev)
-    ga.prepare(ncl, page)
-    ga.ergo_global_attn(q, kv_fp8, bt, sl, out, ws, 128.0**-0.5, 1.0, 1.0, ncl=ncl)
-    assert not torch.isnan(out).any(), "NaN leaked from unused tail FP8 V slots!"
-    ref = _fp32_decode_attn_ref(
-        q, valid[:, :128].float(), valid[:, 128:].float(), seq_len, 128.0**-0.5
-    )
-    rel = (out.float() - ref.float()).norm() / (ref.float().norm() + 1e-6)
-    assert rel.item() < 5e-3, f"Tail-V NaN rel_err={rel.item():.5f}"
+    page, seq_len = 128, 129
+    q = torch.randn(9, 1024, device=dev, generator=gen).bfloat16() * 0.25
+    kv = torch.full((2, 1, page, 256), 0x7F, dtype=torch.uint8, device=dev)
+    kv = kv.view(torch.float8_e4m3fn)
+    valid = _fp8_cache(1, seq_len, gen)[0, 0]
+    kv[0, 0] = valid[:page]
+    kv[1, 0, :1] = valid[page:]
+    bt = torch.tensor([[0, 1]], dtype=torch.int32, device=dev)
+    run, out = _run_global(q, kv, bt, seq_len, ncl=2)
+    run()
+    k, v = valid.float().split(128, dim=-1)
+    _assert_close(out, _fp32_decode_attn_ref(q, k, v, seq_len, 128.0**-0.5))
