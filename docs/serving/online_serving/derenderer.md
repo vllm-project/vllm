@@ -87,9 +87,11 @@ Both return `{"chunk": ..., "stream_state": ...}`. `chunk` is a `ChatCompletionS
 Oversized payloads are rejected with a `400` before any `tokenizer.decode()` or parser runs.
 For streaming derender, prompt, output, and replay token ID lists are limited by
 `max_model_len`. A chunk can carry at most one logprob entry per output token.
-Each entry can contain up to `max_logprobs` candidates plus the sampled token,
-capped at the model vocabulary size. Setting `--max-logprobs -1` permits the full
-vocabulary.
+Each entry can contain the sampled token plus up to `max_logprobs` candidates,
+capped at the model vocabulary size. For requests specifying `logprob_token_ids`,
+send the original request with the chunk so that the requested ID count (up to
+256) sets the candidate limit. Setting `--max-logprobs -1` permits the full
+vocabulary for top-k logprobs.
 
 ## Parser configuration
 

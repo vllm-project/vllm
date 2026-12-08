@@ -2552,6 +2552,52 @@ async def test_streaming_derender_resource_bounds(client, tokenizer, endpoint, f
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "server",
+    [["--max-model-len", "8", "--max-logprobs", "2"]],
+    indirect=True,
+    scope="module",
+)
+@pytest.mark.parametrize(
+    ("endpoint", "request_field", "request_data"),
+    [
+        ("chat/completions", "chat_request", {"messages": [], "logprobs": True}),
+        ("completions", "completion_request", {"prompt": "Hi", "logprobs": 1}),
+    ],
+)
+async def test_streaming_derender_exact_logprob_token_ids(
+    client, tokenizer, endpoint, request_field, request_data
+):
+    token_id = tokenizer.convert_tokens_to_ids("▁true")
+    requested_ids = [token_id + 1, token_id + 2, token_id + 3]
+    candidate_ids = [token_id, *requested_ids]
+    logprobs = _generate_logprobs([token_id])
+    logprobs["content"][0]["top_logprobs"] = [
+        {"token_id": candidate_id, "logprob": -0.5} for candidate_id in candidate_ids
+    ]
+    chunk = _make_stream_chunk([token_id], logprobs=logprobs).model_dump(mode="json")
+    response = await client.post(
+        f"/v1/{endpoint}/derender",
+        json={
+            "stream": True,
+            "generate_chunk": chunk,
+            request_field: {
+                **request_data,
+                "logprob_token_ids": requested_ids,
+                "return_tokens_as_token_ids": True,
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    output = response.json()["chunk"]["choices"][0]["logprobs"]
+    if endpoint == "chat/completions":
+        candidates = [entry["token"] for entry in output["content"][0]["top_logprobs"]]
+    else:
+        candidates = list(output["top_logprobs"][0])
+    assert candidates == [f"token_id:{tid}" for tid in candidate_ids]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
     [["--max-logprobs", "-1", "--hf-overrides", '{"vocab_size": 4}']],
     indirect=True,
     scope="module",

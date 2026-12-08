@@ -21,6 +21,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.renderers.online_derenderer import OnlineDerenderer, resolve_prompt_tokens
+from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 
 from ..token_in_token_out.mm_features import extract_mm_features
 from ..token_in_token_out.protocol import (
@@ -127,7 +128,9 @@ class ServingDerender(BaseServing):
         return None
 
     def _validate_stream_chunk_bounds(
-        self, chunk: GenerateTokensStreamResponse
+        self,
+        chunk: GenerateTokensStreamResponse,
+        logprob_token_ids: list[int] | None = None,
     ) -> ErrorResponse | None:
         if error := self._validate_prompt_token_ids([chunk.prompt_token_ids]):
             return error
@@ -159,9 +162,11 @@ class ServingDerender(BaseServing):
             )
 
         max_logprobs = self.model_config.max_logprobs
+        if logprob_token_ids:
+            max_logprobs = min(len(logprob_token_ids), MAX_LOGPROB_TOKEN_IDS)
         max_candidates = self.model_config.get_vocab_size()
         if max_logprobs >= 0:
-            # The generate response can include the sampled token outside the top k.
+            # The sampled token can be outside the top k or the requested IDs.
             max_candidates = min(max_candidates, max_logprobs + 1)
         if any(len(entry.top_logprobs) > max_candidates for entry in content):
             return self.create_error_response(
@@ -379,7 +384,10 @@ class ServingDerender(BaseServing):
                 "reasoning content as plain content."
             )
 
-        if error := self._validate_stream_chunk_bounds(request.generate_chunk):
+        if error := self._validate_stream_chunk_bounds(
+            request.generate_chunk,
+            request.chat_request.logprob_token_ids if request.chat_request else None,
+        ):
             return error
 
         prompt_ids = request.prompt_token_ids
@@ -459,7 +467,12 @@ class ServingDerender(BaseServing):
         if prompt_ids_error is not None:
             return prompt_ids_error
 
-        if error := self._validate_stream_chunk_bounds(request.generate_chunk):
+        if error := self._validate_stream_chunk_bounds(
+            request.generate_chunk,
+            request.completion_request.logprob_token_ids
+            if request.completion_request
+            else None,
+        ):
             return error
 
         if request.stream_state is not None:
