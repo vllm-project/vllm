@@ -620,12 +620,7 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The v11+ Mistral tool parser builds no tool grammar, so the
-            // schema excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
     }
 }

@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::format::Format;
 
 use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
     ReasoningParserContext, Result,
 };
+use crate::output_grammar::{self, OutputGrammarContext};
 
 /// Reasoning parser for Mistral models using `[THINK]`/`[/THINK]` delimiters.
 pub struct MistralReasoningParser {
@@ -30,6 +32,14 @@ impl MistralReasoningParser {
 impl ReasoningParser for MistralReasoningParser {
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
+    }
+
+    fn wrap_visible_format(
+        &self,
+        _ctx: &OutputGrammarContext<'_>,
+        visible: &Format,
+    ) -> output_grammar::Result<Option<Format>> {
+        Ok(Some(self.inner.wrap_visible_format(visible)))
     }
 
     /// `[THINK]` and `[/THINK]` are control tokens, which skipping special

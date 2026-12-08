@@ -33,7 +33,9 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::reasoning::ReasoningError;
-use crate::tool::{Tool, ToolCallDelta, ToolParserError, ToolParserEvent, ToolParserOutput};
+use crate::tool::{
+    Tool, ToolCallDelta, ToolCallIdFormat, ToolParserError, ToolParserEvent, ToolParserOutput,
+};
 use crate::utils::MarkerToken;
 
 /// Result alias for unified parser operations.
@@ -284,6 +286,12 @@ pub trait UnifiedParser: Send {
     /// Return the parser-provided ID for a tool call by index, if the model emitted one.
     fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
         None
+    }
+
+    /// Return the format callers should use when assigning an ID to a tool call
+    /// for which the model did not emit one.
+    fn tool_call_id_format(&self) -> ToolCallIdFormat {
+        ToolCallIdFormat::OpenAi
     }
 
     /// Feed one decoded text delta into the parser, appending committed output into `output`.

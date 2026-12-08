@@ -70,6 +70,16 @@ pub struct Tool {
     pub defer_loading: Option<bool>,
 }
 
+/// Format for caller-assigned tool-call IDs when the model does not emit one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolCallIdFormat {
+    /// OpenAI-style `call_<24 hex chars>`.
+    #[default]
+    OpenAi,
+    /// Mistral's 9-character ASCII alphanumeric ID (`[A-Za-z0-9]{9}`).
+    Alphanumeric9,
+}
+
 /// One tool-call update emitted while parsing assistant text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallDelta {
@@ -284,6 +294,12 @@ pub trait ToolParser: Send {
     /// emitted one.
     fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
         None
+    }
+
+    /// Return the format callers should use when assigning an ID to a tool call
+    /// for which the model did not emit one.
+    fn tool_call_id_format(&self) -> ToolCallIdFormat {
+        ToolCallIdFormat::OpenAi
     }
 
     /// Feed one decoded text delta into the parser, appending committed output

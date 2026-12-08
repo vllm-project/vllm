@@ -252,6 +252,11 @@ Supported models:
 * `mistralai/Mistral-7B-Instruct-v0.3` (confirmed)
 * Additional Mistral function-calling models are compatible as well.
 
+The Rust frontend's `mistral` parser supports both pre-v11 `[TOOL_CALLS]` JSON
+and v11+ `[TOOL_CALLS]name[ARGS]{...}` tool calls, generates 9-character
+alphanumeric tool-call IDs compatible with Mistral chat templates, and builds
+XGrammar output grammars for `tool_choice` and structured outputs.
+
 Known issues:
 
 1. Mistral 7B struggles to generate parallel tool calls correctly.

@@ -18,6 +18,7 @@ memchr.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 ndarray.workspace = true
+rand.workspace = true
 reqwest-0-13.workspace = true
 serde.workspace = true
 serde-json-fmt.workspace = true

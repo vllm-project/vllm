@@ -5,12 +5,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::Stream;
+use rand::distr::{Alphanumeric, SampleString as _};
 use trait_set::trait_set;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
+use vllm_parser::tool::ToolCallIdFormat;
 use vllm_text::output::{DecodedLogprobs, DecodedPromptLogprobs, DecodedTextEvent};
 
 use crate::FinishReason;
@@ -123,8 +125,12 @@ trait_set! {
     pub(crate) trait ChatEventStream = Stream<Item = Result<ChatEvent>> + Send + 'static;
 }
 
-/// Generate the northbound tool-call ID using the OpenAI-style `call_<id>`
-/// format.
-pub(crate) fn generate_tool_call_id() -> String {
-    format!("call_{}", &Uuid::new_v4().simple().to_string()[..24])
+/// Generate a northbound tool-call ID in the parser's expected format.
+pub(crate) fn generate_tool_call_id(format: ToolCallIdFormat) -> String {
+    match format {
+        ToolCallIdFormat::OpenAi => {
+            format!("call_{}", &Uuid::new_v4().simple().to_string()[..24])
+        }
+        ToolCallIdFormat::Alphanumeric9 => Alphanumeric.sample_string(&mut rand::rng(), 9),
+    }
 }

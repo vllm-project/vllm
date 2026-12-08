@@ -160,11 +160,10 @@ impl UnifiedParserState {
                 None => true,
             };
             if is_new_tool {
-                let id = self
-                    .parser
-                    .tool_call_id(item.tool_index)
-                    .map(str::to_string)
-                    .unwrap_or_else(generate_tool_call_id);
+                let id =
+                    self.parser.tool_call_id(item.tool_index).map(str::to_string).unwrap_or_else(
+                        || generate_tool_call_id(self.parser.tool_call_id_format()),
+                    );
                 self.open_call_index = Some(item.tool_index);
                 events.push(AssistantEvent::ToolCallStart { id, name });
             }
