@@ -248,6 +248,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         let prompt_info = convert::to_prompt_info(
             &collected.prompt_token_ids,
             collected.prompt_logprobs.as_ref(),
+            collected.usage.prompt_cache_usage,
             &response_opts,
         );
 
@@ -335,12 +336,14 @@ async fn generate_stream_responses(
             Err(error) => Err(log_text_error(&request_span, started_at, "stream", error)),
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
                 ..
             }) => {
                 let prompt_info = convert::to_prompt_info(
                     &prompt_token_ids,
                     prompt_logprobs.as_ref(),
+                    prompt_cache_usage,
                     &response_opts,
                 );
                 Ok(pb::GenerateResponse {
@@ -391,17 +394,16 @@ pub(super) fn text_error_to_status(error: vllm_text::Error) -> Status {
 }
 
 /// Like [`text_error_to_status`], for the chat pipeline, which wraps the text
-/// errors. A media URL that cannot be fetched is the client's, as over HTTP.
+/// errors.
 pub(super) fn chat_error_to_status(error: vllm_chat::Error) -> Status {
-    if error.is_unfetchable_media() {
-        return Status::invalid_argument(error.to_report_string());
-    }
     kind_to_status(error.kind(), error.to_report_string())
 }
 
 fn kind_to_status(kind: vllm_text::ErrorKind, message: String) -> Status {
     match kind {
-        vllm_text::ErrorKind::InvalidRequest { .. } => Status::invalid_argument(message),
+        vllm_text::ErrorKind::InvalidRequest { .. } | vllm_text::ErrorKind::Unprocessable => {
+            Status::invalid_argument(message)
+        }
         vllm_text::ErrorKind::Unavailable => Status::unavailable(message),
         vllm_text::ErrorKind::Internal => Status::internal(message),
     }
