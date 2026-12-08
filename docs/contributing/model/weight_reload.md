@@ -1,8 +1,9 @@
 # Reload-Safe Weights
 
 RL frameworks update a running model's weights many times without restarting
-vLLM. By default (`VLLM_RELOAD_MODE=auto`) every engine reloads
-[directly](../../training/weight_updates/direct_reload.md):
+vLLM. By default (`VLLM_RELOAD_MODE=auto`) these updates
+[reload directly](../../training/weight_updates/direct_reload.md), unless the
+configuration is refused:
 
 1. **Cold start** loads the checkpoint and records each tensor's checkpoint
    layout. Then it runs post-load processing: each quant method's
@@ -20,8 +21,9 @@ reach, **at the cold-start addresses**. The rules below make that hold. Code
 that breaks one usually fails silently: the model serves stale or garbage
 weights after an update. [Test it](#how-to-test).
 
-The helpers live in `vllm.model_executor.utils` (`replace_parameter`,
-`retire_parameter`, `move_parameter`, `refill_derived`, `get_live_param`,
+The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
+`replace_parameter`, `register_or_replace_parameter`, `retire_parameter`,
+`move_parameter`, `set_kernel_parameter`, `refill_derived`, `get_live_param`,
 `kernel_parameters`), `vllm.model_executor.model_loader.reload`
 (`start_reload`, `finish_reload`, `weight_update_active`, load plans) and
 `vllm.model_executor.model_loader.reload.direct` (`mark_loaded`).
@@ -32,21 +34,25 @@ The helpers live in `vllm.model_executor.utils` (`replace_parameter`,
   parameter's `weight_loader` if it has one, else `default_weight_loader`.
   Begin hands the loaders tensors at fixed addresses, so never rebind
   `param.data` or create or register parameters here. A hand-written
-  `param.copy_()` skips the sharding, padding and quantize-on-load logic the
-  parameter's loader holds.
-- **Only copy.** A loader copies checkpoint bytes into place. It does not
-  compute from the values (a scale from an `amax`), keep state across calls,
-  or pair tensors that arrive in different calls. Derive in post-load
-  processing instead.
+  `param.copy_()` skips the sharding, padding and quantize-on-load logic of
+  the parameter's loader; where you must copy yourself, use `copy_weight_`.
+- **Keep no state across calls.** Don't hold a tensor until its partner
+  arrives (a weight and its scale), and don't count what arrived so far. An
+  update may split them across calls.
+- **Prefer plain copies.** A loader that only copies can be replayed by a
+  load plan. One that reads or transforms values still works, but its tensors
+  are sent in full. Derive data-dependent values (a scale from an `amax`) in
+  post-load processing.
 - **Return the loaded parameter names.** Return a `set[str]` of the
   parameters you wrote. Finish raises if an update skipped one that cold
   start loaded. Returning `None` turns the check off.
 - **Accept partial calls.** An update may call `load_weights` once per chunk.
   Skip "every weight arrived" checks while `weight_update_active()` is true.
-- **Do no post-load work in `load_weights`.** Fusing, stacking, scaling or
-  caching weights goes in a module's `process_weights_after_loading()` hook.
-  Every load path runs those hooks after the weights land, children first,
-  and also after a dummy-weight start.
+- **Do no post-load work in `load_weights`.** Fusing, stacking or caching
+  weights goes in a module's `process_weights_after_loading()` hook. Every
+  load path, a dummy-weight start included, runs those hooks after the
+  weights land, children first. Submodules of a layer with a quant method are
+  skipped: its quant method processes them.
 
 ```python
 # Don't: bypasses the loader and moves the parameter
@@ -62,14 +68,15 @@ weight_loader(param, loaded_weight)
 These rules cover `process_weights_after_loading` on quant methods and on
 modules.
 
-- **Create checkpoint tensors in `create_weights` / `__init__`,** in their
-  checkpoint shape and dtype. Cold start records this layout before
+- **Create checkpoint tensors in `create_weights` / `__init__`,** in the
+  layout their weight loader writes. Cold start records this layout before
   post-load processing.
 - **Keep parameter objects.** Change a parameter with
-  `replace_parameter(layer, name, new)`. It keeps the object and its loader
-  attributes, and copies into its storage when the result fits. Don't assign
-  `layer.weight = Parameter(...)` or `register_parameter` under a checkpoint
-  name: begin raises. Keep buffers as buffers.
+  `replace_parameter(layer, name, new)` (not for tied or shared weights). It
+  keeps the object and its loader attributes, and copies into its storage
+  when the result fits. Don't assign `layer.weight = Parameter(...)` or
+  `register_parameter` under a checkpoint name: begin raises. Keep buffers as
+  buffers.
 - **Don't delete checkpoint parameters.** If post-load processing consumes a
   tensor (a folded scale, unused zero points), call
   `retire_parameter(layer, name)`. It stays loadable, and
@@ -80,16 +87,20 @@ modules.
 - **Refill derived tensors in place.** Store a tensor computed from weights
   (a fused copy, an fp32 mirror, a shuffled scale) with
   `refill_derived(obj, name, new)`. It copies into the held tensor when shape,
-  dtype and device match, so the address stays. Never store a `Parameter` in a
-  plain attribute; `refill_derived` it as `.detach()`.
+  dtype and device match, so the address stays. `new` must own its storage:
+  pass a copy, never a parameter or a view of one.
 - **Allocate once.** Workspaces, sort indices and constants that kernels hold
   must not be reallocated by a rerun. Keep them with `refill_derived`.
 - **Make post-load processing rerunnable.** Each run starts from the
-  checkpoint-layout bytes and must reach the cold-start result. Don't skip
-  work behind an "already processed" flag: finish resets only
-  `_already_called_process_weights_after_loading`, and only on layers with a
-  quant method. Don't read a local alias (`w = layer.weight.data`) after
-  `replace_parameter` on it.
+  checkpoint-layout bytes and must reach the cold-start result, layout
+  included. Don't skip work behind an "already processed" flag: finish resets
+  only `_already_called_process_weights_after_loading`, and only on layers
+  with a quant method. Don't read a local alias (`w = layer.weight.data`)
+  after `replace_parameter` on it.
+- **Read inputs by checkpoint name.** A rerun still sees the previous run's
+  `retired` flags and `move_parameter` aliases. Read checkpoint tensors with
+  plain `getattr(layer, ckpt_name)`, not `get_live_param`.
+  `set_kernel_parameter` makes a retired parameter live again.
 - **Flag padding.** Padding no checkpoint tensor writes must be zero on every
   update: set `param.fill_on_reload = True` at construction, and begin
   zero-fills it. `MergedColumnParallelLinear(padding_size=...)` and
@@ -98,64 +109,81 @@ modules.
   LoRA layers do) forwards post-load processing to the wrapped one.
 
 ```python
-# Don't: a new object, and a deleted checkpoint tensor
+# Don't: a new object, a deleted checkpoint tensor, a new tensor each run
 layer.weight = torch.nn.Parameter(shuffle(layer.weight), requires_grad=False)
 del layer.input_scale
-self.w_fp32 = self.weight.float()
+self.w_fp32 = self.norm.weight.float()
 
 # Do
 replace_parameter(layer, "weight", shuffle(layer.weight))
 retire_parameter(layer, "input_scale")
-refill_derived(self, "w_fp32", self.weight.float())
+refill_derived(self, "w_fp32", self.norm.weight.float().clone())
 ```
 
 ## Kernel Backends
 
-- **Keep kernel constants on the layer.** Post-load processing builds a new
-  fused MoE experts object on every run, so tensors it allocates would move.
-  List them in the experts class's `kept_constants`. The quant method then
-  calls `self.moe_kernel.fused_experts.keep_constants(layer)` after building
-  the kernel, which refills them in place.
+The layer rules above apply to tensors kernels derive, such as Marlin
+workspaces. In addition:
+
+- **Keep MoE kernel constants on the layer.** Post-load processing builds a
+  new fused MoE experts object on every run, so tensors it allocates would
+  move. Name them in the experts class's `kept_constants`. The quant method
+  calls `keep_constants(layer)` after building the kernel: the tensors then
+  live on the layer (as `_experts_<name>`) and are refilled in place.
 - **Keep layer-lifetime state on the layer,** not on an object post-load
   processing rebuilds.
-- **Read only live parameters.** Use `get_live_param` and
+- **At run time, read only live parameters.** Use `get_live_param` and
   `kernel_parameters`, which skip retired parameters.
+
+```python
+class MyExperts(FusedMoEExpertsModular):
+    kept_constants = ("gemm1_alpha",)  # attributes set in __init__
+
+# in the quant method's process_weights_after_loading
+self.moe_kernel.fused_experts.keep_constants(layer)
+```
 
 ## Weight Transfer Engines
 
+See also [Base Classes and Custom Engines](../../training/weight_updates/engines/base.md).
+
 - **Bracket each update** with `start_reload(model)` and
-  `finish_reload(model, model_config, device)`.
-- **Write through the model.** Call `model.load_weights`, or use a load plan
-  (`check_plannable`, `plan_loads`, `load_planned`). If you write a tensor in
-  place yourself, report it with `mark_loaded(model, name)`.
+  `finish_reload(model, model_config, device)`. There is no rollback: after a
+  failed update, only a new full update repairs the model.
+- **Write through the model.** Call `model.load_weights`, or use a load plan:
+  `check_plannable` before `start_reload`, `plan_loads` after it, then
+  `load_planned`. If you write a tensor in place yourself, report it with
+  `mark_loaded(model, name)`.
 - **Order your streams.** Writes on a side stream must wait on the caller's
   stream, which begin uses to zero-fill padding.
 - **Don't modify the tensors you are given.** They may be the trainer's
   buffers.
 - **Send every weight.** Each update covers every checkpoint parameter the
-  model owns. Finish raises otherwise.
+  model owns, with the exceptions listed in
+  [Direct Weight Reload](../../training/weight_updates/direct_reload.md#how-it-works).
+  Finish raises otherwise.
 
 ## Anti-Patterns We Have Fixed
 
 | Anti-pattern | Symptom | Fix | Examples |
 | - | - | - | - |
 | New tensor for a weight or derived tensor in post-load processing | Garbage after an update: graphs read the freed tensor | `replace_parameter`, `refill_derived` | [#40390], [#60389], [#71541] |
-| Kernel objects own their constants or workspaces | Stale constants or workspace | `kept_constants`, allocate once | [#64692], [#48438], [#59455] |
-| `Parameter(...)` re-created, deleted or renamed in post-load processing | Loader can't find the parameter, or loses its metadata | `replace_parameter`, `retire_parameter`, `move_parameter` | [#62405], [#62407], [#48025] |
+| Rerun reaches a different layout than cold start | Graphs read wrong rows | Keep the cold-start layout (padding) in place | [#71171] |
+| Kernel objects own their constants, workspaces or state | Stale constants or workspace | `kept_constants`, allocate once, keep state on the layer | [#64692], [#48438], [#59455] |
+| `Parameter(...)` re-created, deleted or renamed in post-load processing | Loader can't find the parameter, or loses its metadata | `replace_parameter`, `retire_parameter`, `move_parameter` | [#62405], [#62407] |
 | A buffer rebound as a `Parameter`, or a `Parameter` stored as an attribute | NaNs after sleep; `KeyError` on reload | Keep buffers as buffers; `refill_derived(..., t.detach())` | [#57163], [#65296] |
-| "Already processed" flags | Transform skipped on reload | Rerun from checkpoint bytes every time | [#60080], [#60064] |
-| Out-of-place conversion that changes the parameter's shape | Extra copies; rerun unstable | Convert in place, keep the checkpoint shape | [#54699], [#71171] |
+| "Already processed" flags | Transform skipped on reload | Drop the flag: transform in the loader, or rerun every time | [#60080], [#60064] |
+| Out-of-place conversion that changes the parameter's shape | Extra copies; rerun unstable | Convert in place, keep the checkpoint shape | [#54699] |
 | Derived state built in `load_weights` or `forward` | Built from partial chunks, or never after a dummy start | Module `process_weights_after_loading()` hook | [#64357], [#51368], [#61207] |
 | Loader bypasses `weight_loader` | Some shards never updated | Call `param.weight_loader` | [#57797], [#71540] |
-| Loader computes from values or keeps state across calls | Wrong or stale scales on split updates | Loader only copies; derive later | [#65254], [#66118] |
+| Loader keeps state across calls or derives from values | Wrong or stale scales on split updates | Copy each tensor on its own; derive later | [#65254], [#66118] |
 | Completeness checked in each `load_weights` call | Partial update rejected | `weight_update_active()`; finish checks once | [#69642], [#71546], [#65799] |
 | Padding left to allocation or loader fills | Stale padding bytes | `fill_on_reload`, `padding_size` | [#64352], [#67563], [#66784] |
-| Engine side streams not ordered after the caller | Padding fill erases loaded weights | `wait_stream(caller_stream)` | [#65487], [#62555] |
+| Engine side streams not ordered after the caller | Padding fill erases loaded weights | `wait_stream(caller_stream)` | [#65487] |
 | Engine mutates the incoming tensor | Trainer buffer zeroed | Copy instead of in-place ops | [#65353] |
 | Parameters sharing memory through `expand` (stride 0) | Reload write fails | Give each its own storage | [#49489] |
 
 [#40390]: https://github.com/vllm-project/vllm/pull/40390
-[#48025]: https://github.com/vllm-project/vllm/pull/48025
 [#48438]: https://github.com/vllm-project/vllm/pull/48438
 [#49489]: https://github.com/vllm-project/vllm/pull/49489
 [#51368]: https://github.com/vllm-project/vllm/pull/51368
@@ -169,7 +197,6 @@ refill_derived(self, "w_fp32", self.weight.float())
 [#61207]: https://github.com/vllm-project/vllm/pull/61207
 [#62405]: https://github.com/vllm-project/vllm/pull/62405
 [#62407]: https://github.com/vllm-project/vllm/pull/62407
-[#62555]: https://github.com/vllm-project/vllm/pull/62555
 [#64352]: https://github.com/vllm-project/vllm/pull/64352
 [#64357]: https://github.com/vllm-project/vllm/pull/64357
 [#64692]: https://github.com/vllm-project/vllm/pull/64692
@@ -189,20 +216,22 @@ refill_derived(self, "w_fp32", self.weight.float())
 
 ## How to Test
 
-- **Refit test.** Add a case to `REFIT_CASES` in
+- **Refit test (models).** Add a case to `REFIT_CASES` in
   [tests/model_executor/model_loader/test_reload_refit.py](../../../tests/model_executor/model_loader/test_reload_refit.py).
   It cold-starts on checkpoint A with CUDA graphs, reloads B and then A, and
   checks that every reachable tensor equals a fresh start, that no tensor
-  moved, and that outputs match.
-- **Unit tests without a model.**
-  [test_direct_reload.py](../../../tests/model_executor/model_loader/test_direct_reload.py)
-  covers each hazard on a toy model.
-  [test_keep_param_objects.py](../../../tests/quantization/test_keep_param_objects.py)
-  checks that quant methods keep their parameter objects and addresses.
+  moved, and that outputs match. Mark slow cases `marks=NIGHTLY`.
+- **Quant methods and kernels.** Add your method to `CASES` (and
+  `RELOAD_CASES` for a kernel backend) in
+  [test_keep_param_objects.py](../../../tests/quantization/test_keep_param_objects.py),
+  which checks that parameter objects and kernel tensor addresses are kept.
   [test_reload_moe_kernels.py](../../../tests/model_executor/model_loader/test_reload_moe_kernels.py)
-  checks that MoE kernel tensors stay put across a reload.
-- **Strict mode.** Run with `VLLM_RELOAD_MODE=direct`: a refused
-  configuration raises instead of falling back to layerwise reload.
+  serves an MoE model and checks that kernel tensors stay put across a reload.
+- **Toy model.**
+  [test_direct_reload.py](../../../tests/model_executor/model_loader/test_direct_reload.py)
+  covers each hazard on a small model, without a checkpoint.
+- **Strict mode.** `VLLM_RELOAD_MODE=direct` raises on a refused
+  configuration, so you know your setup is not silently reloading layerwise.
 - **On a server.** The [Weight Checker](../../training/weight_updates/weight_checker.md)
   confirms an update landed on every rank. To push a checkpoint without a
   trainer, see
