@@ -13,11 +13,13 @@ from typing import Any, Literal, get_args
 
 import vllm.envs as envs
 from vllm.config import config
+from vllm.config.mm_tensor_refs import MMTensorRefsConfig
 from vllm.engine.arg_utils import AsyncEngineArgs, optional_type
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicDisabledThinkingEffortOption,
 )
 from vllm.entrypoints.launchers.utils.constants import (
+    ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT,
     H11_MAX_HEADER_COUNT_DEFAULT,
     H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT,
 )
@@ -101,6 +103,11 @@ class BaseFrontendArgs:
     and `media_io_kwargs`). If False, the server rejects non-empty values
     because they can change multimodal preprocessing resource usage. Only
     enable this when API clients are trusted."""
+    enable_prompt_token_ids: bool = False
+    """Whether to honor `kv_transfer_params.prompt_token_ids` without a KV
+    transfer connector. Disabled by default, so aggregated servers render
+    `messages` instead. Only enable this for callers trusted to supply ids
+    matching the model tokenizer and rendered prompt."""
     default_chat_template_kwargs: dict[str, Any] | None = None
     """Default keyword arguments to pass to the chat template renderer.
     These will be merged with request-level chat_template_kwargs,
@@ -111,8 +118,8 @@ class BaseFrontendArgs:
     """JSON mapping that rewrites a request's reasoning effort to a value the
     chat template supports, for templates that silently fall back on efforts
     they do not recognize. Applies to the effort set through the Chat
-    Completions, Responses and Anthropic Messages APIs; efforts not listed
-    pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
+    Completions, Responses, Anthropic Messages and `/tokenize` APIs; efforts
+    not listed pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
     for a template that only knows low, high and max."""
     response_role: str = "assistant"
     """The role name to return if `request.add_generation_prompt=true`."""
@@ -303,6 +310,13 @@ class FrontendArgs(BaseFrontendArgs):
     """Host name."""
     port: int = 8000
     """Port number."""
+    mm_tensor_refs_config: MMTensorRefsConfig | None = None
+    """Enable `features.kwargs_refs` in `/inference/v1/generate`, which loads
+    processed multimodal tensors that clients upload to an S3-compatible store
+    or Azure Blob Storage. Requires `--enable-scale-out` or `--tokens-only`.
+    Off by default. Examples:
+    `'{"s3_allowed_uri_prefix": "s3://bucket/prefix"}'` or
+    `'{"azure_allowed_uri_prefix": "az://container/prefix"}'`."""
     grpc_port: int | None = None
     """Enable the Rust frontend's additional gRPC Inference and Control services
     on this port. Requires `VLLM_USE_RUST_FRONTEND=1 vllm serve`; HTTP remains on
@@ -394,6 +408,9 @@ class FrontendArgs(BaseFrontendArgs):
     When disabled, the setting is also propagated to the engine's
     `PoolerConfig`, so the engine-side scorer uses the reference MaxSim
     path instead of the fused Triton kernel."""
+    endpoint_plugin_stop_timeout: int = ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT
+    """Total seconds the API server waits for all endpoint plugin `stop` hooks
+    during shutdown. Must be positive."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -576,6 +593,13 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         raise TypeError("Error: --enable-auto-tool-choice requires --tool-call-parser")
     if args.enable_log_outputs and not args.enable_log_requests:
         raise TypeError("Error: --enable-log-outputs requires --enable-log-requests")
+    if getattr(args, "mm_tensor_refs_config", None) is not None and not (
+        getattr(args, "enable_scale_out", False) or getattr(args, "tokens_only", False)
+    ):
+        raise ValueError(
+            "Error: --mm-tensor-refs-config requires --enable-scale-out or "
+            "--tokens-only, which serve /inference/v1/generate"
+        )
 
     # SSE keep-alive interval must be zero (disabled) or a positive integer.
     if getattr(args, "sse_keep_alive_interval", 0) < 0:
@@ -583,6 +607,9 @@ def validate_parsed_serve_args(args: argparse.Namespace):
             "Error: --sse-keep-alive-interval must be a non-negative integer "
             "(0 disables keep-alive comments)."
         )
+
+    if getattr(args, "endpoint_plugin_stop_timeout", 1) <= 0:
+        raise ValueError("Error: --endpoint-plugin-stop-timeout must be positive.")
 
     if getattr(args, "enable_per_request_metrics", False) and getattr(
         args, "disable_log_stats", False
