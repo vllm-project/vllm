@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -121,6 +122,7 @@ class MambaHybridModelState(DefaultModelState):
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
+        self._ubatch_aligned_state_ready = False
         if self.prefix_caching:
             self._mamba_state_idx_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
@@ -243,6 +245,48 @@ class MambaHybridModelState(DefaultModelState):
                 num_reqs=num_reqs,
             )
 
+    @contextmanager
+    def prepare_ubatches(
+        self,
+        input_batch: InputBatch,
+        ubatch_slices: Any,
+        attn_groups: list[list[AttentionGroup]],
+    ) -> Iterator[None]:
+        if not self.prefix_caching:
+            yield
+            return
+        ctx = self._mamba_ctx
+        assert ctx is not None
+        num_reqs = input_batch.num_reqs
+        assert all(s.request_slice.stop <= num_reqs for s in ubatch_slices)
+        aligned_builders = [
+            (
+                group_idx,
+                group.get_metadata_builder(ubatch_idx),
+                ubatch_slice.request_slice,
+            )
+            for ubatch_idx, ubatch_slice in enumerate(ubatch_slices)
+            for group_idx, group_id in enumerate(ctx.mamba_group_ids)
+            for group in attn_groups[group_id]
+            if hasattr(
+                group.get_metadata_builder(ubatch_idx),
+                "mamba_aligned_state_indices",
+            )
+        ]
+        if aligned_builders:
+            all_group_indices = ctx.compute_aligned_state_indices(
+                input_batch.seq_lens, num_reqs
+            )
+            for group_idx, builder, req_slice in aligned_builders:
+                builder.mamba_aligned_state_indices = all_group_indices[
+                    group_idx, req_slice
+                ]
+        self._ubatch_aligned_state_ready = True
+        try:
+            yield
+        finally:
+            self._ubatch_aligned_state_ready = False
+
     def prepare_attn(
         self,
         input_batch: InputBatch,
@@ -255,7 +299,9 @@ class MambaHybridModelState(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
-        assert ubatch_idx == 0, "DBO is not supported"
+        if ubatch_idx:
+            assert self.vllm_config.parallel_config.dbo_schedule == "tp-ep-overlap"
+            assert not self._use_replayssm_trackers and self.recoverssm is None
         assert model_specific_attn_metadata is None
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
@@ -319,7 +365,7 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
-        if self.prefix_caching:
+        if self.prefix_caching and not self._ubatch_aligned_state_ready:
             ctx = self._mamba_ctx
             assert ctx is not None
             aligned_index_builders = []
@@ -367,6 +413,7 @@ class MambaHybridModelState(DefaultModelState):
             positions=input_batch.positions,
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
+            ubatch_idx=ubatch_idx,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
         if self._use_replayssm_trackers:

@@ -2400,7 +2400,9 @@ class VllmConfig:
             and self.parallel_config.dbo_schedule != "all-reduce-overlap"
         ):
             a2a_backend = self.parallel_config.all2all_backend
-            if current_platform.is_rocm():
+            if self.parallel_config.dbo_schedule == "tp-ep-overlap":
+                supported_backends = ["allgather_reducescatter"]
+            elif current_platform.is_rocm():
                 supported_backends = [
                     "deepep_low_latency",
                     "deepep_high_throughput",
@@ -3716,12 +3718,36 @@ class VllmConfig:
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")
         if model_config is not None and (
-            (model_config.is_multimodal_model and schedule != "all-reduce-overlap")
+            (
+                model_config.is_multimodal_model
+                and schedule not in ("all-reduce-overlap", "tp-ep-overlap")
+            )
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
-        if model_config is not None and model_config.is_hybrid:
+        if (
+            model_config is not None
+            and model_config.is_hybrid
+            and schedule != "tp-ep-overlap"
+        ):
             unsupported.append("dual batch overlap with hybrid models")
+        if schedule == "tp-ep-overlap":
+            if parallel_config.decode_context_parallel_size > 1:
+                unsupported.append("tp-ep-overlap DBO with decode context parallelism")
+            if parallel_config.enable_eplb:
+                unsupported.append("tp-ep-overlap DBO with EPLB")
+            engram_config = getattr(self, "engram_config", None)
+            if engram_config is not None and (
+                engram_config.cpu_offload
+                or engram_config.disk_offload
+                or engram_config.peer_group_size
+            ):
+                unsupported.append("tp-ep-overlap DBO with offloaded PLE weights")
+            cache_config = getattr(self, "cache_config", None)
+            if getattr(self, "use_replayssm_trackers", False) or (
+                cache_config is not None and cache_config.use_kda_recoverssm
+            ):
+                unsupported.append("tp-ep-overlap DBO with ReplaySSM or RecoverSSM")
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
             # DBO captures FULL graphs only.
             unsupported.append("dual batch overlap with PIECEWISE CUDA graphs")

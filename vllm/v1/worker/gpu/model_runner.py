@@ -1935,6 +1935,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        split_point = None
+        allow_ubatching = self.ubatch_runner is not None and not skip_attn_for_dummy_run
+        if allow_ubatching and self.parallel_config.dbo_schedule == "tp-ep-overlap":
+            allow_ubatching, split_point = self.ubatch_runner.plan_tp_ep_prefill(
+                batch_req_state, num_toks
+            )
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1946,9 +1953,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             need_eager=is_profile or skip_compiled,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
-            allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
-            ),
+            allow_ubatching=allow_ubatching,
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
@@ -2074,6 +2079,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc,
                 dp_sync_state,
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                split_point=split_point,
             )
         elif not (dummy_run and skip_attn_for_dummy_run):
             assert slot_mappings is not None
