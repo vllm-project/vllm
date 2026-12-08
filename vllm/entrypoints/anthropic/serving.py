@@ -375,7 +375,12 @@ class AnthropicServingMessages(OpenAIServingChat):
         ]
         renderer = online_renderer.renderer
         params = renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+            ChatParams(
+                chat_template_kwargs={
+                    "add_generation_prompt": True,
+                    "continue_final_message": False,
+                }
+            ),
         )
 
         def render(msgs: list[Any]) -> str:

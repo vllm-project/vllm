@@ -400,8 +400,14 @@ class OfflineInferenceMixin:
                 ),
             ),
         )
-        chat_params = replace(chat_params, mm_processor_kwargs=mm_processor_kwargs)
-        template_kwargs = chat_params.chat_template_kwargs
+        # The renderer chooses whether the chat template tokenizes the prompt.
+        template_kwargs = dict(chat_params.chat_template_kwargs)
+        template_kwargs.pop("tokenize", None)
+        chat_params = replace(
+            chat_params,
+            chat_template_kwargs=template_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
+        )
         if template_kwargs.get("enable_thinking") or template_kwargs.get("tools"):
             seq_params = self._adjust_params_for_parsing(seq_params)
 

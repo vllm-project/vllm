@@ -186,6 +186,18 @@ class TestChatTemplateDefaultsAndOverrides:
             "True auto", add_special_tokens=False
         )
 
+    def test_template_tokenize_cannot_bypass_tokenization_kwargs(self, llm):
+        output = _call_chat(
+            llm,
+            self.messages,
+            continue_final_message=False,
+            chat_template_kwargs={"tokenize": True},
+            tokenization_kwargs={"do_lower_case": True},
+        )
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            "hello default", add_special_tokens=False
+        )
+
     @pytest.mark.parametrize("method", ["chat", "enqueue_chat"])
     def test_empty_template_uses_configured_template(self, llm, method):
         chat = getattr(llm, method)
