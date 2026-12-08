@@ -115,6 +115,8 @@ class StepTimingCollector:
 
 
 class AsyncOutput(AsyncModelRunnerOutput):
+    on_sampled_tokens: Callable[[list[list[int]]], None] | None = None
+
     def __init__(
         self,
         model_runner_output: ModelRunnerOutput,
@@ -256,6 +258,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 f"Mask: {mask.cpu().tolist()}"
             )
 
+        callback = self.on_sampled_tokens
+        if callback is not None:
+            self.on_sampled_tokens = None
+            callback([token_ids.copy() for token_ids in sampled_token_ids])
         return self.model_runner_output
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:

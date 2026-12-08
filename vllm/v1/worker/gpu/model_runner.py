@@ -21,6 +21,7 @@ import gc
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -185,7 +186,10 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
 )
-from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator import (
+    DeferredVerifierContext,
+    DraftModelSpeculator,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -207,6 +211,7 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+kernel_warmup_active = ContextVar("kernel_warmup_active", default=False)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -329,6 +334,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
             )
+
+        self.defer_proposal = (
+            self.speculator is not None and self.speculator.defer_proposal
+        )
+        self._deferred_proposal_width: int | None = None
+        if self.defer_proposal:
+            assert self.speculative_config is not None
+            if (
+                self.scheduler_config.async_scheduling
+                or self.use_pp
+                or self.dp_size != 1
+                or self.use_dcp
+                or self.parallel_config.prefill_context_parallel_size != 1
+                or self.speculative_config.enable_adaptive_verification
+            ):
+                raise ValueError(
+                    "Deferred proposals require synchronous scheduling without "
+                    "pipeline, data or context parallelism or adaptive verification."
+                )
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -2337,6 +2361,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        deferred_callback = None
+        prepare_early = (
+            self.defer_proposal
+            and self.speculator is not None
+            and self.speculator.needs_deferred_verifier_context
+            and not kernel_warmup_active.get()
+        )
+        if prepare_early:
+            assert self.speculator is not None
+            deferred_callback = (
+                self.speculator.prepare_deferred_proposal_from_verification(
+                    input_batch,
+                    aux_hidden_states,
+                    num_spec_tokens,
+                    DeferredVerifierContext(
+                        attn_metadata, slot_mappings_by_layer, num_sampled
+                    ),
+                )
+            )
+
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
             self.pp_handler.broadcast(
@@ -2430,7 +2474,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
-        if self.speculator is not None:
+        if self.defer_proposal:
+            if not kernel_warmup_active.get():
+                assert self.speculator is not None
+                if not prepare_early:
+                    deferred_callback = self.speculator.prepare_deferred_proposal(
+                        input_batch, aux_hidden_states, num_spec_tokens
+                    )
+                async_output.on_sampled_tokens = deferred_callback
+                self._deferred_proposal_width = num_spec_tokens
+        elif self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
@@ -2468,7 +2521,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.speculator.draft_token_confidence_probs, input_batch
                 )
 
-        if self.num_speculative_steps > 0:
+        if self.num_speculative_steps > 0 and not self.defer_proposal:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
             draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
@@ -2506,7 +2559,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified
 
+    @torch.inference_mode()
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        if self.defer_proposal:
+            assert self.speculator is not None
+            max_width = self._deferred_proposal_width
+            self._deferred_proposal_width = None
+            if max_width is None:
+                return None
+            with self.draft_context():
+                deferred = self.speculator.take_deferred_proposal()
+            if deferred is None:
+                return None
+            input_batch, tokens = deferred
+            if (
+                tokens.ndim != 2
+                or tokens.shape[0] != input_batch.num_reqs
+                or tokens.shape[1] > max_width
+                or tokens.device != self.device
+                or tokens.dtype != torch.int64
+            ):
+                raise ValueError("Invalid deferred draft tokens")
+            width = tokens.shape[1]
+            if width and input_batch.has_structured_output_reqs:
+                raise ValueError("Deferred drafts require unstructured output")
+            state = self.req_states.draft_tokens
+            if width < self.num_speculative_steps:
+                state[input_batch.idx_mapping, width:] = -1
+            if not width:
+                for req_id in input_batch.req_ids:
+                    self.draft_tokens_handler.discard(req_id)
+                return None
+            state[input_batch.idx_mapping, :width] = tokens
+            self.draft_tokens_handler.set_draft_tokens(input_batch, tokens)
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()

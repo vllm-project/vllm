@@ -14,6 +14,7 @@ import torch
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
 from tests.v1.core.utils import new_kv_cache_group
+from vllm import SamplingParams
 from vllm.config import (
     AttentionConfig,
     AuxOutputConfig,
@@ -40,7 +41,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.gpu.async_utils import AsyncOutput, async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
@@ -48,6 +50,9 @@ from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.spec_decode import speculator_config as speculator_config_module
+from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 
@@ -657,6 +662,140 @@ def test_async_copy_to_np_does_not_alias_reused_buffer():
     buffer.fill_(1)
 
     assert snapshot.tolist() == [0, 0, 0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA streams")
+def test_async_output_delivers_verified_tokens_once():
+    """A deferred proposal consumes a trimmed copy of the native samples."""
+    counts = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    output = AsyncOutput(
+        ModelRunnerOutput(req_ids=["verified", "incomplete-prefill"]),
+        SamplerOutput(
+            sampled_token_ids=torch.tensor([[11, 12, -1], [21, -1, -1]], device="cuda"),
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=counts,
+            num_rejected=torch.tensor([1, 0], dtype=torch.int32, device="cuda"),
+        ),
+        counts,
+        main_stream=torch.cuda.current_stream(),
+        copy_stream=torch.cuda.Stream(),
+        check_ep_fault=False,
+        pending_aux_output=None,
+    )
+    observed = []
+
+    def consume(tokens: list[list[int]]) -> None:
+        observed.append(tuple(tuple(row) for row in tokens))
+        tokens[0][0] = 99
+
+    output.on_sampled_tokens = consume
+    assert output.get_output().sampled_token_ids == [[11, 12], []]
+    assert output.get_output().sampled_token_ids == [[11, 12], []]
+    assert observed == [((11, 12), ())]
+
+
+class _DeferredVerifierProbe(BaseSpeculator):
+    defer_proposal = True
+
+    def __init__(self, vllm_config, device, req_states):
+        self.needs_deferred_verifier_context = (
+            vllm_config.speculative_config.custom_method == "early_verifier_probe"
+        )
+        self.req_states = req_states
+        self.observed = []
+
+    def init_cudagraph_manager(self, cudagraph_mode):
+        pass
+
+    def capture(self):
+        pass
+
+    def propose(self, *args, **kwargs):
+        assert kwargs.get("dummy_run"), "Expected a deferred proposal"
+        return kwargs["num_sampled"][:, None]
+
+    def take_deferred_proposal(self):
+        return None
+
+    def _observe(self, input_batch, context=None):
+        computed = self.req_states.num_computed_tokens.gpu[input_batch.idx_mapping]
+        if context is not None:
+            assert context.attn_metadata and context.slot_mappings
+            assert context.attn_metadata.keys() == context.slot_mappings.keys()
+            count = context.num_sampled.clone()
+        else:
+            count = None
+
+        def on_sampled(tokens):
+            self.observed.append(
+                (computed.tolist(), None if count is None else count.tolist(), tokens)
+            )
+
+        return on_sampled
+
+    def prepare_deferred_proposal(self, input_batch, aux_hidden_states, width):
+        return self._observe(input_batch)
+
+    def prepare_deferred_proposal_from_verification(
+        self, input_batch, aux_hidden_states, width, context
+    ):
+        return self._observe(input_batch, context)
+
+
+class _DeferredVerifierProbeConfig(speculator_config_module.SpeculatorConfig):
+    speculator_class = f"{__name__}._DeferredVerifierProbe"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires GPU model runner")
+@pytest.mark.parametrize("early", (True, False), ids=("early-context", "legacy"))
+def test_deferred_verification_context_precedes_postprocess(
+    vllm_runner, tmp_path, monkeypatch, early
+):
+    """A verified callback can snapshot state before MRV2 commits the step."""
+    from transformers import OPTConfig
+
+    OPTConfig(
+        architectures=["OPTForCausalLM"],
+        hidden_size=128,
+        ffn_dim=256,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        vocab_size=64,
+        max_position_embeddings=64,
+    ).save_pretrained(tmp_path)
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setattr(speculator_config_module, "_CUSTOM_CONFIGS", {})
+    method = "early_verifier_probe" if early else "legacy_verifier_probe"
+    speculator_config_module.register_speculative_method(
+        method, _DeferredVerifierProbeConfig
+    )
+    with vllm_runner(
+        str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        async_scheduling=False,
+        max_num_seqs=1,
+        max_model_len=32,
+        gpu_memory_utilization=0.1,
+        kv_cache_memory_bytes=16 * 1024 * 1024,
+        speculative_config={"method": method, "num_speculative_tokens": 1},
+    ) as runner:
+        output = runner.llm.generate(
+            [{"prompt_token_ids": [3, 4, 5]}],
+            SamplingParams(
+                temperature=0, max_tokens=1, detokenize=False, ignore_eos=True
+            ),
+            use_tqdm=False,
+        )[0]
+        (observed,) = runner.collective_rpc(
+            lambda worker: worker.model_runner.speculator.observed
+        )
+
+    expected = ([0], [1]) if early else ([3], None)
+    assert observed == [(*expected, [list(output.outputs[0].token_ids)])]
 
 
 @pytest.mark.parametrize(
