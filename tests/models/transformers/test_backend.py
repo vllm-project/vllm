@@ -65,7 +65,7 @@ from vllm.model_executor.models.transformers.fusers import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.moe import (
     TransformersRoutedExperts,
-    moe_activation_kwargs,
+    experts_moe_kwargs,
 )
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
@@ -1120,7 +1120,7 @@ def test_moe_activation_is_the_experts_own(model_type, overrides, expected):
     """The `FusedMoE` activation kwargs are those of each experts family's gate."""
     model = build_model(model_type, **overrides)
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
-    kwargs = moe_activation_kwargs(experts, model.config.get_text_config())
+    kwargs = experts_moe_kwargs(experts, model.config.get_text_config())
     assert kwargs == expected
 
 
@@ -1155,7 +1155,7 @@ def test_moe_activation_fails_without_a_fused_moe_equivalent():
     model = build_model("qwen3_moe", hidden_act="relu")
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
     with pytest.raises(ValueError, match="which `FusedMoE` doesn't have"):
-        moe_activation_kwargs(experts, model.config.get_text_config())
+        experts_moe_kwargs(experts, model.config.get_text_config())
 
 
 def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
@@ -1189,10 +1189,10 @@ def test_moe_activation_of_naive_experts():
     """`nn.ModuleList` experts run the activation of their GLU."""
     expert = GLUMLP()
     expert.act_fn = nn.GELU(approximate="tanh")
-    kwargs = moe_activation_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
+    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
     assert kwargs == {"activation": "gelu_tanh"}
     expert = SoftcappedGLUMLP()
-    kwargs = moe_activation_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
+    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
     assert kwargs["activation"] == "situ"
 
 
