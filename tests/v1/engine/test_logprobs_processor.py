@@ -186,9 +186,13 @@ def test_arrays_output(num_logprobs, width, alias, caplog_vllm):
     slots = num_logprobs + 1
     token_ids = np.concatenate([s.logprob_token_ids[:, :slots] for s in steps])
     logprobs = np.concatenate([s.logprobs[:, :slots] for s in steps])
-    final = processor.output_logprobs()
+    cumulative = processor.output_logprobs()
+    assert isinstance(cumulative, LogprobsArrays)
+    # Intermediate CUMULATIVE outputs do not copy; the final one owns its data.
+    assert not cumulative.sampled.flags.owndata
+    final = processor.output_logprobs(finished=True)
     assert isinstance(final, LogprobsArrays)
-    assert final.sampled.base is None  # a copy, not a view of the storage
+    assert final.sampled.base is None and final.sampled.flags.c_contiguous
     for arrays in (final, merged.outputs[0].logprobs):
         assert isinstance(arrays, LogprobsArrays)
         np.testing.assert_array_equal(arrays.sampled, logprobs[:, 0])

@@ -526,7 +526,7 @@ class RequestState:
             token_ids = self.detokenizer.output_token_ids
 
         logprobs = self.logprobs_processor.output_logprobs(
-            len(token_ids) if delta else None
+            len(token_ids) if delta else None, finished
         )
 
         sampling_mask = None

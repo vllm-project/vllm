@@ -192,7 +192,7 @@ class LogprobsProcessor:
         return decoded
 
     def output_logprobs(
-        self, num_positions: int | None = None
+        self, num_positions: int | None = None, finished: bool = False
     ) -> SampleLogprobs | None:
         """The sample logprobs of the last `num_positions` positions, or of all
         if None; None for "arrays" if the engine rows do not fit `k + 1`."""
@@ -216,8 +216,13 @@ class LogprobsProcessor:
         if num_positions is not None:
             start = max(len(logprobs) - num_positions, 0)
             token_ids, row_logprobs = token_ids[start:], row_logprobs[start:]
+        sampled = row_logprobs[:, 0]
+        # Intermediate CUMULATIVE outputs keep a view: copying every step would
+        # be quadratic in the output length.
+        if num_positions is not None or finished:
+            sampled = sampled.copy()
         return LogprobsArrays(  # type: ignore
-            sampled=row_logprobs[:, 0].copy(),
+            sampled=sampled,
             token_ids=token_ids[:, 1:],
             logprobs=row_logprobs[:, 1:],
         )
