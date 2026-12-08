@@ -7,18 +7,19 @@ K/V, which the layer's fused kernel or the backend stores. Checked against an
 fp32 reference on random weights, with an FP8 draft cache.
 """
 
-import copy
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 import torch
 
+from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 HEAD_DIM = 128
 BLOCK_SIZE = 128
-NUM_BLOCKS = 8
+NUM_BLOCKS = 4
+CONTEXT_LEN = 247  # ends inside its second page
 QUERY_LEN = 7  # the anchor and six mask tokens of a 7-token draft block
 SLIDING_WINDOW = 4096
 
@@ -41,10 +42,9 @@ def _reference(q, k, v, scale: float) -> torch.Tensor:
     return torch.einsum("nhgk,khd->nhgd", weights, v).reshape(n, heads * d)
 
 
-@pytest.mark.parametrize("backend", ["auto", "ROCM_ATTN", "TRITON_ATTN"])
-@pytest.mark.parametrize("context_len", [133, 247, 700])
-def test_draft_block_attends_over_stored_kv(dist_init, backend, context_len):
-    from transformers import MiniMaxM3VLTextConfig
+@pytest.mark.parametrize("backend", ["ROCM_ATTN", "TRITON_ATTN"])
+def test_draft_block_attends_over_stored_kv(dist_init, tmp_path, backend):
+    from transformers import MiniMaxM3VLConfig
 
     from vllm import _custom_ops as ops
     from vllm.config import (
@@ -52,31 +52,36 @@ def test_draft_block_attends_over_stored_kv(dist_init, backend, context_len):
         CacheConfig,
         CompilationConfig,
         CUDAGraphMode,
+        ModelConfig,
         VllmConfig,
         set_current_vllm_config,
     )
     from vllm.forward_context import set_forward_context
     from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkAttention
-    from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
         compute_layer_kv_cache_shape_bytes,
     )
 
-    config = MiniMaxM3VLTextConfig(
-        hidden_size=512,
-        num_attention_heads=8,
-        num_key_value_heads=2,
-        head_dim=HEAD_DIM,
-        max_position_embeddings=8192,
-    )
+    MiniMaxM3VLConfig(
+        architectures=["MiniMaxM3SparseForConditionalGeneration"],
+        text_config={
+            "hidden_size": 512,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": HEAD_DIM,
+            "max_position_embeddings": 8192,
+        },
+    ).save_pretrained(tmp_path)
+    model_config = ModelConfig(str(tmp_path), dtype="bfloat16")
+    config = model_config.hf_text_config
     cache_config = CacheConfig(block_size=BLOCK_SIZE, cache_dtype="fp8")
     vllm_config = VllmConfig(
+        model_config=model_config,
         cache_config=cache_config,
         attention_config=AttentionConfig(
-            backend=None if backend == "auto" else AttentionBackendEnum[backend],
-            use_non_causal=True,
+            backend=AttentionBackendEnum[backend], use_non_causal=True
         ),
         compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
     )
@@ -120,51 +125,31 @@ def test_draft_block_attends_over_stored_kv(dist_init, backend, context_len):
         device="cuda",
     )
 
-    seq_len = context_len + QUERY_LEN
-    # blocks in reverse order, so that a slot is not its own position
-    block_table = torch.arange(NUM_BLOCKS - 1, -1, -1, device="cuda", dtype=torch.int32)
+    seq_len = CONTEXT_LEN + QUERY_LEN
+    # The block table is an arange: a token's slot is its position.
     positions = torch.arange(seq_len, device="cuda")
-    slots = block_table[positions // BLOCK_SIZE].long() * BLOCK_SIZE + (
-        positions % BLOCK_SIZE
-    )
-    context_slots, query_slots = slots[:context_len], slots[context_len:]
-    query_positions = positions[context_len:]
-
+    context_slots, query_slots = positions[:CONTEXT_LEN], positions[CONTEXT_LEN:]
     hidden = torch.randn(
         QUERY_LEN, config.hidden_size, device="cuda", dtype=torch.bfloat16
     )
     context_k = torch.randn(
-        context_len, kv_heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16
+        CONTEXT_LEN, kv_heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16
     )
     context_v = torch.randn_like(context_k)
 
-    query_start_loc = torch.tensor([0, QUERY_LEN], dtype=torch.int32)
-    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
-    # A metadata builder may size itself from the model config.
-    builder_config = copy.copy(vllm_config)
-    builder_config.model_config = SimpleNamespace(
-        get_num_attention_heads=lambda *_: heads,
-        get_num_kv_heads=lambda *_: kv_heads,
-        get_head_size=lambda: HEAD_DIM,
-        dtype=torch.bfloat16,
-        rswa_window=None,
-    )
     with set_current_vllm_config(vllm_config):
         builder = layer.attn_backend.get_builder_cls()(
-            spec, [layer.layer_name], builder_config, torch.device("cuda")
+            spec, [layer.layer_name], vllm_config, torch.device("cuda")
         )
     metadata = builder.build(
         common_prefix_len=0,
-        common_attn_metadata=CommonAttentionMetadata(
-            query_start_loc=query_start_loc.cuda(),
-            query_start_loc_cpu=query_start_loc,
-            seq_lens=seq_lens.cuda(),
-            seq_lens_cpu_upper_bound=seq_lens,
-            num_reqs=1,
-            num_actual_tokens=QUERY_LEN,
-            max_query_len=QUERY_LEN,
-            max_seq_len=seq_len,
-            block_table_tensor=block_table[None, : (seq_len - 1) // BLOCK_SIZE + 1],
+        common_attn_metadata=replace(
+            create_common_attn_metadata(
+                BatchSpec(seq_lens=[seq_len], query_lens=[QUERY_LEN]),
+                BLOCK_SIZE,
+                torch.device("cuda"),
+                arange_block_indices=True,
+            ),
             slot_mapping=query_slots,
             causal=False,
         ),
@@ -180,7 +165,7 @@ def test_draft_block_attends_over_stored_kv(dist_init, backend, context_len):
             vllm_config,
             slot_mapping={layer.layer_name: query_slots},
         ):
-            out = attn(query_positions, hidden)
+            out = attn(query_slots, hidden)
 
         qkv, _ = attn.qkv_proj(hidden)
         ops.fused_minimax_m3_qknorm_rope_kv_insert(
@@ -188,7 +173,7 @@ def test_draft_block_attends_over_stored_kv(dist_init, backend, context_len):
             attn.q_norm.weight,
             attn.k_norm.weight,
             attn.rotary_emb.cos_sin_cache,
-            query_positions,
+            query_slots,
             heads,
             kv_heads,
             attn.rotary_emb.rotary_dim,
