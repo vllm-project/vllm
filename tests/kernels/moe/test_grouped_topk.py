@@ -476,7 +476,7 @@ def test_grouped_topk_single_group_stable_ties(num_experts: int):
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
 )
-@pytest.mark.parametrize("num_experts,topk", [(256, 8), (384, 8), (512, 16)])
+@pytest.mark.parametrize("num_experts,topk", [(256, 8), (512, 16)])
 def test_grouped_topk_single_group_zero_one(num_experts: int, topk: int):
     """Exhaustive 0-1 verification of warp-level Sort<N> (N = num_experts // 32)
     and warp redux with lower-index tie-breaking across all 2^N binary masks."""

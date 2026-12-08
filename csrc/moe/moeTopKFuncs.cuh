@@ -244,40 +244,9 @@ struct Sort<4, RedType> {
   }
 };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-__device__ __forceinline__ void topkSort3DpxU32(uint32_t& a, uint32_t& b,
-                                                uint32_t& c) {
-  const uint32_t x = a;
-  const uint32_t y = b;
-  const uint32_t z = c;
-  const uint32_t hi = __vimax3_u32(x, y, z);
-  const uint32_t lo = __vimin3_u32(x, y, z);
-  uint32_t t, mid;
-  asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(t) : "r"(x), "r"(y), "r"(z));
-  asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(mid) : "r"(t), "r"(hi), "r"(lo));
-  a = hi;
-  b = mid;
-  c = lo;
-}
-#endif
-
 template <typename RedType>
 struct Sort<8, RedType> {
   static __device__ void run(RedType* topK) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if constexpr (sizeof(typename RedType::TypeCmp) == 4) {
-      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
-      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
-      topkCompareSwap<6, 7, 8>(topK);
-      topkCompareSwap<0, 3, 8>(topK);
-      topkSort3DpxU32(topK[1].compVal, topK[4].compVal, topK[6].compVal);
-      topkSort3DpxU32(topK[2].compVal, topK[5].compVal, topK[7].compVal);
-      topkSort3DpxU32(topK[2].compVal, topK[3].compVal, topK[4].compVal);
-      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
-      topkSort3DpxU32(topK[4].compVal, topK[5].compVal, topK[6].compVal);
-      return;
-    }
-#endif
     // Optimal 19-comparator sorting network (vs 24-comparator bitonic).
     topkCompareSwap<0, 2, 8>(topK);
     topkCompareSwap<1, 3, 8>(topK);
@@ -302,78 +271,8 @@ struct Sort<8, RedType> {
 };
 
 template <typename RedType>
-struct Sort<12, RedType> {
-  static __device__ void run(RedType* topK) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if constexpr (sizeof(typename RedType::TypeCmp) == 4) {
-      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
-      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
-      topkSort3DpxU32(topK[6].compVal, topK[7].compVal, topK[8].compVal);
-      topkSort3DpxU32(topK[9].compVal, topK[10].compVal, topK[11].compVal);
-      topkSort3DpxU32(topK[0].compVal, topK[5].compVal, topK[10].compVal);
-      topkSort3DpxU32(topK[1].compVal, topK[6].compVal, topK[11].compVal);
-      topkSort3DpxU32(topK[2].compVal, topK[4].compVal, topK[8].compVal);
-      topkSort3DpxU32(topK[3].compVal, topK[7].compVal, topK[9].compVal);
-      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[3].compVal);
-      topkSort3DpxU32(topK[2].compVal, topK[6].compVal, topK[7].compVal);
-      topkSort3DpxU32(topK[4].compVal, topK[5].compVal, topK[9].compVal);
-      topkSort3DpxU32(topK[8].compVal, topK[10].compVal, topK[11].compVal);
-      topkCompareSwap<1, 2, 12>(topK);
-      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[6].compVal);
-      topkSort3DpxU32(topK[5].compVal, topK[7].compVal, topK[8].compVal);
-      topkCompareSwap<9, 10, 12>(topK);
-      topkSort3DpxU32(topK[2].compVal, topK[3].compVal, topK[4].compVal);
-      topkCompareSwap<5, 6, 12>(topK);
-      topkSort3DpxU32(topK[7].compVal, topK[8].compVal, topK[9].compVal);
-      return;
-    }
-#endif
-    topkSortBatcher<0, 16, 12, RedType>(topK);
-  }
-};
-
-template <typename RedType>
 struct Sort<16, RedType> {
   static __device__ void run(RedType* topK) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if constexpr (sizeof(typename RedType::TypeCmp) == 4) {
-      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
-      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
-      topkCompareSwap<6, 7, 16>(topK);
-      topkSort3DpxU32(topK[8].compVal, topK[9].compVal, topK[10].compVal);
-      topkSort3DpxU32(topK[11].compVal, topK[12].compVal, topK[13].compVal);
-      topkCompareSwap<14, 15, 16>(topK);
-      topkCompareSwap<0, 3, 16>(topK);
-      topkSort3DpxU32(topK[1].compVal, topK[4].compVal, topK[6].compVal);
-      topkSort3DpxU32(topK[2].compVal, topK[5].compVal, topK[7].compVal);
-      topkCompareSwap<8, 11, 16>(topK);
-      topkSort3DpxU32(topK[9].compVal, topK[12].compVal, topK[14].compVal);
-      topkSort3DpxU32(topK[10].compVal, topK[13].compVal, topK[15].compVal);
-      topkSort3DpxU32(topK[2].compVal, topK[3].compVal, topK[4].compVal);
-      topkSort3DpxU32(topK[10].compVal, topK[11].compVal, topK[12].compVal);
-      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
-      topkSort3DpxU32(topK[4].compVal, topK[5].compVal, topK[6].compVal);
-      topkSort3DpxU32(topK[8].compVal, topK[9].compVal, topK[10].compVal);
-      topkSort3DpxU32(topK[12].compVal, topK[13].compVal, topK[14].compVal);
-      topkCompareSwap<0, 10, 16>(topK);
-      topkCompareSwap<1, 9, 16>(topK);
-      topkCompareSwap<2, 8, 16>(topK);
-      topkCompareSwap<4, 15, 16>(topK);
-      topkCompareSwap<5, 14, 16>(topK);
-      topkCompareSwap<6, 13, 16>(topK);
-      topkCompareSwap<7, 12, 16>(topK);
-      topkSort3DpxU32(topK[0].compVal, topK[1].compVal, topK[2].compVal);
-      topkSort3DpxU32(topK[3].compVal, topK[6].compVal, topK[10].compVal);
-      topkSort3DpxU32(topK[4].compVal, topK[7].compVal, topK[9].compVal);
-      topkSort3DpxU32(topK[5].compVal, topK[8].compVal, topK[11].compVal);
-      topkCompareSwap<12, 15, 16>(topK);
-      topkSort3DpxU32(topK[3].compVal, topK[4].compVal, topK[5].compVal);
-      topkSort3DpxU32(topK[6].compVal, topK[7].compVal, topK[8].compVal);
-      topkSort3DpxU32(topK[9].compVal, topK[10].compVal, topK[11].compVal);
-      topkSort3DpxU32(topK[12].compVal, topK[13].compVal, topK[14].compVal);
-      return;
-    }
-#endif
     // Optimal 60-comparator Green sorting network (vs 80-comparator bitonic).
     topkCompareSwap<0, 1, 16>(topK);
     topkCompareSwap<2, 3, 16>(topK);
