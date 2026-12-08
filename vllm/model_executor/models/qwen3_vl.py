@@ -173,6 +173,7 @@ from .vision import (
     get_fp8_padded_hidden_size,
     get_vit_attn_backend,
     is_vit_use_data_parallel,
+    repeat_single_frame_patches,
     run_dp_sharded_mrope_vision_model,
 )
 
@@ -409,6 +410,9 @@ class Qwen3_VisionPatchEmbed(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         L, C = x.shape
+        x = repeat_single_frame_patches(
+            x, self.proj.in_channels, self.temporal_patch_size, self.patch_size
+        )
         x = x.view(L, -1, self.temporal_patch_size, self.patch_size, self.patch_size)
         x = self.proj(x).view(L, self.hidden_size)
         return x

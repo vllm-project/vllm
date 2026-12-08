@@ -17,6 +17,7 @@ from vllm.model_executor.models.kimi_k25_vit import (
     Learnable2DInterpPosEmbDivided_fixed,
     tpool_patch_merger,
 )
+from vllm.model_executor.models.qwen3_vl import Qwen3_VisionPatchEmbed
 from vllm.model_executor.models.vision import (
     get_load_balance_assignment,
     resolve_visual_encoder_outputs,
@@ -584,3 +585,24 @@ def test_pos_emb_keeps_dtype_for_video_chunks(t: int):
     x = torch.zeros(t * height * width, dim, dtype=torch.bfloat16)
     grid = [[t, height, width]]
     torch.testing.assert_close(pos_emb(x, grid), cast_pos_emb(x, grid), rtol=0, atol=0)
+
+
+def test_qwen3_patch_embed_single_frame_images(default_vllm_config):
+    """A still image sent as one frame embeds exactly like the two identical
+    frames HF processors send for it."""
+    set_random_seed(0)
+    num_patches, channels, temporal, patch = 5, 3, 2, 4
+    patch_embed = Qwen3_VisionPatchEmbed(
+        patch_size=patch,
+        temporal_patch_size=temporal,
+        in_channels=channels,
+        hidden_size=8,
+    )
+    torch.nn.init.normal_(patch_embed.proj.weight)
+    torch.nn.init.normal_(patch_embed.proj.bias)
+
+    frame = torch.randn(num_patches, channels, 1, patch * patch)
+    two_frames = frame.expand(-1, -1, temporal, -1).reshape(num_patches, -1)
+    assert torch.equal(
+        patch_embed(frame.reshape(num_patches, -1)), patch_embed(two_frames)
+    )

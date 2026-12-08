@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
+from vllm.model_executor.models.vision import repeat_single_frame_patches
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphReplayBuffers,
@@ -165,9 +166,15 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
                 grid_thw_list,
                 max_frames_per_batch=max_frames_per_batch,
             )
+        patch_embed = self.visual.patch_embed
+        pixel_values = repeat_single_frame_patches(
+            self._get_pixel_values_by_modality(mm_kwargs),
+            patch_embed.proj.in_channels,
+            patch_embed.temporal_patch_size,
+            patch_embed.patch_size,
+        )
         return EncoderCudaGraphReplayBuffers(
-            values=metadata
-            | {"pixel_values": self._get_pixel_values_by_modality(mm_kwargs)}
+            values=metadata | {"pixel_values": pixel_values}
         )
 
     def encoder_cudagraph_forward(
