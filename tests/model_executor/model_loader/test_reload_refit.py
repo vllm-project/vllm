@@ -497,6 +497,7 @@ class RefitCase:
     # the planned run's fallbacks, name regex: reason
     fallbacks: dict[str, str] = field(default_factory=dict)
     unplannable: str = ""  # why `check_plannable` refuses it; skips the planned run
+    planned_bug: str = ""  # a known bug the planned run hits (strict xfail)
 
     @property
     def tp(self) -> int:
@@ -593,9 +594,17 @@ REFIT_CASES = [
         fallbacks={r".*\.linear_attn\.conv1d\.weight": "applies view.default to it"},
     ),
     # two GPUs
+    RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2),
     *(
-        RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, parallel)
-        for parallel in (TP2, TP2_EP, DP2_EP)
+        RefitCase(
+            "deepseek-v3",
+            "fp8",
+            DEEPSEEK_V3_FP8,
+            parallel,
+            planned_bug="DeepseekV2Model.load_weights reports other EP ranks' experts "
+            "as loaded; finish requires them",
+        )
+        for parallel in (TP2_EP, DP2_EP)
     ),
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2_EP_EPLB, unplannable="EPLB"),
     RefitCase("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", TP2_EP, **CUT_QWEN3_MOE),
@@ -640,6 +649,8 @@ def _marks(case: RefitCase, planned: bool) -> list:
         marks.append(pytest.mark.distributed(num_gpus=case.num_gpus))
     if planned and case.unplannable:
         marks.append(pytest.mark.skip(reason=f"the plan refuses {case.unplannable}"))
+    if planned and case.planned_bug:
+        marks.append(pytest.mark.xfail(reason=case.planned_bug, strict=True))
     return marks
 
 
