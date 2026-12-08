@@ -46,8 +46,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         assert speculative_config is not None
         speculator_config = speculative_config.speculator_config
         assert isinstance(speculator_config, DFlashSpeculatorConfig)
+        self._has_target_pcp = parallel_config.prefill_context_parallel_size > 1
         self._replicated_pcp_draft = (
-            parallel_config.prefill_context_parallel_size > 1
+            self._has_target_pcp
             and speculator_config.base_method == "dflash"
             and speculator_config.pcp_unsupported_reason(parallel_config) is None
         )
@@ -501,8 +502,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         inside the FULL graph, so it must not sync with the host."""
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # PCP draft synchronization indexes logits by request slot.
-        return not self._replicated_pcp_draft
+        # PCPManager.sync_drafts indexes draft logits by request slot, and
+        # __init__ resets parallel_config.prefill_context_parallel_size to 1
+        # before DraftModelSpeculator._init_draft_logits runs.
+        return not self._has_target_pcp
 
     @torch.inference_mode()
     def propose(
@@ -583,7 +586,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.block_tables.gather_block_tables(
                     input_batch.idx_mapping, num_reqs_padded=num_reqs
                 )
-            elif self._replicated_pcp_draft:
+            else:
                 # The target's dummy run only initializes PCP-local tables.
                 self.block_tables.get_dummy_block_tables(num_reqs)
 
