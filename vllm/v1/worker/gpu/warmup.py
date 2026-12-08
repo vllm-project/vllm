@@ -3,6 +3,7 @@
 
 import gc
 import sys
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
@@ -772,6 +773,8 @@ def _warmup_kernels(
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
+    # DO NOT MERGE: trace the warmup steps as the CPU queues them.
+    logger.warning("warmup step prefill num_reqs=%d t=%.3f", num_reqs, time.monotonic())
     worker_execute_model(prefill_output)
 
     if not model_runner.is_pooling_model:
@@ -792,6 +795,7 @@ def _warmup_kernels(
                 structured_output_request_ids=req_ids, grammar_bitmask=grammar_bitmask
             )
 
+        logger.warning("warmup step sample grammar t=%.3f", time.monotonic())
         worker_sample_tokens(grammar_output)
 
         # Per-request state carried across the decode steps.
@@ -834,6 +838,9 @@ def _warmup_kernels(
                 step_num_scheduled_tokens.values()
             )
 
+            logger.warning(
+                "warmup step decode num_reqs=%d t=%.3f", len(indices), time.monotonic()
+            )
             worker_execute_model(decode_output)
             worker_sample_tokens(None)
 
@@ -870,6 +877,7 @@ def _warmup_kernels(
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
+    logger.warning("warmup step cleanup t=%.3f", time.monotonic())
     worker_execute_model(cleanup_output)
     if model_runner.speculator is not None:
         # Reset state for drafters that learn across requests.

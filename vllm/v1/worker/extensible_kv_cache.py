@@ -230,6 +230,14 @@ class ExtensibleKVCache:
         if num_blocks <= self.num_committed_blocks:
             return
         self.buffer.resize_segments_(sizes, zero_new=True)
+        # DO NOT MERGE: which blocks have physical memory behind them.
+        logger.warning(
+            "extensible KV cache commit: %d -> %d of %d blocks (%d bytes physical)",
+            self.num_committed_blocks,
+            num_blocks,
+            self.capacity_blocks,
+            self.physical_bytes_for(num_blocks),
+        )
         self.num_committed_blocks = num_blocks
         logger.debug(
             "Committed %d of %d KV cache blocks (%.2f GiB physical).",
@@ -384,6 +392,11 @@ class ExtensibleKVCache:
     def release_physical(self) -> None:
         """Drop physical pages and lift the allocator cap; addresses and views
         stay valid."""
+        # DO NOT MERGE: physical pages go away here.
+        logger.warning(
+            "extensible KV cache release_physical: %d committed blocks",
+            self.num_committed_blocks,
+        )
         self.buffer.release_physical()
         if self.torch_memory_limit is not None:
             self._released_torch_memory_limit = self.torch_memory_limit

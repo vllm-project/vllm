@@ -57,6 +57,21 @@ class StructuredOutputsWorker:
             num_masks,
             tuple(logits.shape),
         )
+        # DO NOT MERGE: torch allocator segments, read on the CPU, to find
+        # which allocation a faulting address belongs to.
+        if not getattr(self, "_segments_logged", False):
+            self._segments_logged = True
+            for seg in torch.cuda.memory_snapshot():
+                logger.warning(
+                    "torch segment: start=%#x size=%d allocated=%d active=%d "
+                    "type=%s stream=%s",
+                    seg["address"],
+                    seg["total_size"],
+                    seg["allocated_size"],
+                    seg["active_size"],
+                    seg.get("segment_type"),
+                    seg.get("stream"),
+                )
 
         vocab_size = logits.shape[-1]
         grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
