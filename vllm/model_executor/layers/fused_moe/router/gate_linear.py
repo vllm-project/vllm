@@ -561,7 +561,7 @@ def fp32_router_gemm_dispatch_impl(
         )
         from vllm.platforms.rocm import get_cdna_version
 
-        # gfx1250 has its own limits (none for BF16 weights' aiter tgemm).
+        # gfx1250 applies its own token limits.
         if x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS or get_cdna_version() >= 5:
             x = x.contiguous()
             if can_use_rocm_fp32_router_gemm(x, weight):
