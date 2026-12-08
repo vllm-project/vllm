@@ -11,6 +11,7 @@ memory at the pointers the host passes. A mono step must then match the
 stock layer loop: hidden states, aux hidden states and KV caches.
 """
 
+import contextlib
 import dataclasses
 import inspect
 import json
@@ -579,6 +580,7 @@ class StockLaunches:
     def __init__(self, model, dims: MonoDims, bnd: int) -> None:
         self.model, self.dims, self.bnd = model, dims, bnd
         self.calls: list[tuple[str, dict]] = []
+        self.keys: list[tuple[str, _Key]] = []
         self.pending: dict[int, dict] = {}
         self.kernels = MonoKernels(  # type: ignore[call-arg]
             *(_Kernel(self, name) for name in ("k3", "k5", "k5m")), _AttnFrag()
@@ -686,6 +688,7 @@ class _Kernel:
 
     def build(self, key: _Key):
         o, w = self.owner, key.W
+        o.keys.append((self.name, key))
         if self.name == "k3":
             params = _params(_K3_HEAD, w, "layer rank g_stride" + _REPLICAS)
             return o.launcher("k3", params, lambda a: _run_k3(o, key, a))
@@ -828,10 +831,9 @@ class Step:
         return hidden.clone(), [a.clone() for a in aux], kv
 
 
-def _run_mono(
-    tiny: TinyModel, step: Step, bnd: int, buckets: list[int], mode=CUDAGraphMode.NONE
-):
-    """The step with the monokernel attached, on the stock launches."""
+@contextlib.contextmanager
+def _attached(tiny: TinyModel, bnd: int, buckets: list[int], kv_fp8: bool = False):
+    """The monokernel attached on the stock launches."""
     from vllm.distributed import get_tp_group
 
     launches = StockLaunches(tiny.model, tiny.dims, bnd)
@@ -846,12 +848,39 @@ def _run_mono(
         fused_attention=fused_attention_layers(
             tiny.layers, 4096, _AttnFrag.VLLM_MAX_KEYS
         ),
+        kv_fp8=kv_fp8,
     )
     try:
-        return launches, step.run(tiny, mode)
+        yield launches
     finally:
         tiny.model.mono.close()
         tiny.model.mono = None
+
+
+def _run_mono(
+    tiny: TinyModel, step: Step, bnd: int, buckets: list[int], mode=CUDAGraphMode.NONE
+):
+    """The step with the monokernel attached, on the stock launches."""
+    with _attached(tiny, bnd, buckets) as launches:
+        return launches, step.run(tiny, mode)
+
+
+def _step_refusal(tiny: TinyModel, step: Step, caches: dict[str, torch.Tensor]):
+    """The attached monokernel's verdict on the step with `caches` bound."""
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.worker.utils import bind_kv_cache
+
+    context = tiny.vllm_config.compilation_config.static_forward_context
+    bind_kv_cache(caches, context, [])
+    slots = dict.fromkeys(step.names, step.common.slot_mapping)
+    with (
+        set_current_vllm_config(tiny.vllm_config),
+        set_forward_context(
+            step.metadata, tiny.vllm_config, num_tokens=step.tokens, slot_mapping=slots
+        ),
+    ):
+        x = torch.empty(step.tokens, 1, device=step.positions.device)
+        return tiny.model.mono._step_refusal(tiny.model, step.positions, x)
 
 
 def _assert_same_step(stock, mono) -> None:
@@ -897,6 +926,37 @@ def test_mono_step_matches_the_stock_loop(
         range(FIRST_LAYER, LAST_LAYER + 1)
     )
     _assert_same_step(stock, mono)
+
+
+@requires_gfx950
+def test_fp8_cache_selects_the_fp8_builds(tiny_model) -> None:
+    """The bf16 monokernel takes only a bf16 cache. With kv_fp8 every K3 / HA /
+    HB build is an fp8 one and a step takes only uint8 / e4m3 storage. Checked
+    up to the step's verdict: the stock pieces write bf16."""
+    step = Step(tiny_model, [ROWS_PER_REQUEST], seed=1)
+    bf16 = step.kv_caches
+    fp8 = {
+        n: torch.zeros(c.shape, dtype=torch.uint8, device=c.device)
+        for n, c in bf16.items()
+    }
+    e4m3 = {n: c.view(torch.float8_e4m3fn) for n, c in fp8.items()}
+    e5m2 = {n: c.view(torch.float8_e5m2) for n, c in fp8.items()}
+    buckets = [8, 16, 32, 64]
+
+    with _attached(tiny_model, 0, buckets) as launches:
+        keys = [key for name, key in launches.keys if name in ("k3", "k5")]
+        assert keys and not any(key.kv_fp8 for key in keys)
+        assert _step_refusal(tiny_model, step, bf16) is None
+        assert _step_refusal(tiny_model, step, fp8) == "kv:torch.uint8"
+
+    with _attached(tiny_model, 0, buckets, kv_fp8=True) as launches:
+        keys = [key for name, key in launches.keys if name in ("k3", "k5")]
+        assert keys and all(key.kv_fp8 for key in keys)
+        assert any(key.attn for key in keys)
+        assert _step_refusal(tiny_model, step, fp8) is None
+        assert _step_refusal(tiny_model, step, e4m3) is None
+        assert _step_refusal(tiny_model, step, bf16) == "kv:torch.bfloat16"
+        assert _step_refusal(tiny_model, step, e5m2) == "kv:torch.float8_e5m2"
 
 
 @requires_gfx950
