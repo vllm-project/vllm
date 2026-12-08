@@ -106,8 +106,9 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
     /// false, `put_or_inline` returns the inline item) because the free
     /// threshold cannot be computed.
     pub fn set_n_readers(&self, n_readers: u32) {
+        let mut inner = self.inner.lock();
+        inner.set_n_readers(n_readers);
         self.n_readers.store(n_readers, Ordering::Release);
-        self.inner.lock().set_n_readers(n_readers);
     }
 
     /// Remove the segment's name once every reader has opened it, so a crash
@@ -129,9 +130,12 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         if self.n_readers() == 0 {
             return None;
         }
-        let mut inner = self.inner.lock();
-        let (address, monotonic_id, local) = inner.get_cached(hash)?;
-        let signature = inner.make_signature(hash, address, monotonic_id);
+        let (address, monotonic_id, signature, local) = {
+            let mut inner = self.inner.lock();
+            let (address, monotonic_id, local) = inner.get_cached(hash)?;
+            let signature = inner.make_signature(hash, address, monotonic_id);
+            (address, monotonic_id, signature, local)
+        };
         Some(Entry::from((
             address_as_item(address, monotonic_id, signature),
             local,
@@ -161,12 +165,22 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
             }
         };
 
-        let mut inner = self.inner.lock();
-        let item = match inner.put_with(hash, payload_len, local.clone(), occurrences, |buf| {
-            serialize_mm_item_into(&item, buf)
-        }) {
-            Ok(Ok((address, monotonic_id))) => {
-                let signature = inner.make_signature(hash, address, monotonic_id);
+        let stored_local = local.clone();
+        let put_result = {
+            let mut inner = self.inner.lock();
+            inner
+                .put_with(hash, payload_len, stored_local, occurrences, |buf| {
+                    serialize_mm_item_into(&item, buf)
+                })
+                .map(|res| {
+                    res.map(|(address, monotonic_id)| {
+                        let signature = inner.make_signature(hash, address, monotonic_id);
+                        (address, monotonic_id, signature)
+                    })
+                })
+        };
+        let item = match put_result {
+            Ok(Ok((address, monotonic_id, signature))) => {
                 address_as_item(address, monotonic_id, signature)
             }
             Err(error) => {
