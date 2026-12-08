@@ -335,7 +335,8 @@ class RunBuild:
     # hand-off / the next AttnRes, which fetch nothing but ``up``'s weights
     tail: int = 0
     # the core hand-off's wait on an o_proj CTA: 1 the KDA tasks' flags (a
-    # thread a flag), then the tagged rows; 0 the tagged rows alone
+    # thread a flag), then the tagged rows; 0 the tagged rows alone; 2 as 1
+    # behind one thread's wait for one of the last tasks' flags
     cflag: int = 1
     # the core wait's cadence: 0 the mailbox's spin (a poll a ~30 ns), n > 0
     # a re-load every n x 64 clocks until the flag is up (then the mailbox's
@@ -376,6 +377,26 @@ class RunBuild:
     # in flight where the next layer's K1 starts counts against that K1's
     # first loads (``vmcnt`` counts stores)
     kdr: int = 0
+    # ug's LDS operand addresses: 1 one base a region + a constant a step, 2
+    # the base also made inside the task (``moe.stage_ug``); 0 as written for
+    # the standalone K2 (there the compiler gets to the same form by itself)
+    ugp: int = 0
+    # a thread's indices rebuilt behind a fresh read of the row's opaque zero:
+    # 1 where K2 starts, 2 also in front of and behind the routed experts' ug
+    # loop. What a stage derives from the thread index is then not the value
+    # an earlier stage derived (one register held from that stage to this
+    # one's last use): the ug loop's register pressure is the standalone K2's,
+    # and its MFMA chain's LDS reads go a step ahead again
+    fw: int = 0
+    # the gated norm's weight loaded in front of its poll (1), not behind it
+    nwp: int = 0
+    # the recurrence's state stores issued behind the task's core rows (1), not
+    # in front of its ONRM put: a wave's stores retire in order
+    std: int = 0
+    # K2's shared gate / up x copy: 1 loads-first when ``xb`` is (as K1's x), 0
+    # as the standalone K2 writes it (that copy hides behind the w_sgu stream:
+    # loads-first costs the standalone K2 0.2 us, rootcause.md "Stream test")
+    gx: int = 1
 
 
 ABI = KernelAbi(
@@ -519,6 +540,9 @@ def kda_norm_run(c, c2, req, h, ch, task):
         j = tid // VCH
         e = tid % VCH
         vr = ch * VCH + e
+        # (``nwp`` 1) the norm weight's load in flight under the poll, not
+        # one more round trip behind it
+        wn = kda.ld_bf(a["on_w"], vr) if c["nwp"] else None
         got = c["poll"](
             [(c["onrm"], ((req * NH + h) * L + j) * NVCH + q, 1) for q in range(NVCH)]
             + [(c["proj"], (req * L + j) * kda.NPROJ + kda.G2_0 + h * kda.HD + vr, 1)]
@@ -529,7 +553,7 @@ def kda_norm_run(c, c2, req, h, ch, task):
         y = (
             fx.ptr_load(c["ol"] + (j * VCH + e))
             * r
-            * kda.ld_bf(a["on_w"], vr)
+            * (wn if c["nwp"] else kda.ld_bf(a["on_w"], vr))
             * kda.sigmoid(kda.f32_of(got[NVCH][0]))
         )
         at = (req * L + j) * PROJ + h * kda.HD + vr
@@ -564,6 +588,8 @@ def kda_tasks_run(c, c2, on, tls):
         stamp(on, tls, tid, 10)
         kda_norm_run(c, c2, req, h, ch, task)
         stamp(on, tls, tid, 11)
+        if const_expr(c["st_defer"]):
+            kda.kda_state_flush(c, k)
 
 
 NAP_ROUNDS = 1 << 15  # a nap wait gives way to the mailbox's poll (its limit)
@@ -628,6 +654,14 @@ def oproj_tasks(c, g, step, rounds, on, rtl):
     if const_expr(not c["ohold"]):
         ops = loads()
     if const_expr(c["cflag"]):
+        if const_expr(c["cflag"] == 2):
+            # one thread of the CTA waits for one of the last KDA tasks' flags
+            # (the gemv CTAs' tasks end last) before a thread a flag spins:
+            # device-scope loads from ~100 threads on each of 160 CTAs
+            late = nf - min(nf, 40) + c["bid"] % min(nf, 40)
+            if tid == 0:
+                c["poll"]([(c["cf"], late, 1)])
+            gpu.barrier()
         if tid < nf:
             if const_expr(c["nap"] > 0):
                 nap_wait(c["mb"], c["cf"], tid, c["nap"])
@@ -785,6 +819,15 @@ def k1_body(c, c2, cp, key, li):
     kda_tasks_run(c, c2, on, tls)
 
 
+def rekey(c, key):
+    """``RunBuild.fw`` 2: this thread's indices rebuilt (``c``'s) behind a
+    fresh read of the opaque zero -> (tid, bid)."""
+    if key.fw >= 2:
+        tid, bid, lane, wave = c["fresh"]()
+        c.update(tid=tid, bid=bid, lane=lane, wave=wave)
+    return c["tid"], c["bid"]
+
+
 @traced
 def k2_body(c, key):
     """K2 of the layer (``layer.build``'s kernel body for a KDA layer, its
@@ -861,6 +904,7 @@ def k2_body(c, key):
             run_sdown_early(c, bid, a["w_sd"])
             stamp(on, rtl, tid, 6)
     # ---- the routed experts
+    tid, bid = rekey(c, key)
     if const_expr(k2b.few_rows(s)):
         k2b.load_latq4(c)
     else:
@@ -878,6 +922,7 @@ def k2_body(c, key):
         k2b.stage_ug(c, task, ops)
         task = nxt
         ops = ops_n
+    tid, bid = rekey(c, key)
     stamp(on, tls, tid, 3)
     if const_expr(h_late):
         if bid < NA:
@@ -1043,7 +1088,7 @@ def build(key: RunBuild):
     name = (
         f"k3_mono_kda_run_s{s}_l{L}_nb{key.nblocks}_o{key.opt}_late{key.late}"
         f"_ip{key.inproj}_k{key.kda0}_cf{key.cflag}_tail{key.tail}_tab{key.tab}_nap{key.nap}"
-        f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}"
+        f"_xb{key.xb}n{key.xbn}_pre{key.pre}_oh{key.ohold}_xn{key.xnap}_om{key.omap}_wv{key.wv}_kd{key.kdr}_ug{key.ugp}_fw{key.fw}_nw{key.nwp}_sd{key.std}_gx{key.gx}"
         + ("_ns" if key.stream_states else "")
         + ("_ln" if key.lines else "")
         + ("_t" if key.timeline else "")
@@ -1057,14 +1102,19 @@ def build(key: RunBuild):
         # the row's opaque zero (``ROW_INTS``): nothing below is loop-invariant
         z64 = ent64(env, r0 + _AT["zero"] // 8)
         z = fx.Int32(z64)
-        tid = (env["w64"] + lane_iota(z)) & (THREADS - 1)
-        bid = (env["bid"] + z) & (BLOCKS - 1)
-        if const_expr(key.wv):
-            wave = (env["w64"] // 64 + z) & (THREADS // 64 - 1)
-            lane = lane_iota(z) & 63
-        else:
-            wave = tid // 64
-            lane = tid % 64
+
+        def indices(zz):
+            """(tid, bid, lane, wave) behind the opaque zero ``zz``."""
+            t = (env["w64"] + lane_iota(zz)) & (THREADS - 1)
+            b = (env["bid"] + zz) & (BLOCKS - 1)
+            if const_expr(key.wv):
+                return t, b, lane_iota(zz) & 63, (env["w64"] // 64 + zz) & (THREADS // 64 - 1)
+            return t, b, t % 64, t // 64
+
+        def fresh():
+            return indices(ent32(env, r0 + _AT["zero"] // 8))
+
+        tid, bid, lane, wave = indices(z)
         scratch, k1s = env["scratch"] + z64, env["k1s"] + z64
         rank = env["rank"] + z
         tagbase, health, alarm = env["tagbase"], env["health"] + z64, env["alarm"] + z64
@@ -1123,6 +1173,8 @@ def build(key: RunBuild):
             "xb": key.xb,
             "xbn": key.xbn,
             "pre": key.pre,
+            "nwp": key.nwp,
+            "st_defer": bool(key.std),
         }
         for region in kda.REGIONS + ("hrdy",):
             c1[region] = sreg(k1s, lay1[region][0], region)
@@ -1165,14 +1217,16 @@ def build(key: RunBuild):
                     preg(own, off, region), fx.Int64(par) * half
                 )
             rt = env["rt"]
+            tid2, bid2, lane2, wave2 = fresh() if key.fw else (tid, bid, lane, wave)
             c = {
                 "S": s,
                 "NS": ns,
                 "NB": key.nblocks,
-                "tid": tid,
-                "bid": bid,
-                "lane": lane,
-                "wave": wave,
+                "tid": tid2,
+                "bid": bid2,
+                "lane": lane2,
+                "wave": wave2,
+                "fresh": fresh,
                 "rank": rank,
                 "delta": True,
                 "reset": False,
@@ -1214,7 +1268,8 @@ def build(key: RunBuild):
                 "nap": key.nap,
                 "ohold": key.ohold,
                 "omap": key.omap,
-                "loads_first": bool(key.xb),
+                "loads_first": bool(key.xb and key.gx),
+                "ug_ptr": key.ugp,
             }
             c["tag_x"] = bool(key.opt & k2.OPT_TAG_X)
             c["batch"] = bool(key.opt & k2.OPT_BATCH)

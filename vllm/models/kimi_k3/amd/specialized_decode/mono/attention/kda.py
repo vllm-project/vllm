@@ -1580,15 +1580,19 @@ def kda_recur(c, k, req, h, ch):
         o = bf16r(butterfly(o, (16, 8, 4, 2, 1)))
         o = live0.select(o, fx.Float32(0.0))
         if const_expr(not c["ring"]):
-            slot = k["slots"][j]
-            if (slot > 0) & live0:
-                dst = rsrc(a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * 4)
-                bo.buffer_store(
-                    fx.Vector.from_elements(stv, fx.Float32),
-                    dst,
-                    k["head_off"],
-                    cache_modifier=c["st_cm"],
-                )
+            if const_expr(c.get("st_defer", False)):
+                # (the run kernel) the token's state kept: ``kda_state_flush``
+                k.setdefault("pend", []).append((j, list(stv)))
+            else:
+                slot = k["slots"][j]
+                if (slot > 0) & live0:
+                    dst = rsrc(a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * 4)
+                    bo.buffer_store(
+                        fx.Vector.from_elements(stv, fx.Float32),
+                        dst,
+                        k["head_off"],
+                        cache_modifier=c["st_cm"],
+                    )
         if lane % 32 == 0:
             fx.ptr_store(o, c["ol"] + (j * VCH + v))
     gpu.barrier()
@@ -1599,6 +1603,25 @@ def kda_recur(c, k, req, h, ch):
             ss = ss + x * x
         c["put"](c["onrm"], ((req * NH + h) * L + tid) * NVCH + ch, ss)
     gpu.barrier()
+
+
+@traced
+def kda_state_flush(c, k):
+    """``kda_recur``'s state stores, held back (``st_defer``) behind the task's
+    outputs: a wave's stores retire in order, so the task's ONRM put (and the
+    norm's poll behind it) otherwise waits for the 8 state stores in front."""
+    a = c["args"]
+    live0 = k["slot0"] > 0
+    for j, stv in k.get("pend", []):
+        slot = k["slots"][j]
+        if (slot > 0) & live0:
+            dst = rsrc(a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * 4)
+            bo.buffer_store(
+                fx.Vector.from_elements(stv, fx.Float32),
+                dst,
+                k["head_off"],
+                cache_modifier=c["st_cm"],
+            )
 
 
 @traced

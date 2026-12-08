@@ -1108,8 +1108,34 @@ def stage_ug(c, task, ops):
         t = fx.ptr_load(rt["order"] + (p0 + fx.min(lane % 16, n - 1))) // TOPK
     kb = lane // 16
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    ugp = c.get("ug_ptr", 0)
+    if const_expr(ugp):
+        # (the run kernel) the operands' LDS addresses as one base a region +
+        # a constant a step, the base made in the task (``ugp`` 2: behind a
+        # zero the compiler cannot fold, so no address is held across the
+        # tasks): a register a step (28) starves the MFMA chain of registers
+        # and its reads then go read / wait / MFMA, not a step ahead
+        h0 = half * (W13_STEPS // 2)
+        if const_expr(ugp >= 2):
+            h0 = h0 + (task >> 30)
+        qa = c["latq"] + (t * lq_row(c) + h0 * 16 + kb * 4)
+        if const_expr(few):
+            sq = c["latsc"] + (t * ls_row(c) + h0 * 4 + kb)
+        else:
+            sq = c["latsc"] + (t * (LAT // 128) + h0)
     for i in range_constexpr(len(steps)):
         st = steps[i]
+        if const_expr(ugp):
+            bw = fx.Vector(
+                fx.ptr_load(qa + 16 * i, result_type=fx.Vector.make_type(4, fx.Int32))
+            )
+            if const_expr(few):
+                sb = fx.ptr_load(sq + 4 * i)
+            else:
+                sb = (fx.ptr_load(sq + i) >> (kb * 8)) & 0xFF
+            sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
+            acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+            continue
         bw = fx.Vector(
             fx.ptr_load(
                 c["latq"] + (t * lq_row(c) + st * 16 + kb * 4),
