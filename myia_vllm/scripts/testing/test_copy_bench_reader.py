@@ -64,6 +64,13 @@ def test_without_a_window_every_passage_is_shown():
     assert reader.build_prompt(ROW, window=0) == reader.build_prompt(ROW)
 
 
+def test_reverse_lists_the_window_newest_first():
+    prompt = reader.build_prompt(ROW, window=4, reverse=True)
+    order = [prompt.index("[%s]" % pid) for pid in ("T", "B1", "C1", "C2")]
+    assert order == sorted(order, reverse=True)
+    assert reader.build_prompt(ROW) == reader.build_prompt(ROW, reverse=False)
+
+
 def test_a_first_broken_object_does_not_hide_the_answer():
     content = '{"broken": \n{"passage_id": "C2"}'
     assert reader.parse_answer(content, "u#1")["passage_id"] == "C2"

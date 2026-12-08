@@ -14,7 +14,8 @@ printed either: the bench is private in two of its four corpora.
 
 `--window N` shows a reader only the N last passages of each thread, under
 their ids from the bench: the task becomes "which of these" instead of "which
-of all".
+of all". `--reverse` lists them newest first, so a choice that follows the
+display order can be told from one that follows the content.
 """
 import argparse
 import json
@@ -42,8 +43,10 @@ def read_key(path=None):
     raise SystemExit("no VLLM_API_KEY in the environment or in --env-file")
 
 
-def build_prompt(row, window=0):
+def build_prompt(row, window=0, reverse=False):
     passages = row["passages"][-window:] if window > 0 else row["passages"]
+    if reverse:
+        passages = passages[::-1]
     lines = [INSTRUCTION, "", "Issue : %s" % row["id"],
              "Décision prise : %s" % row["decision"], "", "Passages :"]
     for pid, text in passages:
@@ -100,6 +103,7 @@ def main(argv=None):
     p.add_argument("--env-file", default=None)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--window", type=int, default=0)
+    p.add_argument("--reverse", action="store_true")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--timeout", type=float, default=240.0)
     a = p.parse_args(argv)
@@ -115,7 +119,7 @@ def main(argv=None):
             t0 = time.time()
             try:
                 content, usage = call(a.base_url, key, a.model,
-                                      build_prompt(row, a.window),
+                                      build_prompt(row, a.window, a.reverse),
                                       a.temperature, a.timeout)
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError,
                     KeyError) as exc:
