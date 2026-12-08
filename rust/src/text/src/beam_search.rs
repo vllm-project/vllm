@@ -32,7 +32,7 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use crate::error::{Error, Result};
 use crate::lower::{EffectiveSampling, PreparedTextRequest, resolve_max_tokens};
 use crate::output::{TextDecodeOptions, decoded_text_event_stream};
-use crate::request::{SamplingParams, TextRequest};
+use crate::request::{Logprobs as RequestedLogprobs, SamplingParams, TextRequest};
 use crate::{TextLlm, TextOutputStream};
 
 /// Parameters that only beam search reads; the rest come from the request.
@@ -377,7 +377,7 @@ pub fn validate_beam_search_request(
         // Read by beam search.
         temperature: _,
         max_tokens: _,
-        logprobs: _,
+        logprobs,
         ignore_eos: _,
         // Like Python, the per-step requests never apply the watermark.
         watermarking: _,
@@ -460,7 +460,11 @@ pub fn validate_beam_search_request(
             "bad_words_token_ids",
             bad_words_token_ids.as_ref().is_some_and(|ids| !ids.is_empty()),
         ),
-        ("logprob_token_ids", logprob_token_ids.is_some()),
+        // The OpenAI routes, the only ones with beam search, send token IDs here.
+        (
+            "logprob_token_ids",
+            logprob_token_ids.is_some() || matches!(logprobs, Some(RequestedLogprobs::TokenIds(_))),
+        ),
         ("structured_outputs", structured_outputs.is_some()),
         (
             "routed_experts_prompt_start",
@@ -496,15 +500,16 @@ fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> Sam
     let candidates = beam_width.get().saturating_mul(2).try_into().unwrap_or(i32::MAX);
     let logprobs = match request.logprobs {
         // `-1` (the whole vocabulary) is validated like any other request.
-        Some(requested) if requested < 0 => requested,
-        Some(requested) => requested.max(candidates),
-        None => candidates,
+        Some(RequestedLogprobs::TopK(requested)) if requested < 0 => requested,
+        Some(RequestedLogprobs::TopK(requested)) => requested.max(candidates),
+        // Token-ID lists are rejected by `validate_beam_search_request`.
+        _ => candidates,
     };
     SamplingParams {
         temperature: request.temperature,
         watermarking: Some(false),
         max_tokens: Some(1),
-        logprobs: Some(logprobs),
+        logprobs: Some(RequestedLogprobs::TopK(logprobs)),
         skip_reading_prefix_cache: request.skip_reading_prefix_cache,
         ..SamplingParams::neutral()
     }
@@ -571,7 +576,10 @@ impl TextLlm {
         eos_token_ids.sort_unstable();
         eos_token_ids.dedup();
         let user_max_tokens = request.sampling_params.max_tokens;
-        let requested_logprobs = request.sampling_params.logprobs;
+        let requested_logprobs = match request.sampling_params.logprobs {
+            Some(RequestedLogprobs::TopK(n)) => Some(n),
+            _ => None,
+        };
         let ignore_eos = request.sampling_params.ignore_eos;
         request.sampling_params = step_sampling_params(&request.sampling_params, beam_width);
 
@@ -1097,6 +1105,15 @@ mod tests {
         assert!(matches!(
             validate_beam_search_request(&request.sampling_params, &request.decode_options),
             Err(Error::UnsupportedWithBeamSearch { param: "stop" })
+        ));
+
+        let mut request = TextRequest::for_test();
+        request.sampling_params.logprobs = Some(RequestedLogprobs::TokenIds(vec![1]));
+        assert!(matches!(
+            validate_beam_search_request(&request.sampling_params, &request.decode_options),
+            Err(Error::UnsupportedWithBeamSearch {
+                param: "logprob_token_ids"
+            })
         ));
     }
 }
