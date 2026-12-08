@@ -22,6 +22,7 @@ from tests.utils import multi_gpu_marks
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+from vllm.models.nemotron_shortcut.nvidia import gdp_front
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaAttentionImpl
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
@@ -108,6 +109,11 @@ def sdsa_decode_paths(model: torch.nn.Module) -> list[tuple[bool, bool, int]]:
             requests = getattr(impl, "dcp_requests_per_token", 0)
             paths.append((impl.nvfp4_kv, impl.nvfp4_native, requests))
     return paths
+
+
+def gdp_front_counters(worker) -> dict:
+    """This worker's GDP front-end fusion counters ('calls': fused launches)."""
+    return dict(gdp_front.STATS)
 
 
 def run(path, index_topk, **kwargs) -> tuple[list, dict]:
@@ -204,15 +210,30 @@ def long_then_shared(llm) -> list:
     return outputs
 
 
-def run_dcp(path, dcp: int, kv_cache_dtype: str) -> tuple[list, dict, list]:
+# Inductor's matmul padding, the same in every engine of a run: forced pads the
+# GDP in_proj's 2316 columns per rank to 2320, whose rows take the fused GDP
+# front end; disabled keeps 2316, whose rows take the unfused path. Left to
+# Inductor's timing in each compile, two engines could take different paths.
+SHAPE_PADDING = {
+    "forced": {"force_shape_pad": True},
+    "disabled": {"shape_padding": False},
+}
+
+
+def run_dcp(
+    path, dcp: int, kv_cache_dtype: str, padding: str
+) -> tuple[list, dict, list]:
     """long_then_shared over `dcp` DCP ranks on `kv_cache_dtype` K/V, with
-    MTP, FULL decode CUDA graphs and prefix caching; and each worker's SDSA
-    decode paths after it."""
+    MTP, FULL decode CUDA graphs, prefix caching and SHAPE_PADDING[padding];
+    and each worker's SDSA decode paths after it. Every worker launches the
+    fused GDP front end with padding forced, and never with it disabled."""
 
-    def generate(llm) -> tuple[list, list]:
-        return long_then_shared(llm), llm.apply_model(sdsa_decode_paths)
+    def generate(llm) -> tuple[list, list, list]:
+        outputs = long_then_shared(llm)
+        paths = llm.apply_model(sdsa_decode_paths)
+        return outputs, paths, llm.collective_rpc(gdp_front_counters)
 
-    (outputs, paths), metrics = run(
+    (outputs, paths, counters), metrics = run(
         path,
         K,
         generate=generate,
@@ -225,9 +246,15 @@ def run_dcp(path, dcp: int, kv_cache_dtype: str) -> tuple[list, dict, list]:
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
             "cudagraph_capture_sizes": [3, 6, 9, 12],
+            "inductor_compile_config": SHAPE_PADDING[padding],
         },
         kernel_config={"enable_jit_warmup": True},  # as served
     )
+    calls = [stats.get("calls", 0) for stats in counters]
+    if padding == "forced":
+        assert all(n > 0 for n in calls), counters
+    else:
+        assert not any(calls), counters
     return outputs, metrics, paths
 
 
@@ -269,7 +296,8 @@ DCP_DECODE_BOUNDS = {"auto": (0.1, 0.02, 2), "nvfp4": (0.1, 0.02, 2)}
     ],
     ids=["bf16", "nvfp4"],
 )
-def test_sdsa_engine_dcp(tmp_path, monkeypatch, kv_cache_dtype) -> None:
+@pytest.mark.parametrize("padding", list(SHAPE_PADDING))
+def test_sdsa_engine_dcp(tmp_path, monkeypatch, kv_cache_dtype, padding) -> None:
     """Two DCP ranks against tensor parallelism alone, bounded by two runs
     without DCP (the floor). The dense prefill selector and the union prefill
     core keep prefill selections the same run to run, under DCP as without
@@ -277,12 +305,12 @@ def test_sdsa_engine_dcp(tmp_path, monkeypatch, kv_cache_dtype) -> None:
     token core's rows can differ run to run, as measured without DCP). Prefill
     rows attend over the context gathered from the ranks as TP's do, so a
     prompt prefilled alone matches TP's rows bit for bit given the same
-    compiled kernels; between engines that compile the model separately, the
-    rows of the step that completes the prompt can move by a few hundredths,
-    without DCP too (the repeat run loads the first run's compiled graphs, so
-    the floor does not show it), so prefill rows are bounded like decode rows:
-    0.1 past twice the floor (0.002 on average). The layer tests check the
-    gather itself.
+    compiled kernels. The engines compile the model separately (the repeat
+    run loads the first run's compiled graphs), so every engine of a case
+    takes the same matmul padding, with the fused GDP front end (forced) and
+    with the unfused path (disabled). Prefill rows keep the decode rows'
+    bound: 0.1 past twice the floor (0.002 on average). The layer tests check
+    the gather itself.
     Decode rows merge each rank's BF16 partial output by LSE in FP32: their
     logprobs also move by a few BF16 roundings through the layers, at most
     0.1 (0.02 on average) past twice the floor, on the greedy tokens both runs
@@ -304,9 +332,9 @@ def test_sdsa_engine_dcp(tmp_path, monkeypatch, kv_cache_dtype) -> None:
     nvfp4 = kv_cache_dtype == "nvfp4"
     core = "token" if nvfp4 else "union"
     save_tiny_checkpoint(tmp_path, sdsa_prefill_fused=False, sdsa_prefill_core=core)
-    tp, tp_metrics, tp_paths = run_dcp(tmp_path, 1, kv_cache_dtype)
-    repeat, _, _ = run_dcp(tmp_path, 1, kv_cache_dtype)
-    dcp, dcp_metrics, dcp_paths = run_dcp(tmp_path, 2, kv_cache_dtype)
+    tp, tp_metrics, tp_paths = run_dcp(tmp_path, 1, kv_cache_dtype, padding)
+    repeat, _, _ = run_dcp(tmp_path, 1, kv_cache_dtype, padding)
+    dcp, dcp_metrics, dcp_paths = run_dcp(tmp_path, 2, kv_cache_dtype, padding)
 
     for name, paths, requests in (("TP", tp_paths, 0), ("TP + DCP", dcp_paths, 1)):
         layers = [layer for worker in paths for layer in worker]
