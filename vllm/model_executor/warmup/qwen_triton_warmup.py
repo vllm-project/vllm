@@ -461,12 +461,12 @@ def _warm_gdn_replayssm_verify_kernel(
     num_spec_tokens: int,
     max_num_reqs: int,
 ) -> None:
-    """Compile the ReplaySSM verify kernel for every value tile the request
-    count can select, with both `mixed_qkv` layouts serving passes: the packed
-    QKVZ view (pure decode) and contiguous rows (mixed batches)."""
+    """Compile the ReplaySSM verify kernels for every kernel and launch config
+    the request count can select, with both `mixed_qkv` layouts serving passes:
+    the packed QKVZ view (pure decode) and contiguous rows (mixed batches)."""
     from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
         gdn_replayssm_verify,
-        gdn_replayssm_verify_block_v,
+        gdn_replayssm_verify_variant,
     )
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -475,15 +475,15 @@ def _warm_gdn_replayssm_verify_kernel(
         config.replayssm_verify
     )
     state_fp32 = state.dtype == torch.float32
-    # The smallest request count that selects each value tile.
-    request_counts: dict[int, int] = {}
-    for num_reqs in range(1, max_num_reqs + 1):
-        block_v = gdn_replayssm_verify_block_v(
-            num_reqs, config.hv, config.v, state_fp32
-        )
-        request_counts.setdefault(block_v, num_reqs)
-
     tokens_per_req = num_spec_tokens + 1
+    # The smallest request count that selects each kernel and launch config.
+    request_counts: dict[tuple, int] = {}
+    for num_reqs in range(1, max_num_reqs + 1):
+        variant = gdn_replayssm_verify_variant(
+            num_reqs, config.hv, config.v, tokens_per_req, state_fp32
+        )
+        request_counts.setdefault(variant, num_reqs)
+
     for num_reqs in request_counts.values():
         num_tokens = num_reqs * tokens_per_req
         mixed_qkvz = torch.zeros(

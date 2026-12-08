@@ -287,6 +287,286 @@ def _gdn_replayssm_verify_kernel(
         tl.store(p_h0, b_hc.to(p_h0.dtype.element_ty))
 
 
+@triton.jit
+def _split_rows(x, BT: tl.constexpr):
+    """[2*BT, N] -> (rows [0, BT), rows [BT, 2*BT))."""
+    N: tl.constexpr = x.shape[1]
+    return tl.split(tl.permute(tl.reshape(x, (2, BT, N)), (1, 2, 0)))
+
+
+@triton.jit(do_not_specialize=["stride_slot_indices"])
+def _gdn_replayssm_verify_fp32_kernel(
+    mixed_qkv,
+    b,
+    a,
+    A_log,
+    dt_bias,
+    state,
+    d_cache,
+    k_cache,
+    g_cache,
+    ring_start,
+    num_committed,
+    slot_indices,
+    cu_seqlens,
+    out,
+    stride_slot_indices,
+    stride_ring_start,
+    stride_num_committed,
+    stride_qkv_row,
+    stride_b_row,
+    stride_a_row,
+    stride_state_slot,
+    stride_d_slot,
+    stride_k_slot,
+    stride_g_slot,
+    scale,
+    T: tl.constexpr,
+    LOGICAL_WINDOW: tl.constexpr,
+    R: tl.constexpr,
+    BT: tl.constexpr,
+    BH: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    BK: tl.constexpr,
+    BKF: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    PAD_SLOT_ID: tl.constexpr,
+):
+    """The verify step of `_gdn_replayssm_verify_kernel` in fp32 FMAs, for fp32
+    states with many rows.
+
+    One warp per program streams its `[BV, K]` tile of h0 in K chunks. V is the
+    last axis of every product, so it spans the lanes while the token and K
+    axes stay in each thread: the K sums are register FMA chains, with no
+    tensor-core operand splits or cross-lane reductions.
+    """
+    BKH: tl.constexpr = 16  # K chunk of the history-key pass
+    BKD: tl.constexpr = 8  # history rows per chunk of the history read
+    NV: tl.constexpr = V // BV
+    i_nh, i_v = tl.program_id(0) // NV, tl.program_id(0) % NV
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+    n_tok = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
+    if n_tok <= 0:
+        return
+    o_k = tl.arange(0, K)
+    o_v = i_v * BV + tl.arange(0, BV)
+    o_t = tl.arange(0, BT)
+    o_hist = tl.arange(0, BH)
+    mask_t = o_t < n_tok
+    p_out = out + ((bos + o_t[:, None]) * HV + i_hv) * V + o_v[None, :]
+
+    slot = tl.load(slot_indices + i_n * stride_slot_indices).to(tl.int64)
+    if slot == PAD_SLOT_ID:
+        tl.store(
+            p_out, tl.zeros([BT, BV], dtype=out.dtype.element_ty), mask=mask_t[:, None]
+        )
+        return
+
+    start = tl.load(ring_start + slot * stride_ring_start)
+    committed = tl.load(num_committed + slot * stride_num_committed)
+    flush = (committed + n_tok) > LOGICAL_WINDOW
+    is_hist = o_hist < committed
+    hist_rows = ((start + o_hist) % R).to(tl.int64)
+    last_row = ((start + committed - 1 + R) % R).to(tl.int64)
+
+    d_base = d_cache + slot * stride_d_slot + i_hv * R * V
+    k_base = k_cache + slot * stride_k_slot + i_h * R * K
+    g_base = g_cache + slot * stride_g_slot + i_hv * R
+    b_Gh = tl.load(g_base + hist_rows, mask=is_hist, other=0.0)
+    g_start = tl.load(g_base + last_row, mask=committed > 0, other=0.0)
+
+    rows = bos + o_t
+    x = tl.load(a + rows * stride_a_row + i_hv, mask=mask_t, other=0.0).to(tl.float32)
+    x += tl.load(dt_bias + i_hv).to(tl.float32)
+    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    neg_A = -tl.exp(tl.load(A_log + i_hv).to(tl.float32))
+    b_g = tl.where(mask_t, neg_A * softplus, 0.0)
+    b_beta = tl.load(b + rows * stride_b_row + i_hv, mask=mask_t, other=0.0)
+    b_beta = tl.where(mask_t, tl.sigmoid(b_beta.to(tl.float32)), 0.0)
+    b_G_local = tl.cumsum(b_g, 0)
+    b_G = g_start + b_G_local
+
+    # The new queries and keys as one operand X = [q; k] of 2*BT rows.
+    o_x = tl.arange(0, 2 * BT)
+    x_t = o_x % BT
+    x_is_k = o_x >= BT
+    mask_x = x_t < n_tok
+    p_x = (
+        mixed_qkv
+        + (bos + x_t)[:, None] * stride_qkv_row
+        + (i_h + tl.where(x_is_k, H, 0))[:, None] * K
+    )
+    b_x = tl.load(p_x + o_k[None, :], mask=mask_x[:, None], other=0).to(tl.float32)
+    x_norm = tl.rsqrt(tl.sum(b_x * b_x, 1) + 1e-6) * tl.where(x_is_k, 1.0, scale)
+    # G of each X row.
+    b_Gx = g_start + tl.sum(
+        tl.where(o_t[None, :] <= x_t[:, None], b_g[None, :], 0.0), axis=1
+    )
+    write_k = (i_v == 0) & (i_hv % (HV // H) == 0)
+    w_rows_x = ((start + committed + x_t) % R).to(tl.int64)
+
+    # X against the history keys and itself (no h0): a short pass, which also
+    # appends the new keys to the ring.
+    o_kh = tl.arange(0, BKH)
+    acc_hx = tl.zeros([2 * BT, BH], dtype=tl.float32)  # X K_hist^T
+    acc_xx = tl.zeros([2 * BT, 2 * BT], dtype=tl.float32)  # X X^T
+    for i_k in range(K // BKH):
+        o_c = i_k * BKH + o_kh
+        b_xc = tl.load(p_x + o_c[None, :], mask=mask_x[:, None], other=0)
+        b_xc = b_xc.to(tl.float32) * x_norm[:, None]
+        b_kht = tl.load(
+            k_base + hist_rows[None, :] * K + o_c[:, None],
+            mask=is_hist[None, :],
+            other=0,
+        ).to(tl.float32)
+        acc_hx += tl.sum(b_xc[:, :, None] * b_kht[None, :, :], axis=1)
+        acc_xx += tl.sum(b_xc[:, :, None] * tl.trans(b_xc)[None, :, :], axis=1)
+        if write_k:
+            tl.store(
+                k_base + w_rows_x[:, None] * K + o_c[None, :],
+                b_xc.to(k_cache.dtype.element_ty),
+                mask=(x_is_k & mask_x)[:, None],
+            )
+
+    # X h0^T over the [K, BV] tile of h0 (the cache stores [HV, V, K]).
+    p_h0 = state + slot * stride_state_slot + i_hv * V * K + o_v[None, :] * K
+    o_kc = tl.arange(0, BK)
+    acc_h = tl.zeros([2 * BT, BV], dtype=tl.float32)
+    for i_k in tl.range(K // BK, num_stages=NUM_STAGES):
+        o_c = i_k * BK + o_kc
+        b_xc = tl.load(p_x + o_c[None, :], mask=mask_x[:, None], other=0)
+        b_xc = b_xc.to(tl.float32) * x_norm[:, None]
+        b_ht = tl.load(p_h0 + o_c[:, None]).to(tl.float32)
+        acc_h += tl.sum(b_xc[:, :, None] * b_ht[None, :, :], axis=1)
+
+    # X through the live state:
+    # x S = exp(G_x) x h0 + sum_j exp(G_x - G_j) (x . k_j) d_j,
+    # the history term in chunks of BKD rows, like the h0 term.
+    hist_coeff = tl.where(
+        is_hist[None, :], acc_hx * tl.exp(b_Gx[:, None] - b_Gh[None, :]), 0.0
+    )
+    hist_coeff = tl.reshape(hist_coeff, (2 * BT, BH // BKD, BKD))
+    o_cd = tl.arange(0, BH // BKD)
+    o_kd = tl.arange(0, BKD)
+    b_y = acc_h * tl.exp(b_Gx)[:, None]
+    for c in tl.static_range(BH // BKD):
+        coeff_c = tl.sum(tl.where(o_cd[None, :, None] == c, hist_coeff, -0.0), axis=1)
+        rows_c = c * BKD + o_kd
+        b_dc = tl.load(
+            d_base + ((start + rows_c) % R).to(tl.int64)[:, None] * V + o_v[None, :],
+            mask=(rows_c < committed)[:, None],
+            other=0,
+        ).to(tl.float32)
+        b_y += tl.sum(coeff_c[:, :, None] * b_dc[None, :, :], axis=1)
+    q_read, k_read = _split_rows(b_y, BT)
+    # X K_new^T: the columns of the keys.
+    _, xk = _split_rows(acc_xx, BT)
+    b_qk, b_kk = _split_rows(tl.trans(xk), BT)
+
+    b_v = tl.load(
+        mixed_qkv
+        + rows[:, None] * stride_qkv_row
+        + 2 * H * K
+        + i_hv * V
+        + o_v[None, :],
+        mask=mask_t[:, None],
+        other=0,
+    ).to(tl.float32)
+    b_rhs = b_beta[:, None] * (b_v - k_read)
+    new_decay = tl.exp(b_G[:, None] - b_G[None, :])
+    b_A = tl.where(
+        o_t[:, None] > o_t[None, :],
+        b_beta[:, None] * b_kk * new_decay,
+        0.0,
+    )
+    # Forward substitution on the strictly lower T x T system (T <= 4).
+    b_D = tl.zeros([BT, BV], dtype=tl.float32)
+    for row in range(T):
+        row_mask = o_t == row
+        rhs_row = tl.sum(tl.where(row_mask[:, None], b_rhs, 0.0), axis=0)
+        a_row = tl.sum(tl.where(row_mask[:, None], b_A, 0.0), axis=0)
+        d_row = rhs_row - tl.sum(a_row[:, None] * b_D, axis=0)
+        b_D += tl.where(row_mask[:, None], d_row[None, :], 0.0)
+
+    b_q_new_coeff = tl.where(o_t[:, None] >= o_t[None, :], b_qk * new_decay, 0.0)
+    b_q_new = tl.zeros([BT, BV], dtype=tl.float32)
+    for row in range(T):
+        row_mask = o_t == row
+        coeff_row = tl.sum(tl.where(row_mask[:, None], b_q_new_coeff, 0.0), axis=0)
+        q_new_row = tl.sum(coeff_row[:, None] * b_D, axis=0)
+        b_q_new += tl.where(row_mask[:, None], q_new_row[None, :], 0.0)
+    tl.store(p_out, (q_read + b_q_new).to(out.dtype.element_ty), mask=mask_t[:, None])
+
+    # Append this step's rows after the committed ones (the keys were written
+    # above). After a flush they belong to the new checkpoint, so their decay is
+    # local to this step.
+    w_rows = ((start + committed + o_t) % R).to(tl.int64)
+    tl.store(
+        d_base + w_rows[:, None] * V + o_v[None, :],
+        b_D.to(d_cache.dtype.element_ty),
+        mask=mask_t[:, None],
+    )
+    if i_v == 0:
+        tl.store(g_base + w_rows, tl.where(flush, b_G_local, b_G), mask=mask_t)
+
+    if flush:
+        # Fold the committed rows into h0 (the checkpoint flush):
+        # h0' = exp(g_start) h0 + sum_j exp(g_start - G_j) k_j d_j^T.
+        # Each program owns its [BV, K] tile of h0, so the in-place store
+        # races with no reader.
+        b_Dc = tl.load(
+            d_base + hist_rows[:, None] * V + o_v[None, :],
+            mask=is_hist[:, None],
+            other=0,
+        ).to(tl.float32)
+        b_Dc *= tl.where(is_hist, tl.exp(g_start - b_Gh), 0.0)[:, None]
+        h0_decay = tl.exp(g_start)
+        o_kf = tl.arange(0, BKF)
+        for i_k in range(K // BKF):
+            o_c = i_k * BKF + o_kf
+            b_ht = tl.load(p_h0 + o_c[:, None]).to(tl.float32) * h0_decay
+            for j in tl.static_range(BH):
+                # Row j of b_Dc is a register pick: the -0.0 fill folds away.
+                dc_j = tl.sum(tl.where(o_hist[:, None] == j, b_Dc, -0.0), axis=0)
+                k_j = tl.load(
+                    k_base + ((start + j) % R).to(tl.int64) * K + o_c,
+                    mask=j < committed,
+                    other=0,
+                ).to(tl.float32)
+                b_ht += k_j[:, None] * dc_j[None, :]
+            tl.store(p_h0 + o_c[:, None], b_ht.to(p_h0.dtype.element_ty))
+
+
+def gdn_replayssm_verify_fp32_config(
+    num_requests: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    query_len: int,
+    state_fp32: bool,
+) -> tuple[int, int, int, int] | None:
+    """Launch config `(block_v, block_k, block_k_fold, num_stages)` of
+    `_gdn_replayssm_verify_fp32_kernel`, or None to use the whole-tile kernel.
+
+    Measured on H200 with Qwen3.5/3.6 heads. The fp32 kernel wins for fp32
+    states with up to 4 tokens per row once rows x value heads reach 512; the
+    whole-tile kernel keeps smaller batches (lower latency), longer rows and
+    16-bit states (native tensor-core dots).
+    """
+    head_tiles = num_requests * num_v_heads
+    if not state_fp32 or query_len > 4 or head_tiles < 512:
+        return None
+    if head_tiles < 1024:
+        return min(64, head_v_dim), 8, 8, 3
+    return min(128, head_v_dim), 8, 8, 3
+
+
 def gdn_replayssm_verify_block_v(
     num_requests: int, num_v_heads: int, head_v_dim: int, state_fp32: bool
 ) -> int:
@@ -372,9 +652,7 @@ def gdn_replayssm_verify(
     head_tiles = num_requests * HV
     state_fp32 = state.dtype == torch.float32
     ring_fp32 = d_cache.dtype == torch.float32
-    block_v = gdn_replayssm_verify_block_v(num_requests, HV, V, state_fp32)
-
-    _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
+    args = (
         mixed_qkv,
         b,
         a,
@@ -400,6 +678,8 @@ def gdn_replayssm_verify(
         k_cache.stride(0),
         g_cache.stride(0),
         scale,
+    )
+    shape = dict(
         T=T,
         LOGICAL_WINDOW=logical_window,
         R=R,
@@ -410,14 +690,54 @@ def gdn_replayssm_verify(
         HV=HV,
         K=K,
         V=V,
+        PAD_SLOT_ID=NULL_BLOCK_ID,
+    )
+
+    fp32_config = gdn_replayssm_verify_fp32_config(num_requests, HV, V, T, state_fp32)
+    if fp32_config is not None and K >= 16:
+        block_v, block_k, block_k_fold, num_stages = fp32_config
+        _gdn_replayssm_verify_fp32_kernel[(head_tiles * (V // block_v),)](
+            *args,
+            **shape,
+            BV=block_v,
+            BK=block_k,
+            BKF=block_k_fold,
+            NUM_STAGES=num_stages,
+            num_warps=1,
+        )
+        return
+
+    block_v = gdn_replayssm_verify_block_v(num_requests, HV, V, state_fp32)
+    _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
+        *args,
+        **shape,
         BV=block_v,
         DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(d_cache.dtype),
         STATE_FP32=state_fp32,
         STATE_BF16=state.dtype == torch.bfloat16,
         RING_FP32=ring_fp32,
-        PAD_SLOT_ID=NULL_BLOCK_ID,
         num_warps=4,
         num_stages=1,
+    )
+
+
+def gdn_replayssm_verify_variant(
+    num_requests: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    query_len: int,
+    state_fp32: bool,
+) -> tuple:
+    """The kernel and launch config `gdn_replayssm_verify` picks for
+    `num_requests` rows (the compile variants the warmup covers)."""
+    fp32_config = gdn_replayssm_verify_fp32_config(
+        num_requests, num_v_heads, head_v_dim, query_len, state_fp32
+    )
+    if fp32_config is not None:
+        return ("fp32", *fp32_config)
+    return (
+        "tile",
+        gdn_replayssm_verify_block_v(num_requests, num_v_heads, head_v_dim, state_fp32),
     )
 
 
