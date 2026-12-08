@@ -134,6 +134,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         # the one where the tensors were created.
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
+        self.copy_stream = copy_stream
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
@@ -191,6 +192,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes."""
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
+
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
@@ -237,6 +243,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if self.pending_aux_output is not None:
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
+            )
+            self.model_runner_output.aux_dropped_objects = (
+                self.pending_aux_output.take_dropped_objects()
             )
 
         if self._has_fault is not None and self._has_fault.item():

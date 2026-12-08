@@ -42,6 +42,7 @@ impl TestLlm {
                 model_dtype: None,
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
+                is_kv_consumer: false,
                 vllm_version: "test".to_string(),
                 fingerprint: Some(LlmFingerprint {
                     vllm_version: "test".to_string(),
@@ -188,8 +189,10 @@ async fn provided_llm_is_served_and_shut_down() {
     let config = server_config(model_dir.path(), &socket);
     let (llm, shut_down) = TestLlm::tracked();
     let shutdown = CancellationToken::new();
-    let server =
-        tokio::spawn(Server::new(config, LlmSource::Provided(llm)).serve(shutdown.clone()));
+    let server = tokio::spawn(
+        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+            .serve(shutdown.clone()),
+    );
 
     assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 200);
     // Generation goes through the provided `Llm`, whose unavailability maps to
