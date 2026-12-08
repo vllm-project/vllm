@@ -247,6 +247,40 @@ def test_qk_norm_rope_keeps_norm_rounding_and_fp32_rotation(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("rows,more", [(511, 512), (2048, 2049)])
+@torch.inference_mode()
+def test_qk_norm_without_rotary_is_batch_invariant(monkeypatch, rows, more):
+    """Under VLLM_BATCH_INVARIANT a token's q and k ignore the other tokens."""
+    from vllm import envs
+    from vllm.models.beam import beam_qk_norm_rope
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    torch.manual_seed(0)
+    head_dim, q_heads, k_heads = 128, 48, 8
+    q = torch.randn(more, q_heads * head_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(more, k_heads * head_dim, device="cuda", dtype=torch.bfloat16)
+    qw = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+    kw = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+
+    def run(tokens):
+        positions = torch.arange(tokens, device="cuda")
+        return beam_qk_norm_rope(
+            q[:tokens].contiguous(),
+            k[:tokens].contiguous(),
+            qw,
+            kw,
+            1e-6,
+            positions,
+            None,
+            head_dim,
+        )
+
+    # The same tokens alone and as the first rows of a larger step.
+    for alone, together in zip(run(rows), run(more)):
+        assert torch.equal(alone, together[:rows])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("rows", [1, 8, 513, 2049])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("nhd", [False, True])

@@ -4,6 +4,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
@@ -208,7 +209,9 @@ def beam_qk_norm_rope(
     q_out, k_out = torch.empty_like(q), torch.empty_like(k)
     q_heads, k_heads = q.shape[-1] // head_dim, k.shape[-1] // head_dim
     if q.shape[0]:
-        if rotary_dim or q.shape[0] < 512:
+        # The tile and warp count lay out the head's squares for `tl.sum`, which
+        # sets the order of the additions: keep one choice under batch invariance.
+        if rotary_dim or q.shape[0] < 512 or envs.VLLM_BATCH_INVARIANT:
             tile, warps = 4, 4
         elif q.shape[0] <= 2048:
             tile, warps = 16, 8

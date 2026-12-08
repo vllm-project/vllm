@@ -89,6 +89,39 @@ def test_beam_conv_residual_norm(rows, width, query, group, taps, warps, dtype):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("rows,more", [(256, 257), (4095, 4096)])
+def test_beam_conv_residual_norm_is_batch_invariant(monkeypatch, rows, more):
+    """Under VLLM_BATCH_INVARIANT a row's result ignores the number of rows."""
+    from vllm import envs
+    from vllm.models.beam import conv_residual_norm
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    torch.manual_seed(1)
+    width, query, group, taps = 5120, 8, 16, 2
+    hidden = torch.randn(more, width, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn_like(hidden)
+    weight = torch.randn(width, device="cuda", dtype=torch.bfloat16)
+    base = torch.randn(taps, width, device="cuda", dtype=torch.bfloat16)
+    delta = torch.randn(more, taps, width // group, device="cuda", dtype=torch.bfloat16)
+
+    def run(count):
+        return conv_residual_norm(
+            hidden[:count].contiguous(),
+            delta[:count].contiguous(),
+            base,
+            residual[:count].clone(),
+            weight,
+            1e-6,
+            query,
+            group,
+        )
+
+    # The same rows alone and as the first rows of a larger call.
+    for alone, together in zip(run(rows), run(more)):
+        assert torch.equal(alone, together[:rows])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "batch,num_groups,group_size,block_size,taps",
