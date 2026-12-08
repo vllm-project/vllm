@@ -36,7 +36,7 @@ def prefetch_action(hashes=HASHES, version=PREFETCH_ACTION_VERSION) -> KvHintAct
 def other_action() -> KvHintAction:
     return KvHintAction(
         action_id="a-2",
-        action_type="agenthint.session",
+        action_type="kv.retain",
         action_version="1.0",
         payload={},
     )

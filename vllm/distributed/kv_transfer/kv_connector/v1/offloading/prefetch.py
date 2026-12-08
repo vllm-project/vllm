@@ -20,7 +20,7 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
 
 logger = init_logger(__name__)
 
-PREFETCH_ACTION_TYPE = "agenthint.prefetch"
+PREFETCH_ACTION_TYPE = "kv.prefetch"
 """Action type of a prefetch hint. Payload is {"block_hashes": [<hex>, ...]}."""
 
 PREFETCH_ACTION_VERSION = "1.0"
