@@ -135,6 +135,9 @@ Legend:
     --dataset-path /datasets/VisionArena-Chat/ --hf-name lmarena-ai/VisionArena-Chat
     ```
 
+For AIMO benchmark commands that use `AI-MO/` dataset IDs, replace the `AI-MO/`
+prefix with `project-numina/`.
+
 ## Examples
 
 ### 🚀 Online Benchmark

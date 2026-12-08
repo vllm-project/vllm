@@ -3807,24 +3807,11 @@ Please generate the new code file in the "New file" section below."""  # noqa: E
 class AIMODataset(HuggingFaceDataset):
     """Dataset class for processing a AIMO dataset with reasoning questions."""
 
-    _LEGACY_DATASET_PATHS = {
-        "AI-MO/aimo-validation-aime": "project-numina/aimo-validation-aime",
-        "AI-MO/NuminaMath-1.5": "project-numina/NuminaMath-1.5",
-        "AI-MO/NuminaMath-CoT": "project-numina/NuminaMath-CoT",
+    SUPPORTED_DATASET_PATHS = {
+        "project-numina/aimo-validation-aime",
+        "project-numina/NuminaMath-1.5",
+        "project-numina/NuminaMath-CoT",
     }
-    SUPPORTED_DATASET_PATHS = set(_LEGACY_DATASET_PATHS) | set(
-        _LEGACY_DATASET_PATHS.values()
-    )
-
-    def load_data(self) -> None:
-        dataset_path = self.dataset_path
-        if (
-            dataset_path is not None
-            and dataset_path in self._LEGACY_DATASET_PATHS
-            and not Path(dataset_path).exists()
-        ):
-            self.dataset_path = self._LEGACY_DATASET_PATHS[dataset_path]
-        super().load_data()
 
     def sample(
         self,

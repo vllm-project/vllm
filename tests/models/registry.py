@@ -1318,7 +1318,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
             "in Transformers v5."
         },
     ),
-    "Ovis2_6ForCausalLM": _HfExamplesInfo("", is_available_online=False),
+    "Ovis2_6ForCausalLM": _HfExamplesInfo("ATH-MaaS/OvisOCR", trust_remote_code=True),
     "Ovis2_6_MoeForCausalLM": _HfExamplesInfo(
         "ATH-MaaS/Ovis2.6-30B-A3B", trust_remote_code=True
     ),
