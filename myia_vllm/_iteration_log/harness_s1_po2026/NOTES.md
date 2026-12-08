@@ -1022,4 +1022,44 @@ baseline **75.0 %**; confidence 16 high, 7 medium, 1 low; `who` 22 `us`, 2 `user
 reaching 10. It tests the reading of a short thread's last exchange, not navigation of a long one. A bar passed
 here does not transfer to long threads without a corpus that has them.
 
+### C5 result: bar 1 fails on both passes — S1 is parked as a reading list
+
+Two passes only, as pre-registered (`--repairs 1 --thinking --workers 4`, Mellum `po2026-mellum-awq`, no error);
+results opened together. 23 of the 24 units are model-read: `#145`'s gold is `registre` and the arm's admissible
+set refuses it (no registry marker, no user-wait wording, and the producer answers `next = lane`), so it is counted
+outside the agreement, never as a model error.
+
+| pass | delivered | agreement (model-read) | agreement on delivered | evidence on the gold passage | bar 1 | bar 2 | bar 3 |
+|---|---|---|---|---|---|---|---|
+| greedy, seed 42, 16 K | 16/23 | 17/23 = **73.9 %** | 10/16 = 62.5 % | 6/16 = **37.5 %** | **FAIL** (3) | fail | fail |
+| sampled 0.6, seed 43, 32 K | 17/23 | 19/23 = **82.6 %** | 13/17 = 76.5 % | 9/17 = **52.9 %** | **FAIL** (3) | pass | pass |
+
+**Bar 1 fails on both**: a nudge is delivered on `#114`, `#118` and `#137`, whose gold is `pause` — three of the
+four pauses, in both passes. The mechanism is one and the same, and it is the mirror of the C4 error: each of the
+three threads carries an **explicit pause with a resume condition** ("pause explicite, condition de reprise =
+étapes 1 et 2 réalisées" for `#118`; "Aucune action de régénération tant que le rendu n'a pas été relu" for
+`#137`; "doit rester `false` … jusqu'à validation du wrapper sécurisé" for `#114`). The producer's `next` names
+**the condition's actor** — `lane` for `#114`, `user` for `#118`, `lane` in the sampled pass for `#137` — and the
+rule reads an actor as an assignment. C4 copied someone else's decision into a pause's condition; v15 reads a
+pause's condition as an assignment. The two fields did not remove the confusion, they moved it.
+
+The one structural limit that remains is separate: **`registre` is admissible on a test, and the test refused
+`#145`** while the gold says `registre` (both readers, one `medium`). Exclusion from the agreement is the honest
+treatment — the arm was never allowed to give that answer — but it removes one of the six discriminating units.
+
+**Baseline**: constant-`relancer` scores 75.0 % on C5. Sampled reaches 82.6 % (+7.6 pts) and 76.5 % on what it
+actually delivers (+1.5 pts); greedy is **below** the trivial policy. No arm here is a triage instrument; the
+sampled one is a bias toward nudging with a little reading on top.
+
+**Decision, as pre-registered: S1 is parked as a reading list — decision, cited passages, draft ask — and is
+never a sender.** No third arm is added after seeing C5, no scheduled write is turned on, and no dashboard or
+GitHub message is produced by the harness. `end_run_v15.py` stays beside this record so the reading list can be
+regenerated on demand.
+
+What a future attempt would have to change, recorded and **not** tested: the pause case needs its own field — the
+producer quoting the pause's resume condition verbatim, with the rule refusing any nudge while that quoted
+condition is unmet — and registry admission needs a criterion that does not depend on a keyword list, since
+`#145` is a user arbitration the current test does not recognise. Until such a mechanism is measured on a corpus,
+S1 stays a reading list.
+
 
