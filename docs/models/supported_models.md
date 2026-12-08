@@ -851,8 +851,8 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
 !!! note
     On ROCm gfx950 (MI355X), `--monokernel` serves `MuseSparkForConditionalGeneration`
-    with a BF16 or an FP8 (`--kv-cache-dtype fp8`, e4m3) KV cache in 16-token blocks
-    (`--block-size 16`). With the FP8 cache,
+    with a BF16 or an FP8 (`--kv-cache-dtype fp8`, e4m3) KV cache, at vLLM's default
+    block size or `--block-size 16`. With the FP8 cache,
     `--attention-config '{"use_prefill_query_quantization": true}'` also runs the
     prefill attention with an FP8 query.
 
