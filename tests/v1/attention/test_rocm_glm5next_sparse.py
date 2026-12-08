@@ -13,7 +13,9 @@ from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
     _use_rocm_sparse_triton,
+    fit_kpool_and_convert_to_global_index,
     fit_kpool_indices_to_aiter,
+    triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _sparse_kv_row_offset,
@@ -89,6 +91,141 @@ def test_fit_kpool_indices_matches_eager_reference(num_tokens, topk_tokens, tail
     torch.testing.assert_close(
         fitted, _fit_kpool_indices_reference(token_indices, topk_tokens)
     )
+
+
+def _expanded_kpool_rows(
+    num_tokens: int, topk_tokens: int, tail_width: int, max_tokens: int
+) -> torch.Tensor:
+    """Rows shaped like `expand_pools_and_append_tail` output: expanded pools
+    (some invalid), then the trailing partial pool, then -1."""
+    kpool = tail_width + 1
+    width = topk_tokens + tail_width
+    boundary_lens = [0, 1, kpool - 1, kpool, kpool + 1, topk_tokens - 1]
+    boundary_lens += [topk_tokens, topk_tokens + tail_width, max_tokens]
+    rows = torch.full((num_tokens, width), -1, dtype=torch.int32)
+    for r in range(num_tokens):
+        if r < len(boundary_lens):
+            seq_len = boundary_lens[r]
+        else:
+            seq_len = int(torch.randint(0, max_tokens + 1, ()))
+        tail_start = seq_len // kpool * kpool
+        history_len = min(tail_start, topk_tokens)
+        num_pools = history_len // kpool
+        if num_pools:
+            pools = torch.randint(0, max(tail_start // kpool, 1), (num_pools,))
+            pools[torch.rand(num_pools) < 0.1] = -1
+            tokens = pools[:, None] * kpool + torch.arange(kpool)
+            rows[r, :history_len] = torch.where(pools[:, None] >= 0, tokens, -1).view(
+                -1
+            )[:history_len]
+        tail_count = seq_len - tail_start
+        rows[r, history_len : history_len + tail_count] = torch.arange(
+            tail_start, seq_len
+        )
+    return rows
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+@pytest.mark.parametrize(
+    ("num_tokens", "topk_tokens", "tail_width", "block_size"),
+    [
+        (0, 2048, 3, 64),
+        (1, 2048, 3, 64),
+        (9, 2048, 3, 640),
+        (32, 2048, 3, 64),
+        (257, 2048, 3, 640),
+        (7, 2048, 0, 64),
+        (11, 512, 3, 64),
+        (13, 640, 7, 16),
+        (5, 128, 128, 64),
+    ],
+)
+@pytest.mark.parametrize("rows", ["expanded", "random"])
+def test_fit_kpool_and_convert_matches_two_kernels(
+    num_tokens, topk_tokens, tail_width, block_size, rows
+):
+    """The fused launch must be bit-identical to fit then convert."""
+    set_random_seed(num_tokens * 7 + topk_tokens + tail_width + block_size)
+    num_requests = max(num_tokens, 1)
+    max_blocks = 40
+    max_tokens = max_blocks * block_size
+    block_stride_rows = block_size + 3
+    width = topk_tokens + tail_width
+
+    if rows == "expanded":
+        token_rows = _expanded_kpool_rows(
+            num_tokens, topk_tokens, tail_width, max_tokens
+        )
+    else:
+        # Out-of-range and negative ids exercise the invalid-block paths.
+        token_rows = torch.randint(-3, max_tokens + 2 * block_size, (num_tokens, width))
+        token_rows[torch.rand(num_tokens, width) < 0.5] = -1
+        token_rows = token_rows.to(torch.int32)
+    # A row slice of a wider buffer, as the backend passes it.
+    topk_start = 2
+    buffer = torch.randint(-1, 100, (num_tokens + 5, width), dtype=torch.int32)
+    buffer[topk_start : topk_start + num_tokens] = token_rows
+    buffer = buffer.cuda()
+    token_indices = buffer[topk_start : topk_start + num_tokens]
+
+    req_id = torch.randint(0, num_requests, (num_tokens,), dtype=torch.int32).cuda()
+    block_table = torch.randint(
+        0, 5000, (num_requests, max_blocks), dtype=torch.int32
+    ).cuda()
+    seg_lens = torch.randint(0, topk_tokens + 1, (num_tokens,))
+    # Empty and full-width output segments.
+    edge_lens = torch.tensor([0, topk_tokens])[:num_tokens]
+    seg_lens[: edge_lens.numel()] = edge_lens
+    cu_seqlens = torch.zeros(num_tokens + 1, dtype=torch.int32)
+    cu_seqlens[1:] = torch.cumsum(seg_lens, 0)
+    cu_seqlens = cu_seqlens.cuda()
+
+    sentinel = -7777
+    expected = torch.full(
+        (num_tokens * topk_tokens + 17,), sentinel, dtype=torch.int32, device="cuda"
+    )
+    fused = expected.clone()
+
+    fitted = fit_kpool_indices_to_aiter(token_indices, topk_tokens)
+    if num_tokens:
+        triton_convert_req_index_to_global_index(
+            req_id,
+            block_table,
+            fitted,
+            cu_seqlens,
+            expected,
+            BLOCK_STRIDE_ROWS=block_stride_rows,
+            BLOCK_SIZE=block_size,
+            NUM_TOPK_TOKENS=topk_tokens,
+        )
+    fit_kpool_and_convert_to_global_index(
+        req_id,
+        block_table,
+        token_indices,
+        cu_seqlens,
+        fused,
+        BLOCK_STRIDE_ROWS=block_stride_rows,
+        BLOCK_SIZE=block_size,
+        NUM_TOPK_TOKENS=topk_tokens,
+    )
+
+    assert torch.equal(fused, expected)
+    if num_tokens:
+        written = (expected != sentinel).sum().item()
+        assert written == int(seg_lens.sum())
+
+
+def test_fit_kpool_and_convert_rejects_narrow_input():
+    with pytest.raises(ValueError, match="at least topk_tokens"):
+        fit_kpool_and_convert_to_global_index(
+            torch.zeros(1, dtype=torch.int32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            torch.zeros((1, 3), dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros(4, dtype=torch.int32),
+            BLOCK_STRIDE_ROWS=64,
+            NUM_TOPK_TOKENS=4,
+        )
 
 
 def test_fit_kpool_indices_exact_width_is_noop():

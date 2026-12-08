@@ -507,6 +507,125 @@ def triton_convert_req_index_to_global_index(
 
 
 @triton.jit
+def _fit_kpool_and_convert_to_global_index_kernel(
+    req_id_ptr,  # int32 [num_tokens]
+    block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
+    token_indices_ptr,  # int32 [num_tokens, NUM_TOPK_TOKENS + TAIL_WIDTH]
+    cu_seqlens_ptr,  # int32 [num_tokens + 1]
+    out_ptr,  # int32 [num_tokens * NUM_TOPK_TOKENS]
+    max_num_blocks_per_req,
+    bt_stride0,
+    bt_stride1,
+    ti_stride0,
+    ti_stride1,
+    NUM_TOPK_TOKENS: tl.constexpr,
+    TAIL_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_STRIDE_ROWS: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_TAIL: tl.constexpr,
+):
+    # _fit_kpool_indices_kernel followed by
+    # _convert_req_index_to_global_index_kernel, one program per token row.
+    token_id = tl.program_id(0)
+    seq_start = tl.load(cu_seqlens_ptr + token_id)
+    seq_end = tl.load(cu_seqlens_ptr + token_id + 1)
+    if seq_start >= seq_end:
+        return
+
+    row_ptr = token_indices_ptr + token_id * ti_stride0
+    columns = tl.arange(0, BLOCK_T)
+    column_mask = columns < NUM_TOPK_TOKENS
+    tok = tl.load(row_ptr + columns * ti_stride1, mask=column_mask, other=-1)
+
+    if TAIL_WIDTH > 0:
+        tail_columns = tl.arange(0, BLOCK_TAIL)
+        tail = tl.load(
+            row_ptr + (NUM_TOPK_TOKENS + tail_columns) * ti_stride1,
+            mask=tail_columns < TAIL_WIDTH,
+            other=-1,
+        )
+        valid_history = tl.sum((tok >= 0).to(tl.int32))
+        valid_tail = tl.sum((tail >= 0).to(tl.int32))
+        keep_history = tl.minimum(valid_history, NUM_TOPK_TOKENS - valid_tail)
+
+        tail_offsets = columns - keep_history
+        tail_values = tl.load(
+            row_ptr + (NUM_TOPK_TOKENS + tail_offsets) * ti_stride1,
+            mask=column_mask & (tail_offsets >= 0) & (tail_offsets < TAIL_WIDTH),
+            other=-1,
+        )
+        tok = tl.where(columns < keep_history, tok, tail_values)
+        tok = tl.where(columns < keep_history + valid_tail, tok, -1)
+
+    req = tl.load(req_id_ptr + token_id)
+    is_invalid_tok = tok < 0
+    block_id = tok // BLOCK_SIZE
+    inblock_off = tok % BLOCK_SIZE
+    valid_block = (block_id < max_num_blocks_per_req) & (block_id >= 0)
+    base = tl.load(
+        block_table_ptr + req * bt_stride0 + block_id * bt_stride1,
+        mask=valid_block,
+        other=0,
+    )
+    out_val = tl.where(
+        is_invalid_tok | (~valid_block), 0, base * BLOCK_STRIDE_ROWS + inblock_off
+    )
+    tl.store(
+        out_ptr + seq_start + columns,
+        out_val,
+        mask=column_mask & ((seq_start + columns) < seq_end),
+    )
+
+
+def fit_kpool_and_convert_to_global_index(
+    req_id: torch.Tensor,  # int32 [num_tokens]
+    block_table: torch.Tensor,  # int32 [num_requests, max_num_blocks_per_req]
+    token_indices: torch.Tensor,  # int32 [num_tokens, >= NUM_TOPK_TOKENS]
+    cu_seqlens: torch.Tensor,  # int32 [num_tokens + 1]
+    paged_kv_indices: torch.Tensor,  # int32 [num_tokens * topk] out_buffer
+    BLOCK_STRIDE_ROWS: int,
+    BLOCK_SIZE: int = 64,
+    NUM_TOPK_TOKENS: int = 2048,
+) -> None:
+    """`fit_kpool_indices_to_aiter` then `triton_convert_req_index_to_global_index`
+    in one launch, with bit-identical output."""
+    assert req_id.dtype == torch.int32
+    assert block_table.dtype == torch.int32
+    assert token_indices.dtype == torch.int32
+    assert req_id.shape[0] == token_indices.shape[0], (
+        f"req_id ({req_id.shape[0]}) and token_indices ({token_indices.shape[0]}) "
+        "must cover the same tokens"
+    )
+    num_tokens, width = token_indices.shape
+    if width < NUM_TOPK_TOKENS:
+        raise ValueError("token_indices width must be at least topk_tokens")
+    if num_tokens == 0:
+        return
+    tail_width = width - NUM_TOPK_TOKENS
+    req_id = req_id.contiguous()
+
+    _fit_kpool_and_convert_to_global_index_kernel[(num_tokens,)](
+        req_id,
+        block_table,
+        token_indices,
+        cu_seqlens,
+        paged_kv_indices,
+        block_table.shape[1],
+        block_table.stride(0),
+        block_table.stride(1),
+        token_indices.stride(0),
+        token_indices.stride(1),
+        NUM_TOPK_TOKENS=NUM_TOPK_TOKENS,
+        TAIL_WIDTH=tail_width,
+        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_STRIDE_ROWS=BLOCK_STRIDE_ROWS,
+        BLOCK_T=triton.next_power_of_2(NUM_TOPK_TOKENS),
+        BLOCK_TAIL=triton.next_power_of_2(max(tail_width, 1)),
+    )
+
+
+@triton.jit
 def generate_sparse_seqlen_kernel(
     seq_len_ptr,  # [num_seq]
     cu_query_lens_ptr,  # [num_seq]
@@ -1769,15 +1888,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             # Get topk indices
             assert self.topk_indices_buffer is not None
             topk_start = attn_metadata.topk_start
-            topk_indices = fit_kpool_indices_to_aiter(
-                self.topk_indices_buffer[topk_start : topk_start + num_actual_toks],
-                attn_metadata.topk_tokens,
-            )
-
-            triton_convert_req_index_to_global_index(
+            fit_kpool_and_convert_to_global_index(
                 attn_metadata.req_id_per_token[:num_actual_toks],
                 attn_metadata.block_table,
-                topk_indices,
+                self.topk_indices_buffer[topk_start : topk_start + num_actual_toks],
                 attn_metadata.paged_kv_indptr,
                 attn_metadata.paged_kv_indices,
                 BLOCK_SIZE=attn_metadata.block_size,
