@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
-    get_ssm_configs,
+    has_static_ssm_configs,
     load_ssm_autotune_configs,
     save_ssm_configs,
 )
@@ -83,18 +83,21 @@ class MambaSSUConfigTable(TunableConfigTable):
         if worker.vllm_config.mamba_config.backend != MambaBackendEnum.TRITON:
             return []
         request_batches = valid_request_batches(worker.scheduler_config.max_num_seqs)
+        force = envs.VLLM_TRITON_AUTOTUNE_FORCE
         items = []
         for shape in discover_ssu_shapes(worker):
-            has_config = (
-                get_ssm_configs(shape.headdim, shape.dstate, shape.cache_dtype)
-                is not None
-            )
-            if has_config and not envs.VLLM_TRITON_AUTOTUNE_FORCE:
+            key = (shape.headdim, shape.dstate, shape.cache_dtype)
+            # A user-supplied or bundled table covers the whole shape. A tuned
+            # table only covers the effective batches it has, which change with
+            # max_num_seqs and with the per-rank nheads.
+            if not force and has_static_ssm_configs(*key):
                 continue
-            for _, batch, _ in make_active_cases(
+            tuned = {} if force else load_ssm_autotune_configs(*key)
+            for effective_batch, batch, _ in make_active_cases(
                 request_batches, shape.nheads, shape.ngroups
             ):
-                items.append(TuningItem(self.name, shape, batch))
+                if effective_batch not in tuned:
+                    items.append(TuningItem(self.name, shape, batch))
         return items
 
     def tune(self, item: TuningItem) -> Config | None:

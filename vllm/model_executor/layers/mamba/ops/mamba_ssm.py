@@ -203,6 +203,19 @@ def get_ssm_autotune_config_file_path(
     )
 
 
+def has_static_ssm_configs(headdim: int, dstate: int, cache_dtype: str) -> bool:
+    """Whether a user-supplied or bundled table covers the shape."""
+    json_file_name = get_ssm_config_file_name(
+        headdim, dstate, _canonical_cache_dtype(cache_dtype), get_ssm_device_name()
+    )
+    folders = [envs.VLLM_TUNED_CONFIG_FOLDER, _CONFIGS_DIR]
+    return any(
+        folder is not None
+        and read_config_json(os.path.join(folder, json_file_name)) is not None
+        for folder in folders
+    )
+
+
 def load_ssm_autotune_configs(
     headdim: int, dstate: int, cache_dtype: str
 ) -> dict[int, dict[str, int]]:

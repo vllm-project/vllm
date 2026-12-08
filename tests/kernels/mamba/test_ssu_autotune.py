@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from itertools import product
 from types import SimpleNamespace
 
@@ -11,7 +12,9 @@ from vllm.model_executor.layers.mamba.ops import ssu_tuning
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     _get_default_ssm_launch_config,
     _try_get_optimal_ssm_config_cached,
+    get_ssm_config_file_name,
     get_ssm_configs,
+    get_ssm_device_name,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_tuning import (
     NUM_WARPS_CHOICES,
@@ -81,20 +84,41 @@ def test_winner_must_beat_the_default_by_a_margin(
     assert tune_ssu_case(CASE) == {"BLOCK_SIZE_M": chosen[0], "num_warps": chosen[1]}
 
 
-def test_table_fills_missing_configs_then_has_nothing_left(monkeypatch, tmp_path):
-    monkeypatch.setenv("VLLM_TRITON_AUTOTUNE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(mamba_ssu_autotune, "discover_ssu_shapes", lambda w: {SHAPE})
-    get_ssm_configs.cache_clear()
-    _try_get_optimal_ssm_config_cached.cache_clear()
-    worker = SimpleNamespace(
+def _worker(max_num_seqs):
+    return SimpleNamespace(
         vllm_config=SimpleNamespace(
             mamba_config=SimpleNamespace(backend=MambaBackendEnum.TRITON)
         ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
     )
-    table = mamba_ssu_autotune.MambaSSUConfigTable()
+
+
+@pytest.fixture
+def ssu_table(monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_TRITON_AUTOTUNE_CACHE_DIR", str(tmp_path / "autotune"))
+    monkeypatch.setattr(mamba_ssu_autotune, "discover_ssu_shapes", lambda w: {SHAPE})
+    get_ssm_configs.cache_clear()
+    _try_get_optimal_ssm_config_cached.cache_clear()
+    yield mamba_ssu_autotune.MambaSSUConfigTable()
+    get_ssm_configs.cache_clear()
+    _try_get_optimal_ssm_config_cached.cache_clear()
+
+
+def test_table_fills_missing_configs_then_has_nothing_left(ssu_table):
+    worker = _worker(max_num_seqs=8)
     world = SimpleNamespace(rank_in_group=0, world_size=1, cpu_group=None)
-    results = run_config_tuning([table], worker, world)
+    results = run_config_tuning([ssu_table], worker, world)
     assert len(results) == 2  # request batches 1 and 8
     assert set(get_ssm_configs(64, 16, "float32")) == {8, 64}  # batch * nheads
-    assert table.pending_items(worker) == []
+    assert ssu_table.pending_items(worker) == []
+    # A later server with more requests only tunes the new request batches.
+    pending = ssu_table.pending_items(_worker(max_num_seqs=64))
+    assert sorted(item.bucket for item in pending) == [16, 32, 64]
+
+
+def test_user_table_covers_the_whole_shape(ssu_table, monkeypatch, tmp_path):
+    name = get_ssm_config_file_name(64, 16, "float32", get_ssm_device_name())
+    config = {"8": {"BLOCK_SIZE_M": 16, "num_warps": 4}}
+    (tmp_path / name).write_text(json.dumps(config))
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+    assert ssu_table.pending_items(_worker(max_num_seqs=1024)) == []
