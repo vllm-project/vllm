@@ -184,7 +184,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
-    VLLM_USE_RUST_FRONTEND: bool | None = False
+    VLLM_USE_RUST_FRONTEND: bool | None = None
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
@@ -594,7 +594,7 @@ logger = logging.getLogger(__name__)
 
 def _use_rust_frontend() -> bool | None:
     """VLLM_USE_RUST_FRONTEND: True or False when forced, None for "auto"."""
-    value = os.getenv("VLLM_USE_RUST_FRONTEND", "0")
+    value = os.getenv("VLLM_USE_RUST_FRONTEND", "auto")
     if value.strip().lower() == "auto":
         return None
     return bool(int(value))

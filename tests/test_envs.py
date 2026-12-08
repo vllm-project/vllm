@@ -206,7 +206,7 @@ def test_precompiled_install_flags_are_orthogonal() -> None:
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(None, False), ("0", False), ("1", True), ("auto", None), (" AUTO ", None)],
+    [(None, None), ("0", False), ("1", True), ("auto", None), (" AUTO ", None)],
 )
 def test_use_rust_frontend(value: str | None, expected: bool | None) -> None:
     env = {} if value is None else {"VLLM_USE_RUST_FRONTEND": value}

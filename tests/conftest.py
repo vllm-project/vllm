@@ -15,6 +15,10 @@ pickling_support.install()
 
 import os
 
+# The test suite keeps the Python frontend until CI is reorganized for the
+# `auto` default; the Rust frontend's lane sets VLLM_USE_RUST_FRONTEND=1.
+os.environ.setdefault("VLLM_USE_RUST_FRONTEND", "0")
+
 
 def _cgroup_v2_cpu_quota() -> int | None:
     try:

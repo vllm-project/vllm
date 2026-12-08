@@ -13,6 +13,16 @@ vLLM provides an HTTP server that implements OpenAI's [Completions API](https://
     for the full list of protected and unprotected endpoints and recommended
     hardening, such as deploying behind a reverse proxy.
 
+## Frontend selection
+
+`vllm serve` runs either the Rust frontend or the Python frontend, selected by `VLLM_USE_RUST_FRONTEND`:
+
+- `auto` (the default): the Rust frontend when it can serve the configuration, otherwise the Python frontend. The startup log line `Frontend selection: frontend=... mode=... reason=...` names the choice and, when it falls back to Python, the reason.
+- `1`: always the Rust frontend. A configuration it cannot serve fails at startup with that reason.
+- `0`: always the Python frontend.
+
+Set `VLLM_USE_RUST_FRONTEND=0` to keep an API the Rust frontend does not serve on a configuration it otherwise accepts, such as the derender routes of a scale-out deployment, or `/ping` and `/invocations` in a custom SageMaker image that runs `vllm serve`.
+
 ## Supported APIs
 
 We currently support the following OpenAI APIs:
