@@ -137,11 +137,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     def _is_video_model(self) -> bool:
         if not hasattr(self.get_hf_processor(), "video_processor"):
             return False
-        try:
-            Base.check_version("5.18.0", "video inputs")
-        except ImportError as e:
-            logger.info_once("%s, so video inputs are disabled.", e)
-            return False
         num_frames = self._get_min_video_frames()
         side = _MIN_DUMMY_SIDE
         # TODO: Drop the except branch once every video processor can count, see
@@ -1453,7 +1448,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         bases = [b for b in bases if b is not MultiModalMixin]
 
         class LanguageModel(*bases):  # type: ignore[misc]
-            # `reserve_aux_intermediate_tensor_slots` needs `config.hidden_size`
+            # `PPHandler.allocate_intermediate_tensors` needs `config.hidden_size`
             supports_aux_hidden_states_over_pp = False
 
             def __init__(self, multimodal_model):
