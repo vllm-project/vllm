@@ -1559,6 +1559,60 @@ def test_mixed_page_size_groups_use_spec_compatibility():
     assert sorted(len(group.layer_names) for group in groups) == [2, 3, 6]
 
 
+@pytest.mark.parametrize("layout", ["BLHNC", "BLNHC"])
+def test_packed_groups_keep_balanced_mixed_page_sliding_window_layers(layout):
+    config = VllmConfig()
+    config.cache_config.kv_cache_layout = layout
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    small = new_swa_mla_layer(head_size=128)
+    wide = new_swa_mla_layer(head_size=256)
+    specs = {"full": full_layer(replace(small.spec, head_size=384))}
+    specs.update({f"swa_small.{i}": small for i in range(2)})
+    specs.update({f"swa_wide.{i}": wide for i in range(2)})
+
+    groups = get_kv_cache_groups(config, specs)
+    plan = kv_cache_planning.get_kv_cache_config_from_groups(
+        config, groups, num_blocks=16
+    )
+
+    assert len(groups) == 2
+    assert sorted(name for group in groups for name in group.layer_names) == sorted(
+        specs
+    )
+    assert sorted(
+        name for tensor in plan.kv_cache_tensors for name in tensor.layers
+    ) == sorted(specs)
+
+
+def test_packed_groups_keep_balanced_mixed_page_ring_splits():
+    config = VllmConfig()
+    config.cache_config.kv_cache_layout = "BLNHC"
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    small = AttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=128,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    wide = replace(small, head_size=256)
+    specs = {"full": full_layer(small)}
+    specs.update(
+        {f"ring.small.{i}": CircularBufferManager.layer_config(small) for i in range(2)}
+    )
+    specs.update(
+        {f"ring.wide.{i}": CircularBufferManager.layer_config(wide) for i in range(2)}
+    )
+
+    groups = get_kv_cache_groups(config, specs)
+
+    rings = [g.layer_names for g in groups if g.manager_cls is CircularBufferManager]
+    assert rings == [
+        ["ring.small.0", "ring.wide.0"],
+        ["ring.small.1", "ring.wide.1"],
+    ]
+
+
 def _grouping_config():
     cache_config = CacheConfig()
     cache_config.kv_cache_layout = "LBNHC"
