@@ -5404,6 +5404,7 @@ dependencies = [
  "prometheus-client",
  "rmp-serde",
  "rmpv",
+ "rustix",
  "serde",
  "serde_json",
  "serde_with",
