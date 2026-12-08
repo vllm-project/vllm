@@ -14,6 +14,7 @@ from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_embed
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.platforms import current_platform
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 from .interfaces import SupportsLateInteraction
@@ -53,8 +54,15 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
                 raise ValueError(f"OmniEVIE does not support {option}.")
         super().__init__(vision_config, norm_eps, quant_config, input_norm, prefix)
         self.patch_embed.proj.enable_linear = False
+        # The ROCm GELU fallback protects compiled paths. This encoder runs eagerly.
+        use_rocm_tanh_gelu = (
+            current_platform.is_rocm()
+            and vision_config.hidden_act == "gelu_pytorch_tanh"
+        )
         for block in self.blocks:
             block.attn.apply_rotary_emb = OmniEVIEApplyRotaryEmb()
+            if use_rocm_tanh_gelu:
+                block.mlp.act_fn = nn.GELU(approximate="tanh")
 
         rotary = self.rotary_pos_emb
         spatial_dim = rotary.head_size // 2
