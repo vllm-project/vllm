@@ -85,13 +85,16 @@ def test_embed_requires_declared_projector_weights(
                 {
                     "in_features": in_features,
                     "out_features": out_features,
-                    "bias": False,
+                    "bias": folder == "3_Dense",
                 }
             )
         )
     save_file(
         {"linear.weight": torch.eye(4, 32)}, tmp_path / "2_Dense/model.safetensors"
     )
+    weight = torch.eye(3, 4).roll(1, dims=1)
+    weight_path = tmp_path / "3_Dense/model.safetensors"
+    save_file({"linear.weight": weight}, weight_path)
 
     runner_kwargs = dict(
         runner="pooling",
@@ -101,15 +104,17 @@ def test_embed_requires_declared_projector_weights(
     )
     try:
         with (
-            pytest.raises(ValueError, match=r"3_Dense.*model\.safetensors.*not found"),
+            pytest.raises(
+                ValueError, match=r"3_Dense.*Missing required bias 'linear\.bias'"
+            ),
             vllm_runner(str(tmp_path), **runner_kwargs),
         ):
             pass
     finally:
         cleanup_dist_env_and_memory()
 
-    weight = torch.eye(3, 4).roll(1, dims=1)
-    save_file({"linear.weight": weight}, tmp_path / "3_Dense/model.safetensors")
+    bias = torch.tensor([1.0, -2.0, 3.0])
+    save_file({"linear.weight": weight, "linear.bias": bias}, weight_path)
     prompt = "hello"
     with vllm_runner(str(tmp_path), **runner_kwargs) as model:
         embeddings = model.embed(
@@ -118,5 +123,5 @@ def test_embed_requires_declared_projector_weights(
     hf_model, tokenizer = tiny_bert_checkpoint
     with torch.inference_mode():
         expected = hf_model(**tokenizer(prompt, return_tensors="pt")).last_hidden_state
-    expected = expected[:, 0, 1:4]
+    expected = expected[:, 0, 1:4] + bias
     torch.testing.assert_close(torch.tensor(embeddings), expected)

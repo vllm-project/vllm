@@ -124,13 +124,16 @@ def _load_dense_weights(
 
             for weight_key in ["weight", "linear.weight", "dense.weight"]:
                 if weight_key in state_dict:
+                    bias_key = weight_key.replace("weight", "bias")
+                    if linear.bias is not None and bias_key not in state_dict:
+                        raise ValueError(f"Missing required bias {bias_key!r}")
+
                     weight_loader = getattr(
                         linear.weight, "weight_loader", default_weight_loader
                     )
                     weight_loader(linear.weight, state_dict[weight_key])
 
-                    bias_key = weight_key.replace("weight", "bias")
-                    if linear.bias is not None and bias_key in state_dict:
+                    if linear.bias is not None:
                         bias_loader = getattr(
                             linear.bias, "weight_loader", default_weight_loader
                         )

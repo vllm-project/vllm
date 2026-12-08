@@ -55,23 +55,32 @@ def test_dense_weights_reject_outside_model(tmp_path, escape, filename):
         _load_dense_weights(torch.nn.Linear(4, 2), folder, config)
 
 
-@pytest.mark.parametrize("fallback_to_bin", [False, True])
-def test_dense_weights_load_within_model(tmp_path, fallback_to_bin):
+@pytest.mark.parametrize(
+    "safetensors_error",
+    [None, "shape", "bias"],
+    ids=["complete", "shape-fallback", "bias-fallback"],
+)
+def test_dense_weights_load_within_model(
+    tmp_path, dense_model_config, safetensors_error
+):
     folder = tmp_path / "2_Dense"
     folder.mkdir()
     weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
-    if fallback_to_bin:
-        save_file(
-            {"linear.weight": weight.T.contiguous()}, folder / "model.safetensors"
-        )
-        torch.save({"linear.weight": weight}, folder / "pytorch_model.bin")
-    else:
-        save_file({"linear.weight": weight}, folder / "model.safetensors")
+    bias = torch.tensor([1.0, -2.0])
+    weights = {"linear.weight": weight, "linear.bias": bias}
+    safetensors_weights = weights.copy()
+    if safetensors_error == "shape":
+        safetensors_weights["linear.weight"] = weight.T.contiguous()
+    elif safetensors_error == "bias":
+        safetensors_weights = {"linear.weight": torch.zeros_like(weight)}
+    save_file(safetensors_weights, folder / "model.safetensors")
+    if safetensors_error is not None:
+        torch.save(weights, folder / "pytorch_model.bin")
 
     linear = torch.nn.Linear(4, 2)
-    config = SimpleNamespace(model=str(tmp_path), revision=None)
-    _load_dense_weights(linear, "2_Dense", config)
-    assert torch.equal(linear.weight, weight)
+    _load_dense_weights(linear, "2_Dense", dense_model_config)
+    torch.testing.assert_close(linear.weight, weight, rtol=0, atol=0)
+    torch.testing.assert_close(linear.bias, bias, rtol=0, atol=0)
 
 
 @pytest.fixture
