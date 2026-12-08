@@ -78,6 +78,7 @@ def _w4a16_reference(
     qzeros_gn8: torch.Tensor | None,
     zp_bias: int,
     bits: int = 4,
+    dequant_in_input_dtype: bool = False,
 ) -> torch.Tensor:
     """Reference implementation for W4A16.
 
@@ -85,6 +86,8 @@ def _w4a16_reference(
     b_packed_kn8: [K, N//8] int32, N-packed int4 weights
     scales_gn: [K//G, N] fp16/bf16
     qzeros_gn8: [K//G, N//8] int32, N-packed int4 zeros, or None
+    dequant_in_input_dtype: round dequantized weights to a_mk.dtype like the
+        kernel does, leaving only fp32 summation order as a source of error.
     """
     assert a_mk.dtype in (torch.float16, torch.bfloat16)
     assert b_packed_kn8.dtype == torch.int32
@@ -107,8 +110,11 @@ def _w4a16_reference(
         z_gn = _unpack_int4_along_n(qzeros_gn8, bits)  # [G,N] in groups
         z_full = z_gn.repeat_interleave(G, dim=0)  # [K,N]
 
-    s_full = scales_gn.repeat_interleave(G, dim=0).to(torch.float32)  # [K,N]
-    w_fp = (w_int4 - z_full).to(torch.float32) * s_full  # [K,N]
+    s_full = scales_gn.repeat_interleave(G, dim=0)  # [K,N]
+    if dequant_in_input_dtype:
+        w_fp = ((w_int4 - z_full).to(a_mk.dtype) * s_full).to(torch.float32)
+    else:
+        w_fp = (w_int4 - z_full).to(torch.float32) * s_full.to(torch.float32)
 
     out = a_mk.to(torch.float32) @ w_fp  # [M,N]
     return out.to(a_mk.dtype)
@@ -258,10 +264,13 @@ def test_triton_w4a16_gemm_split_k_matches_reference(M, K, N, G, has_zp, bits):
         qzeros_gn8=qzeros,
         zp_bias=zp_bias,
         bits=bits,
+        dequant_in_input_dtype=True,
     )
-    # Outputs reach |9| at K=2048, where one bf16 ulp is 0.0625.
-    torch.testing.assert_close(out, ref, rtol=1e-2, atol=2e-2)
-    assert torch.equal(out, run())
+    torch.testing.assert_close(out, ref)
+
+    # No atomics in the reduction, so repeated launches are bitwise identical.
+    for _ in range(3):
+        torch.testing.assert_close(run(), out, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
