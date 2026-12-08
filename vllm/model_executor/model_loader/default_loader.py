@@ -462,6 +462,52 @@ class DefaultModelLoader(BaseModelLoader):
             "WeightsMapper | None", getattr(model, "hf_to_vllm_mapper", None)
         )
 
+    @staticmethod
+    def _resolve_ep_filter_num_experts(
+        model: nn.Module, model_config: ModelConfig
+    ) -> int | None:
+        """Resolve the logical routed-expert count instantiated by *model*.
+
+        Uses the model's routed MoE modules rather than `model_config` alone so
+        in-checkpoint drafts (e.g. DSpark drafts with fewer routed experts than
+        the target) filter against their own expert count. Returns `None` if
+        layers disagree on their expert count.
+        """
+        from vllm.model_executor.layers.fused_moe.routed_experts import (
+            RoutedExperts,
+        )
+        from vllm.model_executor.models.interfaces import (
+            MixtureOfExperts,
+            get_mixture_of_experts_model,
+        )
+
+        expert_counts: set[int] = set()
+        for module in model.modules():
+            if isinstance(module, RoutedExperts):
+                count = module.moe_config.num_logical_experts
+            elif not isinstance(module, MixtureOfExperts):
+                count = getattr(module, "num_logical_experts", None)
+            else:
+                continue
+            if type(count) is int and count > 0:
+                expert_counts.add(count)
+
+        if len(expert_counts) > 1:
+            logger.warning_once(
+                "EP weight filter disabled: model has heterogeneous routed "
+                "expert counts across layers (%s).",
+                tuple(sorted(expert_counts)),
+            )
+            return None
+        if len(expert_counts) == 1:
+            return next(iter(expert_counts))
+
+        moe_model = get_mixture_of_experts_model(model)
+        moe_num_experts = getattr(moe_model, "num_logical_experts", None)
+        if type(moe_num_experts) is int and moe_num_experts > 0:
+            return moe_num_experts
+        return model_config.get_num_experts()
+
     def _init_ep_weight_filter(
         self, model: nn.Module, model_config: ModelConfig
     ) -> None:
@@ -473,6 +519,9 @@ class DefaultModelLoader(BaseModelLoader):
         """
         from vllm.config import get_current_vllm_config
 
+        self.local_expert_ids = None
+        self.ep_filter_enabled = False
+
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
 
@@ -483,8 +532,7 @@ class DefaultModelLoader(BaseModelLoader):
         ):
             return
 
-        num_experts = model_config.get_num_experts()
-        if num_experts <= 0:
+        if model_config.get_num_experts() <= 0:
             return
 
         # EP size/rank computation mirrors FusedMoEParallelConfig.make():
@@ -505,9 +553,13 @@ class DefaultModelLoader(BaseModelLoader):
         ep_size = dp_size * pcp_size * tp_size
         ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
 
-        # From the config alone, so that every rank agrees on it: the layout
-        # check below can differ across pipeline stages.
+        # From the config alone, so that every rank agrees on it: the model
+        # layout checks below can differ across pipeline stages.
         self.ep_filter_enabled = ep_size > 1 and not parallel_config.enable_elastic_ep
+
+        num_experts = self._resolve_ep_filter_num_experts(model, model_config)
+        if num_experts is None or num_experts <= 0:
+            return
 
         if parallel_config.enable_eplb:
             # Redundant slots replicate experts from other ranks' shards, so
@@ -516,8 +568,8 @@ class DefaultModelLoader(BaseModelLoader):
                 # Padded capacity and a placement that evolves at runtime.
                 return
             num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
-            # The set comes from the config; skipping is only safe when the
-            # model allocated exactly that layout.
+            # The set comes from the model/config; skipping is only safe when
+            # the model allocated exactly that layout.
             from vllm.model_executor.models.interfaces import (
                 get_mixture_of_experts_model,
             )
