@@ -17,6 +17,7 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_vllm_config,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    GPUBlock,
     MockLoadStoreSpec,
     MockOffloadingSpec,
     generate_store_output,
@@ -2262,6 +2263,31 @@ def test_partial_lookup_defers_only_for_viable_pending_boundary(
 
 
 @pytest.mark.cpu_test
+def test_deferred_load_keeps_its_plan_live():
+    """An accepted async load whose callback the core defers keeps its plan
+    live, so the end-of-step hook does not release the pins it will rely on."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    )
+    _as_mock(scheduler.manager.commit_hits).return_value = {
+        make_offload_key(b"h3", 0): CacheHitSource.HOST
+    }
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0]
+    assert req_status.load_sources
+    output = MagicMock()
+    output.num_scheduled_tokens = {}
+
+    # Waiting for device blocks: the plan is not live.
+    request.status = RequestStatus.WAITING
+    assert scheduler._live_plan_req_ids(output) == set()
+
+    # The load was accepted; only its deferred callback is outstanding.
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler._live_plan_req_ids(output) == {"req"}
+
+
+@pytest.mark.cpu_test
 def test_commit_map_becomes_the_load_sources():
     """The hit-source metrics read the provenance the commit returned."""
     scheduler = _make_partial_tail_scheduler()
@@ -3899,7 +3925,7 @@ def test_store_handler_hears_each_request_removal(request_runner):
     assert store_statuses
     assert all(s.trigger is StoreTrigger.ON_COMPUTE for s in store_statuses)
     assert handler.removed[2:] == []
-    sched.reset_cache()
+    runner.scheduler_connector.reset_cache()
     assert handler.removed[2:] == [str(runner.req_id)]
 
 
@@ -6231,7 +6257,7 @@ def test_reset_cache(request_runner, async_scheduling: bool):
             assert first_live_chunk_idx is not None and first_live_chunk_idx > 0
 
     # Reset the cache
-    runner.connector_scheduler.reset_cache()
+    runner.scheduler_connector.reset_cache()
 
     # manager.reset_cache() must be called exactly once.
     runner.manager.reset_cache.assert_called_once()
@@ -6307,7 +6333,7 @@ def test_reset_cache_finalizes_finished_request_with_pending_store(
 
     # reset_cache discards both the in-flight and not-yet-prepared final stores,
     # so it issues the deferred notification before dropping the state.
-    cs.reset_cache()
+    runner.scheduler_connector.reset_cache()
     assert finalized == [req_id]
     assert req_id not in cs._req_status
 
@@ -6865,6 +6891,169 @@ def test_stale_sliding_window_block_after_prepare_store_failure(
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=(2, 3),
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_stale_sliding_window_block_after_cache_reset(
+    request_runner, async_scheduling: bool
+):
+    """A connector cache reset restarts stores from chunk 0 for running
+    requests. Sliding-window block ids before the stored progress were never
+    zeroed when their blocks were freed and reused, so the restarted store
+    must store only the blocks the request still holds, instead of offloading
+    another position's block under this key (or fencing the reused block
+    twice, a KeyError in _remove_pending_job).
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        # Freed sliding-window blocks are reused by the same request at once.
+        num_gpu_blocks=4,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            ),
+        ],
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+
+    runner.new_request(token_ids=[0] * block_size * 3)
+    runner.run(decoded_tokens=[0])
+    # The prompt chunks are stored; the block of position 0 then leaves the
+    # window and is reused for position 3.
+    runner.run(
+        decoded_tokens=[0] * block_size,
+        expected_stored=(1, 2, 3),
+        expected_flushed=(1, 2, 3),
+    )
+
+    # The GPU prefix cache is busy, but the connector cache is still reset.
+    runner.scheduler.reset_prefix_cache(reset_connector=True)
+
+    # Offsets 2 and 3 are still in the window and are stored again.
+    block_hashes = runner.scheduler.requests["0"].block_hashes
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=(2, 3),
+        expected_flushed=() if async_scheduling else (3,),
+    )
+    for i in (2, 3):
+        key = make_offload_key(block_hashes[i], 0)
+        assert runner.offloaded[(key, 0)] == GPUBlock(0, i)
+
+
+@pytest.mark.parametrize("sliding_window", [False, True])
+def test_reset_cache_before_binding_the_kv_cache_manager(
+    request_runner, sliding_window: bool
+):
+    """A scheduler connector that was never bound to a KV cache manager can
+    still reset a full-attention cache, but a sliding-window reset needs the
+    scheduler's block ids and fails before it resets the manager.
+    """
+    block_size = 4
+    spec_kwargs = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    spec = (
+        sliding_window_layer(
+            block_size=block_size, sliding_window=2 * block_size, **spec_kwargs
+        )
+        if sliding_window
+        else AttentionSpec(block_size=block_size, **spec_kwargs)
+    )
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=False,
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    )
+    connector = OffloadingConnector(
+        runner.scheduler.vllm_config,
+        KVConnectorRole.SCHEDULER,
+        runner.scheduler.kv_cache_config,
+    )
+    assert connector.connector_scheduler is not None
+    # A real CPU manager holding one stored chunk shows whether the reset
+    # evicted it.
+    manager = CPUOffloadingManager(num_chunks=4)
+    connector.connector_scheduler.manager = manager
+    key = make_offload_key(b"\x00", 0)
+    req_context = ReqContext("r")
+    manager.prepare_store([key], req_context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key], req_context, trigger=StoreTrigger.ON_COMPUTE)
+    assert manager.lookup(key, req_context) is LookupResult.HIT
+
+    if sliding_window:
+        with pytest.raises(AssertionError, match="bind_core_block_ids"):
+            connector.reset_cache()
+        assert manager.lookup(key, req_context) is LookupResult.HIT
+    else:
+        assert connector.reset_cache()
+        assert manager.lookup(key, req_context) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("reset_running_requests", [False, True])
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_sliding_window_cache_reset_next_to_full_attention(
+    request_runner, async_scheduling: bool, reset_running_requests: bool
+):
+    """A cache reset takes the sliding-window ids from the scheduler's table
+    of that group, not the full-attention one, and a preempted request whose
+    table was freed restarts cleanly.
+    """
+    block_size = 4
+    spec_kwargs = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full"], AttentionSpec(block_size=block_size, **spec_kwargs)
+            ),
+            make_kv_cache_group(
+                ["swa"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    sliding_window=2 * block_size,
+                    **spec_kwargs,
+                ),
+            ),
+        ],
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+
+    runner.new_request(token_ids=[0] * block_size * 3)
+    runner.run(decoded_tokens=[0])
+    runner.run(decoded_tokens=[0] * block_size, expected_stored=(0, 1, 2))
+
+    runner.scheduler.reset_prefix_cache(
+        reset_running_requests=reset_running_requests, reset_connector=True
+    )
+
+    if reset_running_requests:
+        # The request is recomputed into fresh blocks and stored again.
+        expected_stored: tuple[int | tuple[int, int], ...] = (0, 1, 2, 3)
+    else:
+        # Only sliding-window blocks the request still holds are stored.
+        # With async scheduling, offset 1 is freed one step later.
+        live = (1, 2, 3) if async_scheduling else (2, 3)
+        expected_stored = tuple((0, i) for i in range(4)) + tuple((1, i) for i in live)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=expected_stored,
+        expected_flushed=() if async_scheduling else (3,),
     )
 
 
