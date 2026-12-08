@@ -78,7 +78,7 @@ def layer_group_context(
     full_range = decoder.start_layer, decoder.end_layer
     start, end = get_layer_group_range(*full_range, group_idx, num_groups)
     decoder.start_layer, decoder.end_layer = start, end
-    parallel_state._PP = _PPGroupView(  # type: ignore[assignment]
+    parallel_state._PP = _PPGroupView(  # ty: ignore[invalid-assignment]
         pp,
         is_first_rank=pp.is_first_rank and group_idx == 0,
         is_last_rank=pp.is_last_rank and group_idx == num_groups - 1,

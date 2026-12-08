@@ -52,21 +52,24 @@ class LayeredPrefillScheduler(Scheduler):
             or request.num_computed_tokens < request.num_tokens - 1
         )
 
-    def _update_after_schedule(self, output: SchedulerOutput) -> None:
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         self._prefill_req_ids = {
             req_id
-            for req_id in output.num_scheduled_tokens
+            for req_id in scheduler_output.num_scheduled_tokens
             if self._is_prefilling(self.requests[req_id])
         }
         decode = self._select_requests(
-            output, output.num_scheduled_tokens.keys() - self._prefill_req_ids
+            scheduler_output,
+            scheduler_output.num_scheduled_tokens.keys() - self._prefill_req_ids,
         )
         super()._update_after_schedule(decode)
-        output.has_structured_output_requests = decode.has_structured_output_requests
-        output.pending_structured_output_tokens = (
+        scheduler_output.has_structured_output_requests = (
+            decode.has_structured_output_requests
+        )
+        scheduler_output.pending_structured_output_tokens = (
             decode.pending_structured_output_tokens
         )
-        output.has_structured_output_spec_decode = (
+        scheduler_output.has_structured_output_spec_decode = (
             decode.has_structured_output_spec_decode
         )
 

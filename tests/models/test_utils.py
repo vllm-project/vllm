@@ -61,7 +61,7 @@ def test_layer_groups_compose_to_the_full_forward(monkeypatch, pp, groups):
                 torch.nn.Linear(4, 4, bias=False) for _ in range(8)
             )
 
-        def forward(self, input_ids, intermediate_tensors=None):
+        def forward(self, input_ids, intermediate_tensors):
             if get_pp_group().is_first_rank:
                 hidden = input_ids
             else:
@@ -82,7 +82,7 @@ def test_layer_groups_compose_to_the_full_forward(monkeypatch, pp, groups):
     monkeypatch.setattr(
         parallel_state, "_PP", SimpleNamespace(is_first_rank=True, is_last_rank=True)
     )
-    expected = full(inputs)
+    expected = full(inputs, None)
 
     output = None
     for rank, stage in enumerate(stages):
