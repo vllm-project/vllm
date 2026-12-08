@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import vllm
+import vllm.config
 from tests.compile.backend import TestBackend
 from vllm.compilation.passes.utility.split_coalescing import SplitCoalescingPass
 from vllm.config import CompilationConfig, CompilationMode, PassConfig, VllmConfig

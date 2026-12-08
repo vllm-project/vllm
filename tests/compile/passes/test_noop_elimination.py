@@ -5,6 +5,7 @@ import pytest
 import torch
 
 import vllm
+import vllm.config
 from tests.compile.backend import TestBackend
 from vllm.compilation.passes.utility.noop_elimination import NoOpEliminationPass
 from vllm.config import CompilationConfig, CompilationMode, PassConfig, VllmConfig

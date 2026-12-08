@@ -140,8 +140,8 @@ def fix_tool_call_tokenization(
     vocab = mistral_tokenizer.get_vocab()
     markers: list[tuple[str, int]] = [
         (
-            mistral_tool_parser._parser_engine.bot_token,
-            mistral_tool_parser._parser_engine.bot_token_id,
+            mistral_tool_parser.bot_token,
+            mistral_tool_parser.bot_token_id,
         )
     ]
     args_id = vocab.get("[ARGS]")
@@ -1872,7 +1872,8 @@ def test_adjust_request_grammar_factory(
     expected_parallel: bool,
 ) -> None:
     request = _make_request(**request_kwargs)
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    tokenizer = cast(MistralTokenizer, mistral_tool_parser.model_tokenizer)
+    factory = tokenizer.grammar_factory
 
     with patch.object(
         factory,
@@ -2036,7 +2037,8 @@ def test_adjust_request_structured_outputs_generates_grammar(
     request = _make_request(
         structured_outputs=StructuredOutputsParams(**so_kwargs),
     )
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    tokenizer = cast(MistralTokenizer, mistral_tool_parser.model_tokenizer)
+    factory = tokenizer.grammar_factory
 
     with patch.object(
         factory,
@@ -2116,7 +2118,8 @@ def test_adjust_request_response_format_generates_grammar(
     """The client's response_format, `strict` included, reaches mistral-common
     unchanged; the grammar then follows mistral-common's defaults."""
     request = _make_request(response_format=response_format_kwargs)
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    tokenizer = cast(MistralTokenizer, mistral_tool_parser.model_tokenizer)
+    factory = tokenizer.grammar_factory
 
     with patch.object(
         factory,
@@ -2200,7 +2203,8 @@ def test_adjust_request_tool_choice_with_json_schema_factory_routing(
         tool_choice=tool_choice,
         structured_outputs=StructuredOutputsParams(json='{"type": "object"}'),
     )
-    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    tokenizer = cast(MistralTokenizer, mistral_tool_parser.model_tokenizer)
+    factory = tokenizer.grammar_factory
 
     with patch.object(
         factory,

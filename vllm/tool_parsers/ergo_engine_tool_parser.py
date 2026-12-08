@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import cast
+
 from xgrammar import StructuralTag
 from xgrammar.structural_tag import TokenFormat, TokenTriggeredTagsFormat
 
@@ -12,6 +14,7 @@ from vllm.tokenizers.ergo import (
     FUNCTION_START,
     INTERACTION_END,
     REASONING_END,
+    ErgoTokenizer,
 )
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 
@@ -38,7 +41,7 @@ class ErgoEngineToolParser(ErgoParserToolAdapter):  # type: ignore[valid-type, m
         # request validation compiles without a vocabulary, so the markers are
         # matched by id. Between calls the turn may only open a call or end, or
         # close reasoning the model kept in content: no other special id.
-        tokenizer = self.model_tokenizer
+        tokenizer = cast(ErgoTokenizer, self.model_tokenizer)
         control_ids = tokenizer.control_ids
         start, end = control_ids[FUNCTION_START], control_ids[FUNCTION_END]
         calls = tag.format
