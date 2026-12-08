@@ -122,6 +122,7 @@ assert NA + GEMV_CTAS <= BLOCKS and NA == 8 * GSL
 
 _STREAM = fx.Stream(None)
 REGIONS = ("part", "wgt", "msq", "xrdy", "proj", "qk", "onrm")
+TOK_REGIONS = ("pfx",)  # the token-major AttnRes's (``KdaPreBuild.ar_tok``)
 TAG_BATCH = 14  # tagged-row specs a poll batch (56 registers; ``poll_rows_to_lds``)
 # every mono source file: in every build's JIT cache key
 _SOURCES = source_digest(".")
@@ -154,6 +155,22 @@ class KdaPreBuild:
     # streams 90 MB / 197 CTAs in 14.9 us so, 21.4 us in half lines (1 GPU)
     lines: bool = True
     ring: bool = False  # ReplaySSM: the ring instead of a state a token
+    # Token-major AttnRes (``tok_stages``; up to K1_TOK_ROWS rows, else the
+    # 56-slice stages): 0 off, 1 / 2 / 3 ``tok_geom``'s layouts. Bit-exact.
+    ar_tok: int = 0
+    # AttnRes: every round's loads of the slices issued before their first
+    # round's arithmetic (``slice_loads``). Bit-exact.
+    ar_pre: bool = False
+    # in_proj under the x copy (s <= XT; bit-exact, only when a load is issued):
+    # ``x_ahead`` of group 1's K chunks (after its first ``inproj``) issued right
+    # behind the x loads, before the x rows are stored to LDS: the stream runs
+    # under the copy (``inproj`` + ``x_ahead`` <= 3 keeps the operands in flight
+    # at today's count)
+    x_ahead: int = 0
+    # group 1's last K chunks issued 1: as group 0's operands retire (one after
+    # each of its first chunks' MFMAs), 2: all before group 0's pass (once the
+    # x rows are in LDS); 0: after its whole pass
+    g1_early: int = 0
 
 
 ABI = KernelAbi(
@@ -207,6 +224,8 @@ def scratch_layout(key: KdaPreBuild) -> dict:
         "qk": s * NH * 2 * HD,
         "onrm": s * NH * NVCH,
     }
+    # past the stock regions (none: K1's mains read the prefix from memory)
+    pairs.update(tok_scratch_pairs(s, key.ar_tok, own=True))
     lay = pair_layout(pairs.items())
     end = max(o + n for o, n in lay.values())
     # the plain bf16 x rows (not pairs), 16 B aligned
@@ -487,6 +506,625 @@ def stage_mix(c, task):
     gpu.barrier()
 
 
+# ---------------------------------------------------------------- AttnRes preload
+# (``KdaPreBuild.ar_pre``; K2's ``layer.OPT_PRELOAD`` for K1's seam)
+# ``stage_slice`` loads a round's words, uses them, stores the prefix, then loads
+# the next round's: a round pays the memory latency (the stores keep the
+# compiler from hoisting the loads). Here every round's loads are issued first.
+
+
+def slice_loads(c, task):
+    """``stage_slice``'s loads of slice ``task``, every round's: block, prefix
+    and delta words, then the round-invariant ares_nw / ares_qk words (a live
+    thread's columns are the same every round: THREADS % QC == 0)."""
+    s, ns, nb, tid = c["S"], c["NS"], c["NB"], c["tid"]
+    a = c["args"]
+    c0 = task * COLS
+    n = s * ns * QC
+    blk, pre, dl = [], [], []
+    for i in range(-(-n // THREADS)):
+        e = fx.min(tid + THREADS * i, n - 1)
+        row = e // QC
+        t = row // ns
+        src = row % ns
+        col = c0 + (e % QC) * 4
+        blk.append(
+            raw4(a["blocks"], t * a["blk_sm"] + fx.min(src, nb - 1) * a["blk_sr"] + col)
+        )
+        pre.append(raw4(a["prefix"], t * HIDDEN + col))
+        if c["delta"]:
+            dl.append(raw4(a["delta"], t * HIDDEN + col))
+    col0 = c0 + (fx.min(tid, n - 1) % QC) * 4
+    return {
+        "blk": blk,
+        "pre": pre,
+        "dl": dl,
+        "w": raw4(a["ares_nw"], col0),
+        "q": raw4(a["ares_qk"], col0),
+    }
+
+
+@traced
+def stage_slice_pre(c, task, ld):
+    """``stage_slice`` (the delta from memory) on the preloaded words ``ld``
+    (``slice_loads``): the same arithmetic and order."""
+    s, ns, nb, tid, lane = c["S"], c["NS"], c["NB"], c["tid"], c["lane"]
+    a = c["args"]
+    assert c.get("delta_lds") is None and not c.get("reset", False)
+    write_idx = c.get("write_idx", -1)
+    c0 = task * COLS
+    n = s * ns * QC
+    w = f4(ld["w"])
+    q = f4(ld["q"])
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        e = fx.min(tid + THREADS * i, n - 1)
+        live = (tid + THREADS * i) < n
+        row = e // QC
+        t = row // ns
+        src = row % ns
+        col = c0 + (e % QC) * 4
+        is_pre = src == nb
+        blk = f4(ld["blk"][i])
+        pre = f4(ld["pre"][i])
+        if const_expr(c["delta"]):
+            dl = f4(ld["dl"][i])
+            pre = [bf16r(pre[j] + dl[j]) for j in range(4)]
+            if live & is_pre:
+                bo.buffer_store(
+                    bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2
+                )
+        if const_expr(write_idx >= 0):  # noqa: SIM102
+            if live & is_pre:
+                bo.buffer_store(
+                    bf4_words(pre),
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + write_idx * a["blk_sr"] + col) // 2,
+                )
+        v = [
+            live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
+            for j in range(4)
+        ]
+        if const_expr(c["vals_all"]):
+            if live:
+                for j in range_constexpr(4):
+                    fx.ptr_store(v[j], c["vals"] + (row * COLS + (e % QC) * 4 + j))
+        else:
+            if live & is_pre:
+                for j in range_constexpr(4):
+                    fx.ptr_store(v[j], c["vals"] + (t * COLS + (e % QC) * 4 + j))
+        sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+        dt = (
+            v[0] * (w[0] * q[0])
+            + v[1] * (w[1] * q[1])
+            + v[2] * (w[2] * q[2])
+            + v[3] * (w[3] * q[3])
+        )
+        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        dt = butterfly(dt, (16, 8, 4, 2, 1))
+        if live & (lane % 32 == 0):
+            at = ((task * s + t) * ns + src) * 2
+            c["put"](c["part"], at, sq)
+            c["put"](c["part"], at + 1, dt)
+    gpu.barrier()
+
+
+# ---------------------------------------------------------------- token-major
+# (``KdaPreBuild.ar_tok`` / ``layer.OPT_AR_TOK``, <= TOK_ROWS rows)
+# The same AttnRes, a token's row on the attn CTAs of one XCD (CTA b runs on XCD
+# b % 8) instead of a 128-column slice of every token on one CTA: token t's CTA
+# m is t + T m. x is bit-equal: a slice's partial is the same threads' sum and
+# 32-lane butterfly, 7 slices in order, 8 groups in order.
+#   mode 1  one CTA a token: it also sums its 56 slices' partials (no hand-off)
+#   mode 2  the token's 7 (3 past 8 rows) CTAs each slice 8 (19) slices -> PART;
+#           the main (CTA t) gates, mixes and norms the whole row (no WGT, no
+#           MSQ). Its updated prefix: from memory (``tk_own``: it reads prefix
+#           and delta, and stores the sum once the slices are done), else the
+#           slicing CTAs' columns as tagged pairs (PFX)
+#   mode 3  as 2, the main not slicing: 6 (2) helpers of 10 (28) slices
+#   mode 4  split mix: each of the token's CTAs gates its token itself (PART
+#           polled by the 7, one token each) and mixes its own slices from LDS;
+#           MSQ among the token's CTAs (no WGT, no PFX)
+TOK_ROWS = 16
+# K1 keeps the 56-slice stages past 8 rows: with their loads issued first
+# (``ar_pre``) they are the faster ones there (16 rows, 4 blocks, 8-GPU chain:
+# -2.3 us a launch against -0.9 with mode 3)
+K1_TOK_ROWS = 8
+MIX_ROUNDS = 4  # a main's threads over its row: 16 slices a round
+WG0 = 512  # red: the softmax weights e_s, then their sum
+MS0 = 640  # red: the mixed row's sum of squares a slice
+MG0 = 704  # red: ... a group of 7 slices
+
+
+def tok_on(s, mode):
+    return bool(mode) and s <= TOK_ROWS
+
+
+def tok_geom(s, mode):
+    """(token slots T, slicing CTAs a token, the first one's index, slices
+    each): token t's CTA m is t + T m."""
+    slots = 8 if s <= 8 else 16
+    if mode == 1:
+        return slots, 1, 0, NA
+    m = NA // slots - (mode == 3)
+    return slots, m, int(mode == 3), -(-NA // m)
+
+
+def tok_pfx(c):
+    """The mains get the updated prefix as tagged pairs."""
+    return c["ar_tok"] in (2, 3) and not c.get("tk_own", False)
+
+
+def tok_xflags(s, mode):
+    """XRDY flags x's consumers wait for."""
+    return s if tok_on(s, mode) and mode != 4 else NA
+
+
+def tok_scratch_pairs(s, mode, own=False):
+    """The token-major stage's own mailbox region (tagged pairs)."""
+    on = tok_on(s, mode) and mode in (2, 3) and not own
+    return {"pfx": s * HIDDEN // 2} if on else {}
+
+
+def tok_lds_words(s, ns, mode):
+    """f32 words of LDS a mode 1 main keeps: its 56 slices' partials, then its
+    updated prefix row."""
+    return NA * ns * 2 + HIDDEN if tok_on(s, mode) and mode == 1 else 1
+
+
+def tok_vals_words(s, ns, mode):
+    """f32 words of ``vals`` a mode 4 CTA keeps: its slices' sources."""
+    if not (tok_on(s, mode) and mode == 4):
+        return 1
+    return tok_geom(s, mode)[3] * ns * COLS
+
+
+def raw4(ptr, i):
+    """bf16 elements i .. i + 4 as two raw words (``ld_bf4``'s load)."""
+    return fx.Vector(bo.buffer_load(rsrc(ptr), i // 2, vec_width=2, dtype=T.i32))
+
+
+def f4(w):
+    return [bf_lo(w[0]), bf_hi(w[0]), bf_lo(w[1]), bf_hi(w[1])]
+
+
+def tslice_round(c, t, mi, i):
+    """Round i's loads of ``stage_tslice`` (raw words)."""
+    s, ns, nb, tid = c["S"], c["NS"], c["NB"], c["tid"]
+    a = c["args"]
+    per = tok_geom(s, c["ar_tok"])[3]
+    n = per * ns * QC
+    e = fx.min(tid + THREADS * i, n - 1)
+    row = e // QC
+    sl = fx.min(mi * per + row // ns, NA - 1)
+    src = row % ns
+    col = sl * COLS + (e % QC) * 4
+    ld = {
+        "blk": raw4(
+            a["blocks"], t * a["blk_sm"] + fx.min(src, nb - 1) * a["blk_sr"] + col
+        ),
+        "w": raw4(a["ares_nw"], col),
+        "q": raw4(a["ares_qk"], col),
+    }
+    if not c.get("reset", False):
+        ld["pre"] = raw4(a["prefix"], t * HIDDEN + col)
+    if c["delta"] and c.get("delta_lds") is None:
+        ld["dl"] = raw4(a["delta"], t * HIDDEN + col)
+    return ld
+
+
+def tslice_loads(c, t, mi):
+    """Every round's loads of ``stage_tslice`` (``ar_pre``)."""
+    per = tok_geom(c["S"], c["ar_tok"])[3]
+    n = per * c["NS"] * QC
+    return [tslice_round(c, t, mi, i) for i in range(-(-n // THREADS))]
+
+
+@traced
+def stage_tslice(c, t, mi, ld=None):
+    """Token t's slices mi per .. (128 columns each; ``stage_slice`` with the
+    work item a (slice, source) of one token): the prefix (+ delta) rounded to
+    bf16 and stored back (``tk_own``: the main does), and to the main (PFX;
+    mode 1: its LDS row; mode 4: every source into ``vals``); a (slice,
+    source)'s partial sum of squares and qk dot -> PART (mode 1: LDS)."""
+    s, ns, nb, tid, lane = c["S"], c["NS"], c["NB"], c["tid"], c["lane"]
+    a = c["args"]
+    mode = c["ar_tok"]
+    local = mode == 1
+    keep = mode == 4
+    own = c.get("tk_own", False) and mode in (2, 3)
+    pfx = tok_pfx(c)
+    reset = c.get("reset", False)
+    dlds = c.get("delta_lds")
+    write_idx = c.get("write_idx", -1)
+    given = ld is not None
+    per = tok_geom(s, mode)[3]
+    n = per * ns * QC
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        e = fx.min(tid + THREADS * i, n - 1)
+        row = e // QC  # (slice, source)
+        sll = row // ns
+        sl = mi * per + sll
+        live = ((tid + THREADS * i) < n) & (sl < NA)
+        sl = fx.min(sl, NA - 1)
+        src = row % ns
+        qd = (e % QC) * 4
+        col = sl * COLS + qd
+        is_pre = src == nb
+        if const_expr(given):
+            w4 = ld[i]
+        else:
+            w4 = tslice_round(c, t, mi, i)
+        blk = f4(w4["blk"])
+        if const_expr(c["delta"]):
+            if const_expr(dlds is not None):
+                dl = [fx.ptr_load(dlds + (sll * COLS + qd + j)) for j in range(4)]
+            else:
+                dl = f4(w4["dl"])
+            if const_expr(reset):
+                pre = dl
+            else:
+                pre = f4(w4["pre"])
+                pre = [bf16r(pre[j] + dl[j]) for j in range(4)]
+            if const_expr(not own):  # noqa: SIM102
+                if live & is_pre:
+                    bo.buffer_store(
+                        bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2
+                    )
+        else:
+            pre = f4(w4["pre"])
+        if const_expr(write_idx >= 0 and not own):  # noqa: SIM102
+            if live & is_pre:
+                bo.buffer_store(
+                    bf4_words(pre),
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + write_idx * a["blk_sr"] + col) // 2,
+                )
+        if const_expr(local):
+            if live & is_pre:
+                for j in range_constexpr(4):
+                    fx.ptr_store(pre[j], c["tk_prow"] + (col + j))
+        if const_expr(pfx):
+            if live & is_pre:
+                pw = bf4_words(pre)
+                c["put_words"](c["pfx"], (t * HIDDEN + col) // 2, [pw[0], pw[1]])
+        v = [
+            live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
+            for j in range(4)
+        ]
+        if const_expr(keep):
+            if live:
+                for j in range_constexpr(4):
+                    fx.ptr_store(v[j], c["vals"] + (row * COLS + qd + j))
+        w = f4(w4["w"])
+        q = f4(w4["q"])
+        sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+        dt = (
+            v[0] * (w[0] * q[0])
+            + v[1] * (w[1] * q[1])
+            + v[2] * (w[2] * q[2])
+            + v[3] * (w[3] * q[3])
+        )
+        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        dt = butterfly(dt, (16, 8, 4, 2, 1))
+        if live & (lane % 32 == 0):
+            if const_expr(local):
+                fx.ptr_store(sq, c["tk_part"] + ((sl * ns + src) * 2))
+                fx.ptr_store(dt, c["tk_part"] + ((sl * ns + src) * 2 + 1))
+            else:
+                at = ((sl * s + t) * ns + src) * 2
+                c["put"](c["part"], at, sq)
+                c["put"](c["part"], at + 1, dt)
+    gpu.barrier()
+
+
+def tmix_cols(c):
+    """A main's (live, first column) a mix round: slice 16 r + its half wave,
+    4 columns a thread."""
+    tid = c["tid"]
+    out = []
+    for r in range(MIX_ROUNDS):
+        sl = 16 * r + tid // QC
+        out.append((sl < NA, fx.min(sl, NA - 1) * COLS + (tid % QC) * 4))
+    return out
+
+
+def tmix_loads(c, t):
+    """The main's loads that need no hand-off: token t's block rows and the
+    output norm weight at its mix columns; ``tk_own``: its prefix and delta."""
+    a = c["args"]
+    cols = tmix_cols(c)
+    out = {
+        "blk": [
+            [
+                raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+                for src in range(c["NB"])
+            ]
+            for _, col in cols
+        ],
+        "wn": [raw4(a["in_nw"], col) for _, col in cols],
+    }
+    if c.get("tk_own", False):
+        assert c.get("delta_lds") is None
+        if not c.get("reset", False):
+            out["pre"] = [raw4(a["prefix"], t * HIDDEN + col) for _, col in cols]
+        if c["delta"]:
+            out["dl"] = [raw4(a["delta"], t * HIDDEN + col) for _, col in cols]
+    return out
+
+
+@traced
+def stage_tgate(c, t):
+    """Token t's gate on its own CTA: ``stage_gate`` with the weights kept in
+    LDS. PFX builds: in the same batch as the partials, the updated prefix at
+    the thread's mix columns (returned)."""
+    s, ns, tid, lane, wave, red = (
+        c["S"],
+        c["NS"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+    )
+    nq = ns * 2
+    g = fx.min(tid // nq, 7)
+    q = tid % nq
+    pw = None
+    if const_expr(c["ar_tok"] == 1):
+        if tid < 8 * nq:
+            acc = fx.ptr_load(c["tk_part"] + ((g * GSL) * ns * 2 + q))
+            for k in range_constexpr(1, GSL):
+                acc = acc + fx.ptr_load(c["tk_part"] + ((g * GSL + k) * ns * 2 + q))
+            fx.ptr_store(acc, red + (g * nq + q))
+    elif const_expr(tok_pfx(c)):
+        got = c["poll"](
+            [(c["pfx"], (t * HIDDEN + col) // 2, 2) for _, col in tmix_cols(c)]
+            + [
+                (c["part"], (((g * GSL + k) * s + t) * ns) * 2 + q, 1)
+                for k in range(GSL)
+            ]
+        )
+        pw = got[:MIX_ROUNDS]
+        if tid < 8 * nq:
+            fx.ptr_store(sum_polled(got[MIX_ROUNDS:]), red + (g * nq + q))
+    else:
+        if tid < 8 * nq:
+            vals = c["poll"](
+                [
+                    (c["part"], (((g * GSL + k) * s + t) * ns) * 2 + q, 1)
+                    for k in range(GSL)
+                ]
+            )
+            fx.ptr_store(sum_polled(vals), red + (g * nq + q))
+    gpu.barrier()
+    if wave == 0:
+        src = fx.min(lane, ns - 1)
+        sq = fx.ptr_load(red + src * 2)
+        dt = fx.ptr_load(red + src * 2 + 1)
+        for gg in range_constexpr(1, 8):
+            sq = sq + fx.ptr_load(red + (gg * nq + src * 2))
+            dt = dt + fx.ptr_load(red + (gg * nq + src * 2 + 1))
+        rstd = hw_rsq(sq * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["eps"]))
+        logit = dt * rstd * fx.Float32(LOG2E)
+        logit = (lane < ns).select(logit, fx.Float32(-3.0e38))
+        m = wave_max(logit)
+        ex = (lane < ns).select(hw_exp2(logit - m), fx.Float32(0.0))
+        den = butterfly(ex, (32, 16, 8, 4, 2, 1))
+        if lane < ns:
+            fx.ptr_store(ex, red + (WG0 + lane))
+        if lane == 0:
+            fx.ptr_store(den, red + (WG0 + ns))
+    gpu.barrier()
+    return pw
+
+
+@traced
+def stage_tmix(c, t, ld, pw):
+    """Token t's main: ``stage_mix`` over the whole row (4 columns a thread, 16
+    slices a round), the slices' sums of squares through LDS in ``stage_mix``'s
+    order, then bf16 x = mixed rstd w -> the plain x row (and the tagged one),
+    and the token's XRDY flag; ``tk_own``: then the updated prefix stored."""
+    ns, nb, tid, lane, red = c["NS"], c["NB"], c["tid"], c["lane"], c["red"]
+    a = c["args"]
+    assert 8 * ns * 2 <= WG0 and WG0 + ns < MS0 and MS0 + NA <= MG0
+    tag_x = c.get("tag_x", False)
+    local = c["ar_tok"] == 1
+    own = c.get("tk_own", False)
+    reset = c.get("reset", False)
+    write_idx = c.get("write_idx", -1)
+    cols = tmix_cols(c)
+    rounds = []
+    prs = []
+    for r in range_constexpr(MIX_ROUNDS):
+        mine, col = cols[r]
+        if const_expr(local):
+            pv = [fx.ptr_load(c["tk_prow"] + (col + j)) for j in range(4)]
+        elif const_expr(own):
+            if const_expr(c["delta"]):
+                d4 = f4(ld["dl"][r])
+                if const_expr(reset):
+                    pv = d4
+                else:
+                    p4 = f4(ld["pre"][r])
+                    pv = [bf16r(p4[j] + d4[j]) for j in range(4)]
+            else:
+                pv = f4(ld["pre"][r])
+        else:
+            pv = f4(pw[r])
+        mixed = [fx.Float32(0.0) for _ in range(4)]
+        for src in range_constexpr(ns):
+            wt = fx.ptr_load(red + (WG0 + src))
+            if const_expr(src < nb):
+                v = f4(ld["blk"][r][src])
+            else:
+                v = pv
+            mixed = [mixed[j] + wt * v[j] for j in range(4)]
+        den = fx.ptr_load(red + (WG0 + ns))
+        mixed = [mixed[j] / den for j in range(4)]
+        sq = (
+            mixed[0] * mixed[0]
+            + mixed[1] * mixed[1]
+            + mixed[2] * mixed[2]
+            + mixed[3] * mixed[3]
+        )
+        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        if mine & (lane % 32 == 0):
+            fx.ptr_store(sq, red + (MS0 + col // COLS))
+        rounds.append((mine, col, mixed))
+        prs.append(pv)
+    gpu.barrier()
+    if tid < 8:
+        acc = fx.ptr_load(red + (MS0 + tid * GSL))
+        for k in range_constexpr(1, GSL):
+            acc = acc + fx.ptr_load(red + (MS0 + tid * GSL + k))
+        fx.ptr_store(acc, red + (MG0 + tid))
+    gpu.barrier()
+    tot = fx.ptr_load(red + MG0)
+    for g in range_constexpr(1, 8):
+        tot = tot + fx.ptr_load(red + (MG0 + g))
+    rs = hw_rsq(tot * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
+    for r in range_constexpr(MIX_ROUNDS):
+        mine, col, mixed = rounds[r]
+        wn = f4(ld["wn"][r])
+        xw = bf4_words([mixed[j] * rs * wn[j] for j in range(4)])
+        if mine:
+            at = (t * HIDDEN + col) // 2
+            if const_expr(tag_x):
+                c["put_words"](c["xt"], at, [xw[0], xw[1]])
+            bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+    publish(c["put"], c["xrdy"], t, fx.Int32(1), tid == 0)
+    gpu.barrier()
+    if const_expr(own):
+        # the slices are done with the input prefix (their partials landed)
+        for r in range_constexpr(MIX_ROUNDS):
+            mine, col, _ = rounds[r]
+            pwd = bf4_words(prs[r])
+            if const_expr(c["delta"]):  # noqa: SIM102
+                if mine:
+                    bo.buffer_store(pwd, rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
+            if const_expr(write_idx >= 0):  # noqa: SIM102
+                if mine:
+                    bo.buffer_store(
+                        pwd,
+                        rsrc(a["blocks"]),
+                        (t * a["blk_sm"] + write_idx * a["blk_sr"] + col) // 2,
+                    )
+
+
+@traced
+def stage_smix(c, t, mm):
+    """Mode 4, token t's CTA mm: ``stage_mix`` over its own slices of the one
+    token (the weights its own gate's, in LDS), the slices' sums of squares
+    through MSQ among the token's CTAs, x and the CTA's XRDY flag."""
+    s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
+    a = c["args"]
+    tag_x = c.get("tag_x", False)
+    per = tok_geom(s, c["ar_tok"])[3]
+    n = per * QC
+    cc = (tid % QC) * 4
+    rounds = []
+    for r in range_constexpr((n + THREADS - 1) // THREADS):
+        e = tid + THREADS * r
+        sll = fx.min(e // QC, per - 1)
+        mine = (e < n) & (mm * per + sll < NA)
+        sl = fx.min(mm * per + sll, NA - 1)
+        mixed = [fx.Float32(0.0) for _ in range(4)]
+        for src in range_constexpr(ns):
+            wt = fx.ptr_load(red + (WG0 + src))
+            v = [
+                fx.ptr_load(c["vals"] + ((sll * ns + src) * COLS + cc + j))
+                for j in range(4)
+            ]
+            mixed = [mixed[j] + wt * v[j] for j in range(4)]
+        den = fx.ptr_load(red + (WG0 + ns))
+        mixed = [mixed[j] / den for j in range(4)]
+        sq = (
+            mixed[0] * mixed[0]
+            + mixed[1] * mixed[1]
+            + mixed[2] * mixed[2]
+            + mixed[3] * mixed[3]
+        )
+        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        if mine & (lane % 32 == 0):
+            c["put"](c["msq"], sl * s + t, sq)
+        rounds.append((mine, sl * COLS + cc, mixed))
+    gpu.barrier()
+    if tid < 8:
+        vals = c["poll"]([(c["msq"], (tid * GSL + k) * s + t, 1) for k in range(GSL)])
+        fx.ptr_store(sum_polled(vals), red + (MG0 + tid))
+    gpu.barrier()
+    tot = fx.ptr_load(red + MG0)
+    for g in range_constexpr(1, 8):
+        tot = tot + fx.ptr_load(red + (MG0 + g))
+    rs = hw_rsq(tot * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
+    for mine, col, mixed in rounds:
+        wn = ld_bf4(a["in_nw"], col)
+        xw = bf4_words([mixed[j] * rs * wn[j] for j in range(4)])
+        if mine:
+            at = (t * HIDDEN + col) // 2
+            if const_expr(tag_x):
+                c["put_words"](c["xt"], at, [xw[0], xw[1]])
+            bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+    publish(c["put"], c["xrdy"], c["bid"], fx.Int32(1), tid == 0)
+    gpu.barrier()
+
+
+@traced
+def tok_stages(c, bid, before=None):
+    """Attn CTA ``bid``'s token-major AttnRes (timeline points 1 slice, 2 gate,
+    3 mix, as the 56-slice stages'; K2: ``tok_pts``). ``before(t, mi)``: a slicing CTA's work
+    ahead of its slices (K2: the all-reduce of its columns -> ``delta_lds``);
+    ``ar_pre``: its slices' loads issued ahead of that."""
+    s, tid = c["S"], c["tid"]
+    mode = c["ar_tok"]
+    slots, m, m0, _ = tok_geom(s, mode)
+    on, tls = c.get("on", False), c.get("tls")
+    pre = c.get("ar_pre", False)
+    p_sl, p_gt, p_mx = c.get("tok_pts", (1, 2, 3))
+    t = bid % slots
+    mm = bid // slots
+    if const_expr(mode == 4):
+        live = (bid < NA) & (t < s) & (mm < m)
+        if live:
+            sld4 = None
+            if const_expr(pre):
+                sld4 = tslice_loads(c, t, mm)
+            if const_expr(before is not None):
+                before(t, mm)
+            stage_tslice(c, t, mm, sld4)
+            stamp(on, tls, tid, p_sl)
+            stage_tgate(c, t)
+            stamp(on, tls, tid, p_gt)
+            stage_smix(c, t, mm)
+            stamp(on, tls, tid, p_mx)
+        if (bid < NA) & ~live:
+            # an idle attn CTA's flag: x's consumers wait for all NA
+            publish(c["put"], c["xrdy"], bid, fx.Int32(1), tid == 0)
+        return
+    if bid < s:
+        ld = tmix_loads(c, bid)
+        if const_expr(m0 == 0):
+            sld0 = None
+            if const_expr(pre):
+                sld0 = tslice_loads(c, bid, 0)
+            if const_expr(before is not None):
+                before(bid, 0)
+            stage_tslice(c, bid, 0, sld0)
+            stamp(on, tls, tid, p_sl)
+        pw = stage_tgate(c, bid)
+        stamp(on, tls, tid, p_gt)
+        stage_tmix(c, bid, ld, pw)
+        stamp(on, tls, tid, p_mx)
+    if const_expr(m0 + m > 1):  # noqa: SIM102
+        if (bid >= slots) & (bid < NA) & (t < s) & (mm < m0 + m):
+            sld1 = None
+            if const_expr(pre):
+                sld1 = tslice_loads(c, t, mm - m0)
+            if const_expr(before is not None):
+                before(t, mm - m0)
+            stage_tslice(c, t, mm - m0, sld1)
+            stamp(on, tls, tid, p_sl)
+
+
 @traced
 def poll_rows_to_lds(c, region, k, n, xl, xrow, ldk, k0, t0):
     """``gemv.rows_to_lds`` from tagged pairs: columns k0 .. k0 + k of rows
@@ -594,10 +1232,31 @@ def line_ops(ld):
 
 @traced
 def wait_x(c):
-    """Every slice's x ready."""
-    if c["tid"] < NA:
+    """Every slice's (token-major AttnRes: every token's) x ready."""
+    if c["tid"] < tok_xflags(c["S"], c.get("ar_tok", 0)):
         c["poll"]([(c["xrdy"], c["tid"], 1)])
     gpu.barrier()
+
+
+def load_x_issue(c, t0, n):
+    """``load_x``'s loads (16 B a thread a round), nothing stored yet."""
+    tid = c["tid"]
+    words = n * HIDDEN // 8
+    out = []
+    for i in range((words + THREADS - 1) // THREADS):
+        e = fx.min(tid + THREADS * i, words - 1)
+        out.append(
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(c["xbuf"]),
+                    (t0 * (HIDDEN // 8) + e) * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
+        )
+    return out
 
 
 @traced
@@ -625,14 +1284,31 @@ def load_x(c, t0, n):
 
 
 @traced
-def stage_gemv(c, rg, ops, t0, n):
+def load_x_store(c, t0, n, xw):
+    """``load_x``'s LDS stores of the words ``load_x_issue`` loaded."""
+    tid = c["tid"]
+    words = n * HIDDEN // 8
+    row = HIDDEN + LDS_PAD
+    for i in range_constexpr(len(xw)):
+        e = fx.min(tid + THREADS * i, words - 1)
+        t = e // (HIDDEN // 8)
+        k = e % (HIDDEN // 8) * 8
+        if tid + THREADS * i < words:
+            fx.ptr_store(xw[i], c["xl"] + (t * row + k) // 2)
+    gpu.barrier()
+
+
+@traced
+def stage_gemv(c, rg, ops, t0, n, nxt=None):
     """Rows 16 rg .. of in_proj against the LDS x (tokens t0 .. t0 + n) -> bf16
-    PROJ."""
+    PROJ. ``nxt`` (row group, K chunks): that group's chunks issued one after
+    each of this pass's first chunks' MFMAs (``g1_early``); returned."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     g = lane // ROWS
     t = fx.min(lane % ROWS, n - 1)
     row = HIDDEN + LDS_PAD
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    more = []
     for i in range_constexpr(PER_WAVE):
         k = (wave + WAVES * i) * KCH + g * 8
         opi = line_ops(ops[i]) if const_expr(c.get("lines", False)) else ops[i]
@@ -644,6 +1320,8 @@ def stage_gemv(c, rg, ops, t0, n):
                 )
             )
             acc = mfma_bf16(opi[q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc)
+        if const_expr(nxt is not None and i < len(nxt[1])):
+            more = more + gemv_loads(c, nxt[0], [nxt[1][i]])
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if (tid < ROWS * n) & (rg < GEMV_TASKS):
@@ -652,6 +1330,7 @@ def stage_gemv(c, rg, ops, t0, n):
         v = bf16r(row_sum(red, r, tt))
         c["put"](c["proj"], (t0 + tt) * NPROJ + rg * ROWS + r, v)
     gpu.barrier()
+    return more
 
 
 # ---------------------------------------------------------------- kda
@@ -958,12 +1637,23 @@ def build(key: KdaPreBuild):
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
     assert 1 <= s <= MAX_S and L <= 16 and key.nblocks >= 1
+    assert 0 <= key.inproj and key.inproj + key.x_ahead <= PER_WAVE
     # the mix re-reads blocks 0 .. nblocks - 1: none may be this launch's write
     assert vals_all(s, ns) or key.write_idx < 0 or key.write_idx >= key.nblocks
+    ar_tok = key.ar_tok if tok_on(s, key.ar_tok) and s <= K1_TOK_ROWS else 0
+    assert not ar_tok or key.write_idx < 0 or key.write_idx >= key.nblocks
+    tok_words = tok_lds_words(s, ns, ar_tok)
 
     @fx.struct
     class AttnLds:
-        vals: fx.Array[fx.Float32, vals_words(s, ns), 16]
+        vals: fx.Array[
+            fx.Float32, max(vals_words(s, ns), tok_vals_words(s, ns, ar_tok)), 16
+        ]
+
+    @fx.struct
+    class TokLds:
+        part: fx.Array[fx.Float32, max(tok_words - HIDDEN, 1), 16]
+        prow: fx.Array[fx.Float32, HIDDEN if tok_words > HIDDEN else 1, 16]
 
     @fx.struct
     class GemvLds:
@@ -981,6 +1671,7 @@ def build(key: KdaPreBuild):
     @fx.union
     class RoleLds:
         attn: AttnLds
+        tok: TokLds
         gemv: GemvLds
         kda: KdaLds
 
@@ -997,6 +1688,10 @@ def build(key: KdaPreBuild):
         + f"_ip{key.inproj}"
         + ("_ln" if key.lines else "")
         + ("_ring" if key.ring else "")
+        + (f"_at{ar_tok}" if ar_tok else "")
+        + ("_ap" if key.ar_pre else "")
+        + (f"_xa{key.x_ahead}" if key.x_ahead else "")
+        + (f"_ge{key.g1_early}" if key.g1_early else "")
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -1042,7 +1737,13 @@ def build(key: KdaPreBuild):
         lds = alloc.allocate(Smem).peek()
         role = alloc.allocate(RoleLds)
         al, gl, kl = role.attn.peek(), role.gemv.peek(), role.kda.peek()
-        mb = Mailbox(step_tag(epoch, layer) - 1, health, alarm, region_ids(REGIONS))
+        tk = role.tok.peek()
+        mb = Mailbox(
+            step_tag(epoch, layer) - 1,
+            health,
+            alarm,
+            region_ids(REGIONS + TOK_REGIONS),
+        )
         c = {
             "S": s,
             "L": L,
@@ -1064,10 +1765,16 @@ def build(key: KdaPreBuild):
             "ring": key.ring,
             "vals_all": vals_all(s, ns),
             "lines": key.lines,
+            "ar_tok": ar_tok,
+            "ar_pre": key.ar_pre,
+            "tk_own": True,  # the delta is in memory: no PFX hand-off
             "put": mb.put,
+            "put_words": mb.put_words,
             "poll": mb.poll,
             "red": lds.red.ptr,
             "vals": al.vals.ptr,
+            "tk_part": tk.part.ptr,
+            "tk_prow": tk.prow.ptr,
             "xl": gl.xl.ptr,
             "fa": kl.fa.ptr,
             "qkl": kl.qkl.ptr,
@@ -1106,18 +1813,25 @@ def build(key: KdaPreBuild):
                 "core_out": core_out,
             },
         }
-        for region in REGIONS:
-            c[region] = sreg(scratch, lay[region][0], region)
+        for region in REGIONS + TOK_REGIONS:
+            if const_expr(region in lay):
+                c[region] = sreg(scratch, lay[region][0], region)
         on, tls = key.timeline, lds.tls.ptr
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
         if bid < NA:
-            stage_slice(c, bid)
-            stamp(on, tls, tid, 1)
-            stage_gates(c, bid)
-            stamp(on, tls, tid, 2)
-            stage_mix(c, bid)
-            stamp(on, tls, tid, 3)
+            if const_expr(ar_tok):
+                tok_stages(c, bid)
+            else:
+                if const_expr(key.ar_pre):
+                    stage_slice_pre(c, bid, slice_loads(c, bid))
+                else:
+                    stage_slice(c, bid)
+                stamp(on, tls, tid, 1)
+                stage_gates(c, bid)
+                stamp(on, tls, tid, 2)
+                stage_mix(c, bid)
+                stamp(on, tls, tid, 3)
         if bid >= NA:
             gi = bid - NA
             rg0 = 2 * gi
@@ -1128,13 +1842,29 @@ def build(key: KdaPreBuild):
             ops1 = gemv_loads(c, rg1, range(pre))
             wait_x(c)
             if const_expr(s <= XT):
-                load_x(c, 0, s)
+                if const_expr(key.x_ahead > 0):
+                    # (x_ahead) the stream runs under the x copy
+                    xw = load_x_issue(c, 0, s)
+                    ops1 = ops1 + gemv_loads(c, rg1, range(pre, pre + key.x_ahead))
+                    load_x_store(c, 0, s, xw)
+                else:
+                    load_x(c, 0, s)
                 stamp(on, tls, tid, 4)
+                p4 = pre + key.x_ahead
                 # the second group's first half in flight under the first's MFMAs
-                ops1 = ops1 + gemv_loads(c, rg1, range(pre, max(pre, 4)))
-                stage_gemv(c, rg0, ops0, 0, s)
-                stamp(on, tls, tid, 5)
-                ops1 = ops1 + gemv_loads(c, rg1, range(max(pre, 4), PER_WAVE))
+                ops1 = ops1 + gemv_loads(c, rg1, range(p4, max(p4, 4)))
+                if const_expr(key.g1_early == 2):
+                    ops1 = ops1 + gemv_loads(c, rg1, range(max(p4, 4), PER_WAVE))
+                    stage_gemv(c, rg0, ops0, 0, s)
+                    stamp(on, tls, tid, 5)
+                elif const_expr(key.g1_early == 1):
+                    late = list(range(max(p4, 4), PER_WAVE))
+                    ops1 = ops1 + stage_gemv(c, rg0, ops0, 0, s, nxt=(rg1, late))
+                    stamp(on, tls, tid, 5)
+                else:
+                    stage_gemv(c, rg0, ops0, 0, s)
+                    stamp(on, tls, tid, 5)
+                    ops1 = ops1 + gemv_loads(c, rg1, range(max(p4, 4), PER_WAVE))
                 stage_gemv(c, rg1, ops1, 0, s)
                 stamp(on, tls, tid, 6)
             else:

@@ -46,6 +46,11 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     stage_mix,
     stage_slice,
     step_tag,
+    tok_geom,
+    tok_on,
+    tok_stages,
+    tok_vals_words,
+    tok_xflags,
     vals_all,
     vals_words,
 )
@@ -139,6 +144,10 @@ REGIONS = REGIONS + ("ars", "latrs", "finals", "xt", "rlogp")
 #        operands (a wave reads only its K chunks): one pass, not two 8-row
 #        LDS tiles
 #   65536 the final all-reduce one-shot through 16 rows (not two-shot past 8)
+#   67108864 (<= 16 rows, no fused M1b) token-major AttnRes (``kda.tok_stages``
+#        mode AR_TOK_MODE): a token's row on the attn CTAs of one XCD, each
+#        gating its token itself (no WGT hand-off). A probe: not faster on
+#        K2's seam, not in K2_OPT / K2_OPT_NEW
 OPT_SENT = 1
 OPT_PRELOAD = 2
 OPT_TAG_X = 8
@@ -154,6 +163,9 @@ OPT_H20 = 4096
 OPT_H_LATE = 8192
 OPT_SGU_REGS = 16384
 OPT_FIN_ONE = 65536
+# 131072 .. 33554432 (bits 17 .. 25): megakernel/m2a.md's (another branch)
+OPT_AR_TOK = 67108864
+AR_TOK_MODE = 4
 K2_OPT = (
     OPT_SENTS
     | OPT_PRELOAD
@@ -550,6 +562,10 @@ def build(key: K2Build):
     assert key.experts or (key.reduce and not (k2_sent(key) or k2_rlogp(key)))
     # the AttnRes stages' delta tile beside their slices
     vextra = s * COLS * 4
+    ar_tok = 0
+    if (key.opt & OPT_AR_TOK) and not fused and tok_on(s, AR_TOK_MODE):
+        ar_tok = AR_TOK_MODE
+    tslots, tmm, tm0, tper = tok_geom(s, ar_tok or AR_TOK_MODE)
     lay = scratch_layout(key)
     play = peer_layout(s)
     half = peer_bytes(s) // 2
@@ -599,8 +615,12 @@ def build(key: K2Build):
 
     @fx.struct
     class AttnLds:
-        vals: fx.Array[fx.Float32, vals_words(s, ns, vextra), 16]
-        dl: fx.Array[fx.Float32, s * COLS, 16]
+        vals: fx.Array[
+            fx.Float32,
+            max(vals_words(s, ns, vextra), tok_vals_words(s, ns, ar_tok)),
+            16,
+        ]
+        dl: fx.Array[fx.Float32, max(s, tper if ar_tok else 0) * COLS, 16]
 
     @fx.struct
     class UgLds:
@@ -826,7 +846,12 @@ def build(key: K2Build):
                 "tslot": rl.tslot.ptr,
             },
             "xbuf": scratch + fx.Int64(lay["xrow"][0]),
-            "xflags": NA,
+            "xflags": tok_xflags(s, ar_tok),
+            "ar_tok": ar_tok,
+            "ar_pre": bool(key.opt & OPT_PRELOAD),
+            "tk_own": False,  # the delta is in the slicing CTAs' LDS only
+            "on": key.timeline,
+            "tok_pts": (2, 8, 9),
             "tl_on": key.timeline,
             "tls": lds.tls.ptr,
             "ln": scratch + fx.Int64(lay["ln"][0]),
@@ -1046,23 +1071,34 @@ def build(key: K2Build):
         if bid < NA:
             stage_oproj(c, bid + BLOCKS - NA)
             stamp(on, tls, tid, 18)
-            if const_expr(key.opt & OPT_PRELOAD):
-                # the slice's loads before the AR poll
-                sld = k2a.slice_loads(c, bid)
-                k2a.stage_reduce(c, bid)
-                stamp(on, tls, tid, 1)
-                k2a.stage_slice_pre(c, bid, sld)
+            if const_expr(ar_tok):
+                # (OPT_AR_TOK) the token's slices, gate and mix on this CTA
+                tok_stages(
+                    c, bid, before=lambda t, mi: k2a.stage_treduce(c, t, mi, tper)
+                )
+                if const_expr(sent and (key.opt & OPT_SENT)):
+                    tt = bid % tslots
+                    tm = bid // tslots
+                    if (tt < s) & (tm >= tm0) & (tm < tm0 + tmm):
+                        k2a.rearm_tar(c, tt, tm - tm0, tper)
             else:
-                k2a.stage_reduce(c, bid)
-                stamp(on, tls, tid, 1)
-                stage_slice(c, bid)
-            stamp(on, tls, tid, 2)
-            stage_gates(c, bid)
-            stamp(on, tls, tid, 8)
-            stage_mix(c, bid)
-            if const_expr(sent and (key.opt & OPT_SENT)):
-                # the sentinel words stage_reduce read, off its critical path
-                k2a.rearm_ar(c, bid)
+                if const_expr(key.opt & OPT_PRELOAD):
+                    # the slice's loads before the AR poll
+                    sld = k2a.slice_loads(c, bid)
+                    k2a.stage_reduce(c, bid)
+                    stamp(on, tls, tid, 1)
+                    k2a.stage_slice_pre(c, bid, sld)
+                else:
+                    k2a.stage_reduce(c, bid)
+                    stamp(on, tls, tid, 1)
+                    stage_slice(c, bid)
+                stamp(on, tls, tid, 2)
+                stage_gates(c, bid)
+                stamp(on, tls, tid, 8)
+                stage_mix(c, bid)
+                if const_expr(sent and (key.opt & OPT_SENT)):
+                    # the sentinel words stage_reduce read, off its critical path
+                    k2a.rearm_ar(c, bid)
             stamp(on, tls, tid, 9)
             # the shared SiTU of token t on CTA (t + h0) % 56, first: SGU lands
             # before the logits

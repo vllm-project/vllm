@@ -36,6 +36,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     bf4_words,
     bf16r,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import stamp
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     bf2_f32,
     bf16_pair,
@@ -289,6 +290,62 @@ def stage_reduce(c, task):
             fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
             fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
     gpu.barrier()
+
+
+@traced
+def stage_treduce(c, t, mi, per):
+    """``stage_reduce`` of a token-major slicing CTA (``layer.OPT_AR_TOK``,
+    ``kda.tok_stages``): token t's columns 128 mi per .. 128 (mi + 1) per ->
+    bf16 delta in LDS [slice][column]; then timeline point 1."""
+    s, tid = c["S"], c["tid"]
+    n = per * (COLS // 2)
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        idx = tid + THREADS * i
+        sll = idx // (COLS // 2)
+        cp = idx % (COLS // 2)
+        sl = mi * per + sll
+        if (idx < n) & (sl < NA):
+            col = sl * COLS + 2 * cp
+            if const_expr(two_shot(s)):
+                lo, hi = reduce_two_shot(c, sl, t, col)
+            elif const_expr(sent_on(c)):
+                lo, hi = sent_sum(c, c["ars_own"], col, t, HIDDEN, rearm=False)
+            else:
+                lo, hi = sum_partials(
+                    c["poll"],
+                    c["ar_own"],
+                    lambda src, t=t, col=col: ((src * s + t) * HIDDEN + col) // 2,
+                    TP,
+                )
+            fx.ptr_store(bf16_round(lo), c["delta_lds"] + (sll * COLS + 2 * cp))
+            fx.ptr_store(bf16_round(hi), c["delta_lds"] + (sll * COLS + 2 * cp + 1))
+    gpu.barrier()
+    stamp(c["tl_on"], c["tls"], tid, 1)
+
+
+@traced
+def rearm_tar(c, t, mi, per):
+    """(OPT_SENT) ``rearm_ar`` for the words ``stage_treduce`` read."""
+    s, tid = c["S"], c["tid"]
+    n = per * (COLS // 2)
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        idx = tid + THREADS * i
+        sl = mi * per + idx // (COLS // 2)
+        if (idx < n) & (sl < NA):
+            col = sl * COLS + 2 * (idx % (COLS // 2))
+            if const_expr(two_shot(s)):
+                owner = sl * COLS // OWN_COLS
+                if owner == c["rank"]:
+                    rearm_sent(
+                        c["ars_own"],
+                        [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)],
+                    )
+                else:
+                    rearm_sent(c["ars_own"], [sent_ix(owner, col, t, s, HIDDEN)])
+            else:
+                rearm_sent(
+                    c["ars_own"], [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)]
+                )
 
 
 @traced
