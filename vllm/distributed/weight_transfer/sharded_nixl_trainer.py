@@ -235,13 +235,9 @@ class ShardedNIXLTrainerWeightTransferEngine(
 
     def _all_gather_server_names(self, world: int, rank: int) -> list[str]:
         names = super()._all_gather_server_names(world, rank)
-        self._meet_servers(names)
+        # so this rank's server can tell the others of a failed sync
+        self._server.meet_servers([n for r, n in enumerate(names) if r != rank])
         return names
-
-    def _meet_servers(self, names: list[str]) -> None:
-        """Hand this rank's server the other ranks' servers, by their blobs,
-        so that it can tell them of a failed sync."""
-        self._server.meet_servers([n for r, n in enumerate(names) if r != self.rank])
 
     def _fail_producers(self, message: str) -> None:
         """Fail this sync on every producer: this rank's server is told, and
