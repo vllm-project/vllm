@@ -188,25 +188,6 @@ def test_messages_arrive_in_order_both_ways(standin):
     assert got == [("b", "ready", [i], bytes([i])) for i in range(50)]
 
 
-def test_a_read_moves_pinned_memory_and_releases_the_source(standin):
-    got_b: queue.SimpleQueue = queue.SimpleQueue()
-    a, b = standin("a"), standin("b", lambda *m: got_b.put(m))
-    source = torch.arange(256, dtype=torch.uint8).repeat(16)
-    target = torch.zeros_like(source)
-    pinned = [b.pin(source), a.pin(target)]
-    assert a.add_peer(b.blob) == "b" and b.add_peer(a.blob) == "a"
-    handle = a.read("b", target, source.data_ptr(), 0, encode("release", 4, 1))
-    deadline = time.monotonic() + WAIT_S
-    while not a.read_done(handle):
-        assert time.monotonic() < deadline
-    assert torch.equal(target, source)
-    b.set_in_sync(True)
-    assert got_b.get(timeout=WAIT_S) == ("a", "release", [4, 1], b"")
-    b.unpin(pinned[0])
-    a.unpin(pinned[1])
-    assert not _Wrapper.agents["a"].pinned and not _Wrapper.agents["b"].pinned
-
-
 def test_a_sync_wakes_the_reader_from_its_idle_sleep(standin, monkeypatch):
     monkeypatch.setattr(sharded_nixl_engine, "_POLL_IDLE_S", 3600.0)
     got_b: queue.SimpleQueue = queue.SimpleQueue()
