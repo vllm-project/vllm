@@ -456,7 +456,7 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
             key_vllm,
             value_vllm,
             kv_cache,
-            attn_metadata.slot_mapping,
+            common_attn_metadata.slot_mapping,
         )
 
         # nvfp4 trtllm kernel requires FP8 queries. In the real
@@ -519,7 +519,6 @@ def test_trtllm_gen_decode_uses_decode_query_scale() -> None:
     metadata = FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=1,
-        slot_mapping=torch.tensor([BLOCK_SIZE + 1], device=device),
         q_data_type_prefill=torch.bfloat16,
         q_data_type_decode=torch.float8_e4m3fn,
         num_decodes=1,

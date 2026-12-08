@@ -311,7 +311,9 @@ def lookup_and_wait(
     """Perform a full async lookup cycle and return resolved results."""
     for k in keys:
         tier.lookup(k, ctx)
-    tier.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not tier._lookup_manager._pending_results.empty():
@@ -737,7 +739,9 @@ class TestMockObjTierFailures:
             side_effect=[RuntimeError("transfer is still active"), None]
         )
         monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
-        schedule_context = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+        schedule_context = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
 
         manager.on_schedule_end(schedule_context)
 
