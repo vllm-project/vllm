@@ -30,17 +30,20 @@ from vllm.v1.worker.utils import customize_attention_spec
 
 from ..utils import make_config
 
-# A Nemotron Shortcut model: 8 SDSA layers (9 with the MTP head), 32 GDP layers
-# and 4 MLP layers; fp8 core K/V (one 256-dim head: 512 B per token) and BF16
-# indexer keys (256 B per token).
-MODEL_LAYERS = ["linear_attention"] + ["shortcut_moe_gdp"] * 3 + ["shortcut_moe_attn"]
-MODEL_LAYERS = MODEL_LAYERS * 8 + ["mlp"] * 4
+# A small hybrid model (not a real configuration): NUM_SDSA SDSA layers, one
+# more with the MTP head, and NUM_GDP GDP layers, whose states a block row
+# holds STATES_PER_ROW at a time; fp8 core K/V (one 256-dim head: 512 B per
+# token) and BF16 indexer keys (256 B per token).
+NUM_SDSA, NUM_GDP = 3, 6
+MODEL_LAYERS = ["linear_attention", "shortcut_moe_gdp", "shortcut_moe_attn"] * NUM_SDSA
+MODEL_LAYERS += ["mlp"]
+STATES_PER_ROW = math.ceil(NUM_GDP / math.ceil(NUM_GDP / (NUM_SDSA + 1)))
 MODEL_GDP = dict(
-    gdp_num_heads=24,
-    gdp_num_groups=24,
+    gdp_num_heads=8,
+    gdp_num_groups=8,
     gdp_head_dim=64,
     gdp_key_head_dim=128,
-    gdp_num_householder=3,
+    gdp_num_householder=2,
     gdp_conv_kernel=4,
 )
 MTP = 7
@@ -182,7 +185,7 @@ def layer_configs(block_size: int) -> dict:
 
 def test_block_outer_row():
     """The planner packs the block the model sizes: each SDSA indexer cache in
-    its core's group, and each of the 4 GDP groups 8 states. An NVFP4 MTP head
+    its core's group, and each GDP group STATES_PER_ROW states. An NVFP4 MTP head
     next to an fp8 target holds its core in 288 B per token, not 512, and the
     block is sized for that row."""
     config = vllm_config(draft_cache_dtype="nvfp4")
@@ -197,9 +200,11 @@ def test_block_outer_row():
     sdsa = [g for g in groups if any(n.endswith(".core") for n in g.layer_names)]
     assert len(sdsa) == 1
     cores = [name for name in sdsa[0].layer_names if name.endswith(".core")]
-    assert len(cores) == 9
+    assert len(cores) == NUM_SDSA + 1
     assert sorted(sdsa[0].layer_names) == sorted(
         cores + [name.removesuffix(".core") + ".indexer.cache" for name in cores]
     )
     gdp_groups = [g for g in groups if g is not sdsa[0]]
-    assert [len(group.layer_names) for group in gdp_groups] == [8] * 4
+    num_groups = NUM_GDP // STATES_PER_ROW
+    sizes = [len(group.layer_names) for group in gdp_groups]
+    assert sizes == [STATES_PER_ROW] * num_groups
