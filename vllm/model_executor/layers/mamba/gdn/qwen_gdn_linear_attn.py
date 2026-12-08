@@ -222,11 +222,26 @@ def _run_gdn_fused_prefill(
     beta: torch.Tensor,
     pool: torch.Tensor,
     cu_seqlens: torch.Tensor,
+    track_state: torch.Tensor | None = None,
+    track_chunk_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run AITER's fused prefill over the bf16 `pool` (one slot per sequence)."""
+    """Run AITER's fused prefill over the bf16 `pool` (one slot per sequence).
+
+    With `track_state`, row `i` receives sequence `i`'s state before its chunk
+    `track_chunk_idx[i]` (negative: none).
+    """
     slots = _identity_slots(pool.shape[0], pool.device)
     return fused_prefill(
-        q, k, v, g, beta, ssm_states=pool, cache_indices=slots, cu_seqlens=cu_seqlens
+        q,
+        k,
+        v,
+        g,
+        beta,
+        ssm_states=pool,
+        cache_indices=slots,
+        cu_seqlens=cu_seqlens,
+        track_state=track_state,
+        track_chunk_idx=track_chunk_idx,
     )
 
 
@@ -1005,7 +1020,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.vllm_config = vllm_config
         # The FlashInfer, Triton/FLA and SYCL prefills emit mid-prefill states,
         # so a prefix-cache checkpoint needs no split prefill. SYCL writes them
-        # straight into the cache, without the exporter. AITER FlyDSL instead
+        # straight into the cache, without the exporter. AITER FlyDSL's fused
+        # prefill emits them too with an fp32 state; otherwise AITER FlyDSL
         # runs the Triton/FLA prefill for steps that carry a checkpoint.
         self._checkpoint_alignment: int | None = None
         if vllm_config.cache_config.enable_prefix_caching:
@@ -2085,6 +2101,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     0, tokens + 1, FLA_CHUNK_SIZE, dtype=torch.int32, device=device
                 )
                 _run_gdn_fused_prefill(fused_prefill, q, q, v, g, g, pool, cu_seqlens)
+                if (
+                    self._exports_checkpoints
+                    and self.get_state_dtype()[1] == torch.float32
+                ):
+                    # Storing checkpoints is a kernel variant of its own.
+                    (checkpoint_state,) = current_workspace_manager().get_simultaneous(
+                        self._checkpoint_buffer_spec
+                    )
+                    _run_gdn_fused_prefill(
+                        fused_prefill,
+                        q,
+                        q,
+                        v,
+                        g,
+                        g,
+                        pool,
+                        cu_seqlens,
+                        track_state=checkpoint_state[:seqs],
+                        track_chunk_idx=torch.full(
+                            (seqs,), -1, dtype=torch.int32, device=device
+                        ),
+                    )
         except Exception:
             logger.warning(
                 "FlyDSL GDN prefill warm-up failed for layer %s; the first "
@@ -2416,7 +2454,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
                 if (
                     self.gdn_prefill_backend == "aiter_flydsl"
-                    and attn_metadata.checkpoint is None
+                    # AITER emits checkpoint states in fp32 only.
+                    and (
+                        attn_metadata.checkpoint is None
+                        or ssm_state.dtype == torch.float32
+                    )
                     and conv_output_prefill.stride(-1) == 1
                     and ssm_state.dim() == 4
                     and self.num_v_heads // self.tp_size >= _FUSED_PREFILL_MIN_V_HEADS
@@ -2593,6 +2635,22 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 )
                 prefill_in_place = prefill_out is not None
+            elif fused_prefill is not None and attn_metadata.checkpoint is not None:
+                assert fused_prefill_pool is not None
+                core_attn_out_non_spec = self._forward_fused_prefill_with_checkpoints(
+                    fused_prefill,
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    fused_prefill_pool,
+                    attn_metadata,
+                    ssm_state=ssm_state,
+                    conv_state=conv_state,
+                    conv_input=conv_input_non_spec,
+                )
+                last_recurrent_state = fused_prefill_pool
             elif attn_metadata.checkpoint is not None:
                 core_attn_out_non_spec, last_recurrent_state = (
                     self._forward_triton_prefill_with_checkpoints(
@@ -2804,6 +2862,58 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_rows=plan.rows,
         )
         return core_out, final_state
+
+    def _forward_fused_prefill_with_checkpoints(
+        self,
+        fused_prefill: Callable,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        pool: torch.Tensor,
+        attn_metadata: GDNAttentionMetadata,
+        *,
+        ssm_state: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """AITER's fused prefill over `pool` that exports the batch's internal
+        prefill checkpoints, stored by the kernel at their chunk starts.
+        Returns the output; `pool` holds the final states."""
+        checkpoint = attn_metadata.checkpoint
+        chunk_indices = attn_metadata.aiter_checkpoint_chunk_indices
+        assert checkpoint is not None and chunk_indices is not None
+        assert attn_metadata.non_spec_query_start_loc is not None
+        assert conv_input is not None
+        num_rows = checkpoint.checkpoint_offsets.shape[0]
+        (checkpoint_state,) = current_workspace_manager().get_simultaneous(
+            self._checkpoint_buffer_spec
+        )
+        checkpoint_state = checkpoint_state[:num_rows]
+        # The prefill kernel runs the trailing checkpoint rows.
+        first = num_rows - pool.shape[0]
+        core_out = _run_gdn_fused_prefill(
+            fused_prefill,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pool,
+            attn_metadata.prefill_query_start_loc,
+            track_state=checkpoint_state[first:],
+            track_chunk_idx=chunk_indices[first:],
+        )
+        self._checkpoint_exporter.export(
+            checkpoint,
+            raw_qkv=conv_input,
+            conv_state=conv_state,
+            recurrent_checkpoint=checkpoint_state,
+            recurrent_state=ssm_state,
+            cu_seqlens=attn_metadata.non_spec_query_start_loc,
+        )
+        return core_out
 
     def _forward_triton_prefill_with_checkpoints(
         self,

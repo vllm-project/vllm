@@ -2263,6 +2263,31 @@ def test_partial_lookup_defers_only_for_viable_pending_boundary(
 
 
 @pytest.mark.cpu_test
+def test_deferred_load_keeps_its_plan_live():
+    """An accepted async load whose callback the core defers keeps its plan
+    live, so the end-of-step hook does not release the pins it will rely on."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    )
+    _as_mock(scheduler.manager.commit_hits).return_value = {
+        make_offload_key(b"h3", 0): CacheHitSource.HOST
+    }
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0]
+    assert req_status.load_sources
+    output = MagicMock()
+    output.num_scheduled_tokens = {}
+
+    # Waiting for device blocks: the plan is not live.
+    request.status = RequestStatus.WAITING
+    assert scheduler._live_plan_req_ids(output) == set()
+
+    # The load was accepted; only its deferred callback is outstanding.
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler._live_plan_req_ids(output) == {"req"}
+
+
+@pytest.mark.cpu_test
 def test_commit_map_becomes_the_load_sources():
     """The hit-source metrics read the provenance the commit returned."""
     scheduler = _make_partial_tail_scheduler()
@@ -3418,6 +3443,66 @@ def test_abort_before_hit_uses_placeholder_then_later_hit_heals_removal(
     assert event.medium == MEDIUM_CPU
     assert len(event.block_hashes) == 2
     assert key not in tracker._pending_event_metadata
+
+
+def test_scheduler_keeps_event_context_until_pending_work_drains(request_runner):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        blocks_per_chunk=1,
+    )
+    raw_events: list[OffloadingEvent] = []
+    pending = True
+
+    def on_step_end(context: StepEndContext) -> StepResult:
+        record_transfers(runner.manager, context)
+        events = list(raw_events)
+        raw_events.clear()
+        return StepResult(pending=pending, events=events)
+
+    runner.manager.lookup.return_value = LookupResult.MISS
+    runner.manager.on_step_end.side_effect = on_step_end
+    runner.manager.on_schedule_end.side_effect = lambda context: pending
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(list(keys))
+    )
+
+    runner.new_request(token_ids=[10, 11, 12, 13, 14, 15, 16, 17])
+    req_id = str(runner.req_id)
+    # The CPU store completes and removes the request while a secondary-tier
+    # store is still pending.
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1))
+    assert req_id not in runner.connector_scheduler._req_status
+
+    key0 = runner.manager.complete_store.call_args.args[0][0]
+    # A cache reset drops the per-key snapshots, so only the request context
+    # can describe the secondary store the reset drains.
+    runner.connector_scheduler.reset_cache()
+    assert list(runner.connector_scheduler.take_events()) == []
+
+    def secondary_stored() -> OffloadingEvent:
+        return OffloadingEvent(
+            keys=[key0],
+            medium=Medium.STORAGE,
+            removed=False,
+            req_id=req_id,
+            positions=[4],
+        )
+
+    # The secondary store finishes and clears the pending work.
+    pending = False
+    raw_events.append(secondary_stored())
+    [stored] = list(runner.connector_scheduler.take_events())
+    assert isinstance(stored, BlockStored)
+    assert stored.token_ids == [10, 11, 12, 13]
+    assert stored.block_size == 4
+
+    # Drained with no pending work: the retired context is pruned.
+    raw_events.append(secondary_stored())
+    [placeholder] = list(runner.connector_scheduler.take_events())
+    assert isinstance(placeholder, BlockStored)
+    assert placeholder.block_size == 0
 
 
 @pytest.mark.parametrize("blocks_per_chunk", [1, 2])
@@ -5396,8 +5481,6 @@ def test_async_load_fences_block_writes(
         "cpu_bytes_to_use": 8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
         "offload_prompt_only": False,
     }
-    if sync_load:
-        extra_config["sync_load_budget_bytes"] = 1 << 30
     config = create_vllm_config(
         block_size=4,
         kv_connector="OffloadingConnector",
@@ -5446,6 +5529,17 @@ def test_async_load_fences_block_writes(
     assert cache.needs_kv_cache_zeroing == (layout != "swa")
     scheduler = create_scheduler(config, kv_cache_config=cache, hash_block_size=4)
     request.addfinalizer(scheduler.shutdown)
+    if sync_load:
+        # Config turns sync loads off for Mamba models (#70632); force them on
+        # to keep covering the fence.
+        connector = scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        assert connector.connector_scheduler is not None
+        connector.connector_scheduler.config = (
+            connector.connector_scheduler.config._replace(
+                sync_load_budget_bytes=1 << 30
+            )
+        )
 
     def prefill_and_finish(req: Request, *, complete_store: bool):
         def report_step(output: SchedulerOutput):
