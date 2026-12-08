@@ -51,6 +51,7 @@ from .ops.hc import (
     hc_down_silu_fp8,
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
+    hc_down_silu_triton,
     hc_fp8_warmup_token_counts,
     hc_fp8_weights_supported,
     hc_gate_mix,
@@ -197,6 +198,7 @@ class GatedResidual(nn.Module):
         """Enable the fused HC kernels that support the current weights."""
         batch_invariant = envs.VLLM_BATCH_INVARIANT
         self._use_hc_down_silu_sm100 = False
+        self._use_hc_down_silu_triton = False
         if self.use_combine:
             weight = self.input_mix_weight_down_block_inject.weight
             self._use_hc_down_silu = (
@@ -207,6 +209,15 @@ class GatedResidual(nn.Module):
             self._use_hc_down_silu_sm100 = not batch_invariant and (
                 hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
             )
+            self._use_hc_down_silu_triton = (
+                not batch_invariant
+                and current_platform.is_device_capability_family(80)
+                and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
+            )
+            # Measured on A100, A10, L40S, L4 and RTX 3080: the Triton path is
+            # never slower than Linear + hc_silu up to these M, and cuBLAS wins
+            # at most M above them on the datacenter GPUs.
+            self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
         w_up = self.input_mix_weight_up.weight
         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
@@ -272,6 +283,16 @@ class GatedResidual(nn.Module):
             and 1 <= num_tokens <= cutedsl_max_m
         ):
             return hc_down_silu(
+                xn,
+                self.input_mix_weight_down_block_inject.weight,
+                self.hc_lowrank,
+                self.hc_count,
+            )
+        if (
+            self._use_hc_down_silu_triton
+            and 1 <= num_tokens <= self._hc_down_triton_max_m
+        ):
+            return hc_down_silu_triton(
                 xn,
                 self.input_mix_weight_down_block_inject.weight,
                 self.hc_lowrank,
@@ -358,6 +379,7 @@ class GatedResidual(nn.Module):
             return
         self._use_hc_down_silu = False
         self._use_hc_down_silu_sm100 = False
+        self._use_hc_down_silu_triton = False
         self._use_hc_up_gate_mix_small_m = False
         self._use_hc_up_gate_mix_tcgen05 = False
         self._use_hc_up_gate_mix_triton = False
@@ -382,6 +404,7 @@ class GatedResidual(nn.Module):
         self._use_hc_fp8 = True
         self._use_hc_down_silu = False
         self._use_hc_down_silu_sm100 = False
+        self._use_hc_down_silu_triton = False
         self._use_hc_up_gate_mix_small_m = False
         self._use_hc_up_gate_mix_tcgen05 = False
         self._use_hc_up_gate_mix_triton = False
