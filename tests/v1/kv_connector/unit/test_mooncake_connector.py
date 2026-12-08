@@ -66,6 +66,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     MooncakeBootstrapServer,
     RegisterWorkerPayload,
 )
+from vllm.utils import network_utils
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -2063,7 +2064,7 @@ async def test_sender_listener_recovers_after_dropped_frames():
                 patch.object(
                     type(worker.async_zmq_ctx), "socket", return_value=mock_sock
                 ),
-                patch.object(mooncake_connector, "time", wraps=time) as clock,
+                patch.object(network_utils, "time", wraps=time) as clock,
                 patch.object(mooncake_connector.logger, "warning") as warn,
             ):
                 clock.monotonic.return_value = 1.0

@@ -81,7 +81,12 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
+from vllm.utils.network_utils import (
+    ZmqRouterFrameValidator,
+    get_ip,
+    make_zmq_path,
+    make_zmq_socket,
+)
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
@@ -2441,7 +2446,7 @@ class MooncakeConnectorWorker:
         if self._layerwise:
             sock.setsockopt(zmq.LINGER, 0)
         sender_tasks: list[asyncio.Task] = []
-        next_frame_warning = 0.0
+        frame_validator = ZmqRouterFrameValidator(logger)
         try:
             self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
             logger.debug(
@@ -2461,16 +2466,7 @@ class MooncakeConnectorWorker:
             ready_event.set()
             while True:
                 frames = await sock.recv_multipart()
-                if len(frames) != 2:
-                    now = time.monotonic()
-                    if now >= next_frame_warning:
-                        logger.warning(
-                            "Dropped Mooncake request from peer %r: "
-                            "expected 2 ZMQ frames, received %d.",
-                            frames[0] if frames else None,
-                            len(frames),
-                        )
-                        next_frame_warning = now + 1.0
+                if not frame_validator.is_valid(frames):
                     continue
                 identity, metadata_bytes = frames
                 # Renew here, not in a sender worker: those can all be

@@ -6,12 +6,14 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import warnings
 from collections.abc import (
     Generator,
     Sequence,
 )
 from dataclasses import dataclass
+from logging import Logger
 from typing import Any
 from uuid import uuid4
 
@@ -41,6 +43,28 @@ class ZmqListener:
         if self.address.startswith("ipc://"):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(self.address.removeprefix("ipc://"))
+
+
+class ZmqRouterFrameValidator:
+    """Check ROUTER envelopes for single-frame DEALER messages."""
+
+    def __init__(self, logger: Logger) -> None:
+        self._logger = logger
+        self._next_warning = 0.0
+
+    def is_valid(self, frames: Sequence[bytes]) -> bool:
+        if len(frames) == 2:
+            return True
+
+        now = time.monotonic()
+        if now >= self._next_warning:
+            self._logger.warning(
+                "Dropped ZMQ request from peer %r: expected 2 frames, received %d.",
+                frames[0][:64] if frames else None,
+                len(frames),
+            )
+            self._next_warning = now + 1.0
+        return False
 
 
 def close_sockets(sockets: Sequence[zmq.Socket | zmq.asyncio.Socket]):
