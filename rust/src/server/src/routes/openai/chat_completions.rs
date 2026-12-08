@@ -102,14 +102,20 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
-
-    let n = prepared.n;
-    let chat_streams = state
-        .chat
-        .chat_n(prepared.chat_request, n)
-        .instrument(request_span.clone())
-        .await
-        .map_err(|error| chat_request_error("failed to submit chat request", error))?;
+    let chat_streams = match prepared.beam_search {
+        // The search finishes before the response starts, so a stream sends
+        // each beam whole, as Python's does.
+        Some(params) => (state.chat.beam_search(prepared.chat_request, params))
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to run beam search", error))?,
+        None => state
+            .chat
+            .chat_n(prepared.chat_request, prepared.n)
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| chat_request_error("failed to submit chat request", error))?,
+    };
 
     if stream {
         let chunk_streams = chat_streams
