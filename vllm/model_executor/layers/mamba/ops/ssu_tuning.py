@@ -10,6 +10,7 @@ from itertools import product
 import torch
 
 from vllm.logger import init_logger
+from vllm.triton_utils import triton
 
 from .mamba_ssm import _get_default_ssm_launch_config, override_ssm_config
 from .mamba_ssm import selective_state_update as triton_selective_state_update
@@ -18,6 +19,14 @@ logger = init_logger(__name__)
 
 _BSM_CHOICES_ALL = [4, 8, 16, 32, 64, 128, 256]
 NUM_WARPS_CHOICES = [1, 2, 4, 8]
+
+# Alternating timings of the sweep winner and the default before keeping the
+# winner.
+_HEAD_TO_HEAD_ROUNDS = 2
+
+# Speedup over the default a winner needs in the side-by-side timing, so timing
+# noise does not replace the default with a config that is no faster.
+_MIN_SPEEDUP = 1.02
 
 _CUDA_MAX_GRID_DIM = 65535
 _MAX_EFFECTIVE_BATCH = 262144
@@ -105,7 +114,7 @@ def make_active_cases(
     nheads: int,
     ngroups: int,
 ) -> list[tuple[int, int, int]]:
-    """Return sorted, deduped ``(effective_batch, batch, nheads)`` cases."""
+    """Return sorted, deduped `(effective_batch, batch, nheads)` cases."""
     seen: dict[int, int] = {}
     for batch in batch_sizes:
         if batch <= 0 or nheads <= 0:
@@ -223,39 +232,61 @@ def benchmark_ssu_config(
             graph.reset()
         return sum(latencies) / (num_iters * graph_batch_size) * 1000
     except Exception as e:
-        if "OutOfResources" not in str(e):
-            logger.debug(
-                "SSU config M=%d,w=%d failed for %s: %s",
-                block_size_m,
-                num_warps,
-                case,
-                e,
+        if not isinstance(e, triton.OutOfResources):
+            logger.warning_once(
+                "Mamba SSU tuning: a candidate config failed with %s. Further "
+                "failures are logged at debug level.",
+                type(e).__name__,
             )
+        logger.debug(
+            "SSU config M=%d,w=%d failed for %s: %s",
+            block_size_m,
+            num_warps,
+            case,
+            e,
+        )
         return None
 
 
 def tune_ssu_case(
     case: SSUTuningCase, *, num_iters: int = 100, num_warmup: int = 20
 ) -> dict[str, int] | None:
-    """Return the fastest candidate that reproduces the default config's output."""
-    timings = []
-    for block_size_m, num_warps in product(
-        block_size_m_choices(case.headdim), NUM_WARPS_CHOICES
-    ):
-        elapsed_us = benchmark_ssu_config(
-            case, block_size_m, num_warps, num_iters=num_iters, num_warmup=num_warmup
+    """Return the fastest candidate that reproduces the default config's output,
+    or the default unless that candidate beats it by `_MIN_SPEEDUP`."""
+
+    def time_config(config: tuple[int, int]) -> float | None:
+        return benchmark_ssu_config(
+            case, *config, num_iters=num_iters, num_warmup=num_warmup
         )
+
+    timings = []
+    for config in product(block_size_m_choices(case.headdim), NUM_WARPS_CHOICES):
+        elapsed_us = time_config(config)
         if elapsed_us is not None:
-            timings.append((elapsed_us, block_size_m, num_warps))
-    for elapsed_us, block_size_m, num_warps in sorted(timings):
-        if validate_ssu_config(case, block_size_m, num_warps):
-            logger.info(
-                "Mamba SSU tuned effective_batch=%d to BLOCK_SIZE_M=%d "
-                "num_warps=%d (%.2f us).",
-                case.effective_batch,
-                block_size_m,
-                num_warps,
-                elapsed_us,
-            )
-            return {"BLOCK_SIZE_M": block_size_m, "num_warps": num_warps}
-    return None
+            timings.append((elapsed_us, config))
+    winner = next(
+        (config for _, config in sorted(timings) if validate_ssu_config(case, *config)),
+        None,
+    )
+    if winner is None:
+        return None
+
+    # Recheck against the default before accepting a close result.
+    default = _get_default_ssm_launch_config(case.dstate, case.is_blackwell)
+    winner_us = default_us = float("inf")
+    for _ in range(_HEAD_TO_HEAD_ROUNDS):
+        default_us = min(default_us, time_config(default) or float("inf"))
+        if winner != default:
+            winner_us = min(winner_us, time_config(winner) or float("inf"))
+    if default_us < winner_us * _MIN_SPEEDUP:
+        winner, winner_us = default, default_us
+
+    logger.info(
+        "Mamba SSU tuned effective_batch=%d to BLOCK_SIZE_M=%d num_warps=%d "
+        "(%.2f us, default %.2f us).",
+        case.effective_batch,
+        *winner,
+        winner_us,
+        default_us,
+    )
+    return {"BLOCK_SIZE_M": winner[0], "num_warps": winner[1]}

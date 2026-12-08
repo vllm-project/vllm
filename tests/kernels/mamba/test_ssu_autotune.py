@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm.config.mamba import MambaBackendEnum
+from vllm.model_executor.layers.mamba.ops import ssu_tuning
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
+    _get_default_ssm_launch_config,
     _try_get_optimal_ssm_config_cached,
     get_ssm_configs,
 )
@@ -55,6 +58,27 @@ def test_tuned_config_is_a_candidate_and_matches_the_default_output():
     assert config["BLOCK_SIZE_M"] in block_size_m_choices(CASE.headdim)
     assert config["num_warps"] in NUM_WARPS_CHOICES
     assert validate_ssu_config(CASE, config["BLOCK_SIZE_M"], config["num_warps"])
+
+
+@pytest.mark.parametrize(
+    ("default_speedup", "keeps_default"), [(1.01, True), (1.1, False)]
+)
+def test_winner_must_beat_the_default_by_a_margin(
+    monkeypatch, default_speedup, keeps_default
+):
+    default = _get_default_ssm_launch_config(CASE.dstate, CASE.is_blackwell)
+    candidates = product(block_size_m_choices(CASE.headdim), NUM_WARPS_CHOICES)
+    winner = next(c for c in candidates if c != default)
+
+    def fake_benchmark(case, block_size_m, num_warps, **kwargs):
+        if (block_size_m, num_warps) == winner:
+            return 10.0
+        return 10.0 * default_speedup if (block_size_m, num_warps) == default else 99.0
+
+    monkeypatch.setattr(ssu_tuning, "benchmark_ssu_config", fake_benchmark)
+    monkeypatch.setattr(ssu_tuning, "validate_ssu_config", lambda *a, **kw: True)
+    chosen = default if keeps_default else winner
+    assert tune_ssu_case(CASE) == {"BLOCK_SIZE_M": chosen[0], "num_warps": chosen[1]}
 
 
 def test_table_fills_missing_configs_then_has_nothing_left(monkeypatch, tmp_path):
