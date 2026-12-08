@@ -155,6 +155,40 @@ ID_BASE = 511
 assert N_EXPERTS < ID_BASE and ROUTER_CANDIDATES == 5
 
 
+# With ``trace``, thread 0 of every CTA stores s_memrealtime (100 MHz) at the entry of
+# each of these sparse-attention-layer stages and at the launch's end, into int64
+# [BLOCKS, len(TRACE_MARKS)] at scratch slot ``trace_addr``: mark i+1 - mark i is the
+# CTA's time in stage i, waits included.
+TRACE_MARKS = (
+    "aseam",
+    "agate",
+    "qkv_fp8",
+    "qkv_bf16",
+    "qnorm",
+    "cache",
+    "q_b",
+    "index_q",
+    "uk",
+    "iscore",
+    "iselect",
+    "is_hist",
+    "is_wide",
+    "split",
+    "sp_keys",
+    "sp_rows",
+    "sp_qk",
+    "sp_pq",
+    "uv",
+    "oproj",
+    "seam",
+    "gate",
+    "router",
+    "ug",
+    "down",
+    "end",
+)
+
+
 def build_flash_ffn_kernel(
     S: int,
     rank: int = 0,
@@ -171,6 +205,7 @@ def build_flash_ffn_kernel(
     kv_fp8: bool = False,
     kv_mxfp4: bool = False,
     fault: abi.FaultSpec | None = None,
+    trace: bool = False,
 ):
     """Return the `@flyc.jit` launcher of one rank's FFN layer for S rows; with
     `kda` the whole KDA decoder layer (attention-side mHC, projections, short conv,
@@ -458,6 +493,22 @@ def build_flash_ffn_kernel(
                 fx.Int32(1),
                 memory_order=fx.AtomicOrdering.Monotonic,
             )
+
+        def tmark(name):
+            if const_expr(trace and dsa):
+                if tid == 0:
+                    i = TRACE_MARKS.index(name)
+                    fx.generic_store(
+                        fx.inttoptr(
+                            fx.PointerType.get(
+                                fx.Int64.ir_type, fx.AddressSpace.Global, 8
+                            ),
+                            addr_at("trace_addr")
+                            + fx.Int64(8) * fx.Int64(bid * len(TRACE_MARKS) + i),
+                        ),
+                        mem_realtime(),
+                        memory_order=fx.AtomicOrdering.Monotonic,
+                    )
 
         def poll_expired():
             """Set this stage's error word and, with TP peers, this rank's flag on
@@ -2458,7 +2509,9 @@ def build_flash_ffn_kernel(
                                     syncscope="workgroup",
                                 )
                     gpu.barrier()
+                    tmark("is_hist")
                     p12, r12, c12 = select_wide(20, fx.Uint32(0), count)
+                    tmark("is_wide")
                     if c12 <= SEL_CAP:
                         candidates(20, p12, r12, c12)
                     if c12 > SEL_CAP:
@@ -2491,10 +2544,45 @@ def build_flash_ffn_kernel(
         # Rows of at most 2048 tokens attend to every token, longer rows the 2048
         # the index selected. Splits past the row's keys do nothing (split 0
         # always publishes, so empty rows merge to zero).
-        def dsa_split(tv, t32):
+        def split_keys(tv, t32, s, t, pos, nk):
+            """The task's 64 keys -> LDS `keys` (cache block, offset), once the
+            selection (long rows) and the row's own cache write are visible."""
             KVB = t32["kv_block_tokens"]
-            KVE = tv["kv_block_elems"]
             r_bt = _rsrc(tv["block_table"])
+            bt = row_word(s, ROW_BT)
+            long_row = pos >= TOPK_TOKENS
+            if long_row:
+                if wave == 0:
+                    if lane == 0:
+                        get(mb("tok_ready"), s)
+                    # only wave 0 reads the selection; its divergent
+                    # ready poll reconverges before this acquire
+                    fx.memory_fence(
+                        ordering=fx.AtomicOrdering.Acquire, syncscope="agent"
+                    )
+            if wave == 0:
+                kidx = t * SPLIT_KEYS + lane
+                tok = (kidx < nk).select(kidx, fx.Int32(0))
+                picked = fx.Int32(
+                    bo.buffer_load(
+                        _rsrc(mb("tok_sel")),
+                        s * TOPK_TOKENS + fx.min(kidx, TOPK_TOKENS - 1),
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+                tok = long_row.select(picked, tok)
+                tok_blk = ld_i32(r_bt, bt * t32["bt_stride"] + tok // KVB)
+                lds_st(keys, lane, tok_blk)
+                lds_st(keys, SPLIT_KEYS + lane, tok % KVB)
+            # the row's own token is written by this launch's cache task
+            get(mb("kv_ready"), s)
+            fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="agent")
+            gpu.barrier()
+
+        def dsa_split(tv, t32):
+            KVE = tv["kv_block_elems"]
             KPW = SPLIT_KEYS // WAVES
             ktile = xs + KT_OFF
             kscale = ld_f32(_rsrc(tv["k_scale"]), 0) if kv_fp8 else None
@@ -2509,39 +2597,8 @@ def build_flash_ffn_kernel(
                 nk = fx.min(pos + 1, fx.Int32(TOPK_TOKENS))
                 n_used = fx.max((nk + SPLIT_KEYS - 1) // SPLIT_KEYS, fx.Int32(1))
                 if t < n_used:
-                    bt = row_word(s, ROW_BT)
-                    long_row = pos >= TOPK_TOKENS
-                    if long_row:
-                        if wave == 0:
-                            if lane == 0:
-                                get(mb("tok_ready"), s)
-                            # only wave 0 reads the selection; its divergent
-                            # ready poll reconverges before this acquire
-                            fx.memory_fence(
-                                ordering=fx.AtomicOrdering.Acquire, syncscope="agent"
-                            )
-                    if wave == 0:
-                        kidx = t * SPLIT_KEYS + lane
-                        tok = (kidx < nk).select(kidx, fx.Int32(0))
-                        picked = fx.Int32(
-                            bo.buffer_load(
-                                _rsrc(mb("tok_sel")),
-                                s * TOPK_TOKENS + fx.min(kidx, TOPK_TOKENS - 1),
-                                vec_width=1,
-                                dtype=T.i32,
-                                cache_modifier=CM_DEV,
-                            )
-                        )
-                        tok = long_row.select(picked, tok)
-                        tok_blk = ld_i32(r_bt, bt * t32["bt_stride"] + tok // KVB)
-                        lds_st(keys, lane, tok_blk)
-                        lds_st(keys, SPLIT_KEYS + lane, tok % KVB)
-                    # the row's own token is written by this launch's cache task
-                    get(mb("kv_ready"), s)
-                    fx.memory_fence(
-                        ordering=fx.AtomicOrdering.Acquire, syncscope="agent"
-                    )
-                    gpu.barrier()
+                    split_keys(tv, t32, s, t, pos, nk)
+                    tmark("sp_keys")
                     for jj in range_constexpr(KPW):
                         j = wave * KPW + jj
                         blk = _uniform(lds_ld(keys, j))
@@ -2617,6 +2674,7 @@ def build_flash_ffn_kernel(
                         lds_st(xs, qw, qv[i][0].bitcast(fx.Float32))
                         lds_st(xs, qw + 1, qv[i][1].bitcast(fx.Float32))
                     gpu.barrier()
+                    tmark("sp_rows")
                     # scores = K Q^T: wave (16-key row group wave % 4, K half wave / 4)
                     hn = fx.min(lane % 16, WAVES - 1)
                     rgk = wave % 4
@@ -2637,6 +2695,7 @@ def build_flash_ffn_kernel(
                         )
                     fx.ptr_store(c, red + (wave * 64 + lane) * 4)
                     gpu.barrier()
+                    tmark("sp_qk")
                     # split-local softmax: wave = head, lane = key
                     valid = (t * SPLIT_KEYS + lane) < nk
                     r16 = lane % 16
@@ -2655,6 +2714,7 @@ def build_flash_ffn_kernel(
                             pl, wave * (SPLIT_KEYS // 2) + lane // 2, bf16_pair(p, p_n)
                         )
                     gpu.barrier()
+                    tmark("sp_pq")
                     # O = P V: heads M, keys K, latent dim pairs N (even / odd MFMAs)
                     for gq in range_constexpr(KV_LORA // 32 // WAVES):
                         dw = (wave * (KV_LORA // 32 // WAVES) + gq) * 16 + lane % 16
@@ -2830,19 +2890,33 @@ def build_flash_ffn_kernel(
                 for n, w in zip(DSA_TAB, words)
             }
 
+            tmark("aseam")
             run_seam("aseam", "attn")
+            tmark("agate")
             run_gate("agate", "attn")
+            tmark("qkv_fp8")
             dsa_qkv_fp8(tv, t32)
+            tmark("qkv_bf16")
             dsa_qkv_bf16(tv, t32)
+            tmark("qnorm")
             dsa_qnorm(tv, t32)
+            tmark("cache")
             dsa_cache(tv, t32)
+            tmark("q_b")
             dsa_q_b(tv, t32)
+            tmark("index_q")
             dsa_index_q(tv, t32)
+            tmark("uk")
             dsa_uk(tv, t32)
+            tmark("iscore")
             dsa_iscore(tv, t32)
+            tmark("iselect")
             dsa_iselect(tv, t32)
+            tmark("split")
             dsa_split(tv, t32)
+            tmark("uv")
             dsa_uv(tv, t32)
+            tmark("oproj")
             dsa_oproj(tv, t32)
 
         if const_expr(kda):
@@ -2864,10 +2938,13 @@ def build_flash_ffn_kernel(
             run_seam("seam", "ffn_own")
         elif const_expr(dsa):
             run_dsa()
+            tmark("seam")
             run_seam("seam", "ffn_own")
         else:
             run_seam("seam", "ffn")
+        tmark("gate")
         run_gate("gate", "ffn")
+        tmark("router")
         # ====== 2. router scores + the row's MXFP8 activation blocks (one sample a CTA)
         r_wr = _rsrc(w_r)
         R_NKC = HIDDEN // 64
@@ -2962,6 +3039,7 @@ def build_flash_ffn_kernel(
                         lds_st(dnw, q, (lane == TOP_K).select(fx.Float32(1.0), w))
 
         # ===================== 3. expert up/gate + clamped SiLU
+        tmark("ug")
         UG_W_BYTES = 2 * expert_inter * HIDDEN // 2
         UG_S_BYTES = 2 * expert_inter * (HIDDEN // 32)
         UG8 = 8
@@ -3083,6 +3161,7 @@ def build_flash_ffn_kernel(
                     gpu.barrier()
 
         # ======== 4. mid MXFP8 quant + expert down + route weighting + MoE TP reduce
+        tmark("down")
         DN_R = (DN_TILE + 15) // 16
         DN_WPR = WAVES // DN_R
         DN_BATCH = down_prefetch_batch(S)
@@ -3184,6 +3263,7 @@ def build_flash_ffn_kernel(
 
             peer_reduce("ffn", t, store_x, DN_TILE)
             gpu.barrier()
+        tmark("end")
 
     @flyc.jit
     def launch(
