@@ -555,6 +555,7 @@ class Attention(nn.Module, AttentionLayerBase):
         """
         if output_dtype is None:
             output_dtype = query.dtype
+        unquantized_query = None
         if self.query_quant is not None:
             # quantizing with a simple torch operation enables
             # torch.compile to fuse this into previous ops
@@ -570,6 +571,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 self.impl.supports_quant_query_input
                 and query.dtype != current_platform.fp8_dtype()
             ):
+                if self.impl.requires_unquantized_query:
+                    unquantized_query = query.view(-1, self.num_heads, self.head_size)
                 query, _ = self.query_quant(query, self._q_scale)
 
         if output_shape is None:
@@ -607,6 +610,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 output,
                 self.layer_name,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
+                unquantized_query=unquantized_query,
             )
         else:
             # Skip this if sharing KV cache with an earlier attention layer.
@@ -627,6 +631,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 output,
                 encoded,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
+                unquantized_query=unquantized_query,
             )
         return output.view(-1, hidden_size)
 
@@ -854,6 +859,7 @@ def unified_attention_with_output(
     output_scale: torch.Tensor | None = None,
     output_block_scale: torch.Tensor | None = None,
     kv_cache_dummy_dep: torch.Tensor | None = None,
+    unquantized_query: torch.Tensor | None = None,
 ) -> None:
     # kv_cache_dummy_dep is not used but accepting it creates a data dependency
     # that ensures torch.compile preserves ordering between KV cache update and
@@ -872,6 +878,11 @@ def unified_attention_with_output(
         output=output,
         output_scale=output_scale,
         output_block_scale=output_block_scale,
+        **(
+            {"unquantized_query": unquantized_query}
+            if unquantized_query is not None
+            else {}
+        ),
     )
 
 

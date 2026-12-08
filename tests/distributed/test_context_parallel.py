@@ -762,18 +762,35 @@ def test_flash_attention_dcp_sinks(
     torch.testing.assert_close(outputs[0], outputs[1], atol=0.02, rtol=0)
 
 
-def _check_flashinfer_dcp_output_fusion(model: torch.nn.Module) -> None:
+def _set_flashinfer_test_scales(model: torch.nn.Module) -> None:
     from vllm.model_executor.layers.attention import Attention
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kFp8StaticTensorSym,
         kNvfp4Dynamic,
     )
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
 
     layers = [layer for layer in model.modules() if isinstance(layer, Attention)]
     assert layers
     for layer in layers:
-        for quant_key in (kFp8StaticTensorSym, kNvfp4Dynamic):
-            assert not layer.impl.fused_output_quant_supported(quant_key)
+        # A unit scale cannot detect a decode kernel using the BF16 prefill scale.
+        layer._q_scale.fill_(0.25)
+        layer._q_scale_float = 0.25
+        assert isinstance(layer.impl, FlashInferImpl)
+        if layer.impl.dcp_world_size > 1:
+            for quant_key in (kFp8StaticTensorSym, kNvfp4Dynamic):
+                assert not layer.impl.fused_output_quant_supported(quant_key)
+
+
+def _check_sm100_query_prequantization(model: torch.nn.Module) -> None:
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+
+    for layer in model.modules():
+        if isinstance(layer, Attention):
+            assert isinstance(layer.impl, FlashInferImpl)
+            assert layer.query_quant is not None
+            assert layer.impl.requires_unquantized_query
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer requires CUDA")
@@ -815,8 +832,7 @@ def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
             enforce_eager=True,
             disable_custom_all_reduce=True,
         ) as model:
-            if name == "dcp":
-                model.apply_model(_check_flashinfer_dcp_output_fusion)
+            model.apply_model(_set_flashinfer_test_scales)
             result = model.generate_greedy_logprobs(
                 prompts, max_tokens=8, num_logprobs=5
             )
@@ -827,6 +843,8 @@ def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
                     for token_logprobs in logprobs
                     for logprob in token_logprobs.values()
                 )
+            if name == "dcp" and current_platform.is_device_capability_family(100):
+                model.apply_model(_check_sm100_query_prequantization)
             outputs[name] = result
 
     for name in ("dcp", "dcp_native"):

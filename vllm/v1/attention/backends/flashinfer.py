@@ -25,6 +25,7 @@ from flashinfer.utils import (
     FP4Tensor,
     get_device_sm_count,
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
+    is_fa3_prefill_head_dim_supported,
 )
 from typing_extensions import override
 
@@ -511,6 +512,7 @@ class TrtllmDCPContextWrapper:
         k_scale: float,
         v_scale: float,
         return_lse: bool,
+        q_scale: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert return_lse
         q = canonicalize_singleton_dim_strides(q.contiguous())
@@ -528,7 +530,7 @@ class TrtllmDCPContextWrapper:
                 seq_lens=self._seq_lens,
                 max_q_len=self._max_q_len,
                 max_kv_len=self._max_kv_len,
-                bmm1_scale=self._sm_scale * k_scale,
+                bmm1_scale=self._sm_scale * q_scale * k_scale,
                 bmm2_scale=v_scale,
                 batch_size=self._seq_lens.shape[0],
                 cum_seq_lens_q=self._cum_seq_lens_q,
@@ -583,6 +585,7 @@ class BatchDCPPrefillWrapper:
         window_left: int,
         logits_soft_cap: float | None,
         q_data_type: torch.dtype,
+        model_dtype: torch.dtype,
         kv_cache_dtype: torch.dtype,
         prefill_fixed_split_size: int,
         disable_split_kv: bool,
@@ -612,6 +615,7 @@ class BatchDCPPrefillWrapper:
             logits_soft_cap=logits_soft_cap,
             q_data_type=q_data_type,
             kv_data_type=kv_cache_dtype,
+            o_data_type=model_dtype,
             fixed_split_size=prefill_fixed_split_size,
             disable_split_kv=disable_split_kv,
             block_tables=block_tables,
@@ -627,24 +631,27 @@ class BatchDCPPrefillWrapper:
             sm_scale=sm_scale,
             window_left=window_left,
             logits_soft_cap=logits_soft_cap,
-            q_data_type=q_data_type,
+            q_data_type=model_dtype,
         )
 
     def run(
         self,
         layer: torch.nn.Module,
-        prefill_query: torch.Tensor,
+        context_query: torch.Tensor,
+        new_token_query: torch.Tensor,
+        q_scale: float,
         kv_cache_tuple: tuple[torch.Tensor, torch.Tensor],
         key: torch.Tensor,
         value: torch.Tensor,
         out: torch.Tensor,
     ):
         prefill_query_across_dcp = get_dcp_group().all_gather(
-            prefill_query.contiguous(), dim=1
+            context_query.contiguous(), dim=1
         )
         output_context_tmp, lse_context_tmp = self._context.run(
             prefill_query_across_dcp,
             kv_cache_tuple,
+            q_scale=q_scale,
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
             return_lse=True,
@@ -658,7 +665,7 @@ class BatchDCPPrefillWrapper:
         lse_context = log2_lse_to_ln(lse_context.transpose(0, 1).contiguous())
 
         output_query, lse_query = self._new_tokens.run(
-            prefill_query,
+            new_token_query,
             key,
             value,
             return_lse=True,
@@ -1407,10 +1414,23 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if self.vllm_config.attention_config.disable_flashinfer_q_quantization:
             return self.model_config.dtype
 
-        # DCP prefill also attends to unquantized new K/V, which require
-        # a query in the model dtype even when the cached K/V are FP8.
-        if is_prefill and self.use_dcp:
-            return self.model_config.dtype
+        if self.use_dcp and self.cache_dtype.startswith("fp8"):
+            # DCP uses native paged prefill for the cached context. FA3 on
+            # Hopper can consume E4M3 queries; native FA2 needs a 16-bit Q.
+            if is_prefill and not (
+                current_platform.is_device_capability(90)
+                and self.kv_cache_dtype == FP8_DTYPE
+                and is_fa3_prefill_head_dim_supported(self.head_dim, self.head_dim)
+            ):
+                return self.model_config.dtype
+            if (
+                not is_prefill
+                and current_platform.is_device_capability_family(100)
+                and not can_use_trtllm_attention(
+                    self.num_qo_heads, self.num_kv_heads, is_prefill=False
+                )
+            ):
+                return self.model_config.dtype
 
         # self.cache_dtype is resolved per KV-cache group: it is "auto" when
         # this group is unquantized (e.g. --kv-cache-dtype-skip-layers), even
@@ -2216,6 +2236,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         window_left=self.window_left,
                         logits_soft_cap=self.logits_soft_cap,
                         q_data_type=self.q_data_type_prefill,
+                        model_dtype=self.model_config.dtype,
                         kv_cache_dtype=self.kv_cache_dtype,
                         prefill_fixed_split_size=self.prefill_fixed_split_size,
                         disable_split_kv=self.disable_split_kv,
@@ -2480,15 +2501,15 @@ class FlashInferImpl(AttentionImpl):
             num_heads, num_kv_heads, is_prefill=False
         )
         vllm_config = get_current_vllm_config_or_none()
-        # Pre-quantization requires both phases to consume FP8 queries.
-        # SM90 XQA decode and DCP prefill need queries in the model dtype.
         self.supports_quant_query_input = (
             self.supports_xqa_or_trtllm_gen_decode
-            and self.dcp_world_size == 1
             and is_quantized_kv_cache(self.kv_cache_dtype)
             and current_platform.is_device_capability_family(100)
             and vllm_config is not None
             and not vllm_config.attention_config.disable_flashinfer_q_quantization
+        )
+        self.requires_unquantized_query = (
+            self.dcp_world_size > 1 and self.supports_quant_query_input
         )
         self.bmm1_scale: float | None = None
         self.bmm2_scale: float | None = None
@@ -2627,6 +2648,7 @@ class FlashInferImpl(AttentionImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        unquantized_query: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with FlashInfer.
 
@@ -2644,6 +2666,7 @@ class FlashInferImpl(AttentionImpl):
                 attention+quantization fusion path when provided.
             output_block_scale: Block scale for fused output quantization,
                 required for nvfp4 output and rejected for fp8 output.
+            unquantized_query: Original query for the DCP new-token prefill pass.
 
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -2795,6 +2818,9 @@ class FlashInferImpl(AttentionImpl):
         # Decodes are at the front and prefills are at the back.
         if num_prefill_tokens > 0:
             prefill_query = query[num_decode_tokens:]
+            if unquantized_query is not None:
+                prefill_query = unquantized_query[num_decode_tokens:num_actual_tokens]
+            new_token_query = prefill_query
             assert prefill_query.shape[0] == num_prefill_tokens
 
             # Chosen at forward time: Gemma4 clears the ranges for its
@@ -2878,6 +2904,8 @@ class FlashInferImpl(AttentionImpl):
                     prefill_wrapper.run(
                         layer,
                         prefill_query,
+                        new_token_query,
+                        self.get_q_scale(layer, prefill_query.dtype),
                         kv_cache_tuple,
                         key[num_decode_tokens:num_actual_tokens],
                         value[num_decode_tokens:num_actual_tokens],
