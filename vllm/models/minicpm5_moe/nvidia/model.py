@@ -45,6 +45,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    checkpoint_params_dict,
     extract_layer_index,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
@@ -284,7 +285,7 @@ class MiniCPM5Model(nn.Module, EagleModelMixin):
             num_experts=self.config.n_routed_experts,
             num_redundant_experts=0,
         )
-        params = dict(self.named_parameters())
+        params = checkpoint_params_dict(self)
         loaded = set()
         for name, weight in weights:
             if "rotary_emb.inv_freq" in name:

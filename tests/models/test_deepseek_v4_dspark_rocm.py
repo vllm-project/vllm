@@ -33,7 +33,7 @@ def _prepare_loader_model(model, named_parameters):
             num_attention_heads=1,
         ),
     )
-    object.__setattr__(model, "named_parameters", lambda: named_parameters)
+    object.__setattr__(model, "named_parameters", lambda **kwargs: named_parameters)
 
 
 def _disable_distributed_loader_paths(monkeypatch: pytest.MonkeyPatch):

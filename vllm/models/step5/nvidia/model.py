@@ -68,6 +68,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    checkpoint_params_dict,
     extract_layer_index,
     is_pp_missing_parameter,
     make_layers,
@@ -2193,28 +2194,24 @@ class Step5Model(nn.Module):
                 "(num_attention_groups > 1)."
             )
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
-        # Quantized expert wrappers insert base_layer into parameter names.
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
         # Packed 3D format: .moe.gate_proj.weight [num_experts, out, in]. Each
         # entry is a substring of its scale names (weight_scale_inv, ...), so
         # it maps those too.
         expert_params_mapping = [
             (
-                f".moe.experts.routed_experts.{base_layer}w13_weight",
+                ".moe.experts.routed_experts.w13_weight",
                 ".moe.gate_proj.weight",
                 "w1",
             ),
             (
-                f".moe.experts.routed_experts.{base_layer}w13_weight",
+                ".moe.experts.routed_experts.w13_weight",
                 ".moe.up_proj.weight",
                 "w3",
             ),
             (
-                f".moe.experts.routed_experts.{base_layer}w2_weight",
+                ".moe.experts.routed_experts.w2_weight",
                 ".moe.down_proj.weight",
                 "w2",
             ),

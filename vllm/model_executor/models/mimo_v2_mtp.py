@@ -46,7 +46,7 @@ from .interfaces import (
     _require_is_multimodal,
 )
 from .mimo_v2 import MiMoV2Attention, MiMoV2MLP, _shard_fp8_qkv_proj
-from .utils import _merge_multimodal_embeddings, maybe_prefix
+from .utils import _merge_multimodal_embeddings, checkpoint_params_dict, maybe_prefix
 
 # MiMo-V2 checkpoints contain multiple MTP layers, but vLLM currently supports
 # only the first layer
@@ -269,7 +269,7 @@ class MiMoV2MTP(nn.Module):
             ("qkv_proj", "v_proj", "v"),
         ]
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         # The pairing state must outlive this call: AutoWeightsLoader delegates
         # per contiguous group of names, so a pair can straddle two calls and

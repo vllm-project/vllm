@@ -43,7 +43,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import WeightsMapper
+from vllm.model_executor.models.utils import WeightsMapper, checkpoint_params_dict
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -854,22 +854,22 @@ class PixtralForConditionalGeneration(
             return weight[0].startswith("pre_mm_projector_norm")
 
         vision_encoder_dict = (
-            dict(self.vision_encoder.named_parameters())
+            checkpoint_params_dict(self.vision_encoder)
             if self.vision_encoder is not None
             else {}
         )
         patch_merger_dict = (
-            dict(self.patch_merger.named_parameters())
+            checkpoint_params_dict(self.patch_merger)
             if self.patch_merger is not None
             else {}
         )
         pre_mm_projector_norm_dict = (
-            dict(self.pre_mm_projector_norm.named_parameters())
+            checkpoint_params_dict(self.pre_mm_projector_norm)
             if self.pre_mm_projector_norm is not None
             else {}
         )
         vision_lang_adapter_dict = (
-            dict(self.vision_language_adapter.named_parameters())
+            checkpoint_params_dict(self.vision_language_adapter)
             if self.vision_language_adapter is not None
             else {}
         )
@@ -2081,7 +2081,7 @@ class PixtralHFVisionModel(nn.Module):
             (".gate_up_proj", ".gate_proj", 0),
             (".gate_up_proj", ".up_proj", 1),
         ]
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         layer_count = len(self.transformer.layers)
 

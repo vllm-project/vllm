@@ -33,7 +33,11 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsMultiModalEmbeddings
-from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
+from vllm.model_executor.models.utils import (
+    WeightsMapper,
+    checkpoint_params_dict,
+    maybe_prefix,
+)
 from vllm.sequence import IntermediateTensors
 
 from .layernorm import InklingRMSNorm
@@ -372,7 +376,7 @@ def _load_inkling_mtp_weights(
     # (swa_)num_key_value_heads, and its weight_loader handles the TP sharding.
     # The sconv SWA cache pins tp_size <= num_key_value_heads, so tp never
     # exceeds a layer's kv-head count and no GQA K/V replication is needed here.
-    params = dict(module.named_parameters())
+    params = checkpoint_params_dict(module)
     loaded: set[str] = set()
 
     def _load(name: str, weight: torch.Tensor, shard_id: object = None) -> bool:

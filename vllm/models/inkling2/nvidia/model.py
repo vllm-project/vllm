@@ -41,6 +41,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.utils import (
     WeightsMapper,
     _merge_multimodal_embeddings,
+    checkpoint_params_dict,
 )
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -756,7 +757,7 @@ class Inkling2ForConditionalGeneration(
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = dict(self.named_parameters())
+        params = checkpoint_params_dict(self)
         num_layers = self.text_config.num_hidden_layers
         # Truncated models (e.g. fewer layers via hf_overrides) skip the rest.
         layer_limits = {

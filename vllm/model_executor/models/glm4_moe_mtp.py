@@ -53,6 +53,7 @@ from .glm4_moe import (
     Glm4MoeDecoderLayer,
 )
 from .utils import (
+    checkpoint_params_dict,
     extract_layer_index,
     get_fused_shared_expert_layers,
     get_spec_layer_idx_from_weight_name,
@@ -275,7 +276,7 @@ class Glm4MoeMTP(nn.Module, Glm4MixtureOfExperts):
             num_experts=num_experts,
         )
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if name == "lm_head.weight":

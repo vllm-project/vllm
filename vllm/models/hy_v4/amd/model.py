@@ -52,6 +52,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    checkpoint_params_dict,
     compute_skip_topk_layers,
     copy_pp_buffers,
     is_pp_missing_parameter,
@@ -527,15 +528,15 @@ class HYV4Model(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         skip_topk_layers = compute_skip_topk_layers(self.config)
         # Reload may replace parameters with kernel-specific tensors.
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         expert_mapping = self.get_expert_mapping()
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
-        expert_prefix = f".experts.routed_experts.{base_layer}"
         fused_mapping = (
-            (".experts.gate_up_proj", f"{expert_prefix}w13_weight", ("w1", "w3")),
-            (".experts.down_proj", f"{expert_prefix}w2_weight", ("w2",)),
+            (
+                ".experts.gate_up_proj",
+                ".experts.routed_experts.w13_weight",
+                ("w1", "w3"),
+            ),
+            (".experts.down_proj", ".experts.routed_experts.w2_weight", ("w2",)),
         )
         loaded_params: set[str] = set()
 

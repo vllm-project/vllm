@@ -48,6 +48,7 @@ from .glm4_moe_lite_mtp import (
 )
 from .interfaces import SupportsPP
 from .utils import (
+    checkpoint_params_dict,
     get_spec_layer_idx_from_weight_name,
     is_pp_missing_parameter,
     maybe_prefix,
@@ -185,7 +186,7 @@ class GlmOcrMTP(nn.Module, SupportsPP):
             (".gate_up_proj", ".gate_proj", 0),
             (".gate_up_proj", ".up_proj", 1),
         ]
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if name == "lm_head.weight":

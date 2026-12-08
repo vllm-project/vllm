@@ -75,6 +75,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    checkpoint_params_dict,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -504,7 +505,7 @@ class MiniCPMModel(nn.Module, EagleModelMixin):
             for expert_id in range(self.num_experts)
             for weight_name in ["w1", "w2", "w3"]
         ]
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
 
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
