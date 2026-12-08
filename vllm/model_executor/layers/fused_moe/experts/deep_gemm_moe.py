@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     ep_gather,
     prepare_expanded_deepgemm_input,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -198,7 +199,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -223,6 +224,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.SWIGLUSTEP,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -235,7 +237,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
     def _grouped_input_alignment(
         self, metadata: mk.ExpertTokensMetadata | None
     ) -> int | None:
-        if self.mxfp8 or metadata is None:
+        if self.mxfp8 or metadata is None or self.post_gemm2_hook is not None:
             return None
         alignment = metadata.expert_input_alignment
         if alignment is None or alignment % get_mk_alignment_for_contiguous_layout()[0]:
@@ -314,9 +316,10 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
         )
+        fused_relu2 = activation == MoEActivation.RELU2_NO_MUL
 
         if expert_ids is not None and (
-            scale_fmt != DeepGemmQuantScaleFMT.UE8M0 or not fused_gated
+            scale_fmt != DeepGemmQuantScaleFMT.UE8M0 or not (fused_gated or fused_relu2)
         ):
             input.masked_fill_((expert_ids < 0)[:, None], 0)
 
@@ -333,6 +336,16 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     expert_ends=expert_ends,
                     expert_alignment=expert_alignment,
                     expert_ids=expert_ids,
+                )
+            if fused_relu2:
+                return fused_silu_mul_fp8_quant_packed(
+                    input=input,
+                    output_q=output,
+                    group_size=block_k,
+                    expert_ends=expert_ends,
+                    expert_alignment=expert_alignment,
+                    expert_ids=expert_ids,
+                    relu2=True,
                 )
             act_out = torch.empty(
                 (M_sum, activation_out_dim), dtype=input.dtype, device=input.device
@@ -403,18 +416,25 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         assert w2.size(1) == K
 
         # Both GEMMs and quantization must agree on the live expert ranges.
-        use_psum_layout = (
-            not self.mxfp8
-            and (
-                current_platform.is_device_capability_family(90)
-                or (
-                    current_platform.is_device_capability_family(100)
-                    and DeepGemmQuantScaleFMT.from_oracle()
-                    == DeepGemmQuantScaleFMT.UE8M0
-                )
-            )
-            and activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
+        # The prefix-sum layout needs the activation quant to skip padding,
+        # which the fused SM100 UE8M0 kernels do; MXFP8 is only tested there
+        # with ReLU².
+        sm100_ue8m0 = (
+            current_platform.is_device_capability_family(100)
+            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
         )
+        gated = activation in (
+            MoEActivation.SILU,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        )
+        if activation == MoEActivation.RELU2_NO_MUL:
+            use_psum_layout = sm100_ue8m0
+        else:
+            use_psum_layout = (
+                not self.mxfp8
+                and gated
+                and (current_platform.is_device_capability_family(90) or sm100_ue8m0)
+            )
         align_used = self._grouped_input_alignment(expert_tokens_meta)
         grouped_input = align_used is not None
         # With the producer's expert ends, grouped rows need no per-row pass: the
@@ -534,6 +554,28 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 grouped_layout,
                 **gemm_kwargs,
             )
+
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            assert inv_perm is not None
+            if apply_router_weight_on_input:
+                raise NotImplementedError(
+                    "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                    "support router weights on the input."
+                )
+            # ep_scatter leaves the slots of remote and padding routes unset.
+            is_local = topk_ids >= 0
+            if expert_map is not None:
+                is_local &= expert_map[topk_ids.clamp(min=0)] >= 0
+            self._run_post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=mm2_out,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=inv_perm.masked_fill_(~is_local, -1),
+                    topk_ids=topk_ids,
+                ),
+                output,
+            )
+            return
 
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)

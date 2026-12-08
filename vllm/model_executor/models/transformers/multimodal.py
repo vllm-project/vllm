@@ -137,11 +137,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     def _is_video_model(self) -> bool:
         if not hasattr(self.get_hf_processor(), "video_processor"):
             return False
-        try:
-            Base.check_version("5.18.0", "video inputs")
-        except ImportError as e:
-            logger.info_once("%s, so video inputs are disabled.", e)
-            return False
         num_frames = self._get_min_video_frames()
         side = _MIN_DUMMY_SIDE
         # TODO: Drop the except branch once every video processor can count, see
@@ -1453,7 +1448,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         bases = [b for b in bases if b is not MultiModalMixin]
 
         class LanguageModel(*bases):  # type: ignore[misc]
-            # `reserve_aux_intermediate_tensor_slots` needs `config.hidden_size`
+            # `PPHandler.allocate_intermediate_tensors` needs `config.hidden_size`
             supports_aux_hidden_states_over_pp = False
 
             def __init__(self, multimodal_model):
@@ -1476,7 +1471,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def _split_embeddings(
         self, embeddings: torch.Tensor | list[torch.Tensor], split_sizes: list[int]
     ) -> list[torch.Tensor]:
-        # `get_*_features` return one entry per item in Transformers >= 5.25
+        # `get_*_features` return one entry per item in Transformers >= 5.26
         if not isinstance(embeddings, torch.Tensor):
             embeddings = torch.cat(list(embeddings))
         total_expected = sum(split_sizes)
@@ -1525,7 +1520,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
         # The flat `get_*_embeddings` return all items' rows in one tensor. Models
-        # without them (Transformers < 5.25) only have the `get_*_features`
+        # without them (Transformers < 5.26) only have the `get_*_features`
         names = (f"get_{modality}_embeddings", f"get_{modality}_features")
         return getattr_iter(self.model, names)
 

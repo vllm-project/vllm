@@ -110,14 +110,19 @@ def test_grouped_output_uses_64_bit_row_offsets():
 
 
 @pytest.mark.parametrize("num_rows", [3, 511, 512, 8193])
-def test_grouped_activation_quantization_skips_nan_padding(num_rows):
+@pytest.mark.parametrize("relu2", [False, True], ids=["silu", "relu2"])
+def test_grouped_activation_quantization_skips_nan_padding(num_rows, relu2):
     inputs = torch.randn(num_rows, 256, device="cuda", dtype=torch.bfloat16)
     ids = torch.zeros(num_rows + 1, device="cuda", dtype=torch.int32)[1:]
     ids[::3] = -1
     inputs[ids < 0] = float("nan")
     sanitized = torch.where((ids >= 0)[:, None], inputs, 0)
-    reference_q, reference_scales = silu_mul_quant_fp8_packed_triton(sanitized)
-    actual_q, actual_scales = silu_mul_quant_fp8_packed_triton(inputs, expert_ids=ids)
+    reference_q, reference_scales = silu_mul_quant_fp8_packed_triton(
+        sanitized, relu2=relu2
+    )
+    actual_q, actual_scales = silu_mul_quant_fp8_packed_triton(
+        inputs, expert_ids=ids, relu2=relu2
+    )
     torch.testing.assert_close(actual_q.float(), reference_q.float(), rtol=0, atol=0)
     torch.testing.assert_close(actual_scales, reference_scales, rtol=0, atol=0)
 

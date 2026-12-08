@@ -826,6 +826,37 @@ def test_worker_registers_whole_kv_storages_with_the_server(server):
     assert server.clients[0].registered == {}
 
 
+def test_bulk_copy_stays_within_adjacent_registered_storages(server):
+    payload = bytearray(range(32))
+    # frombuffer gives each half its own storage at adjacent addresses.
+    caches = {
+        name: torch.frombuffer(
+            payload, dtype=torch.uint8, count=16, offset=offset
+        ).view(1, 16)
+        for name, offset in (("a", 0), ("b", 16))
+    }
+    topology = RankTopology()
+    layout = KVLayoutDescriptor(
+        (KVRegion("a", 0, 16, 16, 0), KVRegion("b", 0, 16, 16, 16)), topology
+    )
+    worker = _runtime().create_worker_handle("ns", topology, layout)
+    plans = [BlockTransferPlan("k", 0, group_id=0)]
+    try:
+        worker.register_buffers(caches)
+        put = worker.store_blocks(plans)
+        assert put is not None
+        assert worker.wait(put).status is TransferJobStatus.COMPLETED
+        assert server.objects["k"] == bytes(range(32))
+
+        payload[:] = bytes(32)
+        get = worker.load_blocks(plans)
+        assert get is not None
+        assert worker.wait(get).status is TransferJobStatus.COMPLETED
+        assert payload == bytes(range(32))
+    finally:
+        worker.close()
+
+
 def test_rejected_kv_registration_fails_at_startup(server, monkeypatch):
     """The server could not reach unregistered KV, so every transfer would fail."""
     worker = _runtime().create_worker_handle("ns", RankTopology(), None)
