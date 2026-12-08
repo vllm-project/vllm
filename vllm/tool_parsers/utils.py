@@ -381,33 +381,45 @@ def _resolve_local_ref(root: Any, ref: str) -> Any:
 
 # Keywords whose value is data, not a subschema.
 _SCHEMA_DATA_KEYWORDS = frozenset({"const", "default", "enum", "examples"})
+# Keywords whose value maps names to subschemas.
+_SCHEMA_MAP_KEYWORDS = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+)
 
 
-def _inline_local_refs(
-    schema: Any, root: dict[str, Any], seen: frozenset[str] = frozenset()
-) -> Any:
+def _inline_local_refs(schema: Any, root: dict[str, Any], refs: dict[str, Any]) -> Any:
     """Copy *schema* with each local `$ref` replaced by what it points to.
 
     Keywords next to a `$ref`, such as `description`, win over the target's.
-    A `$ref` that does not resolve, or that is already being resolved (a
-    recursive model), stays as it is.
+    A `$ref` that does not resolve, or that is still being resolved (a
+    recursive model), stays as it is. *refs* memoizes each target, which
+    keeps the walk linear.
     """
     if isinstance(schema, list):
-        return [_inline_local_refs(item, root, seen) for item in schema]
+        return [_inline_local_refs(item, root, refs) for item in schema]
     if not isinstance(schema, dict):
         return schema
+    inlined: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _SCHEMA_DATA_KEYWORDS:
+            inlined[key] = value
+        elif key in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+            inlined[key] = {
+                name: _inline_local_refs(sub, root, refs) for name, sub in value.items()
+            }
+        else:
+            inlined[key] = _inline_local_refs(value, root, refs)
     ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#/") and ref not in seen:
-        target = _resolve_local_ref(root, ref)
-        if isinstance(target, dict):
-            site = {key: value for key, value in schema.items() if key != "$ref"}
-            return _inline_local_refs({**target, **site}, root, seen | {ref})
-    return {
-        key: value
-        if key in _SCHEMA_DATA_KEYWORDS
-        else _inline_local_refs(value, root, seen)
-        for key, value in schema.items()
-    }
+    if isinstance(ref, str) and ref.startswith("#/"):
+        if ref not in refs:
+            refs[ref] = None
+            target = _resolve_local_ref(root, ref)
+            if isinstance(target, dict):
+                refs[ref] = _inline_local_refs(target, root, refs)
+        if refs[ref] is not None:
+            del inlined["$ref"]
+            return {**refs[ref], **inlined}
+    return inlined
 
 
 def _resolved_properties(params: dict[str, Any] | None) -> dict[str, Any]:
@@ -417,8 +429,10 @@ def _resolved_properties(params: dict[str, Any] | None) -> dict[str, Any]:
     properties = (params or {}).get("properties", {})
     if not isinstance(params, dict) or not isinstance(properties, dict):
         return properties
+    refs: dict[str, Any] = {}
     return {
-        name: _inline_local_refs(schema, params) for name, schema in properties.items()
+        name: _inline_local_refs(schema, params, refs)
+        for name, schema in properties.items()
     }
 
 
