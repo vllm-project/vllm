@@ -69,11 +69,11 @@ def test_short_conv_forward_native_prefill(vllm_config):
     dispatch_cpu_unquantized_gemm(layer.in_proj, remove_weight=False)
     dispatch_cpu_unquantized_gemm(layer.out_proj, remove_weight=False)
 
-    # Mock AttentionMetadata
+    # Mock AttentionMetadata (slot 0 is reserved for NULL_BLOCK_ID)
     num_prefills = 1
     num_prefill_tokens = 5
     query_start_loc_p = torch.tensor([0, 5], dtype=torch.int32)
-    state_indices_tensor_p = torch.tensor([0], dtype=torch.int32)
+    state_indices_tensor_p = torch.tensor([1], dtype=torch.int32)
 
     # ShortConvAttentionMetadata
     attn_metadata = ShortConvAttentionMetadata(
@@ -91,9 +91,9 @@ def test_short_conv_forward_native_prefill(vllm_config):
         seq_lens=torch.tensor([5]),
     )
 
-    # Mock KV cache
+    # Mock KV cache: slot 0 is NULL_BLOCK_ID, slot 1 is the live request.
     # conv_state shape (num_blocks, L_cache - 1, dim)
-    conv_state = torch.zeros((1, config.conv_L_cache - 1, dim))
+    conv_state = torch.zeros((2, config.conv_L_cache - 1, dim))
     layer.kv_cache = (conv_state,)
 
     hidden_states = torch.randn((num_prefill_tokens, dim))
@@ -103,8 +103,9 @@ def test_short_conv_forward_native_prefill(vllm_config):
     with set_forward_context(attn_metadata=attn_metadata_dict, vllm_config=vllm_config):
         layer.forward_native(hidden_states, output)
 
-    # Check if KV cache was updated
-    assert not torch.allclose(conv_state, torch.zeros_like(conv_state))
+    # Check live slot was updated and NULL_BLOCK_ID slot 0 remained untouched.
+    assert torch.equal(conv_state[0], torch.zeros_like(conv_state[0]))
+    assert not torch.allclose(conv_state[1], torch.zeros_like(conv_state[1]))
 
 
 def test_short_conv_forward_native_decode(vllm_config):
@@ -124,9 +125,9 @@ def test_short_conv_forward_native_decode(vllm_config):
     dispatch_cpu_unquantized_gemm(layer.in_proj, remove_weight=False)
     dispatch_cpu_unquantized_gemm(layer.out_proj, remove_weight=False)
 
-    # Mock AttentionMetadata for 2 decode requests
+    # Mock AttentionMetadata for 2 decode requests (slot 0 reserved for NULL_BLOCK_ID)
     num_decodes = 2
-    state_indices_tensor_d = torch.tensor([0, 1], dtype=torch.int32)
+    state_indices_tensor_d = torch.tensor([1, 2], dtype=torch.int32)
 
     attn_metadata = ShortConvAttentionMetadata(
         num_prefills=0,
@@ -143,8 +144,8 @@ def test_short_conv_forward_native_decode(vllm_config):
         seq_lens=torch.tensor([1, 1]),
     )
 
-    # Mock KV cache (2 blocks for 2 requests)
-    conv_state = torch.randn((2, config.conv_L_cache - 1, dim))
+    # Mock KV cache: slot 0 is NULL_BLOCK_ID, slots 1-2 are live requests.
+    conv_state = torch.randn((3, config.conv_L_cache - 1, dim))
     layer.kv_cache = (conv_state,)
 
     hidden_states = torch.randn((num_decodes, dim))
@@ -156,8 +157,9 @@ def test_short_conv_forward_native_decode(vllm_config):
     with set_forward_context(attn_metadata=attn_metadata_dict, vllm_config=vllm_config):
         layer.forward_native(hidden_states, output)
 
-    # Check if KV cache was updated
-    assert not torch.allclose(conv_state, old_conv_state)
+    # Check live slots were updated and NULL_BLOCK_ID slot 0 remained untouched.
+    assert torch.equal(conv_state[0], old_conv_state[0])
+    assert not torch.allclose(conv_state[1:], old_conv_state[1:])
 
 
 def test_dispatch_cpu_unquantized_gemm_conv_layer():

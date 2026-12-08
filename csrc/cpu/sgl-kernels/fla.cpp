@@ -1740,6 +1740,12 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     data_index_init(begin, bi, batch_size, si, seq_len, ni, v_num_heads);
     for (int64_t i = begin; i < end; ++i) {
       int64_t cache_index = indices_ptr[bi];
+      int64_t o_offset = ((bi * seq_len + si) * v_num_heads + ni) * v_head_dim;
+      if (cache_index <= 0) {
+        std::memset(o_ptr + o_offset, 0, v_head_dim * sizeof(scalar_t));
+        data_index_step(bi, batch_size, si, seq_len, ni, v_num_heads);
+        continue;
+      }
       int64_t state_offset = cache_index * state_slot_stride + ni * head_dim * v_head_dim;
       float g_val = -std::exp(float(A_log_ptr[ni])) *
                     softplus(float(a_ptr[bi * v_num_heads + ni]) + float(dt_bias_ptr[ni]), softplus_threshold);
@@ -1752,7 +1758,6 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
       float q_scale = use_qk_l2norm_in_kernel ? qk_scale_buf[q_scale_offset] : 1.0f;
       float k_scale = use_qk_l2norm_in_kernel ? qk_scale_buf[k_scale_offset] : 1.0f;
       int64_t v_offset = si * v_strideS + bi * v_strideB + ni * v_strideH;
-      int64_t o_offset = ((bi * seq_len + si) * v_num_heads + ni) * v_head_dim;
       // See: https://github.com/sgl-project/sglang/pull/26634
       float beta_val = 1 / (1 + std::exp(-b_ptr[bi * v_num_heads + ni]));
       fVec beta_vec = fVec(beta_val);
@@ -1913,6 +1918,14 @@ void fused_sigmoid_gating_delta_rule_update_spec_kernel_impl(
       // state. Mirrors the GPU guard tl.maximum(num_accepted - 1, 0).
       const int64_t prev_slot =
           (int64_t)spec_indices_ptr[bi * spec_stride + (acc > 0 ? acc - 1 : 0)];
+      if (prev_slot <= 0) {
+        for (int64_t t = 0; t < q_len; ++t) {
+          const int64_t token = q_start + t;
+          scalar_t* o_tok = o_ptr + (token * v_num_heads + ni) * v_head_dim + dv_begin;
+          std::memset(o_tok, 0, dv_size * sizeof(scalar_t));
+        }
+        continue;
+      }
       const int64_t block_offset = ni * head_dim * v_head_dim + dv_begin;
       const state_t* src = state_ptr + prev_slot * state_slot_stride + block_offset;
       for (int64_t di = 0; di < head_dim; ++di) {
@@ -1930,7 +1943,10 @@ void fused_sigmoid_gating_delta_rule_update_spec_kernel_impl(
       for (int64_t t = 0; t < q_len; ++t) {
         const int64_t token = q_start + t;
         const int64_t cur_slot = (int64_t)spec_indices_ptr[bi * spec_stride + t];
-        state_t* dst = state_ptr + cur_slot * state_slot_stride + block_offset;
+        const bool write_dst = cur_slot > 0;
+        state_t* dst = write_dst
+                           ? (state_ptr + cur_slot * state_slot_stride + block_offset)
+                           : nullptr;
         const float g_val = -std::exp((float)A_log_ptr[ni]) *
             softplus((float)a_ptr[token * v_num_heads + ni] + (float)dt_bias_ptr[ni], softplus_threshold);
         const float g_val_exp = std::exp(g_val);
@@ -1973,7 +1989,9 @@ void fused_sigmoid_gating_delta_rule_update_spec_kernel_impl(
             s1.store(hp + fVecSize);
             o0 = at::vec::fmadd(s0, q_vec, o0);
             o1 = at::vec::fmadd(s1, q_vec, o1);
-            stream_state_vec2<state_t>(dst + di * v_head_dim + c0, s0, s1);
+            if (write_dst) {
+              stream_state_vec2<state_t>(dst + di * v_head_dim + c0, s0, s1);
+            }
           }
           at::vec::convert_from_float<scalar_t>(o0, o1).store(o_tok + c0);
         }
@@ -1987,7 +2005,9 @@ void fused_sigmoid_gating_delta_rule_update_spec_kernel_impl(
           for (int64_t di = 0; di < head_dim; ++di) {
             const float s = h[di * block_v + c] * g_val_exp + k_f[di] * dt;
             h[di * block_v + c] = s;
-            dst[di * v_head_dim + c] = static_cast<state_t>(s);
+            if (write_dst) {
+              dst[di * v_head_dim + c] = static_cast<state_t>(s);
+            }
             o_val += s * q_f[di];
           }
           o_tok[c] = static_cast<scalar_t>(o_val);

@@ -33,21 +33,33 @@ _CPU_GDN_ATTENTION_OPS_REGISTERED = False
 
 def _stage_ds_conv_states(
     conv_states: torch.Tensor, state_indices: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    storage = conv_states.transpose(1, 2).index_select(0, state_indices)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    valid_pos = torch.nonzero(state_indices > NULL_BLOCK_ID, as_tuple=True)[0]
+    valid_indices = state_indices.index_select(0, valid_pos).to(torch.int64)
+    storage = conv_states.transpose(1, 2).index_select(0, valid_indices)
     scratch = storage.transpose(1, 2)
-    identity_indices = torch.arange(
-        state_indices.numel(), dtype=torch.int32, device=state_indices.device
+    # Map valid rows to their dense scratch slot [0..num_valid-1] and null rows to -1.
+    staged_indices = torch.full(
+        (state_indices.numel(),), -1, dtype=torch.int32, device=state_indices.device
     )
-    return scratch, identity_indices
+    if valid_pos.numel() > 0:
+        staged_indices.index_copy_(
+            0,
+            valid_pos,
+            torch.arange(
+                valid_pos.numel(), dtype=torch.int32, device=state_indices.device
+            ),
+        )
+    return scratch, staged_indices, valid_indices
 
 
 def _scatter_ds_conv_states(
     conv_states: torch.Tensor,
-    state_indices: torch.Tensor,
+    valid_indices: torch.Tensor,
     scratch: torch.Tensor,
 ) -> None:
-    conv_states.index_copy_(0, state_indices.to(torch.int64), scratch)
+    if valid_indices.numel() > 0:
+        conv_states.index_copy_(0, valid_indices, scratch)
 
 
 def _causal_conv1d_fwd_cpu(
@@ -73,21 +85,25 @@ def _causal_conv1d_fwd_cpu(
             has_initial_state=has_initial_state,
             silu_activation=silu_activation,
             is_weight_packed=is_weight_packed,
+            pad_slot_id=NULL_BLOCK_ID,
         )
 
-    scratch, identity_indices = _stage_ds_conv_states(conv_states, cache_indices)
+    scratch, staged_indices, valid_indices = _stage_ds_conv_states(
+        conv_states, cache_indices
+    )
     out = ops.causal_conv1d_fwd_cpu(
         x=x,
         weight=weight,
         bias=bias,
         conv_states=scratch,
         query_start_loc=query_start_loc,
-        cache_indices=identity_indices,
+        cache_indices=staged_indices,
         has_initial_state=has_initial_state,
         silu_activation=silu_activation,
         is_weight_packed=is_weight_packed,
+        pad_slot_id=-1,
     )
-    _scatter_ds_conv_states(conv_states, cache_indices, scratch)
+    _scatter_ds_conv_states(conv_states, valid_indices, scratch)
     return out
 
 
@@ -112,20 +128,24 @@ def _causal_conv1d_update_cpu(
             conv_state_indices=conv_state_indices,
             is_weight_packed=is_weight_packed,
             num_accepted_tokens=num_accepted_tokens,
+            pad_slot_id=NULL_BLOCK_ID,
         )
 
-    scratch, identity_indices = _stage_ds_conv_states(conv_states, conv_state_indices)
+    scratch, staged_indices, valid_indices = _stage_ds_conv_states(
+        conv_states, conv_state_indices
+    )
     out = ops.causal_conv1d_update_cpu(
         x=x,
         conv_states=scratch,
         weight=weight,
         bias=bias,
         silu_activation=silu_activation,
-        conv_state_indices=identity_indices,
+        conv_state_indices=staged_indices,
         is_weight_packed=is_weight_packed,
         num_accepted_tokens=num_accepted_tokens,
+        pad_slot_id=-1,
     )
-    _scatter_ds_conv_states(conv_states, conv_state_indices, scratch)
+    _scatter_ds_conv_states(conv_states, valid_indices, scratch)
     return out
 
 
@@ -583,6 +603,9 @@ def _spec_forward(
                 continue
             start = int(seq_starts[i].item())
             slot0 = int(col0[i].item())
+            if slot0 == NULL_BLOCK_ID or slot0 < 0:
+                conv_out[start : start + q_i].zero_()
+                continue
             offset = int(num_acc_cpu[i].item()) - 1
             B = conv_buf[slot0]  # (dim, state_len)
             x_seq = mixed_qkv_spec[start : start + q_i].transpose(0, 1).to(B.dtype)
