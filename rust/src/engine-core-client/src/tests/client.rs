@@ -4337,6 +4337,26 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
          outcome=\"stored\"} 3"
     ));
     assert!(rendered_metrics.contains(
+        "vllm:simple_kv_offload_cpu_cache_resident_blocks{model_name=\"test-model\",\
+         engine=\"0\"} 4"
+    ));
+    assert!(rendered_metrics.contains(
+        "vllm:simple_kv_offload_cpu_cache_usable_blocks{model_name=\"test-model\",\
+         engine=\"0\"} 4"
+    ));
+    assert!(rendered_metrics.contains(
+        "vllm:simple_kv_offload_cpu_cache_resident_perc{model_name=\"test-model\",\
+         engine=\"0\"} 1.0"
+    ));
+    assert!(rendered_metrics.contains(
+        "vllm:simple_kv_offload_block_lifetime_seconds_count{model_name=\"test-model\",\
+         engine=\"0\"} 2"
+    ));
+    assert!(rendered_metrics.contains(
+        "vllm:simple_kv_offload_block_evictions_total{model_name=\"test-model\",\
+         engine=\"0\",ever_used=\"true\"} 1"
+    ));
+    assert!(rendered_metrics.contains(
         "vllm:kv_offload_load_bytes_total{model_name=\"test-model\",engine=\"0\"} 4096.0"
     ));
     assert!(
@@ -4382,6 +4402,40 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                     "false",
                     "true",
                     "64",
+                ]: 1,
+            },
+            cpu_cache_resident_blocks: {
+                []: 4,
+            },
+            cpu_cache_usable_blocks: {
+                []: 4,
+            },
+            cpu_cache_resident_perc: {
+                []: 1.0,
+            },
+            block_lifetime_seconds: {
+                []: [
+                    30.0,
+                    30.0,
+                ],
+            },
+            block_idle_before_evict_seconds: {
+                []: [
+                    20.0,
+                ],
+            },
+            block_time_to_first_demand_seconds: {
+                []: [
+                    10.0,
+                    10.0,
+                ],
+            },
+            block_evictions: {
+                [
+                    "false",
+                ]: 1,
+                [
+                    "true",
                 ]: 1,
             },
         }

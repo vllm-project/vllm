@@ -692,6 +692,13 @@ simple_cpu_offload_stats = {
         "vllm:simple_kv_offload_used_blocks": "gauge",
         "vllm:simple_kv_offload_pending_store_blocks": "gauge",
         "vllm:simple_kv_offload_info": "gauge",
+        "vllm:simple_kv_offload_cpu_cache_resident_blocks": "gauge",
+        "vllm:simple_kv_offload_cpu_cache_usable_blocks": "gauge",
+        "vllm:simple_kv_offload_cpu_cache_resident_perc": "gauge",
+        "vllm:simple_kv_offload_block_lifetime_seconds": "histogram",
+        "vllm:simple_kv_offload_block_idle_before_evict_seconds": "histogram",
+        "vllm:simple_kv_offload_block_time_to_first_demand_seconds": "histogram",
+        "vllm:simple_kv_offload_block_evictions": "counter",
         "vllm:simple_kv_offload_future_blocks": "gauge",
     },
     "data": {
@@ -703,6 +710,18 @@ simple_cpu_offload_stats = {
         "vllm:simple_kv_offload_used_blocks": {(): 9},
         "vllm:simple_kv_offload_pending_store_blocks": {(): 2},
         "vllm:simple_kv_offload_info": {("cpu", "false", "true", "64"): 1},
+        "vllm:simple_kv_offload_cpu_cache_resident_blocks": {(): 4},
+        "vllm:simple_kv_offload_cpu_cache_usable_blocks": {(): 4},
+        "vllm:simple_kv_offload_cpu_cache_resident_perc": {(): 1.0},
+        "vllm:simple_kv_offload_block_lifetime_seconds": {(): [30.0, 30.0]},
+        "vllm:simple_kv_offload_block_idle_before_evict_seconds": {(): [20.0]},
+        "vllm:simple_kv_offload_block_time_to_first_demand_seconds": {
+            (): [10.0, 10.0]
+        },
+        "vllm:simple_kv_offload_block_evictions": {
+            ("true",): 1,
+            ("false",): 1,
+        },
         "vllm:simple_kv_offload_future_blocks": {(): 7},
     },
 }
