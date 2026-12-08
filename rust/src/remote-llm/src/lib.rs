@@ -27,7 +27,7 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
     GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
-    WeightVersions,
+    WeightVersions, truncate_echoed_model,
 };
 
 use vllm_proto as pb;
@@ -183,20 +183,21 @@ impl Llm for GrpcLlm {
         let external_request_id = std::mem::take(&mut request.request_id);
         let data_parallel_rank = request.data_parallel_rank.take();
         let rpc_request_id = Uuid::new_v4();
+        // The Inference worker resolves `lora_name` before starting the stream.
+        let lora_model =
+            request.lora_request.as_ref().map(|adapter| adapter.public_name().to_owned());
         let mut grpc_request =
             tonic::Request::new(convert::to_grpc_request(rpc_request_id, request)?);
         if let Some(rank) = data_parallel_rank {
             // The worker checks the rank against its engines.
             grpc_request.metadata_mut().insert(DATA_PARALLEL_RANK_METADATA_KEY, rank.into());
         }
-        // The Inference worker resolves `lora_name` before starting the stream.
-        let not_found_param = (!grpc_request.get_ref().lora_name.is_empty()).then_some("model");
         let mut client = InferenceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client
             .generate_stream(grpc_request)
             .await
-            .map_err(|status| status_to_llm_error(status, not_found_param))?;
+            .map_err(|status| status_to_llm_error(status, lora_model.as_deref()))?;
         let frames = response.into_inner().map_err(|status| status_to_llm_error(status, None));
         Ok(vec![
             generate_outputs_from_proto(external_request_id, frames).boxed(),
@@ -393,15 +394,21 @@ fn tokenizer_from_model_info(
     }
 }
 
-fn status_to_llm_error(status: Status, not_found_param: Option<&'static str>) -> Error {
+fn status_to_llm_error(status: Status, lora_model: Option<&str>) -> Error {
     let message = status.to_report_string();
     match status.code() {
         Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
             Error::RemoteInvalidRequest { message }
         }
         Code::NotFound => Error::RemoteNotFound {
-            message: status.message().to_owned(),
-            param: not_found_param,
+            message: match lora_model {
+                Some(model) => format!(
+                    "LoRA adapter `{}` is not loaded",
+                    truncate_echoed_model(model)
+                ),
+                None => status.message().to_owned(),
+            },
+            param: lora_model.map(|_| "model"),
         },
         Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
         _ => remote_error(message),

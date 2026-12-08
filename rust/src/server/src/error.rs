@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::borrow::Cow;
-
 use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use thiserror_ext::{AsReport as _, Construct, Macro};
 use vllm_engine_core_client::protocol::output::RequestError;
+pub(crate) use vllm_llm::truncate_echoed_model;
 
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
 use crate::utils::Json;
@@ -129,16 +128,6 @@ impl ApiError {
                 code: self.status_code().as_u16(),
             },
         }
-    }
-}
-
-/// Bound the client-supplied model name echoed in an error message to 256
-/// characters, like Python.
-pub(crate) fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
-    const MAX_CHARS: usize = 256;
-    match model.char_indices().nth(MAX_CHARS) {
-        Some((end, _)) => Cow::Owned(format!("{}...", &model[..end])),
-        None => Cow::Borrowed(model),
     }
 }
 

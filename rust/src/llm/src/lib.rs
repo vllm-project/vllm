@@ -34,7 +34,7 @@ mod weight_versions;
 pub use admission::AdmissionLimits;
 pub use aux_output::AuxOutputRows;
 pub use encode::{EncodeOutput, EncodeRequest, PoolingOutput, PoolingParams};
-pub use error::{Error, Result};
+pub use error::{Error, Result, truncate_echoed_model};
 pub use fingerprint::LlmFingerprint;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
