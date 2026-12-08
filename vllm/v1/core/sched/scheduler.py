@@ -3679,17 +3679,21 @@ class Scheduler(SchedulerInterface):
         # Every unfinished request waits for its grammar to compile or for more
         # streaming input. Both arrive through the engine core's input queue
         # (see StructuredOutputManager.grammar_ready_callback). Connectors,
-        # running and finished requests may need steps, so they never qualify.
+        # running and finished requests, compiled (or failed) grammars and
+        # replies to dropped streaming updates need steps, so they never qualify.
         if self.connector is not None or self.ec_connector is not None:
             return False
-        if self.running or self.finished_req_ids:
+        if self.running or self.finished_req_ids or self.dropped_streaming_updates:
             return False
         _, num_waiting = self.get_request_counts()
         return 0 < num_waiting == len(self.deferred_waiting) and all(
-            request.status
-            in (
-                RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
-                RequestStatus.WAITING_FOR_STREAMING_REQ,
+            request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+            or (
+                request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+                and (
+                    (structured := request.structured_output_request) is None
+                    or not structured.is_grammar_ready
+                )
             )
             for request in self.deferred_waiting
         )

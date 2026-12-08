@@ -2064,7 +2064,11 @@ class EngineCoreProc(EngineCore):
         return model_executed
 
     def _can_wait_for_wakeup(self) -> bool:
-        return self._wakeup_events and self.scheduler.is_idle_until_wakeup()
+        return (
+            self._wakeup_events
+            and self.is_running()
+            and self.scheduler.is_idle_until_wakeup()
+        )
 
     def _notify_idle_state_callbacks(self) -> None:
         while self._idle_state_callbacks:

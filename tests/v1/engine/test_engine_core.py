@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import copy
 import gc
 import queue
@@ -44,6 +45,7 @@ from vllm.v1.engine.core import (
     EngineCoreProc,
     EngineShutdownState,
 )
+from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
@@ -602,6 +604,78 @@ def test_engine_core_invalid_request_id_type():
     engine_core.add_request(*engine_core.preprocess_add_request(valid_request))
     assert len(scheduler.waiting) == 1
     assert len(scheduler.running) == 0
+
+
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.parametrize("async_scheduling", [True, False])
+async def test_idle_engine_answers_a_dropped_streaming_update(
+    monkeypatch: pytest.MonkeyPatch, async_scheduling: bool
+):
+    """A paused session's update that would exceed max_model_len gets its empty
+    LENGTH reply, also when it reaches an idle engine core that the futex
+    backend lets sleep until an input arrives."""
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
+    envs.disable_envs_cache()
+    vllm_config = EngineArgs(
+        model=MODEL_NAME,
+        enforce_eager=True,
+        max_model_len=128,
+        distributed_executor_backend="mp",
+        async_scheduling=async_scheduling,
+        enable_logging_iteration_details=True,
+    ).create_engine_config()
+    with set_default_torch_num_threads(1):
+        client = EngineCoreClient.make_client(
+            multiprocess_mode=True,
+            asyncio_mode=True,
+            vllm_config=vllm_config,
+            executor_class=Executor.get_class(vllm_config),
+            collect_stats=True,
+        )
+
+    def chunk(prompt_token_ids: list[int]) -> EngineCoreRequest:
+        return EngineCoreRequest(
+            request_id="session",
+            external_req_id="session",
+            prompt_token_ids=prompt_token_ids,
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=2, ignore_eos=True),
+            pooling_params=None,
+            arrival_time=time.time(),
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            resumable=True,
+        )
+
+    async def next_outputs(match, timeout: float):
+        async def first_match():
+            while True:
+                outputs = await client.get_output_async()
+                if match(outputs):
+                    return outputs
+
+        return await asyncio.wait_for(first_match(), timeout)
+
+    def turn_end(outputs) -> bool:
+        return any(output.finish_reason is not None for output in outputs.outputs)
+
+    def idle(outputs) -> bool:
+        stats = outputs.scheduler_stats
+        return stats is not None and bool(stats.engine_idle)
+
+    try:
+        await client.add_request_async(chunk(PROMPT_TOKENS))
+        await next_outputs(turn_end, timeout=60)
+        # Send the update once the engine core has stopped stepping.
+        await next_outputs(idle, timeout=60)
+        await client.add_request_async(chunk(PROMPT_TOKENS * 16))
+        outputs = await next_outputs(turn_end, timeout=30)
+    finally:
+        client.shutdown()
+    (reply,) = outputs.outputs
+    assert reply.finish_reason == FinishReason.LENGTH
+    assert not reply.new_token_ids
 
 
 @create_new_process_for_each_test()
