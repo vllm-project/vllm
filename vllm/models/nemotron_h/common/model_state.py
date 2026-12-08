@@ -12,18 +12,18 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry
+    from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry
 
 
 class NemotronHModelState(MambaHybridModelState):
     """Mamba-hybrid model state that hosts the add-ons of speculators.
 
     With the SoloSpec speculator and a carry (`carry_top_k > 0` in the
-    adapter's settings), `solospec` takes the top k of the target's logits of
+    adapter's settings), `carry` takes the top k of the target's logits of
     each step. Without add-ons every hook is the parent's.
     """
 
-    solospec: "SoloSpecCarry | None" = None
+    carry: "TopKCarry | None" = None
 
     def __init__(
         self,
@@ -36,11 +36,11 @@ class NemotronHModelState(MambaHybridModelState):
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None and speculative_config.method == "solospec":
             # Imported here: the SoloSpec code is imported only when it is used.
-            from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry
+            from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry
 
             settings = speculative_config.speculator_config.settings  # type: ignore[attr-defined]
             if settings.carry_top_k > 0:
-                self.solospec = SoloSpecCarry(
+                self.carry = TopKCarry(
                     settings.carry_top_k,
                     settings.mask_token_id,
                     settings.carry_last_verify_row,
@@ -51,9 +51,9 @@ class NemotronHModelState(MambaHybridModelState):
                 )
 
     def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """The parent's logits. The SoloSpec carry reads them first, before
+        """The parent's logits. The carry reads them first, before
         the sampler's token masks or a grammar change them in place."""
         logits = super().compute_sample_logits(hidden_states)
-        if self.solospec is not None:
-            self.solospec.observe(logits)
+        if self.carry is not None:
+            self.carry.observe(logits)
         return logits

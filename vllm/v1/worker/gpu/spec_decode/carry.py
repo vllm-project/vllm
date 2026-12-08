@@ -7,10 +7,11 @@ rejection. Those rows already predict the tokens the next block has to draft,
 so each draft row starts from the verifier's top-k distribution for its
 position, as a probability-weighted embedding, rather than from a mask token.
 
-`SoloSpecCarry` takes that top k (`torch.topk`) from the target's logits when
+`TopKCarry` takes that top k (`torch.topk`) from the target's logits when
 the model state computes them (`compute_sample_logits`), before the sampler's
 token masks or a grammar change them in place. It keeps the top k of every
-logits row; the next draft block reads the rows it carries.
+logits row; the next draft block reads the rows it carries. Nothing here
+depends on a drafter: SoloSpec uses it today.
 """
 
 from collections.abc import Callable
@@ -18,13 +19,13 @@ from collections.abc import Callable
 import torch
 
 
-class SoloSpecCarry:
-    """The SoloSpec add-on of a model state: the verifier's top k of each
-    logits row of the current step, for the carry rows of the next draft
-    block. A *carry row* is a draft row whose input is such a distribution;
-    the others are *mask rows*. Its top-k tensors are made once, for at most
-    `max_num_reqs` requests of `1 + num_steps` logits rows and at most
-    `max_num_tokens` logits rows in all."""
+class TopKCarry:
+    """An add-on of a model state: the verifier's top k of each logits row
+    of the current step, for the carry rows of the next draft block. A *carry
+    row* is a draft row whose input is such a distribution; the others are
+    *mask rows*. Its top-k tensors are made once, for at most `max_num_reqs`
+    requests of `1 + num_steps` logits rows and at most `max_num_tokens`
+    logits rows in all."""
 
     def __init__(
         self,

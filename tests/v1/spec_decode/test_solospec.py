@@ -12,7 +12,7 @@ from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
-from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
+from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SETTINGS_FILE,
     SoloSpecSettings,
@@ -51,7 +51,7 @@ def test_row_top_k_matches_torch_without_the_mask_token(top_k, vocab_size):
     # FP32, so that the top k has no ties, whose order torch.topk leaves open.
     logits = torch.randn(5, vocab_size, device="cuda")
     logits[1, MASK] = 30.0
-    carry = SoloSpecCarry(top_k, MASK, True, 5, 0, 5, logits.device)
+    carry = TopKCarry(top_k, MASK, True, 5, 0, 5, logits.device)
 
     carry.observe(logits)
 
@@ -85,7 +85,7 @@ def test_carry_reads_the_verifier_rows_past_the_last_accepted_one(
     num_rejected = torch.tensor([2, 0, 0], dtype=torch.int32, device="cuda")
     logits = torch.randn(9, NemotronHConfig().vocab_size, device="cuda")
     original = logits.clone()
-    carry = SoloSpecCarry(top_k, MASK, carry_last_verify_row, 3, num_steps, 9, "cuda")
+    carry = TopKCarry(top_k, MASK, carry_last_verify_row, 3, num_steps, 9, "cuda")
 
     carry.observe(logits)
     # The sampler's token masks change the logits in place after the carry.
