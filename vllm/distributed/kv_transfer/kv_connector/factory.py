@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
@@ -24,6 +25,34 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _resolve_lmcache_mp_connector() -> type[KVConnectorBase]:
+    if os.environ.get("LMCACHE_USE_UPSTREAM_MP"):
+        logger.info("Force use builtin LMCacheMPConnectorUpstream in vLLM.")
+    else:
+        external_path = "lmcache.integration.vllm.lmcache_mp_connector"
+        try:
+            module = importlib.import_module(external_path)
+        except ModuleNotFoundError as e:
+            if e.name is None or not (
+                e.name == external_path or external_path.startswith(e.name + ".")
+            ):
+                raise
+            logger.info(
+                "External LMCacheMPConnector is not available (%s), "
+                "falling back to builtin implementation in vLLM.",
+                e,
+            )
+        else:
+            logger.info("Using external LMCacheMPConnector from %s", external_path)
+            return module.LMCacheMPConnector
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_mp_connector import (
+        LMCacheMPConnector,
+    )
+
+    return LMCacheMPConnector
+
+
 class KVConnectorFactory:
     _registry: dict[str, Callable[[], type[KVConnectorBase]]] = {}
 
@@ -34,6 +63,8 @@ class KVConnectorFactory:
             raise ValueError(f"Connector '{name}' is already registered.")
 
         def loader() -> type[KVConnectorBase]:
+            if name == "LMCacheMPConnector":
+                return _resolve_lmcache_mp_connector()
             module = importlib.import_module(module_path)
             return getattr(module, class_name)
 

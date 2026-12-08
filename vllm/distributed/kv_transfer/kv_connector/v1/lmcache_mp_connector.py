@@ -8,12 +8,10 @@ KV cache groups, not the `KVCacheConfig`, to
 `VllmConfig.adjust_dcp_kv_cache_interleave_size`, and in not reading
 `CachedRequestData.resumed_req_ids`, which this vLLM no longer has.
 
-`LMCacheMPConnector` at the bottom of this module prefers the connector the
-installed `lmcache` package ships and falls back to this one.
+External connector selection is handled by `KVConnectorFactory`.
 """
 
 import math
-import os
 import sys
 import time
 from collections.abc import Iterable
@@ -2290,36 +2288,4 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             pool.free_blocks([pool.blocks[block_id] for block_id in block_ids])
 
 
-# At module load time, prefer the external LMCacheMPConnector shipped with the
-# ``lmcache`` package. This avoids forcing users to set
-# ``kv_connector_module_path`` when they only configure ``kv_connector``. If
-# the external module is unavailable (e.g. older lmcache version that does
-# not ship this submodule, or any import error), fall back to the builtin
-# implementation defined above.
-def _resolve_lmcache_mp_connector() -> type[KVConnectorBase_V1]:
-    if os.environ.get("LMCACHE_USE_UPSTREAM_MP"):
-        logger.info(
-            "Force use builtin LMCacheMPConnectorUpstream in vLLM.",
-        )
-        return LMCacheMPConnectorUpstream
-
-    try:
-        from lmcache.integration.vllm.lmcache_mp_connector import (
-            LMCacheMPConnector as _ExternalLMCacheMPConnector,
-        )
-
-        logger.info(
-            "Using external LMCacheMPConnector from "
-            "lmcache.integration.vllm.lmcache_mp_connector"
-        )
-        return _ExternalLMCacheMPConnector
-    except ImportError as e:
-        logger.info(
-            "External LMCacheMPConnector is not available (%s), "
-            "falling back to builtin implementation in vLLM.",
-            e,
-        )
-        return LMCacheMPConnectorUpstream
-
-
-LMCacheMPConnector = _resolve_lmcache_mp_connector()
+LMCacheMPConnector = LMCacheMPConnectorUpstream
