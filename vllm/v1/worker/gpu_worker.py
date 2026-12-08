@@ -27,6 +27,7 @@ from vllm.config import (
 from vllm.config.compilation import CompilationMode
 from vllm.config.profiler import validate_profile_prefix
 from vllm.device_allocator import get_mem_allocator_instance
+from vllm.device_allocator.alloc_conf import non_expandable_allocations
 from vllm.distributed import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
@@ -546,10 +547,15 @@ class Worker(WorkerBase):
             # then fail even though torch holds idle memory it could have given back.
             # Create the handles now, before the snapshot, so they count as baseline
             # like the NCCL buffers. mm uses cuBLAS; linear with a bias uses cuBLASLt.
-            x = torch.ones(16, 16, dtype=self.model_config.dtype, device=self.device)
-            torch.mm(x, x)
-            torch.nn.functional.linear(x, x, x[0])
-            del x
+            # Their workspaces stay out of expandable segments, which on Blackwell
+            # leave the process uncheckpointable by cuda-checkpoint.
+            with non_expandable_allocations():
+                x = torch.ones(
+                    16, 16, dtype=self.model_config.dtype, device=self.device
+                )
+                torch.mm(x, x)
+                torch.nn.functional.linear(x, x, x[0])
+                del x
 
             # Collect garbage, then freeze the startup heap so that later gc.collect()
             # calls (weight loading, memory profiling, KV cache sizing) skip it. It is
