@@ -27,19 +27,19 @@ from vllm.utils.flashinfer import (
 )
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
-from .BlockScaledMMLinearKernel import (
-    Fp8BlockScaledDynamicMMLinearKernel,
-    Fp8BlockScaledMMLinearKernel,
+from .base import (
+    Fp8LinearKernel,
+    Fp8LinearLayerConfig,
 )
-from .cutlass import CutlassFp8BlockScaledMMKernel
-from .deep_gemm import DeepGemmFp8BlockScaledMMKernel, fp8_gemm_nt
-from .ScaledMMLinearKernel import (
-    FP8ScaledMMLinearKernel,
-    FP8ScaledMMLinearLayerConfig,
+from .block_base import (
+    Fp8BlockDynamicLinearKernel,
+    Fp8BlockLinearKernel,
 )
+from .cutlass import CutlassFp8BlockLinearKernel
+from .deep_gemm import DeepGemmFp8BlockLinearKernel, fp8_gemm_nt
 
 
-class FlashInferFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+class FlashInferFp8LinearKernel(Fp8LinearKernel):
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -56,7 +56,7 @@ class FlashInferFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         per_tensor_activation_scales = (
             c.activation_quant_key.scale.group_shape.is_per_tensor()
         )
@@ -88,15 +88,15 @@ class FlashInferFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         )
 
 
-class FlashInferFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+class FlashInferFp8BlockLinearKernel(Fp8BlockLinearKernel):
     # FlashInfer accepts BF16 input and handles FP8 conversion internally.
     apply_input_quant: ClassVar[bool] = False
 
-    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+    def __init__(self, config: Fp8LinearLayerConfig) -> None:
         super().__init__(config)
 
     @classmethod
-    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig):
+    def can_implement(cls, config: Fp8LinearLayerConfig):
         can_implement_base, reason = super().can_implement(config)
         if not can_implement_base:
             return can_implement_base, reason
@@ -151,9 +151,7 @@ class FlashInferFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
 
 
-class FlashInferFp8DeepGEMMDynamicBlockScaledKernel(
-    Fp8BlockScaledDynamicMMLinearKernel
-):
+class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel):
     """Conditional FlashInfer / DeepGEMM FP8 block-scaled GEMM.
 
     Dispatches between two kernels based on input batch size:
@@ -167,18 +165,18 @@ class FlashInferFp8DeepGEMMDynamicBlockScaledKernel(
     BF16 tensor operand list passed by torch.cond.
     """
 
-    base_type: ClassVar[type[FlashInferFp8BlockScaledMMKernel]] = (
-        FlashInferFp8BlockScaledMMKernel
+    base_type: ClassVar[type[FlashInferFp8BlockLinearKernel]] = (
+        FlashInferFp8BlockLinearKernel
     )
-    fallback_type: ClassVar[type[DeepGemmFp8BlockScaledMMKernel]] = (
-        DeepGemmFp8BlockScaledMMKernel
+    fallback_type: ClassVar[type[DeepGemmFp8BlockLinearKernel]] = (
+        DeepGemmFp8BlockLinearKernel
     )
     apply_input_quant: ClassVar[bool] = False
 
-    def __init__(self, config: FP8ScaledMMLinearLayerConfig):
+    def __init__(self, config: Fp8LinearLayerConfig):
         super().__init__(config)
-        self.base: FlashInferFp8BlockScaledMMKernel
-        self.fallback: DeepGemmFp8BlockScaledMMKernel
+        self.base: FlashInferFp8BlockLinearKernel
+        self.fallback: DeepGemmFp8BlockLinearKernel
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         # DeepGEMM need post-processing; both kernels share the same
@@ -348,7 +346,7 @@ _dynamic_flashinfer_deepgemm_blockscale_gemm_op = eager_bypass_custom_op(
 )
 
 
-class FlashInferTrtllmFp8BlockScaledMMKernel(CutlassFp8BlockScaledMMKernel):
+class FlashInferTrtllmFp8BlockLinearKernel(CutlassFp8BlockLinearKernel):
     """CUTLASS block-FP8 GEMM that runs FlashInfer's TRT-LLM kernel for small M."""
 
     @classmethod
@@ -366,7 +364,7 @@ class FlashInferTrtllmFp8BlockScaledMMKernel(CutlassFp8BlockScaledMMKernel):
         return super().is_supported(compute_capability)
 
     @classmethod
-    def can_implement(cls, config: FP8ScaledMMLinearLayerConfig):
+    def can_implement(cls, config: Fp8LinearLayerConfig):
         can_implement_base, reason = super().can_implement(config)
         if not can_implement_base:
             return can_implement_base, reason
