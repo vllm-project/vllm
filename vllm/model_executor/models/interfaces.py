@@ -1355,7 +1355,15 @@ class SupportsRealtime(Protocol):
         audio_stream: AsyncGenerator[np.ndarray, None],
         input_stream: asyncio.Queue[list[int]],
         model_config: "ModelConfig",
-    ) -> AsyncGenerator["PromptType", None]: ...
+        language: str | None = None,
+        request_prompt: str = "",
+    ) -> AsyncGenerator["PromptType", None]:
+        """Turn the session's audio stream into prompts for the engine.
+
+        `language` and `request_prompt` are the `language` and `prompt` set in
+        the realtime `session.update`.
+        """
+        ...
 
 
 @overload
@@ -1404,6 +1412,13 @@ class SupportsTranscription(Protocol):
     `get_language_detection_prompt` and
     `parse_language_detection_output` and
     `get_language_token_ids`.
+    """
+
+    supports_temperature_fallback: ClassVar[bool] = False
+    """
+    Enables the HF/OpenAI Whisper temperature fallback for greedy transcription:
+    retry at increasing temperatures when the output looks degenerate (high
+    gzip compression ratio or low average logprob).
     """
 
     no_space_languages: ClassVar[set[str]] = {"ja", "zh"}
@@ -1680,6 +1695,8 @@ class EagleModelMixin:
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()
+    # Dtype of the aux hidden-state taps; None means the model dtype.
+    aux_hidden_state_dtype: ClassVar[torch.dtype | None] = None
     supports_aux_hidden_states_over_pp: ClassVar[bool] = False
     AUX_HIDDEN_STATE_KEY: ClassVar[str] = "aux_hidden_states_"
     _aux_slot_base_cached: int = 0
