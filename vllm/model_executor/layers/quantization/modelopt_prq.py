@@ -65,6 +65,7 @@ import weakref
 from collections import OrderedDict
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -72,6 +73,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import prq_cutedsl
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -424,13 +426,14 @@ def _pieces(start: int, stop: int, size: int):
     return [slice(i, min(i + size, stop)) for i in range(start, stop, size)]
 
 
-def _graph_sizes(config) -> tuple[int, ...]:
+def _graph_sizes(config, splitting_ops: bool = True) -> tuple[int, ...]:
     """Row counts that FULL CUDA graphs capture; () when vLLM runs eagerly.
 
     The runtimes plan and warm these sizes at load time, and refuse to capture
     a size that did not run eagerly first. With speculative decoding each size
     is also rounded up to whole requests (Model Runner V2). Piecewise graphs
-    split around the PRQ ops (see the module docstring)."""
+    split around the PRQ ops (see the module docstring); `splitting_ops`
+    False leaves them out (SM100 CuTe DSL calls run inside the graphs)."""
     compilation = config.compilation_config
     mode = getattr(compilation.cudagraph_mode, "name", "NONE")
     if config.model_config.enforce_eager or mode == "NONE":
@@ -450,7 +453,7 @@ def _graph_sizes(config) -> tuple[int, ...]:
     # The runner resolves the final graph mode after loading (speculative
     # decoding can turn FULL_DECODE_ONLY into PIECEWISE): split around the PRQ
     # ops whenever the graph is split.
-    if compilation.splitting_ops is not None:
+    if splitting_ops and compilation.splitting_ops is not None:
         for op in _PRQ_SPLITTING_OPS:
             if op not in compilation.splitting_ops:
                 compilation.splitting_ops.append(op)
@@ -506,6 +509,8 @@ def _check_parallel(config) -> None:
     ):
         raise ValueError("PRQ does not support weight offloading")
     parallel = config.parallel_config
+    # SM100: the CuTe DSL MoE layers run DP + EP themselves (prq_cutedsl).
+    dp_ep = prq_cutedsl.cutedsl_moe_supported(prq=True)
     # Context parallelism also changes the decode/prefill split (Mamba's
     # decode threshold falls back to 1).
     for field in (
@@ -514,11 +519,25 @@ def _check_parallel(config) -> None:
         "decode_context_parallel_size",
         "prefill_context_parallel_size",
     ):
+        if field == "data_parallel_size" and dp_ep:
+            continue
         if getattr(parallel, field, 1) != 1:
             raise ValueError(f"PRQ requires {field}=1")
     for field in ("enable_expert_parallel", "enable_eplb", "enable_dbo"):
+        if field == "enable_expert_parallel" and dp_ep:
+            continue
         if getattr(parallel, field, False):
             raise ValueError(f"PRQ requires {field}=False")
+    if (
+        dp_ep
+        and getattr(parallel, "data_parallel_size", 1) > 1
+        and parallel.all2all_backend != "allgather_reducescatter"
+    ):
+        # The decode marks travel in the top-k IDs of this all-gather.
+        raise ValueError(
+            "PRQ with DP + EP requires all2all_backend=allgather_reducescatter, "
+            f"got {parallel.all2all_backend}"
+        )
 
 
 def _check_capture(rows: int, graph_sizes, warmed) -> None:
@@ -1123,6 +1142,9 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 f"{self.codec.dense_group_sizes}: {prefix}"
             )
 
+    # Input width multiple of the B12X dense kernels.
+    k_align = 64
+
     def check_weight_reload(self) -> None:
         _check_prq_weight_reload()
 
@@ -1139,11 +1161,12 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         n, k = sum(output_partition_sizes), input_size_per_partition
         group = self.group_size
         kp = _stored_width(self.prefix, self.codec, k, input_size, group)
-        # B12X needs the stored (padded) width Kp divisible by 64.
-        if params_dtype != torch.bfloat16 or kp % 64 or n % 8:
+        # The kernels need the stored (padded) width Kp divisible by k_align.
+        if params_dtype != torch.bfloat16 or kp % self.k_align or n % 8:
             raise ValueError(
-                f"PRQ dense weights require BF16, a stored K divisible by 64 and N "
-                f"by 8: {self.prefix} has K{k} (stored {kp}) N{n}"
+                f"PRQ dense weights require BF16, a stored K divisible by "
+                f"{self.k_align} and N by 8: {self.prefix} has K{k} (stored {kp}) "
+                f"N{n}"
             )
         if kp != k:
             _require_prq_padding(self.prefix)
@@ -1366,6 +1389,155 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             x.reshape(-1, x.shape[-1]), bias, out.view(-1, runtime.outputs), self.prefix
         )
         return out
+
+
+def _check_cutedsl_engine(config) -> None:
+    """Engine settings that the SM100 CuTe DSL runtimes do not support, beyond
+    the checks of all PRQ layers (_check_parallel, _graph_sizes)."""
+    reason = prq_cutedsl.runner_count_reason(config)
+    if reason is not None:
+        # The calls run inside the piecewise graphs and split rows by the
+        # runner's GPU decode count, which it then does not keep.
+        raise ValueError(f"PRQ on SM100 (CuTe DSL) does not support {reason}")
+
+
+# Up and down linears of PRQ shared experts on SM100, by parent prefix, until
+# both have loaded.
+_SHARED_PARTS: dict[str, dict[str, Any]] = {}
+
+
+@register_weight_loader_v2_supported_method
+class PrqCuteDslSharedMethod(ModelOptPrqLinearMethod):
+    """SM100/SM103: PRQ shared-expert linears (`up_proj`, `down_proj`).
+    There is no PRQ dense kernel on SM100: once both linears have loaded, the
+    shared MLP runs as one 1-expert CuTe DSL MoE call (`shared_runtime`,
+    which SharedExperts calls in place of the MLP). Each rank runs its TP
+    shard; the MoE layer reduces the shared output with the routed output."""
+
+    def __init__(self, recipe: PrqRecipe, prefix: str):
+        self.recipe = recipe
+        self.codec, self.group_size = recipe.codec, recipe.group_size
+        self.prefix = prefix
+        self.shared_runtime = None
+        prq_cutedsl.check_prq_recipe(recipe, prefix)
+        parent, name = (prefix.rsplit(".", 1) + [""])[:2]
+        if not parent.split(".")[-1].startswith("shared_expert") or name not in (
+            "up_proj",
+            "down_proj",
+        ):
+            raise ValueError(
+                "PRQ dense linears need B12X (SM12x); on SM100 only ReLU2 shared "
+                f"experts (up_proj, down_proj) run, as a 1-expert MoE call: {prefix}"
+            )
+
+    # The 1-expert call runs inside the MoE layer's default op, in the
+    # piecewise graphs (no PRQ splitting entry).
+    moe_forward_entry = None
+    # The CuTe DSL MoE kernels take K divisible by 128 (PrqCuteDslMoE).
+    k_align = 128
+
+    def create_weights(self, layer, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        if self.in_features % self.k_align:
+            # The CuTe DSL kernels take the stored width as K: no padded rows.
+            raise ValueError(
+                f"PRQ {self.prefix}: padded rows (K {self.in_features} not a "
+                f"multiple of {self.k_align}) are not supported on SM100 (CuTe DSL)"
+            )
+        # The 1-expert call splits rows inside the piecewise graphs.
+        _enable_device_split(layer, every_step=True)
+        # The row split of the 1-expert call needs the engine config.
+        self.config = config = get_current_vllm_config()
+        _check_cutedsl_engine(config)
+        if getattr(config, "lora_config", None) is not None:
+            # The 1-expert call bypasses the LoRA wrappers of the linears.
+            raise ValueError("PRQ shared experts on SM100 do not support LoRA")
+        if config.parallel_config.use_sequence_parallel_moe:
+            # Each TP rank then holds a slice of the rows, but the GPU decode
+            # count is for the whole step.
+            raise ValueError(
+                "PRQ shared experts on SM100 do not support sequence-parallel MoE"
+            )
+
+    @staticmethod
+    def check_shared_mlp(mlp: torch.nn.Module) -> None:
+        """The 1-expert call computes down(relu2(up(x))): the MLP must hold
+        exactly these parts (SharedExperts calls this before it bypasses the
+        MLP's forward)."""
+        parts = dict(mlp.named_children())
+        act = parts.pop("act_fn", None)
+        if (
+            set(parts) != {"up_proj", "down_proj"}
+            or type(act).__name__ != "ReLUSquaredActivation"
+            or not all(
+                isinstance(getattr(p, "quant_method", None), PrqCuteDslSharedMethod)
+                # The 1-expert call reads no bias.
+                and getattr(p, "bias", None) is None
+                for p in parts.values()
+            )
+        ):
+            raise ValueError(
+                "PRQ shared experts on SM100 require an MLP of PRQ up_proj, "
+                f"ReLU2 (act_fn) and PRQ down_proj, got {type(mlp).__name__} "
+                f"with parts {sorted(dict(mlp.named_children()))}"
+            )
+
+    def process_weights_after_loading(self, layer):
+        _check_scales(layer.weight_scale.data, f"{self.prefix}.weight_scale")
+        for buffer, loaded in (
+            ("prefill_global", _loaded_prefill_global),
+            ("input_scale", _loaded_input_scale),
+        ):
+            if loaded(getattr(layer, buffer), f"{self.prefix}.{buffer}") is not None:
+                raise ValueError(
+                    f"PRQ {self.prefix}: {buffer} is not supported on SM100 "
+                    "(CuTe DSL shared experts)"
+                )
+            delattr(layer, buffer)
+        parent, name = self.prefix.rsplit(".", 1)
+        parts = _SHARED_PARTS.setdefault(parent, {})
+        parts[name] = (layer, self)
+        if len(parts) < 2:
+            return
+        del _SHARED_PARTS[parent]
+        (up, up_method), (down, down_method) = parts["up_proj"], parts["down_proj"]
+        if up_method.recipe != down_method.recipe:
+            raise ValueError(
+                f"PRQ shared experts on SM100 need one recipe for up_proj and "
+                f"down_proj: {parent} has {up_method.recipe} and {down_method.recipe}"
+            )
+        if getattr(down, "reduce_results", False) and getattr(down, "tp_size", 1) > 1:
+            raise ValueError(
+                f"PRQ shared experts on SM100 need down_proj without its own "
+                f"all-reduce (reduce_results=False): {parent}"
+            )
+        runtime = prq_cutedsl.PrqCuteDslMoE(
+            up.weight.data.unsqueeze(0),
+            up.weight_scale.data.unsqueeze(0),
+            down.weight.data.unsqueeze(0),
+            down.weight_scale.data.unsqueeze(0),
+            recipe=self.recipe,
+            split=prq_cutedsl.RowSplit(self.config),
+        )
+        sizes = [s for s in self.graph_sizes if s <= self.decode_capacity]
+        if sizes:
+            runtime.warmup(sizes, 1)
+        up_method.shared_runtime = down_method.shared_runtime = runtime.dense
+
+    def apply(self, layer, x, bias=None):
+        raise RuntimeError(
+            f"PRQ shared linear {self.prefix} runs inside the 1-expert MoE call"
+        )
+
+
+def prq_linear_method(recipe: PrqRecipe, prefix: str) -> ModelOptPrqLinearMethod:
+    """The PRQ linear method of this device: B12X dense (SM12x), or on SM100 the
+    shared-expert linears of a 1-expert CuTe DSL call."""
+    api = get_b12x_blockscaled()
+    sm100 = prq_cutedsl.cutedsl_moe_supported(prq=True)
+    if (api is None or not api.is_supported()) and sm100:
+        return PrqCuteDslSharedMethod(recipe, prefix)
+    return ModelOptPrqLinearMethod(recipe, prefix=prefix)
 
 
 # --------------------------------------------------------------------------
@@ -1962,15 +2134,29 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         super().__init__(moe_config)
         self.recipe, self.codec = recipe, recipe.codec
         self.prefix = prefix
-        moe = get_b12x_fused_moe()
-        if moe is None or not moe.is_supported():
-            raise ValueError("PRQ routed experts require B12X on SM12x")
-        _require_prq_b12x(recipe.codec)
-        if moe_config.moe_backend not in ("auto", "b12x"):
-            raise ValueError("PRQ routed experts require the b12x MoE backend")
         parallel = moe_config.moe_parallel_config
-        if parallel.use_ep or parallel.ep_size != 1 or parallel.enable_eplb:
+        # SM100/SM103: FlashInfer CuTe DSL kernels (TP, EP and DP + EP).
+        self.cutedsl = prq_cutedsl.cutedsl_moe_supported(prq=True)
+        if self.cutedsl:
+            prq_cutedsl.check_prq_recipe(recipe, prefix)
+            if moe_config.moe_backend not in ("auto", "flashinfer_cutedsl"):
+                raise ValueError(
+                    "PRQ routed experts on SM100 require the flashinfer_cutedsl "
+                    "MoE backend"
+                )
+            if parallel.enable_eplb or parallel.is_sequence_parallel:
+                raise ValueError(
+                    "PRQ routed experts on SM100 do not support EPLB or "
+                    "sequence-parallel MoE"
+                )
+        elif (moe := get_b12x_fused_moe()) is None or not moe.is_supported():
+            raise ValueError("PRQ routed experts require B12X on SM12x")
+        elif moe_config.moe_backend not in ("auto", "b12x"):
+            raise ValueError("PRQ routed experts require the b12x MoE backend")
+        elif parallel.use_ep or parallel.ep_size != 1 or parallel.enable_eplb:
             raise ValueError("PRQ routed experts support TP, not EP or EPLB")
+        if not self.cutedsl:
+            _require_prq_b12x(recipe.codec)
         clamp = ("swiglu_limit", "swiglu_alpha", "swiglu_beta")
         if any(getattr(moe_config, name, None) is not None for name in clamp):
             raise ValueError(
@@ -1994,9 +2180,19 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
     def topk_indices_dtype(self) -> torch.dtype | None:
         return torch.int32
 
+    @property
+    def supports_internal_mk(self) -> bool:
+        """SM100 with DP + EP: apply() gathers the routed rows itself (with the
+        decode marks), so the runner skips its naive DP dispatch."""
+        return self.cutedsl
+
     def moe_forward_entry(self, has_shared_experts: bool):
-        """The MoERunner forward entry: vllm::prq_moe_forward_out with outputs
-        allocated in traced code (a piecewise splitting op, see _graph_sizes)."""
+        """The MoERunner forward entry. B12X: vllm::prq_moe_forward_out with
+        outputs allocated in traced code (a piecewise splitting op, see
+        _graph_sizes). SM100 CuTe DSL: None, the default MoE op inside the
+        piecewise graphs (the row split reads the GPU count, prq_cutedsl)."""
+        if getattr(self, "cutedsl", False):
+            return None
         return prq_moe_forward_entry(has_shared_experts)
 
     def maybe_roundup_sizes(
@@ -2035,6 +2231,13 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         # The stored (padded) FC2 input width; FC2 splits I over TP.
         tp = self.moe.moe_parallel_config.tp_size
         ip = _stored_width(self.prefix, codec, local_i, local_i * tp, w2_group)
+        if ip != local_i and self.cutedsl:
+            # The CuTe DSL kernels take the stored width as I.
+            raise ValueError(
+                f"PRQ {self.prefix}: padded FC2 rows (I {local_i} not a multiple "
+                f"of the scale group {w2_group}) are not supported on SM100 "
+                "(CuTe DSL)"
+            )
         if ip != local_i:
             _require_prq_padding(self.prefix)
         h = hidden_size  # never padded (B12X needs H % 128 == 0)
@@ -2087,11 +2290,38 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         if getattr(config, "lora_config", None) is not None:
             # moe_forward is opaque for the MoE-LoRA path; the PRQ entry is not.
             raise ValueError("PRQ routed experts do not support LoRA")
-        self.graph_sizes = _graph_sizes(config)
+        if self.cutedsl:
+            _check_cutedsl_engine(config)
+        # Expert parallelism: this rank holds a contiguous range of experts.
+        parallel = self.moe.moe_parallel_config
+        if parallel.use_ep:
+            # The effective placement (round_robin may fall back to linear).
+            placement = getattr(layer, "expert_placement_strategy", None)
+            if not isinstance(placement, str):
+                placement = config.parallel_config.expert_placement_strategy
+            if placement != "linear":
+                raise ValueError(
+                    "PRQ with EP requires expert_placement_strategy=linear"
+                )
+        if parallel.use_ep and self.moe.num_experts % parallel.ep_size:
+            # Equal ranges: rank r holds experts [r * E_local, (r + 1) * E_local).
+            raise ValueError(
+                f"PRQ with EP requires {self.moe.num_experts} experts divisible "
+                f"by the EP size {parallel.ep_size}"
+            )
+        self.expert_offset = parallel.ep_rank * num_experts if parallel.use_ep else 0
+        # SM100 CuTe DSL calls run inside the piecewise graphs: no splitting ops.
+        self.graph_sizes = (
+            _graph_sizes(config, splitting_ops=False)
+            if self.cutedsl
+            else _graph_sizes(config)
+        )
         self.decode_capacity = _decode_capacity(config)
         self.decode_query = _decode_query(config)
         self.decode_bound = _decode_bound(config)
-        _enable_device_split(layer)
+        # The CuTe DSL calls split rows inside the piecewise graphs: the runner
+        # writes the GPU decode count on every step and in captures.
+        _enable_device_split(layer, every_step=self.cutedsl)
 
     def weight_loader(
         self,
@@ -2110,6 +2340,13 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             raise ValueError(
                 f"PRQ {self.layout.nonlinearity} experts have no {shard_id} projection"
             )
+        if self.moe.moe_parallel_config.use_ep:
+            # Checkpoint expert IDs are global: skip the other ranks' experts.
+            if not 0 <= expert_id < self.moe.num_experts:
+                raise ValueError(f"invalid PRQ expert index: {expert_id}")
+            expert_id -= self.expert_offset
+            if not 0 <= expert_id < param.shape[0]:
+                return False if return_success else None
         if not 0 <= expert_id < param.shape[0]:
             raise ValueError(f"invalid PRQ expert index: {expert_id}")
         rank, tp = self.moe.tp_rank, self.moe.moe_parallel_config.tp_size
@@ -2237,6 +2474,17 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         self._check_coverage(layer)
         for name in ("w13_weight_scale", "w2_weight_scale"):
             _check_scales(getattr(layer, name).data, f"{self.prefix}.{name}")
+        if self.cutedsl:
+            if (
+                self._prefill_globals(layer) is not None
+                or self._input_scales(layer) is not None
+            ):
+                raise ValueError(
+                    f"PRQ {self.prefix}: W2-s prefill globals and static input "
+                    "scales are not supported on SM100 (CuTe DSL)"
+                )
+            self._load_cutedsl(layer)
+            return
         self.runtime = PrqMoERuntime(
             layer.w13_weight.data,
             layer.w13_weight_scale.data,
@@ -2282,10 +2530,41 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             compile=lambda: runtime.warmup(self.moe.experts_per_token),
         )
 
+    def _load_cutedsl(self, layer):
+        """SM100: the CuTe DSL kernels read the loaded seeds and scales as they
+        are (views, no copy)."""
+        config = get_current_vllm_config()
+        dp = self.moe.moe_parallel_config.dp_size
+        self.runtime = prq_cutedsl.PrqCuteDslMoE(
+            layer.w13_weight.data,
+            layer.w13_weight_scale.data,
+            layer.w2_weight.data,
+            layer.w2_weight_scale.data,
+            recipe=self.recipe,
+            split=prq_cutedsl.RowSplit(config, dp),
+            num_experts=self.moe.num_experts,
+            local_expert_offset=self.expert_offset,
+            top_k=self.moe.experts_per_token,
+        )
+        # FULL graphs hold decode batches of at most the decode capacity; with
+        # DP their MoE call holds the gathered rows of all DP ranks.
+        sizes = {
+            s * m
+            for s in self.graph_sizes
+            if s <= self.decode_capacity
+            for m in {1, dp}
+        }
+        if sizes:
+            self.runtime.warmup(sizes, self.moe.experts_per_token)
+        self.run = self.runtime
+        if dp > 1:
+            self.run = partial(prq_cutedsl.dp_gathered_moe, self.runtime)
+
     def apply(
         self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
     ):
-        return self.runtime(x, topk_weights, topk_ids)
+        run = self.run if self.cutedsl else self.runtime
+        return run(x, topk_weights, topk_ids)
 
 
 # The loader takes routed expert weights (FusedMoE weight_loader contract).

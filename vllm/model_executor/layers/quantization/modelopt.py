@@ -2719,7 +2719,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 raise ValueError(f"Mixed quant_algo within {prefix}: {sorted(algos)}")
 
         if quant_algo in PRQ_QUANT_ALGOS:
-            from .modelopt_prq import ModelOptPrqLinearMethod, ModelOptPrqMoEMethod
+            from .modelopt_prq import ModelOptPrqMoEMethod, prq_linear_method
 
             fields = (
                 "quant_algo",
@@ -2767,7 +2767,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     )
                 return ModelOptPrqMoEMethod(layer.moe_config, recipe, prefix=prefix)
             if isinstance(layer, LinearBase):
-                return ModelOptPrqLinearMethod(recipe, prefix=prefix)
+                return prq_linear_method(recipe, prefix)
             raise ValueError(
                 f"{quant_algo} requires a linear or routed experts: {prefix}"
             )

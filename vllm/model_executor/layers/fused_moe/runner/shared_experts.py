@@ -58,6 +58,19 @@ class SharedExperts(torch.nn.Module):
         self._output: list[torch.Tensor | None] = [None, None]
         self._layer = layer
         self._moe_config = moe_config
+        # A quant method may run the whole shared MLP as one call (PRQ on
+        # SM100: a 1-expert CuTe DSL MoE call, `shared_runtime`, set when
+        # the weights have loaded). It checks the MLP here.
+        self._fused_method = next(
+            (
+                m.quant_method
+                for m in layer.children()
+                if hasattr(getattr(m, "quant_method", None), "check_shared_mlp")
+            ),
+            None,
+        )
+        if self._fused_method is not None:
+            self._fused_method.check_shared_mlp(layer)
 
         self._mk_can_overlap_shared_experts = mk_can_overlap_shared_experts
 
@@ -142,6 +155,11 @@ class SharedExperts(torch.nn.Module):
         else:
             return SharedExpertsOrder.NO_OVERLAP
 
+    def _run_layer(self, shared_experts_input: torch.Tensor) -> torch.Tensor:
+        if self._fused_method is not None:
+            return self._fused_method.shared_runtime(shared_experts_input)
+        return self._layer(shared_experts_input)
+
     def maybe_forward_async(self, shared_experts_input: torch.Tensor) -> bool:
         """Enqueue shared experts on the aux stream without waiting for them.
 
@@ -159,7 +177,7 @@ class SharedExperts(torch.nn.Module):
         self._input_ready_event[idx].record(current_stream())
         with torch.cuda.stream(self._stream):
             self._input_ready_event[idx].wait(self._stream)
-            self._output[idx] = self._layer(shared_experts_input)
+            self._output[idx] = self._run_layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)
         return True
 
@@ -191,6 +209,6 @@ class SharedExperts(torch.nn.Module):
 
         assert self._output[self._output_idx] is None
 
-        self._output[self._output_idx] = self._layer(shared_experts_input)
+        self._output[self._output_idx] = self._run_layer(shared_experts_input)
 
         assert self._output[self._output_idx] is not None
