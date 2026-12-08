@@ -46,6 +46,7 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
             use_replayssm=use_replayssm,
         ),
         num_speculative_tokens=3,
+        num_spec_tokens_for_verification=3,
     )
 
     layer_config = MambaBase.get_kv_cache_config(layer, vllm_config)
