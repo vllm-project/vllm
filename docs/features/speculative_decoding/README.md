@@ -43,6 +43,18 @@ For reproducible measurements in your environment, use
 [`examples/features/speculative_decoding/spec_decode_offline.py`](../../../examples/features/speculative_decoding/spec_decode_offline.py)
 or the [benchmark CLI guide](../../benchmarking/cli.md).
 
+## Prefill-only instances
+
+For a hybrid Mamba model, add `"prefill_skip_draft_verification": true` to the
+prefill instance's `--speculative-config`. For example, keep
+`"method": "mtp", "num_speculative_tokens": 3` on both instances. The prefill
+instance maintains the drafter KV needed by decode, schedules a single
+remaining prompt token without draft padding, and reserves zero Mamba draft
+state blocks per request.
+
+The connector must support different numbers of Mamba state blocks on P and D.
+DFlash's `prefill_context_kv_only` can be enabled separately to save drafter memory.
+
 ## DSpine
 
 DSpine drafts tokens in parallel with adjacent causal injection and
