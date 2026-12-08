@@ -245,7 +245,8 @@ def test_a_captured_run_takes_its_own_table(monkeypatch, capturing):
     for _ in range(2):  # two graphs
         head.launch(None, None, prefix, blocks, delta)
         tabs.append(log[-1][1])
-    assert tabs[0] is not tabs[1] and head.table not in tabs
+    assert tabs[0] is not tabs[1]
+    assert all(t is not head.table for t in tabs)
     assert len(owner.tables.pending) == 2 and not tabs[0].any()
     capturing.on = False
     decode = object.__new__(SpecializedDecode)
