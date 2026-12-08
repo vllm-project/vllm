@@ -5294,6 +5294,7 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "tempfile",
+ "thiserror 2.0.18",
  "thiserror-ext",
  "tokio",
  "tokio-util",

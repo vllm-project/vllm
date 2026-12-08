@@ -921,7 +921,7 @@ class ModelConfig:
                 mm_processor_kwargs, mm_processor_device
             )
 
-            mm_config_kwargs = dict(
+            mm_config_kwargs: dict[str, Any] = dict(
                 language_model_only=language_model_only,
                 limit_per_prompt=limit_mm_per_prompt,
                 enable_mm_embeds=enable_mm_embeds,
@@ -957,7 +957,7 @@ class ModelConfig:
                 k: v for k, v in mm_config_kwargs.items() if v is not None
             }
 
-            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)  # type: ignore[arg-type]
+            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)
 
             pruning_spec = self.multimodal_config.get_video_pruning_spec()
             supported_pruning = self._model_info.supported_video_pruning_methods
