@@ -121,15 +121,7 @@ HfOverrides = dict[str, Any] | Callable[[PreTrainedConfig], PreTrainedConfig]
 ModelImpl = Literal["auto", "vllm", "transformers", "terratorch"]
 LayerBlockType = Literal["attention", "linear_attention", "mamba"]
 
-_ATTENTION_LAYER_TYPES = frozenset(
-    {
-        "full_attention",
-        "indexed_attention",
-        # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
-        "deepseek_sparse_attention",
-        "qwen_sparse_attention",
-    }
-)
+_ATTENTION_LAYER_TYPES = frozenset({"full_attention", "indexed_attention"})
 """`layer_types` spellings that consume a full attention KV cache. Sparse
 attention still caches every token, so it counts as attention here."""
 
@@ -1730,7 +1722,25 @@ class ModelConfig:
                 dcp_over_tp = (
                     decode_context_parallel_size // prefill_context_parallel_size
                 )
-                if tensor_parallel_size <= total_num_kv_heads:
+                replicas_per_head = tensor_parallel_size // total_num_kv_heads
+                spans_kv_heads = (
+                    replicas_per_head >= 1
+                    and dcp_over_tp > replicas_per_head
+                    and self._model_info.supports_multi_kv_head_dcp
+                )
+                if spans_kv_heads:
+                    if (
+                        tensor_parallel_size % total_num_kv_heads
+                        or dcp_over_tp % replicas_per_head
+                    ):
+                        raise ValueError(
+                            "DCP groups spanning KV heads require equal TP replication "
+                            "per KV head, with dcp_size // pcp_size a multiple of "
+                            f"the replicas per KV head ({replicas_per_head})."
+                        )
+                    # Each KV head partitions its queries among its own replicas.
+                    dcp_over_tp = replicas_per_head
+                elif tensor_parallel_size <= total_num_kv_heads:
                     raise ValueError(
                         "Decode context parallelism for GQA/MQA requires "
                         f"`--tensor-parallel-size` ({tensor_parallel_size}) to be "
@@ -1744,10 +1754,8 @@ class ModelConfig:
                         "`--decode-context-parallel-size`."
                     )
 
-                max_dcp_size = (
-                    tensor_parallel_size // total_num_kv_heads
-                ) * prefill_context_parallel_size
-                if decode_context_parallel_size > max_dcp_size:
+                max_dcp_size = replicas_per_head * prefill_context_parallel_size
+                if dcp_over_tp > replicas_per_head:
                     raise ValueError(
                         "`--decode-context-parallel-size` "
                         f"({decode_context_parallel_size}) exceeds the maximum "
