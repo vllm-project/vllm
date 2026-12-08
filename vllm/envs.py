@@ -284,6 +284,7 @@ if TYPE_CHECKING:
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
+    VLLM_DETECT_LOGIT_OUTLIER_MAX_ABS: float = 0.0
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: Literal[
         "FP", "INT8", "INT6", "INT4", "INT3", "NONE"
@@ -2102,6 +2103,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # also enables the NaN computation required to detect them.
     "VLLM_RAISE_ON_LOGIT_NANS": lambda: bool(
         int(os.getenv("VLLM_RAISE_ON_LOGIT_NANS", "0"))
+    ),
+    # If > 0, run an asynchronous zero-D2H on-device check on raw target logits
+    # (before masked_token_ids / grammar -inf masking) for NaN, Inf, or
+    # |value| >= threshold (e.g. 1e11, or inf for NaN/Inf-only) and raise on
+    # detection. Intended for pre-deployment quantization/kernel validation
+    # without disrupting CUDA graphs or adding D2H copies under UVA.
+    "VLLM_DETECT_LOGIT_OUTLIER_MAX_ABS": lambda: float(
+        os.getenv("VLLM_DETECT_LOGIT_OUTLIER_MAX_ABS", "0")
     ),
     # Override NVIDIA Confidential Computing detection. Unset (default)
     # auto-detects via NVML; "1" forces it on, "0" forces it off. Gates the

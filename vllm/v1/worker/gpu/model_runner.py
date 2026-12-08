@@ -156,6 +156,10 @@ from vllm.v1.worker.gpu.lora_utils import (
     get_lora_capture_cases,
     get_num_active_loras_for_dispatch,
 )
+from vllm.v1.worker.gpu.metrics.outlier import (
+    OutlierDetector,
+    maybe_create_outlier_detector,
+)
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
@@ -363,6 +367,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Samplers and decode_query_len created in load_model() after
         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
         self.sampler: Sampler | None = None
+        self.outlier_detector: OutlierDetector | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
@@ -511,6 +516,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.req_states, self.is_pooling_model, config_processors
         )
         if self.is_last_pp_rank and not self.is_pooling_model:
+            self.outlier_detector = maybe_create_outlier_detector(self.device)
             # Speculative verification uses native top-k/top-p masking even
             # when target-only sampling can use FlashInfer's fused sampler.
             if current_platform.is_rocm() or (
@@ -1764,6 +1770,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
+        # Check raw logits before framework-applied -inf masks (masked_token_ids
+        # and structured-output grammar bitmasks).
+        if self.outlier_detector is not None and logits.shape[0] > 0:
+            self.outlier_detector.check(logits)
+
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
@@ -2391,6 +2402,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            outlier_detector=self.outlier_detector,
+            outlier_vocab_size=self.vocab_size,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
