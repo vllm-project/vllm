@@ -50,8 +50,8 @@ def _worker(local_rank, world_size, port):
         fused_allreduce_gemma_rms_norm,
     )
     from vllm.model_executor.layers.linear import (
+        FP16_PARTIAL_SUM_SCALE,
         ReplicatedLinear,
-        fp16_partial_sum_unscale,
         unscale_fp16_partial_sums,
     )
     from vllm.model_executor.layers.quantization.modelopt import (
@@ -67,6 +67,7 @@ def _worker(local_rank, world_size, port):
         kNvfp4Dynamic,
     )
     from vllm.models.qwen3_5.nvidia.model import Qwen3_5RMSNorm
+    from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import gemma_add_rms_norm
 
     device = torch.device(f"cuda:{local_rank}")
     torch.accelerator.set_device_index(device)
@@ -193,7 +194,8 @@ def _worker(local_rank, world_size, port):
 
     def run_fp16_partial_sums(key, num_tokens):
         """FP16 partial sums (never fused) match all-reduce, unscale to BF16,
-        then the no-all-reduce path, bit for bit on any GPU."""
+        then the no-all-reduce path (the Triton norm when unquantized), bit
+        for bit on any GPU."""
         linear = None if key is None else linears[key]
         set_random_seed(42)
         norm = Qwen3_5RMSNorm(HIDDEN_SIZE, eps=1e-6, reduce_inputs=True).cuda()
@@ -204,19 +206,23 @@ def _worker(local_rank, world_size, port):
         residual = torch.randn(num_tokens, HIDDEN_SIZE, dtype=dtype, device=device)
         torch.manual_seed(42 + 1000 + local_rank)
         x = torch.randn(num_tokens, HIDDEN_SIZE, device=device)
-        x16 = (x / fp16_partial_sum_unscale()).half()
-        # The all-reduced 24000 * 2^k only fits in BF16.
+        x16 = (x * FP16_PARTIAL_SUM_SCALE).half()
+        # The all-reduced 24000, unscaled, only fits in BF16.
         x16[::2, 3] = 12000.0
 
-        reduced = tensor_model_parallel_all_reduce(x16.clone())
-        norm.reduce_inputs = False
-        ref_qa, ref_y, ref_res = norm.forward_fused(
-            unscale_fp16_partial_sums(reduced, dtype),
-            residual.clone(),
-            linear,
-            write_y=True,
+        reduced = unscale_fp16_partial_sums(
+            tensor_model_parallel_all_reduce(x16.clone()), dtype
         )
-        norm.reduce_inputs = True
+        if linear is None:
+            # Unquantized: the Triton norm, as the FP16 path uses.
+            ref_qa, ref_res = None, residual.clone()
+            ref_y = gemma_add_rms_norm(reduced, ref_res, norm.weight, 1e-6)
+        else:
+            norm.reduce_inputs = False
+            ref_qa, ref_y, ref_res = norm.forward_fused(
+                reduced, residual.clone(), linear, write_y=True
+            )
+            norm.reduce_inputs = True
         qa, y, res = norm.forward_fused(
             x16.clone(), residual.clone(), linear, write_y=True
         )
@@ -252,11 +258,9 @@ def _worker(local_rank, world_size, port):
     cleanup_dist_env_and_memory()
 
 
-def test_forward_fused(monkeypatch: pytest.MonkeyPatch):
+def test_forward_fused():
     if current_platform.device_count() < WORLD_SIZE:
         pytest.skip(f"Need >= {WORLD_SIZE} GPUs")
-    # Inherited by the spawned ranks; BF16 inputs are unaffected.
-    monkeypatch.setenv("VLLM_TP_FP16_PARTIAL_SUMS", "1")
     spawn(
         _worker,
         args=(WORLD_SIZE, str(get_open_port())),

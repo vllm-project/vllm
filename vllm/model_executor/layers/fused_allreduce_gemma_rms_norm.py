@@ -71,14 +71,6 @@ def _max_token_num(tp_size: int, hidden_size: int, dtype: torch.dtype) -> int | 
     return int(max_size_mb * MiB) // (hidden_size * element_size)
 
 
-def has_fused_allreduce_norm_budget(tp_size: int) -> bool:
-    """Whether FlashInfer fused all-reduce + RMSNorm has a workspace budget
-    for `tp_size` on this GPU (it may still fall back at runtime)."""
-    from vllm.config.compilation import PassConfig
-
-    return bool(PassConfig.default_fi_allreduce_fusion_max_size_mb().get(tp_size))
-
-
 def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool, int]:
     """Whether the flashinfer fused path applies; returns (ok, max_token_num)."""
     if envs.VLLM_BATCH_INVARIANT:
@@ -169,13 +161,9 @@ def fused_allreduce_gemma_rms_norm(
         # No all-reduce needed; identical to the unfused path.
         return norm(hidden_states, residual)
 
-    if is_fp16_partial_sum(hidden_states, residual):
-        # FP16 partial sums are never fused: all-reduce, unscale, norm.
-        reduced = tensor_model_parallel_all_reduce(hidden_states)
-        return norm(unscale_fp16_partial_sums(reduced, residual.dtype), residual)
-
+    fp16 = is_fp16_partial_sum(hidden_states, residual)
     ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
-    if ok:
+    if ok and not fp16:
         norm_out = torch.empty_like(hidden_states)
         # With norm_out provided, the kernel writes the new residual
         # (all_reduce(hidden_states) + residual) into the hidden_states buffer
@@ -211,6 +199,8 @@ def fused_allreduce_gemma_rms_norm(
 
     # Fallback: explicit all-reduce + GemmaRMSNorm (matches the unfused model).
     reduced = tensor_model_parallel_all_reduce(hidden_states)
+    if fp16:
+        reduced = unscale_fp16_partial_sums(reduced, residual.dtype)
     return norm(reduced, residual)
 
 
