@@ -470,7 +470,9 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     stats = manager.get_stats()
     assert stats is not None
     values = stats.data["data"]
-    assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME][()] == [20, 70, 50, 30]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME] == {
+        ("eviction",): [20, 70, 50, 30]
+    }
     assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT][()] == [60]
     assert values[CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND][()] == [10]
     assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
