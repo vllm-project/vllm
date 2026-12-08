@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
-import ssl
 import tempfile
 from pathlib import Path
-from ssl import SSLContext
+from ssl import PROTOCOL_TLS_CLIENT, SSLContext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,7 +15,7 @@ from vllm.entrypoints.launchers.utils.ssl import SSLCertRefresher
 
 class MockSSLContext(SSLContext):
     def __new__(cls):
-        return super().__new__(cls, ssl.PROTOCOL_TLS_CLIENT)
+        return super().__new__(cls, PROTOCOL_TLS_CLIENT)
 
     def __init__(self):
         self.load_cert_chain_count = 0

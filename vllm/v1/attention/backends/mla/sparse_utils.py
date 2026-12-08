@@ -192,11 +192,8 @@ class ConvertReqIndexToGlobalIndexKernel(
         # Guard block_table access
         valid_block = (block_id < max_num_blocks_per_req) & (block_id >= 0)
         bt_ptr = block_table_ptr + req * bt_stride0 + block_id * bt_stride1
-        # `~` on Triton bools is bitwise-not; `not` does not apply here.
-        not_prefill = ~is_prefill  # ty: ignore[deprecated]
-        not_remote = ~is_remote
-        is_invalid_tok |= ~valid_block | (is_remote & not_prefill)
-        base = tl.load(bt_ptr, mask=valid_block & not_prefill & not_remote, other=0)
+        is_invalid_tok |= ~valid_block | (is_remote & ~is_prefill)  # ty: ignore[deprecated]
+        base = tl.load(bt_ptr, mask=valid_block & ~is_prefill & ~is_remote, other=0)  # ty: ignore[deprecated]
         out_val = base * BLOCK_STRIDE_ROWS + inblock_off
 
         # Override with prefill output if prefill is enabled

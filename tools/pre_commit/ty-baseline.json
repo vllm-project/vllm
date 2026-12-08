@@ -143,6 +143,14 @@
         "lineCount": 1
       }
     ],
+    "tests/conftest.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 25,
+        "endColumn": 45,
+        "lineCount": 1
+      }
+    ],
     "tests/distributed/aux_output_connector/test_object_store.py": [
       {
         "rule": "missing-attribute",
@@ -1909,6 +1917,14 @@
         "lineCount": 1
       }
     ],
+    "tests/tools/test_amd_ci_fast_exit.py": [
+      {
+        "rule": "deprecated",
+        "startColumn": 10,
+        "endColumn": 21,
+        "lineCount": 1
+      }
+    ],
     "tests/tools/test_dependency_pins.py": [
       {
         "rule": "missing-attribute",
@@ -2139,6 +2155,14 @@
         "lineCount": 1
       }
     ],
+    "tests/v1/ec_connector/unit/test_mooncake_reset_local_cache.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 20,
+        "endColumn": 46,
+        "lineCount": 1
+      }
+    ],
     "tests/v1/ec_connector/unit/tiering/test_executor.py": [
       {
         "rule": "incompatible-method-override",
@@ -2220,6 +2244,26 @@
         "rule": "not-callable",
         "startColumn": 8,
         "endColumn": 18,
+        "lineCount": 1
+      }
+    ],
+    "tests/v1/executor/test_cuda_checkpoint_executor.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 30,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 19,
+        "endColumn": 45,
         "lineCount": 1
       }
     ],
@@ -3778,6 +3822,40 @@
         "rule": "missing-union-attribute",
         "startColumn": 14,
         "endColumn": 61,
+        "lineCount": 1
+      }
+    ],
+    "vllm/distributed/engram_pool/memory.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 22,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 61,
+        "endColumn": 75,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 28,
+        "endColumn": 46,
+        "lineCount": 1
+      }
+    ],
+    "vllm/distributed/engram_pool/proxy.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 46,
+        "endColumn": 66,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 32,
         "lineCount": 1
       }
     ],
@@ -6965,6 +7043,12 @@
     ],
     "vllm/model_executor/models/adapters.py": [
       {
+        "rule": "shadowed-type-variable",
+        "startColumn": 10,
+        "endColumn": 56,
+        "lineCount": 1
+      },
+      {
         "rule": "unsupported-base",
         "startColumn": 26,
         "endColumn": 34,
@@ -6974,6 +7058,12 @@
         "rule": "invalid-explicit-return",
         "startColumn": 11,
         "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "shadowed-type-variable",
+        "startColumn": 10,
+        "endColumn": 59,
         "lineCount": 1
       },
       {
@@ -6987,6 +7077,12 @@
         "startColumn": 11,
         "endColumn": 28,
         "lineCount": 1
+      },
+      {
+        "rule": "shadowed-type-variable",
+        "startColumn": 10,
+        "endColumn": 5,
+        "lineCount": 4
       },
       {
         "rule": "unsupported-base",
@@ -7242,6 +7338,12 @@
       }
     ],
     "vllm/model_executor/models/expert_substitution.py": [
+      {
+        "rule": "shadowed-type-variable",
+        "startColumn": 10,
+        "endColumn": 44,
+        "lineCount": 1
+      },
       {
         "rule": "unsupported-base",
         "startColumn": 34,
@@ -11865,6 +11967,20 @@
         "lineCount": 1
       }
     ],
+    "vllm/models/qwen4_exp/nvidia/ngram_embedding.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 53,
+        "endColumn": 75,
+        "lineCount": 1
+      }
+    ],
     "vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_up_gate_mix_small_m.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
@@ -11884,6 +12000,20 @@
         "rule": "incompatible-attribute-override",
         "startColumn": 8,
         "endColumn": 17,
+        "lineCount": 1
+      }
+    ],
+    "vllm/models/qwen4_exp/xpu/ngram_embedding.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 12,
+        "endColumn": 28,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 53,
+        "endColumn": 75,
         "lineCount": 1
       }
     ],
@@ -12355,6 +12485,30 @@
     ],
     "vllm/multimodal/parse.py": [
       {
+        "rule": "type-assertion-failure",
+        "startColumn": 8,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "type-assertion-failure",
+        "startColumn": 8,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "type-assertion-failure",
+        "startColumn": 8,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
+        "rule": "type-assertion-failure",
+        "startColumn": 8,
+        "endColumn": 27,
+        "lineCount": 1
+      },
+      {
         "rule": "missing-union-attribute",
         "startColumn": 24,
         "endColumn": 33,
@@ -12528,6 +12682,20 @@
         "rule": "invalid-argument-type",
         "startColumn": 16,
         "endColumn": 61,
+        "lineCount": 1
+      }
+    ],
+    "vllm/preload/ipc_backends/memfd_storage.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 34,
+        "endColumn": 49,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 71,
+        "endColumn": 85,
         "lineCount": 1
       }
     ],
@@ -12728,6 +12896,14 @@
         "rule": "invalid-typed-dict-key",
         "startColumn": 19,
         "endColumn": 34,
+        "lineCount": 1
+      }
+    ],
+    "vllm/snapshot/runtime.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 17,
+        "endColumn": 26,
         "lineCount": 1
       }
     ],
@@ -14641,6 +14817,38 @@
         "lineCount": 1
       }
     ],
+    "vllm/v1/executor/cuda_checkpoint_executor.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 15,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 15,
+        "endColumn": 37,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 15,
+        "endColumn": 42,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 19,
+        "endColumn": 46,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 15,
+        "endColumn": 37,
+        "lineCount": 1
+      }
+    ],
     "vllm/v1/executor/multiproc_executor.py": [
       {
         "rule": "invalid-explicit-return",
@@ -14865,6 +15073,12 @@
     ],
     "vllm/v1/kv_offload/cpu/shared_offload_region.py": [
       {
+        "rule": "missing-attribute",
+        "startColumn": 30,
+        "endColumn": 45,
+        "lineCount": 1
+      },
+      {
         "rule": "missing-union-attribute",
         "startColumn": 15,
         "endColumn": 34,
@@ -14982,6 +15196,20 @@
         "rule": "invalid-argument-type",
         "startColumn": 11,
         "endColumn": 36,
+        "lineCount": 1
+      }
+    ],
+    "vllm/v1/simple_kv_offload/host_buffer.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 16,
+        "endColumn": 34,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 24,
+        "endColumn": 42,
         "lineCount": 1
       }
     ],

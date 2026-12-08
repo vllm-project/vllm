@@ -384,7 +384,6 @@ def _deep_ep_v2_moe(
     )
 
     with set_current_vllm_config(vllm_cfg):
-        # Close the fd returned by mkstemp; FileStore opens the path itself.
         fd, temp_file = tempfile.mkstemp()
         os.close(fd)
         init_distributed_environment(

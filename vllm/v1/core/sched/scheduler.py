@@ -2966,7 +2966,7 @@ class Scheduler(SchedulerInterface):
             connector_events = list(self.connector.take_events())
             if connector_events:
                 if events is None:
-                    events = list(connector_events)
+                    events = connector_events
                 else:
                     events.extend(connector_events)
 
