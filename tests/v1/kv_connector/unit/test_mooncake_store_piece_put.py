@@ -215,9 +215,7 @@ def _bare_worker(tp_rank, tp_size, dcp_size, factors, *, enable_piece_put=True):
 
 
 def _build_databases(worker):
-    metadata = KeyMetadata(
-        "test-model", worker.tp_rank, 0, worker.dcp_rank, worker.pp_rank
-    )
+    metadata = KeyMetadata("test-model", worker.tp_rank, 0, worker.dcp_rank, (0, 2))
     return worker._build_token_databases(metadata, None)
 
 

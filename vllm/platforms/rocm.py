@@ -388,12 +388,21 @@ def get_cdna_version() -> int:
     return 0
 
 
-def get_rdna_version() -> int:
+def get_rdna_version() -> float:
+    """RDNA generation of the current GPU: 3.5 (gfx1151), 3.0 (other gfx11),
+    4.0 (gfx12) or 0.0 when the GPU is not RDNA.
+
+    Compare against ranges, e.g. `3 <= get_rdna_version() < 4` for RDNA3 and
+    RDNA3.5, not `== 3`; and do not format the value into a name, since
+    `f"rdna{4.0}"` is `"rdna4.0"`.
+    """
     if on_rdna4():
-        return 4
+        return 4.0
+    if on_gfx1151():
+        return 3.5
     if on_gfx11():
-        return 3
-    return 0
+        return 3.0
+    return 0.0
 
 
 def _maybe_default_dsv4_mxfp4_indexer(vllm_config: "VllmConfig") -> None:
@@ -655,6 +664,7 @@ class RocmPlatform(Platform):
         "fp8",
         "deepseek_v4_fp8",
         "compressed-tensors",
+        "experts_int8",
         "fbgemm_fp8",
         "inc",
         "quark",
@@ -671,8 +681,10 @@ class RocmPlatform(Platform):
         "fp8_per_channel",
         "mxfp4_hadamard32",
         "lut_b_moe",
+        "nvfp4_per_token",
         "online",
         "gpt_oss_mxfp4",
+        "inkling2",
     ]
 
     @classmethod
@@ -689,6 +701,10 @@ class RocmPlatform(Platform):
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
         pass
+
+    @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        return "vllm.v1.hisparse.backend.ROCmHiSparseBackend"
 
     @classmethod
     def is_pin_memory_available(cls) -> bool:
