@@ -18,8 +18,6 @@ each is bit-identical to the plain path it replaces:
   argument list FlashInfer's Python wrapper builds for SDSA's calls, built
   once per layer call instead of once per launch (checked against the wrapper
   on the first launch of the process; any mismatch falls back to the wrapper).
-  The row blocks of a partitioned call run as one launch where FlashInfer
-  offers trtllm_fmha_set_config_batch.
 * GDP prefill gates (decay -> g, b -> beta) in one Triton kernel that replays
   PyTorch's eager per-op rounding (`gdp_gates`); the key and query rows
   L2-normalised in one `l2norm_fwd` launch over one buffer; the state
@@ -51,40 +49,6 @@ logger = init_logger(__name__)
 _FMHA_CHECK: dict[str, Any] = {"state": None}  # None: unchecked, True/False
 # device -> (SM count, PDL support, the trtllm-gen decode entry point)
 _DEVICE_INFO: dict[Any, tuple] = {}
-
-# The row blocks of a partitioned SDSA FMHA call run as ONE launch whose kernel
-# and CTA grid are those of a single block (FlashInfer's
-# trtllm_fmha_set_config_batch), so every row gets the same kernel, KV split and
-# reduction as before: bit-identical, fewer launches. Without that FlashInfer
-# entry point (fmha_config_setter() is None) the blocks keep their own launches.
-_CFG_SETTER: dict[str, Any] = {}
-
-
-def fmha_config_setter() -> Callable[[int], None] | None:
-    """FlashInfer's per-thread "configure as N requests" setter, or None."""
-    if "fn" not in _CFG_SETTER:
-        import flashinfer.decode as fdec
-
-        fn = getattr(
-            fdec.get_trtllm_gen_fmha_module(), "trtllm_fmha_set_config_batch", None
-        )
-        if fn is None:
-            logger.info(
-                "SDSA decode: this FlashInfer has no trtllm_fmha_set_config_batch; "
-                "the FMHA row blocks keep their own launches"
-            )
-        else:
-            logger.info("one-launch FMHA: SDSA FMHA row blocks as one launch")
-        _CFG_SETTER["fn"] = fn
-    return _CFG_SETTER["fn"]
-
-
-def one_launch_split(n: int, step: int) -> int:
-    """Rows covered by the one-launch part (whole blocks of `step`), 0 if the
-    feature is off or there is at most one block."""
-    if step <= 0 or n <= step or fmha_config_setter() is None:
-        return 0
-    return n - n % step
 
 
 def _same_arg(a: Any, b: Any) -> bool:
@@ -152,33 +116,6 @@ class SparseDecodeLauncher:
         """Launch rows [i, i + step) for i = 0, step, ...: the views of
         query[i:i + step] etc., made by one split per tensor."""
         state = _FMHA_CHECK["state"]
-        full = one_launch_split(query.size(0), step)
-        if full and state is not None:
-            # Whole blocks: one launch configured as one block; then the
-            # remainder (if any) exactly as the loop launches it.
-            setter = fmha_config_setter()
-            assert setter is not None  # one_launch_split is 0 without it
-            setter(step)
-            try:
-                if state:
-                    a = self._template.copy()
-                    a[0], a[2], a[7], a[8], a[16] = (
-                        out[:full],
-                        query[:full],
-                        tables[:full],
-                        lengths[:full],
-                        full,
-                    )
-                    self.run_func(*a)
-                else:
-                    self(query[:full], out[:full], tables[:full], lengths[:full])
-            finally:
-                setter(0)
-            if full < query.size(0):
-                self.launch_all(
-                    query[full:], out[full:], tables[full:], lengths[full:], step
-                )
-            return
         parts = zip(
             query.split(step), out.split(step), tables.split(step), lengths.split(step)
         )
