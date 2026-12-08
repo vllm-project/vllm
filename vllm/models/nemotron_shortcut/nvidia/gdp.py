@@ -506,7 +506,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
         self.vllm_config = vllm_config
-        gdp_series.set_chain_min()
         # The MTP verify's kernel: the CUDA recurrence where it serves this
         # layer, else FlashInfer's. The verify stores a state per window token.
         self._recurrence = self.num_spec > 0 and gdp_recur.supported(

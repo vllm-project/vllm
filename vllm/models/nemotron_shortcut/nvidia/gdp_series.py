@@ -29,32 +29,6 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
-# FROST's chain threshold for this process, in tokens per row.
-CHAIN_MIN_MEAN_TOKENS = 1024
-
-
-@functools.cache
-def set_chain_min() -> None:
-    """Lower FROST's chain threshold (`piece_chain.CHAIN_MIN_MEAN_TOKENS`,
-    2,048 tokens per row in cudnn-frontend 1.33) for this process. GDP plans
-    its calls on a 3x sub-token timeline, so rows of 1-2K tokens would run
-    split-K plans at about twice the GPU time of the chain, and checkpoint
-    splits would stay two calls. The same kernels and precision recipe;
-    another plan, so another accumulation order. Called before any FROST plan
-    is built."""
-    try:
-        from cudnn.linear_attention.frost.common import piece_chain
-    except ImportError:
-        return
-    old = piece_chain.CHAIN_MIN_MEAN_TOKENS
-    piece_chain.CHAIN_MIN_MEAN_TOKENS = CHAIN_MIN_MEAN_TOKENS
-    logger.info(
-        "GDP prefill: FROST chain threshold %d -> %d tokens per row",
-        old,
-        CHAIN_MIN_MEAN_TOKENS,
-    )
-
-
 CADENCE_TOKENS = 64
 # FROST's kernel chunk (b_t) on the sub-token timeline; checkpoint_every_n_tokens
 # must be a multiple of it (cudnn-frontend 1.33, gated_delta_product).
