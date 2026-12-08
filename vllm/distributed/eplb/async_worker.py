@@ -4,7 +4,6 @@
 
 import threading
 import time
-from queue import Empty
 from typing import TYPE_CHECKING
 
 import torch
@@ -95,16 +94,15 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while not state.async_worker_stop.is_set():
-        try:
-            rearrangement = state.rearrange_queue.get(timeout=0.1)
-        except Empty:
+        if not state.rearrange_event.wait_for_record(timeout=0.1):
             continue
-        reset_epoch = rearrangement.reset_epoch
+        # Preserve the signal's epoch even if waiting on the device fails.
+        reset_epoch = state.rearrange_epoch
+        eplb_cpu_group = state.rearrange_cpu_group
         try:
-            rearrangement.device_event.wait(stream)
+            state.rearrange_event.wait_on_device(stream)
             if state.async_worker_stop.is_set():
                 return
-            eplb_cpu_group = rearrangement.cpu_group
             if eplb_cpu_group is None:
                 eplb_cpu_group = get_eplb_group().cpu_group
             _transfer_cycle(state, stream, is_profile, reset_epoch, eplb_cpu_group)

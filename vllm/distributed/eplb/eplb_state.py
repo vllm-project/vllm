@@ -30,7 +30,6 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
-from queue import SimpleQueue
 
 import torch
 from torch.distributed import ProcessGroup, all_reduce
@@ -54,6 +53,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
+from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
@@ -354,13 +354,6 @@ class EplbModelState:
         result.consumed_event.record()
 
 
-@dataclass(frozen=True, slots=True)
-class _AsyncRearrangement:
-    reset_epoch: int
-    cpu_group: ProcessGroup | None
-    device_event: torch.Event
-
-
 class EplbState:
     """EplbState of each expert parallel model. Key is the model config hash."""
 
@@ -421,7 +414,9 @@ class EplbState:
         """
         The flag indicates whether the EPLB is running in async mode.
         """
-        self.rearrange_queue = SimpleQueue[_AsyncRearrangement]()
+        self.rearrange_event = CpuGpuEvent()
+        self.rearrange_epoch = 0
+        self.rearrange_cpu_group: ProcessGroup | None = None
         self.ft_reset_epoch: int = 0
         """
         Incremented by FT recovery (reset_eplb_async_state). The async worker
@@ -1169,20 +1164,13 @@ class EplbState:
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
         if self.is_async and (not is_profile):
-            # Preserve the rearrangement epoch through a retry, including
-            # when the worker is still waiting on an earlier device event.
-            group = (
-                get_eplb_group().cpu_group
-                if self.parallel_config.enable_fault_tolerance
-                else None
-            )
-            event = torch.Event()
-            event.record()
-            self.rearrange_queue.put(
-                _AsyncRearrangement(
-                    reset_epoch=self.ft_reset_epoch, cpu_group=group, device_event=event
-                )
-            )
+            # Preserve the rearrangement epoch and group until the worker has
+            # read them. A second record must leave the pending signal intact.
+            self.rearrange_event.ensure_unrecorded()
+            self.rearrange_epoch = self.ft_reset_epoch
+            if self.parallel_config.enable_fault_tolerance:
+                self.rearrange_cpu_group = get_eplb_group().cpu_group
+            self.rearrange_event.record()
         return None
 
     def start_async_loop(

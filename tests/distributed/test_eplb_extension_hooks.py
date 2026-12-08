@@ -737,15 +737,12 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
         reset_eplb_async_state(state)
         if wait_fails:
             release.set()
-            _wait_for(lambda: "continuing under fault tolerance" in caplog.text)
-        state.step()
-        if not wait_fails:
+            expected_log = "continuing under fault tolerance"
+        else:
             worker.start()
-        _wait_for(lambda: model.pending_result is not None)
-        state.step()
-        torch.testing.assert_close(
-            model.physical_to_logical_map, torch.tensor([[3, 2, 1, 0]])
-        )
+            expected_log = "coordinated stop"
+        _wait_for(lambda: expected_log in caplog.text)
+        _complete_rearrangement(state, model)
         assert len(plans) == 1
     finally:
         release.set()

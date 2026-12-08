@@ -50,6 +50,10 @@ class CpuGpuEvent:
         self._event = torch.Event()
         self._recorded = threading.Event()
 
+    def wait_for_record(self, timeout: float | None = None) -> bool:
+        """Wait for the producer to publish the event on the CPU."""
+        return self._recorded.wait(timeout)
+
     def wait(
         self, stream: torch.Stream | None = None, timeout: float | None = None
     ) -> bool:
@@ -60,26 +64,34 @@ class CpuGpuEvent:
 
         Returns False if the CPU wait times out before record().
         """
-        if not self._recorded.wait(timeout):
+        if not self.wait_for_record(timeout):
             return False
+        self.wait_on_device(stream)
+        return True
+
+    def wait_on_device(self, stream: torch.Stream | None = None) -> None:
+        """Consume the device event after wait_for_record() succeeds."""
         try:
             self._event.wait(stream)
         finally:
             # Clear even if the CUDA wait raises, so a faulted cycle does
             # not leave the event armed for the next iteration.
             self._recorded.clear()
-        return True
+
+    def ensure_unrecorded(self) -> None:
+        """Check that the producer can publish a new signal."""
+        if self._recorded.is_set():
+            raise RuntimeError(
+                "CpuGpuEvent.record() called before the previous event was "
+                "consumed by wait()"
+            )
 
     def record(self, stream: torch.Stream | None = None):
         """Unblocks the waiting thread after calling event.record().
 
         Should only be called by the main thread.
         """
-        if self._recorded.is_set():
-            raise RuntimeError(
-                "CpuGpuEvent.record() called before the previous event was "
-                "consumed by wait()"
-            )
+        self.ensure_unrecorded()
         self._event = torch.Event()
         self._event.record(stream)
         self._recorded.set()
