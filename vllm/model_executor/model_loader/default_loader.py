@@ -473,6 +473,9 @@ class DefaultModelLoader(BaseModelLoader):
         """
         from vllm.config import get_current_vllm_config
 
+        self.local_expert_ids = None
+        self.ep_filter_enabled = False
+
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
 
@@ -483,7 +486,19 @@ class DefaultModelLoader(BaseModelLoader):
         ):
             return
 
-        num_experts = model_config.get_num_experts()
+        from vllm.model_executor.models.interfaces import (
+            get_mixture_of_experts_model,
+        )
+
+        # Draft MoE models that share the target checkpoint's config (e.g.,
+        # DSpark) can have fewer logical experts than model_config reports.
+        moe_model = get_mixture_of_experts_model(model)
+        model_num_experts = getattr(moe_model, "num_logical_experts", None)
+        num_experts = (
+            model_num_experts
+            if isinstance(model_num_experts, int) and model_num_experts > 0
+            else model_config.get_num_experts()
+        )
         if num_experts <= 0:
             return
 
@@ -518,11 +533,6 @@ class DefaultModelLoader(BaseModelLoader):
             num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
             # The set comes from the config; skipping is only safe when the
             # model allocated exactly that layout.
-            from vllm.model_executor.models.interfaces import (
-                get_mixture_of_experts_model,
-            )
-
-            moe_model = get_mixture_of_experts_model(model)
             layout = (
                 getattr(moe_model, "num_logical_experts", None),
                 getattr(moe_model, "num_physical_experts", None),
