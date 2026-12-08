@@ -311,6 +311,12 @@ class _NIXLTrainerServer(_TrainerServer):
             if self._agent is not None:
                 self._agent.set_in_sync(False)
 
+    def set_gather_error(self, message: str, sync_idx: int | None = None) -> None:
+        # a failed sync gets no end_sync; poll at the idle pace again
+        if self._agent is not None and (sync_idx is None or sync_idx >= self._sync_idx):
+            self._agent.set_in_sync(False)
+        super().set_gather_error(message, sync_idx)
+
     def shutdown(self) -> None:
         self._pulls.shutdown(wait=False, cancel_futures=True)
         if self._agent is not None:

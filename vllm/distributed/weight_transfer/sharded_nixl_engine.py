@@ -442,8 +442,11 @@ class NIXLConsumerAPI(ConsumerAPI):
         with self._landed:
             for pull in handles:
                 self._pulls.pop((pull.peer, pull.seq, pull.sync_idx), None)
-            if not self._pulls:
-                agent.set_in_sync(False)
+
+    def end_sync(self) -> None:
+        """Poll at the idle pace again; called when a sync ends, failed or not."""
+        if self._agent is not None:
+            self._agent.set_in_sync(False)
 
 
 class ShardedNIXLWeightTransferEngine(
@@ -468,4 +471,11 @@ class ShardedNIXLWeightTransferEngine(
         device: torch.device,
         model: torch.nn.Module,
     ) -> None:
-        super().__init__(config, vllm_config, device, model, api=NIXLConsumerAPI())
+        self._nixl = NIXLConsumerAPI()
+        super().__init__(config, vllm_config, device, model, api=self._nixl)
+
+    def receive_weights(self, update_info: Any) -> None:
+        try:
+            super().receive_weights(update_info)
+        finally:
+            self._nixl.end_sync()

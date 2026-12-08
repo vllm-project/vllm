@@ -431,6 +431,8 @@ def test_a_failed_sync_stops_every_trainer_server_at_once(startup):
             api.wait([pull])
         with pytest.raises(RuntimeError, match="boom"):
             first.wait_freed()
+        # the failed sync gets no end_sync, yet both poll at the idle pace
+        assert not first._agent._in_sync and not second._agent._in_sync
     finally:
         second.shutdown()
 
