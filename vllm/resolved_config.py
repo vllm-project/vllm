@@ -14,7 +14,6 @@ import regex as re
 import torch.nn as nn
 
 from vllm.entrypoints.common.startup import _SENSITIVE_ARG_FIELDS
-from vllm.logger import init_logger
 from vllm.model_inspection import LayerBackend, collect_layer_backends
 from vllm.utils.func_utils import safely
 
@@ -22,7 +21,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.worker.worker_base import WorkerBase
 
-logger = init_logger(__name__)
 
 ModelBackends = list[dict[str, Any]]
 # Keyed by "target" and "draft".
