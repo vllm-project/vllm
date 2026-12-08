@@ -42,7 +42,7 @@ pub(in crate::routes) struct MessagesRequest {
     pub(super) vllm_xargs: Option<VllmXargs>,
     pub(super) output_format: Option<IgnoredAny>,
     /// KV transfer parameters for disaggregated serving.
-    pub(super) kv_transfer_params: Option<HashMap<String, Value>>,
+    pub(in crate::routes) kv_transfer_params: Option<HashMap<String, Value>>,
     /// Encoder cache transfer parameters for disaggregated serving.
     pub(super) ec_transfer_params: Option<HashMap<String, Value>>,
 }

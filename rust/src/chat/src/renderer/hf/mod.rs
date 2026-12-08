@@ -214,6 +214,15 @@ impl HfChatRenderer {
         .with_trust_request_chat_template(options.trust_request_chat_template))
     }
 
+    /// Refuse a request `chat_template` override unless request templates are
+    /// trusted, whether or not the request is rendered.
+    fn check_request_chat_template(&self, request: &ChatRequest) -> Result<()> {
+        if request.chat_options.chat_template.is_some() && !self.trust_request_chat_template {
+            return Err(Error::UntrustedRequestChatTemplate);
+        }
+        Ok(())
+    }
+
     /// Apply the chat template to one chat request, rendering the prompt string
     /// to be tokenized and submitted to the model.
     ///
@@ -225,9 +234,7 @@ impl HfChatRenderer {
     /// request with tools uses the model's `tool_use` template if it has one,
     /// as Transformers' `get_chat_template` does.
     fn apply_chat_template(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
-        if request.chat_options.chat_template.is_some() && !self.trust_request_chat_template {
-            return Err(Error::UntrustedRequestChatTemplate);
-        }
+        self.check_request_chat_template(request)?;
         let override_template = request
             .chat_options
             .chat_template
@@ -322,6 +329,7 @@ impl ChatRenderer for HfChatRenderer {
     }
 
     fn template_kwargs(&self, request: &ChatRequest) -> Result<HashMap<String, JsonValue>> {
+        self.check_request_chat_template(request)?;
         Ok(effective_template_kwargs(
             &self.default_template_kwargs,
             request,
@@ -1511,6 +1519,9 @@ mod tests {
         let error = renderer.render(&request).unwrap_err();
         assert!(matches!(error, Error::UntrustedRequestChatTemplate));
         assert!(error.kind().is_invalid_request());
+        // Requests with forwarded prompt token IDs skip rendering, not the check.
+        let error = renderer.template_kwargs(&request).unwrap_err();
+        assert!(matches!(error, Error::UntrustedRequestChatTemplate));
 
         request.chat_options.chat_template = None;
         assert_eq!(

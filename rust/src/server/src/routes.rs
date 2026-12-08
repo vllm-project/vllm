@@ -7,6 +7,7 @@ mod cache;
 mod checkpoint;
 mod collective_rpc;
 pub(crate) mod decisions;
+mod forwarded_prompt_token_ids;
 mod generative_scoring;
 mod health;
 mod inference;

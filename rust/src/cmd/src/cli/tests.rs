@@ -412,6 +412,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         exclude_tools_when_tool_choice_none: false,
                         enable_prompt_token_ids: false,
                         has_prompt_id_reuse_connector: false,
+                        has_kv_offloading_size: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,
@@ -1279,6 +1280,22 @@ fn serve_args_trust_forwarded_prompt_token_ids() {
         "--kv-transfer-configs",
         r#"{"kv_connector":"NixlConnector"}"#
     ]));
+    // `--kv-offloading-size` makes Python replace the connector.
+    assert!(!trusted(&[
+        "--kv-transfer-config",
+        r#"{"kv_connector":"NixlConnector"}"#,
+        "--kv-offloading-size",
+        "10",
+    ]));
+    assert!(!trusted(&[
+        "--kv-transfer-config.kv_connector=NixlConnector",
+        "--kv_offloading_size=10",
+    ]));
+    assert!(trusted(&[
+        "--enable-prompt-token-ids",
+        "--kv-offloading-size",
+        "10"
+    ]));
 }
 
 /// The Python bootstrap forwards `--enable-prompt-token-ids` and the KV
@@ -1341,6 +1358,13 @@ fn frontend_config_trusts_forwarded_prompt_token_ids_from_args_json() {
     assert!(trusted(&multi_connector(
         r#"{"kv_connector":"OffloadingConnector"},{"kv_connector":"NixlConnector"}"#
     )));
+    // `kv_offloading_size` makes Python replace the connector.
+    assert!(!trusted(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","kv_offloading_size":10,"kv_transfer_config":{"kv_connector":"NixlConnector"}}"#
+    ));
+    assert!(trusted(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","kv_offloading_size":null,"kv_transfer_config":{"kv_connector":"NixlConnector"}}"#
+    ));
 }
 
 #[test]
@@ -4417,6 +4441,7 @@ fn serve_args_accept_handshake_aliases() {
                         exclude_tools_when_tool_choice_none: false,
                         enable_prompt_token_ids: false,
                         has_prompt_id_reuse_connector: false,
+                        has_kv_offloading_size: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
                         mm_processor_cache_gb: 4.0,

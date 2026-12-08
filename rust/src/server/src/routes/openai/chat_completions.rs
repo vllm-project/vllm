@@ -27,11 +27,14 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::DecodedLogprobs;
 
-use self::convert::{ResponseOptions, prepare_chat_request, take_forwarded_prompt_token_ids};
+use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
 use crate::lora::LoraModelResolution;
+use crate::routes::forwarded_prompt_token_ids::{
+    reuse_forwarded_prompt_token_ids, take_forwarded_prompt_token_ids,
+};
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
     ChatCompletionStreamChoice, ChatCompletionStreamPrompt, ChatCompletionStreamResponse,
@@ -84,12 +87,16 @@ pub async fn chat_completions(
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
         .await;
 
-    let forwarded_prompt_token_ids = take_forwarded_prompt_token_ids(
-        &mut body,
+    let forwarded_prompt_token_ids =
+        take_forwarded_prompt_token_ids(body.kv_transfer_params.as_mut());
+    let echo = body.echo;
+    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    reuse_forwarded_prompt_token_ids(
+        &mut prepared.chat_request,
+        forwarded_prompt_token_ids,
+        echo,
         state.api_server_options.trust_forwarded_prompt_token_ids,
     )?;
-    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
-    prepared.chat_request.forwarded_prompt_token_ids = forwarded_prompt_token_ids;
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(
         "max_completion_tokens",

@@ -129,6 +129,8 @@ pub(crate) trait RenderContext: Send + Sync + 'static {
         &self,
         model: Option<&str>,
     ) -> impl Future<Output = LoraModelResolution> + Send;
+    /// Whether forwarded `kv_transfer_params.prompt_token_ids` replace rendering.
+    fn trust_forwarded_prompt_token_ids(&self) -> bool;
 }
 
 impl RenderContext for AppState {
@@ -142,6 +144,10 @@ impl RenderContext for AppState {
 
     async fn resolve_model(&self, model: Option<&str>) -> LoraModelResolution {
         self.resolve_model_with_loras(model).await
+    }
+
+    fn trust_forwarded_prompt_token_ids(&self) -> bool {
+        self.api_server_options.trust_forwarded_prompt_token_ids
     }
 }
 
@@ -162,6 +168,11 @@ impl RenderContext for RenderState {
             model_names: self.model_names(),
             lora_request: None,
         }
+    }
+
+    /// The render-only server has no `--enable-prompt-token-ids` or KV connector.
+    fn trust_forwarded_prompt_token_ids(&self) -> bool {
+        false
     }
 }
 

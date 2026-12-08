@@ -580,6 +580,17 @@ pub struct SharedRuntimeArgs {
     )]
     pub has_prompt_id_reuse_connector: bool,
 
+    /// Whether `--kv-offloading-size` is set, which makes the engine replace
+    /// any `--kv-transfer-config` connector with an offload-only one. Read
+    /// like [`Self::has_prompt_id_reuse_connector`].
+    #[arg(skip)]
+    #[serde(
+        default,
+        rename = "kv_offloading_size",
+        deserialize_with = "deserialize_is_set"
+    )]
+    pub has_kv_offloading_size: bool,
+
     /// The maximum number of input items allowed per prompt for each
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
     ///
@@ -1310,7 +1321,7 @@ impl SharedRuntimeArgs {
                 Some(name) => name.parse().ok(),
             },
             trust_forwarded_prompt_token_ids: self.enable_prompt_token_ids
-                || self.has_prompt_id_reuse_connector,
+                || (self.has_prompt_id_reuse_connector && !self.has_kv_offloading_size),
         }
     }
 
@@ -1561,6 +1572,18 @@ fn deserialize_prompt_id_reuse_connector<'de, D: serde::Deserializer<'de>>(
 ) -> Result<bool, D::Error> {
     Ok(Option::<Value>::deserialize(deserializer)?
         .is_some_and(|config| reuses_prompt_token_ids(&config)))
+}
+
+fn deserialize_is_set<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(!Option::<Value>::deserialize(deserializer)?.is_none_or(|value| value.is_null()))
+}
+
+/// Whether forwarded Python arguments set `flag`.
+fn forwards_python_arg(python_args: &[String], flag: &str) -> bool {
+    python_args.iter().any(|arg| {
+        arg.strip_prefix(flag)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
 }
 
 /// The `--kv-transfer-config` that forwarded Python arguments set, if any.
@@ -1823,9 +1846,10 @@ impl ServeArgs {
         });
 
         let mut runtime = self.runtime.clone();
-        runtime.has_prompt_id_reuse_connector =
-            forwarded_kv_transfer_config(&self.managed_engine.python_args)
-                .is_some_and(|config| reuses_prompt_token_ids(&config));
+        let python_args = &self.managed_engine.python_args;
+        runtime.has_prompt_id_reuse_connector = forwarded_kv_transfer_config(python_args)
+            .is_some_and(|config| reuses_prompt_token_ids(&config));
+        runtime.has_kv_offloading_size = forwards_python_arg(python_args, "--kv-offloading-size");
         runtime.server_config(listener_mode, grpc_listener_mode)
     }
 

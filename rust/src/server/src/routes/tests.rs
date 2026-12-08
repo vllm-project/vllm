@@ -2137,6 +2137,69 @@ fn add_lora_script(
     }
 }
 
+/// The render routes take forwarded prompt ids like the generation routes: a
+/// trusted server returns them as the token ids, and the returned
+/// `kv_transfer_params` never carries them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn scale_out_render_routes_take_forwarded_prompt_token_ids() {
+    let kv_transfer_params = json!({
+        "prompt_token_ids": [10, 20, 30],
+        "prompt_features": {"mm_hashes": []},
+        "do_remote_prefill": true
+    });
+    let chat_body = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "kv_transfer_params": kv_transfer_params,
+    });
+    let messages_body = json!({
+        "model": "model",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hello"}],
+        "kv_transfer_params": kv_transfer_params,
+    });
+    for trusted in [true, false] {
+        let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+            b"engine-scale-out-render-forwarded-ids",
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let state = Arc::new(
+            AppState::new(vec!["model".to_string()], chat).with_api_server_options(
+                ApiServerOptions {
+                    trust_forwarded_prompt_token_ids: trusted,
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut app = build_router_with_gates(
+            state,
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+        for (path, body) in [
+            ("/v1/chat/completions/render", &chat_body),
+            ("/v1/messages/render", &messages_body),
+        ] {
+            let (status, json) = post_json(&mut app, path, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {json}");
+            assert_eq!(
+                json["token_ids"] == json!([10, 20, 30]),
+                trusted,
+                "{path}: {json}"
+            );
+            assert_eq!(
+                json["kv_transfer_params"],
+                json!({"do_remote_prefill": true}),
+                "{path}: {json}"
+            );
+        }
+    }
+}
+
 /// With scale-out enabled, the engine-backed server renders chat, completions,
 /// Messages and Responses with its own processors, so the engine's context window
 /// bounds the output budget; with scale-out disabled the routes answer 403.
@@ -5231,6 +5294,51 @@ async fn chat_completions_submit_trusted_forwarded_prompt_token_ids() {
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["usage"]["prompt_tokens"], 3, "{json}");
     engine_task.await.expect("mock engine task");
+}
+
+/// The Responses and Messages routes reuse forwarded ids like chat completions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_and_messages_submit_trusted_forwarded_prompt_token_ids() {
+    let kv_transfer_params = json!({
+        "prompt_token_ids": [10, 20, 30],
+        "prompt_features": {"mm_hashes": []},
+        "do_remote_prefill": true
+    });
+    for (path, body) in [
+        (
+            "/v1/responses",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "hello",
+                "kv_transfer_params": kv_transfer_params,
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hello"}],
+                "kv_transfer_params": kv_transfer_params,
+            }),
+        ),
+    ] {
+        let (mut app, engine_task) =
+            test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), true, |request| {
+                assert_eq!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+                assert_eq!(
+                    engine_kv_transfer_params(request),
+                    Some(&json!({"do_remote_prefill": true}))
+                );
+            })
+            .await;
+
+        let (status, json) = post_json(&mut app, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {json}");
+        assert_eq!(json["usage"]["input_tokens"], 3, "{path}: {json}");
+        engine_task.await.expect("mock engine task");
+    }
 }
 
 /// Without a KV connector or `--enable-prompt-token-ids`, forwarded ids are
