@@ -559,6 +559,44 @@ def test_lora_allowed_for_drafter_without_lora_support():
     assert lora_config.lora_dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("enable_tower_connector_lora", [False, True])
+@pytest.mark.parametrize("cudagraph_mm_encoder", [False, True])
+def test_lora_tower_connector_incompatible_with_cudagraph_mm_encoder(
+    enable_tower_connector_lora: bool,
+    cudagraph_mm_encoder: bool,
+):
+    """Tower/connector LoRA is incompatible with encoder CUDA graphs and must
+    be rejected during config validation."""
+    lora_config = LoRAConfig(enable_tower_connector_lora=enable_tower_connector_lora)
+    compilation_config = CompilationConfig(cudagraph_mm_encoder=cudagraph_mm_encoder)
+    if enable_tower_connector_lora and cudagraph_mm_encoder:
+        match = (
+            "`enable_tower_connector_lora` is incompatible with "
+            "`cudagraph_mm_encoder=True`"
+        )
+        with pytest.raises(ValueError, match=match):
+            lora_config.verify_with_compilation_config(compilation_config)
+        with pytest.raises(ValueError, match=match):
+            VllmConfig(
+                lora_config=lora_config,
+                compilation_config=compilation_config,
+            )
+    else:
+        lora_config.verify_with_compilation_config(compilation_config)
+        vllm_config = VllmConfig(
+            lora_config=lora_config,
+            compilation_config=compilation_config,
+        )
+        assert vllm_config.lora_config is not None
+        assert (
+            vllm_config.lora_config.enable_tower_connector_lora
+            is enable_tower_connector_lora
+        )
+        assert (
+            vllm_config.compilation_config.cudagraph_mm_encoder is cudagraph_mm_encoder
+        )
+
+
 @pytest.mark.parametrize(
     ("cache_dtype", "model_dtype", "should_raise"),
     [
@@ -5056,6 +5094,39 @@ def test_fusion_pass_op_priority():
     assert cfg4.compilation_config.pass_config.fuse_norm_quant
 
 
+@pytest.mark.parametrize(
+    "all2all_backend,enforce_eager,should_raise",
+    [
+        ("deepep_v2", False, True),
+        ("deepep_v2", True, False),
+        ("deepep_low_latency", False, False),
+    ],
+)
+def test_deepep_v2_cpu_sync_requires_eager(
+    monkeypatch, all2all_backend, enforce_eager, should_raise
+):
+    kernel_config = KernelConfig(deepep_v2_do_cpu_sync=True)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["Qwen3ForCausalLM"], enforce_eager=enforce_eager
+        ),
+        parallel_config=SimpleNamespace(
+            all2all_backend=all2all_backend, use_all2all=True
+        ),
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "get_default_ir_op_priority",
+        lambda _: IrOpPriorityConfig(),
+    )
+
+    if should_raise:
+        with pytest.raises(ValueError, match="Pass --enforce-eager"):
+            kernel_config.set_platform_defaults(vllm_config)
+    else:
+        kernel_config.set_platform_defaults(vllm_config)
+
+
 def test_scheduler_config_init():
     with pytest.raises(ValidationError):
         # Positional InitVars missing
@@ -6171,8 +6242,7 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
         (["linear_attention", "full_attention"], 1),
         # GLM-5.3-Flash and Qwen4-Exp use sparse attention, which still caches
         # every token and so must count as attention.
-        (["linear_attention", "deepseek_sparse_attention"], 1),
-        (["linear_attention", "qwen_sparse_attention"], 1),
+        (["linear_attention", "indexed_attention"], 1),
         (["linear_attention", "linear_attention"], 0),
     ],
 )
