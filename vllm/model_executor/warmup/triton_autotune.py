@@ -36,12 +36,16 @@ Config = dict[str, int]
 
 def get_autotune_cache_dir(table_name: str) -> str:
     from vllm.triton_utils import triton
+    from vllm.version import __version_tuple__
 
     root = envs.VLLM_TRITON_AUTOTUNE_CACHE_DIR or os.path.join(
         envs.VLLM_CACHE_ROOT, "triton_autotune"
     )
-    version = getattr(triton, "__version__", "unknown")
-    return os.path.join(root, f"triton={version}", table_name)
+    triton_version = getattr(triton, "__version__", "unknown")
+    vllm_release = ".".join(map(str, __version_tuple__[:3]))
+    return os.path.join(
+        root, f"triton={triton_version}", f"vllm={vllm_release}", table_name
+    )
 
 
 def _umask() -> int:
