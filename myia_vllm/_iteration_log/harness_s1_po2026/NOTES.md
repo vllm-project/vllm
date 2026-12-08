@@ -1107,4 +1107,38 @@ and these numbers are what any reader is compared with.
 passage and text copies counted apart), and lists every unit that is not exact. Tests: `test_s1_copy_bench.py`
 (5 cases, no model, no network).
 
+### A reader on the copy bench — Mellum, 7/96, under the no-model floor (2026-12-08)
+
+The bench had baselines and no reader. `copy_bench_reader.py` (4 tests) now runs one: it builds the recorded
+instruction, calls any OpenAI-compatible endpoint, and writes the answers file the scorer reads. Mellum 12B
+(`po2026-mellum-awq`, LAN), greedy, **thinking off**, 96 units: 95 answered, 1 no JSON
+(`jsboige/Maintenance#210`), **1.5 min**, 394 839 prompt tokens + 2 890 completion tokens (≈30 tokens an answer).
+
+| reader | pause | registre | relancer | all |
+|---|:--:|:--:|:--:|:--:|
+| Mellum, greedy, thinking off | 0 / 21 | 0 / 7 | 7 / 68 | **7 / 96 = 7.3 %** |
+| always copy the last passage (floor) | 4 / 21 | 0 / 7 | 20 / 68 | 24 / 96 = 25.0 % |
+
+**The reader is under the floor**: it cannot be a copy stage as instructed, and it never copies text — all 95
+answers name a passage id. Two measured causes:
+
+- **14 of 95 answers name a passage id that is not in the list shown** — the label is invented. The scorer
+  counts those as `wrong`, which understates the failure mode: it is not a wrong choice, it is an answer
+  outside the allowed set.
+- **The picks drift to the head of the thread.** Of the 81 answers that do name a shown passage, 50 sit in the
+  first 30 % of the list, while the gold passage sits at a mean relative position of **0.85** (median 0.95).
+  This is the same defect S1 showed from the other side: the model reads the opening, the evidence lives at
+  the end.
+
+**Reading, and its limits.** The floor of 24/96 is a real bar and a 12B local model does not clear it on this
+prompt. That does not yet make 7/96 a ceiling: the instruction ("copy the passage that justifies the decision")
+leaves open *the evidence quote* versus *the passage most relevant to the decision*, and this is a single
+greedy pass with thinking off. A tighter instruction — one closed field, the decision's own words — is a
+separate attempt, pre-registered before it runs, and it is what a next reader comparison should use. What is
+measured and does not depend on the instruction: the model produces 15 % out-of-list labels on a 22-to-67-item
+list, and prefers the beginning of a thread over its end.
+
+Records: answers and the scoring output stay outside the repository (C3 and C5 are private corpora); only the
+aggregate figures above are recorded. Instrument: `myia_vllm/scripts/testing/copy_bench_reader.py`.
+
 
