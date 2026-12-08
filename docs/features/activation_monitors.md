@@ -155,8 +155,13 @@ A loaded monitor still costs memory and time when no request asks for scores:
 the decoder returns each tapped layer's residual for every scheduled token on
 every step. Each tap adds activation memory, which grows with
 `max_num_batched_tokens` and leaves less KV cache, and the monitor lowers
-throughput slightly. Memory profiling at startup also scores a full batch, so
-the KV cache leaves room for scoring every request at once.
+throughput slightly. A tap on a residual that a DFlash or EAGLE-3 drafter
+already reads adds no such memory: the decoder returns it once, for both. The
+engine logs at startup which layers the monitor and the drafter read, numbered
+like `layer.N.input`; a DFlash checkpoint's `target_layer_ids` count layer
+outputs instead, so its layer 17 is `layer.18.input`. Memory profiling at
+startup also scores a full batch, so the KV cache leaves room for scoring every
+request at once.
 
 If a step's scores for a request are missing or malformed, the request ends
 with an error and that step's tokens are not returned.

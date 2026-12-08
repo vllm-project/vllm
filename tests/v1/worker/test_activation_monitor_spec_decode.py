@@ -111,7 +111,7 @@ def test_monitor_accepts_aux_sharing_speculators(tmp_path, method, kwargs):
         ("dflash", {"enable_adaptive_verification": True}, "adaptive verification"),
         ("eagle3", {"enable_adaptive_verification": True}, "adaptive verification"),
         # Reads aux hidden states like DFlash, but is not validated.
-        ("dspark", {}, "cannot share aux hidden states with speculative method"),
+        ("dspark", {}, "support only DFlash and EAGLE-3"),
     ],
 )
 def test_monitor_rejects_unsupported_speculation(tmp_path, method, kwargs, match):

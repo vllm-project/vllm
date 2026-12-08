@@ -81,7 +81,9 @@ class ActivationMonitorRunner:
         """Checks that the decoder returned one aux hidden state per layer.
 
         Runs on the dummy runs, so that a decoder that skips a requested layer
-        fails before serving rather than inside the engine.
+        fails before serving. The probe and a drafter index the returned list,
+        so a short one would otherwise fail inside the engine or give the
+        drafter the wrong layers without an error.
 
         Args:
             aux_hidden_states: The aux hidden states of a forward pass.
