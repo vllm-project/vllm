@@ -216,6 +216,16 @@ impl OutputItemStreamer {
         }
     }
 
+    /// Whether a text or reasoning block delta of `kind` reaches the client as
+    /// a block delta. Tool calls flow through the dedicated events instead.
+    pub(crate) fn shows_block_delta(&self, kind: AssistantBlockKind) -> bool {
+        match kind {
+            AssistantBlockKind::Text => true,
+            AssistantBlockKind::Reasoning => self.include_reasoning,
+            AssistantBlockKind::ToolCall => false,
+        }
+    }
+
     /// Process one chat event, returning the SSE events to emit.
     pub(crate) fn on_event(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
         let mut events = match event {
