@@ -122,6 +122,7 @@ def _run_verify_block():
 
     backend_cls = AttentionBackendEnum.ROCM_AITER_MLA.get_class()
     builder_cls = backend_cls.get_builder_cls()
+    assert builder_cls is not None
     impl_cls = backend_cls.get_impl_cls()
 
     # The builder reads layer.prefill_backend from static_forward_context; a

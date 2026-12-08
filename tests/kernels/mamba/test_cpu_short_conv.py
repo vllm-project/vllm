@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import CompilationConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
@@ -100,7 +101,9 @@ def test_short_conv_forward_native_prefill(vllm_config):
     output = torch.zeros_like(hidden_states)
 
     attn_metadata_dict = {prefix: attn_metadata}
-    with set_forward_context(attn_metadata=attn_metadata_dict, vllm_config=vllm_config):
+    with set_forward_context(
+        attn_backends=legacy_attn_backends(attn_metadata_dict), vllm_config=vllm_config
+    ):
         layer.forward_native(hidden_states, output)
 
     # Check if KV cache was updated
@@ -153,7 +156,9 @@ def test_short_conv_forward_native_decode(vllm_config):
     old_conv_state = conv_state.clone()
 
     attn_metadata_dict = {prefix: attn_metadata}
-    with set_forward_context(attn_metadata=attn_metadata_dict, vllm_config=vllm_config):
+    with set_forward_context(
+        attn_backends=legacy_attn_backends(attn_metadata_dict), vllm_config=vllm_config
+    ):
         layer.forward_native(hidden_states, output)
 
     # Check if KV cache was updated

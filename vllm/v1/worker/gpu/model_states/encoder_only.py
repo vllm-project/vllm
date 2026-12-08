@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -14,6 +13,7 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
 )
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
     AttentionType,
     CommonAttentionMetadata,
@@ -90,11 +90,11 @@ class EncoderOnlyModelState(DefaultModelState):
 
         self.encoder_attn_groups = list(groups.values())
         for group in self.encoder_attn_groups:
-            group.create_metadata_builders(vllm_config, device)
+            group.create_instances(vllm_config, device)
 
         # Encoder attention reads neither the block table nor the slot mapping
-        # (full varlen self-attention over the batch's q/k/v), but the metadata
-        # builder expects both tensors to be present.
+        # (full varlen self-attention over the batch's q/k/v), but `prepare`
+        # expects both tensors to be present.
         self._dummy_block_table = torch.zeros(
             self.max_num_reqs, 1, dtype=torch.int32, device=device
         )
@@ -157,10 +157,7 @@ class EncoderOnlyModelState(DefaultModelState):
         support = AttentionCGSupport.ALWAYS
         backend: str | None = None
         for group in self.encoder_attn_groups:
-            builder = group.get_metadata_builder(0)
-            cg_support = builder.get_cudagraph_support(
-                self.vllm_config, group.kv_cache_spec
-            )
+            cg_support = group.instances[0].get_cudagraph_support()
             if cg_support.value < support.value:
                 support = cg_support
                 backend = group.backend.__name__
@@ -177,9 +174,9 @@ class EncoderOnlyModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         assert ubatch_idx == 0, "DBO is not supported"
-        attn_metadata = super().prepare_attn(
+        attn_backends = super().prepare_attn(
             input_batch,
             cudagraph_mode,
             block_tables,
@@ -189,14 +186,16 @@ class EncoderOnlyModelState(DefaultModelState):
             for_capture,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
-        attn_metadata.update(
-            self._build_encoder_attn_metadata(input_batch, cudagraph_mode, for_capture)
+        attn_backends.update(
+            self._prepare_encoder_attn_backends(
+                input_batch, cudagraph_mode, for_capture
+            )
         )
-        return attn_metadata
+        return attn_backends
 
-    def _build_encoder_attn_metadata(
+    def _prepare_encoder_attn_backends(
         self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode, for_capture: bool
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
             num_tokens = input_batch.num_tokens_after_padding
@@ -227,15 +226,11 @@ class EncoderOnlyModelState(DefaultModelState):
             positions=input_batch.positions,
         )
 
-        attn_metadata: dict[str, Any] = {}
+        attn_backends: dict[str, AttentionBackend] = {}
         for group in self.encoder_attn_groups:
-            builder = group.get_metadata_builder(0)
-            if for_capture:
-                metadata = builder.build_for_cudagraph_capture(common_attn_metadata)
-            else:
-                metadata = builder.build(
-                    common_prefix_len=0, common_attn_metadata=common_attn_metadata
-                )
+            backend = group.prepare(
+                common_attn_metadata, for_cudagraph_capture=for_capture
+            )
             for name in group.layer_names:
-                attn_metadata[name] = metadata
-        return attn_metadata
+                attn_backends[name] = backend
+        return attn_backends

@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
-from tests.v1.attention.utils import BatchSpec
+from tests.v1.attention.utils import BatchSpec, legacy_attn_backends
 from vllm import _custom_ops as ops
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import (
@@ -231,7 +231,9 @@ class SdsaFixture:
             if indexer_query is not None:
                 inputs[0].fill_(indexer_query)
             mapping = self.slot_mapping
-            with set_forward_context(self.metadata, self.config, slot_mapping=mapping):
+            with set_forward_context(
+                legacy_attn_backends(self.metadata), self.config, slot_mapping=mapping
+            ):
                 self.check(inputs, self.layer(*inputs))
 
     def check(self, inputs: list[torch.Tensor], output: torch.Tensor) -> None:
@@ -516,7 +518,10 @@ def test_decode_cudagraph_replays_changed_metadata(
         stream.wait_stream(torch.cuda.current_stream())
         replay = dict(cudagraph_runtime_mode=CUDAGraphMode.FULL, batch_descriptor=batch)
         forward = set_forward_context(
-            fixture.metadata, worker, slot_mapping=fixture.slot_mapping, **replay
+            legacy_attn_backends(fixture.metadata),
+            worker,
+            slot_mapping=fixture.slot_mapping,
+            **replay,
         )
         with torch.cuda.stream(stream), forward:
             if index == 0:  # captures the graph
@@ -679,7 +684,9 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
     seq_lens = (4096, 6144)
     inputs = fixture.step(BatchSpec(list(seq_lens), list(query_lens)))
     with set_forward_context(
-        fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+        legacy_attn_backends(fixture.metadata),
+        fixture.config,
+        slot_mapping=fixture.slot_mapping,
     ):
         layer(*inputs)
     logical = layer.topk_indices[: sum(query_lens)].clone()
@@ -702,7 +709,9 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
         old_core = fixture.kv_cache.clone()
         old_indexer = layer.indexer_cache.kv_cache.clone()
         with set_forward_context(
-            fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+            legacy_attn_backends(fixture.metadata),
+            fixture.config,
+            slot_mapping=fixture.slot_mapping,
         ):
             output = layer(None, None, *inputs[2:])
         torch.testing.assert_close(layer.topk_indices[:2], frozen)
@@ -742,7 +751,9 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
     inputs = fixture.step(BatchSpec([length + 3 for length in seq_lens], [1, 1]))
     scratch = layer.prefill_topk_indices.clone()
     with set_forward_context(
-        fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+        legacy_attn_backends(fixture.metadata),
+        fixture.config,
+        slot_mapping=fixture.slot_mapping,
     ):
         output = layer(*inputs)
     fixture.check(inputs, output)

@@ -219,7 +219,7 @@ def test_step_routing():
     assert step_refusal(_context(ubatch=object()), "L1", pos, widths)
     assert step_refusal(_context(), "L1", pos.int(), widths)
     no_md = _context()
-    no_md.attn_metadata = None
+    no_md.attn_backends = None
     assert step_refusal(no_md, "L1", pos, widths)
 
 

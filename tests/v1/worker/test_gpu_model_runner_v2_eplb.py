@@ -272,7 +272,7 @@ def test_v2_sample_tokens_runs_eplb_on_non_last_pp_rank(monkeypatch):
         input_batch=SimpleNamespace(
             num_reqs=2, idx_mapping=torch.zeros(2, dtype=torch.int32)
         ),
-        attn_metadata=None,
+        attn_backends=None,
         slot_mappings_by_layer=None,
         hidden_states=None,
         aux_hidden_states=None,

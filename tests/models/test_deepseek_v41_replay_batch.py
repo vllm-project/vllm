@@ -409,7 +409,7 @@ def test_graph_steps_trim_only_piecewise_at_threshold(state):
     layers = state.decoder_replay_layers
     graph = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
         cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
         batch_descriptor=BatchDescriptor(num_tokens=512),

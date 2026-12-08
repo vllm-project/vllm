@@ -85,6 +85,7 @@ from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -1001,7 +1002,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert self.execute_model_state is not None
         input_batch = self.execute_model_state.input_batch
-        attn_metadata = self.execute_model_state.attn_metadata
+        attn_backends = self.execute_model_state.attn_backends
         slot_mappings_by_layer = self.execute_model_state.slot_mappings_by_layer
         hidden_states = self.execute_model_state.hidden_states
         aux_hidden_states = self.execute_model_state.aux_hidden_states
@@ -1029,7 +1030,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             with self.draft_context():
                 self.speculator.propose(
                     input_batch=input_batch,
-                    attn_metadata=attn_metadata,
+                    attn_backends=attn_backends,
                     slot_mappings=slot_mappings_by_layer,
                     last_hidden_states=spec_hidden_states,
                     aux_hidden_states=aux_hidden_states,
@@ -2057,7 +2058,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs_padded=input_batch.num_reqs_after_padding,
             )
 
-        attn_metadata = None
+        attn_backends = None
         slot_mappings_by_layer = None
         ubatch_state: UBatchState | None = None
         if batch_desc.num_ubatches > 1:
@@ -2087,7 +2088,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
-            attn_metadata = self.model_state.prepare_attn(
+            attn_backends = self.model_state.prepare_attn(
                 input_batch,
                 batch_desc.cg_mode,
                 block_tables,
@@ -2179,7 +2180,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # because they are already copied to the CUDA graph input buffers.
             assert self.cudagraph_manager is not None
             self.kv_connector.pre_forward(
-                scheduler_output, input_batch, attn_metadata=attn_metadata
+                scheduler_output, input_batch, attn_backends=attn_backends
             )
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
@@ -2190,7 +2191,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
             with set_forward_context(
-                attn_metadata,
+                attn_backends,
                 self.vllm_config,
                 num_tokens=input_batch.num_tokens_after_padding,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
@@ -2203,7 +2204,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(
-                    scheduler_output, input_batch, attn_metadata=attn_metadata
+                    scheduler_output, input_batch, attn_backends=attn_backends
                 )
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
@@ -2252,7 +2253,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
-            attn_metadata=attn_metadata,
+            attn_backends=attn_backends,
             slot_mappings_by_layer=slot_mappings_by_layer,
             hidden_states=hidden_states,
             aux_hidden_states=aux_hidden_states,
@@ -2290,7 +2291,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return None
 
         input_batch = self.execute_model_state.input_batch
-        attn_metadata = self.execute_model_state.attn_metadata
+        attn_backends = self.execute_model_state.attn_backends
         slot_mappings_by_layer = self.execute_model_state.slot_mappings_by_layer
         hidden_states = self.execute_model_state.hidden_states
         aux_hidden_states = self.execute_model_state.aux_hidden_states
@@ -2442,7 +2443,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
-                    attn_metadata,
+                    attn_backends,
                     slot_mappings_by_layer,
                     spec_hidden_states,
                     aux_hidden_states,
@@ -2647,7 +2648,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
 class ExecuteModelState(NamedTuple):
     input_batch: InputBatch
-    attn_metadata: dict[str, Any] | None
+    attn_backends: dict[str, AttentionBackend] | None
     slot_mappings_by_layer: dict[str, torch.Tensor] | None
     hidden_states: torch.Tensor | None
     aux_hidden_states: list[torch.Tensor] | None

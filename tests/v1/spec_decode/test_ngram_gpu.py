@@ -135,7 +135,7 @@ def _propose(
 
     drafts = spec.propose(
         input_batch=input_batch,
-        attn_metadata=None,
+        attn_backends=None,
         slot_mappings=None,
         last_hidden_states=torch.empty(0, device=DEVICE),
         aux_hidden_states=None,

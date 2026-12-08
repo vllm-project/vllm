@@ -8,7 +8,7 @@ from functools import partial
 import pytest
 import torch
 
-from tests.v1.attention.utils import dense_kv_cache_views
+from tests.v1.attention.utils import dense_kv_cache_views, legacy_attn_backends
 from vllm import _custom_ops as ops
 from vllm.config import CacheConfig
 from vllm.config.cache import _layout_from_name
@@ -1031,7 +1031,7 @@ def test_msa_indexer_impl_matches_triton(topk, index_dtype, monkeypatch):
         msa_impl.index_cache.prefix: msa_builder.build(0, common),
         triton_impl.index_cache.prefix: triton_builder.build(0, common),
     }
-    with set_forward_context(attn_metadata, vllm_config):
+    with set_forward_context(legacy_attn_backends(attn_metadata), vllm_config):
         msa_decode, msa_prefill = msa_impl(index_q)
         tri_decode, tri_prefill = triton_impl(index_q)
 
@@ -1220,7 +1220,9 @@ def test_aiter_indexer_impl_matches_reference(
     md = builder.build(0, common)
     nd = md.num_decode_tokens
     assert md.num_decodes == 3 and nd == 3
-    with set_forward_context({impl.index_cache.prefix: md}, vllm_config):
+    with set_forward_context(
+        legacy_attn_backends({impl.index_cache.prefix: md}), vllm_config
+    ):
         decode_topk, prefill_topk = impl(
             index_q.view(num_tokens, -1),
             decode_page16_block_table=page16_bt[: md.num_decodes],
@@ -1283,7 +1285,7 @@ def _run_indexer_impl_pair(
         impl.index_cache.kv_cache = index_cache
         impl.topk_indices_buffer = buf
         attn_metadata[impl.index_cache.prefix] = builder.build(0, common)
-    with set_forward_context(attn_metadata, vllm_config):
+    with set_forward_context(legacy_attn_backends(attn_metadata), vllm_config):
         results = [impl(index_q) for impl in impls]
     return impls, results
 
@@ -1647,7 +1649,9 @@ def test_nvfp4_indexer_impl_matches_reference(
         torch.cuda.set_sync_debug_mode("default")
     assert md.num_decode_tokens == decode_query_len * len(decode_seq_lens)
     assert len(md.prefill_chunks) == 3
-    with set_forward_context({impl.index_cache.prefix: md}, vllm_config):
+    with set_forward_context(
+        legacy_attn_backends({impl.index_cache.prefix: md}), vllm_config
+    ):
         assert impl(index_q) == (None, None)
 
     # Reference: max over each history page's 128 tokens of q . k.
@@ -1759,7 +1763,9 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
 
     # Warm up (compiles), then capture the forward of a full batch.
     common, md = step([2305, 2561, 2944, 700], [decode_query_len] * num_reqs)
-    with set_forward_context({impl.index_cache.prefix: md}, vllm_config):
+    with set_forward_context(
+        legacy_attn_backends({impl.index_cache.prefix: md}), vllm_config
+    ):
         impl(index_q)
         with torch.profiler.profile(
             activities=[
@@ -1791,7 +1797,9 @@ def test_nvfp4_indexer_decode_cuda_graph_replay(
     )
     other.block_table_tensor = common.block_table_tensor[:2].clone()
     other_md = builder.build(0, other)
-    with set_forward_context({impl.index_cache.prefix: other_md}, vllm_config):
+    with set_forward_context(
+        legacy_attn_backends({impl.index_cache.prefix: other_md}), vllm_config
+    ):
         impl(index_q[: 2 * decode_query_len])
     assert len(builder.decode_wrappers) == 2
     impl.topk_indices_buffer.fill_(-2)

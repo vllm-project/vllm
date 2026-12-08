@@ -23,7 +23,6 @@ from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
 )
@@ -274,19 +273,16 @@ class AttentionGroup:
     # Persistent per ubatch: CUDA graphs capture the mapped block table.
     kernel_block_table: torch.Tensor | None = None
     kernel_block_offsets: torch.Tensor | None = None
-    # When ubatching is enabled we will have a metadata builder for each ubatch
-    # so that if they use internal persistent buffers for cudagraphs, and they
-    # won't have to worry about conflicting with the other ubatches.
-    metadata_builders: list[AttentionMetadataBuilder] = field(
-        default_factory=lambda: []
-    )
+    # One instance per microbatch: microbatches prepare concurrently, and each
+    # instance keeps its own per-step state and persistent buffers.
+    instances: list[AttentionBackend] = field(default_factory=list)
 
-    def create_metadata_builders(
+    def create_instances(
         self,
         vllm_config,
         device,
         kernel_block_size: int | None = None,
-        num_metadata_builders: int = 1,
+        num_instances: int = 1,
         kv_cache_group: KVCacheGroup | None = None,
     ):
         spec = self.kv_cache_spec
@@ -299,24 +295,21 @@ class AttentionGroup:
             if kernel_block_size != spec.block_size:
                 self.kernel_block_size = kernel_block_size
         if kernel_block_size is None:
-            kv_cache_spec_builder = self.kv_cache_spec
+            instance_spec = self.kv_cache_spec
         else:
-            kv_cache_spec_builder = self.kv_cache_spec.copy_with_new_block_size(
+            instance_spec = self.kv_cache_spec.copy_with_new_block_size(
                 kernel_block_size
             )
-        builder_cls = self.backend.get_builder_cls()
-        builder_kwargs = {}
-        if builder_cls.requires_block_table_width or self.kernel_block_size is not None:
-            assert kv_cache_group is not None
+        width = None
+        if kv_cache_group is not None:
             max_num_blocks = kv_cache_group.max_num_blocks_per_req(vllm_config)
             width = get_block_table_width(max_num_blocks, self.kv_cache_spec.block_size)
             if kernel_block_size is not None:
                 width *= self.kv_cache_spec.block_size // kernel_block_size
-            if builder_cls.requires_block_table_width:
-                builder_kwargs["block_table_width"] = width
         if self.kernel_block_size is not None:
+            assert width is not None
             self.kernel_block_table = torch.zeros(
-                num_metadata_builders,
+                num_instances,
                 vllm_config.scheduler_config.max_num_seqs,
                 width,
                 dtype=torch.int32,
@@ -327,36 +320,41 @@ class AttentionGroup:
                 dtype=torch.int32,
                 device=device,
             )
-        self.metadata_builders = [
-            builder_cls(
-                kv_cache_spec_builder,
-                self.layer_names,
-                vllm_config,
-                device,
-                **builder_kwargs,
-            )
-            for _ in range(num_metadata_builders)
+        self.instances = [
+            self.backend(instance_spec, self.layer_names, vllm_config, device, width)
+            for _ in range(num_instances)
         ]
 
-    def build_metadata(
+    def prepare(
         self,
         common_attn_metadata: CommonAttentionMetadata,
         ubatch_idx: int = 0,
-        common_prefix_len: int = 0,
+        for_cudagraph_capture: bool = False,
         **kwargs,
-    ) -> Any:
-        return self.get_metadata_builder(ubatch_idx).build(
-            common_prefix_len,
+    ) -> AttentionBackend:
+        """Prepare the microbatch's instance for this step and return it."""
+        instance = self.instances[ubatch_idx]
+        instance.prepare(
             self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
+            for_cudagraph_capture,
             **kwargs,
         )
+        return instance
 
-    def build_metadata_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
-    ) -> Any:
-        return self.get_metadata_builder(ubatch_idx).build_for_cudagraph_capture(
-            self._with_kernel_block_table(common_attn_metadata, ubatch_idx)
+    def prepare_from(
+        self,
+        source: "AttentionGroup",
+        block_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        ubatch_idx: int = 0,
+        **kwargs: Any,
+    ) -> AttentionBackend:
+        """Like `prepare`, taking the step's state from `source`."""
+        instance = self.instances[ubatch_idx]
+        instance.prepare_from(
+            source.instances[ubatch_idx], block_table, slot_mapping, **kwargs
         )
+        return instance
 
     def _with_kernel_block_table(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
@@ -443,28 +441,18 @@ class AttentionGroup:
             (kv_cache.stride(0) * self.kernel_block_stride, *kv_cache.stride()[1:]),
         )
 
-    def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:
-        assert len(self.metadata_builders) > ubatch_id
-        return self.metadata_builders[ubatch_id]
-
     @property
-    def supports_draft_decode_metadata_update(self) -> bool:
-        return self.get_metadata_builder().supports_draft_decode_metadata_update
+    def supports_draft_decode_update(self) -> bool:
+        return self.instances[0].supports_draft_decode_update
 
-    def update_draft_decode_metadata(
-        self,
-        attn_metadata: Mapping[str, Any],
-    ) -> None:
-        metadata = attn_metadata[self.layer_names[0]]
-        self.get_metadata_builder().update_draft_decode_metadata(metadata)
+    def update_draft_decode(self) -> None:
+        self.instances[0].update_draft_decode()
 
 
-def groups_with_metadata_builders(
-    groups: Iterable[AttentionGroup],
-) -> list[AttentionGroup]:
-    """The groups that build attention metadata: groups made only of
-    init_attn_backend's no_attn_metadata_layer_names have no builders."""
-    return [group for group in groups if group.metadata_builders]
+def groups_with_instances(groups: Iterable[AttentionGroup]) -> list[AttentionGroup]:
+    """The groups that prepare per-step state: groups made only of
+    init_attn_backend's no_attn_metadata_layer_names have no instances."""
+    return [group for group in groups if group.instances]
 
 
 def map_kv_caches_to_kernel_blocks(

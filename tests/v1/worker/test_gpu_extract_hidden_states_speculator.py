@@ -81,7 +81,7 @@ def test_propose_caches_hidden_states_and_returns_sampled_tokens(monkeypatch):
         torch.full((4, 3), 1.0),
         torch.full((4, 3), 2.0),
     ]
-    attn_metadata = {layer_name: object(), "target_layer": object()}
+    attn_backends = {layer_name: object(), "target_layer": object()}
     slot_mappings = {
         layer_name: torch.arange(4),
         "target_layer": torch.arange(4),
@@ -90,7 +90,7 @@ def test_propose_caches_hidden_states_and_returns_sampled_tokens(monkeypatch):
 
     draft_tokens = speculator.propose(
         input_batch=input_batch,
-        attn_metadata=attn_metadata,
+        attn_backends=attn_backends,
         slot_mappings=slot_mappings,
         last_hidden_states=torch.empty(0),
         aux_hidden_states=aux_hidden_states,
@@ -108,7 +108,7 @@ def test_propose_caches_hidden_states_and_returns_sampled_tokens(monkeypatch):
 
     assert len(contexts) == 1
     args, kwargs = contexts[0]
-    assert args[0] == {layer_name: attn_metadata[layer_name]}
+    assert args[0] == {layer_name: attn_backends[layer_name]}
     assert kwargs["num_tokens"] == 4
     assert set(kwargs["slot_mapping"]) == {layer_name}
     assert torch.equal(kwargs["slot_mapping"][layer_name], slot_mappings[layer_name])
@@ -125,7 +125,7 @@ def test_propose_requires_aux_hidden_states():
     with pytest.raises(ValueError, match="aux_hidden_states are required"):
         speculator.propose(
             input_batch=input_batch,
-            attn_metadata={},
+            attn_backends={},
             slot_mappings={},
             last_hidden_states=torch.empty(0),
             aux_hidden_states=None,

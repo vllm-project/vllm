@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed.parallel_state import GraphCaptureContext
@@ -39,7 +40,7 @@ REPLAY_ROWS = [0, *range(301 - WINDOW, 301), *range(301, 401)]
 def _context(metadata):
     return ForwardContext(
         no_compile_layers={},
-        attn_metadata=metadata,
+        attn_backends=legacy_attn_backends(metadata),
         slot_mapping={},
         is_padding=torch.zeros(NUM_TOKENS, dtype=torch.bool, device=DEVICE),
     )
@@ -48,7 +49,11 @@ def _context(metadata):
 def _set_replay_batch(layers, rows, metadata):
     layers.replay_batch = ReplayBatch(
         torch.tensor(rows, device=DEVICE),
-        ForwardContext(no_compile_layers={}, attn_metadata=metadata, slot_mapping={}),
+        ForwardContext(
+            no_compile_layers={},
+            attn_backends=legacy_attn_backends(metadata),
+            slot_mapping={},
+        ),
     )
 
 
@@ -121,7 +126,7 @@ def test_no_replay_batch_runs_the_whole_batch():
 def _graph_context(num_tokens):
     return ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
         cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
         batch_descriptor=BatchDescriptor(num_tokens=num_tokens),

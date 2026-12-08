@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 
 if not (
@@ -559,7 +560,8 @@ def test_fused_prefill_conv_matches_stock(
             )
         out = torch.zeros(num_tokens, HV, V, dtype=torch.bfloat16, device=device)
         with set_forward_context(
-            attn_metadata={PREFIX: metadata}, vllm_config=vllm_config
+            attn_backends=legacy_attn_backends({PREFIX: metadata}),
+            vllm_config=vllm_config,
         ):
             layer._forward_core(
                 mixed_qkv=mixed_qkv.clone(), b=b, a=a, core_attn_out=out

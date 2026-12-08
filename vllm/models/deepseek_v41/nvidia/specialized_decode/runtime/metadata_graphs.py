@@ -101,7 +101,12 @@ class AttnMetadataCudaGraphs:
     def __init__(self, vllm_config: VllmConfig, decode_query_len: int) -> None:
         self._vllm_config = vllm_config
         self._decode_query_len = decode_query_len
-        self._graphs: dict[GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any]]] = {}
+        self._graphs: dict[
+            GraphKey,
+            tuple[
+                torch.cuda.CUDAGraph, dict[str, Any], list[tuple[Any, dict[str, Any]]]
+            ],
+        ] = {}
         self._side_streams: list[torch.cuda.Stream] = []
         self._recordable: bool | None = None
 
@@ -166,7 +171,7 @@ class AttnMetadataCudaGraphs:
         """Whether every metadata builder of `attn_groups` is recordable."""
         if self._recordable is None:
             self._recordable = all(
-                type(group.get_metadata_builder()) in _recordable_builders()
+                type(group.instances[0].metadata_builder) in _recordable_builders()
                 for groups in attn_groups
                 for group in groups
             )
@@ -190,7 +195,11 @@ class AttnMetadataCudaGraphs:
             torch.cuda.graph(graph, pool),
         ):
             attn_metadata = self._forked_build(attn_groups, block_tables, build_fn)
-        self._graphs[key] = (graph, attn_metadata)
+        # Later builds overwrite the metadata the instances hold; a replay
+        # restores it.
+        instances = {id(backend): backend for backend in attn_metadata.values()}
+        states = [(backend, dict(vars(backend))) for backend in instances.values()]
+        self._graphs[key] = (graph, attn_metadata, states)
         return attn_metadata
 
     def replay(self, key: GraphKey) -> dict[str, Any] | None:
@@ -203,8 +212,10 @@ class AttnMetadataCudaGraphs:
                 "attention-metadata build; building it eagerly."
             )
             return None
-        graph, attn_metadata = entry
+        graph, attn_metadata, states = entry
         graph.replay()
+        for instance, state in states:
+            vars(instance).update(state)
         return attn_metadata
 
     def _forked_build(
@@ -231,7 +242,10 @@ class AttnMetadataCudaGraphs:
                 storage = block_tables[i].untyped_storage().data_ptr()
                 writers, readers = tables.setdefault(storage, ([], []))
                 for group in groups:
-                    reads = type(group.get_metadata_builder()) in _BLOCK_TABLE_READERS
+                    reads = (
+                        type(group.instances[0].metadata_builder)
+                        in _BLOCK_TABLE_READERS
+                    )
                     (readers if reads else writers).append((i, group))
         # Each branch with the index of the branch it starts after, if any.
         branches: list[tuple[Branch, int | None]] = []

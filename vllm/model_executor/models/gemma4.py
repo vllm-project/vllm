@@ -20,7 +20,6 @@
 
 from collections.abc import Iterable
 from dataclasses import replace
-from functools import partial
 from itertools import islice
 from typing import ClassVar
 
@@ -40,7 +39,6 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
-    get_attention_context,
     unified_kv_cache_update,
 )
 from vllm.model_executor.layers.fused_moe import (
@@ -70,7 +68,6 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import _encode_layer_name
-from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -422,33 +419,6 @@ class Gemma4Router(nn.Module):
         x = x * self.scale.to(x.dtype)
         router_logits, _ = self.proj(x)
         return router_logits
-
-
-def _forward_with_kv_reader(
-    reader_name: str,
-    layer: AttentionLayer,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    kv_cache: torch.Tensor,
-    attn_metadata: AttentionMetadata,
-    output: torch.Tensor,
-    output_scale: torch.Tensor | None = None,
-    output_block_scale: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Run the producer's queries using the shared reader's logits-row metadata."""
-    reader_metadata, reader, reader_cache, _ = get_attention_context(reader_name)
-    return reader.impl.forward(
-        reader,
-        query,
-        key,
-        value,
-        reader_cache,
-        reader_metadata,
-        output=output,
-        output_scale=output_scale,
-        output_block_scale=output_block_scale,
-    )
 
 
 class Gemma4Attention(nn.Module):
@@ -1304,9 +1274,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             producer.fast_prefill_reader_layer_name = kv_reader.layer_name
             # Keep the producer's name and full metadata for connector wait/save.
             # Only the backend attention call needs the reader's gathered rows.
-            producer.attn.impl.forward = partial(
-                _forward_with_kv_reader, kv_reader.layer_name
-            )
+            producer.attn.attention_state_layer_name = kv_reader.layer_name
 
         # Layers 0..(K-1) are self-decoder layers in YOCO
         with set_model_tag("self_decoder"):
@@ -1440,16 +1408,15 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         **kwargs,
     ) -> torch.Tensor:
         logits_indices_padded, num_logits_indices = None, None
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
 
-        if attn_metadata is not None:
-            assert isinstance(attn_metadata, dict)
-            layer_attn_metadata = attn_metadata[
-                self.layers[-1].self_attn.attn.layer_name
-            ]
-            if isinstance(layer_attn_metadata, KVSharingFastPrefillMetadata):
-                logits_indices_padded = layer_attn_metadata.logits_indices_padded
-                num_logits_indices = layer_attn_metadata.num_logits_indices
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            backend = attn_backends[self.layers[-1].self_attn.attn.layer_name]
+            state = backend.forward_context_entry
+            if isinstance(state, KVSharingFastPrefillMetadata):
+                logits_indices_padded = state.logits_indices_padded
+                num_logits_indices = state.num_logits_indices
 
         batch_size = positions.size(0)
         self.positions[:batch_size].copy_(positions)

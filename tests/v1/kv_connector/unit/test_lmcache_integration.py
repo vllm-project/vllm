@@ -199,7 +199,7 @@ def test_forward_context_interface():
     from vllm.forward_context import ForwardContext
 
     assumes(ForwardContext, "no_compile_layers", is_instance_of=dict)
-    assumes(ForwardContext, "attn_metadata")
+    assumes(ForwardContext, "attn_backends")
 
 
 def test_scheduler_output_interface():

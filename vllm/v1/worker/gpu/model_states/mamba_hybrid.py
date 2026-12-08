@@ -13,6 +13,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.mamba2_attn import (
     Mamba2AttentionMetadata,
@@ -24,7 +25,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -61,10 +62,10 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
         return kwargs
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
         if not isinstance(
-            attn_metadata_builder,
+            getattr(attn_backend, "metadata_builder", None),
             (
                 Mamba2AttentionMetadataBuilder,
                 GDNAttentionMetadataBuilder,
@@ -254,7 +255,7 @@ class MambaHybridModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
         if cudagraph_mode == CUDAGraphMode.FULL:
@@ -325,7 +326,7 @@ class MambaHybridModelState(DefaultModelState):
             aligned_index_builders = []
             for group_idx, group_id in enumerate(ctx.mamba_group_ids):
                 for group in attn_groups[group_id]:
-                    builder = group.get_metadata_builder(0)
+                    builder = getattr(group.instances[0], "metadata_builder", None)
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
@@ -350,7 +351,7 @@ class MambaHybridModelState(DefaultModelState):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -373,9 +374,11 @@ class MambaHybridModelState(DefaultModelState):
             self._replayssm_query_start_loc = None
             mamba_metadata = next(
                 (
-                    metadata
-                    for metadata in attn_metadata.values()
-                    if isinstance(metadata, Mamba2AttentionMetadata)
+                    backend.forward_context_entry
+                    for backend in attn_backends.values()
+                    if isinstance(
+                        backend.forward_context_entry, Mamba2AttentionMetadata
+                    )
                 ),
                 None,
             )
@@ -390,9 +393,9 @@ class MambaHybridModelState(DefaultModelState):
                 )
         if self.recoverssm is not None:
             self.recoverssm.record_step(
-                attn_metadata, attn_groups, for_capture=for_capture
+                attn_backends, attn_groups, for_capture=for_capture
             )
-        return attn_metadata
+        return attn_backends
 
     def postprocess_state(
         self,

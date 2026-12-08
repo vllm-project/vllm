@@ -18,6 +18,7 @@ from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
     create_vllm_config,
+    legacy_attn_backends,
 )
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import set_forward_context
@@ -110,7 +111,10 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
         dtype=mixed_qkv.dtype,
         device=mixed_qkv.device,
     )
-    with set_current_vllm_config(cfg), set_forward_context({layer.prefix: meta}, cfg):
+    with (
+        set_current_vllm_config(cfg),
+        set_forward_context(legacy_attn_backends({layer.prefix: meta}), cfg),
+    ):
         layer._forward_core(mixed_qkv.clone(), b.clone(), a.clone(), out)
     return out
 

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
@@ -842,7 +843,10 @@ def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_
 
     def run():
         with set_forward_context(
-            {owner.indexer.compressed_key_cache.prefix: compressed}, config
+            legacy_attn_backends(
+                {owner.indexer.compressed_key_cache.prefix: compressed}
+            ),
+            config,
         ):
             owner.impl.forward(
                 owner,
@@ -1058,7 +1062,9 @@ def test_qsa_primts_mtp_reuses_compacted_selection(
     if not was_init:
         init_workspace_manager(torch.device("cuda"))
     try:
-        builder = owner.get_attn_backend().get_builder_cls()(
+        builder_cls = owner.get_attn_backend().get_builder_cls()
+        assert builder_cls is not None
+        builder = builder_cls(
             owner.get_kv_cache_config(config).spec,
             [owner.layer_name],
             config,
@@ -2702,7 +2708,9 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         block_table_tensor=source_table[:2],
         slot_mapping=slots,
     )
-    builder = owner.get_attn_backend().get_builder_cls()(
+    builder_cls = owner.get_attn_backend().get_builder_cls()
+    assert builder_cls is not None
+    builder = builder_cls(
         owner.get_kv_cache_config(vllm_config).spec,
         [owner.layer_name],
         vllm_config,
@@ -2770,7 +2778,9 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         with (
             torch.inference_mode(),
             set_current_vllm_config(vllm_config),
-            set_forward_context(all_metadata, vllm_config, num_tokens=4),
+            set_forward_context(
+                legacy_attn_backends(all_metadata), vllm_config, num_tokens=4
+            ),
         ):
             actual = owner(positions, hidden)
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)

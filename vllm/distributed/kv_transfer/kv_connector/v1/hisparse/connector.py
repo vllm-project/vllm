@@ -348,15 +348,15 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         )
         request_ids = kwargs.get("request_ids")
         assert request_ids is None or isinstance(request_ids, list)
-        attn_metadata = kwargs.get("attn_metadata")
-        assert attn_metadata is None or isinstance(attn_metadata, dict)
+        attn_backends = kwargs.get("attn_backends")
+        assert attn_backends is None or isinstance(attn_backends, dict)
         self.connector_worker.start_step(
             metadata,
             request_state_indices,
             request_ids,
             num_tokens=int(kwargs.get("num_tokens") or 0),
         )
-        self.connector_worker.prepare_forward(attn_metadata)
+        self.connector_worker.prepare_forward(attn_backends)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         return

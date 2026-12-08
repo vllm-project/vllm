@@ -9,6 +9,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
@@ -103,7 +104,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         # [num_tokens, hidden_size]
         last_hidden_states: torch.Tensor,
@@ -216,9 +217,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._prepare_eplb_forward(num_tokens)
 
         if not skip_attn_for_dummy_run:
-            attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
+            attn_backends, slot_mappings = self._prepare_drafter_attn_backends(
                 input_batch,
-                attn_metadata,
+                attn_backends,
                 slot_mappings,
                 prefill_batch_desc.cg_mode,
                 for_capture=dummy_run
@@ -237,7 +238,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self._prefill(
                 num_reqs,
                 prefill_batch_desc.num_tokens,
-                attn_metadata,
+                attn_backends,
                 slot_mappings,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
@@ -273,7 +274,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     def _run_model(
         self,
         num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
@@ -287,7 +288,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
-            attn_metadata,
+            attn_backends,
             self.vllm_config,
             num_tokens=num_tokens,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
@@ -340,7 +341,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self,
         num_reqs: int,
         num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
@@ -357,7 +358,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         last_hidden_states, hidden_states = self._run_model(
             num_tokens,
-            attn_metadata,
+            attn_backends,
             slot_mappings,
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
@@ -392,7 +393,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self,
         num_reqs: int,
         num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
@@ -404,7 +405,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # Run the draft model forward pass.
         last_hidden_states, hidden_states = self._run_model(
             num_tokens_padded,
-            attn_metadata,
+            attn_backends,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,

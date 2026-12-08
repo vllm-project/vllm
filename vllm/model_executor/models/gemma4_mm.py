@@ -2992,12 +2992,12 @@ class Gemma4ForConditionalGeneration(
 
         from vllm.forward_context import get_forward_context
 
-        attn_metadata = get_forward_context().attn_metadata
-        if attn_metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return
 
-        def _process(metadata_dict: dict) -> None:
-            keys_tuple = tuple(metadata_dict.keys())
+        def _process(backends: dict) -> None:
+            keys_tuple = tuple(backends.keys())
             cache = getattr(self, "_cached_full_attn_layer_names", None)
             if cache is None:
                 cache = {}
@@ -3020,20 +3020,21 @@ class Gemma4ForConditionalGeneration(
                 cache[keys_tuple] = matching_keys
 
             for key in matching_keys:
-                metadata = metadata_dict.get(key)
-                if metadata is not None:
-                    if hasattr(metadata, "mm_prefix_range"):
-                        metadata.mm_prefix_range = None
-                    if hasattr(metadata, "mm_prefix_range_tensor"):
-                        metadata.mm_prefix_range_tensor = None
-                    if hasattr(metadata, "mm_prefix_query_range_tensor"):
-                        metadata.mm_prefix_query_range_tensor = None
+                backend = backends.get(key)
+                if backend is not None:
+                    state = backend.forward_context_entry
+                    if hasattr(state, "mm_prefix_range"):
+                        state.mm_prefix_range = None
+                    if hasattr(state, "mm_prefix_range_tensor"):
+                        state.mm_prefix_range_tensor = None
+                    if hasattr(state, "mm_prefix_query_range_tensor"):
+                        state.mm_prefix_query_range_tensor = None
 
-        if isinstance(attn_metadata, list):
-            for ub_metadata in attn_metadata:
-                _process(ub_metadata)
-        elif isinstance(attn_metadata, dict):
-            _process(attn_metadata)
+        if isinstance(attn_backends, list):
+            for ubatch_backends in attn_backends:
+                _process(ubatch_backends)
+        else:
+            _process(attn_backends)
 
     # ------------------------------------------------------------------ #
     # Weight loading

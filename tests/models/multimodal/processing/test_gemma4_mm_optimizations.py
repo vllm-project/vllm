@@ -225,20 +225,21 @@ def test_clear_mm_prefix_for_full_attn_layers_memoization():
         )
     )
 
-    class MockMetadata:
+    class MockBackend:
         def __init__(self, prefix):
             self.mm_prefix_range = prefix
             self.mm_prefix_range_tensor = prefix
             self.mm_prefix_query_range_tensor = prefix
+            self.forward_context_entry = self
 
     layer_metadata = {
-        "model.layers.0.self_attn": MockMetadata([0, 10]),
-        "model.layers.1.self_attn": MockMetadata([0, 10]),  # sliding layer
-        "model.layers.2.self_attn": MockMetadata([0, 10]),
+        "model.layers.0.self_attn": MockBackend([0, 10]),
+        "model.layers.1.self_attn": MockBackend([0, 10]),  # sliding layer
+        "model.layers.2.self_attn": MockBackend([0, 10]),
     }
 
     mock_fc = MagicMock()
-    mock_fc.attn_metadata = layer_metadata
+    mock_fc.attn_backends = layer_metadata
 
     with patch("vllm.forward_context.get_forward_context", return_value=mock_fc):
         clear_func()
@@ -259,8 +260,8 @@ def test_clear_mm_prefix_for_full_attn_layers_memoization():
 
         # Verify cache bounding: simulate 9 different key sets
         for i in range(9):
-            dummy_dict = {f"model.layers.{i}.self_attn": MockMetadata([0, 5])}
-            mock_fc.attn_metadata = dummy_dict
+            dummy_dict = {f"model.layers.{i}.self_attn": MockBackend([0, 5])}
+            mock_fc.attn_backends = dummy_dict
             clear_func()
 
         assert len(dummy._cached_full_attn_layer_names) <= 8

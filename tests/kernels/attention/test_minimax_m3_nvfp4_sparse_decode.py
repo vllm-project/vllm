@@ -391,7 +391,7 @@ def test_o_proj_mxfp8_handoff_is_decode_only(
     assert emits(layer) is fused
     assert layer._o_proj_mxfp8 is True  # static, cached across steps
 
-    ctx.attn_metadata = {}  # no sparse metadata for this layer
+    ctx.attn_backends = {}  # no sparse metadata for this layer
     assert emits(layer) is False
 
 

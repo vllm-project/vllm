@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
@@ -226,7 +227,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
         SimpleNamespace(),
         request_state_indices=None,
         request_ids=[],
-        attn_metadata={"layer": attn_metadata},
+        attn_backends=legacy_attn_backends({"layer": attn_metadata}),
     )
 
     worker._enqueue_host_mirror()
@@ -375,7 +376,9 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         request_state_indices=None,
         request_ids=["req"],
         num_tokens=block_size,
-        attn_metadata={"target": attn_metadata, "draft": attn_metadata},
+        attn_backends=legacy_attn_backends(
+            {"target": attn_metadata, "draft": attn_metadata}
+        ),
     )
     assert target.view is not None
     target.view.cache[resident_block] = 1.0
@@ -401,7 +404,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         request_state_indices=None,
         request_ids=[],
         num_tokens=0,
-        attn_metadata={},
+        attn_backends={},
     )
     ((completion_event, _),) = worker._pending_transfer_events
     worker_meta = connector.build_connector_worker_meta()

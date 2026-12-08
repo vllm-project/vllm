@@ -23,6 +23,7 @@ from vllm.v1.outputs import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.cpu.input_batch import InputBatch
 
@@ -34,7 +35,7 @@ class KVConnector:
         self,
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None" = None,
-        attn_metadata: dict[str, Any] | None = None,
+        attn_backends: dict[str, "AttentionBackend"] | None = None,
     ) -> None:
         pass
 
@@ -71,7 +72,7 @@ class ActiveKVConnector(KVConnector):
         self,
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None" = None,
-        attn_metadata: dict[str, Any] | None = None,
+        attn_backends: dict[str, "AttentionBackend"] | None = None,
     ) -> None:
         if self._disabled:
             return
@@ -81,7 +82,7 @@ class ActiveKVConnector(KVConnector):
         self.kv_connector.handle_preemptions(kv_connector_metadata)
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         self._pending_load_kwargs = self._build_load_kwargs(
-            scheduler_output, input_batch, attn_metadata
+            scheduler_output, input_batch, attn_backends
         )
 
         if scheduler_output.has_sync_kv_loads:
@@ -94,7 +95,7 @@ class ActiveKVConnector(KVConnector):
     def _build_load_kwargs(
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None",
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, "AttentionBackend"] | None,
     ) -> dict[str, Any]:
         """Keyword args for the connector's start_load_kv()."""
         if input_batch is None:
@@ -106,8 +107,8 @@ class ActiveKVConnector(KVConnector):
             request_ids=input_batch.req_ids,
             num_tokens=input_batch.num_tokens,
         )
-        if attn_metadata is not None:
-            load_kwargs["attn_metadata"] = attn_metadata
+        if attn_backends is not None:
+            load_kwargs["attn_backends"] = attn_backends
         return load_kwargs
 
     def _start_load_kv(self) -> None:
