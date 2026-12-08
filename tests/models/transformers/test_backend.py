@@ -1684,6 +1684,22 @@ def test_convert_weights_into_quantized_experts(
             list(convert([weight]))
 
 
+def test_convert_weights_skips_transpose_before_transformers_5_21(monkeypatch):
+    """Before Transformers 5.21, whose converter patterns also match longer names
+    (e.g. a quantized `gate_up_proj_scale_inv`), `Transpose` converters are skipped."""
+    monkeypatch.setattr(transformers, "__version__", "5.20.2")
+    model = nn.Module()
+    model.gate = nn.Linear(8, 4, bias=False)
+    transpose = WeightConverter(
+        "gate_kernel", "gate.weight", operations=[core_model_loading.Transpose()]
+    )
+    weight = ("model.gate_kernel", torch.rand(8, 4))
+
+    converted = list(_stub_for(model, transpose)._apply_conversion_mapping([weight]))
+
+    assert [(name, t is weight[1]) for name, t in converted] == [(weight[0], True)]
+
+
 def test_converted_weight_with_no_module_is_left_to_the_loader():
     """A converted weight that no module on this rank loads (e.g. an MTP layer the
     loader ignores) is passed on unconverted for the loader to drop or report."""

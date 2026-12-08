@@ -438,6 +438,12 @@ class Base(
         orig_to_new_renaming: list[WeightRenaming] = []
         orig_to_new_regex: dict[re.Pattern, str | None] = {}
         self.weight_converters: list[WeightConverter] = []
+        ops = ["Chunk", "Split", "Concatenate"]
+        # Before 5.21, Transformers' converter patterns also match longer names (e.g.
+        # a quantized checkpoint's `gate_up_proj_scale_inv`), which `Transpose` can't
+        # size
+        if Version(transformers.__version__) >= Version("5.21"):
+            ops.append("Transpose")
 
         for mapping in self._weight_conversions():
             # Handle weights which have been renamed in Transformers
@@ -447,7 +453,7 @@ class Base(
             # except into or from a number of tensors read from the config
             # TODO: Use `isinstance` once the minimum Transformers version is >= 5.20
             elif isinstance(mapping, WeightConverter) and all(
-                type(op).__name__ in ("Chunk", "Split", "Concatenate", "Transpose")
+                type(op).__name__ in ops
                 and getattr(op, "num_shards_attribute", None) is None
                 for op in mapping.operations
             ):
