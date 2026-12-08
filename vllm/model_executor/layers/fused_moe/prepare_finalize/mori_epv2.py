@@ -444,10 +444,8 @@ class MoriEPv2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         dispatch_ids: torch.Tensor,
         dispatch_recv_token_num: torch.Tensor,
     ) -> mk.PrepareResultType:
-        # Every one of the world_size * stride rows is an input and the holes
-        # are already routed off this rank. The received-row count would only
-        # repeat the row count, and AITER's MXFP4 path faults on small batches
-        # given one, so the experts get none.
+        # All world_size * stride rows are expert inputs; the holes are routed
+        # off this rank. No received-row count, as on the compact receive.
         return dispatch_a1, dispatch_scale, None, dispatch_ids, dispatch_weights
 
     @staticmethod

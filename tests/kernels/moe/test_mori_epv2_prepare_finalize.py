@@ -771,12 +771,6 @@ class _SegmentedOp(FakeOp):
     def dispatch_recv(self):
         pass
 
-    def combine_send(self, *args, **kwargs):
-        return FakeOp.combine(self, *args, **kwargs)
-
-    def combine_recv(self):
-        pass
-
 
 def _prepare_segmented(
     monkeypatch, op, num_tokens_across_dp, num_tokens=4, aiter=True, capturing=False
