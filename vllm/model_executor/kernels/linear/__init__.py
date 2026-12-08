@@ -40,6 +40,7 @@ from vllm.model_executor.kernels.linear.fp8.cpu import (
     CPUFp8PerTensorLinearKernel,
     CPUFp8W8A8BlockLinearKernel,
     CPUFp8W8A8LinearKernel,
+    CPUFp8W8A16BlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.cutlass import (
     CutlassFp8BlockLinearKernel,
@@ -155,6 +156,9 @@ from vllm.model_executor.kernels.linear.mxfp4.aiter import (
 )
 from vllm.model_executor.kernels.linear.mxfp4.b12x import (
     B12xMxFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mxfp4.cpu import (
+    CPUMxFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp4.emulation import (
     EmulationMxfp4LinearKernel,
@@ -567,7 +571,8 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         # To be added
     ],
     PlatformEnum.CPU: [
-        # To be added
+        CPUFp8W8A16BlockLinearKernel,
+        CPUFp8ChannelWiseLinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW8A16Fp8LinearKernel,
@@ -677,6 +682,9 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
         EmulationMxfp4LinearKernel,
+    ],
+    PlatformEnum.CPU: [
+        CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUMxFp4LinearKernel,
