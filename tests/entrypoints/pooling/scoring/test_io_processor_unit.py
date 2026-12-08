@@ -669,16 +669,16 @@ def test_scoring_keeps_initialized_config_with_checkpoint_fallback(
         (
             ChatTemplateConfig(default_chat_template_kwargs={"suffix": None}),
             None,
-            "None",
+            "a",
         ),
         (
             ChatTemplateConfig(default_chat_template_kwargs={"suffix": "auto"}),
             None,
-            "auto",
+            "a",
         ),
     ],
 )
-def test_scoring_overrides_checkpoint_template_kwargs(
+def test_scoring_merges_checkpoint_template_kwargs(
     multimodal_reranker_processor, request_kwargs, suffix
 ):
     prompt, _ = multimodal_reranker_processor.get_score_prompt(
