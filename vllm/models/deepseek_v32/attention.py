@@ -129,6 +129,7 @@ class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
+    supports_sparse_pcp_cudagraph: bool = True
 
     def __init__(
         self,
