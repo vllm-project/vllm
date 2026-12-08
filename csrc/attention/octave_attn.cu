@@ -432,8 +432,16 @@ __global__ void __launch_bounds__(128)
       }
 
       // Rows two at a time: unrolling all of them kept too much live and
-      // spilled to scratch on gfx11.
-  #pragma unroll 2
+      // spilled to scratch on gfx11. gfx1151 takes them one at a time above
+      // ROWS = 16, and at ROWS = 16 below clang 23 (e.g. ROCm 7.2), which
+      // spills one VGPR there.
+  #if defined(__gfx1151__)
+      constexpr int R_UNROLL =
+          ROWS > 16 || (ROWS == 16 && __clang_major__ < 23) ? 1 : 2;
+  #else
+      constexpr int R_UNROLL = 2;
+  #endif
+  #pragma unroll R_UNROLL
       for (int r = 0; r < ROWS; ++r) {
         const int* qr = q8[r];
         float sk = 0.f;
