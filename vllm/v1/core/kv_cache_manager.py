@@ -592,7 +592,7 @@ class KVCacheManager:
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
-
+            available_slabs = self.slab_pool.get_num_free_slabs() - watermark_blocks
             slabs_needed = self.coordinator.get_num_slabs_to_allocate(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
@@ -604,10 +604,9 @@ class KVCacheManager:
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
+                available_slabs=available_slabs,
             )
-            full_sequence_shortfall = (
-                slabs_needed + watermark_blocks - self.slab_pool.get_num_free_slabs()
-            )
+            full_sequence_shortfall = slabs_needed - available_slabs
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
 
@@ -633,6 +632,7 @@ class KVCacheManager:
 
         # Keep reserved blocks and the watermark free for other requests.
         headroom = reserved_blocks + watermark_blocks
+        available_slabs = self.slab_pool.get_num_free_slabs() - headroom
         computed_tokens = num_local_computed_tokens + num_external_computed_tokens
         slabs_needed = self.coordinator.get_num_slabs_to_allocate(
             request_id=request.request_id,
@@ -644,8 +644,8 @@ class KVCacheManager:
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
             num_prompt_tokens=request.num_prompt_tokens,
+            available_slabs=available_slabs,
         )
-        available_slabs = self.slab_pool.get_num_free_slabs() - headroom
         deficit = max(slabs_needed - available_slabs, full_sequence_shortfall)
         if deficit > 0 and (
             self.reclaim_blocks is None

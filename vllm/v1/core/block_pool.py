@@ -846,25 +846,19 @@ class BlockPool:
 
     def _block_to_evict(self) -> KVCacheBlock | None:
         slab = self.slab_pool.free_slab_queue.peekleft()
-        if slab is not None and not self.slab_pool.cached_counts[slab.block_id]:
-            return None
-        victim = self._oldest_reclaimable_block(allow_pending_reads=slab is None)
-        if victim is not None:
-            block_id, released = victim
-            if slab is None or released <= self.slab_pool.last_release[slab.block_id]:
-                return self.blocks[block_id]
-        return None
-
-    def _oldest_reclaimable_block(
-        self, *, allow_pending_reads: bool
-    ) -> tuple[int, int] | None:
-        """Oldest free block in a held slab, with its release order."""
+        cutoff = None
+        if slab is not None:
+            if not self.slab_pool.cached_counts[slab.block_id]:
+                return None
+            cutoff = self.slab_pool.last_release[slab.block_id]
         pending = None
         for block_id, released in self._free_block_order.items():
+            if cutoff is not None and released > cutoff:
+                break
             if block_id not in self._reuse_watchers:
-                return block_id, released
-            if allow_pending_reads and pending is None:
-                pending = block_id, released
+                return self.blocks[block_id]
+            if slab is None and pending is None:
+                pending = self.blocks[block_id]
         return pending
 
     def _uncached_successor(self, block: KVCacheBlock | None) -> KVCacheBlock | None:
@@ -1068,6 +1062,8 @@ class BlockPool:
             for block in hit_blocks
             if not block.is_null and block.ref_cnt == 0
         }
+        if k == 1:
+            return num_blocks + len(free_hit_ids)
         idle_hit_slabs = {i // k for i in free_hit_ids if ref_counts[i // k] == 0}
         usable_blocks = 0
         if not self.slab_pool.get_num_free_slabs():

@@ -172,8 +172,9 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        available_slabs: int | None = None,
     ) -> int:
-        """Get the number of free slabs allocating for the request takes.
+        """Estimate the number of free slabs the request needs.
 
         Args:
             request_id: The request ID.
@@ -197,12 +198,14 @@ class KVCacheCoordinator(ABC):
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
                 to select reusable prefill checkpoints.
+            available_slabs: Admission budget. When an upper bound already
+                fits, return it without inspecting the free blocks.
 
         Returns:
-            The number of free slabs to take.
+            A conservative estimate in slabs.
 
         """
-        num_slabs = 0
+        demands: list[tuple[BlockPool, int, Sequence[KVCacheBlock]]] = []
         for i, manager in enumerate(self.single_type_managers):
             pool = manager.block_pool
             hits: Sequence[KVCacheBlock] = ()
@@ -254,8 +257,14 @@ class KVCacheCoordinator(ABC):
                 hits = manager.blocks_to_touch(
                     new_computed_blocks[i], total_computed_tokens
                 )
-            num_slabs += pool.get_num_slabs_to_allocate(num_blocks, hits)
-        return num_slabs
+            demands.append((pool, num_blocks, hits))
+
+        if available_slabs is not None:
+            # Each new block or prefix hit can take at most one free slab.
+            upper_bound = sum(n + len(hits) for _, n, hits in demands)
+            if upper_bound <= available_slabs:
+                return upper_bound
+        return sum(pool.get_num_slabs_to_allocate(n, hits) for pool, n, hits in demands)
 
     def allocate_new_computed_blocks(
         self,
