@@ -13,7 +13,8 @@ use llm_multimodal::{Modality, PromptReplacement};
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 
 use super::{
-    MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
+    MmCacheItem, MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia,
+    ResolvedPlaceholder,
 };
 use crate::error::Result;
 
@@ -63,7 +64,7 @@ impl MultimodalModelInfo {
         let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
         for (index, (media, key)) in sources.into_iter().enumerate() {
-            if let Some((data, replacement)) = cache.get_cached(&key) {
+            if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
                 slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
                 continue;
             }
@@ -90,9 +91,12 @@ impl MultimodalModelInfo {
                 izip!(positions, replacements, items)
             {
                 let occurrences = NonZeroUsize::MIN.saturating_add(duplicates.len());
-                let (data, replacement) = cache.put_or_inline(
+                let MmCacheItem { data, replacement } = cache.put_or_inline(
                     &item.mm_hash,
-                    (item.data, Arc::new(replacement)),
+                    MmCacheItem {
+                        data: item.data,
+                        replacement: Arc::new(replacement),
+                    },
                     occurrences,
                 );
                 item.data = data;
@@ -131,8 +135,7 @@ pub(super) fn test_shm_cache() -> Arc<MmProcessorCache> {
 
 #[cfg(test)]
 pub(super) fn is_address_item(item: &MmKwargsItem) -> bool {
-    item.len() == 3
-        && item.contains_key("address")
+    item.contains_key("address")
         && item.contains_key("monotonic_id")
         && item.contains_key("signature")
 }
@@ -149,6 +152,10 @@ pub(super) mod tests {
             _ => panic!("address item `{key}` should be an int"),
         };
         (get("address"), get("monotonic_id"))
+    }
+
+    fn entry(data: MmKwargsItem, replacement: Arc<PromptReplacement>) -> MmCacheItem {
+        MmCacheItem { data, replacement }
     }
 
     fn test_replacement() -> PromptReplacement {
@@ -172,9 +179,12 @@ pub(super) mod tests {
     #[test]
     fn duplicate_put_preserves_cached_replacement_and_address() {
         let cache = test_shm_cache();
-        let (sent, replacement) = cache.put_or_inline(
+        let MmCacheItem {
+            data: sent,
+            replacement,
+        } = cache.put_or_inline(
             "uuid:uuid-1",
-            (test_item(11), Arc::new(test_replacement())),
+            entry(test_item(11), Arc::new(test_replacement())),
             NonZeroUsize::MIN,
         );
         assert!(is_address_item(&sent));
@@ -182,15 +192,22 @@ pub(super) mod tests {
         let mut other_replacement = test_replacement();
         other_replacement.tokens.push(151_655);
         let other_replacement = Arc::new(other_replacement);
-        let (inline, inline_replacement) = cache.put_or_inline(
+        let MmCacheItem {
+            data: inline,
+            replacement: inline_replacement,
+        } = cache.put_or_inline(
             "uuid:uuid-1",
-            (test_item(22), Arc::clone(&other_replacement)),
+            entry(test_item(22), Arc::clone(&other_replacement)),
             NonZeroUsize::MIN,
         );
         assert_eq!(inline, test_item(22));
         assert!(Arc::ptr_eq(&inline_replacement, &other_replacement));
 
-        let Some((hit, cached_replacement)) = cache.get_cached("uuid:uuid-1") else {
+        let Some(MmCacheItem {
+            data: hit,
+            replacement: cached_replacement,
+        }) = cache.get_cached("uuid:uuid-1")
+        else {
             panic!("uuid-1 should be cached");
         };
         assert!(Arc::ptr_eq(&cached_replacement, &replacement));
@@ -200,11 +217,13 @@ pub(super) mod tests {
     #[tokio::test]
     async fn cold_content_duplicates_share_one_result_in_request_order() {
         let cache = test_shm_cache();
-        let (hot, _) = cache.put_or_inline(
-            "content:hot",
-            (test_item(0), Arc::new(test_replacement())),
-            NonZeroUsize::MIN,
-        );
+        let hot = cache
+            .put_or_inline(
+                "content:hot",
+                entry(test_item(0), Arc::new(test_replacement())),
+                NonZeroUsize::MIN,
+            )
+            .data;
         let info = super::super::tests::qwen3_vl_info();
         let placeholder = &info.image.as_ref().unwrap().placeholder;
         let keys = ["content:a", "uuid:b", "content:hot", "content:a", "uuid:b"];
