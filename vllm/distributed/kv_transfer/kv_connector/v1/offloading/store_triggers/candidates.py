@@ -126,7 +126,6 @@ def select_store_candidates(
 
         if num_chunks <= start_chunk_idx:
             continue
-        offload_keys = group_state.offload_keys[start_chunk_idx:num_chunks]
         # For each chunk, take the last corresponding GPU block. For
         # blocks_per_chunk=3 and GPU block IDs 1 5 6 7 2 4 9 3 8,
         # this selects GPU blocks 6 4 8.
@@ -136,7 +135,7 @@ def select_store_candidates(
             start_chunk_idx * blocks_per_chunk + blocks_per_chunk - 1 : num_chunks
             * blocks_per_chunk : blocks_per_chunk
         ]
-        assert len(offload_keys) == len(offload_block_ids)
+        assert len(offload_block_ids) == num_chunks - start_chunk_idx
 
         # Use reachable_block_mask to filter unreachable chunks
         # (SWA/Mamba sparsity + retention interval).
@@ -162,9 +161,7 @@ def select_store_candidates(
                 reachable_boundaries=reachable_boundaries,
             )
 
-        for key_idx, (offload_key, block_id) in enumerate(
-            zip(offload_keys, offload_block_ids)
-        ):
+        for key_idx, block_id in enumerate(offload_block_ids):
             if block_id == 0:
                 continue
             abs_chunk_idx = start_chunk_idx + key_idx
@@ -197,7 +194,7 @@ def select_store_candidates(
                 for b in range(blocks_per_chunk)
             ):
                 continue
-            new_offload_keys.append(offload_key)
+            new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
     return StoreCandidates(
