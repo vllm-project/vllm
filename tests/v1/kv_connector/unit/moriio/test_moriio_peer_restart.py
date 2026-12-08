@@ -225,7 +225,7 @@ def test_write_proceeds_once_a_new_handshake_built_sessions():
     assert worker.moriio_wrapper.sent == []
 
 
-def test_failed_transfer_tells_the_consumer_and_drops_older_sessions():
+def test_failed_transfer_drops_older_sessions_and_frees_only_the_source():
     worker = _producer({f"{PEER}_dp0": "inc-1"})
     info = RemoteAllocInfo(block_ids=[[2]], decode_dp_rank=0, incarnation="inc-1")
     worker.moriio_wrapper.done_remote_allocate_req_dict["tA"] = info
@@ -235,12 +235,12 @@ def test_failed_transfer_tells_the_consumer_and_drops_older_sessions():
 
     # Sessions to the incarnation that allocated stay; older ones would go.
     assert worker.dropped == [(PEER, "inc-1")]
-    assert worker.moriio_wrapper.sent == [
-        ("tA", "10.0.0.1", NOTIFY_PORT + get_port_offset(0, 0, 1), "write_failed")
-    ]
-    # Reported once even if another layer's task fails too.
+    # A submitted write may still land, so the consumer keeps its blocks.
+    assert worker.moriio_wrapper.sent == []
+    assert [ack.transfer_id for ack in worker.moriio_wrapper.done_req_ids] == ["tA"]
+    # Released once even if another layer's task fails too.
     writer._handle_write_error(_task(), TransferError("retry exceeded"))
-    assert len(worker.moriio_wrapper.sent) == 1
+    assert [ack.transfer_id for ack in worker.moriio_wrapper.done_req_ids] == ["tA"]
 
 
 def test_other_errors_keep_the_old_behavior():
