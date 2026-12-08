@@ -574,10 +574,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logprobs_mode=self.model_config.logprobs_mode,
             )
             self.structured_outputs_worker = StructuredOutputsWorker(
-                max_num_logits=self.max_num_reqs * self.decode_query_len,
-                vocab_size=self.vocab_size,
-                device=self.device,
-                mask_stride=self.decode_query_len,
+                vocab_size=self.vocab_size, mask_stride=self.decode_query_len
             )
 
         if self.is_pooling_model and self.is_last_pp_rank:

@@ -172,11 +172,6 @@ os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
 # https://github.com/vllm-project/vllm/issues/10619.
 os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
 
-# DO NOT MERGE: wait after every HIP kernel and copy so a GPU memory access
-# fault aborts while the faulting launch is on the Python stack.
-os.environ.setdefault("AMD_SERIALIZE_KERNEL", "3")
-os.environ.setdefault("AMD_SERIALIZE_COPY", "3")
-
 # Enable Triton autotuning result caching to disk by default.
 # Without this, Triton re-runs autotuning on every process restart,
 # adding significant latency to the first inference request.
