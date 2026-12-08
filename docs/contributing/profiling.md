@@ -53,6 +53,9 @@ different sessions do not overwrite each other.
     To stop the profiler - it flushes out all the profile trace files to the directory. This takes time, for example for about 100 requests worth of data for a llama 70b, it takes about 10 minutes to flush out on a H100.
     The engine client waits for this flush to complete without timing out, so simply allow the stop call to run to completion.
 
+!!! note
+    On AMD ROCm, vLLM sets `ROCPROFILER_REGISTER_FORCE_LOAD=0` unless it or `ROCP_TOOL_LIBRARIES` is already set, so that worker processes record GPU kernels. With `ROCPROFILER_REGISTER_FORCE_LOAD=1`, worker traces can contain no GPU events.
+
 ### Example commands and usage
 
 #### Offline Inference
