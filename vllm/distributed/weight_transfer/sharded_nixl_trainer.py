@@ -418,8 +418,9 @@ class ShardedNIXLTrainerWeightTransferEngine(
     def shutdown(self) -> None:
         if self._server is None:
             return
+        # bounded: `close` kills a server that hangs here
         with contextlib.suppress(Exception):
-            self._rpc("shutdown")
+            self._remote("shutdown").result(timeout=_STOP_TIMEOUT_S)
         self._server.close()
         self._server = None
         self._inflight.clear()
