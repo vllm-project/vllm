@@ -1621,6 +1621,26 @@ def test_token_logprobs_large_batch_int64_row_offset():
     )
 
 
+def test_selected_token_rank_masks_padding_for_neg_inf_logit():
+    """Padding lanes must not count when the selected logit is -inf."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernels are Triton")
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+    vocab_size = 32000
+    selected_token = 0
+    device = torch.device(current_platform.device_type)
+    logits = torch.zeros((1, vocab_size), device=device, dtype=torch.float32)
+    logits[0, selected_token] = float("-inf")
+    sampled_token_ids = torch.tensor(
+        [selected_token], device=logits.device, dtype=torch.int64
+    )
+
+    result = compute_topk_scores(logits, 0, sampled_token_ids)
+
+    assert result.selected_token_ranks.item() == vocab_size
+
+
 @pytest.mark.parametrize("split_topk", [False, True])
 @pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
 def test_chunked_prompt_logprobs_match_unchunked(
