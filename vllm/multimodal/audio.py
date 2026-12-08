@@ -540,15 +540,18 @@ def find_split_point(
     """
     segment = wav[start_idx:end_idx]
 
-    # Calculate RMS energy in small windows
-    min_energy = math.inf
-    quietest_idx = start_idx
-
-    for i in range(0, len(segment) - min_energy_window, min_energy_window):
-        window = segment[i : i + min_energy_window]
-        energy = (window**2).mean() ** 0.5
-        if not math.isnan(energy) and energy < min_energy:
-            quietest_idx = i + start_idx
-            min_energy = energy
-
-    return quietest_idx
+    # RMS energy of consecutive windows starting at multiples of
+    # `min_energy_window`, as many as fit before the last window's length.
+    num_windows = len(range(0, len(segment) - min_energy_window, min_energy_window))
+    if num_windows == 0:
+        return start_idx
+    windows = segment[: num_windows * min_energy_window].reshape(
+        num_windows, min_energy_window
+    )
+    energy = np.sqrt((windows**2).mean(axis=1))
+    valid = ~np.isnan(energy)
+    if not valid.any():
+        return start_idx
+    # The first window with the lowest energy, skipping NaN windows.
+    quietest = int(np.argmin(np.where(valid, energy, np.inf)))
+    return start_idx + quietest * min_energy_window
