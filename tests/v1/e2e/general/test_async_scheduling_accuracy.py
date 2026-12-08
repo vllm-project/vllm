@@ -5,7 +5,10 @@
 Complements the strict Flex/FP32 invariance checks in test_async_scheduling.py.
 """
 
+import copy
+import functools
 import os
+from contextlib import ExitStack
 from dataclasses import replace
 from typing import Any
 
@@ -33,7 +36,7 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.platforms import current_platform
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.utils.torch_utils import set_default_torch_num_threads
-from vllm.v1.metrics.reader import Metric
+from vllm.v1.metrics.reader import Counter, Metric
 
 MODEL = "Qwen/Qwen3-0.6B"
 EAGLE3_TARGET_MODEL = "meta-llama/Llama-3.2-1B-Instruct"
@@ -107,14 +110,24 @@ def test_without_spec_decoding(
     run_tests(vllm_runner, hf_runner, MODEL, test_configs, test_sampling_params)
 
 
+def _enable_rocm_batch_invariance(monkeypatch: pytest.MonkeyPatch) -> None:
+    if current_platform.is_rocm():
+        # hipBLASLt picks GEMM solutions by batch shape, so sync and async runs
+        # can flip near-tie greedy tokens and shift spec-decode acceptance.
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+
+
 @single_gpu_only
 @large_gpu_mark(min_gb=16)
 def test_with_eagle3_spec_decoding(
     vllm_runner: type[VllmRunner],
     hf_runner: type[HfRunner],
     sample_json_schema,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Check accuracy and acceptance, including drafts that exceed model length."""
+    _enable_rocm_batch_invariance(monkeypatch)
     spec_config = {
         "method": "eagle3",
         "num_speculative_tokens": 2,
@@ -174,11 +187,7 @@ def test_with_ngram_gpu_spec_decoding(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Check ngram accuracy and acceptance across scheduling configurations."""
-    if current_platform.is_rocm():
-        # hipBLASLt picks GEMM solutions by batch shape, so sync and async runs
-        # can flip near-tie greedy tokens and shift ngram acceptance.
-        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    _enable_rocm_batch_invariance(monkeypatch)
     ngram_gpu_config = {
         "method": "ngram_gpu",
         "num_speculative_tokens": 3,
@@ -233,8 +242,13 @@ def run_tests(
     # Per-request budgets also reject systematic errors below the scalar bounds.
     tolerance = AccuracyTolerance(logprob_atol=0.5, greedy_atol=0.25)
     # These short CPU reductions cost more to distribute across a thread pool.
-    with set_default_torch_num_threads(1), hf_runner(model) as hf:
+    with set_default_torch_num_threads(1), hf_runner(model) as hf, ExitStack() as stack:
         hf.model.eval()
+        # The reference rounds in the model dtype too. An FP32 copy, built on
+        # first use, rescores the requests the reference rejects.
+        exact = functools.cache(lambda: copy.deepcopy(hf.model).float())
+        # Pass or fail, drop it before the runner releases its GPU memory.
+        stack.callback(exact.cache_clear)
         for config, batches, _ in outputs:
             assert len(batches) == len(test_sampling_params)
             for baseline_batch, batch, overrides in zip(
@@ -261,6 +275,7 @@ def run_tests(
                         params,
                         tolerance,
                         context,
+                        exact,
                     )
                 print(f"ACCURACY PASSED: config=[{config}], params={overrides}")
 
@@ -286,7 +301,7 @@ def run_tests(
                         f"{context}: acceptance={actual}, baseline={baseline}"
                     )
                 else:
-                    assert actual > 0.1, f"{context}: acceptance={actual}"
+                    assert actual > 1.1, f"{context}: acceptance={actual}"
 
 
 def run_test(
@@ -340,7 +355,7 @@ def run_test(
         **cache_arg,
     ) as vllm_model:
         results = []
-        acceptance_rates: list[float] | None = [] if spec_decoding else None
+        acceptance_lengths: list[float] | None = [] if spec_decoding else None
         for override_params in sampling_param_tests:
             metrics_before = vllm_model.llm.get_metrics()
             print(f"----------- RUNNING PARAMS: {override_params}")
@@ -351,10 +366,12 @@ def run_test(
                 )
             )
             metrics_after = vllm_model.llm.get_metrics()
-            if acceptance_rates is not None:
-                acceptance_rate = _get_acceptance_rate(metrics_before, metrics_after)
-                acceptance_rates.append(acceptance_rate)
-                print(f"ACCEPTANCE RATE {acceptance_rate}")
+            if acceptance_lengths is not None:
+                acceptance_length = _get_acceptance_length(
+                    metrics_before, metrics_after
+                )
+                acceptance_lengths.append(acceptance_length)
+                print(f"ACCEPTANCE RATE {acceptance_length}")
 
             if test_preemption:
                 preemptions = _get_count(
@@ -381,7 +398,7 @@ def run_test(
                 f"{test_config}: structured sampling parameters had no effect"
             )
 
-    return test_config, results, acceptance_rates
+    return test_config, results, acceptance_lengths
 
 
 def _result_signature(requests):
@@ -396,18 +413,19 @@ def _result_signature(requests):
     ]
 
 
-def _get_acceptance_rate(before: list[Metric], after: list[Metric]) -> float:
-    draft = _get_count(before, after, "vllm:spec_decode_num_draft_tokens")
+def _get_acceptance_length(before: list[Metric], after: list[Metric]) -> float:
+    draft = _get_count(before, after, "vllm:spec_decode_num_drafts")
     accept = _get_count(before, after, "vllm:spec_decode_num_accepted_tokens")
     assert draft > 0, "speculative test did not draft any tokens"
-    assert 0 <= accept <= draft, f"invalid acceptance counters: {accept=}, {draft=}"
-    return accept / draft
+    return 1 + accept / draft
 
 
 def _get_count(before: list[Metric], after: list[Metric], name: str) -> int:
-    before_val = next(m.value for m in before if m.name == name)
-    after_val = next(m.value for m in after if m.name == name)
-    return after_val - before_val
+    before_metric = next(m for m in before if m.name == name)
+    after_metric = next(m for m in after if m.name == name)
+    assert isinstance(before_metric, Counter)
+    assert isinstance(after_metric, Counter)
+    return after_metric.value - before_metric.value
 
 
 @pytest.mark.parametrize(
@@ -519,6 +537,50 @@ def test_accuracy_checks_reject_systematic_sub_bound_errors():
     check_accuracy_budget(
         [torch.tensor([0.03, 0.07])], [0.125, 0.125], tolerance, "control variation"
     )
+
+
+def test_logprob_check_allows_only_measured_reference_rounding():
+    tolerance = AccuracyTolerance(logprob_atol=0.5, greedy_atol=0.25)
+    reference = torch.tensor([3.0, 2.0, -2.0]).log_softmax(-1)
+    exact = reference - 0.3
+
+    def check(*witnesses, below=0.6):
+        scores = {i: Logprob(float(reference[i]) - below, i + 1) for i in (0, 1)}
+        stacked = torch.stack(witnesses) if witnesses else None
+        return check_logprobs(scores, reference, 0, 2, tolerance, "scores", stacked)
+
+    # 0.6 from the reference, but 0.3 from FP32, which the reference misses by 0.3.
+    # The returned errors feed the request budget and stay relative to the reference.
+    assert check(exact).tolist() == pytest.approx([0.6, 0.6])
+    # Any recomputation of the reference that far from FP32 allows as much.
+    check(reference, reference + 0.3)
+    for witnesses in [(), (reference,), (reference + 0.2,), (reference, reference)]:
+        with pytest.raises(AssertionError, match="error="):
+            check(*witnesses)
+    # A score the reference accepts passes wherever FP32 lies.
+    check(reference + 0.3, below=0.45)
+
+
+def test_greedy_check_allows_only_fp32_near_ties():
+    tolerance = AccuracyTolerance(logprob_atol=0.5, greedy_atol=0.25)
+    logits = torch.tensor([3.0, 2.6, -2.0])
+
+    def choose(*witnesses):
+        stacked = torch.stack(witnesses) if witnesses else None
+        return check_greedy_token(logits, 1, tolerance, "choice", stacked)
+
+    # The reference puts token 1 0.4 below the best; FP32 puts it 0.1 below.
+    near_tie = torch.tensor([3.0, 2.9, -2.0])
+    assert choose(near_tie) == pytest.approx(0.4)
+    # Only FP32 excuses a choice, and only within the unchanged bound: the
+    # reference calling it a near-tie at another batch size does not.
+    near_miss = torch.tensor([3.0, 2.7, -2.0])
+    for witnesses in [(), (logits,), (near_miss,), (logits, near_tie)]:
+        with pytest.raises(AssertionError, match="logit gap"):
+            choose(*witnesses)
+    # Everything the reference accepts on its own still passes.
+    reference_only = torch.tensor([3.0, 2.8, -2.0])
+    check_greedy_token(reference_only, 1, tolerance, "choice", torch.stack([logits]))
 
 
 def _divergence_request(

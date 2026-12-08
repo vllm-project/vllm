@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +21,7 @@ from tests.entrypoints.openai.utils import (
 from tests.utils import RemoteOpenAIServer
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import MultiModalConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     RequestResponseMetadata,
@@ -51,9 +52,11 @@ from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser import HarmonyParser
+from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -142,8 +145,10 @@ def gptoss_speculative_server(default_server_args: list[str]):
     )
     server_args = default_server_args + [
         "--speculative-config",
-        f'{{"model": "{GPT_OSS_SPECULATOR_NAME}", '
-        f'"method": "eagle3", "num_speculative_tokens": 3}}',
+        (
+            f'{{"model": "{GPT_OSS_SPECULATOR_NAME}", '
+            f'"method": "eagle3", "num_speculative_tokens": 3}}'
+        ),
         f"--attention-backend={attention_backend}",
     ]
     # gpt-oss requires AITER unified attention on ROCm
@@ -529,7 +534,7 @@ BASE_MODEL_PATHS = [
 ]
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "any"
 
@@ -539,6 +544,7 @@ class MockModelConfig:
     task = "generate"
     runner_type = "generate"
     model = MODEL_NAME
+    served_model_name = MODEL_NAME
     tokenizer = MODEL_NAME
     trust_remote_code = False
     tokenizer_mode = "auto"
@@ -571,15 +577,16 @@ class MockModelConfig:
         return 50257
 
 
-@dataclass
+@dataclass(slots=True)
 class MockParallelConfig:
     _api_process_rank: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class MockVllmConfig:
     model_config: MockModelConfig
     parallel_config: MockParallelConfig
+    kv_transfer_config: object | None = None
 
 
 def _build_renderer(model_config: MockModelConfig):
@@ -590,14 +597,19 @@ def _build_renderer(model_config: MockModelConfig):
 
 
 def _build_online_renderer(
-    engine, model_registry: OpenAIModelRegistry
+    engine,
+    model_registry: OpenAIModelRegistry,
+    *,
+    enable_prompt_token_ids: bool = False,
 ) -> OnlineRenderer:
+    engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+    )
     return OnlineRenderer(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
+        enable_prompt_token_ids=enable_prompt_token_ids,
     )
 
 
@@ -616,20 +628,23 @@ def _build_serving_chat(
     reasoning_parser: str = "",
     tool_parser: str | None = None,
     enable_auto_tools: bool = False,
+    enable_prompt_token_ids: bool = False,
 ) -> OpenAIServingChat:
     models = OpenAIServingModels(
         engine_client=engine,
         base_model_paths=BASE_MODEL_PATHS,
     )
-    online_renderer = _build_online_renderer(engine, models.registry)
+    online_renderer = _build_online_renderer(
+        engine,
+        models.registry,
+        enable_prompt_token_ids=enable_prompt_token_ids,
+    )
 
     serving_chat = OpenAIServingChat(
         engine,
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
         reasoning_parser=reasoning_parser,
         tool_parser=tool_parser,
@@ -747,39 +762,48 @@ async def test_streaming_chunks_keep_usage_and_metadata(raw):
         )
     ]
     if raw:
-        assert all(isinstance(chunk, ChatCompletionStreamResponse) for chunk in chunks)
+        responses = [
+            chunk for chunk in chunks if isinstance(chunk, ChatCompletionStreamResponse)
+        ]
+        assert len(responses) == len(chunks)
     else:
-        assert chunks[-1] == "data: [DONE]\n\n"
-        first = json.loads(chunks[0].removeprefix("data: "))
+        frames = [chunk for chunk in chunks if isinstance(chunk, str)]
+        assert len(frames) == len(chunks)
+        assert frames[-1] == "data: [DONE]\n\n"
+        first = json.loads(frames[0].removeprefix("data: "))
         assert first["choices"][0]["logprobs"] is None
-        usage = json.loads(chunks[-2].removeprefix("data: "))
+        usage = json.loads(frames[-2].removeprefix("data: "))
         assert "system_fingerprint" not in usage
         assert "prompt_tokens_details" not in usage["usage"]
-        chunks = [
+        responses = [
             ChatCompletionStreamResponse.model_validate_json(
-                chunk.removeprefix("data: ")
+                frame.removeprefix("data: ")
             )
-            for chunk in chunks[:-1]
+            for frame in frames[:-1]
         ]
-    assert len(chunks) == 3
-    assert chunks[0].choices[0].delta.role == "assistant"
-    assert chunks[1].choices[0].delta.content == "Hello"
-    assert chunks[1].choices[0].finish_reason == "stop"
-    assert chunks[2].choices == []
-    assert chunks[2].usage.prompt_tokens == 3
-    assert chunks[2].usage.completion_tokens == 2
+    assert len(responses) == 3
+    assert responses[0].choices[0].delta.role == "assistant"
+    assert responses[1].choices[0].delta.content == "Hello"
+    assert responses[1].choices[0].finish_reason == "stop"
+    assert responses[2].choices == []
+    assert responses[2].usage is not None
+    assert responses[2].usage.prompt_tokens == 3
+    assert responses[2].usage.completion_tokens == 2
+    assert metadata.final_usage_info is not None
     assert metadata.final_usage_info.total_tokens == 5
 
 
 @pytest.mark.asyncio
-async def test_streaming_serialization_failure_emits_error_and_done():
+async def test_streaming_serialization_failure_emits_error_and_done(
+    monkeypatch: pytest.MonkeyPatch,
+):
     serving = _build_minimal_metrics_serving_chat(False)
     serving.parser_cls = HarmonyParser
     parser = MagicMock()
     parser.parse_delta.return_value = DeltaMessage(
         content="Hello", extra_object=object()
     )
-    serving._make_parser = MagicMock(return_value=parser)
+    monkeypatch.setattr(serving, "_make_parser", MagicMock(return_value=parser))
     request = ChatCompletionRequest(
         model="test-model", messages=[{"role": "user", "content": "Test"}], stream=True
     )
@@ -805,7 +829,9 @@ async def test_streaming_serialization_failure_emits_error_and_done():
 @pytest.mark.parametrize(
     "failure", ["parser", "before_first", "after_content", "generation"]
 )
-async def test_streaming_errors_preserve_envelope(raw, failure):
+async def test_streaming_errors_preserve_envelope(
+    raw, failure, monkeypatch: pytest.MonkeyPatch
+):
     serving = _build_minimal_metrics_serving_chat(False)
     error = (
         GenerationError("backend failed")
@@ -814,7 +840,7 @@ async def test_streaming_errors_preserve_envelope(raw, failure):
     )
     if failure == "parser":
         serving.parser_cls = HarmonyParser
-        serving._make_parser = MagicMock(side_effect=error)
+        monkeypatch.setattr(serving, "_make_parser", MagicMock(side_effect=error))
 
     async def results():
         if failure == "after_content":
@@ -854,8 +880,10 @@ async def test_streaming_errors_preserve_envelope(raw, failure):
     else:
         assert chunks[-1] == "data: [DONE]\n\n"
         assert chunks.count("data: [DONE]\n\n") == 1
+        error_frame = chunks[-2]
+        assert isinstance(error_frame, str)
         error_response = ErrorResponse.model_validate_json(
-            chunks[-2].removeprefix("data: ")
+            error_frame.removeprefix("data: ")
         )
     assert error_response.error.message == "backend failed"
     assert error_response.error.code == (500 if failure == "generation" else 400)
@@ -863,10 +891,13 @@ async def test_streaming_errors_preserve_envelope(raw, failure):
 
 def test_build_per_request_timing_metrics_valid_timestamps():
     metrics = build_per_request_timing_metrics(
-        _PER_REQUEST_STATS, num_generation_tokens=10
+        _PER_REQUEST_STATS,
+        num_generation_tokens=10,
+        first_content_token_ts=2.5,
     )
 
     assert metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert metrics.time_to_first_content_token_ms == pytest.approx(1000.0)
     assert metrics.generation_time_ms == pytest.approx(1000.0)
     assert metrics.queue_time_ms == pytest.approx(500.0)
     assert metrics.mean_itl_ms == pytest.approx(1000.0 / 9, rel=1e-4)
@@ -895,6 +926,7 @@ async def test_chat_per_request_metrics_follow_server_flag():
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
     )
+    assert not isinstance(disabled_response, ErrorResponse)
     assert disabled_response.metrics is None
     details = disabled_response.usage.completion_tokens_details
     assert details is None or details.reasoning_tokens == 0
@@ -911,8 +943,10 @@ async def test_chat_per_request_metrics_follow_server_flag():
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
     )
+    assert not isinstance(enabled_response, ErrorResponse)
     assert enabled_response.metrics is not None
     assert enabled_response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert enabled_response.metrics.time_to_first_content_token_ms is None
 
 
 @pytest.mark.asyncio
@@ -933,6 +967,7 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
     )
+    assert not isinstance(response, ErrorResponse)
     assert response.metrics is None
 
 
@@ -959,9 +994,11 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.parser_cls = RecordingParser
     serving.model_config = None
-    serving.chat_template = None
-    serving.chat_template_content_format = "auto"
-    serving.default_chat_template_kwargs = {}
+    serving.online_renderer = MagicMock()
+    serving.renderer = MagicMock(chat_template_config=None)
+    serving.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+        serving.renderer
+    )
     request_output = _make_metrics_request_output()
     request_output.prompt_token_ids = [7, 8]
     request_output.outputs.append(
@@ -1011,6 +1048,9 @@ async def test_chat_streaming_metrics_ride_on_usage_chunk():
     usage_chunks = [chunk for chunk in chunks if chunk.get("usage")]
     assert usage_chunks
     assert usage_chunks[-1]["metrics"]["time_to_first_token_ms"] == pytest.approx(500.0)
+    assert usage_chunks[-1]["metrics"][
+        "time_to_first_content_token_ms"
+    ] == pytest.approx(1500.0)
 
 
 @pytest.mark.asyncio
@@ -1347,6 +1387,7 @@ async def test_streaming_reasoning_usage_lifecycle_edges(
         assert outcome == "exhausted" and chunks[-1] == "[DONE]" and not error_chunks
         assert metadata.final_usage_info is not None
         assert metadata.final_usage_info.completion_tokens == expected_tokens
+        assert metadata.final_usage_info.completion_tokens_details is not None
         assert (
             metadata.final_usage_info.completion_tokens_details.reasoning_tokens
             == expected_reasoning
@@ -1438,7 +1479,7 @@ async def test_streaming_logprobs_kept_when_parser_suppresses_delta(
     assert streamed_tokens == expected_tokens
 
 
-@dataclass
+@dataclass(slots=True)
 class MockEngine:
     model_config: MockModelConfig = field(default_factory=MockModelConfig)
     input_processor: MagicMock = field(default_factory=MagicMock)
@@ -1451,6 +1492,7 @@ class MockEngine:
 
 async def _async_serving_chat_init():
     engine = MockEngine()
+    engine.renderer = _build_renderer(engine.model_config)
 
     models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
     online_renderer = _build_online_renderer(engine, models.registry)
@@ -1460,8 +1502,6 @@ async def _async_serving_chat_init():
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
     )
     return serving_completion
@@ -1469,7 +1509,10 @@ async def _async_serving_chat_init():
 
 def test_async_serving_chat_init():
     serving_completion = asyncio.run(_async_serving_chat_init())
-    assert serving_completion.chat_template == CHAT_TEMPLATE
+    assert (
+        serving_completion.online_renderer.chat_template_config.chat_template
+        == CHAT_TEMPLATE
+    )
     assert serving_completion._include_reasoning_tokens_details is False
 
 
@@ -1498,17 +1541,61 @@ def test_mm_prompt_tokens_details():
     # Zero cached_tokens is still reported (not None), matching the cached-only
     # behavior; multimodal counts ride alongside even when cached_tokens is None.
     details = _make_prompt_tokens_details(True, 0, 0, None)
+    assert details is not None
     assert details.cached_tokens == 0
     assert details.created_cache_tokens == 0
     assert details.multimodal_tokens is None
     details = _make_prompt_tokens_details(True, None, None, counts)
+    assert details is not None
     assert details.cached_tokens is None
     assert details.created_cache_tokens is None
     assert details.multimodal_tokens == {"image": 600, "video": 1200}
     details = _make_prompt_tokens_details(True, 3, 0, counts)
+    assert details is not None
     assert details.cached_tokens == 3
     assert details.created_cache_tokens == 0
     assert details.multimodal_tokens == {"image": 600, "video": 1200}
+
+
+@pytest.mark.asyncio
+async def test_streaming_first_chunk_reports_prompt_tokens_details():
+    """The first chunk's prompt split matches the final usage chunk.
+
+    The Anthropic Messages stream builds `message_start` usage from the first
+    chunk, so a missing split there reads as the whole prompt being uncached.
+    """
+    serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
+    serving.model_config = None
+    serving.enable_prompt_tokens_details = True
+    output = _make_metrics_request_output(None)
+    output.num_cached_tokens = 2
+    output.num_cache_creation_tokens = 1
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Test prompt"}],
+        stream=True,
+        stream_options={"include_usage": True, "continuous_usage_stats": True},
+    )
+    usages = []
+    async for line in serving.chat_completion_stream_generator(
+        request,
+        _single_request_output(output),
+        "chatcmpl-details",
+        "test-model",
+        conversation=[{"role": "user", "content": "Test"}],
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="chatcmpl-details"),
+    ):
+        raw = line.removeprefix("data: ").strip()
+        if raw != "[DONE]" and json.loads(raw).get("usage"):
+            usages.append(json.loads(raw)["usage"])
+
+    first, last = (
+        usages[0]["prompt_tokens_details"],
+        usages[-1]["prompt_tokens_details"],
+    )
+    assert (first["cached_tokens"], first["created_cache_tokens"]) == (2, 1)
+    assert (last["cached_tokens"], last["created_cache_tokens"]) == (2, 1)
 
 
 def test_completion_tokens_details():
@@ -1516,7 +1603,9 @@ def test_completion_tokens_details():
 
 
 @pytest.mark.asyncio
-async def test_serving_chat_returns_correct_model_name():
+async def test_serving_chat_returns_correct_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
@@ -1529,7 +1618,9 @@ async def test_serving_chat_returns_correct_model_name():
     async def return_model_name(*args, **kwargs):
         return args[3]
 
-    serving_chat.chat_completion_full_generator = return_model_name
+    monkeypatch.setattr(
+        serving_chat, "chat_completion_full_generator", return_model_name
+    )
 
     # Test that full name is returned when short name is requested
     req = ChatCompletionRequest(model=MODEL_NAME_SHORT, messages=messages)
@@ -1842,7 +1933,11 @@ def test_serving_chat_starts_without_tokenizer():
     [(95, 10, None, 5), (200, None, -1, 1)],
 )
 async def test_serving_chat_mistral_token_ids_prompt_is_validated(
-    prompt_length, max_tokens, truncate_prompt_tokens, expected_max_tokens
+    prompt_length,
+    max_tokens,
+    truncate_prompt_tokens,
+    expected_max_tokens,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     """Token-ID prompts must leave a generation budget after truncation.
 
@@ -1860,11 +1955,15 @@ async def test_serving_chat_mistral_token_ids_prompt_is_validated(
         tokenizer=mock_tokenizer,
     )
     # Exercise the renderer path that returns token IDs directly.
-    mock_renderer.render_messages_async = AsyncMock(
-        return_value=(
-            [],
-            TokensPrompt(prompt_token_ids=list(range(prompt_length))),
-        )
+    monkeypatch.setattr(
+        mock_renderer,
+        "render_messages_async",
+        AsyncMock(
+            return_value=(
+                [],
+                TokensPrompt(prompt_token_ids=list(range(prompt_length))),
+            )
+        ),
     )
     mock_engine.renderer = mock_renderer
 
@@ -1886,7 +1985,9 @@ async def test_serving_chat_mistral_token_ids_prompt_is_validated(
 
 
 @pytest.mark.asyncio
-async def test_serving_chat_mistral_token_ids_prompt_too_long_is_rejected():
+async def test_serving_chat_mistral_token_ids_prompt_too_long_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Regression test: MistralTokenizer token-id prompts must still enforce
     the max context length for the input itself (token_num >= max_model_len).
     """
@@ -1902,13 +2003,17 @@ async def test_serving_chat_mistral_token_ids_prompt_too_long_is_rejected():
     )
     # prompt_token_ids length == max_model_len should be rejected for
     # completion-like requests (ChatCompletionRequest).
-    mock_renderer.render_messages_async = AsyncMock(
-        return_value=(
-            [],
-            TokensPrompt(
-                prompt_token_ids=list(range(mock_engine.model_config.max_model_len))
-            ),
-        )
+    monkeypatch.setattr(
+        mock_renderer,
+        "render_messages_async",
+        AsyncMock(
+            return_value=(
+                [],
+                TokensPrompt(
+                    prompt_token_ids=list(range(mock_engine.model_config.max_model_len))
+                ),
+            )
+        ),
     )
     mock_engine.renderer = mock_renderer
 
@@ -1973,7 +2078,9 @@ async def test_serving_chat_could_load_correct_generation_config():
 
 @pytest.mark.parametrize("model_type", ["gpt_oss", "any"])
 @pytest.mark.asyncio
-async def test_serving_chat_did_set_correct_cache_salt(model_type):
+async def test_serving_chat_did_set_correct_cache_salt(
+    model_type, monkeypatch: pytest.MonkeyPatch
+):
     mock_model_config = MockModelConfig()
     mock_model_config.hf_config.model_type = model_type
 
@@ -1997,7 +2104,7 @@ async def test_serving_chat_did_set_correct_cache_salt(model_type):
 
         return result
 
-    serving_chat.render_chat_request = render_chat_request
+    monkeypatch.setattr(serving_chat, "render_chat_request", render_chat_request)
 
     # Test cache_salt
     req = ChatCompletionRequest(
@@ -2020,6 +2127,7 @@ async def test_serving_chat_did_set_correct_cache_salt(model_type):
         await serving_chat.create_chat_completion(req)
 
     assert len(captured_inputs) == 1
+    assert captured_inputs[0]["type"] == "token"
     assert captured_inputs[0]["cache_salt"] == "test_salt"
 
 
@@ -2131,6 +2239,40 @@ async def test_beam_search_preserves_request_priority(header):
     assert isinstance(response, ChatCompletionResponse)
     assert len(response.choices) == 2
     assert priorities == [-9 if header is None else int(header)] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header,expected_rank", [(None, None), ("3", 3)])
+async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
+    """The X-data-parallel-rank header reaches every beam expansion."""
+    engine = _build_mock_engine()
+    ranks = []
+
+    async def generate(*args, data_parallel_rank=None, **kwargs):
+        ranks.append(data_parallel_rank)
+        output = _make_metrics_request_output()
+        output.outputs[0].logprobs = [{100: Logprob(-0.1), 101: Logprob(-0.2)}]
+        yield output
+
+    engine.generate = generate
+    serving = _build_serving_chat(engine)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test"}],
+        use_beam_search=True,
+        n=2,
+        max_tokens=2,
+        ignore_eos=True,
+        watermarking=False,
+    )
+    headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]
+    response = await serving.create_chat_completion(
+        request, Request({"type": "http", "headers": headers})
+    )
+
+    assert isinstance(response, ChatCompletionResponse)
+    assert len(response.choices) == 2
+    assert ranks == [expected_rank] * 3
 
 
 async def _render_chat_prompt_token_ids(
@@ -2305,14 +2447,16 @@ class TestServingChatWithHarmony:
             tokenizer=tokenizer,
             request_metadata=RequestResponseMetadata(
                 request_id=req.request_id,
-                model_name=req.model,
             ),
             **extra_kwargs,
         )
 
         if stream:
             return await accumulate_streaming_response(result)
-        return await result
+        assert isinstance(result, Coroutine)
+        response = await result
+        assert not isinstance(response, ErrorResponse)
+        return response
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2839,8 +2983,6 @@ async def test_tool_choice_validation_without_parser():
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
         enable_auto_tools=False,  # No tool parser
     )
@@ -2920,8 +3062,6 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
         enable_auto_tools=True,
         tool_parser="hermes",
@@ -3024,7 +3164,6 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         tokenizer=tokenizer,
         request_metadata=RequestResponseMetadata(
             request_id="test-req",
-            model_name=MODEL_NAME,
         ),
     ):
         if not chunk_str.strip() or "data: [DONE]" in chunk_str:
@@ -3074,17 +3213,40 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         )
 
 
-def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
+def _build_harmony_online_renderer(
+    kv_connector: str | None, *, enable_prompt_token_ids: bool = False
+) -> OnlineRenderer:
+    engine = MockEngine()
+    engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
+    engine.renderer.chat_template_config = None
+    engine.renderer.config.kv_transfer_config = (
+        KVTransferConfig(kv_connector=kv_connector, kv_role="kv_both")
+        if kv_connector
+        else None
+    )
+    models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
+    online_renderer = _build_online_renderer(
+        engine, models.registry, enable_prompt_token_ids=enable_prompt_token_ids
+    )
+    assert online_renderer.use_harmony
+    return online_renderer
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "enable_prompt_token_ids"),
+    [("NixlConnector", False), (None, True)],
+)
+def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids(
+    kv_connector, enable_prompt_token_ids
+):
     """The Harmony reuse branch honors ids forwarded in kv_transfer_params.
 
     A GPT-OSS server is impractical to stand up here, so this exercises the
     branch directly on a harmony-configured renderer.
     """
-    engine = MockEngine()
-    engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
-    models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
-    online_renderer = _build_online_renderer(engine, models.registry)
-    assert online_renderer.use_harmony
+    online_renderer = _build_harmony_online_renderer(
+        kv_connector, enable_prompt_token_ids=enable_prompt_token_ids
+    )
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -3105,12 +3267,30 @@ def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
     assert request.kv_transfer_params == {"do_remote_prefill": True}
 
 
+@pytest.mark.parametrize("kv_connector", [None, "OffloadingConnector"])
+def test_make_request_with_harmony_ignores_untrusted_kv_transfer_prompt_token_ids(
+    kv_connector,
+):
+    online_renderer = _build_harmony_online_renderer(kv_connector)
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "do_remote_prefill": True,
+        },
+    )
+    conversation, engine_inputs = online_renderer._make_request_with_harmony(request)
+
+    assert conversation
+    assert engine_inputs[0]["prompt_token_ids"] != [10, 20, 30]
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
 @pytest.mark.parametrize("ids", [[-1], [1.5]])
 def test_make_request_with_harmony_rejects_invalid_kv_transfer_prompt_token_ids(ids):
-    engine = MockEngine()
-    engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
-    models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
-    online_renderer = _build_online_renderer(engine, models.registry)
+    online_renderer = _build_harmony_online_renderer("NixlConnector")
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -3124,8 +3304,14 @@ def test_make_request_with_harmony_rejects_invalid_kv_transfer_prompt_token_ids(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ids", [[], [-1], [1.5], [1.0], ["1"], [True], "abc", 5])
 async def test_chat_kv_transfer_prompt_token_ids_rejects_invalid_ids(ids):
-    """``kv_transfer_params`` is untyped, so the ids are checked on reuse."""
-    serving_chat = _build_serving_chat(_build_mock_engine())
+    """`kv_transfer_params` is untyped, so the ids are checked on reuse."""
+    mock_engine = _build_mock_engine()
+    # The reuse gate runs before the shape checks; a decode-side server has a
+    # connector, so give the mock one to keep exercising the shape errors.
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    )
+    serving_chat = _build_serving_chat(mock_engine)
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -3134,6 +3320,232 @@ async def test_chat_kv_transfer_prompt_token_ids_rejects_invalid_ids(ids):
     )
     with pytest.raises(VLLMValidationError, match="non-negative integers"):
         await serving_chat.render_chat_request(request)
+
+
+@pytest.mark.asyncio
+async def test_chat_kv_transfer_prompt_token_ids_ignored_without_kv_connector():
+    """An aggregated server renders messages instead of trusting forwarded ids."""
+    serving_chat = _build_serving_chat(_build_mock_engine())
+    messages = [{"role": "user", "content": "hi"}]
+    expected = await serving_chat.render_chat_request(
+        ChatCompletionRequest(model=MODEL_NAME, messages=messages)
+    )
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=messages,
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": {"sentinel": "drop-with-ids"},
+            "do_remote_prefill": True,
+        },
+    )
+    result = await serving_chat.render_chat_request(request)
+
+    expected_conversation, expected_engine_inputs = expected
+    conversation, engine_inputs = result
+    assert conversation == expected_conversation
+    assert len(engine_inputs) == len(expected_engine_inputs)
+    for actual, baseline in zip(engine_inputs, expected_engine_inputs, strict=True):
+        assert {k: v for k, v in actual.items() if k != "arrival_time"} == {
+            k: v for k, v in baseline.items() if k != "arrival_time"
+        }
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
+@pytest.mark.asyncio
+async def test_chat_kv_transfer_prompt_token_ids_warns_once_when_ignored(
+    caplog, disable_log_dedup
+):
+    """Dropping forwarded ids is a behavior change, so it is not silent.
+
+    A deployment that upgrades goes from reusing the ids to re-tokenizing, with
+    no error to notice it by. The warning names the flag that restores reuse and
+    is emitted once, not per request.
+    """
+    serving_chat = _build_serving_chat(_build_mock_engine())
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
+    )
+
+    with caplog.at_level("WARNING", logger="vllm.renderers.online_renderer"):
+        await serving_chat.render_chat_request(request)
+
+    assert "--enable-prompt-token-ids" in caplog.text
+    assert "no KV transfer connector" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_chat_kv_transfer_prompt_token_ids_opt_in_is_not_warned_about(
+    caplog, disable_log_dedup
+):
+    """A server that opted in is honoring the ids, so there is nothing to warn."""
+    serving_chat = _build_serving_chat(
+        _build_mock_engine(), enable_prompt_token_ids=True
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
+    )
+
+    with caplog.at_level("WARNING", logger="vllm.renderers.online_renderer"):
+        await serving_chat.render_chat_request(request)
+
+    assert "--enable-prompt-token-ids" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_chat_kv_transfer_prompt_token_ids_opt_in_without_kv_connector():
+    """An explicit server opt-in preserves direct token-id reuse."""
+    mock_engine = _build_mock_engine()
+    serving_chat = _build_serving_chat(mock_engine, enable_prompt_token_ids=True)
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "do_remote_prefill": True,
+        },
+    )
+    result = await serving_chat.render_chat_request(request)
+    assert not isinstance(result, ErrorResponse)
+
+    conversation, engine_inputs = result
+    assert conversation == []
+    assert engine_inputs[0]["type"] == "token"
+    assert engine_inputs[0]["prompt_token_ids"] == [10, 20, 30]
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "HiSparseConnector",
+        "LMCacheMPConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    ],
+)
+async def test_chat_offload_only_connector_does_not_trust_forwarded_ids(connector):
+    """Local KV offload is not proof that a caller rendered the prompt."""
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector, kv_role="kv_both"
+    )
+    serving_chat = _build_serving_chat(mock_engine)
+    messages = [{"role": "user", "content": "hi"}]
+    expected = await serving_chat.render_chat_request(
+        ChatCompletionRequest(model=MODEL_NAME, messages=messages)
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=messages,
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": {"sentinel": "drop-with-ids"},
+            "do_remote_prefill": True,
+        },
+    )
+    result = await serving_chat.render_chat_request(request)
+
+    expected_conversation, expected_engine_inputs = expected
+    conversation, engine_inputs = result
+    assert conversation == expected_conversation
+    assert len(engine_inputs) == len(expected_engine_inputs)
+    for actual, baseline in zip(engine_inputs, expected_engine_inputs, strict=True):
+        assert {k: v for k, v in actual.items() if k != "arrival_time"} == {
+            k: v for k, v in baseline.items() if k != "arrival_time"
+        }
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
+@pytest.mark.asyncio
+async def test_chat_offload_only_multi_connector_does_not_trust_forwarded_ids():
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
+            ]
+        },
+    )
+    serving_chat = _build_serving_chat(mock_engine)
+    messages = [{"role": "user", "content": "hi"}]
+    expected = await serving_chat.render_chat_request(
+        ChatCompletionRequest(model=MODEL_NAME, messages=messages)
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=messages,
+        kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
+    )
+    result = await serving_chat.render_chat_request(request)
+
+    expected_conversation, _ = expected
+    conversation, _ = result
+    assert conversation == expected_conversation
+
+
+@pytest.mark.asyncio
+async def test_chat_mixed_multi_connector_keeps_prompt_id_reuse():
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    serving_chat = _build_serving_chat(mock_engine)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
+    )
+    result = await serving_chat.render_chat_request(request)
+    assert not isinstance(result, ErrorResponse)
+
+    conversation, engine_inputs = result
+    assert conversation == []
+    assert engine_inputs[0]["type"] == "token"
+    assert engine_inputs[0]["prompt_token_ids"] == [10, 20, 30]
+
+
+@pytest.mark.asyncio
+async def test_chat_kv_transfer_prompt_token_ids_reused_with_kv_connector():
+    """With a connector configured, well-formed ids skip templating and tokenization."""
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    )
+    serving_chat = _build_serving_chat(mock_engine)
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "do_remote_prefill": True,
+        },
+    )
+    result = await serving_chat.render_chat_request(request)
+    assert not isinstance(result, ErrorResponse)
+
+    conversation, engine_inputs = result
+    assert conversation == []
+    assert engine_inputs[0]["type"] == "token"
+    assert engine_inputs[0]["prompt_token_ids"] == [10, 20, 30]
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
 
 
 @pytest.mark.asyncio
@@ -3149,6 +3561,9 @@ async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector
 ):
     """A render-time 400 on a decode request notifies the KV connector."""
     mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    )
     mock_engine.notify_kv_transfer_request_rejected = AsyncMock()
     serving_chat = _build_serving_chat(mock_engine)
     serving_chat.has_kv_connector = True
@@ -3170,7 +3585,7 @@ async def test_chat_kv_transfer_prompt_token_ids_rejection_notifies_kv_connector
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ids", [[10, 20, 30], [1.5]])
 async def test_chat_kv_transfer_prompt_token_ids_ignored_with_echo(ids):
-    """``echo`` needs the rendered conversation, so the ids are not used."""
+    """`echo` needs the rendered conversation, so the ids are not used."""
     serving_chat = _build_serving_chat(_build_mock_engine())
 
     request = ChatCompletionRequest(
@@ -3184,6 +3599,30 @@ async def test_chat_kv_transfer_prompt_token_ids_ignored_with_echo(ids):
 
     conversation, engine_inputs = result
     assert [msg["role"] for msg in conversation] == ["user"]
+    assert engine_inputs[0]["type"] == "token"
+    assert engine_inputs[0]["prompt_token_ids"] != ids
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [[10, 20, 30], [1.5]])
+async def test_chat_kv_transfer_prompt_token_ids_ignored_with_return_prompt_text(ids):
+    """`return_prompt_text` needs the rendered conversation, so the ids are
+    not used."""
+    serving_chat = _build_serving_chat(_build_mock_engine())
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={"prompt_token_ids": ids, "do_remote_prefill": True},
+        return_prompt_text=True,
+    )
+    result = await serving_chat.render_chat_request(request)
+    assert not isinstance(result, ErrorResponse)
+
+    conversation, engine_inputs = result
+    assert [msg["role"] for msg in conversation] == ["user"]
+    assert engine_inputs[0]["type"] == "token"
     assert engine_inputs[0]["prompt_token_ids"] != ids
     assert request.kv_transfer_params == {"do_remote_prefill": True}
 
@@ -3212,10 +3651,27 @@ async def test_chat_kv_transfer_prompt_token_ids_ignored_with_echo(ids):
     ],
 )
 def test_chat_kv_transfer_prompt_token_ids_ignored_with_non_text_content(content):
-    """The ids are dropped so that ``messages`` is rendered with its media."""
+    """The ids are dropped so that `messages` is rendered with its media."""
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": content}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "do_remote_prefill": True,
+        },
+    )
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
+def test_chat_kv_transfer_prompt_token_ids_ignored_with_reasoning_embeds():
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "some text"}],
+                "reasoning": {"type": "prompt_embeds", "data": "tensor"},
+            }
+        ],
         kv_transfer_params={
             "prompt_token_ids": [10, 20, 30],
             "do_remote_prefill": True,
@@ -3284,8 +3740,8 @@ _NAMED_WEATHER_TOOL_CHOICE = {"type": "function", "function": {"name": "get_weat
 def test_resolve_finish_reason(
     tool_choice, engine_finish_reason, tool_calls_made, expected
 ):
-    """``tool_calls`` needs a real call, a natural stop and no forced tool;
-    ``length`` is never hidden behind a parsed call."""
+    """`tool_calls` needs a real call, a natural stop and no forced tool;
+    `length` is never hidden behind a parsed call."""
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "test"}],
@@ -3315,11 +3771,12 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
     engine_finish_reason: str,
     expected_finish_reason: str,
 ):
-    """Non-streaming ``finish_reason`` must agree with ``message.tool_calls``
-    and never hide a ``length`` truncation (#53255, #58228)."""
+    """Non-streaming `finish_reason` must agree with `message.tool_calls`
+    and never hide a `length` truncation (#53255, #58228)."""
     serving_chat = _build_serving_chat(
         _build_mock_engine(), tool_parser="hermes", enable_auto_tools=True
     )
+    assert serving_chat.parser_cls is not None
     # Parse required/named calls from the native <tool_call> format regardless
     # of VLLM_ENFORCE_STRICT_TOOL_CALLING, so one text serves every case.
     monkeypatch.setattr(
@@ -3364,9 +3821,7 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
         model_name=MODEL_NAME,
         conversation=[],
         tokenizer=tokenizer,
-        request_metadata=RequestResponseMetadata(
-            request_id="test-req", model_name=MODEL_NAME
-        ),
+        request_metadata=RequestResponseMetadata(request_id="test-req"),
         parser=parser,
     )
 

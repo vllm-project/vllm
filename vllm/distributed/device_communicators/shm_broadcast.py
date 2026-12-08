@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Sized
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
@@ -21,8 +22,8 @@ import torch
 import torch.distributed as dist
 import zmq
 from torch.distributed import ProcessGroup
-from zmq import (  # type: ignore
-    IPV6,  # type: ignore
+from zmq import (
+    IPV6,
     PUB,
     SUB,
     SUBSCRIBE,
@@ -45,7 +46,6 @@ from vllm.utils.network_utils import (
 
 logger = init_logger(__name__)
 
-
 SPINLOOP_EXT_ENABLED = False
 if envs.VLLM_USE_SPINLOOP_EXT:
     try:
@@ -57,6 +57,8 @@ if envs.VLLM_USE_SPINLOOP_EXT:
             "spinloop extension could not be loaded, disabling VLLM_USE_SPINLOOP_EXT!"
         )
 SPINLOOP_TIMEOUT_SECONDS = 0.1
+# How long MessageQueue.spin_until_readable() sleeps on a remote reader's socket.
+REMOTE_POLL_WAIT_MS = 1
 
 if TYPE_CHECKING:
     from _typeshed import SizedBuffer
@@ -70,6 +72,10 @@ VLLM_RINGBUFFER_WARNING_INTERVAL = envs.VLLM_RINGBUFFER_WARNING_INTERVAL
 # written-flag. Bounds lost-notify recovery latency to ~5s while the periodic
 # wakeup stays negligible (one flag check per reader every 5s).
 SHM_READER_RECHECK_INTERVAL_MS = 5000
+# How often a busy reader polls its notify socket. CONFLATE keeps one message,
+# but libzmq still queues an internal command per notification until the socket
+# is polled, so a reader that never goes idle would grow without bound.
+SHM_NOTIFY_POLL_INTERVAL_S = 2.0
 
 
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
@@ -142,6 +148,8 @@ class SpinCondition:
         if is_reader:
             # Time of last shm buffer read
             self.last_read = time.monotonic()
+            # Time a busy reader last polled the notify socket
+            self.last_notify_poll = self.last_read
 
             # Time to keep busy-looping on the shm buffer before going idle
             self.busy_loop_s = busy_loop_s
@@ -169,7 +177,7 @@ class SpinCondition:
             self.poller.register(self.local_notify_socket, zmq.POLLIN)
         else:
             # Writer side publishes write notifications
-            self.local_notify_socket: zmq.Socket = context.socket(PUB)  # type: ignore
+            self.local_notify_socket: zmq.Socket = context.socket(PUB)
             # Set high water mark to 1 - we don't need to send a massive amount of
             # pings during busy operation. PUB sockets will silently drop subsequent
             # messages after the high water mark is reached.
@@ -184,6 +192,12 @@ class SpinCondition:
 
     def record_read(self):
         self.last_read = time.monotonic()
+        if self.last_read - self.last_notify_poll >= SHM_NOTIFY_POLL_INTERVAL_S:
+            self.last_notify_poll = self.last_read
+            # poll() makes libzmq process the queued commands; a bare recv()
+            # returns the pending message without doing so.
+            if self.local_notify_socket.poll(timeout=0):
+                self.local_notify_socket.recv(flags=zmq.NOBLOCK, copy=False)
 
     def cancel(self):
         # Sends cancellation ping that will cause the reader to wake up.
@@ -353,7 +367,7 @@ class ShmRingBuffer:
             ):
                 try:
                     self.shared_memory = shared_memory.SharedMemory(name=name)
-                    # See https://docs.python.org/3/library/multiprocessing.shared_memory.html # noqa
+                    # See https://docs.python.org/3/library/multiprocessing.shared_memory.html
                     # Some platforms allocate memory based on page size,
                     # so the shared memory block size may be larger or equal
                     # to the requested size. The size parameter is ignored
@@ -463,7 +477,7 @@ def _reduce_tensor(tensor: torch.Tensor):
     return tensor.__reduce_ex__(pickle.HIGHEST_PROTOCOL)
 
 
-@dataclass
+@dataclass(slots=True)
 class Handle:
     local_reader_ranks: list[int] = field(default_factory=list)
 
@@ -540,12 +554,12 @@ class MessageQueue:
                 is_reader=False, context=context, notify_address=local_notify_addr
             )
         else:
-            self.buffer = None  # type: ignore
+            self.buffer = None
             local_subscribe_addr = None
             self.local_socket = None
             self.current_idx = -1
             local_notify_addr = None
-            self._spin_condition = None  # type: ignore
+            self._spin_condition = None
 
         remote_addr_ipv6 = False
         if n_remote_reader > 0:
@@ -572,6 +586,7 @@ class MessageQueue:
         self.local_reader_rank = -1
         # rank does not matter for remote readers
         self._is_remote_reader = False
+        self._pending_overflow = False
 
         self.handle = Handle(
             local_reader_ranks=local_reader_ranks,
@@ -653,7 +668,7 @@ class MessageQueue:
                 is_reader=True, context=context, notify_address=handle.local_notify_addr
             )
         else:
-            self.buffer = None  # type: ignore
+            self.buffer = None
             self.current_idx = -1
             self.local_reader_rank = -1
             self._is_local_reader = False
@@ -668,9 +683,10 @@ class MessageQueue:
             socket_addr = handle.remote_subscribe_addr
             logger.debug("Connecting to %s", socket_addr)
             self.remote_socket.connect(socket_addr)
-            self._spin_condition = None  # type: ignore
+            self._spin_condition = None
 
         self.shutting_down = False
+        self._pending_overflow = False
         self._close_zmq_on_collect(context)
         return self
 
@@ -682,7 +698,7 @@ class MessageQueue:
             # wait for all readers to connect
 
             # local readers
-            for i in range(self.n_local_reader):
+            for _ in range(self.n_local_reader):
                 # wait for subscription messages from all local readers
                 self.local_socket.recv()
             if self.n_local_reader > 0:
@@ -691,7 +707,7 @@ class MessageQueue:
                 self.local_socket.send(b"READY")
 
             # remote readers
-            for i in range(self.n_remote_reader):
+            for _ in range(self.n_remote_reader):
                 # wait for subscription messages from all remote readers
                 self.remote_socket.recv()
             if self.n_remote_reader > 0:
@@ -827,6 +843,86 @@ class MessageQueue:
                     return True
             return False
 
+    def _wait_until_readable(
+        self,
+        metadata_buffer,
+        read_timeout: ReadTimeoutWithWarnings,
+    ) -> bool:
+        """Wait for the current block to be readable by this reader."""
+
+        def check_readable() -> bool:
+            return self._is_readable(metadata_buffer)
+
+        if SPINLOOP_EXT_ENABLED and not check_readable():
+            spinloop(
+                metadata_buffer[0 : self.local_reader_rank + 1],
+                check_readable,
+                timeout=SPINLOOP_TIMEOUT_SECONDS,
+            )
+
+        if check_readable():
+            return True
+
+        # this block is either
+        # (1) not written
+        # (2) already read by this reader
+
+        # for readers, `self.current_idx` is the next block to read
+        # if this block is not ready,
+        # we need to wait until it is written
+        self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
+
+        if self.shutting_down:
+            raise RuntimeError("cancelled")
+
+        # if we wait for a long time, log a message
+        if read_timeout.should_warn():
+            logger.info(LONG_WAIT_TIME_LOG_MSG, VLLM_RINGBUFFER_WARNING_INTERVAL)
+        return False
+
+    def _is_readable(self, metadata_buffer) -> bool:
+        """Whether the current block is written and not yet read by this reader."""
+        memory_fence()
+        read_flag = metadata_buffer[self.local_reader_rank + 1]
+        written_flag = metadata_buffer[0]
+        return bool(written_flag) and not read_flag
+
+    def readable(self) -> bool:
+        """Non-blocking check for whether a message is ready to be dequeued.
+        Raises RuntimeError if the queue has been shut down."""
+        if self.shutting_down:
+            raise RuntimeError("cancelled")
+        if self._is_local_reader:
+            if self._pending_overflow:
+                return bool(self.local_socket.poll(timeout=0))
+            with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+                return self._is_readable(metadata_buffer)
+        if self._is_remote_reader:
+            return bool(self.remote_socket.poll(timeout=0))
+        raise RuntimeError("Only readers can check readability")
+
+    def spin_until_readable(self, pending: Sized, deadline: float) -> None:
+        """Spin until a message is ready to be dequeued, `pending` is non-empty or
+        time.monotonic() reaches `deadline`. Callers must recheck readable().
+
+        Iterations are kept minimal, since each holds the GIL until it yields. A
+        remote reader instead sleeps briefly on its socket, without the GIL.
+        """
+        if self._is_remote_reader:
+            self.remote_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
+            return
+        if self._pending_overflow:
+            self.local_socket.poll(timeout=REMOTE_POLL_WAIT_MS)
+            return
+        read_flag_idx = self.local_reader_rank + 1
+        monotonic = time.monotonic
+        with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
+            while not pending and monotonic() < deadline:
+                memory_fence()
+                if metadata_buffer[0] and not metadata_buffer[read_flag_idx]:
+                    return
+                sched_yield()
+
     @contextmanager
     def acquire_read(
         self,
@@ -839,39 +935,7 @@ class MessageQueue:
         )
         with self.buffer.get_metadata(self.current_idx) as metadata_buffer:
             while True:
-
-                def check():
-                    memory_fence()
-                    read_flag = metadata_buffer[self.local_reader_rank + 1]
-                    written_flag = metadata_buffer[0]
-                    return not (not written_flag or read_flag)
-
-                if SPINLOOP_EXT_ENABLED and not check():
-                    spinloop(
-                        metadata_buffer[0 : self.local_reader_rank + 1],
-                        check,
-                        timeout=SPINLOOP_TIMEOUT_SECONDS,
-                    )
-
-                if not check():
-                    # this block is either
-                    # (1) not written
-                    # (2) already read by this reader
-
-                    # for readers, `self.current_idx` is the next block to read
-                    # if this block is not ready,
-                    # we need to wait until it is written
-                    self._spin_condition.wait(timeout_ms=read_timeout.timeout_ms())
-
-                    if self.shutting_down:
-                        raise RuntimeError("cancelled")
-
-                    # if we wait for a long time, log a message
-                    if read_timeout.should_warn():
-                        logger.info(
-                            LONG_WAIT_TIME_LOG_MSG, VLLM_RINGBUFFER_WARNING_INTERVAL
-                        )
-
+                if not self._wait_until_readable(metadata_buffer, read_timeout):
                     continue
                 # found a block that is not read by this reader
                 # let caller read from the buffer
@@ -968,22 +1032,26 @@ class MessageQueue:
             # See ShmTensorArena.flush_releases for what this retires and why.
             if self.tensor_arena is not None:
                 self.tensor_arena.flush_releases()
-            with self.acquire_read(timeout, indefinite) as buf:
-                overflow = buf[0] == 1
-                if not overflow:
-                    offset = 3
-                    buf_count = from_bytes_big(buf[1:offset])
-                    all_buffers = []
-                    for i in range(buf_count):
-                        buf_offset = offset + 4
-                        buf_len = from_bytes_big(buf[offset:buf_offset])
-                        offset = buf_offset + buf_len
-                        buffer = buf[buf_offset:offset]
-                        # Out-of-band arrays may outlive this reusable ring slot.
-                        all_buffers.append(buffer if i == 0 else bytearray(buffer))
-                    obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
-            if overflow:
+            if not self._pending_overflow:
+                with self.acquire_read(timeout, indefinite) as buf:
+                    overflow = buf[0] == 1
+                    if not overflow:
+                        offset = 3
+                        buf_count = from_bytes_big(buf[1:offset])
+                        all_buffers = []
+                        for i in range(buf_count):
+                            buf_offset = offset + 4
+                            buf_len = from_bytes_big(buf[offset:buf_offset])
+                            offset = buf_offset + buf_len
+                            buffer = buf[buf_offset:offset]
+                            # Out-of-band arrays may outlive this reusable ring slot.
+                            all_buffers.append(buffer if i == 0 else bytearray(buffer))
+                        obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
+                if overflow:
+                    self._pending_overflow = True
+            if self._pending_overflow:
                 obj = MessageQueue.recv(self.local_socket, timeout)
+                self._pending_overflow = False
         elif self._is_remote_reader:
             obj = MessageQueue.recv(self.remote_socket, timeout)
         else:
@@ -1132,7 +1200,7 @@ class MessageQueue:
                 dist.broadcast_object_list(
                     recv, src=global_ranks[writer_rank], group=pg
                 )
-                handle = recv[0]  # type: ignore
+                handle = recv[0]
             else:
                 handle = pg.broadcast_obj(None, writer_rank)
             buffer_io = MessageQueue.create_from_handle(handle, group_rank)

@@ -5,6 +5,7 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, ClassVar
 
+import regex as re
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -492,7 +493,7 @@ class MaskedConvSequential(nn.Sequential):
         mask = self._create_mask(x, current_lengths.long())
 
         # Process through each layer with mask propagation
-        for i, layer in enumerate(self):
+        for layer in self:
             # Apply current mask before layer
             x = self.apply_channel_mask(x, mask)
 
@@ -606,7 +607,7 @@ class ConvSubsampling(nn.Module):
         in_channels = conv_channels
         layers.append(activation)
 
-        for i in range(self._sampling_num - 1):
+        for _ in range(self._sampling_num - 1):
             # [conv_channels, T//2^i, num_melspec//2^i] ->
             # [conv_channels, T//2^(i+1), num_melspec//2^(i+1)]
             # depthwise conv
@@ -670,7 +671,7 @@ class ConvSubsampling(nn.Module):
         through a convolution or max pooling layer"""
         add_pad: float = all_paddings - kernel_size
         one: float = 1.0
-        for i in range(repeat_num):
+        for _ in range(repeat_num):
             lengths = torch.div(lengths.to(dtype=torch.float) + add_pad, stride) + one
             lengths = torch.ceil(lengths) if ceil_mode else torch.floor(lengths)
         return lengths.to(dtype=torch.int)
@@ -695,18 +696,14 @@ class PositionalEncoding(torch.nn.Module):
 
     Args:
         d_model (int): embedding dim
-        max_len (int): maximum input length
         xscale (bool): whether to scale the input by sqrt(d_model)
 
     """
 
-    def __init__(
-        self, d_model: int, max_len: int = 5000, xscale: float | None = None
-    ) -> None:
+    def __init__(self, d_model: int, xscale: float | None = None) -> None:
         super().__init__()
         self.d_model = d_model
         self.xscale = xscale
-        self.max_len = max_len
 
     def create_pe(self, positions: torch.Tensor, dtype: torch.dtype) -> None:
         pos_length = positions.size(0)
@@ -751,7 +748,6 @@ class RelPositionalEncoding(PositionalEncoding):
     See : Appendix B in https://arxiv.org/abs/1901.02860
     Args:
         d_model (int): embedding dim
-        max_len (int): maximum input length
         xscale (bool): whether to scale the input by sqrt(d_model)
     """
 
@@ -1465,12 +1461,11 @@ class ConformerEncoder(nn.Module):
         assert self_attention_model == "rel_pos"
         self.pos_enc = RelPositionalEncoding(
             d_model=d_model,
-            max_len=pos_emb_max_len,
             xscale=self.xscale,
         )
 
         self.layers = nn.ModuleList()
-        for i in range(n_layers):
+        for _ in range(n_layers):
             layer = ConformerLayer(
                 d_model=d_model,
                 d_ff=d_ff,
@@ -1493,12 +1488,6 @@ class ConformerEncoder(nn.Module):
             self.out_proj = None
             self._feat_out = d_model
         self.set_max_audio_length(self.pos_emb_max_len)
-
-    def get_num_encoder_cross_attn_tokens(self, num_encoder_input_tokens: int) -> int:
-        num_encoder_cross_attn_tokens = math.ceil(
-            num_encoder_input_tokens / self.subsampling_factor
-        )
-        return num_encoder_cross_attn_tokens
 
     def set_max_audio_length(self, max_audio_length: int) -> None:
         """Sets maximum input length.
@@ -1563,7 +1552,7 @@ class ConformerEncoder(nn.Module):
             device=audio_signal.device,
         )
 
-        for lth, layer in enumerate(self.layers):
+        for layer in self.layers:
             audio_signal = layer(
                 x=audio_signal,
                 att_mask=att_mask,
@@ -1845,16 +1834,6 @@ class CohereASRModel(nn.Module):
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
 
-                # Convert buffer dtype to match loaded weight for pos_bias tensors
-                if "pos_bias" in name and param.dtype != loaded_weight.dtype:
-                    logger.info(
-                        "Converting buffer %s dtype from %s to %s for loading.",
-                        name,
-                        param.dtype,
-                        loaded_weight.dtype,
-                    )
-                    param.data = param.data.to(loaded_weight.dtype)
-
                 weight_loader(param, loaded_weight)
             loaded_params.add(name)
         return loaded_params
@@ -1961,10 +1940,6 @@ class CohereASRDummyInputsBuilder(BaseDummyInputsBuilder[CohereASRProcessingInfo
 class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessingInfo]):
     skip_decoder_start_token: bool = True
 
-    @property
-    def pad_dummy_encoder_prompt(self) -> bool:
-        return True
-
     def create_encoder_prompt(
         self,
         prompt: list[int],
@@ -2067,7 +2042,6 @@ class CohereAsrForConditionalGeneration(
 
     supports_transcription_only = True
     supported_languages = ISO639_1_SUPPORTED_LANGS
-    skip_warmup_audio_preprocessing = True
     no_space_languages = {"ja", "zh"}
     _default_prompt_token_ids_cache: ClassVar[
         dict[tuple[str | None, str | None, str], tuple[int, ...]]
@@ -2086,6 +2060,10 @@ class CohereAsrForConditionalGeneration(
 
     @classmethod
     def get_generation_prompt(cls, stt_params: SpeechToTextParams) -> PromptType:
+        if stt_params.task_type != "transcribe":
+            raise ValueError(
+                f'Cohere ASR only supports "transcribe", got {stt_params.task_type}'
+            )
         audio = stt_params.audio
         stt_config = stt_params.stt_config
         language = stt_params.language
@@ -2201,11 +2179,6 @@ class CohereAsrForConditionalGeneration(
         num_frames = int(audio_duration_s * sample_rate) // hop_length
         subsampling_factor = hf_config.encoder["subsampling_factor"]
         return math.ceil(num_frames / subsampling_factor)
-
-    def get_num_encoder_cross_attn_tokens(self, num_encoder_input_tokens: int) -> int:
-        return self.model.encoder.get_num_encoder_cross_attn_tokens(
-            num_encoder_input_tokens
-        )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -2331,4 +2304,64 @@ class CohereAsrForConditionalGeneration(
 
         return loader.load_weights(
             map(transform, weights), mapper=self.hf_to_vllm_mapper
+        )
+
+
+class HybridAsrForConditionalGeneration(CohereAsrForConditionalGeneration):
+    """Load Sirocco's Transformers-layout weights into Cohere ASR modules."""
+
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_regex={
+            re.compile(
+                r"^(model\.decoder\.layers\.\d+\.)self_attn\."
+            ): r"\1first_sub_layer.",
+        },
+        orig_to_new_substr={
+            ".conv.norm.": ".conv.batch_norm.",
+            ".self_attn.q_proj.": ".self_attn.linear_q.",
+            ".self_attn.k_proj.": ".self_attn.linear_k.",
+            ".self_attn.v_proj.": ".self_attn.linear_v.",
+            ".self_attn.o_proj.": ".self_attn.linear_out.",
+            ".self_attn.relative_k_proj.": ".self_attn.linear_pos.",
+            ".self_attn.bias_u": ".self_attn.pos_bias_u",
+            ".self_attn.bias_v": ".self_attn.pos_bias_v",
+            ".pos_emb.weight": ".embedding.position_embedding.pos_enc",
+            ".input_layernorm.": ".layer_norm_1.",
+            ".post_attention_layernorm.": ".layer_norm_2.",
+            ".final_layernorm.": ".layer_norm_3.",
+            ".encoder_attn.": ".second_sub_layer.",
+            ".first_sub_layer.q_proj.": ".first_sub_layer.query_net.",
+            ".k_proj.": ".key_net.",
+            ".v_proj.": ".value_net.",
+            ".o_proj.": ".out_projection.",
+            ".mlp.fc1.": ".third_sub_layer.dense_in.",
+            ".mlp.fc2.": ".third_sub_layer.dense_out.",
+            ".fc1.": ".mlp.fc1.",
+            ".fc2.": ".mlp.fc2.",
+        },
+        orig_to_new_prefix={
+            "ctc_head.": None,
+            "model.encoder.subsampling.layers.": "model.encoder.pre_encode.conv.",
+            "model.encoder.subsampling.linear.": "model.encoder.pre_encode.out.",
+            "model.decoder.embed_tokens.": "model.decoder.embedding.token_embedding.",
+            "model.decoder.embedding_layernorm.": "model.decoder.embedding.layer_norm.",
+            "model.decoder.norm.": "model.decoder.final_layer_norm.",
+            "model.decoder.proj.": "model.encoder_decoder_proj.",
+        },
+        orig_to_new_suffix={".num_batches_tracked": None},
+    )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        vocab_size = self.config.head["num_classes"]
+        vocab_weights = {
+            "model.decoder.embed_tokens.weight",
+            "proj_out.weight",
+            "proj_out.bias",
+        }
+        weights = (
+            (name, weight[:vocab_size] if name in vocab_weights else weight)
+            for name, weight in weights
+        )
+        return AutoWeightsLoader(self).load_weights(
+            weights, mapper=self.hf_to_vllm_mapper
         )

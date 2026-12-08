@@ -1,0 +1,74 @@
+group: Models - Language Intel
+depends_on:
+  - image-build-xpu
+steps:
+- label: ":intel: (BMG) Qwen4 Exp"
+  key: qwen4-xpu-dummy
+  timeout_in_minutes: 20
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/
+  - tests/models/qwen4_exp/
+  - vllm/device_allocator/alloc_conf.py
+  - vllm/platforms/xpu.py
+  - vllm/utils/torch_utils.py
+  - vllm/v1/worker/xpu_model_runner.py
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/qwen4_exp/test_model_xpu.py::test_xpu_dummy_prefill_decode_preserves_request_state
+      tests/models/qwen4_exp/test_qsa_xpu.py
+      tests/models/qwen4_exp/test_ple_xpu.py
+      tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
+
+- label: ":intel: (BMG) Language Models (Hybrid)"
+  key: language-models-hybrid
+  timeout_in_minutes: 40
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/v1/core/
+  - vllm/v1/worker/
+  - vllm/v1/attention/backends/mamba_attn.py
+  - vllm/model_executor/layers/mamba/
+  - vllm/models/kimi_k3/
+  - vllm/transformers_utils/configs/kimi_linear.py
+  - vllm/config/cache.py
+  - vllm/platforms/xpu.py
+  - tests/models/language/generation/test_hybrid.py
+  - tests/models/language/generation/test_kimi_linear.py
+  commands:
+    - pytest -v -s tests/models/language/generation/test_hybrid.py -k apc
+    - pytest -v -s tests/models/language/generation/test_kimi_linear.py
+
+- label: ":intel: (BMG) Language Models (Pooling)"
+  key: language-models-pooling
+  timeout_in_minutes: 30
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  optional: true
+  source_file_dependencies:
+  - vllm/
+  - tests/models/language/pooling
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/models/language/pooling/test_auto_prefix_cache_support.py'

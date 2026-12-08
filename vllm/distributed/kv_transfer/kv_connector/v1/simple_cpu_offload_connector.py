@@ -25,6 +25,7 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.simple_kv_offload.host_buffer import parse_hugepage_size
 from vllm.v1.simple_kv_offload.manager import (
     BoundaryStoreStats,
     SimpleCPUOffloadScheduler,
@@ -41,6 +42,7 @@ from vllm.v1.simple_kv_offload.worker import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import KVTransferConfig
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.core.block_pool import BlockPool
@@ -71,6 +73,24 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         # Runs as kv_both, but is a best-effort cache: a dropped save is just a
         # future cache miss, so opt out of the producer-role default.
         return False
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
+
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # The CPU pool is a per-process mirror of this engine's own KV cache:
+        # whole blocks are copied byte for byte, GPU -> host on store and
+        # host -> GPU on load, and the pool never outlives the process. The
+        # claim changes which attention path some backends select, so the
+        # operator opts in. The disk backend reads back from a file and is not
+        # claimed.
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        return (
+            extra_config.get("canonical_kv") is True
+            and extra_config.get("kv_offload_backend", "cpu") == "cpu"
+        )
 
     def __init__(
         self,
@@ -130,6 +150,9 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         )
         disk_buffer_slots = max(1, int(extra_config.get("disk_buffer_slots", 2)))
         use_page_cache = bool(extra_config.get("use_page_cache", False))
+        cpu_hugepage_size = parse_hugepage_size(
+            extra_config.get("cpu_hugepage_block_size")
+        )
 
         if disk_mode:
             if disk_path is None:
@@ -139,6 +162,10 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             if disk_capacity_bytes <= 0:
                 raise ValueError(
                     'kv_offload_backend="disk" requires disk_capacity_bytes > 0.'
+                )
+            if cpu_hugepage_size is not None:
+                raise ValueError(
+                    'cpu_hugepage_block_size applies only to kv_offload_backend="cpu".'
                 )
         else:
             ignored = [k for k in _DISK_ONLY_KEYS if k in extra_config]
@@ -206,9 +233,14 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 disk_buffer_slots=disk_buffer_slots,
                 use_page_cache=use_page_cache,
                 num_cpu_blocks=num_cpu_blocks,
+                cpu_hugepage_size=cpu_hugepage_size,
             )
 
     # --- Worker-side methods ---
+
+    def shutdown(self) -> None:
+        if self.worker_handler is not None:
+            self.worker_handler.shutdown()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.worker_handler is not None:

@@ -16,10 +16,10 @@ use tokio::sync::Semaphore;
 
 use vllm_chat::{
     ChatContent, ChatContentPart, ChatLlm, ChatMessage, ChatRequest, LoadModelBackendsOptions,
-    load_model_backends,
+    ModelRegistry, load_model_backends, register_builtin_models,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
-use vllm_llm::Llm;
+use vllm_llm::EngineCoreLlm;
 use vllm_managed_engine::cli::ManagedEngineArgs;
 use vllm_managed_engine::{ManagedEngineConfig, ManagedEngineHandle};
 use vllm_text::TextLlm;
@@ -135,6 +135,9 @@ pub struct MmProcessorArgs {
 
 /// Entry point for `vllm-bench mm-processor`.
 pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats) -> Result<()> {
+    if args.max_concurrency == 0 {
+        anyhow::bail!("--max-concurrency must be greater than 0");
+    }
     if args.engine.data_parallel_size_local == Some(0) {
         anyhow::bail!(
             "`--data-parallel-size-local 0` is not supported; the benchmark requires \
@@ -157,6 +160,7 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
         handshake_host: args.engine.handshake_host.clone(),
         handshake_port,
         data_parallel_size: args.engine.data_parallel_size,
+        client_handshake_address: None,
         python_args,
     };
     eprintln!(
@@ -197,12 +201,15 @@ async fn run_mm_processor_with_engine(
         .context("failed to load tokenizer")?;
 
     // Frontend backends: model configs + multimodal processor metadata.
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
     let backends = load_model_backends(
         &args.model,
         LoadModelBackendsOptions {
             chat_template: args.chat_template.clone(),
             ..LoadModelBackendsOptions::default()
         },
+        &registry,
     )
     .await
     .context("failed to load model backends")?;
@@ -215,14 +222,15 @@ async fn run_mm_processor_with_engine(
     }
 
     // Connect to the engine over the same transport the serving frontend uses.
+    let engine_count =
+        args.engine.data_parallel_size_local.unwrap_or(args.engine.data_parallel_size);
     let client = EngineCoreClient::connect(EngineCoreClientConfig {
         transport_mode: TransportMode::HandshakeOwner {
             handshake_address: format!("tcp://{}:{}", args.engine.handshake_host, handshake_port),
             advertised_host: args.engine.handshake_host.clone(),
-            engine_count: args
-                .engine
-                .data_parallel_size_local
-                .unwrap_or(args.engine.data_parallel_size),
+            engine_start_index: 0,
+            engine_count,
+            data_parallel_size: engine_count,
             ready_timeout: ENGINE_READY_TIMEOUT,
             local_input_address: None,
             local_output_address: None,
@@ -231,12 +239,13 @@ async fn run_mm_processor_with_engine(
         model_name: args.model.clone(),
         client_index: 0,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to engine core")?;
 
     let chat = ChatLlm::new(
-        TextLlm::new(Llm::new(client), backends.text_backend),
+        TextLlm::new(EngineCoreLlm::new(client), backends.text_backend),
         backends.chat_backend,
     );
 

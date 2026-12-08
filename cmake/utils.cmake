@@ -113,11 +113,14 @@ function (vllm_finalize_hipify_target)
   list(REMOVE_DUPLICATES ALL_BYPRODUCTS)
 
   set(CSRC_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/csrc)
+  set(HIPIFY_MANIFEST ${CMAKE_CURRENT_BINARY_DIR}/hipify-source-map.json)
   add_custom_target(
     hipify_all
-    COMMAND ${Python_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/hipify.py -p ${CMAKE_SOURCE_DIR}/csrc -o ${CSRC_BUILD_DIR} ${ALL_SRCS}
+    COMMAND ${Python_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/hipify.py -p ${CMAKE_SOURCE_DIR}/csrc -o ${CSRC_BUILD_DIR} --manifest ${HIPIFY_MANIFEST} ${ALL_SRCS}
     DEPENDS ${CMAKE_SOURCE_DIR}/cmake/hipify.py ${ALL_SRCS}
-    BYPRODUCTS ${ALL_BYPRODUCTS}
+    BYPRODUCTS ${ALL_BYPRODUCTS} ${HIPIFY_MANIFEST}
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    VERBATIM
     COMMENT "Running hipify on all extension source files.")
 endfunction()
 
@@ -411,14 +414,17 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
   list(REMOVE_DUPLICATES _PTX_ARCHS)
   list(REMOVE_DUPLICATES _SRC_CUDA_ARCHS)
 
-  # Handle architecture-specific suffixes (a/f) for SRC entries.
-  # First try exact base match (x.y), then cross-suffix match (x.ya / x.yf).
-  # For 'f' (family) suffix: if no exact/cross match, fall back to major-version
-  # match — e.g. SRC="12.0f" matches TGT="12.1a" since SM121 is in the SM12x
-  # family. The output uses TGT's value to preserve the user's compilation flags.
+  # Handle architecture-specific suffixes (a/f) for SRC entries. Each step runs
+  # over all SRC entries before the next, so a family fallback never takes a
+  # TGT entry that another SRC entry matches by name:
+  #  1. exact base match: TGT has x.y, output SRC's x.ya / x.yf;
+  #  2. cross-suffix match: TGT has x.ya (preferred) or x.yf, output that;
+  #  3. family fallback ('f' only): x.yf code never runs on a lower minor, so
+  #     take the first remaining TGT entry with the same major and a version
+  #     >= x.y, highest x.y first (an approximation of the CUDA family table).
+  #     E.g. SRC="12.0f" matches TGT="12.1a". The output uses TGT's value to
+  #     preserve the user's compilation flags.
   set(_CUDA_ARCHS)
-  # Resolve exact base matches before family fallbacks so a generic entry such
-  # as 10.0f cannot consume a 10.7 target that has a 10.7f source entry.
   foreach(_arch ${_SRC_CUDA_ARCHS})
     if(_arch MATCHES "[af]$")
       string(REGEX REPLACE "[af]$" "" _base "${_arch}")
@@ -431,6 +437,7 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
     endif()
   endforeach()
 
+  set(_family_bases)
   foreach(_arch ${_SRC_CUDA_ARCHS})
     if(_arch MATCHES "[af]$")
       list(REMOVE_ITEM _SRC_CUDA_ARCHS "${_arch}")
@@ -442,19 +449,24 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
         list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_base}f")
         list(APPEND _CUDA_ARCHS "${_base}f")
       elseif(_arch MATCHES "f$")
-        # Family suffix: match any TGT entry in the same major version family.
-        string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _src_major "${_base}")
-        foreach(_tgt ${_TGT_CUDA_ARCHS})
-          string(REGEX REPLACE "[af]$" "" _tgt_base "${_tgt}")
-          string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _tgt_major "${_tgt_base}")
-          if(_tgt_major STREQUAL _src_major)
-            list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_tgt}")
-            list(APPEND _CUDA_ARCHS "${_tgt}")
-            break()
-          endif()
-        endforeach()
+        list(APPEND _family_bases "${_base}")
       endif()
     endif()
+  endforeach()
+
+  list(SORT _family_bases COMPARE NATURAL ORDER DESCENDING)
+  foreach(_base ${_family_bases})
+    string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _src_major "${_base}")
+    foreach(_tgt ${_TGT_CUDA_ARCHS})
+      string(REGEX REPLACE "[af]$" "" _tgt_base "${_tgt}")
+      string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _tgt_major "${_tgt_base}")
+      if(_tgt_major STREQUAL _src_major AND
+         _tgt_base VERSION_GREATER_EQUAL _base)
+        list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_tgt}")
+        list(APPEND _CUDA_ARCHS "${_tgt}")
+        break()
+      endif()
+    endforeach()
   endforeach()
 
   # Symmetric handling: if TGT has x.ya/f and SRC has x.y (without suffix),
@@ -519,13 +531,124 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
 endfunction()
 
 
-function(cuda_archs_sm90plus OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(_archs "9.0a;10.0f;10.7f;11.0f;12.0f" "${TGT_CUDA_ARCHS}")
-  else()
-    cuda_archs_loose_intersection(_archs "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${TGT_CUDA_ARCHS}")
-  endif()
+#
+# Select the architectures a kernel supports with the current CUDA compiler and
+# take their loose intersection with `TGT_CUDA_ARCHS`.
+#
+# The supported architectures (ARGN) are listed after the minimum CUDA version
+# that can build them, written as a `<version>:` marker; architectures before
+# the first marker need no minimum version. A family target (x.yf) overrides
+# the arch-specific targets (x.za, z >= y) it covers. Lists can be concatenated.
+#
+# Example:
+#   cuda_archs_for_compiler(OUT "9.0;10.0"
+#     12.0: 9.0a
+#     12.8: 10.0a 10.1a 10.3a
+#     13.0: 10.0f 10.7f)
+#   OUT is "9.0a;10.0a" with CUDA 12.9 and "9.0a;10.0f" with CUDA 13.0.
+#
+function(cuda_archs_for_compiler OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
+  set(_min 0)
+  set(_supported)
+  foreach(_tok ${ARGN})
+    if(_tok MATCHES "^(.+):$")
+      set(_min ${CMAKE_MATCH_1})
+    elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL _min)
+      list(APPEND _supported ${_tok})
+    endif()
+  endforeach()
+  foreach(_family ${_supported})
+    if(_family MATCHES "^(([0-9]+)[.][0-9]+)f$")
+      set(_family_ver ${CMAKE_MATCH_1})
+      set(_major ${CMAKE_MATCH_2})
+      foreach(_arch ${_supported})
+        if(_arch MATCHES "^(${_major}[.][0-9]+)a$")
+          if(NOT CMAKE_MATCH_1 VERSION_LESS _family_ver)
+            list(REMOVE_ITEM _supported ${_arch})
+          endif()
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+  cuda_archs_loose_intersection(_archs "${_supported}" "${TGT_CUDA_ARCHS}")
   set(${OUT_CUDA_ARCHS} ${_archs} PARENT_SCOPE)
+endfunction()
+
+#
+# Add CUDA sources to an extension when the compiler and target architectures
+# support them.
+#
+# optional_cuda_sources(<name>
+#   ARCHS <archs>                  - supported archs, see cuda_archs_for_compiler;
+#                                    x.yaf (or x.y*) is x.yf from CUDA 13.0 and
+#                                    x.ya before
+#   SRCS <src>...                  - built for the selected archs
+#   [EXT <prefix>]                 - extension to add to (default
+#                                    VLLM_STABLE_EXT): SRCS go to <prefix>_SRC,
+#                                    DEFINES to <prefix>_DEFINES
+#   [DEFINES <def>...]             - extension compile definitions
+#   [COMPILE_OPTIONS <opt>...]     - extra CUDA compile options for SRCS
+#   [INCLUDE_DIRECTORIES <dir>...] - extra include directories for SRCS
+# )
+#
+function(optional_cuda_sources NAME)
+  cmake_parse_arguments(ocs "" "EXT"
+    "ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES" ${ARGN})
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1f")
+  else()
+    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1a")
+  endif()
+  if(NOT ocs_EXT)
+    set(ocs_EXT VLLM_STABLE_EXT)
+  endif()
+  cuda_archs_for_compiler(_archs "${CUDA_ARCHS}" ${ocs_ARCHS})
+  if(NOT _archs)
+    message(STATUS "Not building ${NAME}: no supported archs for CUDA "
+                   "${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
+    return()
+  endif()
+  set_gencode_flags_for_srcs(SRCS "${ocs_SRCS}" CUDA_ARCHS "${_archs}")
+  if(ocs_COMPILE_OPTIONS)
+    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY COMPILE_OPTIONS
+      "$<$<COMPILE_LANGUAGE:CUDA>:${ocs_COMPILE_OPTIONS}>")
+  endif()
+  if(ocs_INCLUDE_DIRECTORIES)
+    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY INCLUDE_DIRECTORIES
+      ${ocs_INCLUDE_DIRECTORIES})
+  endif()
+  set(${ocs_EXT}_SRC ${${ocs_EXT}_SRC} ${ocs_SRCS} PARENT_SCOPE)
+  set(${ocs_EXT}_DEFINES ${${ocs_EXT}_DEFINES} ${ocs_DEFINES} PARENT_SCOPE)
+  message(STATUS "Building ${NAME} for archs: ${_archs}")
+endfunction()
+
+#
+# Run a Python kernel generator at configure time. It reruns only when the
+# script or its ARGS change; its output goes to <binary dir>/<name>_generation.log.
+#
+function(generate_cuda_sources NAME SCRIPT)
+  cmake_parse_arguments(gen "" "" "ARGS;PYTHONPATH" ${ARGN})
+  file(MD5 "${SCRIPT}" _hash)
+  set(_key "${_hash};${gen_ARGS}")
+  string(TOUPPER "${NAME}_GEN_KEY" _cache_var)
+  if("$CACHE{${_cache_var}}" STREQUAL "${_key}")
+    message(STATUS "${NAME} generation script has not changed, skipping generation.")
+    return()
+  endif()
+  set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
+  list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
+  list(JOIN gen_PYTHONPATH ":" _pythonpath)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_pythonpath}"
+      ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
+    RESULT_VARIABLE _result
+    OUTPUT_FILE "${_log}"
+    ERROR_FILE "${_log}")
+  if(NOT _result EQUAL 0)
+    message(FATAL_ERROR "${NAME} generation failed (${_result}), see ${_log}")
+  endif()
+  set(${_cache_var} "${_key}" CACHE INTERNAL "")
+  message(STATUS "${NAME} generation completed successfully.")
 endfunction()
 
 #
