@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -145,6 +145,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        step_token_budget: int | None = None,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -173,7 +174,9 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            step_token_budget=step_token_budget,
         )
+        self.has_recycling_managers = bool(self.coordinator.recycling_managers)
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
         # junction costs a forward pass and displaces the block-boundary stop.
@@ -733,6 +736,91 @@ class KVCacheManager:
         self.coordinator.remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
         )
+
+    def get_num_blocks_to_allocate_for_running(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_lookahead_tokens: int = 0,
+    ) -> int:
+        """Blocks required to allocate `num_new_tokens` for a running request."""
+        num_local_computed = request.num_computed_tokens
+        total_computed = min(num_local_computed, self.max_model_len)
+        num_tokens_main = total_computed + num_new_tokens
+        num_tokens_need_slot = min(
+            num_tokens_main + num_lookahead_tokens, self.max_model_len
+        )
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        return self.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=num_tokens_need_slot,
+            new_computed_blocks=self.empty_kv_cache_blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=total_computed,
+            num_local_computed_tokens=num_local_computed,
+            num_tokens_main_model=num_tokens_main,
+            prefill_end=prefill_end,
+            num_prompt_tokens=request.num_prompt_tokens,
+        )
+
+    def get_num_reclaimable_inflight_blocks(
+        self,
+        running_requests: Iterable[Request],
+        deferred_frees: Iterable[tuple[int, list[KVCacheBlock]]],
+        target: int | None = None,
+    ) -> int:
+        """Physical blocks guaranteed to return to the free pool once all
+        currently in-flight steps finish, accounting for prefix-sharing ref_cnt.
+
+        When `target` is given, returns early as soon as at least `target`
+        reclaimable blocks are found.
+        """
+        reclaimable = 0
+        remaining_refs: dict[int, int] = {}
+
+        def _account(blocks: Iterable[KVCacheBlock]) -> bool:
+            nonlocal reclaimable
+            for block in blocks:
+                if block.is_null or block.ref_cnt <= 0:
+                    continue
+                if block.ref_cnt == 1:
+                    reclaimable += 1
+                else:
+                    bid = block.block_id
+                    rem = remaining_refs.get(bid, block.ref_cnt) - 1
+                    remaining_refs[bid] = rem
+                    if rem == 0:
+                        reclaimable += 1
+                if target is not None and reclaimable >= target:
+                    return True
+            return False
+
+        for _, blocks in deferred_frees:
+            if _account(blocks):
+                return reclaimable
+
+        recycling_managers = self.coordinator.recycling_managers
+        if recycling_managers:
+            for req in running_requests:
+                if req.num_in_flight_tokens <= 0:
+                    continue
+                settled = max(0, req.num_computed_tokens - req.num_in_flight_tokens)
+                # Exclude output placeholders so 100% spec rejection never
+                # overestimates reclaimable blocks.
+                future_settled = max(
+                    settled, req.num_computed_tokens - req.num_output_placeholders
+                )
+                if future_settled <= settled:
+                    continue
+                for manager in recycling_managers:
+                    if _account(
+                        manager.get_reclaimable_skipped_blocks(
+                            req.request_id, future_settled, req.num_prompt_tokens
+                        )
+                    ):
+                        return reclaimable
+
+        return reclaimable
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping and return its blocks without

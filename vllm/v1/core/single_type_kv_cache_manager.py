@@ -67,6 +67,11 @@ class SingleTypeKVCacheManager(ABC):
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
+    # Whether out-of-window blocks are reclaimed on step completion via
+    # `remove_skipped_blocks`, allowing runtime deferral instead of reserving
+    # KV for every concurrent in-flight batch at startup.
+    recycles_on_step_completion: ClassVar[bool] = False
+
     # Keep this group's longer prefix until external cache lookup completes.
     retains_longer_hit: bool = False
 
@@ -128,10 +133,15 @@ class SingleTypeKVCacheManager(ABC):
     ) -> int:
         """The most blocks one request can hold at once in a group."""
         max_model_len = vllm_config.model_config.max_model_len
+        in_flight_tokens = (
+            vllm_config.scheduler_config.max_num_batched_tokens
+            if cls.recycles_on_step_completion
+            else vllm_config.max_in_flight_tokens
+        )
         max_blocks = cls.max_admission_blocks(
             config,
             block_size,
-            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+            max_in_flight_tokens=in_flight_tokens,
             max_model_len=max_model_len,
         )
         if max_blocks is not None:
@@ -853,6 +863,36 @@ class SingleTypeKVCacheManager(ABC):
         num_skipped_blocks = min(num_skipped_blocks, len(blocks))
         self._remove_blocks_in_range(request_id, 0, num_skipped_blocks)
 
+    def _collect_blocks_in_range(
+        self, request_id: str, first_block: int, last_block: int
+    ) -> list[KVCacheBlock]:
+        """Read-only mirror of `_remove_blocks_in_range`."""
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return []
+        last_block = min(last_block, len(blocks))
+        reclaimable: list[KVCacheBlock] = []
+        for i in range(last_block - 1, first_block - 1, -1):
+            if blocks[i] == self._null_block:
+                break
+            reclaimable.append(blocks[i])
+        return reclaimable
+
+    def get_reclaimable_skipped_blocks(
+        self,
+        request_id: str,
+        future_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> list[KVCacheBlock]:
+        """Blocks this manager will release once `future_computed_tokens` settles."""
+        del num_prompt_tokens
+        num_skipped_tokens = self.get_num_skipped_tokens(future_computed_tokens)
+        if num_skipped_tokens <= 0:
+            return []
+        return self._collect_blocks_in_range(
+            request_id, 0, num_skipped_tokens // self.block_size
+        )
+
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.
 
@@ -1021,6 +1061,8 @@ class RSWAManager(FullAttentionManager):
     growing linearly with decode length.
     """
 
+    recycles_on_step_completion: ClassVar[bool] = True
+
     @dataclass(frozen=True, kw_only=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         rswa_window: int
@@ -1062,8 +1104,27 @@ class RSWAManager(FullAttentionManager):
         last_gap_block = window_start // bs  # exclusive upper bound
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
 
+    def get_reclaimable_skipped_blocks(
+        self,
+        request_id: str,
+        future_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+    ) -> list[KVCacheBlock]:
+        if num_prompt_tokens is None:
+            return super().get_reclaimable_skipped_blocks(
+                request_id, future_computed_tokens, num_prompt_tokens
+            )
+        bs = self.block_size
+        first_gap_block = cdiv(num_prompt_tokens, bs)
+        window_start = max(num_prompt_tokens, future_computed_tokens - self.rswa_window)
+        return self._collect_blocks_in_range(
+            request_id, first_gap_block, window_start // bs
+        )
+
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    recycles_on_step_completion: ClassVar[bool] = True
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1676,6 +1737,8 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
+    recycles_on_step_completion: ClassVar[bool] = True
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         attention_chunk_size: int
@@ -3454,6 +3517,7 @@ def create_single_type_manager(
     kv_cache_group: KVCacheGroup,
     max_in_flight_tokens: int,
     max_model_len: int,
+    step_token_budget: int | None = None,
     **kwargs,
 ) -> SingleTypeKVCacheManager:
     """Get the appropriate manager for a given KV cache group.
@@ -3463,21 +3527,26 @@ def create_single_type_manager(
         max_in_flight_tokens: The max tokens scheduled but not yet settled
             (one batch per concurrent step); see `VllmConfig.max_in_flight_tokens`
         max_model_len: The maximum context length the model could serve
+        step_token_budget: Single-step token budget (`max_num_batched_tokens`)
+            used as the admission cap for recycling managers.
+
     Returns:
         An instance of the appropriate SingleTypeKVCacheManager subclass
 
     """
     manager_class = kv_cache_group.manager_cls
-    # SlidingWindow / ChunkedLocalAttention managers recycle blocks;
-    # the runtime admission cap must match the recycling-aware bound the
-    # startup pool sizer uses (single source of truth: `max_admission_blocks`).
-    # R-SWA also recycles gap blocks but peak physical KV still fits the
-    # full-attention bound (prefix + window <= max_model_len), so it inherits
-    # FullAttentionManager sizing without a separate admission cap.
+    # SlidingWindow / ChunkedLocalAttention managers recycle blocks on step
+    # completion; the runtime admission cap must match the minimum-progress
+    # bound the startup pool sizer uses (`max_admission_blocks`).
+    admission_in_flight_tokens = (
+        step_token_budget
+        if (step_token_budget is not None and manager_class.recycles_on_step_completion)
+        else max_in_flight_tokens
+    )
     max_admission_blocks = manager_class.max_admission_blocks(
         kv_cache_group.manager_config,
         kv_cache_group.block_size,
-        max_in_flight_tokens=max_in_flight_tokens,
+        max_in_flight_tokens=admission_in_flight_tokens,
         max_model_len=max_model_len,
     )
     if max_admission_blocks is not None:

@@ -401,6 +401,7 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+            step_token_budget=self.scheduler_config.max_num_batched_tokens,
         )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
@@ -815,6 +816,7 @@ class Scheduler(SchedulerInterface):
         )
 
         # First, schedule the RUNNING requests.
+        deferred_for_kv_reclamation = False
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -941,6 +943,12 @@ class Scheduler(SchedulerInterface):
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
                     ):
+                        break
+
+                    if self._can_defer_for_inflight_kv_reclamation(
+                        request, num_new_tokens
+                    ):
+                        deferred_for_kv_reclamation = True
                         break
 
                     # The request cannot be scheduled.
@@ -1098,8 +1106,12 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        stopped_on_kv = bool(preempted_reqs)
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        stopped_on_kv = bool(preempted_reqs) or deferred_for_kv_reclamation
+        if (
+            not preempted_reqs
+            and not deferred_for_kv_reclamation
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -1933,7 +1945,13 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if (
-            self.skip_idle_steps
+            (
+                self.skip_idle_steps
+                or (
+                    deferred_for_kv_reclamation
+                    and self.parallel_config.data_parallel_size == 1
+                )
+            )
             and not total_num_scheduled_tokens
             and not self._has_decode_awaiting_cadence()
         ):
@@ -2761,6 +2779,18 @@ class Scheduler(SchedulerInterface):
                 request.resumable = False
                 stopped = True
 
+            if (
+                self.kv_cache_manager.has_recycling_managers
+                and not output_is_stale
+                and not stopped
+                and request.status == RequestStatus.RUNNING
+            ):
+                self.kv_cache_manager.remove_skipped_blocks(
+                    request.request_id,
+                    max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+                    num_prompt_tokens=request.num_prompt_tokens,
+                )
+
             routed_experts = None
             aux_objects = None
             should_emit_output = bool(
@@ -3542,6 +3572,23 @@ class Scheduler(SchedulerInterface):
     def set_pause_state(self, pause_state: PauseState) -> None:
         logger.info("setting pause state to %s", pause_state.name)
         self._pause_state = pause_state
+
+    def _can_defer_for_inflight_kv_reclamation(
+        self, request: Request, num_new_tokens: int
+    ) -> bool:
+        if not self.deferred_frees and not self.kv_cache_manager.has_recycling_managers:
+            return False
+        needed = self.kv_cache_manager.get_num_blocks_to_allocate_for_running(
+            request, num_new_tokens, self.num_lookahead_tokens
+        )
+        deficit = needed - self.kv_cache_manager.block_pool.get_num_free_blocks()
+        return (
+            deficit > 0
+            and self.kv_cache_manager.get_num_reclaimable_inflight_blocks(
+                self.running, self.deferred_frees, target=deficit
+            )
+            >= deficit
+        )
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
         # We must defer freeing blocks if an async kv connector may
