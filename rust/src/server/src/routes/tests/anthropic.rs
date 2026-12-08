@@ -33,36 +33,6 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
         .unwrap()
 }
 
-async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
-    fs::write(
-        dir.path().join("tokenizer_config.json"),
-        json!({
-            "chat_template": chat_template
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
-        .await
-        .unwrap();
-    Arc::new(
-        vllm_chat::HfChatBackend::from_resolved_model_files(
-            files,
-            "test-model".into(),
-            vllm_chat::LoadModelBackendsOptions {
-                language_model_only: true,
-                ..Default::default()
-            },
-            Arc::new(fake_chat_tokenizer()),
-            &crate::builtin_registry(),
-        )
-        .unwrap(),
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn invalid_requests_use_the_messages_error_envelope() {
@@ -471,15 +441,6 @@ async fn assistant_prefix_is_counted_without_echoing_it_in_the_response() {
         json!([{"type": "text", "text": "continuation"}])
     );
 }
-
-const REASONING_TEMPLATE: &str = concat!(
-    "{{ prompt_prefix | default('') }}",
-    "{{ reasoning_effort | default('unset') }}|",
-    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
-    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};",
-    "{% for call in message.tool_calls %}{{ call.function.name }}({{ call.id }});{% endfor %}",
-    "{% if message.tool_call_id %}{{ message.tool_call_id }};{% endif %}{% endfor %}",
-);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
