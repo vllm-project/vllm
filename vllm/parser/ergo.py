@@ -12,7 +12,6 @@ Stray CONTROL tokens are dropped, and a `<ctrl1>` in content reopens reasoning.
 from __future__ import annotations
 
 import functools
-import json
 from typing import TYPE_CHECKING
 
 from vllm.parser.engine.events import EventType
@@ -40,11 +39,8 @@ if TYPE_CHECKING:
 
 
 def _ergo_arg_converter(raw_args: str, partial: bool) -> str:
-    # Arguments are sent once complete, re-serialized like the reference.
-    if partial:
-        return ""
     args = extract_json_member_object(raw_args, "arguments")
-    return "{}" if args is None else json.dumps(json.loads(args), ensure_ascii=False)
+    return args if args is not None else ("" if partial else "{}")
 
 
 def _drop(state: ParserState) -> Transition:
@@ -86,7 +82,6 @@ def ergo_config() -> ParserEngineConfig:
             ),
         },
         arg_converter=_ergo_arg_converter,
-        stream_arg_deltas=False,
         tool_args_json=True,
         # The reference keeps reasoning and content text as generated.
         strip_trailing_reasoning_whitespace=False,

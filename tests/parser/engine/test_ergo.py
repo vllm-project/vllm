@@ -3,8 +3,6 @@
 """Ergo output parsing of `<ctrl1>`/`<ctrl2>` reasoning and `<ctrl3>` JSON
 `<ctrl4>` tool calls, and the grammars that constrain them."""
 
-import json
-
 import pytest
 
 from tests.tokenizers_.test_ergo import ctrl, make_ergo_tokenizer
@@ -93,8 +91,28 @@ def test_reasoning_content_and_tool_call(tokenizer, streaming):
         calls = [{"name": c.name, "arguments": c.arguments} for c in tool_calls or []]
     assert reasoning == "the quick"
     assert content == "now"
-    # Arguments are re-serialized with JSON's default separators.
-    assert calls == [{"name": "f", "arguments": json.dumps({"x": 1})}]
+    assert calls == [{"name": "f", "arguments": '{"x":1}'}]
+
+
+def test_tool_call_arguments_stream_as_generated(tokenizer):
+    args = '{"path": "a.py","content":"x = 1\\n"}'
+    ids = _output_ids(tokenizer, 2, 3, f'{{"name":"f","arguments":{args}}}', 4)
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tokenizer, request.tools)
+    deltas = []
+    for i, token_id in enumerate(ids):
+        delta = parser.parse_delta(
+            tokenizer.decode([token_id]),
+            [token_id],
+            request,
+            None,
+            finished=i == len(ids) - 1,
+        )
+        for call in (delta and delta.tool_calls) or []:
+            if call.function and call.function.arguments:
+                deltas.append(call.function.arguments)
+    assert len(deltas) > 1
+    assert "".join(deltas) == args
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -195,9 +213,7 @@ def test_forced_tool_call_is_constrained_to_the_native_format(tokenizer, tool_ch
         enable_auto_tools=True,
         model_output_token_ids=output,
     )
-    assert [(c.name, c.arguments) for c in tool_calls or []] == [
-        ("f", json.dumps({"x": 1}))
-    ]
+    assert [(c.name, c.arguments) for c in tool_calls or []] == [("f", '{"x":1}')]
     assert not content
 
     for rejected in (
