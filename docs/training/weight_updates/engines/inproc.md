@@ -50,7 +50,7 @@ for step in range(num_steps):
 
 ### With a Custom Iterator
 
-If your trainer transforms weights on the fly—such as renaming PEFT keys, merging LoRA adapters, or gathering ZeRO-3 shards—you can bypass `ModuleSource` and pass your own `(name, tensor)` iterator directly to `llm.update_weights`:
+You can also bypass the trainer-side engine and pass your own `(name, tensor)` iterator directly to `llm.update_weights`:
 
 ```python
 from vllm import LLM
