@@ -74,7 +74,7 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
 
     grpc_snapshot: bool = True
     """Whether the Rust frontend keeps the blocks the GPU cache holds, so that
-    its gRPC `KvEvents.GetKvSnapshot` can return them. Enabled whenever
+    its gRPC `KvEvents.SubscribeKvEvents` can start with them. Enabled whenever
     `enable_kv_cache_events` is True; set to False to opt out and avoid
     frontend memory overhead for tracked blocks. Only the Rust frontend with a
     gRPC port uses it.

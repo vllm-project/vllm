@@ -544,6 +544,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
+        grpc_snapshot: false,
     }];
     if config.frontend_endpoint.is_some() {
         sources.push(pb::KvEventSource {
@@ -551,6 +552,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
             data_parallel_rank: Some(response.data_parallel_rank),
             encoding: "protobuf".to_string(),
             schema_version: 1,
+            grpc_snapshot: config.grpc_snapshot,
             ..Default::default()
         });
     }
