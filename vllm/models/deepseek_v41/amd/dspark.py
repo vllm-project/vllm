@@ -97,8 +97,6 @@ class DSparkDeepseekV4Model(nn.Module):
         )
         # Whether forward() returned the head hidden already normed (`tail`).
         self.tail_normed = False
-        # main_x's MXFP8 quantization, for `precompute_and_store_context_kv`.
-        self._main_x_q: QuantizedActivation | None = None
 
         self.num_dspark_layers = (
             getattr(config, "n_mtp_layers", None)
@@ -209,25 +207,11 @@ class DSparkDeepseekV4Model(nn.Module):
         """main_x = main_norm(main_proj(concat of target aux hidden states)).
 
         `aux_hidden_states` is [T, hidden_size * len(target_layer_ids)].
-
-        With the fused glue during graph capture, main_norm and the MXFP8
-        quantization run as one kernel; the quantization is kept for
-        `precompute_and_store_context_kv`.
         """
         # amd_kernels route `main_proj` (gemm.mxfp8_linear)
         projected = akr_draft.main_proj(self, aux_hidden_states)
         if projected is None:
             projected = self.main_proj(aux_hidden_states)
-        if (
-            self.fused_glue
-            and torch.cuda.is_current_stream_capturing()
-            and draft_ctx.plain_layers([layer.attn for layer in self.layers])
-        ):
-            out = torch.empty_like(projected)
-            main_x_q = draft_ctx.norm_quant(self.main_norm, projected, out)
-            if main_x_q is not None:
-                self._main_x_q = main_x_q
-                return out
         return self.main_norm(projected)
 
     @torch.inference_mode()
@@ -249,8 +233,6 @@ class DSparkDeepseekV4Model(nn.Module):
         place draft layers in different groups). `None` (or a `None` entry)
         runs the projection to reserve workspace but writes nothing (profiling).
         """
-        # main_x's MXFP8 quantization from `combine_hidden_states`, if any
-        main_x_q, self._main_x_q = self._main_x_q, None
         attns = [layer.attn for layer in self.layers]
         if (
             self.fused_glue
@@ -260,7 +242,7 @@ class DSparkDeepseekV4Model(nn.Module):
         ):
             # Every layer projects the same main_x: quantize it once.
             linears = [a.fused_wqa_wkv for a in attns]
-            gemm_in = shared_mxfp8_input(linears, main_x, main_x_q)
+            gemm_in = shared_mxfp8_input(linears, main_x)
             # the kv columns of all three layers' GEMMs as one GEMM
             kv = (
                 draft_ctx.stacked_kv(linears, gemm_in)
