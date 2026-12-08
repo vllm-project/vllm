@@ -292,9 +292,7 @@ class TorchW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if current_platform.is_rocm() or current_platform.is_cpu():
-            return True, None
-        return False, "requires ROCm or CPU."
+        return True, None
 
     @classmethod
     def can_implement(

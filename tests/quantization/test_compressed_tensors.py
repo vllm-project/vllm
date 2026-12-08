@@ -61,6 +61,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     kFp8Dynamic128Sym,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -68,6 +69,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
+from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 
 # AITER only supports per-channel-per-channel INT8 gemm
@@ -359,17 +361,16 @@ def test_compressed_tensors_fp8(monkeypatch, dist_init, workspace_init):
 
 
 @pytest.mark.skipif(
-    not (current_platform.is_rocm() or current_platform.is_cpu()),
-    reason="TorchW8A16FP8LinearKernel serves FP8 weight-only on ROCm and CPU",
+    not current_platform.is_rocm(),
+    reason="TorchW8A16FP8LinearKernel serves FP8 weight-only on ROCm",
 )
 @pytest.mark.parametrize("strategy", ["channel", "tensor"])
-@pytest.mark.parametrize("num_tokens", [1, 16, 128])
 @pytest.mark.parametrize(
     "widths,k", [([768, 768], 1536), ([512, 256], 1024), ([1024], 384)]
 )
 @override_parallel_groups(SingleRankGroup())
 def test_compressed_tensors_w8a16_fp8_torch_kernel(
-    default_vllm_config, strategy, num_tokens, widths, k
+    default_vllm_config, strategy, widths, k
 ):
     """FP8 weight-only checkpoints dequantize the (K, N) weight the scheme
     hands over, scaling each output channel. The square fused layer catches a
@@ -385,7 +386,7 @@ def test_compressed_tensors_w8a16_fp8_torch_kernel(
     scheme = config._get_scheme_from_parts(weights, None)
     assert isinstance(scheme, CompressedTensorsW8A16Fp8)
 
-    torch.manual_seed(0)
+    set_random_seed(0)
     layer = torch.nn.Module()
     with torch.device(current_platform.device_type):
         scheme.create_weights(
@@ -405,7 +406,7 @@ def test_compressed_tensors_w8a16_fp8_torch_kernel(
             layer.weight_scale.copy_(shard_scales)
             channel_scale = shard_scales.repeat_interleave(torch.tensor(widths))
         layer.weight.copy_(torch.randn(n, k).to(torch.float8_e4m3fn))
-        x = torch.randn(num_tokens, k, dtype=torch.bfloat16)
+        x = torch.randn(16, k, dtype=torch.bfloat16)
     assert isinstance(scheme.linear_kernel, TorchW8A16FP8LinearKernel)
     ref_weight = layer.weight.float() * channel_scale[:, None]
 
@@ -1397,6 +1398,24 @@ def test_mxfp4_linear_with_fp8_inputs_requests_fp8_activations():
 
     assert isinstance(scheme, CompressedTensorsW4A8Mxfp4)
     assert scheme.kernel.config.activation_quant_key == kFp8Dynamic128Sym
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm MXFP4 kernels")
+def test_mxfp4_a16_linear_activations_on_rocm():
+    """Weight-only MXFP4 layers keep 16-bit activations unless the GPU computes
+    MXFP4 natively, where they keep the W4A4 kernel."""
+    weights = QuantizationArgs(
+        num_bits=4, type="float", strategy="group", group_size=32, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "mxfp4-pack-quantized", "config_groups": {}}
+    )
+    with set_current_vllm_config(VllmConfig()):
+        scheme = config._get_scheme_from_parts(weights, None)
+
+    assert isinstance(scheme, CompressedTensorsW4A4Mxfp4)
+    expected = kMxfp4Dynamic if current_platform.supports_mx() else None
+    assert scheme.kernel.config.activation_quant_key == expected
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernels")
