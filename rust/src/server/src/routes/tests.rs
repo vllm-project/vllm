@@ -3387,6 +3387,118 @@ async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn render_preserves_decode_options_and_stops_on_generate() {
+    let mut render_app = test_render_app();
+
+    let (status, mut chat_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "request_id": "decode-opts-chat",
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 12,
+            "stop": ["END"],
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat_rendered}");
+    assert_eq!(chat_rendered["sampling_params"]["stop"], json!(["END"]));
+    assert_eq!(
+        chat_rendered["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        chat_rendered["sampling_params"]["skip_special_tokens"],
+        json!(false)
+    );
+
+    // Submitting the rendered body to `/inference/v1/generate` enforces the
+    // stop string, keeps it in the decoded text, and preserves special tokens.
+    chat_rendered["output_mode"] = json!("text");
+    let mut first_chunk = vec![FAKE_BOS_TOKEN_ID];
+    first_chunk.extend(bytes_to_token_ids(b"say "));
+    let output_specs = vec![
+        (first_chunk, None),
+        (
+            bytes_to_token_ids(b"ENDmore"),
+            Some(EngineCoreFinishReason::Length),
+        ),
+    ];
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-render-decode-options",
+        move |request_id| engine_outputs_for_request(request_id, output_specs.clone()),
+        |_request| {},
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut generate_app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["render-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let (status, generate_json) =
+        post_json(&mut generate_app, "/inference/v1/generate", chat_rendered).await;
+    assert_eq!(status, StatusCode::OK, "{generate_json}");
+    assert_eq!(generate_json["choices"][0]["text"], "<bos>say END");
+    assert_eq!(generate_json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(generate_json["choices"][0]["stop_reason"], "END");
+    engine_task.finish().await;
+
+    let (status, completion_rendered) = post_json(
+        &mut render_app,
+        "/v1/completions/render",
+        json!({
+            "request_id": "decode-opts-cmpl",
+            "model": "render-model",
+            "prompt": "hello",
+            "max_tokens": 8,
+            "stop": "END",
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completion_rendered}");
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["stop"],
+        json!(["END"])
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["skip_special_tokens"],
+        json!(true)
+    );
+
+    let (status, empty_stop_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 8,
+            "stop": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_stop_rendered}");
+    let sampling_params = empty_stop_rendered["sampling_params"]
+        .as_object()
+        .expect("sampling_params object");
+    assert!(!sampling_params.contains_key("stop"));
+    assert!(!sampling_params.contains_key("include_stop_str_in_output"));
+    assert!(!sampling_params.contains_key("skip_special_tokens"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn list_models_returns_configured_model() {
     let (mut app, _engine_task) = test_app().await;
     let response = app

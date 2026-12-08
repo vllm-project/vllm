@@ -573,6 +573,45 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
     engine_task.finish().await;
 }
 
+#[tokio::test]
+async fn messages_render_forwards_stop_sequences() {
+    let mut render_app = test_render_app();
+
+    let (status, rendered) = post_json(
+        &mut render_app,
+        "/v1/messages/render",
+        json!({
+            "model": "render-model",
+            "max_tokens": 64,
+            "stop_sequences": ["END", "STOP"],
+            "messages": [{"role": "user", "content": "Hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["sampling_params"]["stop"], json!(["END", "STOP"]));
+
+    let (status, empty_rendered) = post_json(
+        &mut render_app,
+        "/v1/messages/render",
+        json!({
+            "model": "render-model",
+            "max_tokens": 64,
+            "stop_sequences": [],
+            "messages": [{"role": "user", "content": "Hi"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_rendered}");
+    assert!(
+        empty_rendered["sampling_params"]
+            .as_object()
+            .expect("sampling_params object")
+            .get("stop")
+            .is_none()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn thinking_controls_reach_renderer_and_engine() {
