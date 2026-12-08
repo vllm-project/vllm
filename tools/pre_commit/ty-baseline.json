@@ -708,8 +708,8 @@
     "tests/entrypoints/speech_to_text/correctness/test_transcription_api_correctness.py": [
       {
         "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 52,
+        "startColumn": 8,
+        "endColumn": 45,
         "lineCount": 1
       }
     ],
