@@ -94,6 +94,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     first_task,
     key_tuple,
     pair_layout,
+    run_launch,
     source_digest,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import peer_bases
@@ -828,8 +829,8 @@ def mla_pre(
     assert q_out.is_contiguous() and gate_out.is_contiguous()
     assert q_out.shape[1:] == (q_heads(key), ENTRY), q_out.shape
     assert q_out.element_size() == (2 if key.qbf16 else 1), q_out.dtype
-    f = build(key)
-    f(
+    run_launch(
+        build(key),
         prefix.data_ptr(),
         ptr(delta),
         blocks.data_ptr(),
@@ -865,5 +866,5 @@ def mla_pre(
         health.data_ptr(),
         alarm,
         ptr(tl),
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )

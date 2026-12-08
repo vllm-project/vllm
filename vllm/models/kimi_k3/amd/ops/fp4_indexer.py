@@ -6,15 +6,25 @@ Each 128-element head has four UE8M0 scales and 64 E2M1 payload bytes.
 Cache writes preserve the physical page stride of the merged MLA cache.
 """
 
+import os
+
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
+
+# a spec-verify step's rows up to 8 requests of 8 in one tile: each tile scores
+# and selects its rows in launches of their own, at about a whole step's cost
+# (32 without the specialized decode's wide steps, VLLM_KIMI_SD_WIDE=0)
+MIN_DECODE_TILE = 64 if os.environ.get("VLLM_KIMI_SD_WIDE", "1") != "0" else 32
 
 
 def decode_tile_size(max_model_len: int, width: int, topk: int, heads: int) -> int:
     """Bound logits, selection scratch and queries while grouping verify rows."""
     row_bytes = 4 * width + 24 * min(topk, width) + 64 * heads + 256
-    return max(32, 32 * 4 * max_model_len // max(1, row_bytes))
+    return max(MIN_DECODE_TILE, 32 * 4 * max_model_len // max(1, row_bytes))
 
 
 def decode_layout(
@@ -377,6 +387,49 @@ def quantize_queries_and_weights(
     return payload, scales, scaled, rel_starts
 
 
+def _own_logits(
+    query: torch.Tensor, weights: torch.Tensor, num_seqs: int, max_query_len: int
+) -> bool:
+    """`fp4_indexer_logits` for a decode tile it serves (AITER's scores)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        INDEXER_LOGITS,
+        lever_on,
+    )
+
+    if not lever_on(INDEXER_LOGITS):
+        return False
+    from .fp4_indexer_logits import supported
+
+    why = [
+        name
+        for bad, name in (
+            (
+                not supported(
+                    query.shape[1], num_seqs, max_query_len, query.shape[0]
+                ),
+                "the tile's rows / requests / heads",
+            ),
+            (weights.dtype != torch.float32, "head weights not fp32"),
+            (weights.stride() != (query.shape[1], 1), "strided head weights"),
+        )
+        if bad
+    ]
+    if why:
+        logger.info_once(
+            "Kimi-K3 MXFP4 indexer decode logits: AITER's (fp4_indexer_logits "
+            "does not serve %s)",
+            ", ".join(why),
+        )
+        return False
+    logger.info_once(
+        "Kimi-K3 MXFP4 indexer decode logits: fp4_indexer_logits "
+        "(%d requests of up to %d rows)",
+        num_seqs,
+        max_query_len,
+    )
+    return True
+
+
 def score_paged(
     query: torch.Tensor,
     cache: torch.Tensor,
@@ -408,6 +461,20 @@ def score_paged(
     q_payload, q_scales = (
         quantized if quantized is not None else quantize_queries(query)
     )
+    if _own_logits(query, weights, query_starts.numel() - 1, max_query_len):
+        from .fp4_indexer_logits import fp4_indexer_logits
+
+        return fp4_indexer_logits(
+            q_payload,
+            q_scales,
+            payload,
+            scales,
+            block_table,
+            weights,
+            query_starts,
+            row_ends,
+            output,
+        )
     plan = make_fp4_mqa_plan(
         num_seqs=query_starts.numel() - 1,
         max_qlen=max_query_len,

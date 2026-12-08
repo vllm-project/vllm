@@ -5,9 +5,17 @@
 The request classification and cudagraph staging intentionally mirror
 ``GDNAttentionMetadataBuilder``. Only the FLA chunk metadata is built
 differently on device rather than on the host.
+
+With `--use-replayssm` and speculative decoding (`use_kda_recoverssm`) a
+speculative row keeps one state slot: the verify reads it (num_accepted_tokens
+is one) and records its positions in the layer's ReplaySSM ring, and
+`commit_recoverssm_states`, called by the model runner after sampling with every
+KDA KV cache group's metadata of the step, folds the accepted positions in, one
+launch for all their layers (`ops/kda_replayssm.py`).
 """
 
-from dataclasses import replace
+from collections.abc import Sequence
+from dataclasses import dataclass, field, fields, replace
 
 import torch
 
@@ -17,16 +25,21 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
 from vllm.models.kimi_k3.amd import akr_kda_prefill
+from vllm.models.kimi_k3.amd.ops.kda_replayssm import KDAReplaySSMCommitContext
 from vllm.models.kimi_k3.amd.specialized_decode.levers import EAGERPREP, lever_on
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
+)
+from vllm.v1.attention.backends.recoverssm_metadata import (
+    RecoverSSMMetadata,
+    RecoverSSMPostprocessMetadata,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
@@ -209,7 +222,156 @@ def _adaptive_verification_enabled(vllm_config: VllmConfig) -> bool:
     )
 
 
+def kda_replayssm_mode(vllm_config: VllmConfig) -> str | None:
+    """The speculative KDA state scheme of ``--use-replayssm``
+    (``use_kda_recoverssm``), None without it. "ring": the ReplaySSM ring and
+    its fold commit (``ops/kda_replayssm.py``); the specialized decode's
+    kernels serve only it, so ``decode_backend=latency_specialized`` picks it.
+    "recoverssm": K3's shared RecoverSSM records; this tree has no AMD builder
+    for them (mum #19), so the mode keeps the ordinary speculative path and the
+    specialized decode refuses it. ``VLLM_ROCM_KDA_REPLAYSSM`` overrides the
+    choice."""
+    if not vllm_config.cache_config.use_kda_recoverssm:
+        return None
+    import vllm.envs as envs
+
+    mode = envs.VLLM_ROCM_KDA_REPLAYSSM
+    if mode != "auto":
+        return mode
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import (
+        SPECIALIZED,
+        decode_backend,
+    )
+
+    return "ring" if decode_backend(vllm_config) == SPECIALIZED else "recoverssm"
+
+
+@dataclass(slots=True)
+class KDAReplaySSMAlignMetadata:
+    block_table: torch.Tensor
+    num_computed_tokens: torch.Tensor  # before the step
+    block_size: int
+
+
+@dataclass(slots=True)
+class KDAReplaySSMCommitMetadata:
+    state_indices: torch.Tensor  # [B, 1]
+    query_start_loc: torch.Tensor  # [B + 1], the speculative rows'
+    request_indices: torch.Tensor | None  # speculative row -> batch row
+    align: KDAReplaySSMAlignMetadata | None
+
+
+@dataclass
+class KimiK3ROCmKDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
+    replayssm_commit: KDAReplaySSMCommitMetadata | None = None
+    replayssm_context: KDAReplaySSMCommitContext | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def commit_recoverssm_state(
+        self, num_accepted_tokens: torch.Tensor
+    ) -> RecoverSSMPostprocessMetadata | None:
+        """Fold each speculative row's sampled positions into its state."""
+        (post,) = type(self).commit_recoverssm_states([self], num_accepted_tokens)
+        return post
+
+    @classmethod
+    def commit_recoverssm_states(
+        cls, step: Sequence[RecoverSSMMetadata], num_accepted_tokens: torch.Tensor
+    ) -> list[RecoverSSMPostprocessMetadata | None]:
+        """Every KDA KV cache group's commit of a step in one launch. The groups
+        share the step's speculative rows (their windows, request map and
+        computed counts) and differ in their state slots and block tables, so
+        one align postprocess serves them all."""
+        metadata = [m for m in step if isinstance(m, cls)]
+        assert len(metadata) == len(step), step
+        live = [m for m in metadata if m.replayssm_commit is not None]
+        posts: list[RecoverSSMPostprocessMetadata | None] = [None] * len(step)
+        if not live:
+            return posts
+        n = live[0].num_spec_decodes
+        assert all(m.num_spec_decodes == n for m in live)
+        commits = [m.replayssm_commit for m in live]
+        contexts = [m.replayssm_context for m in live]
+        assert all(c is not None for c in commits) and all(
+            c is not None for c in contexts
+        )
+        first = commits[0]
+        assert first is not None
+        align = first.align
+        _merged_context(contexts).commit(  # type: ignore[arg-type]
+            num_accepted_tokens,
+            [c.state_indices[:n, 0] for c in commits],  # type: ignore[union-attr]
+            first.query_start_loc[: n + 1],
+            request_indices=first.request_indices,
+            block_table=(
+                [c.align.block_table for c in commits]  # type: ignore[union-attr]
+                if align is not None
+                else None
+            ),
+            num_computed_tokens=(
+                align.num_computed_tokens if align is not None else None
+            ),
+            mamba_block_size=align.block_size if align is not None else None,
+        )
+        if align is not None:
+            row = next(i for i, m in enumerate(metadata) if m is live[0])
+            posts[row] = RecoverSSMPostprocessMetadata(
+                num_spec_decodes=n,
+                request_indices=first.request_indices,
+                block_table=align.block_table,
+                num_computed_tokens=align.num_computed_tokens,
+                block_size=align.block_size,
+            )
+        return posts
+
+
+def _merged_context(
+    contexts: Sequence[KDAReplaySSMCommitContext],
+) -> KDAReplaySSMCommitContext:
+    """One context of the groups' (each group's builder keeps its own, rebuilt
+    when the KV cache is rebound), kept by the first group's."""
+    if len(contexts) == 1:
+        return contexts[0]
+    first = contexts[0]
+    known = first.merged
+    if (
+        known is not None
+        and len(known[0]) == len(contexts)
+        and all(a is b for a, b in zip(known[0], contexts))
+    ):
+        return known[1]
+    merged = KDAReplaySSMCommitContext.merge(contexts)
+    first.merged = (tuple(contexts), merged)
+    return merged
+
+
 class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
+    def __init__(
+        self,
+        kv_cache_spec: MambaSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.use_replayssm = kda_replayssm_mode(vllm_config) == "ring"
+        self.replayssm_context: KDAReplaySSMCommitContext | None = None
+        if self.use_replayssm:
+            # One state slot a speculative row; the staged FULL-graph buffer
+            # keeps that width.
+            self.spec_state_indices_tensor = torch.empty(
+                (self.decode_cudagraph_max_bs, 1), dtype=torch.int32, device=device
+            )
+            self.replayssm_ones = torch.ones(
+                max(
+                    self.decode_cudagraph_max_bs,
+                    vllm_config.scheduler_config.max_num_seqs,
+                ),
+                dtype=torch.int32,
+                device=device,
+            )
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(
         cls: type["KimiK3ROCmKDAMetadataBuilder"],
@@ -219,6 +381,20 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         if not _adaptive_verification_enabled(vllm_config):
             return None
         return max_decode_query_len(vllm_config)
+
+    def _get_replayssm_context(self) -> KDAReplaySSMCommitContext:
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [forward_context[name] for name in self.layer_names]
+        context = self.replayssm_context
+        # The KV cache is bound again after the memory profiling run.
+        if context is None or not context.matches(layers):
+            context = KDAReplaySSMCommitContext.create(
+                layers,
+                spec_query_len=self.num_spec + 1,
+                max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+            )
+            self.replayssm_context = context
+        return context
 
     def build(  # type: ignore[override]
         self,
@@ -233,14 +409,33 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 common_attn_metadata, num_accepted_tokens, num_decode_draft_tokens_cpu
             )
             if fused is not None:
+                if self.use_replayssm:
+                    return self._with_replayssm_commit(fused, common_attn_metadata)
                 return fused
+        base_metadata = common_attn_metadata
+        if self.use_replayssm:
+            if num_accepted_tokens is not None:
+                # The committed state and conv window are canonical: every
+                # speculative row reads its slot's state from the first entry.
+                num_accepted_tokens = self.replayssm_ones[
+                    : num_accepted_tokens.shape[0]
+                ]
+            if self.vllm_config.cache_config.mamba_cache_mode == "none":
+                # One state slot a request (align mode gathers one already).
+                base_metadata = common_attn_metadata.replace(
+                    block_table_tensor=common_attn_metadata.block_table_tensor[:, :1]
+                )
         attn_metadata = super().build(
             common_prefix_len,
-            common_attn_metadata,
+            base_metadata,
             num_accepted_tokens,
             num_decode_draft_tokens_cpu,
             fast_build,
         )
+        if self.use_replayssm:
+            attn_metadata = self._with_replayssm_commit(
+                attn_metadata, common_attn_metadata
+            )
         if attn_metadata.nums_dict is not None:
             # Same non-spec query_start_loc the base builder schedules over.
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -329,7 +524,9 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         num_spec_decode_tokens = int(query_lens_cpu.sum())
         if not self._stage_spec_decode(0, 0, num_spec_decodes, num_spec_decode_tokens):
             return None
-        num_slots = self.num_spec + 1
+        q = self.num_spec + 1
+        # ReplaySSM: one state slot a request, read from its first entry
+        num_slots = 1 if self.use_replayssm else q
         if mode == "align":
             assert isinstance(self.kv_cache_spec, MambaSpec)
             if 1 + self.kv_cache_spec.num_speculative_blocks < num_slots:
@@ -338,6 +535,8 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             return None
         if num_accepted_tokens.shape[0] < num_spec_decodes:
             return None
+        if self.use_replayssm:
+            num_accepted_tokens = self.replayssm_ones[: num_accepted_tokens.shape[0]]
 
         uniform_spec_sequence_length = None
         if not self._adaptive_verification:
@@ -346,15 +545,13 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
                 torch.all(query_lens_cpu[:num_spec_decodes] == first)
             ):
                 uniform_spec_sequence_length = first
-        spec_token_size = min(
-            num_spec_decodes * num_slots, int(query_start_loc_cpu[-1])
-        )
+        spec_token_size = min(num_spec_decodes * q, int(query_start_loc_cpu[-1]))
 
         block_table = m.block_table_tensor
         state_out = self.spec_state_indices_tensor
         block_rows = 32
-        # tl.arange needs a power of 2; 32 * num_slots is not for nst 2/4/5/6.
-        block_tok = triton.next_power_of_2(block_rows * num_slots)
+        # tl.arange needs a power of 2; 32 * q is not for nst 2/4/5/6.
+        block_tok = triton.next_power_of_2(block_rows * q)
         grid = (
             max(
                 triton.cdiv(batch_size + 1, block_rows),
@@ -409,6 +606,53 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         ):
             attn_metadata = replace(attn_metadata, uniform_spec_sequence_length=None)
         return attn_metadata
+
+    def _with_replayssm_commit(
+        self, attn_metadata: GDNAttentionMetadata, m: CommonAttentionMetadata
+    ) -> KimiK3ROCmKDAMetadata:
+        commit = None
+        n = attn_metadata.num_spec_decodes
+        if n > 0:
+            assert attn_metadata.spec_state_indices_tensor is not None
+            assert attn_metadata.spec_query_start_loc is not None
+            masks = attn_metadata.spec_sequence_masks_cpu
+            assert masks is not None
+            query_lens = m.query_start_loc_cpu.diff()
+            spec_query_lens = query_lens[: masks.numel()][masks]
+            if int(spec_query_lens.max()) > self.num_spec + 1:
+                raise ValueError(
+                    "KDA ReplaySSM speculative decode query length exceeds its "
+                    f"ring length ({self.num_spec + 1})"
+                )
+            # Without prefills the speculative rows lead the batch (the base
+            # builder slices them); with prefills they are gathered by mask.
+            request_indices = None
+            if attn_metadata.num_prefills > 0:
+                request_indices = async_tensor_h2d(
+                    masks.nonzero(as_tuple=True)[0],
+                    device=m.query_start_loc.device,
+                    dtype=torch.int32,
+                )
+            align = None
+            if self.vllm_config.cache_config.mamba_cache_mode == "align":
+                align = KDAReplaySSMAlignMetadata(
+                    block_table=m.block_table_tensor,
+                    num_computed_tokens=m.compute_num_computed_tokens(),
+                    block_size=self.kv_cache_spec.block_size,
+                )
+            commit = KDAReplaySSMCommitMetadata(
+                state_indices=attn_metadata.spec_state_indices_tensor,
+                query_start_loc=attn_metadata.spec_query_start_loc,
+                request_indices=request_indices,
+                align=align,
+            )
+        return KimiK3ROCmKDAMetadata(
+            **{f.name: getattr(attn_metadata, f.name) for f in fields(attn_metadata)},
+            replayssm_commit=commit,
+            replayssm_context=(
+                self._get_replayssm_context() if commit is not None else None
+            ),
+        )
 
     def _build_checkpoint_metadata(
         self,

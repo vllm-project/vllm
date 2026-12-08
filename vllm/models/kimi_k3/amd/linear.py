@@ -488,6 +488,14 @@ class KimiMoE(nn.Module):
             self.routed_expert_norm = None
             self.routed_expert_up_proj = None
             self.routed_output_transform = None
+        if self.use_latent_moe and self.shared_experts is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
+                lay_out_front,
+            )
+
+            # the specialized decode's wide launch reads the router, latent down
+            # and shared gate_up weights as one tensor
+            lay_out_front(get_current_vllm_config(), self)
 
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
@@ -821,7 +829,9 @@ class KimiDecoderLayer(nn.Module):
         # by KimiLinearForCausalLM.process_weights_after_loading (_akr_setup_deferral).
         self._akr_attn_deferred = False  # self_attn.o_proj returns a TP partial
         self._akr_mlp_deferred = False  # self.mlp returns a TP partial
-        self._akr_prev_deferred = False  # the incoming prefix_delta is a TP partial
+        # the incoming prefix_delta is a TP partial (the load-time chain; the model
+        # loop passes it per step as `prev_partial`, kernels in between)
+        self._akr_prev_deferred = False
         attn_res_block_size = config.attn_res_block_size
         self.use_attn_residuals = attn_res_block_size is not None
         if attn_res_block_size is not None:
@@ -864,15 +874,26 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         prefix_delta: torch.Tensor | None = None,
+        *,
+        prev_partial: bool = False,
+        defer_out: bool = False,
         **kwargs,
     ) -> (
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
+        """`prev_partial`: `prefix_delta` is a TP partial (akr_attnres). `defer_out`:
+        the returned delta may be a TP partial (when `_akr_mlp_deferred`). The
+        defaults take and return the reduced delta: the model loop passes both."""
         if self.use_attn_residuals:
             assert residual is not None
             return self.forward_attn_residual(
-                positions, hidden_states, residual, prefix_delta
+                positions,
+                hidden_states,
+                residual,
+                prefix_delta,
+                prev_partial=prev_partial,
+                defer_out=defer_out,
             )
 
         assert prefix_delta is None
@@ -896,7 +917,13 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
         prefix_delta: torch.Tensor | None,
+        prev_partial: bool | None = None,
+        defer_out: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """See `forward`. None: the layer's load-time flags (`_akr_prev_deferred`,
+        and the MoE partial returned when `_akr_mlp_deferred`)."""
+        if prev_partial is None:
+            prev_partial = self._akr_prev_deferred
         prefix_sum = hidden_states
         attention_quant_key = (
             self.self_attn.get_input_quant_key()
@@ -915,7 +942,7 @@ class KimiDecoderLayer(nn.Module):
             block_write_idx=(self.block_write_idx if self.is_block_write_layer else -1),
             quant_key=attention_quant_key,
         )
-        if self._akr_prev_deferred and prefix_delta is not None:
+        if prev_partial and prefix_delta is not None:
             # prefix_delta is the previous layer's TP partial
             hidden_states = _apply_attn_res_partial(
                 *pre_attn_args, partial=prefix_delta, **pre_attn_kwargs
@@ -967,6 +994,9 @@ class KimiDecoderLayer(nn.Module):
             )
 
         hidden_states = self.mlp(hidden_states)
+        if self._akr_mlp_deferred and defer_out is False:
+            # the caller takes the reduced sum: the all-reduce the MoE skipped
+            hidden_states = akr_attnres.reduce(hidden_states)
         return prefix_sum, block_residual, hidden_states
 
 
@@ -1165,29 +1195,43 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             block_residual[:, : residual.size(1), :].copy_(residual)
         residual = block_residual
         prefix_delta = None
+        # prefix_delta is a TP partial: the vLLM layer before left its MoE all-reduce
+        # to the next fused all-reduce + AttnRes (akr_attnres). Decided per step: a
+        # specialized decode kernel (`step.layer`) takes and returns the reduced delta.
+        partial = False
 
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
         ):
             kernel = step.layer(layer_idx) if step is not None else None
-            hidden_states, residual, prefix_delta = (kernel or layer)(
-                positions, hidden_states, residual, prefix_delta
-            )
+            if kernel is not None:
+                if partial:
+                    prefix_delta = akr_attnres.reduce(prefix_delta)
+                    partial = False
+                hidden_states, residual, prefix_delta = kernel(
+                    positions, hidden_states, residual, prefix_delta
+                )
+            else:
+                hidden_states, residual, prefix_delta = layer(
+                    positions,
+                    hidden_states,
+                    residual,
+                    prefix_delta,
+                    prev_partial=partial,
+                    defer_out=True,
+                )
+                partial = layer._akr_mlp_deferred
             if (layer_idx + 1) in self.aux_hidden_state_layers:
                 self._maybe_add_hidden_state(
                     aux_hidden_states,
                     layer_idx + 1,
                     hidden_states
-                    + (
-                        akr_attnres.reduce(prefix_delta)
-                        if layer._akr_mlp_deferred
-                        else prefix_delta
-                    ),
+                    + (akr_attnres.reduce(prefix_delta) if partial else prefix_delta),
                     residual,
                 )
 
-        last_deferred = self.layers[self.end_layer - 1]._akr_mlp_deferred
+        last_deferred = partial
         if not get_pp_group().is_last_rank:
             hidden_states = hidden_states + (
                 akr_attnres.reduce(prefix_delta) if last_deferred else prefix_delta
@@ -1510,8 +1554,11 @@ class KimiLinearForCausalLM(
             for layer in layers
             if isinstance(layer.mlp, KimiMoE) and layer.mlp._akr_moe
         ]
+        # specialized decode: on for the layers vLLM runs (VLLM_KIMI_SD_ATTNRES_AR);
+        # the forward decides the deferral per step around its kernels
+        sd = self.specialized_decode_config is not None
         attnres = (
-            self.specialized_decode_config is None
+            (not sd or akr_attnres.sd_allowed())
             and model.config.attn_res_block_size is not None
             and akr_attnres.enabled(self.vllm_config)
         )
@@ -1584,6 +1631,15 @@ class KimiLinearForCausalLM(
             n_tail,
             "on" if fused_ar else "off",
         )
+        if sd:
+            logger.info(
+                "Kimi-K3 specialized decode: fused all-reduce + AttnRes %s "
+                "(VLLM_KIMI_SD_ATTNRES_AR=%s)",
+                "on the layers vLLM runs; the kernels take the reduced delta"
+                if fused_ar
+                else "off",
+                "1" if akr_attnres.sd_allowed() else "0",
+            )
 
     def compute_logits(
         self,

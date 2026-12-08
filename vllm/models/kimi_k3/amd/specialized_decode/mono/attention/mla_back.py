@@ -31,7 +31,9 @@ launch before this one, ordered by the stream: no poll).
 ``uv`` ``bf16``: W_UV the checkpoint's bf16 (K3.1's ``W_UV``, [12, 512, 128]),
 a bf16 MFMA on the bf16 latents (``_v_up_proj``'s bmm) instead of MXFP4.
 
-K2 (``layer``, ``K2Build.m1b_qlen``) runs these stages in its own launch.
+K2 (``layer``, ``K2Build.m1b_qlen``) runs these stages in its own launch; at
+DCP8 with its DSA attention stage (src ``dsa``) the push first polls the
+(token, head group) item that wrote the partial.
 """
 
 from dataclasses import dataclass
@@ -68,6 +70,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
     pow2,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
+    CM_DEV,
     CM_SYS,
     bf16_pair,
     bf_hi,
@@ -89,6 +92,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     KernelAbi,
     first_task,
     key_tuple,
+    run_launch,
     source_digest,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import peer_bases
@@ -189,13 +193,22 @@ def stage_push(c):
             empty = (ld_i32(a["seq_lens"], t // q) == 0) | (t >= rows)
             at = cmb_pair(c, c["rank"], t, h)
             lses = []
+            stage = const_expr("src" in c and c["src"] == "dsa")
+            # K2's DCP8 attention stage wrote the partials in this launch, on
+            # other CTAs (XCDs): read them past this XCD's L2, which may hold a
+            # row's LSE line from an earlier group's read
+            cm = {"cache_modifier": CM_DEV} if stage else {}
             for p in range_constexpr(c["R"]):
                 gh = p * NH + h
+                if const_expr(stage):
+                    # item (t, group p) stored it
+                    c["poll"]([(c["ardy"], t * c["R"] + p, 1)])
                 w = bo.buffer_load(
                     rsrc(a["o"]),
                     (t * a["o_sb"] + gh * a["o_sh"]) // 2 + 4 * lane,
                     vec_width=4,
                     dtype=T.i32,
+                    **cm,
                 )
                 bo.buffer_store(
                     w, rsrc(c["cmb"][p].value), at * 2 + 4 * lane, cache_modifier=CM_SYS
@@ -206,6 +219,7 @@ def stage_push(c):
                         t * a["lse_sb"] + gh * a["lse_sh"],
                         vec_width=1,
                         dtype=T.i32,
+                        **cm,
                     )
                 )
                 lses.append(empty.select(fx.Int32(-8388608), lse))  # -inf
@@ -863,8 +877,8 @@ def mla_post(
     ``core`` [S, 1536] bf16, dense."""
     del scratch
     assert core.is_contiguous()
-    f = build(key)
-    f(
+    run_launch(
+        build(key),
         *host_args(key.ranks, o, lse, seq_lens, qsl, w_v, w_v_scale, gate),
         core.data_ptr(),
         0 if peers is None else peers.data_ptr(),
@@ -874,5 +888,5 @@ def mla_post(
         health.data_ptr(),
         alarm,
         0 if tl is None else tl.data_ptr(),
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )

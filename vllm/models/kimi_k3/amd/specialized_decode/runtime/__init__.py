@@ -28,8 +28,8 @@ MAX_TOKENS = 64
 MAX_ROWS = 16
 # the served max_num_seqs: a full step of each is one of the widths (MAX_ROWS)
 MAX_SEQS = (1, 2, 4, 8)
-# a DSA model's rows at any other max_num_seqs: single-launch steps up to 8 rows,
-# wider steps run vLLM's decode (``step_reasons``)
+# a DSA model's rows at any other max_num_seqs without wide steps: single-launch
+# steps up to 8 rows, wider steps run vLLM's decode (``step_reasons``)
 FALLBACK_ROWS = 8
 # M1c's qlens: DCP1 runs only them (AITER's asm decode at DCP1 is not served)
 M1C_QLENS = (4, 8)
@@ -51,15 +51,20 @@ class DecodeConfig:
     interleave: int = 1
     # the most requests a step has (``step_reasons``: max_num_seqs x q <= MAX_ROWS)
     max_num_seqs: int = 1
+    # Kimi-K3.1 spec verify past MAX_ROWS: the KDA layers' wide launches
+    # (``runtime.wide``), the DSA layers dsa_front + K2 (``dsa.WideDsaLayer``);
+    # with FULL decode graphs only the captured request counts' widths
+    wide: tuple[int, ...] = ()
 
     @property
     def widths(self) -> tuple[int, ...]:
         """The rows a launch serves: whole requests, 1 .. max_num_seqs of them.
         Every uniform verify step is one of them (vLLM captures no uniform decode
         graph wider than max_num_seqs x q), so an eager step never pads; a FULL
-        replay pads whole requests the way vLLM's stock decode does."""
+        replay pads whole requests the way vLLM's stock decode does. With wide
+        widths the narrow ones go up to MAX_ROWS."""
         rows = min(MAX_ROWS, self.max_num_seqs * self.q)
-        if not served_seqs(self.max_num_seqs, self.q):
+        if not self.wide and not served_seqs(self.max_num_seqs, self.q):
             rows = min(FALLBACK_ROWS, rows)
         return tuple(range(self.q, rows + 1, self.q))
 
@@ -112,11 +117,41 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
             "; ".join(m1),
         )
     spec = vllm_config.speculative_config
+    seqs = vllm_config.scheduler_config.max_num_seqs
+    q = spec.num_speculative_tokens + 1
+    wide = ()
+    if wide_capable(vllm_config):
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
+            wide_widths,
+        )
+
+        wide = wide_widths(q, seqs, decode_graph_requests(vllm_config))
     return DecodeConfig(
-        q=spec.num_speculative_tokens + 1,
+        q=q,
         m1=not m1,
         interleave=vllm_config.parallel_config.cp_kv_cache_interleave_size,
-        max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+        max_num_seqs=seqs,
+        wide=wide,
+    )
+
+
+def wide_capable(vllm_config) -> bool:
+    """Kimi-K3.1 spec verify at q rows a request (``wide.WIDE_Q``), any
+    max_num_seqs: steps past MAX_ROWS run the KDA layers' wide launches
+    (``VLLM_KIMI_SD_WIDE=0``: vLLM's decode), which write per-position states or,
+    with ReplaySSM, the layers' rings. The widths are whole requests up to
+    max_num_seqs, of the buckets built and the FULL graphs captured
+    (``wide.wide_widths``); a step of any other width runs vLLM's decode."""
+    import os
+
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import WIDE_Q
+
+    spec = vllm_config.speculative_config
+    return (
+        os.environ.get("VLLM_KIMI_SD_WIDE", "1") != "0"
+        and spec is not None
+        and spec.num_speculative_tokens + 1 in WIDE_Q
+        and dsa_model(vllm_config.model_config.hf_text_config)
     )
 
 
@@ -163,6 +198,7 @@ def unsupported(vllm_config) -> list[str]:
     from vllm.model_executor.layers.mamba.mamba_utils import (
         MambaStateDtypeCalculator,
     )
+    from vllm.models.kimi_k3.amd.kda_metadata import kda_replayssm_mode
 
     mc, pc, cc = (
         vllm_config.model_config,
@@ -227,8 +263,8 @@ def unsupported(vllm_config) -> list[str]:
             spec is not None and spec.uses_dynamic_speculative_decoding(),
             "dynamic speculative decoding",
         ),
-        # K1 keeps a BF16 conv state and an FP32 recurrent state in place; it
-        # maintains no ReplaySSM / RecoverSSM records
+        # K1 keeps a BF16 conv state and an FP32 recurrent state in place, or
+        # (ReplaySSM) reads the state and records its ring
         (
             MambaStateDtypeCalculator.kda_state_dtype(mc.dtype, cc.mamba_cache_dtype)
             != (torch.bfloat16, torch.float32),
@@ -237,7 +273,14 @@ def unsupported(vllm_config) -> list[str]:
                 "state (mamba cache dtype)"
             ),
         ),
-        (cc.use_replayssm or cc.use_kda_recoverssm, "ReplaySSM / RecoverSSM"),
+        (
+            cc.use_replayssm and not cc.use_kda_recoverssm,
+            "ReplaySSM without speculative decoding",
+        ),
+        (
+            kda_replayssm_mode(vllm_config) == "recoverssm",
+            "RecoverSSM records (VLLM_ROCM_KDA_REPLAYSSM=recoverssm)",
+        ),
         # the model state hooks build the executor and bind it to each KV cache
         (
             not vllm_config.use_v2_model_runner,
@@ -345,6 +388,21 @@ def piecewise_graphs_only(vllm_config) -> bool:
     if mode is None or mode == CUDAGraphMode.NONE:
         return False
     return mode.decode_mode() != CUDAGraphMode.FULL
+
+
+def decode_graph_requests(vllm_config) -> tuple[int, ...] | None:
+    """The request counts a FULL decode graph is captured for; None when decode
+    is not captured as FULL graphs."""
+    from vllm.config import CUDAGraphMode
+
+    cc = vllm_config.compilation_config
+    mode = cc.cudagraph_mode
+    sizes = cc.decode_cudagraph_capture_request_sizes
+    if mode is None or mode == CUDAGraphMode.NONE or sizes is None:
+        return None
+    if mode.decode_mode() != CUDAGraphMode.FULL:
+        return None
+    return tuple(sorted({s for s in sizes if s >= 1}))
 
 
 def layer_kinds(config) -> dict[int, str]:

@@ -16,7 +16,10 @@ only them (``KimiK3ModelState.target_attn_groups``), and logs the drafter's
 attention: an MLA draft's AITER MLA groups take the bs1 planner
 (``levers.mla``), a GQA draft's groups (KIMI_K3_FLYDSL_SWA_GQA or
 TRITON_ATTN on ROCm) plan no persistent schedule, so there is nothing for it
-to replace."""
+to replace.
+
+``VLLM_K31_DRAFT_MONO`` (default 0): ``DSparkSpeculator.load_model`` then sets
+up the draft monokernels (``draft.runtime``)."""
 
 import functools
 
@@ -39,6 +42,7 @@ def install() -> None:
 
     wrap(DSparkSpeculator, "_sample_sequential", _wrap_sample_sequential)
     wrap(DFlashSpeculator, "set_attn", _wrap_set_attn)
+    wrap(DSparkSpeculator, "load_model", _wrap_load_model)
 
 
 def fused_markov_ok(spec, num_reqs: int) -> bool:
@@ -65,6 +69,9 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
     confidence head as vLLM's loop computes it."""
     from vllm.models.kimi_k3.amd.ops import markov_sample
 
+    mono = getattr(spec, "_draft_mono", None)
+    if mono is not None and mono.sample(spec, num_reqs, head_hidden):
+        return
     n_spec = spec.num_speculative_steps
     num_sample = num_reqs * n_spec
     sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
@@ -116,6 +123,33 @@ def _wrap_sample_sequential(stock):
             stock(self, num_reqs, head_hidden)
 
     return _sample_sequential
+
+
+def _wrap_load_model(stock):
+    """``VLLM_K31_DRAFT_MONO=1``: the release draft's layers on the draft
+    monokernels (``draft.runtime``), set up once the drafter has loaded."""
+
+    @functools.wraps(stock)
+    def load_model(self, target_model) -> None:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft import runtime
+
+        on = runtime.enabled()
+        if on:
+            why = runtime.platform_reason(getattr(self, "device", None))
+            if why is None:
+                runtime.keep_backbone_uncompiled()
+            else:
+                # setup refuses too (its warning): keep the compiled backbone
+                logger.info_once(
+                    "DSpark draft monokernels: the draft backbone compiles as "
+                    "stock (%s)",
+                    why,
+                )
+        stock(self, target_model)
+        if on:
+            runtime.setup(self)
+
+    return load_model
 
 
 def _wrap_set_attn(stock):

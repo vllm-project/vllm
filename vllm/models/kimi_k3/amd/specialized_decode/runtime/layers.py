@@ -12,9 +12,11 @@ prefix_delta)``.
   combine, W_UV and the gate), then K2.
 - ``MlaOpsLayer`` (MLA layers M1 cannot serve, ``m1_reasons``): vLLM's AttnRes
   and MLA attention ops, then K2.
-- ``dsa.DsaM1Layer`` (Kimi-K3.1's DSA layers at DCP1, ``VLLM_KIMI_SD_DSA``):
-  vLLM's query, KV and indexer ops, ``dsa_attn``'s split sparse attention,
-  then K2 merging its slices (W_UV and the gate in its M1b).
+- ``dsa.DsaM1Layer`` (Kimi-K3.1's DSA layers, ``VLLM_KIMI_SD_DSA``): at DCP1
+  vLLM's query, KV and indexer ops (or D1a / ``dsa_front``), ``dsa_attn``'s
+  split sparse attention, then K2 merging its slices (W_UV and the gate in its
+  M1b); at DCP8 vLLM's prologue and sparse attention, then K2 combining the
+  ranks' partials.
 
 Weights are views of the loaded parameters, taken at every launch.
 """
@@ -23,21 +25,76 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.kimi_k3.amd import akr_k1k2
 from vllm.models.kimi_k3.amd.specialized_decode.levers import KDAK1, lever_on
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
 
+logger = init_logger(__name__)
+
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
 
 
+def k2_opt() -> int:
+    """``K2Build.opt`` of the served K2s (``VLLM_KIMI_SD_K2_OPT_BITS``): -1 the
+    build's default (``layer.K2_OPT``); else that default with only the given
+    ``layer.K2_OPT_NEW`` bits (0: none of them); a given value may also carry
+    ``layer.K2_OPT_MORE`` bits, which -1 leaves off. Unset: ``levers.switch``
+    (the measured conc 1 deployment: every bit of both sets; else -1)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+
+    bits = int(switch("VLLM_KIMI_SD_K2_OPT_BITS"), 0)
+    if bits < 0:
+        return k2.K2_OPT
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    if bits & ~sel:
+        raise ValueError(f"VLLM_KIMI_SD_K2_OPT_BITS={bits}: bits outside {sel}")
+    return (k2.K2_OPT & ~k2.K2_OPT_NEW) | bits
+
+
+def k1_ar() -> dict:
+    """K1's AttnRes build options (``VLLM_KIMI_SD_K1_AR``; bit-exact): the
+    token roles up to ``kda.K1_TOK_ROWS`` rows (``ar_tok`` 3), the slice loads
+    issued first (``ar_pre``) and in_proj's last chunks issued inside row group
+    0's pass (``g1_early`` 1). Off: the build without them. Unset:
+    ``levers.switch`` (on in the measured conc 1 deployment, else off)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
+
+    if not int(switch("VLLM_KIMI_SD_K1_AR")):
+        return {}
+    return dict(ar_tok=3, ar_pre=True, g1_early=1)
+
+
+def k1_xpad() -> dict:
+    """K1's XRDY flags a 64 B line each (``VLLM_KIMI_SD_K1_XPAD``; bit-exact):
+    8 CTAs' one-pair flags no longer share the line every CTA polls in the wait
+    for x. Off: the build without it."""
+    import vllm.envs as envs
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+
+    if not envs.VLLM_KIMI_SD_K1_XPAD:
+        return {}
+    return dict(xrdy_at=k2.k1_xrdy_at())
+
+
 def _k2_key(
-    layer, runner: MonoRunner, tokens: int, reset: bool, m1b: bool = False, dsa=None
+    layer,
+    runner: MonoRunner,
+    tokens: int,
+    reset: bool,
+    m1b: bool = False,
+    dsa=None,
+    experts: bool = True,
+    uv_bf16: bool = False,
 ):
     """``m1b``: an MLA layer's K2 that runs its M1b first (``runner.fuse_m1b``).
     ``dsa``: a DSA layer's ``DsaAttnBuild``, its M1b merging that launch's
-    slices, or (not ``standalone``) running it first (``dsa.DsaM1Layer``)."""
+    slices, or (not ``standalone``) running it first (``dsa.DsaM1Layer``).
+    ``experts``: the routed experts in the launch (else up to the MoE front).
+    ``uv_bf16``: M1b's W_UV bf16 (a DSA layer's at DCP8), not AITER's MXFP4."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
 
     m = layer.mlp
@@ -48,18 +105,28 @@ def _k2_key(
             m1b_off=runner.mla_post_off,
             m1b_splits=m1c_splits(runner, tokens),
             m1c=m1c_at(runner, tokens),
+            uv_bf16=uv_bf16,
         )
         if m1b
         else {}
     )
-    if dsa is not None:
+    if dsa is not None and runner.dcp > 1:
+        # DCP8: a (token, head group) item a CTA over the rank's CSR; M1b
+        # pushes and combines its partials as without the stage
+        assert m1b and dsa.groups == runner.dcp and dsa.splits == 1
+        fused.update(dsa=2, dsa_p=1, dsa_groups=dsa.groups, uv_bf16=True)
+    elif dsa is not None:
         assert m1b and runner.dcp == 1
         fused.update(
+            # every token's own splits: M1b's combine over the whole step
+            m1b_qlen=tokens,
             m1b_splits=dsa.splits,
             m1c=False,
             dsa=1 if dsa.standalone else 2,
             dsa_p=dsa.splits,
             dsa_fold=dsa.fold,
+            dsa_qlen=dsa.qlen,
+            dsa_ib=0 if dsa.standalone else dsa.ibatch,
             uv_bf16=True,
             part_fp32=dsa.part_fp32,
         )
@@ -70,6 +137,9 @@ def _k2_key(
         eps=layer.mlp_res_norm.variance_epsilon,
         out_eps=layer.post_attention_layernorm.variance_epsilon,
         ln_eps=m.routed_expert_norm.variance_epsilon,
+        experts=experts,
+        timeline=getattr(runner, "k2_tl", None) is not None,
+        opt=k2_opt(),
         **fused,
         **runner.fault,
     )
@@ -108,13 +178,16 @@ def _k2(
     m1c_in=None,
     dsa=None,
     dsa_in=None,
+    front=None,
 ):
     """K2 from ``core`` (o_proj's input): ``prefix`` updated in place (written,
     when ``reset``), the MoE output returned. ``m1b_in``: ``mla_post``'s inputs,
     when this launch runs M1b and writes ``core`` itself; ``m1c_in``: M1c's
     (``mla_attn.host_args``'s), when it runs M1c before; ``dsa``: a DSA
     layer's ``DsaAttnBuild``, its slices M1b's o / lse (``_k2_key``), and
-    ``dsa_in`` its inputs when this launch runs it."""
+    ``dsa_in`` its inputs when this launch runs it. ``front``: (latent, top-16
+    experts, weights) buffers of a launch up to the MoE front (no routed
+    experts): it returns this rank's shared partial instead."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import HIDDEN
     from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
@@ -125,9 +198,33 @@ def _k2(
     if not getattr(m.routed_output_transform, "row_sharded", False):
         w_up = w_up.narrow(0, runner.rank * moe.UP_N, moe.UP_N)
     out = torch.empty_like(prefix)
-    key = _k2_key(layer, runner, core.size(0), reset, m1b_in is not None, dsa)
+    uv_bf16 = m1b_in is not None and m1b_in["w_v_scale"] is None
+    key = _k2_key(
+        layer,
+        runner,
+        core.size(0),
+        reset,
+        m1b_in is not None,
+        dsa,
+        front is None,
+        uv_bf16,
+    )
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    logger.info_once(
+        "Kimi-K3 specialized decode: K2 opt %d (VLLM_KIMI_SD_K2_OPT_BITS: %d of %d)",
+        key.opt,
+        key.opt & sel,
+        sel,
+    )
+    if key.dsa_ib:
+        logger.info_once(
+            "Kimi-K3 specialized decode: DSA stage index loads ibatch %d "
+            "(VLLM_KIMI_SD_DSA_IBATCH)",
+            key.dsa_ib,
+        )
     # amd_kernels K2 (VLLM_KIMI_AKR_K2=1) takes the launches without an MLA / DSA M1b
-    if getattr(runner, "akr_k2", None) is None:
+    tl = getattr(runner, "k2_tl", None)
+    if getattr(runner, "akr_k2", None) is None or tl is not None:
         launch = k2.k2_launch
     else:
 
@@ -137,6 +234,7 @@ def _k2(
 
     launch(
         key,
+        tl=None if tl is None else tl.record(layer.layer_idx),
         core=core,
         w_o=layer.self_attn.o_proj.weight,
         prefix=prefix,
@@ -160,6 +258,7 @@ def _k2(
         m1b_in=m1b_in,
         m1c_in=m1c_in,
         dsa_in=dsa_in,
+        front=front,
         **runner.launch_args(),
         **runner.peer_args(),
     )
@@ -168,14 +267,15 @@ def _k2(
 
 def compile_build(key) -> None:
     """Compiles one launch's kernel (a ``K2Build``, ``KdaPreBuild``,
-    ``MlaPreBuild``, ``MlaPostBuild``, ``DsaAttnBuild`` or ``DsaPreBuild``)
-    without running it:
+    ``MlaPreBuild``, ``MlaPostBuild``, ``DsaAttnBuild``, ``DsaPreBuild`` or
+    ``DsaFrontBuild``) without running it:
     FlyDSL's compile-only mode returns before the launch."""
     import os
 
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import (
         dsa_attn,
+        dsa_front,
         dsa_pre,
         kda,
         mla,
@@ -184,6 +284,7 @@ def compile_build(key) -> None:
 
     mod = {
         dsa_attn.DsaAttnBuild: dsa_attn,
+        dsa_front.DsaFrontBuild: dsa_front,
         dsa_pre.DsaPreBuild: dsa_pre,
         kda.KdaPreBuild: kda,
         k2.K2Build: k2,
@@ -235,6 +336,9 @@ class WholeLayer(_Layer):
             lower_bound=attn.gate_lower_bound,
             write_idx=layer.block_write_idx if layer.is_block_write_layer else -1,
             stream_states=lever_on(KDAK1),
+            ring=attn.use_kda_replayssm and qlen > 1,
+            **k1_ar(),
+            **k1_xpad(),
         )
 
     def builds(self) -> list:
@@ -264,9 +368,13 @@ class WholeLayer(_Layer):
             runner.step_begin()
         conv_state, rstate = self.caches()
         s = prefix_sum.size(0)
+        # ReplaySSM keeps one state slot a request for the whole window
+        qlen = runner.num_spec + 1
+        key = self._k1_key(qlen, conv_state.size(-1), prefix_delta is not None)
         core = None
-        if getattr(runner, "akr_k1", None) is not None:
+        if getattr(runner, "akr_k1", None) is not None and not key.ring:
             # amd_kernels K1 (VLLM_KIMI_AKR_K1=1); None: the stock launch below
+            # (its qlen is the state indices' width: one slot under the ring)
             core = akr_k1k2.k1_launch(
                 self,
                 step,
@@ -279,13 +387,24 @@ class WholeLayer(_Layer):
                 rstate,
             )
         if core is None:
+            if key.xrdy_at:
+                logger.info_once(
+                    "Kimi-K3 specialized decode: K1 XRDY flags a line each at %d "
+                    "(VLLM_KIMI_SD_K1_XPAD)",
+                    key.xrdy_at,
+                )
+            if key.ar_tok or key.ar_pre or key.g1_early:
+                logger.info_once(
+                    "Kimi-K3 specialized decode: K1 AttnRes ar_tok %d (<= %d rows) "
+                    "ar_pre %d g1_early %d (VLLM_KIMI_SD_K1_AR)",
+                    key.ar_tok,
+                    kda.K1_TOK_ROWS,
+                    key.ar_pre,
+                    key.g1_early,
+                )
             core = prefix_sum.new_empty(s, kda.PROJ)
             kda.kda_pre(
-                self._k1_key(
-                    m.spec_state_indices_tensor.size(-1),
-                    conv_state.size(-1),
-                    prefix_delta is not None,
-                ),
+                key,
                 prefix=prefix_sum,
                 delta=prefix_delta,
                 blocks=block_residual,
@@ -304,6 +423,7 @@ class WholeLayer(_Layer):
                 num_acc=m.num_accepted_tokens,
                 core_out=core,
                 layer=layer.layer_idx,
+                ring=attn.replayssm_ring if key.ring else None,
                 **runner.launch_args(),
             )
         if layer.is_block_write_layer:

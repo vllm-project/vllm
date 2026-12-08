@@ -16,6 +16,8 @@ spec-verify step, random weights in the checkpoint's formats at TP8 shapes:
   (M1a -> M1b -> K2) replayed.
 """
 
+from functools import partial
+
 import pytest
 import ray
 import torch
@@ -345,6 +347,122 @@ def test_k1_stream_states_bit_exact(S: int, L: int, dim_first: bool, nacc: int) 
     assert not torch.equal(ref["rstate"], w["rstate"])
     for name in ref:
         assert torch.equal(got[name], ref[name]), name
+
+
+def _k1_launch(w, key, st_idx, ring=None):
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
+        PROJ,
+        kda_pre,
+        scratch_bytes,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import HEALTH_WORDS
+
+    S = key.tokens
+    out = {
+        "prefix": w["prefix"].clone(),
+        "blocks": w["blocks"].clone(),
+        # the strided page views, copied with their layout
+        "conv_state": w["conv_state"].clone(),
+        "rstate": w["rstate"].clone(),
+        "core": torch.zeros(S, PROJ, dtype=bf, device="cuda"),
+    }
+    health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device="cuda")
+    flags = torch.zeros(1, dtype=torch.int32, device="cuda")
+    kda_pre(
+        key,
+        prefix=out["prefix"],
+        delta=w["delta"],
+        blocks=out["blocks"],
+        ares_nw=w["ares_nw"],
+        ares_qk=w["ares_qk"],
+        in_nw=w["in_nw"],
+        w_in=w["w_in"],
+        w_fb=w["w_fb"],
+        conv_w=w["conv_w"],
+        conv_state=out["conv_state"],
+        a_log=w["a_log"],
+        dt_bias=w["dt_bias"],
+        on_w=w["on_w"],
+        rstate=out["rstate"],
+        st_idx=st_idx,
+        num_acc=torch.ones(st_idx.size(0), dtype=torch.int32, device="cuda"),
+        core_out=out["core"],
+        scratch=torch.zeros(scratch_bytes(key), dtype=torch.uint8, device="cuda"),
+        layer=0,
+        epoch=torch.ones(1, dtype=torch.int32, device="cuda"),
+        health=health,
+        alarm=flags.data_ptr(),
+        ring=ring,
+    )
+    torch.accelerator.synchronize()
+    assert not health.any() and not flags.any()
+    return out
+
+
+@needs_gfx950
+@pytest.mark.parametrize("S, L", [(8, 8), (16, 8), (16, 4), (4, 4)])
+def test_k1_ring_matches_full_state(S: int, L: int) -> None:
+    """ReplaySSM K1: the same outputs and conv state as K1 writing a state a
+    token, the state left alone, and the ring folded for random accepted
+    counts equal to the state K1 wrote at the last accepted token."""
+    from types import SimpleNamespace
+
+    from vllm.models.kimi_k3.amd.ops.kda_replayssm import (
+        KDAReplaySSMCommitContext,
+        KDAReplaySSMRing,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
+        HD,
+        NH,
+        KdaPreBuild,
+    )
+
+    R = S // L
+    w = _kda_inputs(4, 1, False, S, L)
+    key = KdaPreBuild(
+        tokens=S, qlen=L, nblocks=4, delta=True, state_len=w["conv_state"].size(-1)
+    )
+    full = _k1_launch(w, key, w["st_idx"])
+    ring = KDAReplaySSMRing.allocate(R, NH, L, HD, bf, torch.device("cuda"))
+    ring_key = KdaPreBuild(
+        tokens=S,
+        qlen=L,
+        nblocks=4,
+        delta=True,
+        state_len=w["conv_state"].size(-1),
+        ring=True,
+    )
+    st_idx = w["st_idx"][:, :1].contiguous()
+    rep = _k1_launch(w, ring_key, st_idx, ring)
+
+    for name in ("prefix", "blocks", "core", "conv_state"):
+        torch.testing.assert_close(rep[name], full[name], atol=0, rtol=0, msg=name)
+    torch.testing.assert_close(rep["rstate"], w["rstate"], atol=0, rtol=0)
+
+    g = torch.Generator().manual_seed(S + L)
+    accepted = torch.randint(1, L + 1, (R,), generator=g).to(torch.int32)
+    accepted[0] = L
+    layer = SimpleNamespace(
+        kv_cache=(rep["conv_state"].transpose(-1, -2), rep["rstate"]),
+        replayssm_ring=ring,
+    )
+    ctx = KDAReplaySSMCommitContext.create([layer], spec_query_len=L, max_num_reqs=R)
+    qsl = torch.arange(0, S + 1, L, dtype=torch.int32, device="cuda")
+    ctx.commit(accepted.cuda(), st_idx[:, 0], qsl)
+    torch.accelerator.synchronize()
+    errs = []
+    for r in range(R):
+        n = int(accepted[r])
+        slot, want_slot = int(st_idx[r, 0]), int(w["st_idx"][r, n - 1])
+        errs.append(_rel_l2(rep["rstate"][slot], full["rstate"][want_slot]))
+        torch.testing.assert_close(
+            rep["conv_state"][slot, :, :3],
+            full["conv_state"][slot, :, n - 1 : n + 2],
+            atol=0,
+            rtol=0,
+        )
+    print(f"K1 ring S={S} L={L}: folded vs K1 per-token state rel L2 {max(errs):.3g}")
+    assert max(errs) < 1e-5, errs
 
 
 # ---------------------------------------------------------------- M1a (MLA)
@@ -929,10 +1047,13 @@ def _k2_launch(
     splits: int = 0,
     m1c_in=None,
     opt: int | None = None,
+    dsa_in=None,
 ):
-    """``m1b``: (``mla_post``'s inputs, qlen, ranks) to run M1b in K2's launch;
-    ``splits`` its M1c splits, ``m1c_in`` (``mla_attn.host_args``'s) to run M1c
-    in the launch too. ``opt``: ``K2Build.opt`` (None: the default)."""
+    """``m1b``: (``mla_post``'s inputs, qlen, ranks) to run M1b in K2's launch
+    (its W_UV bf16 when the inputs carry no ``w_v_scale``); ``splits`` its M1c
+    splits, ``m1c_in`` (``mla_attn.host_args``'s) to run M1c in the launch too;
+    ``dsa_in`` (``dsa_attn.host_args``'s) at ranks 8: K2's DCP8 attention stage
+    first, into M1b's o / LSE. ``opt``: ``K2Build.opt`` (None: the default)."""
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
 
     m1b_in, fused = None, {}
@@ -944,7 +1065,10 @@ def _k2_launch(
             m1b_off=runner.mla_post_off,
             m1b_splits=splits,
             m1c=m1c_in is not None,
+            uv_bf16=m1b_in["w_v_scale"] is None,
         )
+        if dsa_in is not None:
+            fused.update(dsa=2, dsa_p=1, dsa_groups=ranks)
     if opt is not None:
         fused["opt"] = opt
     key = k2.K2Build(
@@ -954,6 +1078,10 @@ def _k2_launch(
         **fused,
         **runner.fault,
     )
+    if m1b is not None and m1b[2] > 1:
+        # M1b reads the peers' partials: a cold first launch compiling in
+        # place would leave them spinning past their deadline
+        _launch_together(key)
     k2.k2_launch(
         key,
         core=w["core"],
@@ -967,6 +1095,7 @@ def _k2_launch(
         layer=128 + layer,
         m1b_in=m1b_in,
         m1c_in=m1c_in,
+        dsa_in=dsa_in,
         **_moe_args(mw),
         **runner.launch_args(),
         **runner.peer_args(),
@@ -1592,3 +1721,1054 @@ def test_warmup_compiles_without_launching() -> None:
         compile_build(MlaPreBuild(tokens=s, nblocks=4, delta=True))
         compile_build(MlaPostBuild(tokens=s, qlen=q))
     torch.accelerator.synchronize()
+
+
+def test_dsa_warmup_compiles_without_launching() -> None:
+    """A DSA layer's builds compile before capture: K2 with the DSA stage and
+    the bf16-W_UV M1b, and `dsa_front` at either delta."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.dsa_attn import (
+        splits_for,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.dsa_front import (
+        DsaFrontBuild,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.layer import K2Build
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import compile_build
+
+    s = 8
+    # one request, then 2, 4 and 8 (a request a block-table row: dsa_qlen 8;
+    # 8 and 4 splits a token at 32 and 64 rows)
+    for tokens, qlen in ((s, 0), (s, s), (2 * s, s), (4 * s, s), (8 * s, s)):
+        p = splits_for(tokens)
+        compile_build(
+            K2Build(
+                tokens=tokens,
+                nblocks=4,
+                m1b_qlen=tokens,
+                m1b_splits=p,
+                dsa=2,
+                dsa_p=p,
+                dsa_fold=True,
+                dsa_qlen=qlen,
+                uv_bf16=True,
+            )
+        )
+    # one request, then two (a request a block-table row: qlen 8)
+    for tokens, qlen, delta in ((s, 0, True), (s, 0, False), (2 * s, s, True)):
+        compile_build(
+            DsaFrontBuild(
+                tokens=tokens,
+                nblocks=4,
+                delta=delta,
+                eps=1e-6,
+                out_eps=1e-6,
+                q_eps=1e-6,
+                kv_eps=1e-6,
+                k_eps=1e-6,
+                wscale=0.0110485,
+                qlen=qlen,
+            )
+        )
+    torch.accelerator.synchronize()
+
+
+# ---------------------------------------------------------------- DSA
+
+
+def _kv_rows(kv, bs: int):
+    """`dsa_attn.kv_rows` and the flat rows a block (`flat_kv_row_view`'s
+    pitch)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+    from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+    return dsa_attn.kv_rows(kv, bs), flat_kv_row_view(kv.view(torch.uint8), bs)[1]
+
+
+_COMPILED: set = set()
+
+
+def _launch_together(key) -> None:
+    """Compile ``key`` if new, then wait for every TP rank, before a launch: a
+    first launch compiling in place would leave the peers spinning on this
+    rank's mailbox words past their deadline."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
+        compile_build,
+    )
+
+    if key not in _COMPILED:
+        compile_build(key)
+        _COMPILED.add(key)
+    dist.barrier(group=get_tp_group().cpu_group)
+
+
+def _dsa_cache(g, ctx: int, S: int, bs: int = 64):
+    """A paged fp8_ds_mla KV cache and MXFP4 indexer cache (merged pages, as
+    a block row) holding `ctx` written tokens, a block table and the next
+    S tokens' slots and row bounds."""
+    from vllm.models.kimi_k3.amd.ops import fp4_indexer
+
+    page = 72 * 656
+    nblk = (ctx + S + bs - 1) // bs + 1
+    pool_blocks = nblk + 3
+    bt = (torch.randperm(pool_blocks - 1, generator=g, device="cuda")[:nblk] + 1).int()
+    pool = torch.zeros(pool_blocks, page, dtype=torch.uint8, device="cuda")
+    kv = pool.as_strided((pool_blocks, 64, 656), (page, 656, 1), 0)
+    idx = pool.as_strided((pool_blocks, 64, 68), (page, 68, 1), 64 * 656)
+    pos = torch.arange(ctx, device="cuda")
+    cslots = bt[pos // bs].long() * bs + pos % bs
+    torch.ops._C_cache_ops.concat_and_cache_mla(
+        _randn(g, ctx, 512, scale=2.0),
+        _randn(g, ctx, 64),
+        kv,
+        cslots,
+        "fp8_ds_mla",
+        torch.ones(1, device="cuda"),
+    )
+    fp4_indexer.store_keys(_randn(g, ctx, 128, scale=1.3), idx, cslots)
+    new = torch.arange(ctx, ctx + S, device="cuda")
+    slots = (bt[new // bs].long() * bs + new % bs).contiguous()
+    return pool, kv, idx, bt.view(1, -1).contiguous(), slots, (new + 1).int()
+
+
+def _dsa_partials(g, ctx: int, S: int = 8):
+    """K2-DSA's split-K partials (its own launch) on a top-k as vLLM's indexer
+    leaves it: each row's `min(seq_len, 2048)` slots (the sparse backend's
+    `paged_kv_indptr`) hold -1 holes, and a whole slice of the last row is -1;
+    and the stock FlyDSL sparse MLA on the valid entries only. The holes are
+    masked (`has_invalid`: without it the fold maps an invalid entry to row 0,
+    as the converter does)."""
+    from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla import (
+        flydsl_sparse_mla_fp8ds_fwd,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+
+    _, kv, _, bt, _, ends = _dsa_cache(g, ctx, S)
+    n_t = ends.clamp(max=2048).int()
+    topk = torch.full((S, 2048), -1, dtype=torch.int32, device="cuda")
+    for t in range(S):
+        n = min(int(n_t[t]), int(ends[t]) - S)
+        topk[t, :n] = torch.randperm(int(ends[t]) - S, generator=g, device="cuda")[:n]
+    holes = torch.rand(S, 2048, generator=g, device="cuda") < 0.1
+    topk[holes] = -1
+    topk[-1, 128:256] = -1
+    iptr = torch.cat([n_t.new_zeros(1), n_t.cumsum(0).int()]).int()
+    q = _randn(g, S, 12, 576)
+    scale = 0.0625
+    key = dsa_attn.DsaAttnBuild(
+        tokens=S, splits=16, chunk=128, has_invalid=True, fold=True
+    )
+    so, sl = dsa_attn.partial_shapes(key)
+    po = torch.zeros(so, dtype=bf, device="cuda")
+    pl = torch.empty(sl, dtype=torch.float32, device="cuda")
+    rows, pitch = _kv_rows(kv, 64)
+    dsa_attn.dsa_attn_launch(
+        key,
+        part_o=po,
+        part_lse=pl,
+        q=q,
+        kv=rows,
+        iptr=iptr,
+        scale=scale,
+        topk=topk,
+        bt=bt[0],
+        bsr=pitch,
+        bs=64,
+    )
+    valid = topk >= 0
+    phys = bt[0].long()[topk.clamp_min(0).long() // 64] * pitch + topk.long() % 64
+    flat = torch.cat([phys[t][valid[t]] for t in range(S)]).int()
+    n_ok = valid.sum(1).int()
+    ref_iptr = torch.cat([n_ok.new_zeros(1), n_ok.cumsum(0).int()]).int()
+    ref, ref_lse = flydsl_sparse_mla_fp8ds_fwd(
+        q, rows, ref_iptr, flat, scale, return_lse=True
+    )
+    return po, pl, ends, ref, ref_lse
+
+
+@needs_gfx950
+@pytest.mark.parametrize("ctx", [1000, 5000])
+def test_dsa_attn_matches_stock_sparse_mla(ctx: int) -> None:
+    """K2-DSA's attention against the stock FlyDSL sparse MLA on the same
+    top-k, with -1 entries (scattered, and a whole slice) attending to nothing:
+    the 16 slices' partials merged by their LSEs."""
+    g = torch.Generator(device="cuda").manual_seed(ctx + 1)
+    po, pl, _, ref, ref_lse = _dsa_partials(g, ctx)
+    w = torch.softmax(pl, dim=0)
+    out = (w.unsqueeze(-1) * po.float()).sum(0)
+    assert _rel_l2(out, ref) < 1e-2, _rel_l2(out, ref)
+    assert torch.allclose(torch.logsumexp(pl, 0), ref_lse, atol=1e-4)
+
+
+def _dsa_multi_partials(g, ctxs: tuple[int, ...], q: int = 8, splits: int = 16):
+    """K2-DSA's partials at `len(ctxs)` requests of `q` rows each: one pool, a
+    request a block-table row (the rows of different lengths, the table's row
+    stride past its width), against the stock sparse MLA on each row's own
+    request's table. Past 16 splits' rows a split takes several tiles. The -1
+    holes are masked (`has_invalid`: without it the fold maps an invalid entry
+    to row 0, as the converter does)."""
+    from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla import (
+        flydsl_sparse_mla_fp8ds_fwd,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+
+    bs, page = 64, 72 * 656
+    reqs, S = len(ctxs), len(ctxs) * q
+    nblks = [(c + q + bs - 1) // bs + 1 for c in ctxs]
+    width = max(nblks)
+    pool_blocks = sum(nblks) + 3
+    perm = torch.randperm(pool_blocks - 1, generator=g, device="cuda") + 1
+    table = torch.zeros(reqs, width + 4, dtype=torch.int32, device="cuda")
+    off = 0
+    for r, n in enumerate(nblks):
+        table[r, :n] = perm[off : off + n].int()
+        off += n
+    bt = table[:, :width]
+    pool = torch.zeros(pool_blocks, page, dtype=torch.uint8, device="cuda")
+    kv = pool.as_strided((pool_blocks, 64, 656), (page, 656, 1), 0)
+    for r, c in enumerate(ctxs):
+        pos = torch.arange(c, device="cuda")
+        torch.ops._C_cache_ops.concat_and_cache_mla(
+            _randn(g, c, 512, scale=2.0),
+            _randn(g, c, 64),
+            kv,
+            bt[r][pos // bs].long() * bs + pos % bs,
+            "fp8_ds_mla",
+            torch.ones(1, device="cuda"),
+        )
+    ends = torch.cat(
+        [torch.arange(c + 1, c + q + 1, device="cuda") for c in ctxs]
+    ).int()
+    n_t = ends.clamp(max=2048).int()
+    topk = torch.full((S, 2048), -1, dtype=torch.int32, device="cuda")
+    for t in range(S):
+        c = ctxs[t // q]
+        n = min(int(n_t[t]), c)
+        topk[t, :n] = torch.randperm(c, generator=g, device="cuda")[:n]
+    holes = torch.rand(S, 2048, generator=g, device="cuda") < 0.1
+    topk[holes] = -1
+    iptr = torch.cat([n_t.new_zeros(1), n_t.cumsum(0).int()]).int()
+    qv = _randn(g, S, 12, 576)
+    scale = 0.0625
+    key = dsa_attn.DsaAttnBuild(
+        tokens=S,
+        splits=splits,
+        chunk=2048 // splits,
+        has_invalid=True,
+        fold=True,
+        qlen=q,
+    )
+    so, sl = dsa_attn.partial_shapes(key)
+    po = torch.zeros(so, dtype=bf, device="cuda")
+    pl = torch.empty(sl, dtype=torch.float32, device="cuda")
+    rows, pitch = _kv_rows(kv, bs)
+    dsa_attn.dsa_attn_launch(
+        key,
+        part_o=po,
+        part_lse=pl,
+        q=qv,
+        kv=rows,
+        iptr=iptr,
+        scale=scale,
+        topk=topk,
+        bt=bt,
+        bsr=pitch,
+        bs=bs,
+    )
+    valid = topk >= 0
+    req = torch.arange(S, device="cuda") // q
+    phys = (
+        bt.long()[req.unsqueeze(1), topk.clamp_min(0).long() // bs] * pitch
+        + topk.long() % bs
+    )
+    flat = torch.cat([phys[t][valid[t]] for t in range(S)]).int()
+    n_ok = valid.sum(1).int()
+    ref_iptr = torch.cat([n_ok.new_zeros(1), n_ok.cumsum(0).int()]).int()
+    ref, ref_lse = flydsl_sparse_mla_fp8ds_fwd(
+        qv, rows, ref_iptr, flat, scale, return_lse=True
+    )
+    return po, pl, ends, ref, ref_lse
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "ctxs, splits",
+    [
+        ((1000, 5000), 16),
+        ((300, 2600), 16),
+        # 32 rows: 8 splits of two tiles; 64 rows: 4 splits of four
+        ((1000, 5000, 300, 33000), 8),
+        ((1000, 5000, 300, 33000, 2047, 2600, 9000, 64), 4),
+    ],
+)
+def test_dsa_attn_multi_request_matches_stock_sparse_mla(ctxs, splits) -> None:
+    """K2-DSA's attention at several requests a step: every token's top-k
+    folded through its own request's block-table row, against the stock sparse
+    MLA; past 16 rows fewer splits of several tiles each."""
+    g = torch.Generator(device="cuda").manual_seed(sum(ctxs))
+    po, pl, _, ref, ref_lse = _dsa_multi_partials(g, ctxs, splits=splits)
+    w = torch.softmax(pl, dim=0)
+    out = (w.unsqueeze(-1) * po.float()).sum(0)
+    assert _rel_l2(out, ref) < 1e-2, _rel_l2(out, ref)
+    assert torch.allclose(torch.logsumexp(pl, 0), ref_lse, atol=1e-4)
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "ctxs, splits",
+    [
+        ((1000, 3000), 16),
+        ((1000, 3000, 64, 9000), 8),
+        ((1000, 3000, 64, 9000, 2600, 300, 33000, 5000), 4),
+    ],
+)
+def test_dsa_m1b_combines_two_requests(ctxs, splits) -> None:
+    """M1b's DSA combine at 16, 32 and 64 rows (2, 4 and 8 requests): a token's
+    own 16, 8 or 4 splits (`qlen` the step's rows, as K2's DSA builds set it),
+    bf16 W_UV and the gate."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import GROWS
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla_back import (
+        MlaPostBuild,
+        mla_post,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import HEALTH_WORDS
+
+    g = torch.Generator(device="cuda").manual_seed(7)
+    po, pl, ends, ref, _ = _dsa_multi_partials(g, ctxs, splits=splits)
+    S = po.size(1)
+    w_v = _randn(g, 12, 128, 512, scale=0.05)
+    gate = torch.rand(S, GROWS, generator=g, device="cuda").to(bf)
+    want = torch.einsum("thk,hvk->thv", ref.float(), w_v.float())
+    want = want.reshape(S, GROWS) * gate.float()
+    health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device="cuda")
+    flags = torch.zeros(1, dtype=torch.int32, device="cuda")
+    core = torch.zeros(S, GROWS, dtype=bf, device="cuda")
+    mla_post(
+        MlaPostBuild(tokens=S, qlen=S, ranks=1, splits=splits, src="dsa", uv="bf16"),
+        o=po[0],
+        lse=pl[0],
+        seq_lens=ends[-1:].int(),
+        qsl=torch.tensor([0, S], dtype=torch.int32, device="cuda"),
+        w_v=w_v,
+        w_v_scale=None,
+        gate=gate,
+        core=core,
+        peers=None,
+        rank=0,
+        layer=5,
+        epoch=torch.ones(1, dtype=torch.int32, device="cuda"),
+        health=health,
+        alarm=flags.data_ptr(),
+    )
+    torch.accelerator.synchronize()
+    assert not health.any() and not flags.any()
+    err = _rel_l2(core, want)
+    assert err < 1e-2 and _cos(core, want) > COS_MIN, err
+
+
+@needs_gfx950
+@pytest.mark.parametrize("ctx", [1000, 5000])
+def test_dsa_m1b_bf16_uv_matches_stock_sparse_mla(ctx: int) -> None:
+    """K2-DSA's partials (split-major, natural-log LSE) through M1b's DSA
+    combine and bf16 W_UV (`mla_post`, src="dsa", uv="bf16") against the
+    stock sparse MLA, then W_UV and the gate in torch. The fused K2 launch
+    (its ardy polls) needs TP8."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import GROWS
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla_back import (
+        MlaPostBuild,
+        mla_post,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import HEALTH_WORDS
+
+    S = 8
+    g = torch.Generator(device="cuda").manual_seed(ctx + 2)
+    po, pl, ends, ref, _ = _dsa_partials(g, ctx, S)
+    w_v = _randn(g, 12, 128, 512, scale=0.05)
+    gate = torch.rand(S, GROWS, generator=g, device="cuda").to(bf)
+    want = torch.einsum("thk,hvk->thv", ref.float(), w_v.float())
+    want = want.reshape(S, GROWS) * gate.float()
+    health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device="cuda")
+    flags = torch.zeros(1, dtype=torch.int32, device="cuda")
+    core = torch.zeros(S, GROWS, dtype=bf, device="cuda")
+    mla_post(
+        MlaPostBuild(tokens=S, qlen=S, ranks=1, splits=16, src="dsa", uv="bf16"),
+        o=po[0],
+        lse=pl[0],
+        seq_lens=ends[-1:].int(),
+        qsl=torch.tensor([0, S], dtype=torch.int32, device="cuda"),
+        w_v=w_v,
+        w_v_scale=None,
+        gate=gate,
+        core=core,
+        peers=None,
+        rank=0,
+        layer=5,
+        epoch=torch.ones(1, dtype=torch.int32, device="cuda"),
+        health=health,
+        alarm=flags.data_ptr(),
+    )
+    torch.accelerator.synchronize()
+    assert not health.any() and not flags.any()
+    err = _rel_l2(core, want)
+    assert err < 1e-2 and _cos(core, want) > COS_MIN, err
+
+
+def _sparse_mla(q, rows, iptr, flat, scale):
+    """The stock sparse MLA as ROCM_AITER_MLA_SPARSE's DCP decode runs it:
+    `o` [S, heads, 512] bf16 and its LSE [S, heads]."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    o = torch.empty(*q.shape[:2], 512, dtype=bf, device=q.device)
+    lse = rocm_aiter_ops.triton_sparse_mla_fwd(
+        q,
+        rows.unsqueeze(1),
+        o,
+        scale,
+        iptr,
+        flat,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        has_invalid=False,
+        return_lse=True,
+    )
+    return o, lse
+
+
+def _csr_rows(topk, bt, pitch, keep):
+    """CSR physical rows of every row's kept top-k positions (request 0's
+    block table)."""
+    sel = [t[keep(t)] for t in topk]
+    flat = torch.cat([bt[0].long()[t // 64] * pitch + t % 64 for t in sel]).int()
+    n = torch.tensor([t.numel() for t in sel], device=bt.device)
+    iptr = torch.cat([n.new_zeros(1), n.cumsum(0)]).int()
+    return iptr, flat
+
+
+@needs_gfx950
+@pytest.mark.parametrize("ctx, splits", [(5000, 1), (5000, 2), (300, 1), (17000, 4)])
+def test_dsa_attn_matches_stock_sparse_mla_in_dcp8_head_groups(ctx, splits) -> None:
+    """`dsa_attn` at DCP8's geometry: the 96 gathered heads as 8 groups of 12
+    over one rank's CSR of kept rows (its residue class of every row's top-k,
+    as the sparse backend's DCP stream; the last row holds none), the splits
+    merged by LSE, against the stock sparse MLA of the 96 heads on the same
+    stream: o and the LSE M1b's push reads."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+
+    S, R, rank, scale = 8, 8, 3, 0.0625
+    g = torch.Generator(device="cuda").manual_seed(ctx + splits)
+    _, kv, _, bt, _, _ = _dsa_cache(g, ctx, S)
+    rows, pitch = _kv_rows(kv, 64)
+    sel = []
+    for _ in range(S):
+        top = torch.randperm(ctx, generator=g, device="cuda")[: min(ctx, 2048)]
+        sel.append(top[top % R == rank])
+    sel[-1] = sel[-1][:0]
+    flat = torch.cat([bt[0].long()[t // 64] * pitch + t % 64 for t in sel]).int()
+    n = torch.tensor([t.numel() for t in sel], device="cuda")
+    iptr = torch.cat([n.new_zeros(1), n.cumsum(0)]).int()
+    q = _randn(g, S, R * 12, 576)
+    key = dsa_attn.DsaAttnBuild(
+        tokens=S, heads=12, groups=R, splits=splits, chunk=dsa_attn.TOPK // splits
+    )
+    so, sl = dsa_attn.partial_shapes(key)
+    po = torch.zeros(so, dtype=bf, device="cuda")
+    pl = torch.empty(sl, dtype=torch.float32, device="cuda")
+    dsa_attn.dsa_attn_launch(
+        key, part_o=po, part_lse=pl, q=q, kv=rows, iptr=iptr, scale=scale, idx=flat
+    )
+    ref, ref_lse = _sparse_mla(q, rows, iptr, flat, scale)
+    torch.accelerator.synchronize()
+    live = n > 0
+    out = (torch.softmax(pl[:, live], dim=0).unsqueeze(-1) * po[:, live].float()).sum(0)
+    assert _rel_l2(out, ref[live]) < 1e-2, _rel_l2(out, ref[live])
+    lse = torch.logsumexp(pl[:, live], 0)
+    assert torch.allclose(lse, ref_lse[live].float(), atol=1e-4)
+    # a row with none of its keys here: -inf, which M1b's combine weighs 0
+    assert torch.isneginf(pl[:, ~live]).all() and not po[:, ~live].any()
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _dsa_dcp_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+) -> None:
+    device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import HIDDEN
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla import GROWS
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.mla_back import (
+        MlaPostBuild,
+        mla_post,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+
+    R, NH, scale = tp_size, 12, 0.0625
+    # DCP8 over the TP group; the test's distributed init sets up no DCP group
+    runner = MonoRunner(device, dcp=R)
+    mw = _moe_weights(rank, device)
+    # (request contexts, rows a request): a context under R tokens leaves some
+    # ranks no key (the stock kernel's NaN row, masked as -inf by the combine)
+    for ctxs, q in (([5000], 1), ([3000, 5], 8), ([900, 17000], 4), ([7, 2600], 1)):
+        S = len(ctxs) * q
+        gc = torch.Generator(device=device).manual_seed(sum(ctxs) + q)
+        _, kv, _, bt, _, _ = _dsa_cache(gc, max(ctxs), S)
+        rows, pitch = _kv_rows(kv, 64)
+        # the indexer's top-k (positions) of every row, the same on every rank
+        topk = []
+        for c in ctxs:
+            for _ in range(q):
+                n = min(c, dsa_attn.TOPK)
+                topk.append(torch.randperm(c, generator=gc, device=device)[:n])
+        q_all = _randn(gc, S, R * NH, 576)
+        gr = torch.Generator(device=device).manual_seed(300 + rank)
+        w_v = _randn(gr, NH, 128, 512, scale=0.05)
+        gate = torch.rand(S, GROWS, generator=gr, device=device).to(bf)
+        seq_lens = torch.tensor(ctxs, dtype=torch.int32, device=device)
+        qsl = torch.arange(0, S + 1, q, dtype=torch.int32, device=device)
+
+        stream = partial(_csr_rows, topk, bt, pitch)
+        # DCP1: this rank's heads over the whole top-k
+        heads = slice(NH * rank, NH * (rank + 1))
+        o1, _ = _sparse_mla(
+            q_all[:, heads].contiguous(), rows, *stream(lambda t: t >= 0), scale
+        )
+        want = torch.einsum("thk,hvk->thv", o1.float(), w_v.float())
+        want = want.reshape(S, GROWS) * gate.float()
+        # DCP8 (interleave 1): every head over the positions this rank holds
+        o8, lse8 = _sparse_mla(q_all, rows, *stream(lambda t: t % R == rank), scale)
+        m1b_in = dict(
+            o=o8, lse=lse8, seq_lens=seq_lens, qsl=qsl, w_v=w_v, w_v_scale=None,
+            gate=gate,
+        )  # fmt: skip
+        k = _k2_inputs(rank, device, S)
+        got = []
+        for fused in (False, True):
+            runner.step_begin()
+            core = torch.zeros(S, GROWS, dtype=bf, device=device)
+            prefix = k["prefix"].clone()
+            out = torch.empty(S, HIDDEN, dtype=bf, device=device)
+            if not fused:
+                key = MlaPostBuild(
+                    tokens=S, qlen=q, ranks=R, peer_off=runner.mla_post_off,
+                    uv="bf16",
+                )  # fmt: skip
+                _launch_together(key)
+                mla_post(
+                    key, core=core, layer=3, **m1b_in, **runner.launch_args(),
+                    **runner.peer_args(),
+                )  # fmt: skip
+            f = (m1b_in, q, R) if fused else None
+            _k2_launch(runner, dict(k, core=core), mw, prefix, out, False, m1b=f)
+            torch.accelerator.synchronize()
+            assert not runner.health.any() and not runner.flags.any(), (ctxs, q)
+            got.append((core, prefix, out))
+        err = _rel_l2(got[1][0], want)
+        assert err < 1e-2 and _cos(got[1][0], want) > COS_MIN, (ctxs, q, err)
+        for x, y in zip(*got):
+            assert torch.equal(x, y), (ctxs, q)
+        # K2's own DCP8 attention stage (8 head groups, a split each) on the
+        # same stream, its partials M1b's o / LSE
+        iptr8, flat8 = stream(lambda t: t % R == rank)
+        po = torch.full((1, S, R * NH, 512), float("nan"), dtype=bf, device=device)
+        pl = torch.full((1, S, R * NH), float("nan"), device=device)
+        runner.step_begin()
+        core = torch.zeros(S, GROWS, dtype=bf, device=device)
+        out = torch.empty(S, HIDDEN, dtype=bf, device=device)
+        _k2_launch(
+            runner, dict(k, core=core), mw, k["prefix"].clone(), out, False,
+            m1b=(dict(m1b_in, o=po[0], lse=pl[0]), q, R),
+            dsa_in=dict(q=q_all, kv=rows, iptr=iptr8, scale=scale, idx=flat8),
+        )  # fmt: skip
+        torch.accelerator.synchronize()
+        assert not runner.health.any() and not runner.flags.any(), (ctxs, q)
+        live = iptr8.diff() > 0
+        assert _rel_l2(po[0][live].float(), o8[live].float()) < 1e-2, (ctxs, q)
+        assert torch.allclose(pl[0][live], lse8[live].float(), atol=1e-3), (ctxs, q)
+        err = _rel_l2(core, want)
+        assert err < 1e-2 and _cos(core, want) > COS_MIN, (ctxs, q, err)
+        assert _rel_l2(core, got[1][0]) < 1e-2, (ctxs, q)
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_dsa_tp8_dcp8_k2_combine_matches_dcp1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A DSA layer at DCP8 as `dsa.DsaM1Layer` runs it: the stock sparse MLA
+    of all 96 gathered heads over each rank's keys (interleave 1), then K2's
+    M1b (the partials pushed over peer memory, the LSE combine, bf16 W_UV and
+    the gate), against the DCP1 attention of the rank's heads over the whole
+    top-k; K2 with M1b in its launch bit-identical to M1b's own launch. Then
+    K2's own DCP8 attention stage (`VLLM_KIMI_SD_DSA_DCP_ATTN=k2`) on the same
+    stream: its partials match the stock kernel's, its core the DCP1 one."""
+    multi_process_parallel(monkeypatch, 8, 1, _dsa_dcp_worker)
+
+
+def _dsa_multi_cache(g, ctxs: tuple[int, ...], q: int, bs: int = 64, pad: int = 0):
+    """`_dsa_cache` at `len(ctxs)` requests of `q` new rows each: one pool, a
+    request a block-table row (the table's row stride past its width; `pad`
+    unused columns past the longest request, as a coarser attention block
+    leaves)."""
+    from vllm.models.kimi_k3.amd.ops import fp4_indexer
+
+    page = 72 * 656
+    reqs = len(ctxs)
+    nblks = [(c + q + bs - 1) // bs + 1 for c in ctxs]
+    width = max(nblks) + pad
+    pool_blocks = sum(nblks) + 3
+    perm = torch.randperm(pool_blocks - 1, generator=g, device="cuda") + 1
+    table = torch.zeros(reqs, width + 4, dtype=torch.int32, device="cuda")
+    off = 0
+    for r, n in enumerate(nblks):
+        table[r, :n] = perm[off : off + n].int()
+        off += n
+    bt = table[:, :width]
+    pool = torch.zeros(pool_blocks, page, dtype=torch.uint8, device="cuda")
+    kv = pool.as_strided((pool_blocks, 64, 656), (page, 656, 1), 0)
+    idx = pool.as_strided((pool_blocks, 64, 68), (page, 68, 1), 64 * 656)
+    slots, ends = [], []
+    for r, c in enumerate(ctxs):
+        pos = torch.arange(c, device="cuda")
+        cslots = bt[r][pos // bs].long() * bs + pos % bs
+        torch.ops._C_cache_ops.concat_and_cache_mla(
+            _randn(g, c, 512, scale=2.0),
+            _randn(g, c, 64),
+            kv,
+            cslots,
+            "fp8_ds_mla",
+            torch.ones(1, device="cuda"),
+        )
+        fp4_indexer.store_keys(_randn(g, c, 128, scale=1.3), idx, cslots)
+        new = torch.arange(c, c + q, device="cuda")
+        slots.append(bt[r][new // bs].long() * bs + new % bs)
+        ends.append((new + 1).int())
+    return pool, kv, idx, bt, torch.cat(slots).contiguous(), torch.cat(ends)
+
+
+def _front_launch(
+    g, ctx: int, S: int = 8, cache=None, qlen: int = 0, dcp=False, w=None,
+    runner=None, qg=True, sg=False,
+):  # fmt: skip
+    """`dsa_front` on random weights (`w`: these): one request of `ctx` tokens,
+    or at `qlen` the requests of `cache` (`_dsa_multi_cache`); `dcp`: the
+    build's; `runner`: a `qg` and / or `sg` build on its peer memory, epoch
+    and health."""
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_front
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import HEALTH_WORDS
+
+    nb, H = 4, 7168
+    if cache is None:
+        cache = _dsa_cache(g, ctx, S)
+    pool, kv, idx, bt, slots, ends = cache
+    w = w or {
+        "prefix": _randn(g, S, H, scale=2.0),
+        "delta": _randn(g, S, H, scale=0.5),
+        "blocks": _randn(g, S, 8, H, scale=2.0),
+        "ares_nw": (1 + _randn(g, H, scale=0.1, dtype=torch.float32)).to(bf),
+        "ares_qk": _randn(g, H, scale=0.05),
+        "in_nw": (1 + _randn(g, H, scale=0.1, dtype=torch.float32)).to(bf),
+        "w_qkv": _randn(g, 2112, H, scale=0.02),
+        "w_g": _randn(g, 1536, H, scale=0.02),
+        "w_wk": _randn(g, 128, H, scale=0.02),
+        "w_wv": _randn(g, 32, H, scale=0.02),
+        "q_nw": (1 + _randn(g, 1536, scale=0.1, dtype=torch.float32)).to(bf),
+        "kv_nw": (1 + _randn(g, 512, scale=0.1, dtype=torch.float32)).to(bf),
+        "w_qb": _randn(g, 2304, 1536, scale=0.03),
+        "w_iq": _randn(g, 4096, 1536, scale=0.03),
+        "w_uk_t": _randn(g, 12, 128, 512, scale=0.05),
+        "ln_w": (1 + _randn(g, 128, scale=0.1, dtype=torch.float32)).to(bf),
+        "ln_b": _randn(g, 128, scale=0.1),
+    }
+    pages = -(-(ctx + S) // 8192) * 128
+    qg = runner is not None and qg
+    sg = runner is not None and sg
+    key = dsa_front.DsaFrontBuild(
+        tokens=S, nblocks=nb, delta=True, max_pages=pages, qlen=qlen, dcp=dcp,
+        qg=qg, peer_off=runner.dsa_qg_off if qg else 0,
+        sg=sg, sg_off=runner.dsa_sg_off if sg else 0,
+    )  # fmt: skip
+    scratch = torch.zeros(
+        dsa_front.scratch_bytes(key), dtype=torch.uint8, device="cuda"
+    )
+    o = {
+        "q": torch.zeros(S, 96 if qg else 12, 576, dtype=bf, device="cuda"),
+        "gate": torch.zeros(S, 1536, dtype=bf, device="cuda"),
+        "pay": torch.zeros(S, 32, 64, dtype=torch.uint8, device="cuda"),
+        "sc": torch.zeros(S, 256, dtype=torch.uint8, device="cuda"),
+        "iw": torch.zeros(S, 32, dtype=torch.float32, device="cuda"),
+        "topk": torch.full((S, 2048), -7, dtype=torch.int32, device="cuda"),
+        "scores": torch.full((S * pages * 64 + 16384,), float("nan"), device="cuda")[
+            : S * pages * 64
+        ].view(S, pages * 64),
+        "sg": torch.full((S, 8 * 2048), float("nan"), device="cuda") if sg else None,
+    }
+    health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device="cuda")
+    flags = torch.zeros(1, dtype=torch.int32, device="cuda")
+    run = dict(
+        epoch=torch.ones(1, dtype=torch.int32, device="cuda"),
+        health=health,
+        alarm=flags.data_ptr(),
+    )
+    if qg or sg:
+        health, flags = runner.health, runner.flags
+        run = dict(
+            epoch=runner.epoch, health=health, alarm=runner.alarm,
+            **runner.peer_args(),
+        )  # fmt: skip
+    prefix = w["prefix"].clone()
+    pool0 = pool.clone()
+    if qg or sg:
+        _launch_together(key)
+    dsa_front.dsa_front(
+        key,
+        prefix=prefix,
+        delta=w["delta"],
+        blocks=w["blocks"],
+        ares_nw=w["ares_nw"],
+        ares_qk=w["ares_qk"],
+        in_nw=w["in_nw"],
+        w_qkv=w["w_qkv"],
+        w_g=w["w_g"],
+        w_wk=w["w_wk"],
+        w_wv=w["w_wv"],
+        q_nw=w["q_nw"],
+        kv_nw=w["kv_nw"],
+        w_qb=w["w_qb"],
+        w_iq=w["w_iq"],
+        w_uk=w["w_uk_t"].transpose(1, 2).contiguous(),
+        ln_w=w["ln_w"],
+        ln_b=w["ln_b"],
+        kv_cache=kv,
+        idx_cache=idx,
+        slots=slots,
+        islots=slots,
+        gate_out=o["gate"],
+        q_out=o["q"],
+        iq_pay=o["pay"],
+        iq_sc=o["sc"],
+        iq_w=o["iw"],
+        idx_bt=bt if qlen else bt[0],
+        row_ends=ends,
+        scores=o["scores"],
+        topk_out=o["topk"],
+        sg_out=o["sg"],
+        scratch=scratch,
+        layer=3,
+        **run,
+    )
+    torch.accelerator.synchronize()
+    assert not health.any() and not flags.any()
+    lay = dsa_front.scratch_layout(key)
+
+    def plain(name, shape):
+        a, n = lay[name]
+        return scratch[a : a + n].view(bf).view(shape)
+
+    def pairs(name, shape):
+        a, n = lay[name]
+        words = scratch[a : a + n].view(torch.int32).view(-1, 2)[:, 0].contiguous()
+        return words.view(bf)[: torch.Size(shape).numel()].view(shape)
+
+    mid = {
+        "x": plain("x", (S, H)),
+        "qa": pairs("qa", (S, 2112)),
+        "qc": plain("qc", (S, 1536)),
+        "qn": pairs("qn", (S, 12, 128)),
+        "ik": pairs("ik", (S, 128)),
+        "iw": pairs("iw", (S, 32)),
+        "iq": pairs("iq", (S, 4096)),
+    }
+    return w, o, mid, (pool, pool0, bt, slots, ends), prefix
+
+
+def _stock_topk(scores_or_logits, ends):
+    from vllm.models.kimi_k3.amd import dsa as amd_dsa
+
+    out = torch.full((ends.numel(), 2048), -1, dtype=torch.int32, device="cuda")
+    amd_dsa._select(scores_or_logits, ends, out)
+    return out
+
+
+@needs_gfx950
+@pytest.mark.parametrize("ctx", [1000, 5000, 33000])
+def test_dsa_front_matches_stock_ops(ctx: int) -> None:
+    """The DSA front against vLLM's ops on its own stage inputs: the KV record
+    and the MXFP4 index key / query byte for byte, the query and gate within
+    GEMV sum order, the indexer scores bit for bit against AITER's scorer and
+    the top-k as AITER's top-k's set."""
+    from vllm.models.kimi_k3.amd.ops import fp4_indexer
+
+    S = 8
+    g = torch.Generator(device="cuda").manual_seed(ctx)
+    w, o, mid, (pool, ref, bt, slots, ends), _ = _front_launch(g, ctx, S)
+    import aiter
+
+    page = pool.stride(0)
+    kv = ref.as_strided((ref.size(0), 64, 656), (page, 656, 1), 0)
+    idx = ref.as_strided((ref.size(0), 64, 68), (page, 68, 1), 64 * 656)
+    qa = mid["qa"]
+    gate = torch.sigmoid(F.linear(mid["x"], w["w_g"]))
+    assert _rel_l2(o["gate"], gate) < 1e-3
+    qb = F.linear(mid["qc"], w["w_qb"]).view(S, 12, 192)
+    assert _rel_l2(o["q"][..., 512:], qb[..., 128:]) < 1e-3
+    lat = torch.bmm(mid["qn"].transpose(0, 1), w["w_uk_t"]).transpose(0, 1)
+    assert torch.equal(o["q"][..., :512], lat.to(bf))
+    kvn = aiter.rms_norm(qa[:, 1536:2048].contiguous(), w["kv_nw"], 1e-5)
+    torch.ops._C_cache_ops.concat_and_cache_mla(
+        kvn,
+        qa[:, 2048:].contiguous(),
+        kv,
+        slots,
+        "fp8_ds_mla",
+        torch.ones(1, device="cuda"),
+    )
+    kn = F.layer_norm(mid["ik"], (128,), w["ln_w"], w["ln_b"], 1e-5)
+    fp4_indexer.store_keys(kn, idx, slots)
+    assert torch.equal(pool, ref)
+    pay, sc = fp4_indexer.quantize_queries(mid["iq"].view(S, 32, 128).contiguous())
+    assert torch.equal(o["pay"], pay) and torch.equal(o["sc"], sc.view(S, 256))
+    ref_w = mid["iw"].float() * ((32**-0.5) * (128**-0.5))
+    assert torch.equal(o["iw"], ref_w)
+    starts = torch.tensor([0, S], dtype=torch.int32, device="cuda")
+    logits = fp4_indexer.score_paged(
+        mid["iq"].view(S, 32, 128).contiguous(), idx, o["iw"], bt, starts, ends, S
+    )
+    torch.accelerator.synchronize()
+    for t in range(S):
+        e = int(ends[t])
+        if e > 2048:
+            assert torch.equal(o["scores"][t, :e], logits[t, :e])
+    ref = _stock_topk(logits, ends)
+    assert torch.equal(o["topk"].sort(1).values, ref.sort(1).values)
+
+
+def _assert_same_topk(got, ref, logits, ends):
+    """Each row's top-k as the stock top-k's set; past TOPK positions ties at
+    the k-th score may take other positions: then k distinct positions of the
+    row, each scoring at least the k-th score, every higher one taken."""
+    k = got.size(1)
+    for t in range(got.size(0)):
+        e = int(ends[t])
+        if torch.equal(got[t].sort().values, ref[t].sort().values):
+            continue
+        assert e > k, (t, e)
+        gi = got[t].long()
+        assert int(gi.min()) >= 0 and int(gi.max()) < e, t
+        assert gi.unique().numel() == k, t
+        row = logits[t, :e]
+        kth = row.topk(k).values[-1]
+        assert bool((row[gi] >= kth).all()), t
+        assert bool(torch.isin((row > kth).nonzero().flatten(), gi).all()), t
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "ctxs, q",
+    [
+        ((1000, 5000), 8),
+        ((33000, 2600), 8),
+        ((300, 9000, 2100, 4000), 4),
+        # 8 requests of 2 rows, 16 of 1 (short and long rows mixed)
+        ((3000, 500, 9000, 2049, 4000, 1000, 7000, 2600), 2),
+        (
+            (300, 2600, 5000, 9000, 1000, 3000, 2047, 2049)
+            + (4100, 700, 8000, 12000, 640, 1500, 6000, 2100),
+            1,
+        ),
+        # past the split pass's 12 x 8192 scores a row: `select_slow`
+        ((100000, 3000), 8),
+        # 32 and 64 rows (8 and 4 slices a row; 40000 past 4 x 8192)
+        ((1000, 5000, 40000, 2600), 8),
+        ((1000, 5000, 40000, 2600, 300, 9000, 2047, 17000), 8),
+    ],
+)
+def test_dsa_front_multi_request_matches_stock_ops(ctxs, q) -> None:
+    """The DSA front at several requests a step, a request a block-table row
+    (rows of different lengths, the table's row stride past its width), up to
+    64 rows: the KV record and MXFP4 index key at every row's slot, the query,
+    the index query byte for byte, the scores bit for bit against AITER's
+    scorer on the requests' table and the top-k as the stock top-k's set."""
+    import aiter
+
+    from vllm.models.kimi_k3.amd.ops import fp4_indexer
+
+    S = len(ctxs) * q
+    g = torch.Generator(device="cuda").manual_seed(sum(ctxs) + q)
+    cache = _dsa_multi_cache(g, ctxs, q)
+    w, o, mid, (pool, ref, bt, slots, ends), _ = _front_launch(
+        g, max(ctxs), S, cache=cache, qlen=q
+    )
+    page = pool.stride(0)
+    kv = ref.as_strided((ref.size(0), 64, 656), (page, 656, 1), 0)
+    idx = ref.as_strided((ref.size(0), 64, 68), (page, 68, 1), 64 * 656)
+    qa = mid["qa"]
+    gate = torch.sigmoid(F.linear(mid["x"], w["w_g"]))
+    assert _rel_l2(o["gate"], gate) < 1e-3
+    qb = F.linear(mid["qc"], w["w_qb"]).view(S, 12, 192)
+    assert _rel_l2(o["q"][..., 512:], qb[..., 128:]) < 1e-3
+    lat = torch.bmm(mid["qn"].transpose(0, 1), w["w_uk_t"]).transpose(0, 1)
+    assert torch.equal(o["q"][..., :512], lat.to(bf))
+    kvn = aiter.rms_norm(qa[:, 1536:2048].contiguous(), w["kv_nw"], 1e-5)
+    torch.ops._C_cache_ops.concat_and_cache_mla(
+        kvn,
+        qa[:, 2048:].contiguous(),
+        kv,
+        slots,
+        "fp8_ds_mla",
+        torch.ones(1, device="cuda"),
+    )
+    kn = F.layer_norm(mid["ik"], (128,), w["ln_w"], w["ln_b"], 1e-5)
+    fp4_indexer.store_keys(kn, idx, slots)
+    assert torch.equal(pool, ref)
+    iq = mid["iq"].view(S, 32, 128).contiguous()
+    pay, sc = fp4_indexer.quantize_queries(iq)
+    assert torch.equal(o["pay"], pay) and torch.equal(o["sc"], sc.view(S, 256))
+    starts = torch.arange(0, S + 1, q, dtype=torch.int32, device="cuda")
+    logits = fp4_indexer.score_paged(iq, idx, o["iw"], bt.contiguous(), starts, ends, q)
+    torch.accelerator.synchronize()
+    for t in range(S):
+        e = int(ends[t])
+        if e > 2048:
+            assert torch.equal(o["scores"][t, :e], logits[t, :e]), t
+    _assert_same_topk(o["topk"], _stock_topk(logits, ends), logits, ends)
+
+
+@needs_gfx950
+@pytest.mark.parametrize(
+    "ctxs, q",
+    [
+        ((300, 5000), 8),
+        ((1000, 2600, 40, 9000), 4),
+        ((100, 2047, 3000, 700, 2049, 60, 5000, 1200), 2),
+    ],
+)
+def test_dsa_front_dcp_scores_every_row_of_the_shard(ctxs, q) -> None:
+    """`dsa_front` with `dcp` on one rank's key shard (`row_ends` its local
+    counts; every third new token another rank's, slot -1): every row with
+    keys scored bit for bit against AITER's scorer, rows of at most TOPK keys
+    too, the top-k as the stock top-k's set, nothing written at the other
+    ranks' slots, and `front_dcp_scores` the selected keys' scores (-inf past a
+    row's keys), as the sparse backend's score merge reads them."""
+    import aiter
+
+    from vllm.models.kimi_k3.amd.ops import fp4_indexer
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
+        front_dcp_scores,
+    )
+
+    S = len(ctxs) * q
+    g = torch.Generator(device="cuda").manual_seed(sum(ctxs) + q + 1)
+    pool, kv, idx, bt, slots, ends = _dsa_multi_cache(g, ctxs, q)
+    slots = slots.clone()
+    slots[1::3] = -1
+    w, o, mid, (pool, ref, bt, slots, ends), _ = _front_launch(
+        g, max(ctxs), S, cache=(pool, kv, idx, bt, slots, ends), qlen=q, dcp=True
+    )
+    page = pool.stride(0)
+    kv = ref.as_strided((ref.size(0), 64, 656), (page, 656, 1), 0)
+    idx = ref.as_strided((ref.size(0), 64, 68), (page, 68, 1), 64 * 656)
+    qa = mid["qa"]
+    kvn = aiter.rms_norm(qa[:, 1536:2048].contiguous(), w["kv_nw"], 1e-5)
+    torch.ops._C_cache_ops.concat_and_cache_mla(
+        kvn,
+        qa[:, 2048:].contiguous(),
+        kv,
+        slots,
+        "fp8_ds_mla",
+        torch.ones(1, device="cuda"),
+    )
+    kn = F.layer_norm(mid["ik"], (128,), w["ln_w"], w["ln_b"], 1e-5)
+    fp4_indexer.store_keys(kn, idx, slots)
+    assert torch.equal(pool, ref)
+    iq = mid["iq"].view(S, 32, 128).contiguous()
+    starts = torch.arange(0, S + 1, q, dtype=torch.int32, device="cuda")
+    logits = fp4_indexer.score_paged(iq, idx, o["iw"], bt.contiguous(), starts, ends, q)
+    torch.accelerator.synchronize()
+    assert int(ends.min()) <= 2048 < int(ends.max())
+    for t in range(S):
+        e = int(ends[t])
+        assert torch.equal(o["scores"][t, :e], logits[t, :e]), t
+    _assert_same_topk(o["topk"], _stock_topk(logits, ends), logits, ends)
+    out = torch.empty(S, 2048, dtype=torch.float32, device="cuda")
+    front_dcp_scores(o["scores"], o["topk"], out)
+    sel = o["topk"].long()
+    valid = sel >= 0
+    assert torch.equal(out[valid], logits.gather(1, sel.clamp_min(0))[valid])
+    assert torch.isneginf(out[~valid]).all()
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _dsa_front_qg_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+) -> None:
+    device = _init_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+
+    from vllm.distributed import get_tp_group
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
+        front_dcp_scores,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+
+    runner = MonoRunner(device, dcp=tp_size, m1=False)
+    # 16, 16 and 32 rows; each rank its own weights and key shard
+    cases = (
+        ((300, 5000), 8),
+        ((1000, 2600, 40, 9000), 4),
+        ((100, 2047, 3000, 9000), 8),
+    )
+    done = []
+    for ctxs, q in cases:
+        S = len(ctxs) * q
+        g = torch.Generator(device=device).manual_seed(sum(ctxs) + q + 97 * rank)
+        pool, kv, idx, bt, slots, ends = _dsa_multi_cache(g, ctxs, q)
+        slots = slots.clone()
+        slots[(rank + 1) % 3 :: 3] = -1
+        cache = (pool, kv, idx, bt, slots, ends)
+        w, ref, _, _, _ = _front_launch(g, max(ctxs), S, cache=cache, qlen=q, dcp=True)
+        want = get_tp_group().all_gather(ref["q"], dim=1)
+        mine = torch.empty(S, 2048, dtype=torch.float32, device=device)
+        front_dcp_scores(ref["scores"], ref["topk"], mine)
+        want_sg = get_tp_group().all_gather(mine, dim=1)
+        done.append((ctxs, q, S, g, cache, w, ref, want, want_sg))
+        for rep in range(2):
+            runner.step_begin()
+            _, got, _, _, _ = _front_launch(
+                g, max(ctxs), S, cache=cache, qlen=q, dcp=True, w=w, runner=runner
+            )
+            assert torch.equal(got["q"], want), (ctxs, q, rep)
+            for name in ("gate", "topk", "pay", "sc", "iw"):
+                assert torch.equal(got[name], ref[name]), (ctxs, q, rep, name)
+            for t in range(S):
+                e = int(ends[t])
+                assert torch.equal(got["scores"][t, :e], ref["scores"][t, :e])
+    print(f"rank {rank} qg check passed", flush=True)
+    # `sg` (with `qg`, as served): the selected keys' scores (-inf at -1)
+    # gathered, bit for bit the all-gather of the rank's `front_dcp_scores`
+    for ctxs, q, S, g, cache, w, ref, want, want_sg in done:
+        runner.step_begin()
+        _, got, _, _, _ = _front_launch(
+            g, max(ctxs), S, cache=cache, qlen=q, dcp=True, w=w, runner=runner,
+            sg=True,
+        )  # fmt: skip
+        assert torch.equal(got["q"], want), (ctxs, q)
+        assert torch.equal(got["topk"], ref["topk"]), (ctxs, q)
+        assert torch.equal(got["sg"].view(torch.int32), want_sg.view(torch.int32))
+    print(f"rank {rank} sg check passed", flush=True)
+
+
+@needs_gfx950
+@multi_gpu_test(num_gpus=8)
+def test_dsa_front_dcp8_gathers_the_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`dsa_front` with `qg` at DCP8: every rank's query through peer memory
+    into `q_out` [S, 96, 576], bit for bit the TP group's all-gather of the
+    rank's own front's query (rank p's head h at 12 p + h), at 16 and 32 rows
+    and over two steps; its other outputs unchanged. With `sg` too: the
+    selected keys' scores gathered, bit for bit the all-gather of each rank's
+    `front_dcp_scores` (what the sparse backend's merge reads)."""
+    multi_process_parallel(monkeypatch, 8, 1, _dsa_front_qg_worker)

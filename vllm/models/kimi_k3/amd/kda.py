@@ -51,6 +51,7 @@ from vllm.models.kimi_k3.amd import akr_kda, akr_kda_prefill
 from vllm.models.kimi_k3.amd.kda_metadata import (
     PREFILL_CONV_BLOCK_M,
     KimiK3ROCmKDABackend,
+    kda_replayssm_mode,
 )
 from vllm.models.kimi_k3.amd.ops.kda_checkpoint import (
     KimiK3ROCmKDAPrefillCheckpointExporter,
@@ -63,6 +64,7 @@ from vllm.models.kimi_k3.amd.ops.kda_decode import (
     is_fused_kda_decode_supported,
 )
 from vllm.models.kimi_k3.amd.ops.kda_prefill import chunk_kda_prefill
+from vllm.models.kimi_k3.amd.ops.kda_replayssm import KDAReplaySSMRing
 from vllm.models.kimi_k3.amd.ops.third_party.kda import (
     fused_recurrent_kda,
     fused_recurrent_kda_packed_decode,
@@ -154,6 +156,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
+        # --use-replayssm speculative decode with the ReplaySSM ring
+        # (``kda_metadata.kda_replayssm_mode`` == "ring") keeps one state slot a
+        # request: the verify records its positions in this layer's ring. This
+        # tree has no AMD RecoverSSM records (mum #19); any other mode keeps
+        # the layer's ordinary speculative path.
+        self.use_kda_replayssm = kda_replayssm_mode(vllm_config) == "ring"
 
         kda_config = config.linear_attn_config  # type: ignore[attr-defined]
         assert kda_config is not None, "linear_attn_config must be set"
@@ -291,6 +299,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             torch.empty(self.local_num_heads, dtype=torch.float32)
         )
         set_weight_attrs(self.A_log, {"weight_loader": a_log_weight_loader(0)})
+
+        self.replayssm_ring: KDAReplaySSMRing | None = None
+        if self.use_kda_replayssm:
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            # A FULL-graph capture batch can have up to the GDN builder's
+            # decode_cudagraph_max_bs speculative rows, more than max_num_seqs.
+            rows = max_num_seqs * (1 + self.num_spec)
+            capture_size = vllm_config.compilation_config.max_cudagraph_capture_size
+            if capture_size is not None:
+                rows = min(rows, capture_size)
+            self.replayssm_ring = KDAReplaySSMRing.allocate(
+                max(rows, max_num_seqs),
+                self.local_num_heads,
+                1 + self.num_spec,
+                self.head_dim,
+                vllm_config.model_config.dtype,
+                self.A_log.device,
+            )
+            logger.info_once(
+                "KDA ReplaySSM: %.2f MiB of ring a layer for %d requests "
+                "(per-position states are not stored).",
+                self.replayssm_ring.nbytes() / 2**20,
+                max_num_seqs,
+            )
 
         self.gate_lower_bound: float | None = kda_config.get("gate_lower_bound", None)
         if self.gate_lower_bound is not None:
@@ -548,7 +580,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             )
             return
 
-        if use_aiter_decode and spec_sequence_masks is not None and m.num_prefills == 0:
+        if (
+            use_aiter_decode
+            and spec_sequence_masks is not None
+            and m.num_prefills == 0
+            and not self.use_kda_replayssm
+        ):
             # Spec-only batch (gdn_attn never mixes spec and plain decodes).
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
@@ -640,7 +677,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
-            spec_max_query_len = spec_state_indices_tensor.size(-1)
+            # ReplaySSM keeps one state slot a request for the whole window.
+            spec_max_query_len = (
+                1 + self.num_spec
+                if self.use_kda_replayssm
+                else spec_state_indices_tensor.size(-1)
+            )
 
             # Sibling beta and, for full-rank gates, output-gate views remain
             # live, so write the convolution output separately.
@@ -696,6 +738,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 num_accepted_tokens=num_accepted_tokens,
                 uniform_sequence_length=uniform_sequence_length,
                 out=spec_out,
+                ring=self.replayssm_ring,
             )
 
         # ---------- non-spec path (prefill or plain decode) ----------

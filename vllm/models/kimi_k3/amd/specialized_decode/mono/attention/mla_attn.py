@@ -73,6 +73,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     THREADS,
     WAVES,
     key_tuple,
+    run_launch,
     source_digest,
 )
 
@@ -1390,12 +1391,13 @@ def mla_attn(
     a = host_args(
         q=q, kv=kv, pages=pages, indptr=indptr, scale=scale, kv_scale=kv_scale
     )
-    build(replace(key, wide=key.wide or wide_kv(kv)))(
+    run_launch(
+        build(replace(key, wide=key.wide or wide_kv(kv))),
         *a[:4],
         part_o.data_ptr(),
         part_lse.data_ptr(),
         *a[4:],
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )
 
 

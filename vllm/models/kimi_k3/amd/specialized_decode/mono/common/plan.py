@@ -47,7 +47,16 @@ def source_digest(*paths: str) -> str:
     h = hashlib.sha256()
     for rel in paths:
         root = _ROOT / rel
-        files = [root] if root.is_file() else sorted(root.rglob("*.py"))
+        files = (
+            [root]
+            if root.is_file()
+            # the wide launch (``wide/``) keys its builds on its own sources
+            else sorted(
+                f
+                for f in root.rglob("*.py")
+                if "wide" not in f.relative_to(_ROOT).parts
+            )
+        )
         if not files:
             raise FileNotFoundError(f"no kernel sources at {root}")
         for f in files:
@@ -229,3 +238,24 @@ def _stage() -> str:
 def note(region: str, space: Space, kind: str) -> None:
     if _record is not None:
         _record.accesses.append(Access(_stage(), region, space, kind))
+
+
+def run_launch(fn, *args) -> None:
+    """A FlyDSL launcher (``*args``: its arguments, the stream last) through
+    its compiled form, or (``VLLM_KIMI_SD_COMPILED_LAUNCH=0``) as the JIT
+    function call."""
+    import vllm.envs as envs
+    from vllm.logger import init_logger
+
+    on = envs.VLLM_KIMI_SD_COMPILED_LAUNCH
+    init_logger(__name__).info_once(
+        "Kimi-K3 specialized decode: attention launchers %s "
+        "(VLLM_KIMI_SD_COMPILED_LAUNCH)",
+        "through their compiled form" if on else "as JIT function calls",
+    )
+    if on:
+        from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
+        _run_compiled(fn, *args)
+    else:
+        fn(*args[:-1], stream=args[-1])
