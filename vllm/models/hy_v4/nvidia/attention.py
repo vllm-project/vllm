@@ -65,13 +65,7 @@ from vllm.v1.attention.selector import get_attn_backend
 
 logger = init_logger(__name__)
 
-_SPARSE_LAYER_TYPES = (
-    "sparse_attention",
-    "sparse",
-    "indexed_attention",
-    # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
-    "deepseek_sparse_attention",
-)
+_SPARSE_LAYER_TYPES = ("sparse_attention", "sparse", "indexed_attention")
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
@@ -597,6 +591,11 @@ class HYV4MLAAttention(nn.Module):
 
         if selected_cls.supports_sink():
             return selected_cls
+        if selected_cls.get_name() == "FLASHINFER_MLA_SPARSE_SM120":
+            # Capability 12: the same FlashInfer kernel takes a per-head sink.
+            from vllm.models.hy_v4_flash.nvidia.sm120 import FlashSM120SparseBackend
+
+            return FlashSM120SparseBackend
 
         from .flashmla_sparse import HYV4FlashMLASparseBackend
 
