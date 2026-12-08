@@ -84,6 +84,7 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -688,8 +689,8 @@ class MooncakeXferMetadata(
     # 0 means the peer sends the layout on every pull.
     layout_id: int = 0
     requires_draft_context_kv: bool = False
-    speculative_method: str = ""
-    num_speculative_tokens: int = 0
+    # None means the peer did not report its speculative depth.
+    num_speculative_tokens: int | None = None
 
     remote_engine_id: str = ""
     remote_pp_rank: int = 0
@@ -2072,9 +2073,15 @@ class MooncakeConnectorWorker:
 
         self.vllm_config = vllm_config
         spec = vllm_config.speculative_config
-        self.speculative_method = spec.method if spec is not None else ""
-        self.num_speculative_tokens = spec.num_speculative_tokens if spec is not None else 0
-        self._has_mamba = kv_cache_config.has_mamba_layers
+        self.num_speculative_tokens = (
+            spec.num_speculative_tokens if spec is not None else 0
+        )
+        self._transfers_gdn_state = any(
+            isinstance(cache_spec, MambaSpec)
+            and cache_spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            for group in kv_cache_config.transfer_groups
+            for cache_spec in group.kv_cache_specs.values()
+        )
         self.projects_draft_context_kv = (
             spec is not None and spec.speculator_config.projects_context_kv
         )
@@ -2564,15 +2571,19 @@ class MooncakeConnectorWorker:
             )
             return
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
-        if self._has_mamba and (
-            meta.speculative_method != self.speculative_method
-            or meta.num_speculative_tokens != self.num_speculative_tokens
+        if (
+            self._transfers_gdn_state
+            and self.tp_size == meta.remote_tp_size
+            and self.pp_size == meta.remote_pp_size == 1
+            and meta.num_speculative_tokens is not None
+            and meta.num_speculative_tokens != self.num_speculative_tokens
+            and any(any(blocks) for _, blocks in meta.req_blocks.values())
         ):
             msg = (
-                "Mooncake speculative configuration differs between prefill "
-                f"({self.speculative_method or 'disabled'}, {self.num_speculative_tokens}) "
-                f"and decode ({meta.speculative_method or 'disabled'}, "
-                f"{meta.num_speculative_tokens}); hybrid KV state shapes cannot be transferred."
+                "Mooncake GDN state shapes depend on the speculative depth; "
+                f"prefill={self.num_speculative_tokens}, "
+                f"decode={meta.num_speculative_tokens}. "
+                "Use the same num_speculative_tokens on both peers."
             )
             logger.error(msg)
             response = MooncakeXferResponse(
@@ -4407,7 +4418,6 @@ class MooncakeConnectorWorker:
                 if include_layout or self._layerwise
                 else False
             ),
-            speculative_method=self.speculative_method,
             num_speculative_tokens=self.num_speculative_tokens,
         )
         if include_layout:

@@ -66,10 +66,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     RegisterWorkerPayload,
 )
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -80,6 +82,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     maybe_update_block_size,
+    set_mtp_config,
 )
 
 
@@ -583,29 +586,93 @@ async def test_send_kv_to_decode_aligns_consumer_regions_by_layer_metadata(
         np.testing.assert_array_equal(dst_ptrs, [0xB000 + 20 * block_len])
         np.testing.assert_array_equal(lengths, [block_len])
 
+        sent_identity, sent_payload = mock_socket.send_multipart.call_args[0][0]
+        assert sent_identity == identity
+        response = prefill_worker._xfer_resp_decoder.decode(sent_payload)
+        assert response.status == MooncakeXferResponseStatus.FINISH
+        assert response.ok_reqs == ["d-req-layer-align"]
+
+        prefill_worker.sender_loop = origin_sender_loop
+        prefill_worker.shutdown()
+
 
 @pytest.mark.asyncio
-async def test_send_kv_to_decode_rejects_speculative_shape_mismatch(monkeypatch):
-    """A hybrid P/D pair must agree before region validation or copying."""
+@pytest.mark.parametrize(
+    (
+        "state_type",
+        "prefill_depth",
+        "decode_depth",
+        "decode_tp",
+        "decode_pp",
+        "blocks",
+        "reject",
+    ),
+    [
+        (MambaAttentionBackendEnum.GDN_ATTN, 0, 4, 1, 1, [[1]], True),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, 0, 1, 1, [[1]], True),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, 0, 1, 1, [[]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, None, 1, 1, [[1]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, 4, 1, 1, [[1]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 0, 4, 2, 1, [[1]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 0, 4, 1, 2, [[1]], False),
+        (None, 0, 4, 1, 1, [[1]], False),
+        (MambaAttentionBackendEnum.SHORT_CONV, 0, 4, 1, 1, [[1]], False),
+    ],
+)
+async def test_send_kv_to_decode_checks_reported_gdn_speculative_depth(
+    state_type, prefill_depth, decode_depth, decode_tp, decode_pp, blocks, reject
+):
     vllm_config = _make_worker_vllm_config("kv_producer")
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+    if prefill_depth:
+        set_mtp_config(vllm_config, num_lookahead=prefill_depth)
+    cache = _make_test_kv_cache_config()
+    if state_type is not None:
+        cache.kv_cache_groups.append(
+            make_kv_cache_group(
+                ["model.layers.2.self_attn"],
+                MambaSpec(
+                    block_size=maybe_update_block_size(16),
+                    shapes=((8, 3 + prefill_depth),),
+                    dtypes=(torch.float16,),
+                    mamba_type=state_type,
+                ),
+            )
         )
-        worker = connector.connector_worker
-        assert worker is not None
-        worker._has_mamba = True
-        worker.speculative_method = "mtp"
-        worker.num_speculative_tokens = 0
-        meta = _xfer_meta([], {})
-        meta.speculative_method = "mtp"
-        meta.num_speculative_tokens = 4
-        socket = AsyncMock(spec=zmq.asyncio.Socket)
-        await worker.send_kv_to_decode(b"d", socket, meta)
-        _, payload = socket.send_multipart.call_args[0][0]
-        response = worker._xfer_resp_decoder.decode(payload)
+    payload = msgspec.msgpack.encode(
+        _xfer_meta(
+            [],
+            {"d-req": ("transfer", blocks)},
+            layout_id=1,
+            remote_tp_size=decode_tp,
+            remote_pp_size=decode_pp,
+            num_speculative_tokens=decode_depth,
+        )
+    )
+    fields = msgspec.msgpack.decode(payload)
+    if decode_depth is None:
+        assert "num_speculative_tokens" not in fields
+    else:
+        assert fields["num_speculative_tokens"] == decode_depth
+
+    with mooncake_register_worker(
+        cache, kv_role="kv_producer", vllm_config=vllm_config
+    ) as (worker, _):
+        try:
+            socket = AsyncMock(spec=zmq.asyncio.Socket)
+            socket.send_multipart = AsyncMock()
+            meta = msgspec.msgpack.decode(payload, type=MooncakeXferMetadata)
+            await worker.send_kv_to_decode(b"d", socket, meta)
+            identity, payload = socket.send_multipart.call_args[0][0]
+            assert identity == b"d"
+            response = worker._xfer_resp_decoder.decode(payload)
+        finally:
+            worker.shutdown()
+    if reject:
         assert response.status == MooncakeXferResponseStatus.ERROR
-        assert "speculative configuration differs" in response.err_msg
+        assert "GDN state shapes depend on the speculative depth" in response.err_msg
+        assert f"prefill={prefill_depth}, decode={decode_depth}" in response.err_msg
+    else:
+        assert response.status == MooncakeXferResponseStatus.LAYOUT_MISS
 
 
 def test_basic_interface():
