@@ -367,6 +367,22 @@ def test_rejects_pipeline_parallelism():
         )
 
 
+def test_dp_rejects_prefill_schedule_interval():
+    """With DP the hold already sets when prefill steps run on every rank."""
+    with pytest.raises(ValueError, match="prefill_schedule_interval"):
+        create_scheduler(
+            enable_prefill_hold=True, data_parallel_size=2, prefill_schedule_interval=4
+        )
+
+
+def test_prefill_schedule_interval_allowed_without_dp():
+    """Without DP the hold acts on the steps the interval admits prefill on."""
+    scheduler = create_scheduler(
+        enable_prefill_hold=True, data_parallel_size=1, prefill_schedule_interval=4
+    )
+    assert scheduler.prefill_hold is not None
+
+
 def test_local_row_effective_budget_and_long_prefill_threshold():
     """Effective budget deducts running decodes, and `long_prefill_token_threshold`
     caps single-step `x`."""
