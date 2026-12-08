@@ -270,6 +270,25 @@ def test_cpu_thinking_budget_clears_reused_slot() -> None:
     assert torch.count_nonzero(logits) == 0
 
 
+def test_cpu_thinking_budget_start_inside_end_marker() -> None:
+    class Config(ReasoningConfig):
+        natural_reasoning_end_token_ids = [END, START]
+
+    req_states = _make_req_states([START, END])
+    req_idx = req_states.req_id_to_index["req"]
+    state = CPUThinkingBudgetState(req_states, Config())
+    state.add_request(req_idx, SamplingParams(thinking_token_budget=1))
+    logits = torch.zeros((3, VOCAB_SIZE))
+    state.apply(logits, _thinking_context(req_idx, [END, START, 10]))
+    assert torch.count_nonzero(logits[1:]) == 0
+
+    req_states.all_token_ids[req_idx, 2:4] = torch.tensor([START, 10])
+    req_states.total_len[req_idx] = 4
+    logits = torch.zeros((1, VOCAB_SIZE))
+    state.apply(logits, _thinking_context(req_idx, [10]))
+    assert torch.count_nonzero(logits) == 0
+
+
 def test_cpu_thinking_budget_ignores_nested_start() -> None:
     req_states = _make_req_states([1, START, 10])
     req_idx = req_states.req_id_to_index["req"]
