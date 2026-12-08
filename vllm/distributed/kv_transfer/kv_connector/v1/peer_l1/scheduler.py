@@ -216,6 +216,10 @@ class PeerScheduler:
                 FullAttentionManager,
             )
         )
+        self._group_suffixes = tuple(
+            make_block_hash_with_group_id(BlockHash(b""), g)
+            for g in range(len(cache.kv_cache_groups))
+        )
         self._window_groups: dict[int, tuple[int, int]] = {}
         for group_id in supported:
             spec = cache.kv_cache_groups[group_id]
@@ -860,15 +864,16 @@ class PeerScheduler:
             else:
                 eligible.append(peer)
 
-        identities: dict[tuple[BlockHash, int], bytes] = {}
+        identities: list[dict[BlockHash, bytes]] = [{} for _ in self._group_suffixes]
         local: dict[tuple[BlockHash, int], bool] = {}
         remote: dict[tuple[BlockHash, int], np.ndarray] = {}
 
         def identity(h: BlockHash, group: int) -> bytes:
-            pair = (h, group)
-            if pair not in identities:
-                identities[pair] = peer_key(make_block_hash_with_group_id(h, group))
-            return identities[pair]
+            cache = identities[group]
+            key = cache.get(h)
+            if key is None:
+                cache[h] = key = peer_key(h + self._group_suffixes[group])
+            return key
 
         def is_local(h: BlockHash, group: int) -> bool:
             if local_tokens == 0:
