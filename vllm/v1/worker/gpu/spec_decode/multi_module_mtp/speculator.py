@@ -120,7 +120,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             self.device,
             cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
-                self.num_speculative_steps + 1
+                self.vllm_config.uniform_decode_query_len
             ),
         )
 

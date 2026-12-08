@@ -31,7 +31,7 @@ use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, MmKwargsItem};
-use vllm_mm_cache::MmProcessorShmCache;
+use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_tokenizer::parse_checkpoint_json;
@@ -61,7 +61,61 @@ use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
-pub type MmProcessorCache = MmProcessorShmCache<(MmKwargsItem, Arc<PromptReplacement>)>;
+pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
+
+/// One prepared media item as the SHM processor cache takes and returns it.
+///
+/// The item goes to SHM, and the engine receives an address item in its
+/// place. The writer keeps the prompt replacement and the item's
+/// `keep_on_cpu` fields, and the address item carries those fields too, so
+/// the frontend can still return them (gRPC `prompt_media`). The engine
+/// replaces the whole address item with the cached one.
+#[derive(Debug)]
+pub struct MmCacheItem {
+    pub data: MmKwargsItem,
+    pub replacement: Arc<PromptReplacement>,
+}
+
+/// What the writer keeps beside an item's SHM payload.
+#[derive(Clone, Debug)]
+pub struct MmCacheLocal {
+    replacement: Arc<PromptReplacement>,
+    cpu_fields: MmKwargsItem,
+}
+
+impl MmCacheEntry for MmCacheItem {
+    type Local = MmCacheLocal;
+}
+
+impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
+    fn from(MmCacheItem { data, replacement }: MmCacheItem) -> Self {
+        let cpu_fields = data
+            .iter()
+            .filter(|(_, elem)| elem.field.keep_on_cpu())
+            .map(|(key, elem)| (key.clone(), elem.clone()))
+            .collect();
+        (
+            data,
+            MmCacheLocal {
+                replacement,
+                cpu_fields,
+            },
+        )
+    }
+}
+
+impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
+    fn from((mut data, local): (MmKwargsItem, MmCacheLocal)) -> Self {
+        // An item sent inline already has these fields.
+        for (key, elem) in local.cpu_fields {
+            data.entry(key).or_insert(elem);
+        }
+        Self {
+            data,
+            replacement: local.replacement,
+        }
+    }
+}
 
 /// Resolved multimodal support for one loaded model.
 #[derive(Clone)]
@@ -2056,6 +2110,33 @@ mod tests {
             data["num_tokens_per_image"].data.as_ref(),
             Some(MmKwargValue::Int(256))
         ));
+    }
+
+    /// Llama 4 keeps no image field on the CPU, so the CPU subset of its
+    /// image feature is an empty kwargs map, accepted again as a preprocessed
+    /// feature without encoder input.
+    #[tokio::test]
+    async fn features_without_cpu_fields_round_trip_as_empty_kwargs() {
+        let info = llama4_info();
+        let mut tokens = vec![11; 100];
+        tokens.push(LLAMA4_IMAGE_ID);
+        let features = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(features[0].has_encoder_input());
+        let subset: MmFeatures = features.iter().map(MmFeatureSpec::cpu_subset).collect();
+        assert_eq!(subset[0].data, Some(MmKwargsItem::new()));
+
+        let prepared = info.prepare_preprocessed(subset.clone(), tokens.len()).unwrap();
+        assert_eq!(prepared, subset);
+        assert!(!prepared[0].has_encoder_input());
     }
 
     /// A 640x480 image, which keeps a 30x40 patch grid (300 tokens inside
