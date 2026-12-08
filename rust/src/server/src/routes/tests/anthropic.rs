@@ -57,6 +57,7 @@ async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
                 ..Default::default()
             },
             Arc::new(fake_chat_tokenizer()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     )
@@ -510,6 +511,64 @@ async fn count_and_generation_render_the_same_reasoning_and_tool_history() {
     assert_eq!(status, StatusCode::OK, "{count}");
     assert_eq!(count["input_tokens"], expected_count);
     let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+/// `/v1/messages/render` returns the tokens `/v1/messages` prefills for the same
+/// body: system text with a billing header, thinking and effort, tools, tool
+/// history and template kwargs all go through the route's own conversion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_render_matches_the_prompt_messages_prefills() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let body = json!({"max_tokens": 2048, "stream": true,
+        "system": "x-anthropic-billing-header: cc_version=1\nBe precise.",
+        "thinking": {"type": "enabled", "budget_tokens": 1024}, "output_config": {"effort": "high"},
+        "chat_template_kwargs": {"prompt_prefix": "history:"},
+        "tools": [weather_tool()], "tool_choice": {"type": "none"},
+        "messages": [{"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "reason", "signature": "opaque-signature"},
+                {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "sunny"}]}]});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["model"], "render-model");
+    assert_eq!(rendered["stream"], true);
+    assert_eq!(
+        rendered["stream_options"],
+        json!({"include_usage": true, "continuous_usage_stats": true})
+    );
+    assert_eq!(rendered["sampling_params"]["max_tokens"], 2048);
+    let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+    assert_eq!(
+        rendered_ids,
+        token_ids(
+            "history:high|true|system::Be precise.;user::Hi;assistant:reason:;get_weather(call_1);tool::sunny;call_1;"
+        )
+    );
+
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), rendered_ids),
+    )
+    .await;
+    let mut served_body = body;
+    served_body["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+    let (status, response) = post_json(&mut app, "/v1/messages", served_body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     engine_task.finish().await;
 }

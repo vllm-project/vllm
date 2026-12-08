@@ -24,7 +24,7 @@ use crate::utils::{
     ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params, resolve_session_id,
 };
 
-pub(super) fn prepare_messages_request(
+pub(in crate::routes) fn prepare_messages_request(
     body: MessagesRequest,
     model: &LoraModelResolution,
     mut request_context: ResolvedRequestContext,

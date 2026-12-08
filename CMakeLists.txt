@@ -373,10 +373,10 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_EXT_SRC
     "csrc/rocm/quickreduce/torch_bindings.cpp"
     "csrc/rocm/quickreduce/custom_quickreduce.cu")
-  # Octave KV cache (store, decode, rotation, prefill): only built for the
-  # validated architectures, gfx1100 (RDNA3) and gfx942 (MI300).
+  # Octave KV cache (store, decode, rotation, prefill): only built for
+  # gfx1100 (RDNA3), gfx1151 (RDNA3.5) and gfx942 (MI300).
   set(VLLM_OCTAVE_KV OFF)
-  if(VLLM_GPU_ARCHES MATCHES "gfx942|gfx1100")
+  if(VLLM_GPU_ARCHES MATCHES "gfx942|gfx1100|gfx1151")
     set(VLLM_OCTAVE_KV ON)
     list(APPEND VLLM_EXT_SRC
       "csrc/attention/octave_torch_bindings.cpp"
@@ -510,7 +510,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/custom_all_gather_reduce_scatter_ops.cpp"
     "csrc/custom_all_reduce.cu"
     "csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu"
-    "csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu")
+    "csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu"
+    "csrc/hisparse_kernels.cu")
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
@@ -529,7 +530,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
-      "csrc/hisparse_kernels.cu"
       "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
       "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
       "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
@@ -1174,11 +1174,11 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_wvsplitkrc.cu"
     "csrc/rocm/skinny_gemms_wvsplitkq.cu")
 
-  # The int4 skinny GEMM is instantiated one unit per N_in (a template over
-  # N_in, see skinny_gemms_int4.h): with the whole op in one unit the 9-arch
-  # build spends its entire length compiling that single file.
-  # skinny_gemms_int4_api.cu keeps the public entry point and dispatches on N_in,
-  # with extern template keeping the device code in the per-N_in units.
+  # The int4 and int8 skinny GEMMs are instantiated one unit per N_in (a
+  # template over N_in, see skinny_gemms_int{4,8}.h): with the whole op in one
+  # unit the 9-arch build spends its entire length compiling that single file.
+  # skinny_gemms_int{4,8}_api.cu keep the public entry points and dispatch on
+  # N_in, with extern template keeping the device code in the per-N_in units.
   set(VLLM_SKINNY_INT4_SRC
     "csrc/rocm/skinny_gemms_int4_api.cu"
     "csrc/rocm/skinny_gemms_int4_n1.cu"
@@ -1189,8 +1189,15 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int4_n6.cu"
     "csrc/rocm/skinny_gemms_int4_n7.cu"
     "csrc/rocm/skinny_gemms_int4_n8.cu")
-  # Both families are built into _rocm_C_skinny below.
-  list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC})
+  set(VLLM_SKINNY_INT8_SRC
+    "csrc/rocm/skinny_gemms_int8_api.cu"
+    "csrc/rocm/skinny_gemms_int8_n1.cu"
+    "csrc/rocm/skinny_gemms_int8_n2.cu"
+    "csrc/rocm/skinny_gemms_int8_n3.cu"
+    "csrc/rocm/skinny_gemms_int8_n4.cu"
+    "csrc/rocm/skinny_gemms_int8_n5.cu")
+  # All families are built into _rocm_C_skinny below.
+  list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
   # The paged attention instantiations are split over one generated translation
   # unit per (dtype, kv-cache dtype, head size, block size); compiling them in a
@@ -1329,6 +1336,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/q_gemm_rdna3.cu"
       "csrc/rocm/q_gemm_rdna3_wmma.cu"
       "csrc/rocm/moe_q_gemm_rdna3.cu"
+      "csrc/rocm/moe_q4_wmma_rdna3.cu"
       "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu")
   endif()
 
