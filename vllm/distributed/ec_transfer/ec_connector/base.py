@@ -422,13 +422,7 @@ class ECConnectorBase(ABC):
         return False
 
     def request_shutdown(self) -> None:
-        """Called once by the engine when a shutdown has been requested.
-
-        A connector that keeps the engine stepping through
-        `has_pending_push_work()` while idle must stop doing so here, so the
-        engine can quiesce and reach resource teardown. Work that is still in
-        flight may keep being reported.
-        """
+        """Called once when engine shutdown starts; stop idle keep-alive."""
         return
 
     @classmethod

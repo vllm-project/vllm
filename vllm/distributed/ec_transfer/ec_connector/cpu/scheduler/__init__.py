@@ -124,8 +124,6 @@ class ECCPUScheduler:
         # Set at teardown if the data transport may still write into the
         # region; shutdown() then leaves the region mapped.
         self._region_in_use = False
-        # Set by request_shutdown(); drops the P2P keep-alive so the engine
-        # can quiesce.
         self._shutdown_requested = False
         self._compat_hash: str | None = None
         self._first_in_batch = True
@@ -811,15 +809,16 @@ class ECCPUScheduler:
         `ProducerSession.poll_step()`, and a producer's work arrives from a
         remote consumer, so nothing local would otherwise wake it. Without NIXL
         this only has to outlive dispatched saves and loads, so the engine can
-        quiesce once the worker has confirmed them. Once a shutdown has been
-        requested the keep-alive is dropped; otherwise the engine would never
-        reach teardown.
+        quiesce once the worker has confirmed them. The keep-alive is dropped
+        once shutdown is requested.
         """
         keep_alive = self._nixl_enabled and not self._shutdown_requested
         return keep_alive or self._cache.has_held_entries()
 
     def request_shutdown(self) -> None:
         self._shutdown_requested = True
+        if self._producer_session is not None:
+            self._producer_session.stop_granting()
 
     def request_finished(
         self, request: "Request"

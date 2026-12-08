@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
+from unittest.mock import MagicMock
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
@@ -508,22 +509,22 @@ def test_has_pending_push_work_tracks_inflight_load(monkeypatch):
 
 
 def test_request_shutdown_drops_p2p_keep_alive(monkeypatch):
-    """With P2P enabled an idle scheduler keeps the engine stepping; once a
-    shutdown is requested it must let the engine quiesce."""
+    """An idle P2P scheduler stops keeping the engine alive at shutdown."""
     s = _make_scheduler(monkeypatch)
     s._nixl_enabled = True
+    s._producer_session = MagicMock()
     assert s.has_pending_push_work() is True
 
     s.request_shutdown()
     assert s.has_pending_push_work() is False
+    s._producer_session.stop_granting.assert_called_once_with()
 
     s._nixl_enabled = False
     s.shutdown()
 
 
 def test_request_shutdown_keeps_inflight_work_pending(monkeypatch):
-    """A shutdown request drops only the keep-alive: an unconfirmed save still
-    holds the engine until the worker reports it."""
+    """In-flight work still holds the engine after a shutdown request."""
     s = _make_scheduler(monkeypatch)
     s._nixl_enabled = True
     s.update_state_after_alloc(_Request([_Feature("h1", length=1)]), 0)
