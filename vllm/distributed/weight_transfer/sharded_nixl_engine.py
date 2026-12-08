@@ -270,22 +270,6 @@ class ShardedNIXLWeightTransferUpdateInfo(ShardedWeightTransferUpdateInfo):
     """Update info for the sharded NIXL backend."""
 
 
-def wire_buckets(raw: Any) -> list[WireBucket]:
-    """A bucket list as it was before it went through JSON.
-
-    Raises:
-        ValueError: `raw` is not a bucket list.
-
-    """
-    try:
-        return [
-            [(name, tuple((a, b) for a, b in box)) for name, box in bucket]
-            for bucket in raw
-        ]
-    except TypeError as e:
-        raise ValueError(f"Sharded NIXL: not a bucket list: {raw!r:.80}") from e
-
-
 class _Pull:
     """One pull in flight: whom it asks, and what came back."""
 

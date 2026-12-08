@@ -327,7 +327,7 @@ def test_a_malformed_registration_is_refused(startup, standin):
     worker.send(trainer, "register", 5, body=body)
     sender, kind, fields, why = got.get(timeout=WAIT_S)
     assert (sender, kind, fields) == (trainer, "refused", [5])
-    assert b"not a bucket list" in why and 5 not in server._buckets
+    assert b"not iterable" in why and 5 not in server._buckets
 
 
 def test_a_read_that_never_ends_fails_after_the_stall_time(startup, monkeypatch):

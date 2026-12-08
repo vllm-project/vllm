@@ -24,7 +24,6 @@ from vllm.distributed.weight_transfer.sharded_nixl_engine import (
     _NIXLAgent,
     blob_to_text,
     text_to_blob,
-    wire_buckets,
 )
 from vllm.distributed.weight_transfer.sharded_trainer import (
     ShardedTrainerInitInfo,
@@ -110,14 +109,14 @@ class _NIXLTrainerServer(_TrainerServer):
                     "Sharded NIXL: %s was not told that sync %d failed", peer, sync_idx
                 )
 
-    def _take_registration(self, consumer_id: int, request: dict) -> None:
+    def _take_registration(self, consumer_id: int, request: Any) -> None:
         """Load the worker from the blob its registration carries, record its
         buckets, and answer it: registered, or why it is refused."""
         assert self._agent is not None
         peer = self._agent.add_peer(text_to_blob(request["blob"]))
         try:
-            self.register_consumer(consumer_id, wire_buckets(request.get("buckets")))
-        except ValueError as e:
+            self.register_consumer(consumer_id, request.get("buckets"))
+        except (TypeError, ValueError) as e:  # TypeError: not a bucket list
             self._agent.send(peer, "refused", consumer_id, body=str(e).encode())
             return
         self._agent.send(peer, "registered", consumer_id)
