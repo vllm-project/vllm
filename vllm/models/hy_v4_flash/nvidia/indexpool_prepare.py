@@ -223,6 +223,16 @@ def prepare_groups(
     `pool_table` rows are gathered per query so paged MQA scoring can read
     them directly.
     """
+    return (
+        *prepare_pool_groups(
+            keys, positions, tail, table, starts, lengths, tokens, ratio
+        ),
+        *prepare_query_metadata(pool_table, starts, lengths, tokens, ratio),
+    )
+
+
+def prepare_pool_groups(keys, positions, tail, table, starts, lengths, tokens, ratio):
+    """Reserve bounded group slots and mask incomplete or padded groups on GPU."""
     batch, device = lengths.numel(), keys.device
     slots = (tokens + batch * (ratio - 1)) // ratio
     prefix = torch.empty(batch, dtype=torch.int32, device=device)
@@ -231,14 +241,6 @@ def prepare_groups(
     requests = torch.empty(slots, dtype=torch.int32, device=device)
     groups = torch.empty(slots, dtype=torch.int64, device=device)
     group_live = torch.empty(slots, dtype=torch.bool, device=device)
-    owner = torch.empty(tokens, dtype=torch.int32, device=device)
-    logical = torch.empty(tokens, dtype=torch.int64, device=device)
-    upper = torch.empty(tokens, dtype=torch.int32, device=device)
-    score_lengths = torch.empty((tokens, 1), dtype=torch.int32, device=device)
-    token_table = torch.empty(
-        (tokens, pool_table.shape[1]), dtype=pool_table.dtype, device=device
-    )
-    token_live = torch.empty(tokens, dtype=torch.bool, device=device)
     if batch:
         _group_prefix[(1,)](
             starts, lengths, prefix, batch, ratio, triton.next_power_of_2(batch)
@@ -271,6 +273,26 @@ def prepare_groups(
             tail.stride(1),
             table.stride(0),
         )
+    group_positions = coordinates if positions.ndim == 2 else coordinates[0]
+    return (
+        raw,
+        group_positions,
+        requests,
+        groups,
+        group_live,
+    )
+
+
+def prepare_query_metadata(pool_table, starts, lengths, tokens, ratio):
+    batch, device = lengths.numel(), lengths.device
+    owner = torch.empty(tokens, dtype=torch.int32, device=device)
+    logical = torch.empty(tokens, dtype=torch.int64, device=device)
+    upper = torch.empty(tokens, dtype=torch.int32, device=device)
+    score_lengths = torch.empty((tokens, 1), dtype=torch.int32, device=device)
+    token_table = torch.empty(
+        (tokens, pool_table.shape[1]), dtype=pool_table.dtype, device=device
+    )
+    token_live = torch.empty(tokens, dtype=torch.bool, device=device)
     if tokens:
         assert pool_table.stride(1) == 1
         _query_metadata[(triton.cdiv(tokens, 64),)](
@@ -292,13 +314,7 @@ def prepare_groups(
             64,
             64,
         )
-    group_positions = coordinates if positions.ndim == 2 else coordinates[0]
     return (
-        raw,
-        group_positions,
-        requests,
-        groups,
-        group_live,
         owner,
         logical,
         upper,

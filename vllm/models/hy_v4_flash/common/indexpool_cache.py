@@ -2,19 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Engine-owned pool pages and speculative tail rings for Flash IndexPool."""
 
+from copy import copy
 from dataclasses import dataclass, replace
 from math import lcm
+from typing import ClassVar
 
 import torch
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
     KpoolTailBackend,
 )
+from vllm.v1.attention.ops.pcp import PCPTokenMapping
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -35,14 +39,42 @@ class IndexPoolMetadata:
     block_table: torch.Tensor
     num_actual_tokens: int
     max_seq_len: int
+    write_metadata: "IndexPoolMetadata | None" = None
+    pcp: PCPTokenMapping | None = None
 
 
 class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
     _cudagraph_support = AttentionCGSupport.ALWAYS
+    uses_pcp_global_write_builder: ClassVar[bool] = True
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+    def __init__(
+        self,
+        kv_cache_spec,
+        layer_names,
+        vllm_config,
+        device,
+        *,
+        global_max_num_seqs=None,
+        create_write_builder=True,
+    ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.max_model_len = vllm_config.model_config.max_model_len
+        self.pcp_write_metadata_builder = None
+        if (
+            create_write_builder
+            and vllm_config.parallel_config.prefill_context_parallel_size > 1
+        ):
+            write_config = copy(vllm_config)
+            write_config.scheduler_config = copy(vllm_config.scheduler_config)
+            if global_max_num_seqs is not None:
+                write_config.scheduler_config.max_num_seqs = global_max_num_seqs
+            self.pcp_write_metadata_builder = IndexPoolMetadataBuilder(
+                kv_cache_spec,
+                layer_names,
+                write_config,
+                device,
+                create_write_builder=False,
+            )
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         cm = common_attn_metadata
@@ -84,7 +116,7 @@ class IndexPoolBackend(DeepseekV32IndexerBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return current_platform.is_cuda()
 
 
 class IndexPoolTailBackend(KpoolTailBackend):
@@ -98,7 +130,7 @@ class IndexPoolTailBackend(KpoolTailBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return current_platform.is_cuda()
 
 
 def tail_ring_size(ratio: int, speculative_tokens: int) -> int:

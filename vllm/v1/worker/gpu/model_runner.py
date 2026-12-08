@@ -783,6 +783,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
+            self.pcp_manager.init_cache_write(self.attn_groups)
         self.ubatch_runner = maybe_build_ubatch_runner(
             self.vllm_config,
             self.device,
@@ -1560,6 +1561,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get query_start_loc.
         # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
         num_reqs_padded = batch_desc.num_reqs or num_reqs
+        if self.pcp_manager is not None:
+            # The descriptor pads local rows; keep the global batch intact.
+            num_reqs_padded = num_reqs
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
@@ -1912,7 +1916,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
-                num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
+                num_reqs, num_toks = self.pcp_manager.get_batch_shape_for_dispatch(
                     batch_req_state.num_scheduled_tokens,
                     batch_req_state.is_prefilling_np,
                 )
@@ -2087,7 +2091,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
-            attn_metadata = self.model_state.prepare_attn(
+            prepare_attn_metadata = self.model_state.prepare_attn
+            if self.pcp_manager is not None:
+                prepare_attn_metadata = functools.partial(
+                    self.pcp_manager.build_attn_metadata, self.model_state
+                )
+            attn_metadata = prepare_attn_metadata(
                 input_batch,
                 batch_desc.cg_mode,
                 block_tables,

@@ -40,7 +40,7 @@ class FlashSparseBackend(HYV4FlashMLASparseBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
     @classmethod
     def supports_dcp(cls):

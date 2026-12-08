@@ -637,6 +637,12 @@ steps:
   - vllm/models/hy_v4/common/mrope.py
   - vllm/models/hy_v4/common/sequence_parallel.py
   - vllm/models/hy_v4/weight_utils.py
+  - vllm/models/hy_v4_flash/
+  - vllm/v1/worker/gpu/pcp_manager.py
+  - vllm/v1/worker/gpu/cudagraph_utils.py
+  - vllm/v1/worker/gpu/model_runner.py
+  - vllm/v1/worker/utils.py
+  - vllm/v1/attention/ops/pcp.py
   - vllm/models/common/ops/sequence_parallel.py
   - vllm/model_executor/layers/attention/
   - vllm/model_executor/models/deepseek_v2.py
@@ -649,6 +655,7 @@ steps:
   - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
   - tests/models/hy_v4/test_shardq_sinks.py
   - tests/models/hy_v4/test_sequence_parallel.py
+  - tests/models/test_pp_equivalence.py
   commands:
   - >-
     pytest -v -s
