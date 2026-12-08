@@ -42,7 +42,7 @@ from typing import Any
 import torch
 
 H = 6144
-KO = 2048  # o_proj input per rank at TP4 (16 heads x 128)
+KO = 2048  # o_proj input per rank at TP4 (16 heads x 128); `WideOProj(ko=)` per TP
 MAX_ROWS = 64
 
 
@@ -59,16 +59,21 @@ class WideError(RuntimeError):
 class WideOProj:
     """The o_proj MXFP8 GEMV at 9..64 rows on one layer's weight (no router
     CTAs, no push): bf16 partial [rows, 6144] from the kernel sparse decode's
-    MXFP8 output."""
+    MXFP8 output. `ko`: the o_proj input width per rank (`RankGeometry.ko`;
+    the GEMV has configs for TP4's 2048 only)."""
 
     def __init__(
-        self, o_weight: torch.Tensor, o_weight_scale: torch.Tensor, out: torch.Tensor
+        self,
+        o_weight: torch.Tensor,
+        o_weight_scale: torch.Tensor,
+        out: torch.Tensor,
+        ko: int = KO,
     ):
         from .o_proj import host as gemv
 
         self.gemv = gemv
-        if o_weight.shape != (H, KO) or o_weight.dtype != torch.float8_e4m3fn:
-            raise WideError(f"o_proj weight must be e4m3 [{H}, {KO}]")
+        if o_weight.shape != (H, ko) or o_weight.dtype != torch.float8_e4m3fn:
+            raise WideError(f"o_proj weight must be e4m3 [{H}, {ko}]")
         self.w = o_weight.contiguous()
         self.ws = o_weight_scale.contiguous().view(torch.uint8).reshape(-1)
         self.out = out  # bf16 [64, 6144], shared by the layers (stream order)

@@ -27,10 +27,119 @@ index_score        upstream kernel, (batch, 256) CTAs, no waits        no
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 # Every grid below is sized from ``multiProcessorCount`` of the live device (it differs
 # between parts of one arch and shrinks under MIG or green contexts); nothing here
 # assumes a particular SM count.
+
+
+# --------------------------------------------------------------------------------------
+# per-rank layer geometry (by TP size)
+# --------------------------------------------------------------------------------------
+# Query heads per KV head the attention kernels are built for: TP4 16, TP8 8 (64 query
+# and 4 KV heads; at TP8 each KV and index head is replicated on two ranks).
+HEADS_PER_KV = (16, 8)
+# Exchange buckets of the kernel front (rows of its bucket-8 and bucket-16 builds).
+FRONT_BUCKETS = (8, 16)
+
+
+@dataclass(frozen=True)
+class RankGeometry:
+    """The per-rank shapes of a covered sparse MoE layer, read from its
+    modules (`from_modules`): every TP-dependent size the kernel stages use.
+
+    ==================  ====  ====  ==========================================
+    field               TP4   TP8
+    ==================  ====  ====  ==========================================
+    num_heads           16    8     query heads (64 / TP)
+    num_kv_heads        1     1     KV heads (TP8: each on two ranks)
+    num_idx_heads       1     1     index query heads (= KV heads)
+    moe_inter           768   384   routed and shared expert intermediate
+    heads_per_kv        16    8     query heads per KV head
+    qkv_heads           20    12    fused QKV rows / 128 = the front's head
+                                    clusters (q + k + v + index q + index k)
+    ko                  2048  1024  o_proj input width
+    hk                  1536  768   residual columns of the folded router
+    front_max_rows      16    8     the kernel front's largest bucket (one
+                                    boundary row per head cluster)
+    ==================  ====  ====  ==========================================
+    """
+
+    tp: int
+    num_heads: int
+    num_kv_heads: int
+    num_idx_heads: int
+    moe_inter: int
+    hidden: int = 6144
+    head_dim: int = 128
+
+    @property
+    def heads_per_kv(self) -> int:
+        return self.num_heads // self.num_kv_heads
+
+    @property
+    def qkv_heads(self) -> int:
+        return self.num_heads + 2 * self.num_kv_heads + self.num_idx_heads + 1
+
+    @property
+    def ko(self) -> int:
+        return self.num_heads * self.head_dim
+
+    @property
+    def hk(self) -> int:
+        return self.hidden // self.tp
+
+    @property
+    def front_max_rows(self) -> int:
+        """The largest front bucket with one head cluster per boundary row
+        (0: none)."""
+        return max((b for b in FRONT_BUCKETS if b <= self.qkv_heads), default=0)
+
+    def covered(self) -> bool:
+        """Whether the kernels are written for this geometry."""
+        return (
+            self.hidden == 6144
+            and self.head_dim == 128
+            and self.num_heads == self.heads_per_kv * self.num_kv_heads
+            and self.heads_per_kv in HEADS_PER_KV
+            and self.num_idx_heads == self.num_kv_heads
+        )
+
+    @classmethod
+    def from_modules(cls, attn, moe, tp: int) -> RankGeometry | None:
+        """The geometry of one layer from its attention and MoE modules (None
+        when a module lacks a size the kernels read)."""
+        if attn.idx_head_dim != attn.head_dim:
+            return None
+        shared = getattr(moe, "shared_experts", None)
+        down = getattr(shared, "down_proj", None)
+        inter = getattr(down, "input_size_per_partition", None)
+        if inter is None:
+            return None
+        return cls(
+            tp=int(tp),
+            num_heads=int(attn.num_heads),
+            num_kv_heads=int(attn.num_kv_heads),
+            num_idx_heads=int(attn.num_idx_heads),
+            moe_inter=int(inter),
+            hidden=int(attn.hidden_size),
+            head_dim=int(attn.head_dim),
+        )
+
+    @classmethod
+    def for_tp(cls, tp: int) -> RankGeometry:
+        """MiniMax-M3.1-Flash at TP `tp` (64 query, 4 KV / index heads, expert
+        intermediate 3072): for tests and docs."""
+        kv = max(1, 4 // tp)
+        return cls(
+            tp=tp,
+            num_heads=64 // tp,
+            num_kv_heads=kv,
+            num_idx_heads=kv,
+            moe_inter=3072 // tp,
+        )
+
 
 # --------------------------------------------------------------------------- moe:
 # shared-expert CTAs beside the routed CTAs (grid = one CTA per SM)
@@ -186,8 +295,11 @@ def sparse_cluster_size(
 
 
 __all__ = [
+    "FRONT_BUCKETS",
+    "HEADS_PER_KV",
     "MOE_N_SHARED_OVERRIDES",
     "MOE_VALID_N_SHARED",
+    "RankGeometry",
     "expected_distinct_experts",
     "moe_fc2_blocks_per_cta",
     "moe_n_shared",

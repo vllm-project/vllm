@@ -248,6 +248,7 @@ class KernelContext:
 
         from ..model import MiniMaxM3DecoderLayer, MiniMaxM3SparseAttention
         from .kernels import _arch
+        from .kernels.geometry import RankGeometry
 
         self.backbone = backbone
         self.config = config
@@ -279,10 +280,12 @@ class KernelContext:
         self._page_rows: dict[int, torch.Tensor] = {}
         self.lens: torch.Tensor | None = None
 
-        # Coverage: sparse-attention MoE layers of the geometry the kernels were written
-        # for (TP4: 16 query heads per KV head, one KV / index head, 128-dim heads,
-        # hidden 6144).
+        # Coverage: sparse-attention MoE layers of a geometry the kernels were written
+        # for (one KV / index head per rank with 16 query heads per KV head at TP4 and 8
+        # at TP8, 128-dim heads, hidden 6144), the same on every covered layer
+        # (`RankGeometry`). Which stages run at this TP size is the registry's `tps`.
         self.layers: dict[int, LayerKernels] = {}
+        self.geom: RankGeometry | None = None
         layer_ids = list(range(backbone.start_layer, backbone.end_layer))
         covered: list[int] = []
         for layer_id in layer_ids:
@@ -295,20 +298,19 @@ class KernelContext:
                 and not layer.block_sparse_moe.use_mega_moe
             ):
                 continue
-            geometry = (
-                attn.hidden_size == HIDDEN
-                and attn.head_dim == HEAD_DIM
-                and attn.idx_head_dim == HEAD_DIM
-                and attn.num_heads == 16 * attn.num_kv_heads
-                and attn.num_idx_heads == attn.num_kv_heads
-            )
-            if not geometry:
+            geom = RankGeometry.from_modules(attn, layer.block_sparse_moe, self.tp)
+            if (
+                geom is None
+                or not geom.covered()
+                or (self.geom is not None and geom != self.geom)
+            ):
                 logger.warning_once(
                     "MiniMax-M3.1 specialized decode: layer %d has a geometry the "
                     "kernels do not cover; it runs the stock stages.",
                     layer_id,
                 )
                 continue
+            self.geom = geom
             covered.append(layer_id)
         covered_set = set(covered)
         for layer_id in covered:
@@ -337,6 +339,14 @@ class KernelContext:
     def local_index(self, lk: LayerKernels) -> int:
         return lk.layer_id - self.backbone.start_layer
 
+    @property
+    def front_max_rows(self) -> int:
+        """The kernel front's rows: its registry rows, at most one boundary row
+        per head cluster (TP4 16, TP8 8: its 12 clusters hold bucket 8 only)."""
+        if self.geom is None:
+            return 0
+        return min(FRONT_MAX_ROWS, self.geom.front_max_rows)
+
     # -- envelope -------------------------------------------------------------
     def _envelope(self, stage: str, rows: int) -> bool:
         """Registry envelope (arch, TP, rows) of `stage` at `rows`."""
@@ -345,6 +355,8 @@ class KernelContext:
         if self.arch is None or not self.layers:
             return False
         if stage in PAIR_STAGES and rows not in PAIR_ROWS:
+            return False
+        if stage == "front" and rows > self.front_max_rows:
             return False
         slot, variant = slot_of(stage)
         return kernels.select(slot, self.arch, self.tp, rows, variant) is not None
@@ -368,6 +380,11 @@ class KernelContext:
             for s in KERNEL_STAGES
             if s in self.enabled and any(self._envelope(s, r) for r in self.step_rows)
         ]
+        # A stage whose partner is not wanted never runs (the o_proj / post pair, the
+        # MoE behind it; e.g. the post's registry entry alone at a TP size): drop it
+        # before any peer memory is allocated for it.
+        present = dict.fromkeys(want, True)
+        want = [s for s in want if self._dependencies_ok(s, present)]
         # Every rank must build (and agree on, ``_agree``) the same stages: a rank-local
         # input that differs would size the collectives below differently and hang. Keep
         # the stages every rank wants.
@@ -456,13 +473,20 @@ class KernelContext:
                 for s in PAIR_STAGES
                 if rows not in PAIR_ROWS and rows <= PAIR_MAX_ROWS
             )
-            # Above the pair's rows the o_proj runs its wide variant, if enabled; the
-            # post and the MoE run stock.
+            # Above the pair's rows the o_proj runs its wide variant, if enabled at this
+            # TP size; the post and the MoE run stock.
             if rows > PAIR_MAX_ROWS:
                 stock.update(("allreduce_norm", "moe"))
-                if "o_proj_wide" not in self.enabled:
+                if not (
+                    "o_proj_wide" in self.enabled
+                    and self._envelope("o_proj_wide", rows)
+                ):
                     stock.add("o_proj")
-            if rows > FRONT_MAX_ROWS and "front_wide" not in self.enabled:
+            # Above the kernel front's rows (TP4 16, TP8 8) the front runs its wide
+            # variant, if enabled at this TP size and rows.
+            if rows > self.front_max_rows and not (
+                "front_wide" in self.enabled and self._envelope("front_wide", rows)
+            ):
                 stock.add("front")
             names = tuple(s for s in KERNEL_STAGES if s in stock and s in self.enabled)
             if names:
@@ -588,6 +612,22 @@ class KernelContext:
     def max_rows_of(self, stage: str) -> int:
         """The largest step rows `stage` is built for."""
         return max(self.rows_ok.get(stage, ()), default=1)
+
+    def o_proj_k(self) -> int:
+        """The o_proj input width per rank (TP4 2048, TP8 1024)."""
+        assert self.geom is not None
+        return self.geom.ko
+
+    def _sf_index(self, ko: int) -> torch.Tensor:
+        """The 128x4-swizzled index of the [rows, ko / 32] MXFP8 scales of the
+        o_proj input (`quantize_attn_out`)."""
+        from .kernels.o_proj import weights as hw
+
+        assert self.row_ids is not None
+        dev = self.row_ids.device
+        n = torch.arange(128, device=dev).unsqueeze(1)
+        kb = torch.arange(ko // 32, device=dev).unsqueeze(0)
+        return hw.sf128x4_index(n, kb, ko // 32)
 
     def _load_extension(self, stage: str) -> None:
         from .kernels import _dtypes
@@ -749,6 +789,8 @@ class KernelContext:
             attn = lk.attn
             lk.sparse = ClusterSparseDecodeStage(
                 num_kv_heads=attn.num_kv_heads,
+                # TP4 16, TP8 8 (its 16-row MMA tile padded with zero heads)
+                heads_per_kv=attn.num_heads // attn.num_kv_heads,
                 sm_scale=attn.impl.scale,
                 q_scale=float(getattr(attn, "_q_scale_float", 1.0)),
                 k_scale=float(getattr(attn, "_k_scale_float", 1.0)),
@@ -780,17 +822,16 @@ class KernelContext:
 
         # One fold per layer: the 128x4 index of the MXFP8 o_proj input scales (for a
         # stock attention output, quantized here).
-        n = torch.arange(128, device=self.row_ids.device).unsqueeze(1)  # type: ignore[union-attr]
-        kb = torch.arange(hw.KO // 32, device=self.row_ids.device).unsqueeze(0)  # type: ignore[union-attr]
-        self.sf_index = hw.sf128x4_index(n, kb, hw.KO // 32)
+        ko = self.o_proj_k()
+        self.sf_index = self._sf_index(ko)
         for lk in self.layers.values():
             attn, moe = lk.attn, lk.block_sparse_moe
             o_w, o_s = mxfp8_linear_nk(
-                attn.o_proj, f"layer {lk.layer_id}: o_proj", shape=(hw.H, hw.KO)
+                attn.o_proj, f"layer {lk.layer_id}: o_proj", shape=(hw.H, ko)
             )
             post_norm = _bf16(lk.layer.post_attention_layernorm.weight)
             router = moe.gate.weight.detach()
-            sf = hw.unswizzle_128x4(o_s.reshape(-1), hw.H, hw.KO // 32)
+            sf = hw.unswizzle_128x4(o_s.reshape(-1), hw.H, ko // 32)
             blob_a, blob_r, _, _ = hw.blobs(
                 router, post_norm, o_w, sf, self.rank, self.tp
             )
@@ -895,28 +936,27 @@ class KernelContext:
 
         rows = self.rows_ok["o_proj_wide"]
         dev = self.row_ids.device  # type: ignore[union-attr]
+        ko = self.o_proj_k()
         if self.sf_index is None:
             # The 128x4 index of the MXFP8 input scales (``quantize_attn_out`` of a
             # stock attention output).
-            n = torch.arange(128, device=dev).unsqueeze(1)
-            kb = torch.arange(hw.KO // 32, device=dev).unsqueeze(0)
-            self.sf_index = hw.sf128x4_index(n, kb, hw.KO // 32)
+            self.sf_index = self._sf_index(ko)
         self.wide_y = torch.zeros(
             wide.MAX_ROWS, HIDDEN, dtype=torch.bfloat16, device=dev
         )
         for i, lk in enumerate(self.layers.values()):
             o_w, o_s = mxfp8_linear_nk(
-                lk.attn.o_proj, f"layer {lk.layer_id}: o_proj", shape=(hw.H, hw.KO)
+                lk.attn.o_proj, f"layer {lk.layer_id}: o_proj", shape=(hw.H, ko)
             )
-            lk.wide_o_proj = wide.WideOProj(o_w, o_s, self.wide_y)
+            lk.wide_o_proj = wide.WideOProj(o_w, o_s, self.wide_y, ko=ko)
             if i == 0:
                 # One compile per MMA width (the key does not depend on the weight),
                 # then one eager launch each (module load).
                 lk.wide_o_proj.build(rows)
                 for r in rows:
-                    xq = torch.zeros(r, hw.KO, dtype=torch.float8_e4m3fn, device=dev)
+                    xq = torch.zeros(r, ko, dtype=torch.float8_e4m3fn, device=dev)
                     xsf = torch.full(
-                        (128 * (hw.KO // 32),), 127, dtype=torch.uint8, device=dev
+                        (128 * (ko // 32),), 127, dtype=torch.uint8, device=dev
                     )
                     lk.wide_o_proj(xq, xsf)
         torch.accelerator.synchronize()

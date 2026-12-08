@@ -31,9 +31,11 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
-# Tensor parallel sizes the executor runs at. TP8 and TP16 change the per-rank head
-# counts (and the MoE intermediate size) every stage is written for.
-SUPPORTED_TP_SIZES = (4,)
+# Tensor parallel sizes the executor runs at. TP8 halves the per-rank query heads, the
+# o_proj input and the MoE intermediate (`kernels.geometry.RankGeometry`); a kernel
+# stage runs at TP8 once its registry entry lists 8, stock otherwise. TP16 is not
+# covered.
+SUPPORTED_TP_SIZES = (4, 8)
 # Most DSpark draft tokens per request: a verify step has K + 1 rows a request.
 MAX_SPECULATIVE_TOKENS = 7
 # Most requests of an executor step.

@@ -25,8 +25,9 @@ misses, and every TP rank raises with that list:
   dependency), compiled just in time for the live device during warm-up,
   before memory profiling and CUDA graph capture. No nvcc is needed.
 - Runner: Model Runner V2, async scheduling.
-- Parallelism: TP 4 (`SUPPORTED_TP_SIZES`) over the whole world; no pipeline,
-  data (DP attention), expert or context parallelism, no micro-batching.
+- Parallelism: TP 4 or 8 (`SUPPORTED_TP_SIZES`) over the whole world; no
+  pipeline, data (DP attention), expert or context parallelism, no
+  micro-batching. TP8 spans two 4-GPU trays of one NVLink domain; see "TP8".
 - Speculative decoding: none, or DSpark with at most 7 draft tokens and
   without adaptive verification.
 - Precision: fp8 (E4M3) KV cache (`--kv-cache-dtype fp8`) and fp8 (E4M3)
@@ -250,6 +251,41 @@ vllm serve MiniMaxAI/MiniMax-M3.1-Flash -tp 4 --block-size 128 \
 The log shows `MiniMax-M3.1 specialized decode on, for FULL-graph decode
 steps of up to 64 rows`.
 
+## TP8
+
+Per rank at TP8 (`kernels.geometry.RankGeometry`, read from the modules): 8
+query heads per KV head (each KV and index head on two ranks), o_proj input
+width 1024, 768 residual columns in the folded router, MoE intermediate 384.
+The attention per rank does not shrink (one KV head, one index head); the
+weights halve.
+
+A kernel stage runs at TP8 once its registry entry (`kernels/__init__.py`,
+`tps`) lists 8; until then it runs stock, which is correct at any TP size. The
+wide variants stay TP4-only. The kernel front holds 8 rows at TP8 (one boundary
+row per head cluster: 12 clusters, so bucket 8 only).
+
+The peer transport spans the trays over torch symmetric memory (fabric
+handles: the container needs the IMEX channel). The peer logits
+(`peer_logits.py`) agree over the TP group at warm-up and keep the NCCL gather
+on every rank if their setup fails anywhere.
+
+| stage | TP8 |
+| --- | --- |
+| front | stock |
+| index_score, page_topk, sparse_decode | stock |
+| o_proj + allreduce_norm (pair) | stock |
+| moe | stock |
+| wide front / o_proj | stock (TP4 only) |
+
+Serving at TP8 on two trays (one `vllm serve` per tray):
+
+```bash
+# both trays: the same arguments as at TP4, with
+#   -tp 8 --nnodes 2 --master-addr <tray 0 address> --master-port <port>
+#   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+# tray 0: --node-rank 0; tray 1: --node-rank 1 --headless
+```
+
 ## Not yet
 
 - Attention-metadata CUDA graphs (DeepSeek-V4.1's `metadata_graphs`): the
@@ -257,4 +293,4 @@ steps of up to 64 rows`.
   sparse decode's plan cache must be audited for host reads first.
 - A low-batch target LM head / fused rejection sampler.
 - The fused post + MoE engine above 8 rows (the c = 2..8 steps at K = 7).
-- TP 8/16 (`unsupported()` accepts TP 4 only).
+- TP 16 (`unsupported()` accepts TP 4 and 8).

@@ -61,6 +61,12 @@ dense_mlp             -     stock at every row count
 
 A stage's implementations are tried in order; the "wide" ones (`variant`)
 serve only the rows above the fused pair's (`min_rows`).
+
+TP sizes (`tps`): every stage was written for TP4. At TP8 (two trays; per rank
+8 query heads per KV head, o_proj K 1024, MoE intermediate 384) a stage runs its
+kernel once its TP8 port is validated, stock until then; the kernel front then
+holds 8 rows (its 12 head clusters cannot hold bucket 16), and the wide variants
+stay TP4-only.
 """
 
 from __future__ import annotations
@@ -182,7 +188,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
     "o_proj": (
         KernelImpl(
             "o_proj",
-            "mxfp8-gemv-router-tp4",
+            "mxfp8-gemv-router",
             "o_proj:OProjRouterStage",
             BLACKWELL,
             (4,),
@@ -207,7 +213,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
     "allreduce_norm": (
         KernelImpl(
             "allreduce_norm",
-            "route-warp-tp4-fc1-per-token",
+            "route-warp-fc1-per-token",
             "allreduce_norm:PostRouteStage",
             BLACKWELL,
             (4, 8),

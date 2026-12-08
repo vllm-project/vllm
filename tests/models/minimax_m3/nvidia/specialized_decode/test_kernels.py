@@ -1207,3 +1207,66 @@ def test_post_attention_chain_tp4_matches_stock():
     _require("moe", 1)
     _require("front", 1)
     _run_tp4(_pair_worker, (1, 2, 4, 8))
+
+
+# ------------------------------------------------------------ peer logits
+SLOW_RANK_S = 3.0
+
+
+def _peer_logits_slow_rank_worker(rank: int, port: int) -> None:
+    from vllm.distributed import get_tp_group
+    from vllm.models.minimax_m3.nvidia.specialized_decode import peer_logits as PL
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _comm
+
+    _tp4_env(rank, port)
+    alloc = _comm.PeerTransport.alloc
+
+    def late_alloc(self, name: str, nbytes: int, align: int = 256):
+        if name.endswith("_flags"):
+            time.sleep(SLOW_RANK_S)
+        return alloc(self, name, nbytes, align)
+
+    with pytest.MonkeyPatch.context() as mp:
+        if rank == 1:
+            # Rank 1 zeroes its new flag buffers seconds after the other ranks.
+            mp.setattr(_comm.PeerTransport, "alloc", late_alloc)
+        vocab, hidden = WORLD * 3127, 1024
+        w = torch.randn(
+            vocab // WORLD, hidden, generator=_gen(1234 + rank), device=DEVICE
+        )
+        head = SimpleNamespace(
+            weight=(w * 0.02).to(torch.bfloat16),
+            tp_size=WORLD,
+            num_embeddings_padded=vocab,
+        )
+        proc = SimpleNamespace(
+            org_vocab_size=vocab,
+            head_dtype=None,
+            logits_as_input=False,
+            scale=1.0,
+            soft_cap=None,
+        )
+        assert PL.peer_logits_unsupported(head, proc) == ""
+        peer = PL.PeerPushedLogits(head, proc, max_rows=8, name="slow_rank_logits")
+        assert peer.warm_up()
+        # Every rank leaves the warm-up before any rank pushes again: a later
+        # barrier would rewrite an erased flag and release a stuck rank.
+        get_tp_group().barrier()
+        h = torch.randn(8, hidden, generator=_gen(99), device=DEVICE)
+        h = h.to(torch.bfloat16)
+        got = peer(h)
+        assert got is not None
+        want = torch.cat(_gather(torch.mm(h, head.weight.t())), dim=1)
+        assert torch.equal(got, want)
+        torch.accelerator.synchronize()
+        get_tp_group().barrier()
+
+
+def test_peer_logits_slow_rank_tp4():
+    """The peer logits' start-up on four GPUs with one rank zeroing its flag
+    buffer seconds after the others: the warm-up agrees over the TP group
+    before any rank's first cross-rank barrier, so a late zeroing cannot
+    erase a peer's barrier flag (which left that rank waiting in the
+    warm-up for good, and the TP-group barrier after it timing out), and
+    the pushed logits are the all-gather of the shards, bit for bit."""
+    _run_tp4(_peer_logits_slow_rank_worker, timeout=600.0)
