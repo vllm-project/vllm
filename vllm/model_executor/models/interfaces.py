@@ -1695,6 +1695,8 @@ class EagleModelMixin:
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()
+    # Dtype of the aux hidden-state taps; None means the model dtype.
+    aux_hidden_state_dtype: ClassVar[torch.dtype | None] = None
     supports_aux_hidden_states_over_pp: ClassVar[bool] = False
     AUX_HIDDEN_STATE_KEY: ClassVar[str] = "aux_hidden_states_"
     _aux_slot_base_cached: int = 0

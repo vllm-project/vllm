@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-04
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -34,13 +34,16 @@ meta:
 
 model:
   model_id: "Qwen/Qwen4-35B-A3B"
+  min_vllm_version: "0.36.0"
+  nightly_required: true
   docker_image:
     nvidia: "vllm/vllm-openai:qwen4"
     amd: "vllm/vllm-openai-rocm:qwen4"
   install:
     docker:
       note: "Use the dedicated Qwen4 image"
-    pip: false
+    pip:
+      note: "vLLM 0.36.0 isn't released yet, so use a nightly wheel."
   default_frontend: rust
   architecture: moe
   parameter_count: "35B"
@@ -50,6 +53,12 @@ model:
     - "--trust-remote-code"
     - "--enable-prefix-caching"
   base_env: {}
+
+dependencies:
+  - note: "For Hopper and Blackwell: preload FlashInfer's prebuilt kernels to shorten the first start, which compiles them otherwise"
+    command: "flashinfer download-kernels"
+    brand: NVIDIA
+    optional: true
 
 features:
   tool_calling:
@@ -99,6 +108,14 @@ variants:
         extra_args:
           - "--quantization-config"
           - '{"moe":"mxfp4"}'
+        install:
+          pip: false
+      dgx_spark_gb10:
+        # The qwen4 image predates NVFP4 QSA support on SM121.
+        docker_image: "vllm/vllm-openai:nightly"
+        install:
+          docker:
+            note: "Nightly image with NVFP4 K/V cache support on GB10"
       m890:
         extra_env:
           VLLM_ENGINE_READY_TIMEOUT_S: "3600"
@@ -120,6 +137,14 @@ variants:
           - "mxfp4"
           - "--quantization-config"
           - '{"linear":{"activation":null,"weight":null}}'
+        install:
+          pip: false
+      dgx_spark_gb10:
+        # The qwen4 image predates NVFP4 QSA support on SM121.
+        docker_image: "vllm/vllm-openai:nightly"
+        install:
+          docker:
+            note: "Nightly image with NVFP4 K/V cache support on GB10"
       ppu:
         extra_env:
           VLLM_ENGINE_READY_TIMEOUT_S: "3600"
@@ -145,9 +170,6 @@ strategy_overrides:
           - "--enable-expert-parallel"
       dgx_spark_gb10:
         extra_args:
-          # NVFP4 K/V cache is not supported on SM121.
-          - "--kv-cache-dtype"
-          - "fp8"
           # Unified memory; leave room for the host.
           - "--gpu-memory-utilization"
           - "0.75"
@@ -188,6 +210,20 @@ troubleshooting:
       `VLLM_ENGINE_READY_TIMEOUT_S=1800`, or flush the page cache first as
       NVIDIA's [DGX Spark known issues](https://docs.nvidia.com/dgx/dgx-spark/known-issues.html)
       page describes.
+  - title: "engine input registration timed out after 600s on the first pip start"
+    when: { hardware: [b200, b300, gb200, gb300] }
+    body: |
+      The first start JIT-compiles FlashInfer kernels and can exceed the 600 s
+      ready timeout: on a GB200 it did, and a retry with
+      `VLLM_ENGINE_READY_TIMEOUT_S=3600` was ready in 460 s. Set it for the
+      first start, optionally after `flashinfer download-kernels`; later starts
+      reuse the compiled kernels.
+  - title: "the provided PTX was compiled with an unsupported toolchain"
+    when: { hardware: [dgx_spark_gb10] }
+    body: |
+      The vision encoder's FlashAttention kernel has no GB10 build, so the
+      driver JIT-compiles its CUDA 13.2 PTX, which needs an R595+ driver.
+      Upgrade the driver, or enable **Text only** (`--language-model-only`).
 
 guide: |
   ## Overview
@@ -222,9 +258,9 @@ guide: |
     GPU-resident weights take 39.7 GB (FP8) or 72.7 GB (BF16).
   - **Host memory:** 20.5 GB (FP8) or 41 GB (BF16) for the N-gram table, which
     is offloaded to host RAM by default, plus runtime headroom.
-  - **vLLM:** the `vllm/vllm-openai:qwen4` Docker image on NVIDIA,
-    `vllm/vllm-openai-rocm:qwen4` on AMD MI350X and MI355X, and the Zhenwu PPU image on
-    M890 and 810E.
+  - **vLLM:** the `vllm/vllm-openai:qwen4` Docker image or a nightly wheel
+    on NVIDIA, `vllm/vllm-openai-rocm:qwen4` on AMD MI350X and MI355X, and
+    the Zhenwu PPU image on M890 and 810E.
 
   ## Serving notes
 
@@ -236,8 +272,10 @@ guide: |
     to skip the vision encoder for text-only workloads.
   - **Startup speed:** on NVIDIA, `--disable-flashinfer-autotune` speeds up
     startup; remove it for the best prefill speed.
-  - **DGX Spark (GB10):** NVFP4 K/V cache is not supported on SM121; the
-    command uses FP8 instead. GPU and CPU share memory, so
+  - **DGX Spark (GB10):** the NVFP4 K/V cache needs a nightly build, so the
+    Docker command uses the nightly image; the `qwen4` image predates
+    NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. The vision
+    encoder needs an R595+ driver (CUDA 13.2). GPU and CPU share memory, so
     `--gpu-memory-utilization 0.75` leaves room for the host.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
