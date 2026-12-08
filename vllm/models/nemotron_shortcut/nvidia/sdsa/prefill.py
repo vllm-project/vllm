@@ -86,6 +86,9 @@ class SdsaConfig:
     prefill_fused: bool | tuple[int, int] | Literal["auto"] = "auto"
     """Which prefill requests take the fused selector: all, none, or those with
     context in [lo, hi). "auto" fuses all."""
+    mtp_include_draft_tokens: bool = True
+    """Include causal draft keys during MTP index sharing, filling unused slots
+    before evicting the oldest selected key. Requires index sharing."""
 
     # FA4's tile holds 128 query rows; trtllm-gen's token-sparse tile 64 heads.
     # Packed NVFP4 K/V is converted to FP8 per selected token, so only the token
@@ -171,6 +174,11 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
         decode_fused=getattr(text_config, "sdsa_decode_fused", "auto"),
         prefill_core=getattr(text_config, "sdsa_prefill_core", "auto"),
         prefill_fused=getattr(text_config, "sdsa_prefill_fused", "auto"),
+        mtp_include_draft_tokens=getattr(
+            text_config,
+            "sdsa_mtp_include_draft_tokens",
+            SdsaConfig.mtp_include_draft_tokens,
+        ),
     )
     logger.info_once(
         "SDSA: %s; k cache + indexer dot product dtype from %s",
@@ -424,9 +432,10 @@ def _arena_layout(
     config: SdsaConfig,
     dense: bool,
 ) -> _Layout:
-    """Return the layout of a step's arena: every request's sampled keys and
-    their scales (as 8-byte words), then a panel's scratch, every buffer
-    `panel_rows` rows, and, if `dense`, dense prefill's scores."""
+    """Return the layout of a step's arena: `num_requests` requests' sampled
+    keys and their scales (as 8-byte words; one panel's requests at a time, see
+    SdsaTiles.gather_sample), then a panel's scratch, every buffer `panel_rows`
+    rows, and, if `dense`, dense prefill's scores."""
     samples = num_requests * sample_capacity
     rank, capacity = RANK_AND_CAPACITY[config.top_k]
     _, key_bytes, scale_bytes = INDEXER_FORMATS[config.indexer_dtype]
@@ -482,23 +491,30 @@ class SdsaTiles:
         self.group_requests = tile_requests.repeat_interleave(128 // 8)
         self.sample_group_ends = self.sample_row_ends.view(-1, 8).amax(1)
 
-    def gather_sample(self, key_cache, key_scales, sample_keys, sample_scales):
-        """Each request's sampled keys and their scales, as 64-key sample pages
-        (`select`'s keys); NVFP4's scales share the keys' pages."""
+    def gather_sample(
+        self, key_cache, key_scales, sample_keys, sample_scales, requests: slice
+    ):
+        """The sampled keys and their scales of requests `requests` (a range of
+        the tiles' requests), as 64-key sample pages (`select`'s keys): request
+        r's go to sample slot r - requests.start of the arena's leading rows, so
+        the arena holds one panel's requests, not the step's. NVFP4's scales
+        share the keys' pages."""
         from flashinfer.sdsa import gather_key_sample
 
-        num_requests, width = len(self.sample_ends), key_cache.shape[2]
-        sample_keys = sample_keys.view(key_cache.dtype).view(num_requests, -1, width)
+        num_requests, width = requests.stop - requests.start, key_cache.shape[2]
+        samples = num_requests * self.sample_capacity
+        sample_keys = sample_keys.view(key_cache.dtype)[:samples]
+        sample_keys = sample_keys.view(num_requests, -1, width)
         if key_scales is not None:
-            sample_scales = sample_scales.view(key_scales.dtype)
+            sample_scales = sample_scales.view(key_scales.dtype)[:samples]
             sample_scales = sample_scales.view(num_requests, -1, key_scales.shape[2])
         else:
             sample_scales = None
         gather_key_sample(
             key_cache,
-            self.block_table,
+            self.block_table[requests],
             self.sample_offsets,
-            self.sample_ends,
+            self.sample_ends[requests],
             sample_keys=sample_keys,
             samples_per_run=SAMPLES,
             pages_per_run=PAGES,
@@ -522,9 +538,11 @@ class SdsaTiles:
         scratch: list[torch.Tensor],
         topk_workspace: torch.Tensor,
         config: SdsaConfig,
+        first_request: int = 0,
     ) -> torch.Tensor:
         """Select tiles begin..end - 1 (query: their rows): their rows' Top-K
-        key positions, -1 last."""
+        key positions, -1 last. `samples` holds the samples of the tiles'
+        requests from `first_request` on (gather_sample)."""
         from flashinfer.sdsa import (
             indexer_scores,
             indexer_threshold_select,
@@ -544,13 +562,16 @@ class SdsaTiles:
         ) = (buffer[: 128 * (end - begin)] for buffer in scratch[:7])
         ranges = ranges.view(2, -1)
         sample_keys, sample_scales = samples
+        sample_requests = self.group_requests[128 // 8 * begin : 128 // 8 * end]
+        if first_request:
+            sample_requests = sample_requests - first_request
         # The threshold: the least of each row's Top-RANK sampled scores.
         indexer_scores(
             query,
             sample_keys,
             self.sample_table,
             self.sample_group_ends[128 // 8 * begin : 128 // 8 * end],
-            requests=self.group_requests[128 // 8 * begin : 128 // 8 * end],
+            requests=sample_requests,
             scores=sample_scores,
             query_scales=query_scales,
             key_scales=sample_scales,
@@ -602,8 +623,10 @@ def reserve(
     allocate the arrival counts."""
     manager = current_workspace_manager()
     panel_rows = min(PANEL_ROWS, 128 * (max_tokens // 128 + max_requests))
+    # The sample arena holds one panel's requests at a time: a panel is at most
+    # PANEL_ROWS // 128 tiles of one request each (gather_sample).
     layout = _arena_layout(
-        max_requests,
+        min(max_requests, PANEL_ROWS // 128),
         _sample_capacity(max_context),
         panel_rows,
         config,
@@ -681,6 +704,25 @@ class GroupUnionMasksKernel(VllmJitKernel["GroupUnionMasksKernel.CompileKey"]):
 
 
 GROUP_UNION_MASKS_KERNEL = GroupUnionMasksKernel()
+
+
+@triton.jit
+def _store_logical_topk(
+    positions,
+    query_rows,
+    output,
+    POSITION_STRIDE: tl.constexpr,
+    OUTPUT_STRIDE: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    """Retain each query's logical keys before converting selections to unions."""
+    row = tl.program_id(0).to(tl.int64)
+    query = tl.load(query_rows + row).to(tl.int64)
+    if query < 0:
+        return
+    column = tl.arange(0, TOP_K)
+    key = tl.load(positions + row * POSITION_STRIDE + column)
+    tl.store(output + query * OUTPUT_STRIDE + column, key)
 
 
 class SdsaPrefillPlan:
@@ -777,6 +819,20 @@ class SdsaPrefillPlan:
             self.panels.append((tile, tile + 1, width))
         self.fused = any(not width for *_, width in self.panels)
         self.dense = any(width for *_, width in self.panels)
+        # A fused panel's requests, whose samples it gathers into the arena:
+        # tiles are in request order, so they are a range.
+        self.panel_requests = [
+            slice(int(tile_request[begin]), int(tile_request[end - 1]) + 1)
+            for begin, end, _ in self.panels
+        ]
+        self.max_panel_requests = max(
+            (
+                requests.stop - requests.start
+                for requests, (*_, width) in zip(self.panel_requests, self.panels)
+                if not width
+            ),
+            default=0,
+        )
         # The step's workspace views, taken by the first run.
         self.arena: list[torch.Tensor] | None = None
         # The per-token cores take groups of one token: each union is then its
@@ -807,6 +863,7 @@ class SdsaPrefillPlan:
         valid_counts: torch.Tensor,
         mask: torch.Tensor,
         topk_workspace: torch.Tensor,
+        logical_topk: torch.Tensor | None = None,
     ) -> None:
         """Select each row's Top-K keys, given the query in tiled rows (row r
         is query query_rows[r]) and the keys, both in the config's indexer
@@ -822,9 +879,10 @@ class SdsaPrefillPlan:
         `topk_workspace` is gvr_2's zeroed scratch, shared with the decode rows.
 
         Initial and cached prefill are one pipeline: cached context is just
-        more keys before the row's causal end. The step's threshold sample is
-        gathered once; panels of whole 128-row query tiles of one selector
-        then run in turn, in one panel scratch."""
+        more keys before the row's causal end. Panels of whole 128-row query
+        tiles of one selector run in turn in one panel scratch. A fused panel
+        first gathers its requests' threshold samples into the arena.
+        `logical_topk` retains each query's logical keys for MTP index sharing."""
         from flashinfer.sdsa import indexer_scores
         from flashinfer.token_sparse import group_union_masks
 
@@ -832,7 +890,7 @@ class SdsaPrefillPlan:
         num_tiles = len(tiles.tile_requests)
         if self.arena is None:  # every layer of the step reuses the views
             layout = _arena_layout(
-                len(tiles.sample_ends),
+                self.max_panel_requests,
                 tiles.sample_capacity if self.fused else 0,
                 128 * max((end - begin for begin, end, _ in self.panels), default=0),
                 self.config,
@@ -859,11 +917,7 @@ class SdsaPrefillPlan:
             self.rank_unions = np.diff(unions[self.tile_runs]).tolist()
             self.rank_queries = np.diff(queries[self.tile_runs]).tolist()
         sample_keys, sample_scales, *scratch, dense_scores = self.arena
-        if self.fused:
-            samples = tiles.gather_sample(
-                key_cache, key_scales, sample_keys, sample_scales
-            )
-        for begin, end, width in self.panels:
+        for (begin, end, width), requests in zip(self.panels, self.panel_requests):
             rows = slice(128 * begin, 128 * end)
             tile_query, tile_scales = query[rows], _rows(query_scales, rows)
             if width:  # dense: score the keys, then Top-K
@@ -891,6 +945,9 @@ class SdsaPrefillPlan:
                     self.config.top_k,
                 )
             else:
+                samples = tiles.gather_sample(
+                    key_cache, key_scales, sample_keys, sample_scales, requests
+                )
                 positions = tiles.select(
                     begin,
                     end,
@@ -902,6 +959,16 @@ class SdsaPrefillPlan:
                     scratch,
                     topk_workspace,
                     self.config,
+                    first_request=requests.start,
+                )
+            if logical_topk is not None:
+                _store_logical_topk[(len(positions),)](
+                    positions,
+                    self.query_rows[rows],
+                    logical_topk,
+                    positions.stride(0),
+                    logical_topk.stride(0),
+                    positions.shape[1],
                 )
             if self.core != "union":  # each token's Top-K keys as its slots
                 _token_slots(
@@ -944,3 +1011,8 @@ class SdsaPrefillPlan:
                 mine = mask[queries, :words].contiguous()
                 gathered = tp.all_gatherv(mine, sizes=self.rank_queries)
                 mask[: len(gathered), :words] = gathered
+            if logical_topk is not None:
+                gathered = tp.all_gatherv(
+                    logical_topk[queries].contiguous(), sizes=self.rank_queries
+                )
+                logical_topk[: len(gathered)] = gathered
