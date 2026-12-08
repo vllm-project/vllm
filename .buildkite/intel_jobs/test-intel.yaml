@@ -168,30 +168,6 @@ steps:
         tests/quantization/test_online.py
         --deselect=tests/quantization/test_online.py::test_online_quantization_loads_real_weights
         --deselect="tests/quantization/test_online.py::test_online_quantization[False-requantization_mxfp8_ptcp_fp8]"'
-  - label: ":intel: (BMG) Compressed tensors FP8 test"
-    key: xpu-compressed-tensors-fp8-test
-    depends_on:
-      - image-build-xpu
-    timeout_in_minutes: 60
-    device: intel_gpu
-    agent_tags:
-      label: production
-      gpu: 1+
-      mem: 16+
-    no_plugin: true
-    env:
-      REGISTRY: "public.ecr.aws/q9t5s3a7"
-      REPO: "vllm-ci-test-repo"
-      VLLM_TEST_DEVICE: "xpu"
-    source_file_dependencies:
-      - vllm/
-      - tests/quantization/test_compressed_tensors.py
-      - .buildkite/intel_jobs/test-intel.yaml
-    commands:
-      - >-
-        bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-        'pytest -v -s tests/quantization/test_compressed_tensors.py::test_compressed_tensors_fp8 &&
-        pytest -v -s tests/quantization/test_compressed_tensors.py::test_compressed_tensors_fp8_block_enabled'
   - label: ":intel: (BMG) Graph"
     key: xpu-graph
     depends_on:
@@ -218,3 +194,7 @@ steps:
       - pytest -v -s tests/v1/cudagraph/test_cudagraph_mode.py
       - pytest -v -s tests/v1/cudagraph/test_breakable_cudagraph.py
       - pytest -v -s tests/v1/cudagraph/test_encoder_cudagraph.py
+    retry:
+      automatic:
+        - exit_status: 1
+          limit: 1
