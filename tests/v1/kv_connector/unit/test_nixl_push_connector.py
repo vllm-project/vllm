@@ -39,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     TransferTopology,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
@@ -62,6 +63,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
@@ -72,6 +76,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     expand_strided_descs,
+    make_kv_cache_config,
     make_nixl_pcp_producer,
     make_nixl_push_scheduler,
     pair_groups,
@@ -1479,18 +1484,116 @@ class TestPushSchedulerNegative:
         assert sched._push_registration_deadlines == {}
         assert sched._reqs_need_recv == {}
 
-    def test_update_state_after_alloc_zero_external_tokens_does_not_register(self):
-        """num_external_tokens=0 should not stage a D registration."""
+    def test_update_state_after_alloc_zero_external_tokens_does_not_register(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Zero external tokens clears the remote-prefill handoff cleanly:
+        no registration or heartbeat is emitted, rescheduling after preemption
+        does not re-request remote KV, and normal finish does not enqueue an
+        empty receive."""
+        from vllm.v1.request import RequestStatus
+
         sched = make_nixl_push_scheduler()
         _stub_sw_clipping(sched)
+        sched._heartbeat_interval = 5
 
-        request = _make_request(request_id="req-zero-ext")
+        request = create_request(request_id=42, num_tokens=64, do_remote_prefill=True)
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["transfer_id"] = "xfer-42"
+        sched.on_new_request(request)
+        assert request.request_id in sched._heartbeat_req_engine
+        assert sched.get_num_new_matched_tokens(request, num_computed_tokens=64) == (
+            0,
+            False,
+        )
+
         sched.update_state_after_alloc(
             request, _BlocksMock(([1, 2, 3],)), num_external_tokens=0
         )
 
-        assert sched._push_pending_registrations == {}
+        # Emitted metadata after allocation: no registration, recv, or heartbeat.
+        meta_after_alloc = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta_after_alloc, NixlConnectorMetadata)
+        assert meta_after_alloc.push_registrations == {}
+        assert meta_after_alloc.reqs_to_recv == {}
+        assert meta_after_alloc.heartbeat_by_engine == {}
         assert sched._push_registration_deadlines == {}
+        assert request.request_id not in sched._heartbeat_req_engine
+
+        # Simulated preemption with fewer local cached tokens: matching hook
+        # must not request remote KV again, and re-entry must not register.
+        assert sched.get_num_new_matched_tokens(request, num_computed_tokens=16) == (
+            0,
+            False,
+        )
+        sched.update_state_after_alloc(
+            request, _BlocksMock(([4, 5, 6],)), num_external_tokens=48
+        )
+        meta_after_reentry = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta_after_reentry, NixlConnectorMetadata)
+        assert meta_after_reentry.push_registrations == {}
+        assert meta_after_reentry.reqs_to_recv == {}
+
+        # Normal decode finish must not be treated as a pre-schedule abort
+        # or leak an entry into worker._recving_metadata.
+        request.status = RequestStatus.FINISHED_STOPPED
+        delay, ret = sched.request_finished(request, ([1, 2, 3],))
+        assert delay is False
+        assert ret is None
+        assert request.request_id not in sched._bypassed_remote_prefill_reqs
+
+        meta_after_finish = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta_after_finish, NixlConnectorMetadata)
+        assert meta_after_finish.reqs_to_recv == {}
+        assert meta_after_finish.heartbeat_by_engine == {}
+
+        worker = _StubWriterWorker.fresh()
+        monkeypatch.setattr(worker, "_send_heartbeats", lambda _meta: None)
+        worker.start_load_kv(meta_after_finish)
+        assert worker._recving_metadata == {}
+
+    def test_multi_connector_non_selected_push_preserves_remote_prefill_for_sibling(
+        self,
+    ):
+        """A sibling wins the match. Push must only stop its own heartbeat."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+            MultiConnector,
+        )
+        from vllm.v1.request import RequestStatus
+
+        sibling = {
+            "kv_connector": "MockKVConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {"matched_tokens": 48, "is_async": True},
+        }
+        push = {"kv_connector": "NixlPushConnector", "kv_role": "kv_consumer"}
+        config = create_vllm_config(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={"connectors": [sibling, push]},
+            disable_hybrid_kv_cache_manager=True,
+        )
+        multi = MultiConnector(
+            config, KVConnectorRole.SCHEDULER, make_kv_cache_config(block_size=16)
+        )
+        request = create_request(request_id=43, num_tokens=65, do_remote_prefill=True)
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["transfer_id"] = "xfer-43"
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, 16) == (48, True)
+        blocks = KVCacheBlocks(([KVCacheBlock(i) for i in range(4)],))
+        multi.update_state_after_alloc(request, blocks, 48)
+        assert request.kv_transfer_params["do_remote_prefill"] is True
+        meta = multi.build_connector_meta(SchedulerOutput.make_empty()).metadata[1]
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert meta.heartbeat_by_engine == {}
+        assert meta.push_registrations == {}
+        assert meta.reqs_to_recv == {}
+
+        request.status = RequestStatus.FINISHED_STOPPED
+        assert multi.request_finished(request, [0, 1, 2, 3]) == (False, None)
+        meta = multi.build_connector_meta(SchedulerOutput.make_empty()).metadata[1]
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert meta.reqs_to_recv == {}
 
     def test_request_finished_unfinished_status_does_not_stage(self):
         """If a request is still RUNNING, request_finished must not stash
