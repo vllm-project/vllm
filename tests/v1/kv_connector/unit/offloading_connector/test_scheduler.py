@@ -4838,6 +4838,23 @@ class TestMaximalPrefixLookup:
 
 
 class TestSlidingWindowLookup:
+    def test_rescan_forgets_a_key_that_is_pending_now(self):
+        """A key an earlier pass saw readable but this scan sees pending is no
+        longer reported readable."""
+        sched = _make_scheduler_with_lookup(
+            {1: LookupResult.HIT, 2: LookupResult.HIT_PENDING}
+        )
+        probe = scheduler_module._LookupProbe()
+        probe.readable_keys.update(to_keys([1, 2]))
+
+        assert (
+            sched._sliding_window_lookup(
+                to_keys([1, 2]), 2, _EMPTY_REQ_CTX, probe=probe
+            )
+            == 2
+        )
+        assert probe.readable_keys == set(to_keys([1]))
+
     def test_pending_chunk_behind_gap_does_not_defer(self):
         """A pending suffix too short for the window cannot improve the hit."""
         sched = _make_scheduler_with_lookup(

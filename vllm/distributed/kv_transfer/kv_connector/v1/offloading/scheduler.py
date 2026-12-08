@@ -590,6 +590,8 @@ class OffloadingConnectorScheduler:
                         key,
                     )
                     if result is LookupResult.HIT_PENDING:
+                        # A rescan sees the latest state of a key.
+                        probe.readable_keys.discard(key)
                         in_readable_prefix = False
                     else:
                         probe.readable_keys.add(key)
@@ -629,6 +631,7 @@ class OffloadingConnectorScheduler:
                     consecutive_hits += 1
                 case LookupResult.HIT_PENDING:
                     # Present, just not readable yet; it counts as a hit.
+                    probe.readable_keys.discard(keys[idx])
                     # Don't break: keep scanning to let the manager kick off
                     # async lookups.
                     consecutive_hits += 1
@@ -983,6 +986,8 @@ class OffloadingConnectorScheduler:
                     )
                 if result is LookupResult.HIT:
                     probe.readable_keys.add(key)
+                else:
+                    probe.readable_keys.discard(key)
                 pending |= result is LookupResult.RETRY
         bridge_pending = pending
         # A tail of this request may lie below a sibling's longer full-attention
@@ -1042,6 +1047,8 @@ class OffloadingConnectorScheduler:
             # information".
             if result is LookupResult.HIT:
                 probe.readable_keys.add(key)
+            else:
+                probe.readable_keys.discard(key)
             pending |= result is LookupResult.RETRY
 
         if pending:

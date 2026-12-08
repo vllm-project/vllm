@@ -920,9 +920,10 @@ class TieringOffloadingManager(OffloadingManager):
 
         Returns:
             HIT       — chunk is ready in the primary tier.
-            HIT_PENDING — chunk found but not yet readable (write
-                        in-flight on the primary tier).
-            RETRY     — promotion started or a secondary tier is busy.
+            HIT_PENDING — chunk found but not yet readable: a write in
+                        flight on the primary tier, or a promotion
+                        queued or started.
+            RETRY     — a secondary tier has not converged.
             MISS      — chunk not found in any tier, primary is full
                         and cannot accept a promotion, or promotions are
                         held after a cache reset (see reset_cache()).
