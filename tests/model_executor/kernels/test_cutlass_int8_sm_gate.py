@@ -3,7 +3,7 @@
 """Device-free capability gate for the CUTLASS int8 w8a8 kernel (#54311).
 
 CUTLASS int8 is only wired for SM < 100; the SM100/SM120 dispatchers pass a
-nullptr int8 func and the C++ hard-errors. ``is_supported`` must decline on
+nullptr int8 func and the C++ hard-errors. `is_supported` must decline on
 SM100+ so kernel selection can reach the Triton int8 fallback. These assert the
 gate directly by mocking the platform predicate, no GPU needed.
 """

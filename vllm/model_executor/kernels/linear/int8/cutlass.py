@@ -30,8 +30,10 @@ class CutlassInt8LinearKernel(Int8LinearKernel):
         if compute_capability is not None and compute_capability >= 100:
             return (
                 False,
-                "CUTLASS int8 w8a8 is not supported on SM100+ (Blackwell); "
-                "use the Triton int8 kernel.",
+                (
+                    "CUTLASS int8 w8a8 is not supported on SM100+ (Blackwell); "
+                    "use the Triton int8 kernel."
+                ),
             )
         return True, None
 
