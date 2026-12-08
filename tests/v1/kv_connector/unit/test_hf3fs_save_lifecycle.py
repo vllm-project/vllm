@@ -13,8 +13,8 @@ import torch
 from tests.utils import single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CacheConfig, KVTransferConfig, ModelConfig, VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v1 import hf3fs
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs import hf3fs_connector
 from vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector import (
     DEFAULT_MAX_IO_ENTRIES,
     HF3FSKVConnector,
@@ -91,7 +91,7 @@ def storage_faults(monkeypatch):
                 return result
             return super().batch_write(offsets, tensors, event)
 
-    module = hf3fs.hf3fs_connector
+    module = hf3fs_connector
     monkeypatch.setattr(module, "Hf3fsMetadataClient", lambda: faults)
     monkeypatch.setattr(module, "Hf3fsClient", FaultClient)
     try:
@@ -105,7 +105,11 @@ def save_connector(tmp_path, storage_faults, dist_init):
     """Start real worker queues, CUDA streams, buffers and file-backed I/O."""
     faults = storage_faults
     config = VllmConfig(
-        model_config=ModelConfig(model="facebook/opt-125m", skip_tokenizer_init=True),
+        model_config=ModelConfig(
+            model="facebook/opt-125m",
+            revision="27dcfa74d334bc871f3234de431e71c6eeba5dd6",
+            skip_tokenizer_init=True,
+        ),
         cache_config=CacheConfig(block_size=16),
         kv_transfer_config=KVTransferConfig(
             kv_connector="HF3FSKVConnector",
@@ -222,6 +226,39 @@ def test_failed_first_writer_waits_for_live_tail(save_connector, raise_error):
         assert faults.confirmed == []
     finally:
         faults.release_tail.set()
+    assert operation.result(timeout=10) is False
+    completed, _ = manager.get_finished_operations(set())
+    assert "r" in completed
+    assert faults.confirmed == []
+
+
+@pytest.mark.parametrize("raise_error", [False, True])
+def test_gather_wait_returns_while_failed_save_drains_writers(
+    save_connector, raise_error
+):
+    """Preemption may reuse source blocks while storage still owns copied buffers."""
+    connector, faults, _ = save_connector
+    faults.hold_tail = True
+    faults.writer_reply = (
+        RuntimeError("first writer failed")
+        if raise_error
+        else [PAGE_BYTES - 1] * DEFAULT_MAX_IO_ENTRIES
+    )
+    manager = connector._async_manager
+    operation = manager.submit_save_operation(
+        "r", list(range(BLOCKS)), [f"hash-{i}" for i in range(BLOCKS)]
+    )
+    with ThreadPoolExecutor(max_workers=1) as waiter:
+        try:
+            assert faults.tail_started.wait(10)
+            waiter.submit(manager.wait_for_gathers, {"r"}).result(timeout=2)
+            with pytest.raises(TimeoutError):
+                operation.result(timeout=0.2)
+            completed, _ = manager.get_finished_operations({"r"})
+            assert "r" not in completed
+            assert faults.confirmed == []
+        finally:
+            faults.release_tail.set()
     assert operation.result(timeout=10) is False
     completed, _ = manager.get_finished_operations(set())
     assert "r" in completed
