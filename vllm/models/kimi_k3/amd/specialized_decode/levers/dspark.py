@@ -131,10 +131,13 @@ def _wrap_load_model(stock):
 
     @functools.wraps(stock)
     def load_model(self, target_model) -> None:
-        stock(self, target_model)
         from vllm.models.kimi_k3.amd.specialized_decode.draft import runtime
 
-        if runtime.enabled():
+        on = runtime.enabled()
+        if on:
+            runtime.keep_backbone_uncompiled()
+        stock(self, target_model)
+        if on:
             runtime.setup(self)
 
     return load_model

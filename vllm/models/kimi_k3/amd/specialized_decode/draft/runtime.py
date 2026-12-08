@@ -40,6 +40,33 @@ def enabled() -> bool:
     return is_active() and os.environ.get(ENV, "0") == "1"
 
 
+# the launches cannot sit behind a torch-compiled forward (``unsupported_reason``):
+# with the monokernels asked for, the DFlash Qwen3 backbone is left out of
+# vLLM's torch.compile (0: stock, the backbone compiles and the launches refuse)
+NOCOMPILE_ENV = "VLLM_K31_DRAFT_MONO_NOCOMPILE"
+
+
+def keep_backbone_uncompiled() -> bool:
+    """Before the drafter is built (the DSpark speculator's ``load_model``):
+    marks the draft backbone class as ignored by ``support_torch_compile``, so
+    compilation mode 3 without breakable CUDA graphs keeps it eager and the
+    launches can take its forward. Nothing else's compilation changes."""
+    import os
+
+    if os.environ.get(NOCOMPILE_ENV, "1") != "1":
+        return False
+    from vllm.compilation.decorators import IGNORE_COMPILE_KEY
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
+
+    setattr(DFlashQwen3Model, IGNORE_COMPILE_KEY, True)
+    logger.info_once(
+        "DSpark draft monokernels: the draft backbone stays out of torch.compile"
+        " (%s)",
+        NOCOMPILE_ENV,
+    )
+    return True
+
+
 def unsupported_reason(spec, model) -> str | None:
     """Why the draft cannot run on the launches (None: it can). Local checks;
     the TP ranks agree on the verdict before anything collective."""
