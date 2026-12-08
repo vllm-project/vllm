@@ -115,6 +115,18 @@ class PrefixHashConfig:
 
 
 @dataclass(slots=True)
+class KVCacheGroupMetadata:
+    """Layout of one KV cache group after initialization."""
+
+    group_idx: int
+    # `KVCacheSpecKind` value, e.g. "full_attention" or "mamba".
+    kind: str
+    # Tokens per block as the scheduler sees it (scaled under DCP).
+    block_size: int
+    sliding_window: int | None = None
+
+
+@dataclass(slots=True)
 class EngineCoreReadyResponse:
     """Sent from EngineCore to each frontend at the end of engine startup.
 
@@ -189,6 +201,8 @@ class EngineCoreReadyResponse:
     # a VllmConfig (the Rust frontend) creates at startup, as Python does.
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
+    # Empty for models without a KV cache.
+    kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
 
 
 class EngineCoreRequest(
