@@ -8,7 +8,6 @@ import asyncio
 import io
 import json
 from collections.abc import AsyncGenerator
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -25,6 +24,7 @@ from tests.entrypoints.scale_out.token_in_token_out.test_generate_stream import 
     _mock_engine,
     _stream,
 )
+from tests.v1.engine.utils import make_logprobs_processor, update_sample_logprobs
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.scale_out.token_in_token_out import logprobs_render
 from vllm.entrypoints.scale_out.token_in_token_out import serving as serving_mod
@@ -309,14 +309,22 @@ async def test_flat_storage_selection(
 
 
 def test_clients_cannot_set_private_logprobs_flags():
+    """Private flags and the in-process-only `flat_logprobs` alias are ignored,
+    so the latter neither rejects text mode nor selects arrays."""
     request = GenerateRequest.model_validate(
         {
             "token_ids": [1],
-            "sampling_params": {"_detokenize_logprobs": False, "_flat_logprobs": True},
+            "output_mode": "text",
+            "sampling_params": {
+                "_detokenize_logprobs": False,
+                "_flat_logprobs": True,
+                "flat_logprobs": True,
+            },
         }
     )
     assert request.sampling_params._detokenize_logprobs is True
     assert request.sampling_params._flat_logprobs is False
+    assert request.sampling_params.logprobs_format == "objects"
 
 
 def _full_request(n=40):
@@ -405,10 +413,7 @@ def _arrays_block(ids, lps):
 
 
 def _arrays_processor(sampling):
-    params = SamplingParams(max_tokens=10, **sampling)
-    return LogprobsProcessor.from_new_request(
-        None, SimpleNamespace(sampling_params=params)
-    )
+    return make_logprobs_processor(SamplingParams(max_tokens=10, **sampling))
 
 
 def _decoded(arrays):
@@ -437,7 +442,7 @@ def test_arrays_logprobs_body(k, by_ids, num_tokens):
             lps[n // 2, -1] = np.nan
         # The input processor resolves -1 to the vocab size.
         processor = _arrays_processor({**sampling, "logprobs": width - 1})
-        processor._update_sample_logprobs(LogprobsLists(ids, lps, ranks))
+        update_sample_logprobs(processor, ids, lps, ranks)
         outputs.append((ids[:, 0].tolist(), processor.output_logprobs()))
         rows.append((ids, lps))
 
@@ -456,7 +461,7 @@ def test_arrays_logprobs_match_rust_goldens():
     ids = np.array([[7, 3, 9]], np.int32)
     lps = np.array([[-0.5, -1.0, -2.0]], np.float32)
     processor = _arrays_processor({"logprobs": 2, "logprobs_format": "arrays"})
-    processor._update_sample_logprobs(LogprobsLists(ids, lps, np.array([1])))
+    update_sample_logprobs(processor, ids, lps, np.array([1]))
     body, _ = _body(
         _build_serving_tokens(_mock_engine()),
         2,
@@ -485,17 +490,20 @@ def test_arrays_logprobs_match_rust_goldens():
     assert expected in body.decode()
 
 
-def test_arrays_logprobs_rows_narrower_than_k_fail():
-    """Engine rows narrower than `k + 1` fail the request (500)."""
+def test_arrays_logprobs_rows_narrower_than_k_fail(caplog_vllm):
+    """Engine rows narrower than `k + 1` give no arrays, with one error logged
+    per request, and fail the request (500)."""
     sampling = {"logprobs": 3, "logprobs_format": "arrays"}
     processor = _arrays_processor(sampling)
     ids, lps, ranks = _rows(4, 3)
-    processor._update_sample_logprobs(LogprobsLists(ids, lps, ranks))
+    update_sample_logprobs(processor, ids, lps, ranks)
+    assert [processor.output_logprobs(), processor.output_logprobs()] == [None] * 2
+    assert caplog_vllm.text.count("logprob rows do not fit") == 1
     with pytest.raises(GenerationError):
         _body(
             _build_serving_tokens(_mock_engine()),
             3,
-            [(ids[:, 0].tolist(), processor.output_logprobs())],
+            [(ids[:, 0].tolist(), None)],
             sampling=sampling,
         )
 
@@ -511,7 +519,7 @@ async def test_arrays_logprobs_stream():
 
     async def generate(*args, **kwargs):
         for ids, lps, ranks in steps:
-            processor._update_sample_logprobs(LogprobsLists(ids, lps, ranks))
+            update_sample_logprobs(processor, ids, lps, ranks)
             delta = processor.output_logprobs(len(ids))
             yield _final([(ids[:, 0].tolist(), delta)], finish_reason=None)
         yield _final([([], processor.output_logprobs(0))], finish_reason="abort")

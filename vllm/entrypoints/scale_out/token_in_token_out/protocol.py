@@ -446,6 +446,16 @@ class GenerateRequest(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def _drop_flat_logprobs(cls, data: Any) -> Any:
+        """Only an explicit `logprobs_format` selects arrays over HTTP."""
+        sp = data.get("sampling_params") if isinstance(data, dict) else None
+        if isinstance(sp, dict) and "flat_logprobs" in sp:
+            sp = {k: v for k, v in sp.items() if k != "flat_logprobs"}
+            data = {**data, "sampling_params": sp}
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _validate_cache_salt(cls, data: Any) -> Any:
         if isinstance(data, dict):
             validate_cache_salt(data.get("cache_salt"))

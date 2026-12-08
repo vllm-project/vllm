@@ -10,7 +10,9 @@ import torch
 from transformers import PythonBackend, TokenizersBackend
 
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.engine import EngineCoreOutput, FinishReason
+from vllm.sampling_params import SamplingParams
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
 
@@ -32,6 +34,34 @@ STOP_STRINGS = ["I love working on", "company by far", "brother in"]
 PROMPT_LEN = 5
 
 random.seed(42)
+
+
+def make_logprobs_processor(params: SamplingParams) -> LogprobsProcessor:
+    """The LogprobsProcessor of a new request with `params`."""
+    request = EngineCoreRequest(
+        request_id="r",
+        external_req_id="r",
+        prompt_token_ids=[1],
+        mm_features=None,
+        sampling_params=params,
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    return LogprobsProcessor.from_new_request(None, request)
+
+
+def update_sample_logprobs(
+    processor: LogprobsProcessor,
+    token_ids: np.ndarray,
+    logprobs: np.ndarray,
+    ranks: np.ndarray,
+) -> None:
+    """Feeds one engine step's `[n, S]` sample logprob rows to `processor`."""
+    output = EngineCoreOutput(request_id="r", new_token_ids=token_ids[:, 0].tolist())
+    processor.update_from_output(output, LogprobsLists(token_ids, logprobs, ranks, [0]))
 
 
 def _create_random_top_logprob_test_vector(

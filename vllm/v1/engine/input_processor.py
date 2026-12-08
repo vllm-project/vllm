@@ -489,9 +489,9 @@ class InputProcessor:
             # prompts, requests and even engines by the caller.
             assert watermarking is not None
             self.apply_watermarking(sampling_params, watermarking)
-            if (
-                sampling_params.logprobs == -1
-                and sampling_params.logprobs_format == "arrays"
+            if sampling_params.logprobs == -1 and (
+                sampling_params.logprobs_format == "arrays"
+                or sampling_params.flat_logprobs
             ):
                 # Arrays have k columns even before the first token.
                 sampling_params.logprobs = self.model_config.get_vocab_size()

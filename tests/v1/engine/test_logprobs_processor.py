@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.logger import _print_warning_once
+from tests.v1.engine.utils import make_logprobs_processor, update_sample_logprobs
 from vllm.logprobs import (
     FlatLogprobs,
     LogprobsArrays,
@@ -158,17 +158,15 @@ def test_flat_rows_match_list_logprobs(num_logprobs, width):
 
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("num_logprobs,width", [(0, 1), (3, 6)])
-def test_arrays_output(num_logprobs, width, alias, caplog_vllm):
-    """logprobs_format="arrays" (or its deprecated alias flat_logprobs): DELTA
-    holds the step's positions, merged by RequestOutput.add into the
-    FINAL_ONLY arrays of the raw engine rows."""
-    _print_warning_once.cache_clear()
-    fmt = {"flat_logprobs": True} if alias else {"logprobs_format": "arrays"}
-    params = SamplingParams(logprobs=num_logprobs, **fmt)
-    assert ("flat_logprobs is deprecated" in caplog_vllm.text) == alias
-    processor = LogprobsProcessor.from_new_request(
-        None, SimpleNamespace(sampling_params=params)
+def test_arrays_output(num_logprobs, width, alias):
+    """logprobs_format="arrays" (or flat_logprobs, even set after
+    construction): DELTA holds the step's positions, merged by
+    RequestOutput.add into the FINAL_ONLY arrays of the raw engine rows."""
+    params = SamplingParams(
+        logprobs=num_logprobs, logprobs_format="objects" if alias else "arrays"
     )
+    params.flat_logprobs = alias
+    processor = make_logprobs_processor(params)
 
     def output(logprobs):
         completion = CompletionOutput(0, "", [], None, logprobs)
@@ -180,7 +178,7 @@ def test_arrays_output(num_logprobs, width, alias, caplog_vllm):
     merged = output(first)
     steps = _engine_steps(5, width, 6)
     for step in steps:
-        processor._update_sample_logprobs(step)
+        update_sample_logprobs(processor, *step[:3])
         merged.add(output(processor.output_logprobs(len(step.logprobs))), True)
 
     slots = num_logprobs + 1
@@ -188,8 +186,12 @@ def test_arrays_output(num_logprobs, width, alias, caplog_vllm):
     logprobs = np.concatenate([s.logprobs[:, :slots] for s in steps])
     cumulative = processor.output_logprobs()
     assert isinstance(cumulative, LogprobsArrays)
-    # Intermediate CUMULATIVE outputs do not copy; the final one owns its data.
+    # Intermediate CUMULATIVE outputs share the stored rows, read-only.
     assert not cumulative.sampled.flags.owndata
+    assert not any(
+        a.flags.writeable
+        for a in (cumulative.sampled, cumulative.token_ids, cumulative.logprobs)
+    )
     final = processor.output_logprobs(finished=True)
     assert isinstance(final, LogprobsArrays)
     assert final.sampled.base is None and final.sampled.flags.c_contiguous
@@ -200,6 +202,22 @@ def test_arrays_output(num_logprobs, width, alias, caplog_vllm):
         np.testing.assert_array_equal(arrays.logprobs, logprobs[:, 1:])
         assert arrays.token_ids.dtype == np.int32
         assert arrays.logprobs.dtype == np.float32
+
+
+@pytest.mark.parametrize("logprobs_format", ["objects", "arrays"])
+def test_delta_without_new_tokens_has_no_logprobs(logprobs_format):
+    """A DELTA output without new tokens has no positions, not all of them."""
+    processor = make_logprobs_processor(
+        SamplingParams(logprobs=0, logprobs_format=logprobs_format)
+    )
+    update_sample_logprobs(
+        processor,
+        np.array([[1]], np.int32),
+        np.array([[-0.5]], np.float32),
+        np.array([1]),
+    )
+    logprobs = processor.output_logprobs(0)
+    assert logprobs is not None and len(logprobs) == 0
 
 
 def test_flat_irregular_rows_have_no_engine_rows():

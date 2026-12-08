@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from vllm.logger import init_logger
 from vllm.logprobs import (
     FlatLogprobs,
     LogprobsArrays,
@@ -21,6 +22,8 @@ from vllm.tokenizers.detokenizer_utils import (
 )
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
+
+logger = init_logger(__name__)
 
 NONES = itertools.repeat(None)
 
@@ -43,6 +46,7 @@ class LogprobsProcessor:
     detokenize_sample_logprobs: bool = True
     # True returns sample logprobs as LogprobsArrays.
     arrays: bool = False
+    misfit_rows_logged: bool = False
 
     @classmethod
     def from_new_request(
@@ -54,7 +58,10 @@ class LogprobsProcessor:
         assert sampling_params is not None
         num_logprobs = sampling_params.num_logprobs
         num_prompt_logprobs = sampling_params.prompt_logprobs
-        arrays = sampling_params.logprobs_format == "arrays"
+        # The deprecated alias may also be set after construction.
+        arrays = (
+            sampling_params.logprobs_format == "arrays" or sampling_params.flat_logprobs
+        )
         prompt_logprobs = None
         if num_prompt_logprobs is not None:
             prompt_logprobs = create_prompt_logprobs(arrays)
@@ -211,7 +218,14 @@ class LogprobsProcessor:
                 None,
             )
         elif (rows := logprobs.rows()) is None or rows[0].shape[1] != width:
-            return None  # irregular or narrower engine rows
+            if not self.misfit_rows_logged:
+                self.misfit_rows_logged = True
+                logger.error(
+                    "Sample logprob rows do not fit logprobs_format='arrays' "
+                    "with k=%d; returning no logprobs.",
+                    self.num_logprobs,
+                )
+            return None
         token_ids, row_logprobs, _ = rows
         if num_positions is not None:
             start = max(len(logprobs) - num_positions, 0)
@@ -221,11 +235,12 @@ class LogprobsProcessor:
         # be quadratic in the output length.
         if num_positions is not None or finished:
             sampled = sampled.copy()
-        return LogprobsArrays(  # type: ignore
-            sampled=sampled,
-            token_ids=token_ids[:, 1:],
-            logprobs=row_logprobs[:, 1:],
-        )
+        arrays = LogprobsArrays(sampled, token_ids[:, 1:], row_logprobs[:, 1:])
+        # Views into the stored rows must not let callers corrupt later outputs.
+        for view in (arrays.sampled, arrays.token_ids, arrays.logprobs):
+            if view.base is not None:
+                view.flags.writeable = False
+        return arrays  # type: ignore
 
     def pop_prompt_logprobs(self) -> PromptLogprobs | None:
         """Pop and return all request prompt logprobs.
