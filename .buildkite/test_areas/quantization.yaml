@@ -32,10 +32,10 @@ steps:
   - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
   mirror:
     amd:
-      label: ":amd: (MI300 DPX) Quantization"
+      label: ":amd: (MI300) Quantization"
       automatic_shard: true
       dind: false
-      device: mi300_dpx
+      device: mi300_1
       timeout_in_minutes: 115
       working_dir: "/vllm-workspace/"
       depends_on:
