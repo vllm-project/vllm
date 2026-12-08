@@ -689,6 +689,7 @@ def resid_fused_q(
     assert x.dtype == torch.float32 and x.dim() == 2
     T, S = x.shape
     H = S // 3
+    _rf.check_hidden_size(H)
     dev = x.device
     x = _rf._aligned(x)
     outs = _q_outputs(x, T, H, store, nread, a_mode, b_mode)

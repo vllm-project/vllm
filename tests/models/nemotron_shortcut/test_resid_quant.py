@@ -40,6 +40,24 @@ def test_fake_shapes():
     assert len({id(t) for t in o}) == len(o)  # never the same tensor twice
 
 
+@pytest.mark.parametrize("hidden", [64, rf.MIN_HIDDEN_SIZE - 64])
+def test_launchers_refuse_rows_below_the_kernels_tile(hidden):
+    # The kernels' row tiling needs hidden >= 1024: both launchers refuse a
+    # narrower row with a clear error before allocating or launching anything.
+    x = torch.zeros(4, 3 * hidden)
+    with pytest.raises(ValueError, match="need hidden_size >= 1024"):
+        rf.resid_fused(
+            x, None, None, None, None, None, None, True, None, None, 1e-5,
+            None, None, 1e-5, None, None, None, 1, rf.B_BF16, rf.R0_DEFAULT,
+        )  # fmt: skip
+    with pytest.raises(ValueError, match="need hidden_size >= 1024"):
+        rq.resid_fused_q(
+            x, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, True, 1, rq.A_BF16, rf.B_BF16, 1e-5,
+            1e-5, 0.1, rf.R0_DEFAULT, rf.PAT_ROLLED,
+        )  # fmt: skip
+
+
 # ----------------------------------------------------------------------------- references
 # Verbatim from an Inductor compile cache of the model's blocks:
 # the gated RMSNorm kernel (best_config XBLOCK 8, num_warps 2, num_stages 1).

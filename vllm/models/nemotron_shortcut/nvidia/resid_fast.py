@@ -64,6 +64,21 @@ except Exception:  # pragma: no cover - standalone kernel tests
 R0_DEFAULT = 1024
 R0_FP8 = 512
 
+# The kernels tile a row in R0_BLOCK chunks and keep the summation order of
+# the Inductor kernels above, which assumes at least one full R0_DEFAULT chunk
+# per row: narrower rows are not supported.
+MIN_HIDDEN_SIZE = R0_DEFAULT
+
+
+def check_hidden_size(hidden_size: int) -> None:
+    """Raise unless the fused wide-residual kernels support `hidden_size`."""
+    if hidden_size < MIN_HIDDEN_SIZE:
+        raise ValueError(
+            "the fused wide-residual kernels need hidden_size >= "
+            f"{MIN_HIDDEN_SIZE}, got {hidden_size}"
+        )
+
+
 B_BF16, B_FP8X3 = 0, 1
 
 # Per-lane sum-of-squares order of read B (see _sumsq_step). Inductor computes
@@ -920,6 +935,7 @@ def resid_fused(
     assert x.dtype == torch.float32 and x.dim() == 2
     T, S = x.shape
     H = S // 3
+    check_hidden_size(H)
     dev = x.device
     x = _aligned(x)
     empty_f32 = x.new_empty(0)
@@ -1460,6 +1476,8 @@ def model_supported(model, vllm_config) -> str | None:
     # The kernels write BF16 reads and index the FP32 streams with 32-bit offsets.
     if vllm_config.model_config.dtype != torch.bfloat16:
         return "model dtype is not bfloat16"
+    if cfg.hidden_size < MIN_HIDDEN_SIZE:
+        return f"hidden_size {cfg.hidden_size} < {MIN_HIDDEN_SIZE}"
     max_t = vllm_config.scheduler_config.max_num_batched_tokens
     if max_t * 3 * cfg.hidden_size >= 2**31:
         return f"max_num_batched_tokens {max_t} exceeds 32-bit stream offsets"
