@@ -1255,4 +1255,87 @@ Records: the per-unit ranking file (it carries the issue ids) and the script sta
 same preservation folder as the bench, with `SHA256SUMS.txt` alongside. Instrument:
 `.tmp/s1/retrieval-baseline.py` (preserved).
 
+### Reasoning on, full thread — four passes at 9 to 16/96: the copy line is closed for this reader (2026-12-08)
+
+Third pre-registration (vllm#663 `7525909172`, budget amendment `7526541837`), written before any scored call.
+Tests 1 and 2 had run Mellum-12B with thinking off, while the service serves it on by default: the question was
+whether the reader reads once it may reason.
+
+**Setting.** Mellum-12B, greedy, thinking on, **full thread** — no window, since the window rests on an assumption
+never checked in production and hides 33 golds — at `--max-tokens 16384`, the smallest budget at which a probe unit
+stopped by itself (4 096 and 8 192 were consumed before the answer began). Four passes launched together on the
+seat's service: two in thread order (f1, f2), two newest first (r1, r2), 18:16:37 → 21:10:37Z. Scorer unchanged.
+The rule fixed in advance: **a cut answer, without JSON, counts as not exact.**
+
+| exact on 96 | f1 | f2 | r1 | r2 |
+|---|:--:|:--:|:--:|:--:|
+| registered scorer (passage named or text copied) | **9** | **9** | **16** | **14** |
+| identifiers only | 8 | 7 | 11 | 13 |
+| partial | 1 | 5 | 2 | 3 |
+| units answered / without a usable answer | 87 / 9 | 93 / 3 | 80 / 16 | 79 / 17 |
+
+By decision, registered scorer: `pause` 1, 2, 6, 5 of 21; `registre` 0, 0, 1, 1 of 7; `relancer` 8, 7, 9, 8 of 68.
+
+**Read against the bars.** All four passes are ≤ 28: none beats "copy the last passage" (24). The branch written in
+advance applies: **the copy line is closed for this reader on this bench, thinking off as on; no other instruction
+variant without a new mechanism.** The 48 bar is not reached and the agreement criterion decides nothing, so the
+reversal reading is reported only because it was promised: A = 17.00, B = 9.00, **B/A = 0.529** (0.536 by rates),
+the inconclusive band. Two greedy passes of the same order give the same answer on 17/85 and 17/70 units — when it
+reasons, the reader does not repeat itself, so the criterion has little to stand on.
+
+**The 45 calls without a usable answer, and what the rule does not decide.** 45 of 384 calls returned no usable JSON
+and count as not exact by the rule above. Their causes are **not measured in proportion**: the reader logged neither
+`finish_reason` nor the tokens spent. An unscored probe, run afterwards, re-sent four of these requests byte for
+byte: **one cut by the budget** (`finish_reason=length`, 16 384 tokens, empty content), **one stopped by itself with
+a JSON object the parser rejects** (11 432 tokens — a second cause), **two answered this time** (units that had
+failed in 3 and 4 passes). Two indications, which are not a measurement, point to the budget as the main cause: 39 of
+the 45 durations sit between 229 and 366 s (the measured cut took 245 s; the other six 68 to 160 s), and failures
+rise with thread length — 5, 2, 13 and 10 of 24 in the longest quartile, 2, 0, 0 and 1 of 48 in the two shortest.
+
+The rule did not decide the result on its own. Had every one of the 45 been exact, the passes would score
+**18, 12, 32 and 31**: the 48 bar is out of reach in all four. For the two newest-first passes the "beats the floor"
+band (≥ 29) is not excluded by the bound alone — it would have needed 13 of 16 and 15 of 17 exact (81 % and 88 %),
+where the same passes are exact on 16/80 and 14/79 of the units they did answer.
+
+**What reasoning changed (reported, not criteria).** With thinking off the reader named a passage on 95 of 95 answers
+and put 50 of its 81 in-thread picks in the first 30 % of the thread. With thinking on it **copies text** on 41, 53,
+39 and 33 of the answered units (the instruction allows both forms), invents almost no id (1, 1, 0, 0 against 14 of
+95) and never picks the opening passage in thread order (0 of 45, 0 of 39). But it still keeps away from the end of
+the thread. Over the four passes, 171 identifier choices fall in a shown passage:
+
+| Chosen passage, rank from the end | choices | exact | golds on the bench |
+|---|:--:|:--:|:--:|
+| 1 = the last passage | 24 | **21** | 24 |
+| 2 to 4 | 40 | 13 | 39 |
+| 5 to 10 | 45 | 5 | 24 |
+| 11+ | **62** | **0** | 9 |
+
+The reader is right almost only when it happens to name the last passage, and it names that passage less often than
+the gold sits there (14 % of its choices, 25 % of the units). Reasoning moves the picks off the head of the thread
+without taking them to its end.
+
+**Cost.** 2 h 54 min of wall time for four passes run together (148 to 174 min each); 1 266 370 prompt tokens and
+1 709 293 completion tokens for the 339 answered units, ≈ 5 000 completion tokens per unit, nearly all reasoning —
+the service reports no reasoning-token count. The thinking-off pass took 1.5 min and 2 890 completion tokens for the
+same 96 units: about ×100 in time and ×150 in completion tokens, for +2 to +9 exact. The tokens of the 45 calls
+without an answer were not counted.
+
+**Instrument.** On a call without JSON the reader threw away what tells a cut answer from a malformed one. It now
+logs `finish_reason` and the tokens spent on its `no-json` line and reports `cut_completion_tokens` in its summary
+(2 tests, 17 pass; checked against the service on a synthetic unit cut at 64 tokens:
+`no-json finish=length tokens=64`).
+
+**Limits.** One reader, one bench, greedy. The four passes shared one service: a pass run alone was not measured, and
+the cause of the pass-to-pass instability is not established. The share of each cause among the 45 failures is not
+measured. S1's own bars are untouched by this test.
+
+**What this leaves.** With the retriever result above, every candidate measured for the evidence stage of S1 has
+failed: the harness stays parked as a reading list. Named, never tested: a closed-field instruction, a larger reader
+(Swift has not been run on this bench). A larger thinking budget is not one of them — the bound above already puts
+the 48 bar out of reach.
+
+Records: the four answer files, their logs, both scoring outputs per pass, the agreement, post hoc and probe scripts
+stay outside the repository, preserved with the bench. Instruments: `copy_bench_reader.py --thinking --max-tokens N`,
+`.tmp/s1/thinking-analysis.py`, `.tmp/s1/thinking-posthoc.py`, `.tmp/s1/thinking-cause-probe.py`.
+
 

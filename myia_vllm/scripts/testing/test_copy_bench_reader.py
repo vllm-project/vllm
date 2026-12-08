@@ -83,3 +83,39 @@ def test_the_request_carries_the_thinking_switch_and_the_budget():
 def test_a_first_broken_object_does_not_hide_the_answer():
     content = '{"broken": \n{"passage_id": "C2"}'
     assert reader.parse_answer(content, "u#1")["passage_id"] == "C2"
+
+
+def test_call_reports_how_an_answer_ended():
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            choice = {"finish_reason": "length", "message": {"content": ""}}
+            usage = {"completion_tokens": 16384}
+            return json.dumps({"choices": [choice], "usage": usage}).encode("utf-8")
+
+    opener, reader.urllib.request.urlopen = reader.urllib.request.urlopen, (
+        lambda *args, **kwargs: Response())
+    try:
+        got = reader.call("http://h/v1", "k", "m", "p", 0.0, 1.0, True, 16384)
+    finally:
+        reader.urllib.request.urlopen = opener
+    assert got == ("", "length", {"completion_tokens": 16384})
+
+
+def test_a_cut_answer_logs_its_cause_and_its_cost(tmp_path, capsys, monkeypatch):
+    bench, out, env = (tmp_path / name for name in
+                       ("bench.jsonl", "answers.jsonl", "mellum.env"))
+    bench.write_text(json.dumps(ROW) + "\n", encoding="utf-8")
+    env.write_text("VLLM_API_KEY=test\n", encoding="utf-8")
+    cut = ("", "length", {"completion_tokens": 16384})
+    monkeypatch.setattr(reader, "call", lambda *args, **kwargs: cut)
+    assert reader.main(["--bench", str(bench), "--out", str(out),
+                        "--env-file", str(env)]) == 1
+    log = capsys.readouterr().out
+    assert "no-json finish=length tokens=16384" in log
+    assert "cut_completion_tokens=16384" in log and not out.read_text(encoding="utf-8")
