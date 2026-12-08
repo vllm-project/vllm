@@ -392,17 +392,6 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--prompt-lengths must contain values greater than one")
     if any(not 0 <= hit_rate <= 1 for hit_rate in args.hit_rates):
         raise ValueError("--hit-rates values must be between zero and one")
-    rust_cache_types = set(args.cache_types) - {
-        "full",
-        "hybrid-swa",
-        "hybrid-mamba",
-        "deepseek-v4",
-    }
-    if "rust" in args.manager_backends and rust_cache_types:
-        raise ValueError(
-            "the Rust manager benchmark supports --cache-types full, "
-            "hybrid-swa, hybrid-mamba, and deepseek-v4 only"
-        )
     if args.assert_rust_faster and set(args.manager_backends) != {"python", "rust"}:
         raise ValueError("--assert-rust-faster requires --manager-backends python rust")
 

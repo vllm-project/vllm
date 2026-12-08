@@ -20,19 +20,69 @@ pub(crate) const DFLASH_SLIDING_WINDOW: u8 = 5;
 pub(crate) const CHUNKED_LOCAL: u8 = 6;
 pub(crate) const CROSS_ATTENTION: u8 = 7;
 
-pub(crate) type GroupConfigTuple = (
-    u8,            // kind
-    usize,         // effective block_size
-    bool,          // prefix_cacheable
-    usize,         // window_size
-    usize,         // extra_retained_tokens
-    usize,         // tail_tokens
-    usize,         // max_admission_blocks
-    usize,         // num_speculative_blocks
-    usize,         // num_prefill_checkpoint_blocks
-    Option<usize>, // prefill_checkpoint_alignment
-    bool,          // shared_prefix_checkpoint
-);
+/// Per-group policy and sizing parameters passed once at engine construction.
+#[pyclass(from_py_object)]
+#[derive(Clone, Debug)]
+pub(crate) struct GroupConfig {
+    pub(crate) kind: u8,
+    pub(crate) block_size: usize,
+    pub(crate) cacheable: bool,
+    pub(crate) window_size: usize,
+    pub(crate) extra_retained_tokens: usize,
+    pub(crate) tail_tokens: usize,
+    pub(crate) max_admission_blocks: usize,
+    pub(crate) num_speculative_blocks: usize,
+    pub(crate) num_prefill_checkpoint_blocks: usize,
+    pub(crate) prefill_checkpoint_alignment: Option<usize>,
+    pub(crate) shared_prefix_checkpoint: bool,
+}
+
+#[pymethods]
+impl GroupConfig {
+    #[new]
+    #[pyo3(signature = (
+        kind,
+        block_size,
+        *,
+        cacheable=true,
+        window_size=0,
+        extra_retained_tokens=0,
+        tail_tokens=0,
+        max_admission_blocks=0,
+        num_speculative_blocks=0,
+        num_prefill_checkpoint_blocks=0,
+        prefill_checkpoint_alignment=None,
+        shared_prefix_checkpoint=false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        kind: u8,
+        block_size: usize,
+        cacheable: bool,
+        window_size: usize,
+        extra_retained_tokens: usize,
+        tail_tokens: usize,
+        max_admission_blocks: usize,
+        num_speculative_blocks: usize,
+        num_prefill_checkpoint_blocks: usize,
+        prefill_checkpoint_alignment: Option<usize>,
+        shared_prefix_checkpoint: bool,
+    ) -> Self {
+        Self {
+            kind,
+            block_size,
+            cacheable,
+            window_size,
+            extra_retained_tokens,
+            tail_tokens,
+            max_admission_blocks,
+            num_speculative_blocks,
+            num_prefill_checkpoint_blocks,
+            prefill_checkpoint_alignment,
+            shared_prefix_checkpoint,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GroupPolicy {
@@ -68,21 +118,21 @@ pub(crate) enum GroupPolicy {
 impl GroupPolicy {
     pub(crate) fn from_config(
         group_id: usize,
-        config: GroupConfigTuple,
+        config: GroupConfig,
     ) -> PyResult<(Self, usize, usize)> {
-        let (
+        let GroupConfig {
             kind,
             block_size,
-            prefix_cacheable,
+            cacheable: prefix_cacheable,
             window_size,
             extra_retained_tokens,
             tail_tokens,
-            admission_cap,
+            max_admission_blocks: admission_cap,
             num_speculative_blocks,
             num_prefill_checkpoint_blocks,
             prefill_checkpoint_alignment,
             shared_prefix_checkpoint,
-        ) = config;
+        } = config;
         if block_size == 0 {
             return Err(PyValueError::new_err(format!(
                 "group {group_id} block size must be positive"

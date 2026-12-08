@@ -13,7 +13,9 @@ use pyo3::types::PyModule;
 
 #[pymodule]
 fn _rust_kv_cache(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<allocator::AllocOptions>()?;
     m.add_class::<allocator::KVCacheEngine>()?;
+    m.add_class::<prefix_index::GroupConfig>()?;
     m.add_class::<prefix_index::NativeBlockView>()?;
     Ok(())
 }

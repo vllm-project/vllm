@@ -15,8 +15,8 @@ use rustc_hash::FxHashMap;
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::mamba::{MambaRequestState, MambaTipMap};
 use crate::prefix_index::{
-    GroupConfigTuple, GroupPolicy, NativeBlockView, PrefixIndex, SparseBlockTable,
-    extract_hash_boxed, pack_sparse_groups_to_pybytes,
+    GroupConfig, GroupPolicy, NativeBlockView, PrefixIndex, SparseBlockTable, extract_hash_boxed,
+    pack_sparse_groups_to_pybytes,
 };
 
 type BatchAllocResult<'py> = (usize, Vec<usize>, Bound<'py, PyBytes>, Vec<usize>);
@@ -79,6 +79,79 @@ impl ComputedGroups<'_> {
         match self {
             Self::Borrowed(slice) => slice,
             Self::Owned(vec) => vec,
+        }
+    }
+}
+
+/// Optional per-call parameters for `KVCacheEngine::allocate_slots`.
+/// Omitted (`None`) on the common admission/decode hot path for zero overhead.
+#[pyclass]
+pub(crate) struct AllocOptions {
+    pub(crate) num_external_computed_tokens: usize,
+    pub(crate) num_encoder_tokens: usize,
+    pub(crate) computed_groups: Option<Vec<SparseBlockTable>>,
+    pub(crate) delay_cache_blocks: bool,
+    pub(crate) num_prompt_tokens: Option<usize>,
+    pub(crate) prefill_end: usize,
+    pub(crate) shared_prefix_boundary: usize,
+    pub(crate) req_num_computed_tokens: usize,
+    pub(crate) reserved_blocks: usize,
+    pub(crate) watermark_blocks: usize,
+    pub(crate) full_num_tokens: Option<usize>,
+    pub(crate) skip_zeroing_group_ids: Vec<usize>,
+    pub(crate) reclaim_callback: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl AllocOptions {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        num_external_computed_tokens=0,
+        num_encoder_tokens=0,
+        computed_lists=None,
+        delay_cache_blocks=false,
+        num_prompt_tokens=None,
+        prefill_end=0,
+        shared_prefix_boundary=0,
+        req_num_computed_tokens=0,
+        reserved_blocks=0,
+        watermark_blocks=0,
+        full_num_tokens=None,
+        skip_zeroing_group_ids=vec![],
+        reclaim_callback=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        num_external_computed_tokens: usize,
+        num_encoder_tokens: usize,
+        computed_lists: Option<Vec<Vec<u32>>>,
+        delay_cache_blocks: bool,
+        num_prompt_tokens: Option<usize>,
+        prefill_end: usize,
+        shared_prefix_boundary: usize,
+        req_num_computed_tokens: usize,
+        reserved_blocks: usize,
+        watermark_blocks: usize,
+        full_num_tokens: Option<usize>,
+        skip_zeroing_group_ids: Vec<usize>,
+        reclaim_callback: Option<Py<PyAny>>,
+    ) -> Self {
+        Self {
+            num_external_computed_tokens,
+            num_encoder_tokens,
+            computed_groups: computed_lists
+                .map(|lists| lists.into_iter().map(SparseBlockTable::from_dense).collect()),
+            delay_cache_blocks,
+            num_prompt_tokens,
+            prefill_end,
+            shared_prefix_boundary,
+            req_num_computed_tokens,
+            reserved_blocks,
+            watermark_blocks,
+            full_num_tokens,
+            skip_zeroing_group_ids,
+            reclaim_callback,
         }
     }
 }
@@ -167,10 +240,13 @@ impl KVCacheEngine {
     fn resolve_computed_groups<'a>(
         &self,
         computed_view: Option<&'a NativeBlockView>,
+        computed_slice: Option<&'a [SparseBlockTable]>,
         computed_lists: Option<Vec<Vec<u32>>>,
     ) -> ComputedGroups<'a> {
         if let Some(view) = computed_view {
             ComputedGroups::Borrowed(&view.groups)
+        } else if let Some(slice) = computed_slice {
+            ComputedGroups::Borrowed(slice)
         } else if let Some(lists) = computed_lists {
             ComputedGroups::Owned(lists.into_iter().map(SparseBlockTable::from_dense).collect())
         } else {
@@ -345,8 +421,22 @@ impl KVCacheEngine {
                     } else {
                         1 + num_speculative_blocks
                     };
-                    let num_table_new = req.saturating_sub(group.total_len() + table_len).min(cap);
-                    let has_partial = (!group.is_empty()
+                    let mut skip_in_group = 0usize;
+                    let mut num_hit_blocks = group.total_len() + table_len;
+                    let mut num_external_blocks = 0usize;
+                    if p.total_computed_tokens > p.num_local_computed_tokens && table_len == 0 {
+                        // Adopting an external hit: blocks before its last state are
+                        // nulled, and the block holding that state is taken on top of
+                        // the chunk's own blocks, so it stays outside the per-step cap.
+                        skip_in_group = policy.skipped_tokens(p.total_computed_tokens) / block_size;
+                        let num_local_blocks = skip_in_group.max(group.total_len());
+                        num_hit_blocks =
+                            num_local_blocks.max(p.total_computed_tokens.div_ceil(block_size));
+                        num_external_blocks = num_hit_blocks - num_local_blocks;
+                    }
+                    let remaining_computed_len = group.total_len().saturating_sub(skip_in_group);
+                    let num_table_new = req.saturating_sub(num_hit_blocks).min(cap);
+                    let has_partial = (remaining_computed_len > 0
                         && !p.num_local_computed_tokens.is_multiple_of(block_size))
                         || grp_opt.is_some_and(|g| g.partial_hit.is_some());
                     let ckpt_pos = self.select_mamba_prefill_checkpoint(
@@ -359,7 +449,8 @@ impl KVCacheEngine {
                     num_table_new
                         + usize::from(has_partial)
                         + usize::from(ckpt_pos > 0)
-                        + self.pool.count_evictable(&group.blocks)?
+                        + num_external_blocks
+                        + self.pool.count_evictable(group.live_from(skip_in_group))?
                 }
                 _ => {
                     let eff_tokens = match policy {
@@ -954,7 +1045,7 @@ impl KVCacheEngine {
         needs_kv_cache_zeroing: bool,
         track_metrics: bool,
         retention_interval: Option<usize>,
-        group_configs: Vec<GroupConfigTuple>,
+        group_configs: Vec<GroupConfig>,
     ) -> PyResult<Self> {
         if scheduler_block_size == 0
             || hash_block_size == 0
@@ -1135,51 +1226,43 @@ impl KVCacheEngine {
         num_tokens,
         num_tokens_main_model,
         num_local_computed_tokens,
-        num_external_computed_tokens=0,
-        num_encoder_tokens=0,
         computed_view=None,
-        computed_lists=None,
         block_hashes=None,
         num_tokens_to_cache=0,
-        delay_cache_blocks=false,
         processed_computed_tokens=0,
-        num_prompt_tokens=None,
-        prefill_end=0,
-        shared_prefix_boundary=0,
-        req_num_computed_tokens=0,
-        reserved_blocks=0,
-        watermark_blocks=0,
-        full_num_tokens=None,
-        skip_zeroing_group_ids=vec![],
-        reclaim_callback=None,
+        options=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn allocate_slots(
         &mut self,
+        py: Python<'_>,
         request_id: &str,
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_local_computed_tokens: usize,
-        num_external_computed_tokens: usize,
-        num_encoder_tokens: usize,
         computed_view: Option<&NativeBlockView>,
-        computed_lists: Option<Vec<Vec<u32>>>,
         block_hashes: Option<&Bound<'_, PyAny>>,
         num_tokens_to_cache: usize,
-        delay_cache_blocks: bool,
         processed_computed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-        prefill_end: usize,
-        shared_prefix_boundary: usize,
-        req_num_computed_tokens: usize,
-        reserved_blocks: usize,
-        watermark_blocks: usize,
-        full_num_tokens: Option<usize>,
-        skip_zeroing_group_ids: Vec<usize>,
-        reclaim_callback: Option<&Bound<'_, PyAny>>,
+        options: Option<&AllocOptions>,
     ) -> PyResult<Option<NativeBlockView>> {
-        let has_explicit_computed = computed_view.is_some() || computed_lists.is_some();
-        let resolved = self.resolve_computed_groups(computed_view, computed_lists);
+        let num_external_computed_tokens = options.map_or(0, |o| o.num_external_computed_tokens);
+        let num_encoder_tokens = options.map_or(0, |o| o.num_encoder_tokens);
+        let opt_computed = options.and_then(|o| o.computed_groups.as_deref());
+        let delay_cache_blocks = options.is_some_and(|o| o.delay_cache_blocks);
+        let num_prompt_tokens = options.and_then(|o| o.num_prompt_tokens);
+        let prefill_end = options.map_or(0, |o| o.prefill_end);
+        let shared_prefix_boundary = options.map_or(0, |o| o.shared_prefix_boundary);
+        let req_num_computed_tokens = options.map_or(0, |o| o.req_num_computed_tokens);
+        let reserved_blocks = options.map_or(0, |o| o.reserved_blocks);
+        let watermark_blocks = options.map_or(0, |o| o.watermark_blocks);
+        let full_num_tokens = options.and_then(|o| o.full_num_tokens);
+        let skip_zeroing_group_ids: &[usize] =
+            options.map_or(&[], |o| o.skip_zeroing_group_ids.as_slice());
+        let reclaim_callback = options.and_then(|o| o.reclaim_callback.as_ref());
+
+        let has_explicit_computed = computed_view.is_some() || opt_computed.is_some();
+        let resolved = self.resolve_computed_groups(computed_view, opt_computed, None);
         let computed_groups = resolved.as_slice();
 
         let unclamped_total = num_local_computed_tokens + num_external_computed_tokens;
@@ -1225,7 +1308,8 @@ impl KVCacheEngine {
         if deficit > 0 {
             let any_computed = computed_groups.iter().any(|g| !g.is_empty());
             let reclaimed = if !any_computed && let Some(cb) = reclaim_callback {
-                cb.call1((request_id, deficit, available - watermark_blocks as isize))?
+                cb.bind(py)
+                    .call1((request_id, deficit, available - watermark_blocks as isize))?
                     .is_truthy()?
             } else {
                 false
@@ -1243,7 +1327,7 @@ impl KVCacheEngine {
                 num_local_computed_tokens,
                 num_external_computed_tokens,
                 num_tokens_main_model,
-                &skip_zeroing_group_ids,
+                skip_zeroing_group_ids,
             )?;
         }
 
@@ -1637,7 +1721,7 @@ impl KVCacheEngine {
         num_prompt_tokens: Option<usize>,
         apply_admission_cap: bool,
     ) -> PyResult<usize> {
-        let resolved = self.resolve_computed_groups(computed_view, computed_lists);
+        let resolved = self.resolve_computed_groups(computed_view, None, computed_lists);
         self.blocks_to_allocate(&AllocCheckParams {
             request_id,
             num_tokens,
