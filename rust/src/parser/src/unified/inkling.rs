@@ -13,7 +13,9 @@ use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::{Format, TokenFormat, TokenValue};
 use xgrammar_structural_tag::tool::ToolChoiceValue;
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, token_id};
+use super::{
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
+};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, OutputGrammarError};
 use crate::tool::json::{
     JsonToolCallConfig, JsonToolCallEvent, JsonToolCallWhitespace, JsonToolInput,
@@ -250,16 +252,13 @@ impl InklingUnifiedParser {
         uncommitted.push_str(&self.buffer.take().text);
         uncommitted
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for InklingUnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer.clear();
         self.emitted_tool_count = 0;
@@ -522,7 +521,7 @@ mod tests {
     use crate::tool::Tool;
     use crate::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
     use thiserror_ext::AsReport;
-    use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer};
+    use vllm_tokenizer::{AddedTokens, DecodedText, TokenAnchor, TokenAttribution, Tokenizer};
 
     /// One token per character; `inkling2` adds Inkling2's native
     /// `<|content_xml|>` spelling.
@@ -531,16 +530,13 @@ mod tests {
     }
 
     impl Tokenizer for FakeTokenizer {
-        fn encode(
+        fn encode_with(
             &self,
             text: &str,
             _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
         ) -> vllm_tokenizer::Result<Vec<u32>> {
             Ok(text.chars().map(u32::from).collect())
-        }
-
-        fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
-            self.encode(text, false)
         }
 
         fn decode(
@@ -949,16 +945,13 @@ mod tests {
         struct MissingTokenizer;
 
         impl Tokenizer for MissingTokenizer {
-            fn encode(
+            fn encode_with(
                 &self,
                 _text: &str,
                 _add_special_tokens: bool,
+                _added_tokens: AddedTokens,
             ) -> vllm_tokenizer::Result<Vec<u32>> {
                 Ok(vec![])
-            }
-
-            fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
-                self.encode(text, false)
             }
 
             fn decode(

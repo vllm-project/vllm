@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod cli;
+mod dry_run;
 
 use std::env;
 use std::ffi::OsStr;
@@ -13,11 +14,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use thiserror_ext::AsReport as _;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use vllm_chat::ModelRegistry;
 use vllm_managed_engine::ManagedEngineHandle;
 use vllm_mm_cache::MmProcessorShmCache;
+use vllm_remote_llm::GrpcLlm;
+use vllm_server::{LlmSource, Server};
 use vllm_tracing::LogLevel;
 
-use crate::cli::{BenchCommand, Cli, Command, frontend_ipc_handshake_address};
+use crate::cli::{ArgsJsonError, BenchCommand, Cli, Command, frontend_ipc_handshake_address};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -159,15 +163,50 @@ fn main() -> ExitCode {
     }
 }
 
+/// The model families `vllm-rs` serves.
+fn model_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    // TODO: assemble the families here once they move out of `vllm-chat`.
+    registry.register(vllm_chat::register_builtin_models);
+    registry
+}
+
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Frontend(args) => args.into_config().into_server().serve(shutdown_signal()).await,
+        Command::Frontend(args) if args.dry_run => {
+            let outcome = match args.into_config() {
+                Ok(config) => config
+                    .into_server(model_registry())
+                    .dry_run()
+                    .await
+                    .map_err(|error| error.as_report().to_string()),
+                Err(ArgsJsonError::Rejected(reason)) => Err(reason),
+                // The launcher and this frontend disagree on the contract, so
+                // the check itself broke.
+                Err(error @ ArgsJsonError::Malformed(_)) => return Err(error.into()),
+            };
+            dry_run::report(outcome)
+        }
+        Command::Frontend(args) => {
+            args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
+        }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
             vllm_bench::run(bench_args).await
         }
         Command::Serve(args) => {
             args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
+            let registry = model_registry();
+            let server_config = args.to_server_config();
+            if let Some(url) = &args.remote_generation_url {
+                // Generation runs on a remote gRPC endpoint: no Python engine to
+                // launch and no engine-core handshake, so serve over a `GrpcLlm`.
+                let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)?;
+                return Server::new(server_config, LlmSource::Provided(Box::new(llm)), registry)
+                    .serve(shutdown_signal())
+                    .await;
+            }
+
             let topology = args.data_parallel_lb.resolve(&args.managed_engine, args.headless)?;
             let handshake_port = args.managed_engine.resolve_handshake_port()?;
 
@@ -182,8 +221,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                     engine_count = args.managed_engine.data_parallel_size,
                     "running Rust frontend without a managed local Python engine"
                 );
-                let config = args.to_frontend_config(handshake_address, &topology);
-                return config.into_server().serve(shutdown_signal()).await;
+                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
+                return Server::new(
+                    server_config,
+                    LlmSource::EngineCore(engine_core_config),
+                    registry,
+                )
+                .serve(shutdown_signal())
+                .await;
             }
 
             let shutdown_timeout = args.runtime.shutdown_timeout();
@@ -199,6 +244,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 &topology,
                 client_handshake_address.clone(),
                 mm_cache_config.as_ref(),
+                &registry,
             );
             // The workers open the segment during startup.
             let mm_cache = mm_cache_config
@@ -223,14 +269,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                     Ok(())
                 })
             } else {
-                let config = args.to_frontend_config(handshake_address, &topology);
+                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    let result = config
-                        .into_server()
-                        .with_mm_processor_cache(mm_cache)
-                        .serve(shutdown)
-                        .await;
+                    let result = Server::new(
+                        server_config,
+                        LlmSource::EngineCore(engine_core_config),
+                        registry,
+                    )
+                    .with_mm_processor_cache(mm_cache)
+                    .serve(shutdown)
+                    .await;
                     if result.is_ok() {
                         info!("OpenAI server shut down gracefully");
                     }
@@ -290,7 +339,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
         }
         Command::Render(args) => {
-            vllm_server::serve_render(args.into_config(), shutdown_signal()).await
+            vllm_server::serve_render(args.into_config(), model_registry(), shutdown_signal()).await
         }
     }
 }
