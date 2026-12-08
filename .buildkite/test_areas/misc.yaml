@@ -1053,6 +1053,7 @@ steps:
     - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
+    - pytest -v -s tests/v1/determinism/test_vision_conv3d_batch_invariance.py
   mirror:
     amd:
       label: ":amd: (MI355) Batch Invariance"

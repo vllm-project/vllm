@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.determinism.batch_invariant import linear_batch_invariant
 from vllm.model_executor.layers.conv import Conv3dLayer
@@ -22,6 +23,7 @@ pytestmark = pytest.mark.skipif(
 )
 def test_patch_projection_is_batch_invariant(monkeypatch, bias, kernel, size):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     rng = torch.Generator().manual_seed(43)
 
     def sample(shape):
@@ -72,6 +74,7 @@ def test_patch_projection_is_batch_invariant(monkeypatch, bias, kernel, size):
 )
 def test_patch_projection_fallback(monkeypatch, enabled, overrides):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     kwargs = {"stride": 2} | overrides
     with set_current_vllm_config(VllmConfig()), torch.inference_mode():
         layer = Conv3dLayer(2, 4, 2, **kwargs).cuda()
@@ -80,6 +83,7 @@ def test_patch_projection_fallback(monkeypatch, enabled, overrides):
         x = torch.ones((2, 2, 6, 6, 6), device="cuda")
         expected = [layer.forward_native(x), layer.forward_cuda(x)]
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(enabled)))
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", enabled)
         with patch("vllm.model_executor.layers.conv.linear_batch_invariant") as project:
             for forward, reference in zip(
                 (layer.forward_native, layer.forward_cuda), expected, strict=True
