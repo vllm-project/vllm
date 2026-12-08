@@ -6,8 +6,9 @@ from typing import Any
 import pytest
 
 from tests.utils import single_gpu_only
-from vllm import SamplingParams
+from vllm import SamplingParams, TokensPrompt
 from vllm.config import CompilationConfig, CUDAGraphMode
+from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.platforms import current_platform
 
 from ...utils import get_spec_decode_metric_value
@@ -17,6 +18,47 @@ PLACEHOLDER_REGRESSION_PROMPT = "The capital of France is"
 PLACEHOLDER_REGRESSION_MAX_TOKENS = 16
 PLACEHOLDER_REGRESSION_ALLOWED_TOKEN_ID = 42
 PLACEHOLDER_REGRESSION_NUM_SPEC_TOKENS = 3
+
+
+@single_gpu_only
+def test_mtp_prefill_only_single_token_prefix_hit(vllm_runner):
+    """A repeated prompt can use its cached Mamba state with zero draft slots."""
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "prefill_skip_draft_verification": True,
+        },
+        kv_transfer_config={
+            "kv_connector": "SimpleCPUOffloadConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {"num_cpu_blocks": 1, "lazy_offload": True},
+        },
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        max_model_len=2048,
+        max_num_seqs=1,
+        block_size=None,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        compilation_config=CompilationConfig(
+            prefill_cudagraph_capture_token_sizes=[1],
+            decode_cudagraph_capture_request_sizes=[1],
+        ),
+    ) as runner:
+        config = runner.llm.llm_engine.vllm_config
+        assert config.num_speculative_tokens == 3
+        assert get_mamba_num_speculative_blocks(config) == 0
+        block_size = config.cache_config.mamba_block_size
+        assert block_size is not None
+        text = "Paris, France. " * block_size + PLACEHOLDER_REGRESSION_PROMPT
+        token_ids = runner.llm.get_tokenizer().encode(text)
+        prompt = TokensPrompt(prompt_token_ids=token_ids[-(block_size + 1) :])
+        params = SamplingParams(temperature=0, max_tokens=1)
+        (cold,) = runner.llm.generate([prompt], params)
+        (hit,) = runner.llm.generate([prompt], params)
+        assert hit.num_cached_tokens == block_size
+        assert hit.outputs[0].token_ids == cold.outputs[0].token_ids
 
 
 @pytest.mark.parametrize(
