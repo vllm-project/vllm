@@ -808,7 +808,9 @@ class Scheduler(SchedulerInterface):
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
-        # request there is nobody to starve, so let it use the whole budget.
+        # request there is nobody to starve, so let it use the whole budget
+        # (except under pipeline parallelism, see
+        # `_effective_long_prefill_threshold`).
         num_running, num_waiting = self.get_request_counts()
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
             num_running + num_waiting
@@ -3404,7 +3406,14 @@ class Scheduler(SchedulerInterface):
 
     def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
         scheduler_config = self.scheduler_config
-        if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
+        if not scheduler_config.enable_chunked_prefill:
+            return 0
+        # A lone prefill has nobody to starve, so it normally runs uncapped.
+        # With pipeline parallelism the cap still pays off for a lone prefill:
+        # its chunks overlap across the pipeline stages, while an uncapped
+        # prefill makes each stage wait for the whole prompt on the previous
+        # one.
+        if num_eligible_reqs <= 1 and not self.use_pp:
             return 0
         threshold = scheduler_config.long_prefill_token_threshold
         if threshold <= 0 or not self.adaptive_long_prefill_threshold:
@@ -3412,7 +3421,7 @@ class Scheduler(SchedulerInterface):
         # Floor the cap at a fair share of the input budget so it never
         # cuts a request below max_num_batched_tokens / num requests.
         max_num_batched_tokens = scheduler_config.max_num_batched_tokens
-        return max(threshold, max_num_batched_tokens // num_eligible_reqs)
+        return max(threshold, max_num_batched_tokens // max(num_eligible_reqs, 1))
 
     def collect_dp_state(self) -> Sequence[float] | None:
         return None if self.prefill_hold is None else self.prefill_hold.local_row()

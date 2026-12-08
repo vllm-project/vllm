@@ -2182,6 +2182,37 @@ def test_long_prefill_threshold_ignored_when_alone():
     assert output.num_scheduled_tokens[request.request_id] == 1024
 
 
+def test_long_prefill_threshold_applies_when_alone_with_pp():
+    """Under pipeline parallelism a lone long prefill is still capped, so its
+    chunks can overlap across the pipeline stages."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=400,
+        pipeline_parallel_size=2,
+    )
+    request = create_requests(num_requests=1, num_tokens=2000)[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == 400
+
+
+def test_long_prefill_threshold_adaptive_alone_with_pp():
+    """With the adaptive flag, the fair share of a lone request is the whole
+    budget, so a lone prefill under pipeline parallelism stays uncapped."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=400,
+        long_prefill_token_threshold_adaptive=True,
+        pipeline_parallel_size=2,
+    )
+    request = create_requests(num_requests=1, num_tokens=2000)[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == 1024
+
+
 def test_long_prefill_threshold_applies_with_other_requests():
     """The threshold caps the prefill as soon as another request is queued."""
     scheduler = create_scheduler(
