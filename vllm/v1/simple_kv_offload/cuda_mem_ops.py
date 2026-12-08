@@ -63,12 +63,12 @@ _ROCM_DEFAULT_MAX_BATCH_DESCRIPTORS = 8192
 
 
 def _resolve_max_batch_descriptors() -> int:
-    """Max copy descriptors to pass to one batch-memcpy call (0 = unlimited).
+    """Platform-wide descriptor cap (0 = use the transfer-specific default).
 
     ROCm's `hipMemcpyBatchAsync` faults above 8192 descriptors per call, so
     on ROCm we cap and chunk larger transfers. CUDA's `cuMemcpyBatchAsync`
-    handles arbitrary counts and is left uncapped. Set
-    `VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS` (>0) to override on any platform.
+    also accepts a transfer-specific cap for restores overlapping compute.
+    Set `VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS` (>0) to override either.
     """
     global _max_batch_descriptors
     if _max_batch_descriptors is None:
@@ -191,6 +191,7 @@ class BatchMemcpyParams(NamedTuple):
     # cuMemcpyBatchAsync() with fail_idx for backward compatibility
     fail_idx: ctypes.c_size_t
     stream_handle: int  # raw cudaStream_t / CUstream
+    restore_max_descriptors: int = 0
 
 
 def build_params(
@@ -258,9 +259,7 @@ def copy_blocks(
     sz_all = np.repeat(params.bpb, n)
     total = n * params.num_layers
 
-    # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
-    # CUDA is uncapped (max_desc == 0) and issues a single call.
-    max_desc = _resolve_max_batch_descriptors()
+    max_desc = _resolve_max_batch_descriptors() or params.restore_max_descriptors
     step = total if max_desc <= 0 else max_desc
     for off in range(0, total, step):
         cnt = min(step, total - off)

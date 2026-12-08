@@ -56,6 +56,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
 )
+from vllm.v1.simple_kv_offload import cuda_mem_ops
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
@@ -313,6 +314,7 @@ class _RecordingBackend:
         event_idx,
         events_list,
         wait_event=None,
+        overlap_compute=False,
     ) -> None:
         self.calls.append({"is_store": is_store, "wait_event": wait_event})
 
@@ -374,6 +376,47 @@ def test_build_params_src_access_order():
         gpu, cpu, stream, src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
     )
     assert ordered.attrs.srcAccessOrder == CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA restore batching")
+@pytest.mark.parametrize(
+    "overlap, override, expected",
+    [(True, 0, [2, 2, 1]), (False, 0, [5]), (True, 3, [3, 2])],
+)
+def test_restore_batches_preserve_block_mapping(
+    monkeypatch, overlap, override, expected
+):
+    host = torch.empty((5, 16 << 20), dtype=torch.uint8, pin_memory=True)
+    for index, block in enumerate(host):
+        block.fill_(index + 1)
+    device = torch.empty_like(host, device="cuda")
+    stream = torch.cuda.Stream()
+    backend = DmaCopyBackend()
+    backend.init({"k": device}, {"k": host}, device.device, stream, torch.cuda.Stream())
+    assert cuda_mem_ops._batch_memcpy is not None
+    fn, attrs = cuda_mem_ops._batch_memcpy
+    counts = []
+
+    def recorded_copy(dst, src, sizes, count, *args):
+        counts.append(count)
+        return fn(dst, src, sizes, count, *args)
+
+    monkeypatch.setattr(cuda_mem_ops, "_batch_memcpy", (recorded_copy, attrs))
+    monkeypatch.setattr(cuda_mem_ops, "_max_batch_descriptors", override)
+    order = [3, 0, 4, 2, 1]
+    events: list[tuple[int, torch.Event]] = []
+    try:
+        backend.launch_copy(
+            order, list(range(5)), False, 1, events, overlap_compute=overlap
+        )
+    finally:
+        backend.shutdown()
+    ((event_id, done),) = events
+    assert event_id == 1
+    done.synchronize()
+    assert counts == expected
+    for index, src in enumerate(order):
+        assert torch.equal(device[index].cpu(), host[src])
 
 
 @pytest.mark.parametrize("layout", list(KVCacheLayout))

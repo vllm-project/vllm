@@ -2380,7 +2380,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Max descriptors per CPU-KV-offload batch-memcpy call. 0 = platform default
     # (ROCm chunks at 8192, since hipMemcpyBatchAsync faults above that on
-    # rocm 7.14/7.15 when batch copy is optimized; CUDA uncapped). Set >0 to override.
+    # ROCm 7.14/7.15; SimpleCPUOffloadConnector limits CUDA restore batches
+    # by byte size when overlapping compute). Set >0 to override.
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
     ),

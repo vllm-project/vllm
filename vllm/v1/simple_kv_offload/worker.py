@@ -327,7 +327,7 @@ class SimpleCPUOffloadWorker:
     def clear_connector_metadata(self) -> None:
         self._connector_metadata = None
 
-    def start_load_kv(self) -> None:
+    def start_load_kv(self, *, overlap_compute: bool = False) -> None:
         # Invoked after the forward launch on steps without sync loads
         # (SchedulerOutput.has_sync_kv_loads), so the CPU-side block copy
         # op overhead (~5ms) stays hidden behind GPU compute. Stores are
@@ -342,6 +342,7 @@ class SimpleCPUOffloadWorker:
                 is_store=False,
                 event_idx=metadata.load_event,
                 events_list=self._load_events,
+                overlap_compute=overlap_compute,
             )
 
     def wait_for_save(self) -> None:

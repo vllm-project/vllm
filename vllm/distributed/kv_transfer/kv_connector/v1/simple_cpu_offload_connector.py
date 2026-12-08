@@ -252,7 +252,9 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         if self.worker_handler is not None:
-            self.worker_handler.start_load_kv()
+            self.worker_handler.start_load_kv(
+                overlap_compute=bool(kwargs.get("num_tokens"))
+            )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass  # Always load asynchronously, issued in start_load_kv()
