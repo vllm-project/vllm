@@ -144,6 +144,66 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
     assert batch.num_reqs == len(seq_lens) == expected_num_reqs
 
 
+@pytest.mark.parametrize("every_step", [False, True])
+@pytest.mark.parametrize("is_profile", [False, True])
+def test_dummy_run_decode_count_every_step_flag(monkeypatch, every_step, is_profile):
+    """Without a layer that splits inside piecewise graphs (flag off), only the
+    profile run writes the GPU decode count (0) and warm-up runs write none.
+    With one (flag on), every dummy run writes the count: 0 for the profile
+    run, all rows of a uniform decode batch otherwise, marked for other
+    consumers only (decode_count_only) outside profiling."""
+    runner = Mock(
+        lora_config=None,
+        is_encoder_decoder=False,
+        pcp_manager=None,
+        device_split=True,
+        decode_count_every_step=every_step,
+        decode_query_len=1,
+        max_model_len=1024,
+        max_num_reqs=8,
+        input_buffers=InputBuffers(
+            max_num_reqs=8, max_num_tokens=8, device=torch.device("cpu")
+        ),
+    )
+    runner.input_buffers.num_decode_tokens.fill_(-1)
+    runner.gather_batch_req_state.return_value = (None, 1)
+    dummy_batches = []
+
+    def stop(input_batch, *args):
+        dummy_batches.append(input_batch)
+        raise _StopAfterDummyBatch
+
+    runner.prepare_dummy_attn.side_effect = stop
+    # A uniform decode batch of 4 requests, one token each.
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=4
+    )
+    monkeypatch.setattr(
+        model_runner_module, "dispatch_cg_and_sync_dp", Mock(return_value=(desc, None))
+    )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {f"_dummy_req_{i}": 1 for i in range(4)}
+    scheduler_output.total_num_scheduled_tokens = 4
+
+    with pytest.raises(_StopAfterDummyBatch):
+        GPUModelRunner.execute_model(
+            runner, scheduler_output, dummy_run=True, is_profile=is_profile
+        )
+
+    (batch,) = dummy_batches
+    if not every_step:
+        if is_profile:
+            assert int(batch.num_decode_tokens) == 0
+        else:
+            assert batch.num_decode_tokens is None
+            assert int(runner.input_buffers.num_decode_tokens) == -1  # no launch
+        assert not batch.decode_count_only
+        return
+    assert batch.num_decode_tokens is runner.input_buffers.num_decode_tokens
+    assert int(batch.num_decode_tokens) == (0 if is_profile else 4)
+    assert batch.decode_count_only == (not is_profile)
+
+
 def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.is_last_pp_rank = False

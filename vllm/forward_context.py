@@ -165,6 +165,11 @@ class ForwardContext:
     # and NVFP4 hybrid layers split their rows with it on the GPU. None when
     # the producer does not set it: those layers then use the host rule.
     num_decode_tokens: torch.Tensor | None = None
+    # True when the count is set for other consumers only (every-step mode,
+    # phase_split.model_counts_every_step: capture, warm-up, decode-only and
+    # FULL steps): splitting-op layers then keep the host rule
+    # (phase_split.device_split returns None).
+    decode_count_only: bool = False
 
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
@@ -241,6 +246,7 @@ def create_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     num_decode_tokens: torch.Tensor | None = None,
+    decode_count_only: bool = False,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -260,6 +266,7 @@ def create_forward_context(
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
         num_decode_tokens=num_decode_tokens,
+        decode_count_only=decode_count_only,
     )
 
 
@@ -291,6 +298,7 @@ def set_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     num_decode_tokens: torch.Tensor | None = None,
+    decode_count_only: bool = False,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -359,6 +367,7 @@ def set_forward_context(
         skip_compiled,
         is_padding=is_padding,
         num_decode_tokens=num_decode_tokens,
+        decode_count_only=decode_count_only,
     )
 
     try:

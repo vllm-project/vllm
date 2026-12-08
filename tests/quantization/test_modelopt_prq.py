@@ -2467,6 +2467,39 @@ def test_device_split_uses_the_step_count():
         assert phase_split.device_split(20, None) is None  # built outside an engine
 
 
+def test_every_step_decode_count():
+    """Every-step mode (a layer that splits inside piecewise graphs, e.g. the
+    SM100 CuTe DSL MoE): the count is written on every step, also decode-only
+    and capture steps, and `decode_count_only` keeps splitting-op layers on
+    their host rule there. Without such a layer the mode is off."""
+    import vllm.forward_context as forward_context
+    from vllm.config import VllmConfig
+    from vllm.model_executor.layers.quantization.utils import phase_split
+
+    model = torch.nn.Sequential(torch.nn.Linear(1, 1), torch.nn.Linear(1, 1))
+    phase_split.enable_device_split(model[0])
+    assert phase_split.model_uses_device_split(model)
+    assert not phase_split.model_counts_every_step(model)
+    phase_split.enable_device_split(model[1], every_step=True)
+    assert phase_split.model_counts_every_step(model)
+
+    buffer = torch.full((1,), -1, dtype=torch.int32)
+    loc = torch.tensor([0, 1, 2, 3, 4100], dtype=torch.int32)
+    assert phase_split.write_decode_count(buffer, 4100, True, loc) is buffer
+    assert int(buffer) == 3  # mixed step: leading decode rows
+    phase_split.write_decode_count(buffer, 4, False)
+    assert int(buffer) == 4  # decode-only step: all rows
+    phase_split.write_decode_count(buffer, 0, False)
+    assert int(buffer) == 0  # non-uniform capture
+
+    config = VllmConfig()
+    with forward_context.set_forward_context(
+        None, config, num_decode_tokens=buffer, decode_count_only=True
+    ):
+        assert phase_split.device_decode_count() is buffer
+        assert phase_split.device_split(20, 8) is None
+
+
 def test_prq_runtimes_split_rows_on_the_gpu_count(monkeypatch):
     """With the GPU decode count, a call of more rows than the decode bound runs
     A4 on all rows and A16 on the first `bound` rows (pieces of the decode

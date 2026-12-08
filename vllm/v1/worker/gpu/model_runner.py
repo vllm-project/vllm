@@ -215,6 +215,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # Whether this runner's model has a layer that uses the GPU decode/prefill
     # split (phase_split); set in load_model.
     device_split = False
+    # Whether a layer reads the count inside piecewise CUDA graphs, so the
+    # count is written on every step, in capture and in warm-up
+    # (phase_split.model_counts_every_step); set in load_model.
+    decode_count_every_step = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -466,6 +470,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.speculator.free_unused_weights(self.model)
         time_after_load = time.perf_counter()
         self.device_split = phase_split.model_uses_device_split(self.model)
+        self.decode_count_every_step = phase_split.model_counts_every_step(self.model)
 
         self.model_memory_usage = m.consumed_memory
         logger.info(
@@ -1620,19 +1625,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # read it between graph pieces); other steps keep the host rule. PCP
         # partitions rows per rank later, and a decode query wider than the
         # layers' bound (diffusion) keeps the host rule.
+        # Every-step mode (a layer that splits inside piecewise graphs, see
+        # phase_split.enable_device_split): the count is written on every step
+        # (captured graphs read the buffer at replay); steps without prefill
+        # rows and FULL steps mark it decode_count_only.
         num_decode_tokens = None
+        decode_count_only = False
         if (
             self.device_split
             and self.pcp_manager is None
             and self.decode_query_len <= phase_split.decode_query(self.vllm_config)
         ):
-            num_decode_tokens = phase_split.step_decode_count(
-                self.input_buffers.num_decode_tokens,
-                batch_req_state.has_prefill,
-                batch_desc.cg_mode == CUDAGraphMode.FULL,
-                query_start_loc[: num_reqs + 1],
-                phase_split.decode_query(self.vllm_config),
-            )
+            if self.decode_count_every_step:
+                num_decode_tokens = phase_split.write_decode_count(
+                    self.input_buffers.num_decode_tokens,
+                    num_tokens,
+                    batch_req_state.has_prefill,
+                    query_start_loc[: num_reqs + 1],
+                    phase_split.decode_query(self.vllm_config),
+                )
+                decode_count_only = (
+                    not batch_req_state.has_prefill
+                    or batch_desc.cg_mode == CUDAGraphMode.FULL
+                )
+            else:
+                num_decode_tokens = phase_split.step_decode_count(
+                    self.input_buffers.num_decode_tokens,
+                    batch_req_state.has_prefill,
+                    batch_desc.cg_mode == CUDAGraphMode.FULL,
+                    query_start_loc[: num_reqs + 1],
+                    phase_split.decode_query(self.vllm_config),
+                )
 
         # Get prefill tokens if any.
         if batch_req_state.has_prefill:
@@ -1712,6 +1735,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_draft_tokens_per_req=num_draft_tokens_per_req,
             num_admitted_draft_tokens=num_admitted_draft_tokens,
             num_decode_tokens=num_decode_tokens,
+            decode_count_only=decode_count_only,
             query_start_loc=query_start_loc,
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,
@@ -2078,14 +2102,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
-            if self.device_split and self.pcp_manager is None and is_profile:
-                # Memory profiling runs the GPU split path (A4 on all rows, A16
-                # on the first rows, the select; count 0), so its buffers count
-                # in the peak. Other dummy runs (warm-up, DP padding) keep the
-                # host rule.
-                input_batch.num_decode_tokens = (
-                    self.input_buffers.num_decode_tokens.zero_()
-                )
+            if self.device_split and self.pcp_manager is None:
+                if self.decode_count_every_step:
+                    # Every-step mode: profiling runs the split with count 0;
+                    # other dummy runs (warm-up, DP padding) get the count for
+                    # other consumers only: all rows of a uniform decode batch
+                    # (any configured decode width), else 0.
+                    uniform = (
+                        uniform_tok_count is not None
+                        and uniform_tok_count <= self.decode_query_len
+                    )
+                    input_batch.num_decode_tokens = phase_split.write_decode_count(
+                        self.input_buffers.num_decode_tokens,
+                        num_toks if uniform and not is_profile else 0,
+                        has_prefill=False,
+                    )
+                    input_batch.decode_count_only = not is_profile
+                elif is_profile:
+                    # Memory profiling runs the GPU split path (A4 on all rows,
+                    # A16 on the first rows, the select; count 0), so its
+                    # buffers count in the peak. Other dummy runs (warm-up, DP
+                    # padding) keep the host rule.
+                    input_batch.num_decode_tokens = (
+                        self.input_buffers.num_decode_tokens.zero_()
+                    )
             if self.pcp_manager is not None:
                 input_batch = self.pcp_manager.prepare_inputs_for_capture_or_profile(
                     input_batch
@@ -2273,6 +2313,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
                 num_decode_tokens=input_batch.num_decode_tokens,
+                decode_count_only=input_batch.decode_count_only,
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata

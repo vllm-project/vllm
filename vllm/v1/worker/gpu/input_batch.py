@@ -140,6 +140,8 @@ class InputBatch:
     # GPU int32 [1]: rows of the leading decode requests (ForwardContext
     # num_decode_tokens). Set only when a layer asks for it.
     num_decode_tokens: torch.Tensor | None = None
+    # The count is for other consumers only (ForwardContext.decode_count_only).
+    decode_count_only: bool = False
 
     @classmethod
     def make_dummy(

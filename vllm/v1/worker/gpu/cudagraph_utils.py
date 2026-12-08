@@ -37,6 +37,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils import phase_split
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
@@ -707,6 +708,16 @@ class ModelCudaGraphManager(CudaGraphManager):
             model_config.supports_multimodal_inputs or model_config.enable_prompt_embeds
         )
 
+        # Every-step mode (phase_split.model_counts_every_step): a layer runs
+        # the decode/prefill split inside the piecewise graphs, so each capture
+        # gets the GPU decode-row count in the persistent buffer the runner
+        # writes before every replay (under the runner's conditions).
+        decode_count = (
+            pcp_manager is None
+            and phase_split.model_counts_every_step(model)
+            and self.decode_query_len <= phase_split.decode_query(self.vllm_config)
+        )
+
         def persistent_like(x: torch.Tensor) -> torch.Tensor:
             return x.new_empty((max(max_tokens, x.shape[0]), *x.shape[1:]))
 
@@ -793,6 +804,17 @@ class ModelCudaGraphManager(CudaGraphManager):
                     )
                 )
 
+            # The count is written here, outside the graph: a uniform decode
+            # batch counts all rows, else 0. Splitting-op layers keep their
+            # host rule (decode_count_only).
+            num_decode_tokens = None
+            if decode_count:
+                num_decode_tokens = phase_split.write_decode_count(
+                    input_buffers.num_decode_tokens,
+                    num_tokens if desc.uniform_token_count is not None else 0,
+                    has_prefill=False,
+                )
+
             if desc.num_ubatches > 1:
                 # Prepare and park threads before capture; finish runs inside it.
                 assert self.ubatch_runner is not None
@@ -862,6 +884,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                     slot_mapping=slot_mappings,
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
+                    num_decode_tokens=num_decode_tokens,
+                    decode_count_only=True,
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside

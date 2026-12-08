@@ -30,14 +30,29 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
-def enable_device_split(layer: torch.nn.Module) -> None:
+def enable_device_split(layer: torch.nn.Module, every_step: bool = False) -> None:
     """Mark a layer that uses the split: Model Runner V2 then counts the decode
-    rows of each step on the GPU for its model (`model_uses_device_split`)."""
+    rows of each step on the GPU for its model (`model_uses_device_split`).
+
+    `every_step` is for layers that run the split inside piecewise CUDA graphs
+    (the SM100 CuTe DSL MoE): a graph captured for N rows replays for
+    pure-prefill, mixed and decode steps, so it reads the count on every step,
+    and the capture itself needs one. The runner then writes the count on
+    every step, in capture and in warm-up (`model_counts_every_step`). Without
+    such a layer, only non-FULL steps with prefill rows write it."""
     layer.uses_device_split = True
+    if every_step:
+        layer.decode_count_every_step = True
 
 
 def model_uses_device_split(model: torch.nn.Module) -> bool:
     return any(getattr(m, "uses_device_split", False) for m in model.modules())
+
+
+def model_counts_every_step(model: torch.nn.Module) -> bool:
+    """Whether a layer of `model` reads the GPU decode count inside piecewise
+    CUDA graphs (`enable_device_split(layer, every_step=True)`)."""
+    return any(getattr(m, "decode_count_every_step", False) for m in model.modules())
 
 
 def count_decode_tokens(
@@ -68,6 +83,26 @@ def step_decode_count(
     if not has_prefill or full_graph:
         return None
     return count_decode_tokens(query_start_loc, decode_query, out=out)
+
+
+def write_decode_count(
+    out: torch.Tensor,
+    num_tokens: int,
+    has_prefill: bool,
+    query_start_loc: torch.Tensor | None = None,
+    decode_query: int = 1,
+) -> torch.Tensor:
+    """Every-step mode (`model_counts_every_step`): write a step's decode-row
+    count into the persistent buffer `out` (int32 [1]) without a host sync. A
+    step with prefill rows counts its leading decode requests on the GPU
+    (`count_decode_tokens`); a decode-only step (1 + drafts rows per request)
+    counts its `num_tokens` real rows, a host int. Capture and dummy runs pass
+    `has_prefill` False and the decode rows they model (0 for a non-uniform
+    batch). Padded rows never count."""
+    if has_prefill:
+        assert query_start_loc is not None
+        return count_decode_tokens(query_start_loc, decode_query, out=out)
+    return out.fill_(num_tokens)
 
 
 def decode_bound(config) -> int:
@@ -277,10 +312,12 @@ def device_split(
     A call of at most `bound` rows runs all rows A16: (rows, None). A larger
     call runs A4 on all rows and A16 on the first `bound` rows, then
     `select_decode_rows(out, a16, count)`: (bound, count)."""
+    from vllm.forward_context import get_forward_context
+
     if bound is None:
         return None
     count = device_decode_count()
-    if count is None:
+    if count is None or getattr(get_forward_context(), "decode_count_only", False):
         return None
     if rows <= bound:
         return rows, None
