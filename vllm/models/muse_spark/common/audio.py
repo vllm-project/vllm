@@ -75,7 +75,7 @@ class DepthwiseCausalConv(nn.Module):
         x: torch.Tensor,
         cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """[B, T, D] -> [B, T, D]; ``cache`` is [B, D, kernel_size - 1] or None."""
+        """[B, T, D] -> [B, T, D]; `cache` is [B, D, kernel_size - 1] or None."""
         x = x.permute(0, 2, 1)  # [B, D, T]
 
         if cache is None:
@@ -168,7 +168,6 @@ class AutoEncoder(nn.Module):
         mlp_ratio: float = 4.0,
     ) -> None:
         super().__init__()
-        self.latent_channels = latent_channels
         self.patch_size = patch_size
         self.kernel_size = kernel_size
         self.data_channels = data_channels
