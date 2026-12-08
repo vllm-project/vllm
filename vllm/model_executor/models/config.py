@@ -1299,6 +1299,19 @@ class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
         model_config.pooler_config.seq_pooling_type = pooling_type
 
 
+class Llama4ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # The NoPE layers tune the attention temperature as the generation config
+        # says, by default only past 32K.
+        model_config = vllm_config.model_config
+        gen_config = model_config.try_get_generation_config()
+        gen_config.update(model_config.override_generation_config)
+        model_config.hf_text_config.attn_temperature_tuning = gen_config.get(
+            "attn_temperature_tuning", model_config.max_model_len > 32768
+        )
+
+
 class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
     """Config handler for LlamaNemotronVL embedding models."""
 
@@ -2029,6 +2042,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
+    "Llama4ForCausalLM": Llama4ForCausalLMConfig,
+    "Llama4ForConditionalGeneration": Llama4ForCausalLMConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,

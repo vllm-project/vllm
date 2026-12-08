@@ -7,7 +7,7 @@ import dataclasses
 
 import pytest
 from huggingface_hub import ResolvedRevision
-from transformers import AutoConfig
+from transformers import AutoConfig, GenerationConfig, Llama4TextConfig
 
 from vllm.config import AttentionConfig, CacheConfig, ModelConfig, VllmConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -67,14 +67,6 @@ def test_settings_outside_kv_keep_identity(kwargs):
         {"model_kwargs": {"quantization": "fp8_per_tensor"}},
         {"model_kwargs": {"hf_overrides": {"num_hidden_layers": 6}}},
         pytest.param(
-            {
-                "model_kwargs": {
-                    "override_generation_config": {"attn_temperature_tuning": True}
-                }
-            },
-            id="llama4-attn-temperature-tuning",
-        ),
-        pytest.param(
             {"attention_kwargs": {"indexer_kv_dtype": "fp8"}}, id="indexer-kv-dtype"
         ),
         {"attention_kwargs": {"use_non_causal": True}},
@@ -82,6 +74,20 @@ def test_settings_outside_kv_keep_identity(kwargs):
 )
 def test_settings_that_change_kv_change_identity(kwargs):
     assert _identity(**kwargs) != _identity()
+
+
+def test_generation_config_file_changes_llama4_identity(tmp_path, monkeypatch):
+    """Llama4's NoPE layers tune the attention temperature as the generation
+    config says, which changes the KV of every later layer."""
+    model = tmp_path / "llama4"
+    Llama4TextConfig(architectures=["Llama4ForCausalLM"]).save_pretrained(model)
+    identities = set()
+    for tuning in (True, False):
+        launch = tmp_path / str(tuning)
+        GenerationConfig(attn_temperature_tuning=tuning).save_pretrained(launch / "gen")
+        monkeypatch.chdir(launch)
+        identities.add(_identity(str(model), model_kwargs={"generation_config": "gen"}))
+    assert len(identities) == 2
 
 
 def test_moving_branch_identifies_weights_by_commit():
