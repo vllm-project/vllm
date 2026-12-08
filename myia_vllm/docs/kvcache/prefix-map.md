@@ -126,3 +126,23 @@ bas (57 % mesuré sur la fenêtre des deux spawns de calibration, trafic ambiant
    (débordement des socles vers les tiers RAM/fs).
 3. Toute nouvelle shape CC ou classe inconnue → identifier avant de conclure quoi que ce
    soit sur le cache.
+
+## Fenêtre du 08/12 — V3 : A/B d'amorçage sur un socle synthétique (#239)
+
+**Protocole.** 13:21:43→13:22:17Z, prod, 11 requêtes de génération à 1 jeton + 2 tokenisations, aucun changement de configuration. Socle = message system de 10 867 jetons (400 règles), message utilisateur différent par conversation. Instrument : `prompt_tokens_details.cached_tokens` du premier appel. Le préfixe nu a été vérifié préfixe strict (jeton à jeton) du rendu de la conversation via `/tokenize`.
+
+| bras | jetons servis par le cache au premier appel | délai |
+|---|---|---|
+| sans amorçage (2 conversations) | 0 pour la toute première ; **10 304** pour la suivante (**1 témoin sur 2**, le premier valant 0) | 6,3 à 10,5 s à froid ; 0,6 s |
+| amorçage par requête nue (`/v1/completions`) s'arrêtant à la frontière du socle | **10 864** (3 fois sur 3) | 0,6 à 0,9 s |
+| amorçage par requête de chat (socle + « Amorce. ») | **10 864** (2 fois sur 2) | 0,5 s |
+
+**Lecture.** Une requête qui s'arrête à la frontière du socle rend les 10 864 premiers jetons (socle arrondi à 16) réutilisables par toute nouvelle conversation. Le gain sur le hit naturel est de **+560 jetons par premier appel** : l'échantillon du 21/11 (0 jeton servi dans 3 cas sur 6) ne s'est pas reproduit.
+
+**La position 10 304 est expliquée (mesuré le 08/12 15:47Z).** `block_size` vaut **1 472** sur cette prod (`vllm:cache_config_info{block_size="1472", cache_dtype="nvfp4"}`) et **10 304 = 7 × 1 472 exactement**. C'est **l'état GDN** qui n'est réutilisable qu'à une frontière de son bloc complet ; le cache d'attention, lui, est interrogé finement (`partial_hash_hits_enabled`, présent dans notre arbre à `vllm/v1/core/kv_cache_utils.py`, docstring « *Whether aligned Mamba states support sub-block prefix-cache hits* »). Le hit naturel s'arrête donc au plus grand multiple de 1 472 sous le socle, mais un hit peut aussi s'arrêter **là où une requête s'est arrêtée** : c'est ce qui rend possible le 10 864 du bras amorcé, qui n'est pas un multiple de 1 472 — il vaut 16 × 679, soit le socle de 10 867 arrondi à 16, et vient de l'état final de la requête d'amorçage elle-même. Précision apportée le 08/12 par la relecture tier de po-2028 (lue au tag `v0.32.0` : `kv_cache_utils.py:750`, et `kv_cache_coordinator.py:767` `_align_cacheable`, fonction que le chef de notre arbre n'expose plus sous ce nom — le coordinateur a été remanié depuis ; `partial_hash_hits_enabled`, elle, a été vérifiée ici). La conséquence pratique ne change pas. Conséquence pratique : le gain de l'amorçage n'est pas un « +560 » fixe mais **le reste du dernier bloc** (de 0 à 1 456 jetons selon où le socle tombe) ; un socle calé sur un multiple de 1 472 devrait être repris sans requête d'amorçage — c'est un réglage de preset, pas un mécanisme. Socle synthétique : la transposition aux presets réels de sk-agent est supposée.
+
+**Décision.** V3 fermée par la mesure ; aucun changement demandé à roo-extensions ; réouverture sur un relevé trafic réel montrant des premiers appels servis à 0. Prochaine cible : V4 (sous-agents, ~78 K jetons de harnais par spawn), session dédiée avant le 15/12.
+
+Contexte de capacité à 12:45Z : préfixe servi 94,19 % (toutes sources) ; par source, en part des tokens de prompt : périphérique 82,9 %, hôte 11,3 %, disque 0,08 % (tier fs vidé par l'élagueur, voir `_iteration_log/v0320_fstier/NOTES.md` §08/12).
+
+Script (poste ai-01, hors dépôt) : `.tmp/v3_priming_ab_20261208.py`.

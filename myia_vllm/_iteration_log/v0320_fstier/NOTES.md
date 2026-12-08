@@ -8144,3 +8144,26 @@ Deux limites de cet environnement :
 - `build_stage.sh` n'accepte un chemin de scène qu'absolu et **POSIX** (`/d/...`). Une valeur `D:/...` atterrit sous `<worktree>/.tmp/D:/...` : 1 221 fichiers, 36 Mo, supprimés après preuve. `MSYS_NO_PATHCONV=1` ne se met que sur les arguments de `docker run`.
 - Le `.gitignore` d'amont n'ignore pas `.tmp/` (celui du fork si) : un scratch dans le worktree apparaît en `?? .tmp/`.
 - Sous `%` en Python, « % d » est un format (drapeau espace + entier), d'où « not enough arguments for format string » : écrire `%%`.
+
+## 08/12 — le plafond de l'élagueur vaut 0 depuis le 04/12 ; critère d'acceptation de #198 re-mesuré
+
+**Fait (lu dans le journal `fstier-prune`, 218 passages du 04/12 au 08/12).** `cap_bytes` vaut **0 depuis le passage du 2026-12-04 09:54:23Z** : `/mnt/c` a 308 600 406 016 o libres pour une réserve de 479 648 397 066 o (12 %), `available_bytes: 0` (passage du 08/12 12:50:47Z). Chaque passage supprime alors tout bloc de plus de 30 min (`min_age_min: 30`) : le tier tient 1 à 6 Go aux derniers passages, 14 à 26 Go dans les heures qui ont suivi le redémarrage du 07/12, au lieu de 250 GiB. Depuis le 05/12, 168 passages sur 170 sont à 100 % au-dessus du plafond. Ce qui a fait franchir la réserve le 04/12 au matin n'est pas établi.
+
+**Instrument.** Dans ce régime, tout bloc écrit est supprimé une à deux passes plus tard : les `deleted_bytes` du journal de l'élagueur mesurent donc les écritures réelles, indépendamment des compteurs moteur (`kv_offload_tiering_write_bytes_total` = octets soumis depuis le patch anti-réécriture). Entre deux passages : écritures = `bytes_total` du passage suivant − (`bytes_total` − `deleted_bytes`) du passage précédent. `find -printf '%W'` rend 0 sur ce système, comme `-newerBt` : `stat -c %W` reste la seule voie par date de naissance.
+
+**Critère d'acceptation de #198, fenêtre boot 07/12 05:58:52Z → 08/12 12:21:07Z (30,4 h, 61 passages).**
+
+| critère | mesure | verdict |
+|---|---|---|
+| octets écrits par token de prompt ÷ ≥ 5 (référence 1,7 Ko) | 311,4 Go / 652,26 M tokens = **477 o/token = ÷3,6** ; 10,2 Go/h | **non atteint** |
+| part servie depuis le disque ≥ 80 % de 2,2 % | 492 704 / 652 256 538 = **0,076 %** | **non atteint** (cause : plafond 0) |
+| aucune assertion (crash du moteur) | moteur continu sur toute la fenêtre : `StartedAt` 2026-12-07T05:58:52Z et `RestartCount` 0, relevés le 08/12 15:42Z, soit 33,7 h sans redémarrage — un `Chunk … not found in cache` tue le moteur (5 crashs le 24/10), donc c'est cette continuité qui fait preuve, pas 2 h de log ; plus 0 `not found in cache`, 0 `AssertionError`, 0 OOM sur 5 000 lignes | atteint |
+| aucune sortie changée | aucune comparaison de sortie n'a été menée sur cette fenêtre | **non mesuré** |
+
+Débit selon l'heure : 6 à 23 Go/h dans les 3 h après le redémarrage ; 0,3 à 7,3 Go/h le 08/12 entre 11:24Z et 12:50Z. Supprimés par jour : 470,5 Go (04/12), 231,5 (05/12), 373,6 (06/12), 280,1 (07/12), 169,8 (08/12 jusqu'à 12:50Z). En absolu : ÷4,7 à ÷5,3 contre 47,7 Go/h (référence de l'issue) et 54 Go/h (21/11), à charge non comparable. Incertitude ±4 %. Part de prompt recalculée depuis le boot : 5,8 % (6,0 % le 26/10 en croisière, charge non comparable).
+
+**Lecture.** Le filtre d'admission et le patch anti-réécriture sont en production depuis le 22/11 (image `vllm-openai-v0340-fsadmit:v1`). La baisse des écritures est réelle mais inférieure à la cible sur cette fenêtre, et le tier ne sert plus de repli : une conversation reprise après plus de 30 à 60 min, ou un redémarrage du moteur, repaye son préremplissage. Dans ce régime, ~10 Go/h sont écrits pour 0,08 % des tokens servis du disque.
+
+**Décision (état daté sur #198 le 08/12).** Pause explicite jusqu'au 22/12 ; reprise si le plafond repasse au-dessus de 0 (C: au-dessus de sa réserve) ; fermeture sinon, les phases 1(b)/2 restent rattachées à #239. Aucun redémarrage proposé.
+
+Preuves (poste ai-01, hors dépôt) : `D:/vllm/.tmp/pruner_passes_20261204.txt` (218 passages), `D:/vllm/.tmp/metrics.log` (compteurs à 12:45:29Z), script `.tmp/fs_scan_20261208.sh`.
