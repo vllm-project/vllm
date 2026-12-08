@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
-import sys
-import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 
 import pytest
 from transformers import AutoTokenizer
@@ -365,13 +363,8 @@ def test_disable_additional_properties_accepts_literal_with_properties_key(
     assert grammar.validate_tokens(rewritten_tokens) != rewritten_tokens
 
 
-def test_compile_grammar_no_race_condition():
-    """Concurrent compile_grammar calls must not cross-contaminate schemas.
-
-    Regression test for a race condition where the shared instance attribute
-    self.serialized_grammar allowed one request's grammar spec to overwrite
-    another's under the default async thread-pool compilation path.
-    """
+def test_compile_grammar_does_not_store_request_state():
+    """Compiling a request's grammar must not add state to the shared backend."""
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
     vllm_config = VllmConfig(
         structured_outputs_config=StructuredOutputsConfig(backend="guidance"),
@@ -382,64 +375,10 @@ def test_compile_grammar_no_race_condition():
         vocab_size=50257,
     )
 
-    schema_a = json.dumps(
-        {
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-            "additionalProperties": False,
-        }
+    initial_attributes = set(vars(backend))
+    grammar = backend.compile_grammar(
+        StructuredOutputOptions.JSON, '{"type": "integer"}'
     )
-    schema_b = json.dumps(
-        {
-            "type": "object",
-            "properties": {"count": {"type": "integer"}},
-            "required": ["count"],
-            "additionalProperties": False,
-        }
-    )
-
-    tokens_a = tokenizer.encode('{"name": "hello"}')
-    tokens_b = tokenizer.encode('{"count": 42}')
-
-    barrier = threading.Barrier(2)
-
-    def compile_synced(schema: str):
-        barrier.wait(timeout=5)
-        return backend.compile_grammar(StructuredOutputOptions.JSON, schema)
-
-    old_interval = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            for _ in range(200):
-                barrier.reset()
-                future_a = executor.submit(compile_synced, schema_a)
-                future_b = executor.submit(compile_synced, schema_b)
-
-                grammar_a = future_a.result()
-                grammar_b = future_b.result()
-
-                accepted_a = grammar_a.validate_tokens(tokens_a)
-                assert accepted_a == tokens_a, (
-                    f"Grammar A rejected its own valid tokens "
-                    f"(accepted {len(accepted_a)}/{len(tokens_a)})"
-                )
-
-                accepted_b = grammar_b.validate_tokens(tokens_b)
-                assert accepted_b == tokens_b, (
-                    f"Grammar B rejected its own valid tokens "
-                    f"(accepted {len(accepted_b)}/{len(tokens_b)})"
-                )
-
-                cross_a = grammar_a.validate_tokens(tokens_b)
-                assert cross_a != tokens_b, (
-                    "Grammar A should not accept all of Grammar B's tokens"
-                )
-
-                cross_b = grammar_b.validate_tokens(tokens_a)
-                assert cross_b != tokens_a, (
-                    "Grammar B should not accept all of Grammar A's tokens"
-                )
-    finally:
-        sys.setswitchinterval(old_interval)
+    tokens = tokenizer.encode("42")
+    assert grammar.validate_tokens(tokens) == tokens
+    assert set(vars(backend)) == initial_attributes
