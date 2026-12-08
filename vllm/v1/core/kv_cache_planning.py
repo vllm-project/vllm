@@ -1527,6 +1527,118 @@ def resolve_mamba_block_size(
     )
 
 
+def _compact_pp_kv_cache_groups(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    merged_layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
+    """Collapse over-split PP buckets without widening any stage's block.
+
+    Whole-model grouping sizes each bucket from global layer counts, which can
+    leave more groups than any pipeline stage needs after per-stage projection.
+    Re-splitting a homogeneous bucket into fewer groups is strictly better when
+    every stage's bytes per block stays within its baseline budget.
+    """
+    if (
+        len(groups) <= 1
+        or vllm_config.cache_config.kv_cache_layout is None
+        or getattr(vllm_config, "kv_transfer_config", None) is not None
+        or vllm_config.model_config.supports_kv_cache_grouping
+        or vllm_config.attention_config.hisparse_config is not None
+    ):
+        return groups
+
+    stages = list({frozenset(w): w for w in layer_configs if w}.values())
+    if len(stages) <= 1:
+        return groups
+
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    stage_bpbs = [
+        _get_kv_cache_bytes_per_block(
+            _project_kv_cache_groups_to_worker(groups, stage), layout
+        )
+        for stage in stages
+    ]
+
+    bucket_indices: dict[tuple[Any, ...], list[int]] = defaultdict(list)
+    for idx, group in enumerate(groups):
+        if group.host_resident or len(group.distinct_specs) != 1:
+            continue
+        spec = group.distinct_specs[0]
+        if isinstance(spec, HiddenStateCacheSpec):
+            continue
+        bucket_key = (
+            group.manager_config,
+            group.block_size,
+            spec,
+            group.dcp_sharded,
+            group.enable_kv_transfer,
+            group.role,
+        )
+        bucket_indices[bucket_key].append(idx)
+
+    current = list(groups)
+    for (_, _, spec, *_), indices in bucket_indices.items():
+        if len(indices) <= 1:
+            continue
+        layer_set = {ln for idx in indices for ln in groups[idx].layer_names}
+        ordered_layers = [ln for ln in merged_layer_configs if ln in layer_set]
+        per_layer_bytes = (
+            spec.page_size_bytes
+            if layout.is_block_outermost
+            else _get_layer_block_stride(spec)
+        )
+        min_groups = 1
+        for stage, bpb in zip(stages, stage_bpbs):
+            stage_count = sum(1 for ln in ordered_layers if ln in stage)
+            if stage_count == 0:
+                continue
+            max_layers = bpb // per_layer_bytes
+            if max_layers == 0:
+                min_groups = len(indices)
+                break
+            min_groups = max(min_groups, cdiv(stage_count, max_layers))
+
+        if min_groups >= len(indices) or (
+            min_groups > 1
+            and any(merged_layer_configs[ln].is_draft for ln in ordered_layers)
+        ):
+            continue
+
+        first_group = groups[indices[0]]
+        new_bucket_groups = [
+            replace(
+                first_group,
+                kv_cache_specs={ln: spec for ln in ordered_layers[i::min_groups]},
+            )
+            for i in range(min_groups)
+        ]
+        drop_groups = {id(groups[idx]) for idx in indices[1:]}
+        candidate = [
+            g
+            for grp in current
+            if id(grp) not in drop_groups
+            for g in (new_bucket_groups if grp is first_group else (grp,))
+        ]
+
+        valid = True
+        for stage, bpb in zip(stages, stage_bpbs):
+            proj = _project_kv_cache_groups_to_worker(candidate, stage)
+            try:
+                validate_kv_cache_layout(layout, proj)
+            except ValueError:
+                valid = False
+                break
+            if _get_kv_cache_bytes_per_block(proj, layout) > bpb:
+                valid = False
+                break
+        if valid:
+            current = candidate
+
+    return current
+
+
 def get_global_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
@@ -1564,7 +1676,17 @@ def get_global_kv_cache_groups(
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
+    groups = get_kv_cache_groups_from_builder(
+        builder, vllm_config, merged_layer_configs
+    )
+    if type(builder).get_kv_cache_groups is (
+        DefaultKVCacheConfigBuilder.get_kv_cache_groups
+    ):
+        groups = _compact_pp_kv_cache_groups(
+            vllm_config, groups, layer_configs, merged_layer_configs
+        )
+        _check_exact_partition(groups, merged_layer_configs)
+    return groups
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):

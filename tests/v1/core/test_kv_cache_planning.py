@@ -2701,3 +2701,284 @@ def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
     assert config.num_blocks == 10
     assert config.kv_cache_tensors[0] == host_tensor
     assert config.kv_cache_tensors[1].size == 2 * spec.page_size_bytes * 10
+
+
+def _gemma3_27b_pp_layer_configs(
+    pp_size: int, tp_size: int = 1
+) -> list[dict[str, KVCacheLayerConfig]]:
+    """Build Gemma 3 27B-shaped (10 full + 52 SWA, 5:1) per-worker specs."""
+    from vllm.distributed.utils import get_pp_indices
+
+    spec = new_kv_cache_spec(num_kv_heads=16, head_size=128, dtype=torch.bfloat16)
+    all_layers = {
+        f"model.layers.{i}.self_attn.attn": (
+            full_layer(spec)
+            if (i + 1) % 6 == 0
+            else sliding_window_layer(spec, sliding_window=1024)
+        )
+        for i in range(62)
+    }
+    workers: list[dict[str, KVCacheLayerConfig]] = []
+    for pp_rank in range(pp_size):
+        start, end = get_pp_indices(62, pp_rank, pp_size)
+        stage = {
+            f"model.layers.{i}.self_attn.attn": all_layers[
+                f"model.layers.{i}.self_attn.attn"
+            ]
+            for i in range(start, end)
+        }
+        workers.extend(stage for _ in range(tp_size))
+    return workers
+
+
+def _verify_config_views_isolated(config: KVCacheConfig, layout: KVCacheLayout) -> None:
+    """Bind real views for every tensor in `config` and verify group isolation."""
+    from vllm.v1.kv_cache_interface import create_kv_cache_views
+
+    num_groups = len(config.kv_cache_groups)
+    assert config.num_blocks >= num_groups + 1
+    size = max(t.size for t in config.kv_cache_tensors)
+    raw = torch.zeros(size, dtype=torch.int8)
+    layer_to_spec = {
+        name: spec
+        for group in config.kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+    }
+    views: dict[str, torch.Tensor] = {}
+    for tensor in config.kv_cache_tensors:
+        spec = layer_to_spec[tensor.layers[0]]
+        for name, view in zip(
+            tensor.layers,
+            create_kv_cache_views(raw, spec, config.num_blocks, layout, tensor),
+            strict=True,
+        ):
+            views[name] = view
+
+    # Assign each group its own block id (1..num_groups) and write distinct
+    # per-(group, layer) byte patterns. None may overwrite another.
+    expected: list[tuple[str, int, int]] = []
+    for gid, group in enumerate(config.kv_cache_groups):
+        blk_id = gid + 1
+        for lidx, name in enumerate(group.layer_names):
+            val = ((gid * 31 + lidx + 1) % 120) + 1
+            views[name][blk_id].view(torch.int8).fill_(val)
+            expected.append((name, blk_id, val))
+    for name, blk_id, val in expected:
+        assert (views[name][blk_id].view(torch.int8) == val).all()
+
+
+@pytest.mark.parametrize("layout_name", ["LBNHC", "BLHNC"])
+def test_pp_compacts_over_split_hybrid_groups(layout_name):
+    """PP=4 on a 10F+52S (5:1) hybrid collapses 6 SWA groups into 5 without
+    widening any stage's bytes_per_block, keeping all views isolated."""
+    workers = _gemma3_27b_pp_layer_configs(pp_size=4)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(max_model_len=16384),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=8192,
+            max_num_seqs=64,
+            max_model_len=16384,
+            is_encoder_decoder=False,
+        ),
+    )
+    vllm_config.cache_config.kv_cache_layout = layout_name
+    vllm_config.parallel_config.pipeline_parallel_size = 4
+
+    global_groups = kv_cache_planning.get_global_kv_cache_groups(vllm_config, workers)
+    assert len(global_groups) == 6
+    assert (
+        sum(issubclass(g.manager_cls, FullAttentionManager) for g in global_groups) == 1
+    )
+    assert (
+        sum(issubclass(g.manager_cls, SlidingWindowManager) for g in global_groups) == 5
+    )
+    assert all(g.block_size == 16 for g in global_groups)
+
+    layout = KVCacheLayout[layout_name]
+    page_bytes = next(iter(workers[0].values())).spec.page_size_bytes
+    # Asymmetric memory (stages 0 & 3 hold embeddings / lm_head -> less free VRAM).
+    avail_mem = [5 * GiB_bytes, 7 * GiB_bytes, 7 * GiB_bytes, 5 * GiB_bytes]
+    configs = kv_cache_planning.get_kv_cache_configs(
+        vllm_config, workers, avail_mem, global_groups
+    )
+    for cfg in configs:
+        bpb = kv_cache_planning._get_kv_cache_bytes_per_block(
+            cfg.kv_cache_groups, layout
+        )
+        assert bpb == 3 * page_bytes
+
+    # Verify physical tensor isolation on every stage (with small block count).
+    for worker in workers:
+        proj = kv_cache_planning._project_kv_cache_groups_to_worker(
+            global_groups, worker
+        )
+        small_cfg = kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, proj, num_blocks=16
+        )
+        _verify_config_views_isolated(small_cfg, layout)
+
+
+def test_pp_compacts_packed_mixed_page_groups():
+    """Block-outermost packed mixed-page groups (e.g. Gemma 4 31B-shaped
+    10F@128KiB + 50S@256KiB) compact cleanly under PP=4."""
+    from vllm.distributed.utils import get_pp_indices
+
+    full_spec = new_kv_cache_spec(num_kv_heads=4, head_size=512, dtype=torch.bfloat16)
+    swa_spec = new_kv_cache_spec(num_kv_heads=16, head_size=256, dtype=torch.bfloat16)
+    all_layers = {
+        f"model.layers.{i}.self_attn.attn": (
+            full_layer(full_spec)
+            if (i + 1) % 6 == 0
+            else sliding_window_layer(swa_spec, sliding_window=1024)
+        )
+        for i in range(60)
+    }
+    workers = [
+        {
+            f"model.layers.{i}.self_attn.attn": all_layers[
+                f"model.layers.{i}.self_attn.attn"
+            ]
+            for i in range(*get_pp_indices(60, r, 4))
+        }
+        for r in range(4)
+    ]
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=16384))
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    vllm_config.parallel_config.pipeline_parallel_size = 4
+
+    global_groups = kv_cache_planning.get_global_kv_cache_groups(vllm_config, workers)
+    # Baseline creates 1F + 10S = 11 groups; every stage holds <= 13 SWA layers
+    # with 512 KiB (2 SWA pages) per block -> compacts to 1F + 7S = 8 groups.
+    assert len(global_groups) == 8
+    for worker in workers:
+        proj = kv_cache_planning._project_kv_cache_groups_to_worker(
+            global_groups, worker
+        )
+        bpb = kv_cache_planning._get_kv_cache_bytes_per_block(proj, KVCacheLayout.BLHNC)
+        assert bpb == 2 * swa_spec.page_size_bytes
+        small_cfg = kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, proj, num_blocks=16
+        )
+        _verify_config_views_isolated(small_cfg, KVCacheLayout.BLHNC)
+
+
+def test_pp_compacts_empty_per_stage_mamba_groups():
+    """A 4F+36M hybrid at PP=8 (5 layers/stage) drops redundant Mamba groups
+    that would otherwise be empty on every stage."""
+    from vllm.distributed.utils import get_pp_indices
+
+    mamba_spec = new_mamba_spec()
+    attn_spec = new_kv_cache_spec(
+        block_size=mamba_spec.block_size,
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    assert mamba_spec.page_size_bytes == attn_spec.page_size_bytes
+    all_layers = {
+        f"model.layers.{i}.attn": (
+            full_layer(attn_spec) if i in (9, 19, 29, 39) else mamba_layer(mamba_spec)
+        )
+        for i in range(40)
+    }
+    workers = [
+        {
+            f"model.layers.{i}.attn": all_layers[f"model.layers.{i}.attn"]
+            for i in range(*get_pp_indices(40, r, 8))
+        }
+        for r in range(8)
+    ]
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.parallel_config.pipeline_parallel_size = 8
+
+    global_groups = kv_cache_planning.get_global_kv_cache_groups(vllm_config, workers)
+    # 1 Full + 5 Mamba (down from 1 Full + 9 Mamba), width stays 1 page on all stages.
+    assert len(global_groups) == 6
+    for worker in workers:
+        proj = kv_cache_planning._project_kv_cache_groups_to_worker(
+            global_groups, worker
+        )
+        assert (
+            kv_cache_planning._get_kv_cache_bytes_per_block(proj, KVCacheLayout.LBNHC)
+            == attn_spec.page_size_bytes
+        )
+
+
+def test_pp_compaction_guards_single_stage_tp_kv_connector_and_pareto_bound():
+    """Compaction is a no-op on PP=1 (including TP>1), with a KV connector, and
+    whenever collapsing would widen any stage's bytes_per_block (e.g. PP=8 on
+    Gemma 3 27B where stages 0 & 7 have width 1)."""
+    # PP=1, TP=4 (identical worker layer dicts -> 1 distinct stage)
+    vcfg_tp = VllmConfig(model_config=ModelConfig(max_model_len=16384))
+    vcfg_tp.cache_config.kv_cache_layout = "LBNHC"
+    vcfg_tp.parallel_config.tensor_parallel_size = 4
+    tp_workers = _gemma3_27b_pp_layer_configs(pp_size=1, tp_size=4)
+    assert len(kv_cache_planning.get_global_kv_cache_groups(vcfg_tp, tp_workers)) == 7
+
+    # PP=4 with kv_transfer_config -> preserves PP>1 <-> PP=1 group parity
+    vcfg_pd = VllmConfig(
+        model_config=ModelConfig(max_model_len=16384),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector", kv_role="kv_both"
+        ),
+    )
+    vcfg_pd.cache_config.kv_cache_layout = "LBNHC"
+    vcfg_pd.parallel_config.pipeline_parallel_size = 4
+    pp4_workers = _gemma3_27b_pp_layer_configs(pp_size=4)
+    assert len(kv_cache_planning.get_global_kv_cache_groups(vcfg_pd, pp4_workers)) == 7
+
+    # PP=8 on Gemma 3 27B: stages 0 & 7 have (1F, 6S) -> baseline width 1;
+    # reducing SWA groups below 6 would widen stages 0 & 7 from 1 -> 2, so keep 7.
+    vcfg_pp8 = VllmConfig(model_config=ModelConfig(max_model_len=16384))
+    vcfg_pp8.cache_config.kv_cache_layout = "LBNHC"
+    vcfg_pp8.parallel_config.pipeline_parallel_size = 8
+    pp8_workers = _gemma3_27b_pp_layer_configs(pp_size=8)
+    assert len(kv_cache_planning.get_global_kv_cache_groups(vcfg_pp8, pp8_workers)) == 7
+
+
+def test_pp_compaction_preserves_prefix_cache_granularity():
+    """Compacted PP=4 groups keep scheduler_block_size == hash_block_size == 16
+    and identical prefix-cache hit behavior."""
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import (
+        init_none_hash,
+        resolve_kv_cache_block_sizes,
+    )
+
+    init_none_hash(sha256)
+    workers = _gemma3_27b_pp_layer_configs(pp_size=4)
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=4096))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.parallel_config.pipeline_parallel_size = 4
+
+    global_groups = kv_cache_planning.get_global_kv_cache_groups(vllm_config, workers)
+    assert len(global_groups) == 6
+    configs = kv_cache_planning.get_kv_cache_configs(
+        vllm_config, workers, [4 * GiB_bytes] * 4, global_groups
+    )
+    sched_cfg = generate_scheduler_kv_cache_config(configs)
+    sched_bs, hash_bs = resolve_kv_cache_block_sizes(sched_cfg, vllm_config)
+    assert sched_bs == 16
+    assert hash_bs == 16
+
+    mgr = KVCacheManager(
+        kv_cache_config=sched_cfg,
+        max_model_len=4096,
+        scheduler_block_size=sched_bs,
+        hash_block_size=hash_bs,
+        enable_caching=True,
+    )
+    prompt = list(range(1, 2001))
+    req1 = make_request("r1", prompt, block_size=16, hash_fn=sha256)
+    assert mgr.allocate_slots(req1, len(prompt)) is not None
+    req1.num_computed_tokens = len(prompt)
+    mgr.free(req1)
+
+    req2 = make_request("r2", prompt + [9999], block_size=16, hash_fn=sha256)
+    blocks, num_hit, _ = mgr.get_computed_blocks(req2)
+    assert len(blocks.blocks) == 6
+    # 2000 // 16 * 16 == 2000 exact 16-token aligned prefix hit.
+    assert num_hit == 2000
