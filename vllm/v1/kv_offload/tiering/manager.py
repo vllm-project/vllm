@@ -1132,9 +1132,14 @@ class TieringOffloadingManager(OffloadingManager):
         Returns:
             True if promotion was scheduled or already in flight.
             False if the request's promotion demand this step exceeds primary
-            tier availability or if promotion already failed for the request.
+            tier availability, if promotion already failed for the request,
+            or if primary still holds an invalidated chunk of the key.
 
         """
+        # An invalidated chunk stays in primary until its transfers finish and drops
+        # what is written into it, so promoting the key, even in flight, cannot hit.
+        if self.primary_tier.is_invalidated(key):
+            return False
         if key in self._inflight_promotion_keys:
             return True
 
@@ -1285,12 +1290,13 @@ class TieringOffloadingManager(OffloadingManager):
             LoadStoreSpec for reading from primary tier.
 
         """
+        spec = self.primary_tier.prepare_load(keys, req_context)
         state = self._req_state.get(req_context.req_id)
         if state is not None:
-            # The load pins its own chunks below; the plan's pins can go.
+            # The load now pins its own chunks; the plan's pins can go.
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
-        return self.primary_tier.prepare_load(keys, req_context)
+        return spec
 
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
         """Mark chunks as done loading from primary tier to GPU.
@@ -1466,7 +1472,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         # Step 1: Complete store in primary tier (makes chunks loadable)
-        self.primary_tier.complete_store(
+        dropped_keys = self.primary_tier.complete_store(
             keys, req_context, trigger=trigger, success=success
         )
         if success:
@@ -1474,7 +1480,11 @@ class TieringOffloadingManager(OffloadingManager):
 
         req_id = req_context.req_id
         state = self._req_state[req_id]
-        if success:
+        if success and dropped_keys:
+            # Invalidated keys were dropped instead of stored.
+            dropped = set(dropped_keys)
+            keys = [key for key in keys if key not in dropped]
+        if success and keys:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
             for tier_idx, tier in enumerate(self.secondary_tiers):

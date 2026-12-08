@@ -56,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import (
@@ -179,7 +180,10 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, DecodeBenchConnectorMetadata)
-        self.connector_worker.start_fill_kv(self._connector_metadata)
+        # Benchmark-only dummy fill: it builds block-id tensors and masks on
+        # the host, which syncs. That is acceptable for this connector.
+        with gpu_sync_allowed():
+            self.connector_worker.start_fill_kv(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # All operations are synchronous, so nothing to wait for
