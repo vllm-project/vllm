@@ -119,9 +119,12 @@ def _fast_patchify_4d(images: torch.Tensor, patch_size: int) -> torch.Tensor:
 def _can_use_fast_preprocess(
     image_processor: Any, proc_kwargs: Mapping[str, object]
 ) -> bool:
-    # Restrict to the exact stock MiniCPMV4_6ImageProcessor class so subclasses
-    # with different resize policies (e.g. MiniCPMOcrImageProcessor's
+    # Restrict to the exact stock MiniCPMV4_6ImageProcessor class on
+    # transformers >= 5.21 so older resize signatures and subclasses with
+    # different resize policies (e.g. MiniCPMOcrImageProcessor's
     # `small_image_upsize`) keep their own preprocessing path.
+    if not RESIZE_TAKES_DOWNSAMPLE_MODE:
+        return False
     if type(image_processor) is not MiniCPMV4_6ImageProcessor:
         return False
     if not set(proc_kwargs).issubset(_FAST_PREPROC_ALLOWED_KWARGS):

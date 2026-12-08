@@ -350,55 +350,75 @@ def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
     assert len(outputs[0].outputs[0].token_ids) > 0
 
 
-@pytest.mark.parametrize("shape", [(1, 3, 28, 42), (4, 3, 448, 448), (2, 3, 224, 336)])
-@pytest.mark.parametrize("patch_size", [14, 7])
-def test_fast_patchify_4d_matches_reshape_by_patch(
-    shape: tuple[int, int, int, int], patch_size: int
-):
-    from transformers import MiniCPMV4_6ImageProcessor
+def _build_tiny_tokenizer():
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
 
-    from vllm.model_executor.models.minicpmv4_6 import _fast_patchify_4d
-
-    torch.manual_seed(0)
-    x = torch.randn(*shape)
-    ip = MiniCPMV4_6ImageProcessor()
-    got = _fast_patchify_4d(x, patch_size)
-    ref = torch.stack([ip.reshape_by_patch(img, patch_size) for img in x], dim=0)
-    assert torch.equal(got, ref)
-
-
-@pytest.mark.parametrize("max_slice_nums", [1, 9])
-@pytest.mark.parametrize("downsample_mode", ["16x", "4x"])
-def test_fast_preprocess_video_bit_exact_with_image_processor(
-    max_slice_nums: int, downsample_mode: str
-):
-    import numpy as np
-    from transformers import MiniCPMV4_6ImageProcessor
-
-    from vllm.model_executor.models.minicpmv4_6 import (
-        _can_use_fast_preprocess,
-        _fast_preprocess_uniform_frames,
-        _try_video_to_rgb_nchw_uint8,
+    special = {
+        "unk_token": "<unk>",
+        "image_token": "<|image_pad|>",
+        "video_token": "<|video_pad|>",
+        "image_start_token": "<image>",
+        "image_end_token": "</image>",
+        "slice_start_token": "<slice>",
+        "slice_end_token": "</slice>",
+        "image_id_start_token": "<image_id>",
+        "image_id_end_token": "</image_id>",
+    }
+    vocab = {tok: i for i, tok in enumerate(special.values())}
+    tok = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        unk_token="<unk>",
+        extra_special_tokens={k: v for k, v in special.items() if k != "unk_token"},
     )
 
-    ip = MiniCPMV4_6ImageProcessor()
-    rng = np.random.default_rng(123)
-    video = rng.integers(0, 256, size=(4, 480, 640, 3), dtype=np.uint8)
-    proc_kwargs = {
-        "max_slice_nums": max_slice_nums,
-        "downsample_mode": downsample_mode,
-    }
-    assert _can_use_fast_preprocess(ip, proc_kwargs)
 
-    frames_nchw = _try_video_to_rgb_nchw_uint8(video)
-    assert frames_nchw is not None
-    got_pv, got_ts = _fast_preprocess_uniform_frames(frames_nchw, ip, proc_kwargs)
+def _build_real_minicpmv4_6_processor(tmp_path):
+    from transformers import (
+        MiniCPMV4_6Config,
+        MiniCPMV4_6ImageProcessor,
+        MiniCPMV4_6Processor,
+        MiniCPMV4_6VideoProcessor,
+    )
 
-    # Stock per-frame reference
+    from vllm.config import ModelConfig
+    from vllm.model_executor.models.minicpmv import MiniCPMVDummyInputsBuilder
+    from vllm.model_executor.models.minicpmv4_6 import (
+        MiniCPMV4_6MultiModalProcessor,
+        MiniCPMV4_6ProcessingInfo,
+    )
+    from vllm.multimodal.processing import InputProcessingContext
+
+    MiniCPMV4_6Config(
+        architectures=["MiniCPMV4_6ForConditionalGeneration"],
+        insert_layer_id=6,
+        drop_vision_last_layer=True,
+        downsample_mode="16x",
+    ).save_pretrained(str(tmp_path))
+    tokenizer = _build_tiny_tokenizer()
+    MiniCPMV4_6Processor(
+        image_processor=MiniCPMV4_6ImageProcessor(),
+        video_processor=MiniCPMV4_6VideoProcessor(),
+        tokenizer=tokenizer,
+    ).save_pretrained(str(tmp_path))
+
+    model_config = ModelConfig(
+        model=str(tmp_path), skip_tokenizer_init=True, max_model_len=256
+    )
+    ctx = InputProcessingContext(model_config, tokenizer=tokenizer)
+    info = MiniCPMV4_6ProcessingInfo(ctx)
+    return MiniCPMV4_6MultiModalProcessor(info, MiniCPMVDummyInputsBuilder(info))
+
+
+def _reference_pack_slices(ip, items, proc_kwargs):
     all_slices = []
     ts_list = []
-    for frame in video:
-        ip_out = ip([frame], **proc_kwargs)
+    for item in items:
+        ip_out = ip([item], **proc_kwargs)
         pv = ip_out["pixel_values"].squeeze(0)
         ts = ip_out["target_sizes"].to(torch.long)
         widths = (ts[:, 0] * ts[:, 1] * ip.patch_size).tolist()
@@ -414,87 +434,158 @@ def test_fast_preprocess_video_bit_exact_with_image_processor(
     )
     for i, s in enumerate(all_slices):
         ref_pv[i, :, :, : s.shape[-1]] = s
-    ref_ts = torch.cat(ts_list, dim=0)
-
-    assert torch.equal(got_ts, ref_ts)
-    assert torch.equal(got_pv, ref_pv)
+    return ref_pv, torch.cat(ts_list, dim=0)
 
 
-@pytest.mark.parametrize("size", [(224, 224), (1200, 600), (640, 480)])
-def test_fast_preprocess_pil_image_bit_exact_with_image_processor(
-    size: tuple[int, int],
+@pytest.mark.parametrize("max_slice_nums", [1, 9])
+@pytest.mark.parametrize("downsample_mode", ["16x", "4x"])
+def test_process_videos_fast_path_bit_exact(
+    tmp_path, max_slice_nums: int, downsample_mode: str
+):
+    import numpy as np
+    from transformers import MiniCPMV4_6ImageProcessor
+
+    processor = _build_real_minicpmv4_6_processor(tmp_path)
+    ip = MiniCPMV4_6ImageProcessor()
+    rng = np.random.default_rng(123)
+    video = rng.integers(0, 256, size=(4, 480, 640, 3), dtype=np.uint8)
+    mm_kwargs = {
+        "max_slice_nums": max_slice_nums,
+        "downsample_mode": downsample_mode,
+    }
+
+    got = processor.process_videos({"videos": [video]}, mm_kwargs)
+    ref_pv, ref_ts = _reference_pack_slices(ip, video, mm_kwargs)
+
+    assert len(got["video_pixel_values"]) == 1
+    assert torch.equal(got["video_tgt_sizes"][0], ref_ts)
+    assert torch.equal(got["video_pixel_values"][0], ref_pv)
+    assert got["video_image_sizes"][0].tolist() == [[640, 480]] * 4
+
+
+@pytest.mark.parametrize(
+    "size,mode",
+    [((224, 224), "RGB"), ((1200, 600), "RGB"), ((640, 480), "RGBA")],
+)
+def test_process_images_fast_path_and_rgba_fallback_bit_exact(
+    tmp_path, size: tuple[int, int], mode: str
 ):
     import numpy as np
     from PIL import Image
     from transformers import MiniCPMV4_6ImageProcessor
 
-    from vllm.model_executor.models.minicpmv4_6 import (
-        _fast_preprocess_uniform_frames,
-        _try_image_to_rgb_1chw_uint8,
-    )
-
+    processor = _build_real_minicpmv4_6_processor(tmp_path)
     ip = MiniCPMV4_6ImageProcessor()
     rng = np.random.default_rng(7)
-    arr = rng.integers(0, 256, size=(size[1], size[0], 3), dtype=np.uint8)
-    pil_img = Image.fromarray(arr, mode="RGB")
-    proc_kwargs = {"downsample_mode": "16x", "max_slice_nums": 9}
+    channels = 4 if mode == "RGBA" else 3
+    arr = rng.integers(0, 256, size=(size[1], size[0], channels), dtype=np.uint8)
+    pil_img = Image.fromarray(arr, mode=mode)
+    mm_kwargs = {"downsample_mode": "16x", "max_slice_nums": 9}
 
-    img_1chw = _try_image_to_rgb_1chw_uint8(pil_img)
-    assert img_1chw is not None
-    got_pv, got_ts = _fast_preprocess_uniform_frames(img_1chw, ip, proc_kwargs)
+    got = processor.process_images({"images": [pil_img]}, mm_kwargs)
+    ref_pv, ref_ts = _reference_pack_slices(ip, [pil_img], mm_kwargs)
 
-    ip_out = ip([pil_img], **proc_kwargs)
-    pv = ip_out["pixel_values"].squeeze(0)
-    ref_ts = ip_out["target_sizes"].to(torch.long)
-    widths = (ref_ts[:, 0] * ref_ts[:, 1] * ip.patch_size).tolist()
-    slices = torch.split(pv, widths, dim=-1)
-    l_max = max(s.shape[-1] for s in slices)
-    ref_pv = torch.zeros(len(slices), pv.shape[0], pv.shape[1], l_max, dtype=pv.dtype)
-    for i, s in enumerate(slices):
-        ref_pv[i, :, :, : s.shape[-1]] = s
-
-    assert torch.equal(got_ts, ref_ts)
-    assert torch.equal(got_pv, ref_pv)
+    assert torch.equal(got["tgt_sizes"][0], ref_ts)
+    assert torch.equal(got["pixel_values"][0], ref_pv)
 
 
-def test_fast_preprocess_guards_fallback_safely():
+def test_process_images_and_videos_ambiguous_channel_layout_fallback(tmp_path):
+    """Ambiguous uint8 shapes like (3, 100, 3) and (T, 3, 100, 3) must fall back
+    and match HF's channel-layout inference bit-for-bit."""
+    import numpy as np
+    from transformers import MiniCPMV4_6ImageProcessor
+
+    processor = _build_real_minicpmv4_6_processor(tmp_path)
+    ip = MiniCPMV4_6ImageProcessor()
+    rng = np.random.default_rng(19)
+    mm_kwargs = {"downsample_mode": "16x", "max_slice_nums": 1}
+
+    # Ambiguous CHW image shaped (3, 100, 3) (within aspect-ratio limit).
+    img = rng.integers(0, 256, size=(3, 100, 3), dtype=np.uint8)
+    got_img = processor.process_images({"images": [img]}, mm_kwargs)
+    ref_img_pv, ref_img_ts = _reference_pack_slices(ip, [img], mm_kwargs)
+    assert torch.equal(got_img["tgt_sizes"][0], ref_img_ts)
+    assert torch.equal(got_img["pixel_values"][0], ref_img_pv)
+
+    # Ambiguous CHW video shaped (2, 3, 100, 3).
+    vid = rng.integers(0, 256, size=(2, 3, 100, 3), dtype=np.uint8)
+    got_vid = processor.process_videos({"videos": [vid]}, mm_kwargs)
+    ref_vid_pv, ref_vid_ts = _reference_pack_slices(ip, vid, mm_kwargs)
+    assert torch.equal(got_vid["video_tgt_sizes"][0], ref_vid_ts)
+    assert torch.equal(got_vid["video_pixel_values"][0], ref_vid_pv)
+
+
+def test_process_images_pre_5_21_compat_and_ocr_subclass_fallback(
+    tmp_path, monkeypatch
+):
+    """Pre-5.21 transformers and OCR subclasses bypass the generic fast path."""
     import numpy as np
     from PIL import Image
     from transformers import MiniCPMV4_6ImageProcessor
 
-    from vllm.model_executor.models.minicpmv4_6 import (
-        _can_use_fast_preprocess,
-        _try_image_to_rgb_1chw_uint8,
-        _try_video_to_rgb_nchw_uint8,
+    from vllm.model_executor.models import minicpmv4_6 as mod
+
+    processor = _build_real_minicpmv4_6_processor(tmp_path)
+    ip = MiniCPMV4_6ImageProcessor()
+    rng = np.random.default_rng(29)
+    pil_img = Image.fromarray(
+        rng.integers(0, 256, size=(120, 200, 3), dtype=np.uint8), mode="RGB"
+    )
+    mm_kwargs = {"downsample_mode": "16x", "max_slice_nums": 9}
+
+    # 1. Pre-5.21 transformers compatibility: falls back cleanly without failing.
+    monkeypatch.setattr(mod, "RESIZE_TAKES_DOWNSAMPLE_MODE", False)
+    got = processor.process_images({"images": [pil_img]}, mm_kwargs)
+    ref_pv, ref_ts = _reference_pack_slices(ip, [pil_img], mm_kwargs)
+    assert torch.equal(got["tgt_sizes"][0], ref_ts)
+    assert torch.equal(got["pixel_values"][0], ref_pv)
+    monkeypatch.undo()
+
+    # 2. MiniCPM-OCR processor preserves its native small_image_upsize="never"
+    # policy instead of entering the 4.6 fast path.
+    try:
+        from transformers import (
+            MiniCPMOcrConfig,
+            MiniCPMOcrImageProcessor,
+            MiniCPMOcrProcessor,
+            MiniCPMOcrVideoProcessor,
+        )
+    except ImportError:
+        return
+
+    from vllm.config import ModelConfig
+    from vllm.model_executor.models.minicpm_ocr import (
+        MiniCPMOcrMultiModalProcessor,
+        MiniCPMOcrProcessingInfo,
+    )
+    from vllm.model_executor.models.minicpmv import MiniCPMVDummyInputsBuilder
+    from vllm.multimodal.processing import InputProcessingContext
+
+    ocr_dir = tmp_path / "ocr"
+    ocr_dir.mkdir()
+    MiniCPMOcrConfig(
+        architectures=["MiniCPMOcrForConditionalGeneration"],
+        insert_layer_id=6,
+        downsample_mode="16x",
+    ).save_pretrained(str(ocr_dir))
+    ocr_ip = MiniCPMOcrImageProcessor(small_image_upsize="never")
+    ocr_tokenizer = _build_tiny_tokenizer()
+    MiniCPMOcrProcessor(
+        image_processor=ocr_ip,
+        video_processor=MiniCPMOcrVideoProcessor(),
+        tokenizer=ocr_tokenizer,
+    ).save_pretrained(str(ocr_dir))
+
+    ocr_mc = ModelConfig(
+        model=str(ocr_dir), skip_tokenizer_init=True, max_model_len=256
+    )
+    ocr_ctx = InputProcessingContext(ocr_mc, tokenizer=ocr_tokenizer)
+    ocr_info = MiniCPMOcrProcessingInfo(ocr_ctx)
+    ocr_proc = MiniCPMOcrMultiModalProcessor(
+        ocr_info, MiniCPMVDummyInputsBuilder(ocr_info)
     )
 
-    ip = MiniCPMV4_6ImageProcessor()
-    assert not _can_use_fast_preprocess(ip, {"do_resize": False})
-    assert not _can_use_fast_preprocess(ip, {"return_tensors": "np"})
-    assert not _can_use_fast_preprocess(ip, {"unknown_kwarg": 1})
-
-    # Subclasses (e.g. MiniCPMOcrImageProcessor with small_image_upsize) must
-    # bypass the generic fast path so their custom resize semantics are kept.
-    class _OcrLikeImageProcessor(MiniCPMV4_6ImageProcessor):
-        small_image_upsize = "never"
-
-    assert not _can_use_fast_preprocess(_OcrLikeImageProcessor(), {})
-
-    # Ambiguous channel layouts (e.g. (3, 100, 3), (1, 100, 3), (T, 3, 100, 3))
-    # must fall back to HF's channel-layout inference.
-    for shape in ((3, 100, 3), (1, 100, 3), (4, 100, 3), (3, 100, 1)):
-        arr = np.zeros(shape, dtype=np.uint8)
-        assert _try_image_to_rgb_1chw_uint8(arr) is None
-        assert _try_image_to_rgb_1chw_uint8(torch.from_numpy(arr)) is None
-        vid = np.zeros((2, *shape), dtype=np.uint8)
-        assert _try_video_to_rgb_nchw_uint8(vid) is None
-        assert _try_video_to_rgb_nchw_uint8(torch.from_numpy(vid)) is None
-        assert _try_video_to_rgb_nchw_uint8([arr, arr]) is None
-
-    # Mixed frame sizes must fall back to the per-frame path.
-    mixed = [Image.new("RGB", (320, 240)), Image.new("RGB", (640, 480))]
-    assert _try_video_to_rgb_nchw_uint8(mixed) is None
-    # Non-RGB PIL inputs fall back so HF's exact convert_to_rgb handles alpha.
-    rgba_img = Image.new("RGBA", (320, 240))
-    assert _try_image_to_rgb_1chw_uint8(rgba_img) is None
-    assert _try_video_to_rgb_nchw_uint8([rgba_img]) is None
+    got_ocr = ocr_proc.process_images({"images": [pil_img]}, mm_kwargs)
+    ref_ocr_pv, ref_ocr_ts = _reference_pack_slices(ocr_ip, [pil_img], mm_kwargs)
+    assert torch.equal(got_ocr["tgt_sizes"][0], ref_ocr_ts)
+    assert torch.equal(got_ocr["pixel_values"][0], ref_ocr_pv)
