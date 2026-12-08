@@ -110,6 +110,8 @@ class VmmDriver:
 
     # DLPack device type for tensors viewing driver-mapped memory.
     dlpack_device_type: int
+    # False when mappings are handed out via `owning_tensor` instead.
+    tensor_retains_owner: bool = True
     _lib_candidates: tuple[str, ...]
     _lib_search_name: str
     # Logical name -> library symbol.
@@ -294,7 +296,7 @@ class VmmDriver:
             raise
         return fd.value
 
-    def import_fd(self, fd: int) -> int:
+    def import_fd(self, fd: int, size: int, device_index: int) -> int:
         """Import a POSIX descriptor; the caller still owns and must close it."""
         handle = MemHandle()
         self._check(
@@ -305,6 +307,14 @@ class VmmDriver:
             )
         )
         return handle.value
+
+    def owning_tensor(
+        self, ptr: int, size: int, device_index: int, handle: int
+    ) -> torch.Tensor:
+        """Uint8 tensor over the mapping that unmaps, releases and frees it
+        when its last view dies.
+        """
+        raise NotImplementedError
 
 
 class CudaVmmDriver(VmmDriver):
@@ -524,20 +534,47 @@ class HipVmmDriver(VmmDriver):
 class XpuVmmDriver(VmmDriver):
     """Intel XPU VMM on PyTorch's SYCL context, through vllm-xpu-kernels ops."""
 
+    # `owning_tensor` unmaps and releases the mapping with the tensor.
+    tensor_retains_owner = False
+
+    # Newer than the base ops; older wheels still serve non-exportable memory.
+    _EXPORT_OPS = ("vmm_export_fd", "vmm_import_fd", "vmm_owning_tensor")
+
     def __init__(self) -> None:
         import torch
         import vllm_xpu_kernels._C  # noqa
         import vllm_xpu_kernels._xpu_C  # noqa
 
         self._ops = torch.ops._xpu_C
+        self._export_ops_checked = False
+
+    def _require_export_ops(self) -> None:
+        if self._export_ops_checked:
+            return
+        missing = [name for name in self._EXPORT_OPS if not hasattr(self._ops, name)]
+        if missing:
+            raise RuntimeError(
+                f"vllm-xpu-kernels lacks {missing}; upgrade it for exportable VMM."
+            )
+        self._export_ops_checked = True
+
+    def _exportable(self, export_handle_types: int) -> bool:
+        if not export_handle_types:
+            return False
+        if export_handle_types != MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR:
+            raise RuntimeError(
+                "XPU VMM only supports exporting POSIX file descriptors."
+            )
+        self._require_export_ops()
+        return True
 
     def ensure_context(self, device_index: int) -> None:
         # Every device shares PyTorch's SYCL context, which the ops use.
         pass
 
     def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
-        if export_handle_types:
-            raise RuntimeError("XPU VMM does not support exportable handle types.")
+        if self._exportable(export_handle_types):
+            return self._ops.vmm_granularity(device_index, True)
         return self._ops.vmm_granularity(device_index)
 
     def reserve(self, size: int) -> int:
@@ -547,8 +584,8 @@ class XpuVmmDriver(VmmDriver):
         self._ops.vmm_free_reserved(ptr, size)
 
     def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
-        if export_handle_types:
-            raise RuntimeError("XPU VMM does not support exportable handle types.")
+        if self._exportable(export_handle_types):
+            return self._ops.vmm_create(size, device_index, True)
         return self._ops.vmm_create(size, device_index)
 
     def map(self, ptr: int, size: int, handle: int) -> None:
@@ -562,6 +599,20 @@ class XpuVmmDriver(VmmDriver):
 
     def release(self, handle: int) -> None:
         self._ops.vmm_release(handle)
+
+    def export_fd(self, handle: int) -> int:
+        self._require_export_ops()
+        return self._ops.vmm_export_fd(handle)
+
+    def import_fd(self, fd: int, size: int, device_index: int) -> int:
+        self._require_export_ops()
+        return self._ops.vmm_import_fd(fd, size, device_index)
+
+    def owning_tensor(
+        self, ptr: int, size: int, device_index: int, handle: int
+    ) -> torch.Tensor:
+        self._require_export_ops()
+        return self._ops.vmm_owning_tensor(ptr, size, device_index, handle)
 
     def uint8_tensor(self, ptr: int, num_bytes: int, device_index: int) -> torch.Tensor:
         # DLPack cannot be used on XPU: for XPU tensors (DLPack device
@@ -639,7 +690,7 @@ def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:
         driver.ensure_context(device_index)
         if reason := driver.unusable_runtime_reason(device_index):
             return reason
-        granularity = driver.granularity(device_index)
+        granularity = driver.granularity(device_index, export_handle_types)
         ptr = driver.reserve(granularity)
         try:
             handle = driver.create(granularity, device_index, export_handle_types)
