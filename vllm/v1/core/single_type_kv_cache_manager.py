@@ -1187,7 +1187,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # O(max_num_blocks / sliding_window_contiguous_blocks +
         # sliding_window_contiguous_blocks),
         # which is good for low cache hit rate scenarios.
-        max_num_blocks = max_length // block_size
+                # Lookahead hashes can make `block_hashes` shorter than
+        # `max_length // block_size`; never index past the last hash.
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks
             for _ in range(len(kv_cache_group_ids))
@@ -1490,7 +1492,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
-        max_num_blocks = max_length // block_size
+                # Lookahead hashes can make `block_hashes` shorter than
+        # `max_length // block_size`; never index past the last hash.
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         num_retained_tokens = cls.sliding_window_reach(manager_config)
         first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
@@ -1768,7 +1772,9 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
-        max_num_blocks = max_length // block_size
+                # Lookahead hashes can make `block_hashes` shorter than
+        # `max_length // block_size`; never index past the last hash.
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         if max_length > 0:
             local_attention_start_idx = (
                 max_length // params.attention_chunk_size * params.attention_chunk_size
@@ -2051,7 +2057,9 @@ class MambaManager(SingleTypeKVCacheManager):
                     break
             return computed_blocks, hit_length
 
-        max_num_blocks = max_length // block_size
+                # Lookahead hashes can make `block_hashes` shorter than
+        # `max_length // block_size`; never index past the last hash.
+        max_num_blocks = min(max_length // block_size, len(block_hashes))
         # Search from right to left and early stop when a match is found.
         for i in range(max_num_blocks - 1, -1, -1):
             if cached_block := block_pool.get_cached_block(
