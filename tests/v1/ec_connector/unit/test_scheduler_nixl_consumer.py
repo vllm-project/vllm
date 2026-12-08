@@ -177,6 +177,49 @@ def test_ec_fifo_head_checks_current_lora_eligibility(monkeypatch, occupy_lora_s
         scheduler.shutdown()
 
 
+@pytest.mark.parametrize("read_completed", [True, False])
+def test_ec_lora_blocked_reservation_owner_yields_capacity(monkeypatch, read_completed):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(
+        monkeypatch, session, lora_config=LoRAConfig(max_loras=1)
+    )
+    owner, follower = create_requests(
+        num_requests=2,
+        num_tokens=16,
+        mm_hashes_list=[["owner"], ["follower"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=n)] for n in (12, 8)],
+    )
+    (text_request,) = create_requests(num_requests=1, req_ids=["text"])
+    owner.lora_request = LoRARequest("a", 1, "/path/a")
+    follower.lora_request = text_request.lora_request = LoRARequest("b", 2, "/path/b")
+    owner.ec_transfer_params = _params("owner", 12)
+    follower.ec_transfer_params = _params("follower", 8)
+    try:
+        scheduler.add_request(owner)
+        scheduler.schedule()
+        assert session.started == ["owner"]
+        assert owner.status == RequestStatus.WAITING
+
+        # Occupy the adapter slot while the owner's READ is still pending.
+        scheduler.add_request(text_request)
+        assert text_request.request_id in scheduler.schedule().num_scheduled_tokens
+        if read_completed:
+            session._results.completed.add("owner")
+
+        scheduler.add_request(follower)
+        scheduler.schedule()
+        if not read_completed:
+            # Releasing a reservation cannot recycle an in-flight destination.
+            assert session.started == ["owner"]
+            session._results.completed.add("owner")
+            scheduler.schedule()
+        assert not session._results.completed
+        assert session.started == ["owner", "follower"]
+        assert owner.status == RequestStatus.WAITING
+    finally:
+        scheduler.shutdown()
+
+
 _N, _BS, _HID, _ES = 16, 64, 32, 2
 
 
@@ -1335,6 +1378,7 @@ def test_oversized_request_partially_falls_back_and_keeps_remote_only(monkeypatc
     try:
         assert not s.ensure_cache_available(req, 0)  # the remote-only read is pending
         assert session.started == ["ro"]
+        assert req.ec_transfer_params is not None
         assert "local" not in req.ec_transfer_params  # fell back, not retried
         assert s.take_unavailable_requests() == set()
         assert s._cache.get("ro") is not None

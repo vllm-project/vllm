@@ -98,7 +98,10 @@ the request when it only has placeholder metadata.
 
 Capacity waiters keep their FIFO positions. A waiting request can pass an earlier
 waiter when the scheduler's current LoRA slots prevent that earlier waiter from
-being scheduled.
+being scheduled. If capacity is insufficient, an eligible waiting request can
+reclaim reservations from non-running owners blocked by the same LoRA slot
+check. Reclaimed owners rejoin the capacity queue and may need to refetch an
+evicted encoding.
 
 A running request that loses a GPU encoder-cache hit can reclaim reservations from
 waiting requests. In-flight READs and H2D copies retain their blocks until their

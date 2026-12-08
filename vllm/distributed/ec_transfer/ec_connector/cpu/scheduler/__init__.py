@@ -472,8 +472,13 @@ class ECCPUScheduler:
             or self._first_capacity_waiter() in (None, request_id)
         )
         reserved = not extra or (can_claim and self._cache.reserve(extra))
-        if not reserved and running:
-            reserved = self._reclaim_waiting_admissions(extra)
+        if not reserved and can_claim:
+            if running:
+                reserved = self._reclaim_waiting_admissions(extra)
+            elif self._waiting_lora_blocked is not None:
+                reserved = self._reclaim_waiting_admissions(
+                    extra, lora_blocked=self._waiting_lora_blocked
+                )
         if reserved:
             claims.update(extra)
             self._admission_claims[request] = claims
@@ -530,21 +535,33 @@ class ECCPUScheduler:
         if self._eligible_capacity_waiters is not None:
             self._eligible_capacity_waiters.pop(request_id, None)
 
-    def _reclaim_waiting_admissions(self, extra: dict[str, int]) -> bool:
-        # A waiting owner may need a scheduler slot held by the running
-        # request. Revoke its admission claims while copies retain their pins.
+    def _reclaim_waiting_admissions(
+        self,
+        extra: dict[str, int],
+        *,
+        lora_blocked: Callable[["Request"], bool] | None = None,
+    ) -> bool:
+        # A running request may hold a scheduler slot a waiting owner needs.
+        # A waiting request can only reclaim from owners blocked by LoRA.
+        # Release logical claims while copies retain their physical pins.
         revoked: list[Request] = []
         reserved = False
         for owner in tuple(self._admission_claims):
-            if owner.status == RequestStatus.RUNNING:
+            if owner.status == RequestStatus.RUNNING or (
+                lora_blocked is not None and not lora_blocked(owner)
+            ):
                 continue
             self._release_admission(owner)
             revoked.append(owner)
             if self._cache.reserve(extra):
                 reserved = True
                 break
-        for owner in reversed(revoked):
-            self._enqueue_capacity_waiter(owner, first=True)
+        if lora_blocked is None:
+            for owner in reversed(revoked):
+                self._enqueue_capacity_waiter(owner, first=True)
+        else:
+            for owner in revoked:
+                self._enqueue_capacity_waiter(owner)
         return reserved
 
     def _release_admission(
