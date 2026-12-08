@@ -1696,6 +1696,48 @@ def test_cache_aware_admission_skipped_below_threshold():
     assert [r.req_id for r in output.scheduled_new_reqs] == ["cold", "warm"]
 
 
+def test_cache_aware_admission_does_not_probe_without_a_running_slot():
+    """With every running slot taken nothing can leave the waiting queue, so
+    the prefix cache is not probed; the reorder happens on the step that can
+    admit, against the cache as it is then.
+    """
+    scheduler, warm, cold = _setup_cache_aware(
+        cache_aware_admission_window=4, max_num_seqs=1
+    )
+    holder = create_requests(num_requests=3, num_tokens=48, req_ids=["a", "b", "h"])[2]
+    scheduler.add_request(holder)
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["h"]
+
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+    with patch.object(
+        scheduler.kv_cache_manager,
+        "get_num_cached_tokens",
+        wraps=scheduler.kv_cache_manager.get_num_cached_tokens,
+    ) as probe:
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=["h"],
+                sampled_token_ids=[[0]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        output = scheduler.schedule()
+        assert not output.scheduled_new_reqs
+        assert probe.call_count == 0
+        assert [r.request_id for r in scheduler.waiting] == ["cold", "warm"]
+
+        # The slot frees: the reorder runs now and the warm request goes first.
+        scheduler.finish_requests("h", RequestStatus.FINISHED_ABORTED)
+        output = scheduler.schedule()
+        assert probe.call_count == 2
+        assert [r.req_id for r in output.scheduled_new_reqs] == ["warm"]
+
+
 def test_cache_aware_admission_is_safe_on_a_mamba_spec():
     """The probe must not assume full attention.
 

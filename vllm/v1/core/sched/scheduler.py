@@ -1100,7 +1100,16 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if self.cache_aware_window and not defer_prefills:
+            if (
+                self.cache_aware_window
+                and not defer_prefills
+                # The loop below takes nothing from self.waiting without a
+                # running slot and token budget, so the order cannot matter
+                # this step. Each probe walks the request's cached prefix.
+                and token_budget > 0
+                and len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
+            ):
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
