@@ -205,12 +205,17 @@ def _update_committed_marker_cache_kernel(
                 )
                 start_match = start_match & (actual == expected)
 
-            end_match = (offs < block_hi) & (offs + NATURAL_END_LEN <= total_len)
+            # Assign each end marker to the block containing its final token.
+            end_starts = offs - (NATURAL_END_LEN - 1)
+            end_match = (offs < block_hi) & (end_starts >= 0)
             for j in tl.static_range(0, NATURAL_END_LEN):
                 expected = tl.load(natural_reasoning_end_token_ids_ptr + j)
                 actual = tl.load(
-                    all_token_ids_ptr + req_state_idx * all_token_ids_stride + offs + j,
-                    mask=offs + j < total_len,
+                    all_token_ids_ptr
+                    + req_state_idx * all_token_ids_stride
+                    + end_starts
+                    + j,
+                    mask=end_match,
                     other=-1,
                 )
                 end_match = end_match & (actual == expected)
@@ -218,8 +223,7 @@ def _update_committed_marker_cache_kernel(
             last_end = tl.max(tl.where(end_match, offs, -1), axis=0)
             cand_start = tl.min(
                 tl.where(
-                    start_match
-                    & ((last_end < 0) | (offs >= last_end + NATURAL_END_LEN)),
+                    start_match & (offs > last_end),
                     offs,
                     2147483647,
                 ),
@@ -241,7 +245,7 @@ def _update_committed_marker_cache_kernel(
                     )
                     end_match = end_match & (actual == expected)
                 if end_match:
-                    last_end = i
+                    last_end = tl.maximum(last_end, i + NATURAL_END_LEN - 1)
 
             if i + START_LEN <= total_len:
                 start_match = True
@@ -251,7 +255,7 @@ def _update_committed_marker_cache_kernel(
                         all_token_ids_ptr + req_state_idx * all_token_ids_stride + i + j
                     )
                     start_match = start_match & (actual == expected)
-                if start_match and (last_start <= last_end):
+                if start_match and i > last_end and last_start <= last_end:
                     last_start = i
 
     tl.store(cached_last_start_ptr + req_state_idx, last_start)
@@ -319,7 +323,7 @@ def _thinking_budget_kernel(
                 )
                 end_match = end_match & (actual == expected)
             if end_match:
-                last_end = i
+                last_end = tl.maximum(last_end, i + NATURAL_END_LEN - 1)
 
         if i >= start_lo and i + START_LEN <= effective_len:
             start_match = True
@@ -335,7 +339,7 @@ def _thinking_budget_kernel(
                     i + j,
                 )
                 start_match = start_match & (actual == expected)
-            if start_match and (last_start <= last_end):
+            if start_match and i > last_end and last_start <= last_end:
                 last_start = i
 
     if last_start < 0 or last_start <= last_end:

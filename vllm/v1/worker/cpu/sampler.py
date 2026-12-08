@@ -119,10 +119,11 @@ class CPUThinkingBudgetState:
         n = len(tokens)
         for pos in range(n):
             if pos + end_len <= n and tokens[pos : pos + end_len] == end_list:
-                last_end = offset + pos
+                last_end = max(last_end, offset + pos + end_len - 1)
             if (
                 pos + start_len <= n
                 and tokens[pos : pos + start_len] == start_list
+                and offset + pos > last_end
                 and last_start <= last_end
             ):
                 last_start = offset + pos

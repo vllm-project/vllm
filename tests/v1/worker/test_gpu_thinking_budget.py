@@ -384,3 +384,32 @@ def test_v2_thinking_budget_spec_decode_ignores_nested_start():
     )
     assert torch.all(out2[:5] == 0)
     assert out2[5, END] == pytest.approx(1.0e9)
+
+
+def test_v2_thinking_budget_start_inside_end_marker():
+    class Config(MockReasoningConfig):
+        natural_reasoning_end_token_ids = [END, START]
+
+    # The final token of the end marker starts a new cold-scan block.
+    tokens = [START, END, START, *([10] * 1023)]
+    req_states = _make_req_states(tokens)
+    state = ThinkingBudgetState(req_states, Config())
+    state.add_request(3, SamplingParams(thinking_token_budget=1))
+    state.apply_staged_writes()
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [10], [0])
+    assert torch.count_nonzero(out) == 0
+
+    req_states = _make_req_states([START, END])
+    state = ThinkingBudgetState(req_states, Config())
+    state.add_request(3, SamplingParams(thinking_token_budget=1))
+    state.apply_staged_writes()
+    out = _apply(
+        state, torch.zeros((3, VOCAB_SIZE), device=DEVICE), [END, START, 10], [0, 1, 2]
+    )
+    assert torch.count_nonzero(out[1:]) == 0
+
+    req_states.all_token_ids.stage_write(3, 2, [START, 10])
+    req_states.total_len.stage_write_elem(3, 4)
+    req_states.apply_staged_writes()
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [10], [0])
+    assert torch.count_nonzero(out) == 0
