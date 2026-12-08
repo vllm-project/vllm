@@ -7844,19 +7844,6 @@ def test_slab_policies_preserve_cached_holes_while_a_clean_slab_is_free(policy):
     assert all(pool.get_cached_block(h, [0]) for h in closed.block_hashes)
 
 
-def test_reset_leaves_formerly_cached_blocks_in_free_queue_order():
-    manager = make_slab_kv_cache_manager(2, "shared")
-    pool = manager.block_pool
-    source = make_request("source", list(range(64)), 16, sha256)
-    assert manager.allocate_slots(source, 64) is not None
-    manager.free(source)
-    assert manager.reset_prefix_cache()
-
-    first = pool.get_new_blocks(1)
-    pool.free_blocks(first)
-    assert pool.get_new_blocks(1) != first
-
-
 def test_slab_cached_slab_is_evicted_whole_when_reused():
     manager = make_slab_kv_cache_manager(num_slabs=3)
     pool = manager.block_pool
@@ -8051,7 +8038,7 @@ def test_shared_admission_budgets_clean_slab_before_evicting_a_cached_hole():
     assert sum(bool(first.get_cached_block(h, [0])) for h in source.block_hashes) == 3
 
 
-def test_shared_admission_accounts_for_reactivating_two_idle_slabs():
+def test_shared_allocation_takes_an_idle_slab_whole():
     config = make_kv_cache_config(16, 3)
     config.slab_sharing_preference = "shared"
     config.kv_cache_groups = [
@@ -8067,10 +8054,8 @@ def test_shared_admission_accounts_for_reactivating_two_idle_slabs():
     with pytest.raises(ValueError):
         pool.get_new_blocks(5)
 
-    # The queue head (3) and its successor (4) belong to different idle slabs.
+    # Two blocks fit in one idle slab, rather than one block in each.
     request = make_request("next", [1] * 32, 16, sha256)
-    assert manager.allocate_slots(request, 32, reserved_blocks=1) is None
-    assert pool.get_num_free_blocks() == 2
-    allocated = manager.allocate_slots(request, 32)
-    assert allocated is not None and allocated.get_block_ids() == ([3, 4],)
-    assert pool.get_num_free_blocks() == 0
+    allocated = manager.allocate_slots(request, 32, reserved_blocks=1)
+    assert allocated is not None and allocated.get_block_ids() == ([2, 3],)
+    assert pool.get_num_free_blocks() == 1
