@@ -5,12 +5,14 @@ import json
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
 from transformers import BertConfig, BertModel, BertTokenizerFast
 
 from tests.models.test_adapters import save_st_dense
 from tests.models.utils import EmbedModelInfo
 from vllm import PoolingParams
 from vllm.config import PoolerConfig
+from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
 
 # ST models with projector (Dense) layers
@@ -48,9 +50,9 @@ def test_embed_models_mteb(hf_runner, vllm_runner, model_info: EmbedModelInfo) -
     mteb_test_embed_models(hf_runner, vllm_runner, model_info)
 
 
-@pytest.mark.parametrize("task", ["embed", "token_embed"])
-def test_residual_dense_pooling(tmp_path, vllm_runner, task):
-    from sentence_transformers.sentence_transformer.modules import Normalize, Pooling
+@pytest.fixture
+def residual_dense_checkpoint(tmp_path):
+    from sentence_transformers.sentence_transformer.modules import Pooling
 
     vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "red", "blue", "green"]
     tokenizer = BertTokenizerFast(vocab={token: i for i, token in enumerate(vocab)})
@@ -91,7 +93,14 @@ def test_residual_dense_pooling(tmp_path, vllm_runner, task):
             ]
         )
     )
+    return backbone, tokenizer, pooling, dense
 
+
+@pytest.mark.parametrize("task", ["embed", "token_embed"])
+def test_residual_dense_pooling(tmp_path, vllm_runner, residual_dense_checkpoint, task):
+    from sentence_transformers.sentence_transformer.modules import Normalize
+
+    backbone, tokenizer, pooling, dense = residual_dense_checkpoint
     batch = tokenizer(["red blue", "green"], padding=True, return_tensors="pt")
     mask = batch.attention_mask.bool()
     prompts = [
@@ -135,3 +144,36 @@ def test_residual_dense_pooling(tmp_path, vllm_runner, task):
             (actual[0] @ actual[1].T).amax(dim=-1).sum(),
             (expected[0] @ expected[1].T).amax(dim=-1).sum(),
         )
+
+
+@pytest.mark.usefixtures("residual_dense_checkpoint")
+def test_residual_dense_pooling_rejects_missing_weight(
+    tmp_path, vllm_runner, monkeypatch
+):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    folder = tmp_path / "2_Dense"
+    path = folder / "model.safetensors"
+    incomplete = {"linear.weight": load_file(path)["linear.weight"].clone()}
+    save_file(incomplete, path)
+    torch.save(incomplete, folder / "pytorch_model.bin")
+
+    try:
+        with (
+            pytest.raises(
+                ValueError,
+                match=(
+                    r"2_Dense.*model\.safetensors.*residual\.weight"
+                    r".*pytorch_model\.bin.*residual\.weight"
+                ),
+            ),
+            vllm_runner(
+                str(tmp_path),
+                runner="pooling",
+                dtype="float32",
+                enforce_eager=True,
+                max_model_len=16,
+            ),
+        ):
+            pass
+    finally:
+        cleanup_dist_env_and_memory()

@@ -58,29 +58,33 @@ _GENERATE_SUFFIXES = [
 ]
 
 
-class _ResidualProjector(nn.Sequential):
+class _DenseResidualLoadError(ValueError):
+    """A Dense layer with a projected residual could not be loaded."""
+
+
+class _ResidualProjector(nn.Module):
     """Keep the flat Dense weight names used by vLLM sharded state."""
 
     def __init__(
         self,
         layers: list[nn.Module],
         residuals: dict[str, nn.Module],
-        residual_starts: set[str],
+        stage_bounds: list[tuple[str, str]],
     ) -> None:
-        super().__init__(*layers)
+        super().__init__()
+        for index, layer in enumerate(layers):
+            self.add_module(str(index), layer)
         self.residuals = nn.ModuleDict(residuals)
-        self.residual_starts = residual_starts
+        self.stage_bounds = stage_bounds
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual_input = x
-        for name, layer in self._modules.items():
-            if layer is self.residuals:
-                break
-            if name in self.residual_starts:
-                residual_input = x
-            x = layer(x)
-            if name in self.residuals:
-                x = x + self.residuals[name](residual_input)
+        for linear_name, last_name in self.stage_bounds:
+            residual_input = x
+            x = getattr(self, linear_name)(x)
+            if last_name != linear_name:
+                x = getattr(self, last_name)(x)
+            if last_name in self.residuals:
+                x = x + self.residuals[last_name](residual_input)
         return x
 
 
@@ -96,7 +100,7 @@ def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
     try:
         layers = []
         residuals = {}
-        residual_starts = set()
+        stage_bounds = []
         for layer_config in dense_modules:
             folder = layer_config["folder"]
             in_features = layer_config["in_features"]
@@ -117,20 +121,21 @@ def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
                 continue
             if residual is not None:
                 set_weight_attrs(residual.weight, {"st_residual_preloaded": True})
-            if use_residual:
-                residual_starts.add(str(len(layers)))
+            linear_name = str(len(layers))
             layers.append(linear)
             if act_name := layer_config.get("activation_function"):
                 layers.append(get_act_fn(act_name))
+            last_name = str(len(layers) - 1)
+            stage_bounds.append((linear_name, last_name))
             if use_residual:
-                residuals[str(len(layers) - 1)] = residual or nn.Identity()
+                residuals[last_name] = residual or nn.Identity()
         projector = (
-            _ResidualProjector(layers, residuals, residual_starts)
+            _ResidualProjector(layers, residuals, stage_bounds)
             if residuals
             else nn.Sequential(*layers)
         )
         return projector.to(dtype=model_config.head_dtype)
-    except InvalidSentenceTransformersModulePath:
+    except (InvalidSentenceTransformersModulePath, _DenseResidualLoadError):
         raise
     except Exception:
         logger.exception("ST projector loading failed")
@@ -148,6 +153,7 @@ def _load_dense_weights(
     """Load weights using vLLM's weight_loader pattern."""
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+    errors = []
     for filename in ["model.safetensors", "pytorch_model.bin"]:
         file_path = get_sentence_transformers_module_file(
             model_config.model, folder, filename
@@ -158,6 +164,7 @@ def _load_dense_weights(
                 file_path, model_config.model, model_config.revision
             )
             if not file_bytes:
+                errors.append(f"{filename}: not found or empty")
                 continue
 
             if filename.endswith(".safetensors"):
@@ -174,9 +181,10 @@ def _load_dense_weights(
             for weight_key in ["weight", "linear.weight", "dense.weight"]:
                 if weight_key in state_dict:
                     if residual is not None:
-                        default_weight_loader(
-                            residual.weight, state_dict["residual.weight"]
-                        )
+                        residual_weight = state_dict.get("residual.weight")
+                        if residual_weight is None:
+                            raise ValueError("Missing required key 'residual.weight'")
+                        default_weight_loader(residual.weight, residual_weight)
                     weight_loader = getattr(
                         linear.weight, "weight_loader", default_weight_loader
                     )
@@ -189,10 +197,16 @@ def _load_dense_weights(
                         )
                         bias_loader(linear.bias, state_dict[bias_key])
                     return True
-        except Exception:
+            errors.append(f"{filename}: no Dense weight key found")
+        except Exception as exc:
             logger.exception("Failed to load %s", filename)
-            continue
+            errors.append(f"{filename}: {exc}")
 
+    if residual is not None:
+        raise _DenseResidualLoadError(
+            f"Failed to load Sentence Transformers Dense module {folder or '.'!r}: "
+            f"{', '.join(errors)}"
+        )
     return False
 
 
