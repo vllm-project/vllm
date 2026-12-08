@@ -112,7 +112,7 @@ variants:
           pip: false
       dgx_spark_gb10:
         # The qwen4 image predates NVFP4 QSA support on SM121.
-        docker_image: "vllm/vllm-openai:nightly-899943466f2da961fc8b31da38a951547966b749"
+        docker_image: "vllm/vllm-openai:nightly"
         install:
           docker:
             note: "Nightly image with NVFP4 K/V cache support on GB10"
@@ -141,7 +141,7 @@ variants:
           pip: false
       dgx_spark_gb10:
         # The qwen4 image predates NVFP4 QSA support on SM121.
-        docker_image: "vllm/vllm-openai:nightly-899943466f2da961fc8b31da38a951547966b749"
+        docker_image: "vllm/vllm-openai:nightly"
         install:
           docker:
             note: "Nightly image with NVFP4 K/V cache support on GB10"
@@ -273,7 +273,7 @@ guide: |
   - **Startup speed:** on NVIDIA, `--disable-flashinfer-autotune` speeds up
     startup; remove it for the best prefill speed.
   - **DGX Spark (GB10):** the NVFP4 K/V cache needs a nightly build, so the
-    Docker command uses a pinned nightly image; the `qwen4` image predates
+    Docker command uses the nightly image; the `qwen4` image predates
     NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. The vision
     encoder needs an R595+ driver (CUDA 13.2). GPU and CPU share memory, so
     `--gpu-memory-utilization 0.75` leaves room for the host.
