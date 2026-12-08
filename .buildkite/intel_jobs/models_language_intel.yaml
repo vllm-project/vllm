@@ -2,6 +2,24 @@ group: Models - Language Intel
 depends_on:
   - image-build-xpu
 steps:
+- label: ":intel: (BMG) Qwen4 Dummy Inference"
+  key: qwen4-xpu-dummy
+  timeout_in_minutes: 20
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/
+  - tests/models/qwen4_exp/
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/qwen4_exp/test_model_xpu.py::test_xpu_dummy_prefill_decode_preserves_request_state
+      tests/models/qwen4_exp/test_qsa_xpu.py::test_xpu_qsa_selection_masks_invisible_and_pads_short_rows
+
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid
   timeout_in_minutes: 40
@@ -16,12 +34,15 @@ steps:
   - vllm/v1/worker/
   - vllm/v1/attention/backends/mamba_attn.py
   - vllm/model_executor/layers/mamba/
+  - vllm/models/kimi_k3/
+  - vllm/transformers_utils/configs/kimi_linear.py
   - vllm/config/cache.py
   - vllm/platforms/xpu.py
   - tests/models/language/generation/test_hybrid.py
+  - tests/models/language/generation/test_kimi_linear.py
   commands:
-    - cd tests
-    - pytest -v -s models/language/generation/test_hybrid.py -k apc
+    - pytest -v -s tests/models/language/generation/test_hybrid.py -k apc
+    - pytest -v -s tests/models/language/generation/test_kimi_linear.py
 
 - label: ":intel: (BMG) Language Models (Pooling)"
   key: language-models-pooling
@@ -44,5 +65,4 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s models/language/pooling/test_auto_prefix_cache_support.py'
+      'pytest -v -s tests/models/language/pooling/test_auto_prefix_cache_support.py'

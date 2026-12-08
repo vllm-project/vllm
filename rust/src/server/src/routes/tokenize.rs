@@ -278,14 +278,12 @@ mod tests {
     fn estimate_chat_tokens_sums_message_text_and_tools() {
         struct MockTokenizer(usize);
         impl Tokenizer for MockTokenizer {
-            fn encode(
+            fn encode_with(
                 &self,
                 _text: &str,
                 _add_special_tokens: bool,
+                _added_tokens: vllm_tokenizer::AddedTokens,
             ) -> vllm_tokenizer::Result<Vec<u32>> {
-                Ok(Vec::new())
-            }
-            fn encode_ordinary(&self, _text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
                 Ok(Vec::new())
             }
             fn decode(
