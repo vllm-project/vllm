@@ -1989,7 +1989,7 @@ def test_kv_connector_stats(default_vllm_config, dist_init):
             break
         time.sleep(0.1)  # Small delay to allow background handshake to complete
     else:
-        assert "Transfer did not complete within expected iterations"
+        raise AssertionError("Transfer did not complete within expected iterations")
 
     # Now check that stats were recorded
     stats_after_transfer = connector.get_kv_connector_stats()
@@ -5076,6 +5076,8 @@ def test_scheduler_advertises_transfer_topology(
     cls = NixlPullConnectorScheduler if mode == "pull" else NixlPushConnectorScheduler
     scheduler = cls(config, "prefiller", make_kv_cache_config(block_size=16))
     request = create_request(request_id=1, num_tokens=32, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = "xfer-1"
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
     try:
         delay, params = scheduler.request_finished(request, ([0, 1],))
