@@ -271,11 +271,10 @@ class SpecializedDecode:
             kv_cache, window = attn.kv_cache, attn.sliding_window
             if window is None:  # global layers keep the stock attention
                 continue
-            head_dim = kv_cache.shape[-1] // 2
-            heads = layer.attention.q_size // head_dim
-            reason = swa.unsupported(kv_cache, window, self.q)
+            heads = layer.attention.q_size // (kv_cache.shape[-1] // 2)
+            reason = swa.unsupported(kv_cache, window, self.q, heads)
             if reason is None:
-                swa.compile_swa(window, kv_cache.shape[2], self.q, head_dim, heads)
+                swa.compile_swa(window, kv_cache.shape[2], self.q)
             self.attn_fallback[attn.layer_name] = reason
 
     def plan(self, positions: torch.Tensor) -> bool:

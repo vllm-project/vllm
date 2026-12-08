@@ -22,6 +22,9 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import
     assert_not_capturing,
 )
 
+# The merge and output layouts assume 8 query heads on one KV head of 128.
+HEAD_DIM = 128
+HEADS = 8
 SUBPAGE = 16  # MMA N-tile sub-page size
 WARPS = 5
 CHUNK = 16  # BF16 elements per thread per load: 32 B
@@ -39,25 +42,24 @@ def query_groups(query_rows: int) -> int:
 
 
 def unsupported(
-    kv_cache: torch.Tensor, window: int | None, query_rows: int
+    kv_cache: torch.Tensor, window: int | None, query_rows: int, heads: int
 ) -> str | None:
     if window is None or window <= 0:
         return "not a sliding-window layer"
     if not 1 <= query_rows <= 16:
         return f"query_rows={query_rows} outside 1..16"
+    if heads != HEADS:
+        return f"{heads} query heads per KV head, kernel needs {HEADS}"
     if kv_cache.dim() != 4 or kv_cache.dtype != torch.bfloat16:
         return f"kv_cache {kv_cache.dtype} {tuple(kv_cache.shape)}"
     _, hkv, page_slots, row = kv_cache.shape
-    head_dim = row // 2
     stride = kv_cache.stride()
     max_subpages = (window + query_rows + SUBPAGE - 1) // SUBPAGE + 1
     if max_subpages > 8 * WARPS:
         return f"window={window} needs {max_subpages} subpages > {8 * WARPS}"
     if not (
         hkv == 1
-        and row == 2 * head_dim
-        and head_dim > 0
-        and head_dim % 64 == 0
+        and row == 2 * HEAD_DIM
         and page_slots >= SUBPAGE
         and (page_slots & (page_slots - 1)) == 0
         and stride[1:] == (page_slots * row, row, 1)
@@ -69,27 +71,20 @@ def unsupported(
 
 
 class ErgoSwaKernel:
-    def __init__(
-        self,
-        window: int,
-        page_slots: int,
-        query_rows: int,
-        head_dim: int = 128,
-        heads: int = 8,
-    ) -> None:
+    def __init__(self, window: int, page_slots: int, query_rows: int) -> None:
         assert page_slots >= SUBPAGE and (page_slots & (page_slots - 1)) == 0
         self.window = window
         self.page_slots = page_slots
         self.query_rows = query_rows
         self.padded = padded_tokens(query_rows)
-        self.head_dim = head_dim
-        self.halves = head_dim // 64  # 64-dim halves of a head row
-        self.heads = heads
-        self.rows = 2 * heads
-        self.cluster = heads
+        self.head_dim = HEAD_DIM
+        self.halves = HEAD_DIM // 64  # 64-dim halves of a head row
+        self.heads = HEADS
+        self.rows = 2 * HEADS
+        self.cluster = HEADS
         self.rows_per_rank = self.rows // self.cluster
-        self.slot = head_dim + 4  # FP32 partial row, padded against bank conflicts
-        self.push_bytes = 4 * (head_dim + 2)  # a pushed row: O, m and l
+        self.slot = HEAD_DIM + 4  # FP32 partial row, padded against bank conflicts
+        self.push_bytes = 4 * (HEAD_DIM + 2)  # a pushed row: O, m and l
         self.groups = query_groups(query_rows)
 
     @cute.jit
@@ -460,13 +455,11 @@ class ErgoSwaKernel:
 
 
 @cache
-def compile_swa(
-    window: int, page_slots: int, query_rows: int, head_dim: int = 128, heads: int = 8
-):
+def compile_swa(window: int, page_slots: int, query_rows: int):
     assert_not_capturing("Ergo SWA attention")
     rows = cute.sym_int32()
-    q_width = heads * head_dim
-    slot_elems = 2 * head_dim
+    q_width = HEADS * HEAD_DIM
+    slot_elems = 2 * HEAD_DIM
     kv = make_fake_tensor(
         BFloat16,
         (cute.sym_int32(), 1, page_slots, slot_elems),
@@ -474,7 +467,7 @@ def compile_swa(
         assumed_align=32,
     )
     return cute.compile(
-        ErgoSwaKernel(window, page_slots, query_rows, head_dim, heads),
+        ErgoSwaKernel(window, page_slots, query_rows),
         make_fake_tensor(
             BFloat16,
             (rows, q_width),
@@ -513,9 +506,7 @@ def ergo_swa(
     window: int,
     query_rows: int,
 ) -> torch.Tensor:
-    head_dim = kv_cache.shape[3] // 2
-    heads = q_pad.shape[1] // head_dim
-    compile_swa(window, kv_cache.shape[2], query_rows, head_dim, heads)(
+    compile_swa(window, kv_cache.shape[2], query_rows)(
         q_pad,
         kv_cache,
         block_table,
