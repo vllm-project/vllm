@@ -14,7 +14,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -52,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
+    HeartbeatInfo,
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -901,6 +902,10 @@ class NixlBaseConnectorWorker:
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
+        # Early heartbeat renewals for requests still in _reqs_to_process
+        # before start_load_kv installs their initial lease in _reqs_to_send.
+        self._pending_heartbeat_expiries: dict[ReqId, float] = {}
+        self._lease_lock = threading.Lock()
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
         # to send are reported finished immediately (see get_finished).
         self._replicated_pcp_done_sending: set[ReqId] = set()
@@ -931,8 +936,9 @@ class NixlBaseConnectorWorker:
         self._handshake_futures: dict[
             EngineId, Future[tuple[dict[tuple[int, int], str], float]]
         ] = {}
-        # Protects _handshake_futures and _remote_agents.
+        # Protects _handshake_futures, _remote_agents, and _pending_heartbeats.
         self._handshake_lock = threading.RLock()
+        self._pending_heartbeats: dict[EngineId, HeartbeatInfo] = {}
 
         # TTL-based eviction of stale remote engine state.
         self._engine_last_active: dict[EngineId, float] = {}
@@ -1412,6 +1418,7 @@ class NixlBaseConnectorWorker:
                         self._engine_last_active[eid] = time.perf_counter()
                         self._track_remote_engine_replacement(eid, host, port)
                     except Exception as e:
+                        self._pending_heartbeats.pop(eid, None)
                         self._log_failure(
                             failure_type="handshake_setup_failed",
                             req_id=None,
@@ -2626,6 +2633,43 @@ class NixlBaseConnectorWorker:
         self._reap_expired_send_leases(self._expired_send_reqs)
         self._cleanup_remote_engines()
 
+    def _lease_context(self):
+        return getattr(self, "_lease_lock", None) or contextlib.nullcontext()
+
+    def _drop_pending_heartbeat_expiry(self, req_id: ReqId) -> None:
+        if (pending := getattr(self, "_pending_heartbeat_expiries", None)) is not None:
+            pending.pop(req_id, None)
+
+    def _consume_reqs_to_send(self, metadata: NixlConnectorMetadata) -> None:
+        """Track batch requests, drop aborted entries, and arm send leases."""
+        if (
+            not metadata.reqs_in_batch
+            and not metadata.reqs_not_processed
+            and not metadata.reqs_to_send
+        ):
+            return
+        # Rebase deadlines onto this worker's clock (process/boot-local) and
+        # fold in any heartbeats that arrived while the req was in _reqs_to_process.
+        now_local = time.perf_counter()
+        pending = getattr(self, "_pending_heartbeat_expiries", None)
+        with self._lease_context():
+            for req_id in metadata.reqs_in_batch:
+                self._reqs_to_process.add(req_id)
+
+            for req_id in metadata.reqs_not_processed:
+                self._reqs_to_process.discard(req_id)
+                self._drop_pending_heartbeat_expiry(req_id)
+                assert req_id not in self._reqs_to_send
+
+            for req_id, expiration_time in metadata.reqs_to_send.items():
+                if req_id in self._reqs_to_process:
+                    if metadata.scheduler_clock:
+                        expiration_time = now_local + (
+                            expiration_time - metadata.scheduler_clock
+                        )
+                    early = pending.pop(req_id, 0.0) if pending is not None else 0.0
+                    self._reqs_to_send[req_id] = max(expiration_time, early)
+
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
         """Reclaim expired send-side KV leases into `done_sending`.
 
@@ -2634,28 +2678,30 @@ class NixlBaseConnectorWorker:
         entry can sit in front of already-expired ones. Scan every entry
         rather than stopping at the first still-live request.
         """
-        if not self._reqs_to_send:
-            return
-        now = time.perf_counter()
-        # Blocks still being sent stay leased until their transfer ends.
-        expired = [
-            req_id
-            for req_id, expires in self._reqs_to_send.items()
-            if now >= expires and not self._has_inflight_send(req_id)
-        ]
-        for req_id in expired:
-            count = self.consumer_notification_counts_by_req.pop(req_id, 0)
-            self.expected_consumer_notifications_by_req.pop(req_id, None)
-            self.xfer_stats.record_kv_expired_req()
-            logger.warning(
-                "Releasing expired KV blocks for request %s which were "
-                "retrieved by %d remote worker(s) before lease expired.",
-                req_id,
-                count,
-            )
-            self._reqs_to_process.remove(req_id)
-            del self._reqs_to_send[req_id]
-            done_sending.add(req_id)
+        with self._lease_context():
+            if not self._reqs_to_send:
+                return
+            now = time.perf_counter()
+            # Blocks still being sent stay leased until their transfer ends.
+            expired = [
+                req_id
+                for req_id, expires in self._reqs_to_send.items()
+                if now >= expires and not self._has_inflight_send(req_id)
+            ]
+            for req_id in expired:
+                count = self.consumer_notification_counts_by_req.pop(req_id, 0)
+                self.expected_consumer_notifications_by_req.pop(req_id, None)
+                self.xfer_stats.record_kv_expired_req()
+                logger.warning(
+                    "Releasing expired KV blocks for request %s which were "
+                    "retrieved by %d remote worker(s) before lease expired.",
+                    req_id,
+                    count,
+                )
+                self._reqs_to_process.remove(req_id)
+                self._drop_pending_heartbeat_expiry(req_id)
+                del self._reqs_to_send[req_id]
+                done_sending.add(req_id)
 
     def _has_inflight_send(self, req_id: str) -> bool:
         """Whether this worker is still sending the request's KV blocks."""
@@ -2669,19 +2715,23 @@ class NixlBaseConnectorWorker:
                      "req_abc,req_def".
 
         """
-        new_expiry = time.perf_counter() + self._lease_extension
-        for req_id in payload.split(","):
-            if req_id in self._reqs_to_send:
-                old = self._reqs_to_send[req_id]
-                self._reqs_to_send[req_id] = max(old, new_expiry)
-                logger.debug(
-                    "Heartbeat extended lease for request %s "
-                    "by %ds (old_expiry=%.1f, new_expiry=%.1f)",
-                    req_id,
-                    self._lease_extension,
-                    old,
-                    new_expiry,
-                )
+        pending = getattr(self, "_pending_heartbeat_expiries", None)
+        with self._lease_context():
+            new_expiry = time.perf_counter() + self._lease_extension
+            for req_id in payload.split(","):
+                if req_id in self._reqs_to_send:
+                    old = self._reqs_to_send[req_id]
+                    self._reqs_to_send[req_id] = max(old, new_expiry)
+                    logger.debug(
+                        "Heartbeat extended lease for request %s "
+                        "by %ds (old_expiry=%.1f, new_expiry=%.1f)",
+                        req_id,
+                        self._lease_extension,
+                        old,
+                        new_expiry,
+                    )
+                elif pending is not None and req_id in self._reqs_to_process:
+                    pending[req_id] = max(pending.get(req_id, 0.0), new_expiry)
 
     def _pop_done_transfers(
         self, transfers: dict[str, list[int]]
@@ -2809,23 +2859,49 @@ class NixlBaseConnectorWorker:
 
     def _send_heartbeats(self, metadata: NixlConnectorMetadata) -> None:
         """Send heartbeats to remote engines, extending the lease on KV blocks."""
-        now = time.perf_counter()
+        with self._handshake_lock:
+            batches: dict[EngineId, HeartbeatInfo] = {
+                eid: replace(info, req_ids=set(info.req_ids), leases=dict(info.leases))
+                for eid, info in self._pending_heartbeats.items()
+            }
+            self._pending_heartbeats.clear()
         for engine_id, hb_info in metadata.heartbeat_by_engine.items():
-            # Proactive handshake (this request may still be in waiting queue) so
-            # the **next** heartbeat for this remote can go through.
-            if (
-                self._ensure_handshake(
-                    engine_id,
-                    hb_info.host,
-                    hb_info.port,
-                    hb_info.tp_size,
-                    hb_info.dcp_size,
-                    hb_info.pp_size,
-                    self._hb_handshake_notif_only,
+            if (prev := batches.get(engine_id)) is not None:
+                batches[engine_id] = replace(
+                    hb_info,
+                    req_ids=prev.req_ids | hb_info.req_ids,
+                    leases=prev.leases | hb_info.leases,
                 )
-                is not None
-            ):
-                continue  # handshake is still pending
+            else:
+                batches[engine_id] = hb_info
+        if not batches:
+            return
+
+        now = time.perf_counter()
+        for engine_id, hb_info in batches.items():
+            # Proactive handshake (this request may still be in waiting queue);
+            # keep hb_info queued so the first step after handshake flushes it.
+            fut = self._ensure_handshake(
+                engine_id,
+                hb_info.host,
+                hb_info.port,
+                hb_info.tp_size,
+                hb_info.dcp_size,
+                hb_info.pp_size,
+                self._hb_handshake_notif_only,
+            )
+            if fut is not None:
+                with self._handshake_lock:
+                    if engine_id not in self._remote_agents:
+                        if not fut.cancelled() and not (
+                            fut.done() and fut.exception() is not None
+                        ):
+                            self._pending_heartbeats[engine_id] = replace(
+                                hb_info,
+                                req_ids=set(hb_info.req_ids),
+                                leases=dict(hb_info.leases),
+                            )
+                        continue
 
             # Refresh the TTL: a heartbeat means the router still paired this P-D,
             # so requests are still waiting on this engine
@@ -2855,11 +2931,8 @@ class NixlBaseConnectorWorker:
                         expiry - clock_offset,
                         extension,
                     )
-        if metadata.heartbeat_by_engine:
-            # Expired leases no longer matter: the read is declined either way.
-            self._remote_leases = {
-                k: d for k, d in self._remote_leases.items() if d > now
-            }
+        # Expired leases no longer matter: the read is declined either way.
+        self._remote_leases = {k: d for k, d in self._remote_leases.items() if d > now}
 
     def _record_heartbeat_sent(
         self, key: tuple[EngineId, str], now: float, deadline: float, extension: int
@@ -3270,6 +3343,8 @@ class NixlBaseConnectorWorker:
                 self.nixl_wrapper.release_dlist_handle(handle)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
+            if (pending := getattr(self, "_pending_heartbeats", None)) is not None:
+                pending.pop(engine_id, None)
             agents = self._remote_agents.pop(engine_id)
             for address, eid in list(self._engine_by_address.items()):
                 if eid == engine_id:
@@ -3318,6 +3393,9 @@ class NixlBaseConnectorWorker:
 
     def _finish_shutdown(self) -> None:
         self._recving_transfers.clear()
+        self._pending_heartbeat_expiries.clear()
+        with self._handshake_lock:
+            self._pending_heartbeats.clear()
         try:
             self._release_local_xfer_handles()
         except Exception:

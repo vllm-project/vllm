@@ -214,21 +214,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._push_writer_wake.set()
 
         # Batch + lease tracking (same as pull).
-        for req_id in metadata.reqs_in_batch:
-            self._reqs_to_process.add(req_id)
-        for req_id in metadata.reqs_not_processed:
-            self._reqs_to_process.discard(req_id)
-            assert req_id not in self._reqs_to_send
-        # Rebase scheduler-clock deadlines onto this worker's clock — see the
-        # equivalent block in pull_worker.start_load_kv for the rationale.
-        now_local = time.perf_counter()
-        for req_id, expiration_time in metadata.reqs_to_send.items():
-            if req_id in self._reqs_to_process:
-                if metadata.scheduler_clock:
-                    expiration_time = now_local + (
-                        expiration_time - metadata.scheduler_clock
-                    )
-                self._reqs_to_send[req_id] = expiration_time
+        self._consume_reqs_to_send(metadata)
 
         # Heartbeats still leave from the main thread (base worker behaviour).
         self._send_heartbeats(metadata)
@@ -794,10 +780,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._send_failures.difference_update(done_pushing | done_sending)
         # Expired requests were already reported, even if their WRITEs finish later.
         done_pushing = successful
-        for req_id in done_pushing:
-            self._reqs_to_send.pop(req_id, None)
-            self._reqs_to_process.discard(req_id)
-            done_sending.add(req_id)
+        with self._lease_context():
+            for req_id in done_pushing:
+                self._reqs_to_send.pop(req_id, None)
+                self._reqs_to_process.discard(req_id)
+                self._drop_pending_heartbeat_expiry(req_id)
+                done_sending.add(req_id)
 
         # Tell the writer to drop any state it still holds for any
         # request that just finished (push completed) or expired
