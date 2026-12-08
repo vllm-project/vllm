@@ -15,6 +15,9 @@ from ...utils import build_model_context
 
 MODEL_ID = "Qwen/Qwen2.5-Omni-3B"
 VIDEO_PROMPT = "<|vision_bos|><|VIDEO|><|vision_eos|>"
+_SMALL_VIDEO_SIZE = {
+    "videos_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 4096 * 28 * 28}}
+}
 
 
 def _create_video_processor(
@@ -58,9 +61,20 @@ def test_fps_sampled_video_fits_video_budget() -> None:
     assert _num_video_embeds(processed) <= budget["video"]
 
 
-@pytest.mark.parametrize("max_model_len", [4096, 16384, 24000])
-def test_dummy_video_fills_video_budget(max_model_len: int) -> None:
-    processor = _create_video_processor(max_model_len)
+@pytest.mark.parametrize(
+    ("max_model_len", "mm_processor_kwargs"),
+    [
+        (4096, None),
+        (16384, None),
+        (24000, None),
+        (1023, _SMALL_VIDEO_SIZE),
+        (2048, _SMALL_VIDEO_SIZE),
+    ],
+)
+def test_dummy_video_fills_video_budget(
+    max_model_len: int, mm_processor_kwargs: dict[str, Any] | None
+) -> None:
+    processor = _create_video_processor(max_model_len, mm_processor_kwargs)
     budget = processor.info.get_mm_max_tokens_per_item(max_model_len, {"video": 1})
     num_embeds = _num_video_embeds(processor.get_dummy_mm_inputs({"video": 1}))
     assert budget["video"] - 768 < num_embeds <= budget["video"]
