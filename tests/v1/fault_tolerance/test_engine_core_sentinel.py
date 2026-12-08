@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for EngineCoreSentinel fault handling."""
 
+import queue
 from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
+from vllm.config import ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
@@ -78,3 +82,38 @@ def test_drain_batch_queue_clears_deferred_step():
     sentinel._drain_batch_queue()
 
     assert sentinel.engine.deferred_step is None
+
+
+@pytest.mark.parametrize(
+    ("epochs", "fenced_by"),
+    [
+        # Without any epoch, orders are not fenced.
+        ([None, None], [None, None]),
+        # Equal and higher epochs pass and raise the bar; a refused one does not
+        # lower it.
+        ([5, 5, 7, 6, 6, 7], [None, None, None, 7, 7, None]),
+        # Once an epoch is seen, an order without one is stale and does not
+        # reset the bar.
+        ([5, None, None, 4, 5], [None, 5, 5, 5, None]),
+    ],
+    ids=["no-epoch", "rising-epoch", "missing-epoch"],
+)
+def test_handle_command_refuses_stale_epochs(epochs, fenced_by):
+    """A healthy engine refuses every order, so each reason shows which check
+    refused it: the epoch check runs first, and a passing epoch is recorded
+    even though the status check then refuses the order."""
+    engine = SimpleNamespace(
+        engine_index=0, model_executor=SimpleNamespace(), output_queue=queue.Queue()
+    )
+    sentinel = EngineCoreSentinel(engine, ParallelConfig())
+    order = {"instruction": "retry", "params": {}, "request_id": "r"}
+    for epoch, highest in zip(epochs, fenced_by):
+        sentinel.handle_command(0, 0, {**order, "epoch": epoch})
+
+        _, outputs = engine.output_queue.get_nowait()
+        result = outputs.utility_output.result.result
+        assert not result["success"]
+        expected = "status is HEALTHY"
+        if highest is not None:
+            expected = f"stale epoch {epoch}, expected epoch >= {highest}"
+        assert expected in result["reason"]

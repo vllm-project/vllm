@@ -512,6 +512,18 @@ nonempty `request_id` for each recovery round and send the same ID to every
 engine in that round. An HTTP 202 response means the instruction was accepted;
 wait until all participating engines report `healthy` before resuming traffic.
 
+If the orchestrator elects a leader among several replicas, also send a
+top-level `epoch` field next to `request_id`: an integer from `0` to
+`2**63 - 1` that increases each time a replica becomes leader, and stays the
+same for every round that leader sends. Each engine refuses an instruction
+whose `epoch` is lower than the highest it has received, or that omits `epoch`
+after one has been received. Once an engine has received an instruction
+carrying the new leader's epoch, it therefore refuses the former leader's
+instructions; an instruction that is already running is not interrupted. The
+refusal appears in `GET /v1/fault_tolerance/status`, as for other failed
+instructions. Engines keep the epoch in memory only; a restarted engine accepts
+any epoch.
+
 Use `retry` when all workers are still alive. To remove a failed DP rank, stop
 routing traffic to it and send `scale_down` to every surviving engine once they
 report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the

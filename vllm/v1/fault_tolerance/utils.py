@@ -20,3 +20,4 @@ class FaultToleranceRequest(msgspec.Struct):
     instruction: str
     params: dict[str, Any]
     request_id: str = ""
+    epoch: int | None = None
