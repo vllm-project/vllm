@@ -1239,6 +1239,41 @@ async fn remote_llm_engine_error_reaches_the_client() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn remote_lora_model_prefix_validation() {
+    let (channel, server_task, engine_task) = remote_worker(
+        FakeTextBackend::default(),
+        default_ready_response(),
+        true,
+        |_, _| boxed_test_future(async {}),
+    )
+    .await;
+    let model_names = ["frontend-model", "adapter"];
+    assert!(
+        remote_llm_app(&channel, &["lora/base"], Default::default(), Some("lora/"))
+            .await
+            .is_err(),
+    );
+    for prefix in ["", " \t", " lora/", "lora/\t", "\u{a0}lora/"] {
+        let error = remote_llm_app(&channel, &model_names, Default::default(), Some(prefix))
+            .await
+            .expect_err("reject invalid prefix");
+        assert_eq!(
+            error.to_string(),
+            "--remote-lora-model-prefix must be non-empty and have no \
+             leading or trailing whitespace",
+            "prefix {prefix:?}",
+        );
+    }
+    let _ = remote_llm_app(&channel, &model_names, Default::default(), Some("my lora/"))
+        .await
+        .expect("accept internal whitespace in the prefix");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn remote_completions_selects_lora_loaded_on_worker() {
     let ready = EngineCoreReadyResponse {
         supports_lora: true,
@@ -1280,25 +1315,6 @@ async fn remote_completions_selects_lora_loaded_on_worker() {
         skip_model_name_validation: true,
         ..Default::default()
     };
-    assert!(
-        remote_llm_app(&channel, &["lora/base"], Default::default(), Some("lora/"))
-            .await
-            .is_err(),
-    );
-    for prefix in ["", " \t", " lora/", "lora/\t", "\u{a0}lora/"] {
-        let error = remote_llm_app(&channel, &model_names, Default::default(), Some(prefix))
-            .await
-            .expect_err("reject invalid prefix");
-        assert_eq!(
-            error.to_string(),
-            "--remote-lora-model-prefix must be non-empty and have no \
-             leading or trailing whitespace",
-            "prefix {prefix:?}",
-        );
-    }
-    let _ = remote_llm_app(&channel, &model_names, Default::default(), Some("my lora/"))
-        .await
-        .expect("accept internal whitespace in the prefix");
 
     let legacy = remote_llm_app(&channel, &model_names, permissive, None)
         .await
@@ -1314,7 +1330,7 @@ async fn remote_completions_selects_lora_loaded_on_worker() {
         (
             &strict_names,
             "lora/missing-adapter",
-            Err("LoRA adapter `missing-adapter` is not loaded"),
+            Err("LoRA adapter `lora/missing-adapter` is not loaded"),
         ),
         (&strict_names, "adapter", Ok("frontend-model")),
         (&strict_names, "lora/adapter", Ok("lora/adapter")),

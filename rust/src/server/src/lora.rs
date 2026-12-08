@@ -134,9 +134,9 @@ pub(crate) struct LoraModelResolution {
 impl LoraModelResolution {
     /// The public model ID reported in responses.
     pub fn response_model(&self) -> String {
-        self.model_names
-            .remote_adapter()
-            .or_else(|| self.lora_request.as_ref().map(LoraSelection::name))
+        self.lora_request
+            .as_ref()
+            .map(LoraSelection::public_name)
             .unwrap_or_else(|| self.model_names.primary())
             .to_owned()
     }

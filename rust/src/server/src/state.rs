@@ -295,7 +295,10 @@ impl AppState {
             }
             return LoraModelResolution {
                 model_names: model_names.with_remote_adapter(name.to_owned()),
-                lora_request: Some(LoraSelection::ByName(adapter.to_owned())),
+                lora_request: Some(LoraSelection::ByName {
+                    name: adapter.to_owned(),
+                    public_name: name.to_owned(),
+                }),
             };
         }
         self.lora_manager.resolve_model(model_names, model_name, media_modalities).await
