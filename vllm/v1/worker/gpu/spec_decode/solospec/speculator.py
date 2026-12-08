@@ -6,9 +6,9 @@ After each verification, the draft pass (`propose`) runs the target's own
 layers, with the adapter applied, once over a *draft block* for each request:
 the pending token and `num_speculative_tokens` draft rows, with non-causal
 attention. A draft row starts from the verifier's top-k distribution for its
-position (`carry.py`) or from the mask token. The sampler draws draft `r` from
-the output of row `r`, unless a correlator picks the drafts of the block
-(`_draft_from_rows`).
+position (`spec_decode/carry.py`) or from the mask token. The sampler draws
+draft `r` from the output of row `r`, unless a correlator picks the drafts of
+the block (`_draft_from_rows`).
 
 The draft pass leaves the committed state as it was. The rows write their KV
 into the lookahead slots, which the next verification overwrites, and
@@ -45,8 +45,8 @@ from vllm.v1.worker.gpu.model_states.interface import (
     ModelState,
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
-from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SoloSpecSettings,
     SoloSpecSpeculatorConfig,
@@ -126,7 +126,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         super().__init__(vllm_config, device)
         self.mask_token_id = self.settings.mask_token_id
         self.draft: SoloSpecDraft | None = None
-        self.carry: SoloSpecCarry | None = None
+        self.carry: TopKCarry | None = None
         self.correlator: CorrelatorHead | None = None
         if correlator_dir is not None:
             self.correlator = CorrelatorHead(
@@ -267,7 +267,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         # The target's model state (NemotronHModelState for Nemotron-H).
         state: Any = model_state
         if self.settings.carry_top_k > 0:
-            self.carry = state.solospec
+            self.carry = state.carry
         self.kv_group_ids = []
         for group_id, groups in enumerate(self.attn_groups):
             if any(isinstance(group.kv_cache_spec, MambaSpec) for group in groups):
