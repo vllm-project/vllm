@@ -397,10 +397,10 @@ def test_impl_reads_pool_rows_at_init_and_passes_them_on(monkeypatch):
 
 
 def test_pool_pairs_bound_every_launch_the_kernel_can_make():
-    """No launch of up to ``rows`` rows needs more (row, partition) pairs.
+    """No launch of up to `rows` rows needs more (row, partition) pairs.
 
-    The pool is sized from ``_segm_row_partitions`` and the launcher picks its
-    partition cap from ``_max_partitions``. Both read the same constants, and
+    The pool is sized from `_segm_row_partitions` and the launcher picks its
+    partition cap from `_max_partitions`. Both read the same constants, and
     this checks the first is an upper bound on the second.
     """
     from vllm.v1.attention.ops import flydsl_ultraquant_decode as mod

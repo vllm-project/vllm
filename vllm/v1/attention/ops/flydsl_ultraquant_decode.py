@@ -168,15 +168,15 @@ def _qperm_index(
 def ultraquant_segm_pool_rows(vllm_config) -> int:
     """Rows the partial-output pool must hold, taken from the config.
 
-    The attention impl calls this in ``__init__``, where the config is set,
+    The attention impl calls this in `__init__`, where the config is set,
     and passes the result to every decode launch. The first forward runs in
     CUDA-graph warmup, where the config is not set, and a later grow frees
     buffers that captured graphs already point at.
 
     A verify step has one row per token, and no decode request is wider than
-    ``max_decode_query_len``. So the rows are ``max_num_seqs`` times that
-    width, capped by ``max_num_batched_tokens``. The largest capture size and
-    ``max_num_seqs`` keep the result at least one row per request.
+    `max_decode_query_len`. So the rows are `max_num_seqs` times that
+    width, capped by `max_num_batched_tokens`. The largest capture size and
+    `max_num_seqs` keep the result at least one row per request.
     """
     sched = vllm_config.scheduler_config
     max_seqs = int(sched.max_num_seqs)
@@ -228,7 +228,7 @@ def warmup_ultraquant_verify_kernels(
     max_reqs: int,
     pool_rows: int | None,
 ) -> bool:
-    """Compile every verify kernel a width-``num_verify_tokens`` serve can use.
+    """Compile every verify kernel a width-`num_verify_tokens` serve can use.
 
     A new (width, partition count) pair is a FlyDSL compile on its first
     launch, about 3 s. The partition cap depends on the request count, so
@@ -279,10 +279,10 @@ def warmup_ultraquant_verify_kernels(
 
 
 def _segm_row_partitions(rows: int) -> int:
-    """Most (row, partition) pairs any launch of up to ``rows`` rows can use.
+    """Most (row, partition) pairs any launch of up to `rows` rows can use.
 
-    The 512-partition cap only applies to ``_LOW_BATCH_ROWS`` rows or fewer.
-    A larger batch is capped at ``_MAX_PARTITIONS``. The pool holds this many
+    The 512-partition cap only applies to `_LOW_BATCH_ROWS` rows or fewer.
+    A larger batch is capped at `_MAX_PARTITIONS`. The pool holds this many
     pairs once and every launch takes a view of it, whatever its partition
     count, instead of keeping a full-size buffer per partition count.
     """
@@ -301,14 +301,16 @@ class _SegmBufPool:
     lands in the HIP graph memory pool post-capture.
 
     The partial-output buffers (segm_*) do not depend on the partition count
-    for their allocation: one flat buffer holds ``_segm_row_partitions(rows)``
+    for their allocation: one flat buffer holds `_segm_row_partitions(rows)`
     (row, partition) pairs and each launch views the front of it.
     """
 
     __slots__ = ("_bufs", "_max_B")
 
     def __init__(self) -> None:
-        self._bufs: dict[tuple, dict[str, torch.Tensor]] = {}
+        # The per-key dict holds the pooled tensors plus the int "rows" and
+        # "pairs" capacity markers, so its values are not all tensors.
+        self._bufs: dict[tuple, dict[str, Any]] = {}
         self._max_B: int | None = None
 
     def get(
@@ -337,7 +339,7 @@ class _SegmBufPool:
         pairs = int(B) * int(num_partitions)
         pairs_bucket = max(_segm_row_partitions(B_bucket), pairs)
         key = (int(Hk), int(Hq), int(QG), int(D), str(device), q_dtype)
-        bufs = self._bufs.get(key)
+        bufs: dict[str, Any] | None = self._bufs.get(key)
         if bufs is None or bufs["rows"] < B_bucket or bufs["pairs"] < pairs_bucket:
             if bufs is not None:
                 # First-time grow: warn so user knows cudagraphs may be
@@ -741,12 +743,12 @@ def flydsl_ultraquant_decode_attention(
 ) -> torch.Tensor:
     """Launch the optimized FlyDSL UltraQuant D=256 decode.
 
-    ``num_verify_tokens`` 1 is single-token decode. 2..8 scores that many
+    `num_verify_tokens` 1 is single-token decode. 2..8 scores that many
     verify tokens from one read of each KV tile. The block table then has
-    one row per request, and ``query_start_loc`` gives each request's rows.
+    one row per request, and `query_start_loc` gives each request's rows.
 
-    ``pool_rows`` is the partial-output pool size from
-    ``ultraquant_segm_pool_rows``. Without it the pool is sized from the first
+    `pool_rows` is the partial-output pool size from
+    `ultraquant_segm_pool_rows`. Without it the pool is sized from the first
     launch and can grow later.
     """
     if not is_ultraquant_flydsl_available():

@@ -593,9 +593,7 @@ def build_ultraquant_decode_hd256_module(
         trip_or_zero = in_range.select(trip_clamped, 0)
         loop_init = [running_max, running_sum, *acc_pv]
         results = loop_init
-        for tg_idx, state in range(  # type: ignore[call-overload]
-            0, trip_or_zero, 1, init=loop_init
-        ):
+        for tg_idx, state in range(0, trip_or_zero, 1, init=loop_init):  # type: ignore[call-overload]
             tg_i32 = fx.Int32(tg_idx)
             partition_start = (part + tg_i32 * NUM_PARTS_C) * KV_COMPUTE_BLOCK
             bt_seq_base = seq * _stride_bt_seq + (partition_start // _BS)
@@ -827,7 +825,7 @@ def _build_verify_decode(
     transpose; tile-groups are always strided. `fuse_qrot` selects the
     in-kernel WHT when the query layout is eligible.
 
-    Four-wave schedule for ``num_verify_tokens`` 2..8. One read of each KV
+    Four-wave schedule for `num_verify_tokens` 2..8. One read of each KV
     tile scores that many query tokens. Requires query group size 6.
     """
     # QG=6 (Qwen3.6 full-attention layers) reuses the 8-row WHT lane map with
@@ -1141,9 +1139,7 @@ def _build_verify_decode(
             loop_init.append(running_sum[_qi])
             loop_init.extend(acc_pv[_qi])
         results = loop_init
-        for tg_idx, state in range(  # type: ignore[call-overload]
-            0, trip_or_zero, 1, init=loop_init
-        ):
+        for tg_idx, state in range(0, trip_or_zero, 1, init=loop_init):  # type: ignore[call-overload]  # ty: ignore[no-matching-overload, not-iterable]
             tg_i32 = fx.Int32(tg_idx)
             partition_start = (part + tg_i32 * NUM_PARTS_C) * KV_COMPUTE_BLOCK
             bt_seq_base = seq * _stride_bt_seq + (partition_start // _BS)

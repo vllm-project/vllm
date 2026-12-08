@@ -407,7 +407,7 @@ def test_flydsl_verify_cache_past_4gib():
         pytest.skip("UltraQuant D=256 FlyDSL kernel is unavailable")
 
     device = torch.device("cuda")
-    free_bytes, _total = torch.cuda.mem_get_info(device)
+    free_bytes, _total = torch.accelerator.get_memory_info()
     slot = slot_size(256)
     block_size = 64
     stride = block_size * slot

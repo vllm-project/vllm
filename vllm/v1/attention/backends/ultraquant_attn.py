@@ -94,10 +94,10 @@ class UltraQuantMetadataBuilder(TurboQuantMetadataBuilder):
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         """Keep a pure verify batch on the decode path.
 
-        The parent sets ``is_prefill`` from ``max_query_len > 1``. A batch of
+        The parent sets `is_prefill` from `max_query_len > 1`. A batch of
         only verify requests has query length > 1 and no prefill requests, so
         that flag sends it into the mixed branch, which then reads an empty
-        prefill slice of ``seq_lens_cpu``.
+        prefill slice of `seq_lens_cpu`.
         """
         meta = super().build(common_prefix_len, common_attn_metadata, fast_build)
         if meta.num_decodes == meta.seq_lens.shape[0]:
@@ -110,8 +110,8 @@ def _split_multi_query_decode(
 ) -> TurboQuantMetadata:
     """Rewrite a multi-token verify as one causal decode row per token.
 
-    The shipping kernel scores one query per request. Row ``j`` of a request
-    with ``q`` verify tokens attends to the first ``seq_len - q + 1 + j``
+    The shipping kernel scores one query per request. Row `j` of a request
+    with `q` verify tokens attends to the first `seq_len - q + 1 + j`
     cached tokens. Rows past the last request are CUDA-graph padding.
     """
     query_start_loc = attn_metadata.query_start_loc
@@ -256,8 +256,8 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         """Longest query in the verify half of a mixed step.
 
         KV8 reads this from the CPU query lengths of the decode requests.
-        The kernel then masks each request with ``query_start_loc``, so a
-        slice such as ``[2, 4]`` scores every real row. Width 1 stays the
+        The kernel then masks each request with `query_start_loc`, so a
+        slice such as `[2, 4]` scores every real row. Width 1 stays the
         single-token decode. A width above the configured verify width fails
         the verify gate and the per-token split runs.
         """
