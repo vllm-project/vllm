@@ -89,15 +89,33 @@ prefill call takes at most 131072 rows: an engine whose reachable call size
 (`--max-num-batched-tokens`, capped by `max_num_seqs` x `max_model_len`) is
 larger fails at load. Routed PRQ2 with group_size 128 has no such limit.
 
-Decode steps run with 16-bit activations and prefill steps with NVFP4
-activations on the same stored weights. The choice is per step and comes from
-the step's host-side attention metadata (no device read): a step with any
-decode token runs all its rows with 16-bit activations, so a mixed prefill and
-decode step runs fully with 16-bit activations. Only a pure prefill step runs
-with NVFP4. With backends that report only the longest query length, a step
-with prefill tokens is known to be pure prefill only when the engine schedules
-a single request (`--max-num-seqs 1`). With speculative decoding, only a
-single-request prompt chunk runs with NVFP4. This
+Decode tokens run with 16-bit activations and prefill tokens with NVFP4
+activations on the same stored weights. With Model Runner V2 the GPU decides
+the split: the runner counts the tokens of the leading decode and verification
+requests on the device. A layer call with at most `max_num_seqs` x (1 + K)
+rows runs all rows with 16-bit activations. A larger call runs all rows with
+NVFP4 activations and the first `max_num_seqs` x (1 + K) rows with 16-bit
+activations, and the rows below the count keep the 16-bit result, for every
+attention backend and with speculative decoding. The runner gives the count
+only to steps with prefill rows; decode-only steps run all rows with 16-bit
+activations. Memory profiling runs the split path, so its buffers count in the
+KV cache budget; with speculative drafting in extra slots it also runs one
+target forward of the whole token budget. Without that count (other
+runners, dummy runs, microbatches, context parallelism) the split comes from
+the step's attention metadata: with backends that report it (FlashInfer, Mamba), mixed
+prefill and decode steps keep it per token. With backends that report only the
+longest query length, a step with prefill tokens runs all its rows with 16-bit
+activations (decode rows never run with NVFP4), except when the engine
+schedules a single request (`--max-num-seqs 1`), where such a step is pure
+prefill and runs with NVFP4. With speculative decoding, only pure prefill
+steps run with NVFP4 and every step with a decode or verification row runs
+all its rows with 16-bit activations. A step is known to be pure prefill from
+Mamba2 or GDN metadata whose builder got the acceptance or draft counts (its
+split then counts every verification query as decode),
+or from the longest query length with `--max-num-seqs 1`; other steps run with
+16-bit activations. One exception remains: a decode request with no scheduled
+drafts in the same step as a prompt chunk of 1 or exactly 1 + K tokens can run
+with NVFP4 activations when no attention backend counts it as decode. This
 works with `FULL_AND_PIECEWISE` and `FULL_DECODE_ONLY` CUDA graphs (PRQ layers
 are piecewise splitting ops that write into preallocated outputs);
 `cudagraph_mode=FULL`, breakable CUDA graphs and `VLLM_BATCH_INVARIANT=1` are

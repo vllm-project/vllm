@@ -63,6 +63,7 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
 )
+from vllm.model_executor.layers.quantization.utils import phase_split
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
@@ -211,6 +212,10 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    # Whether this runner's model has a layer that uses the GPU decode/prefill
+    # split (phase_split); set in load_model.
+    device_split = False
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -460,6 +465,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         )
                     self.speculator.free_unused_weights(self.model)
         time_after_load = time.perf_counter()
+        self.device_split = phase_split.model_uses_device_split(self.model)
 
         self.model_memory_usage = m.consumed_memory
         logger.info(
@@ -917,6 +923,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
+        target_only: bool = False,
         allow_skip_drafts: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -934,7 +941,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if uniform_decode:
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
-        elif self.speculator is not None:
+        elif self.speculator is not None and not target_only:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
             # Every request needs its query tokens plus its draft slots.
@@ -1019,7 +1026,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.forward_end()
 
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
-        if self.speculator is not None:
+        if self.speculator is not None and not target_only:
             assert self.sampler is not None
             self.step_timing.drafter_start()
             mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
@@ -1132,6 +1139,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states
+        if self.device_split and phase_split.profile_full_target_budget(
+            self.vllm_config
+        ):
+            # Drafting slots shrink the profile batch above, but one long
+            # prefill can schedule (almost) the whole budget for the target.
+            # Profile that target shape too, after the outputs above are
+            # released; with the profile count it runs the PRQ/NVFP4 hybrid
+            # split path (A4 on all rows, A16 rows, select).
+            self._dummy_run(
+                self.max_num_tokens,
+                skip_attn=True,
+                is_profile=True,
+                randomize_inputs=randomize_inputs,
+                target_only=True,
+            )
+            torch.accelerator.synchronize()
         self.reset_encoder_cache()
         gc.collect()
 
@@ -1592,6 +1615,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
 
+        # The GPU decode-row count of a non-FULL step with prefill rows, in one
+        # persistent buffer (the splitting ops of PRQ and NVFP4 hybrid layers
+        # read it between graph pieces); other steps keep the host rule. PCP
+        # partitions rows per rank later, and a decode query wider than the
+        # layers' bound (diffusion) keeps the host rule.
+        num_decode_tokens = None
+        if (
+            self.device_split
+            and self.pcp_manager is None
+            and self.decode_query_len <= phase_split.decode_query(self.vllm_config)
+        ):
+            num_decode_tokens = phase_split.step_decode_count(
+                self.input_buffers.num_decode_tokens,
+                batch_req_state.has_prefill,
+                batch_desc.cg_mode == CUDAGraphMode.FULL,
+                query_start_loc[: num_reqs + 1],
+                phase_split.decode_query(self.vllm_config),
+            )
+
         # Get prefill tokens if any.
         if batch_req_state.has_prefill:
             prepare_prefill_inputs(
@@ -1669,6 +1711,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_draft_tokens=total_num_draft_tokens,
             num_draft_tokens_per_req=num_draft_tokens_per_req,
             num_admitted_draft_tokens=num_admitted_draft_tokens,
+            num_decode_tokens=num_decode_tokens,
             query_start_loc=query_start_loc,
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,
@@ -2035,6 +2078,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
+            if self.device_split and self.pcp_manager is None and is_profile:
+                # Memory profiling runs the GPU split path (A4 on all rows, A16
+                # on the first rows, the select; count 0), so its buffers count
+                # in the peak. Other dummy runs (warm-up, DP padding) keep the
+                # host rule.
+                input_batch.num_decode_tokens = (
+                    self.input_buffers.num_decode_tokens.zero_()
+                )
             if self.pcp_manager is not None:
                 input_batch = self.pcp_manager.prepare_inputs_for_capture_or_profile(
                     input_batch
@@ -2221,6 +2272,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                num_decode_tokens=input_batch.num_decode_tokens,
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata

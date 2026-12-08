@@ -87,6 +87,27 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    decode_bound as _decode_bound,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    decode_capacity as _decode_capacity,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    decode_query as _decode_query,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    decode_rows as _decode_rows,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    device_split as _device_split,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    enable_device_split as _enable_device_split,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    select_decode_rows as _select_decode_rows,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.platforms import current_platform
@@ -100,8 +121,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 # Ops that hold PRQ layers; piecewise CUDA graphs split around them.
-# Attention metadata fields of backends that split decode and prefill rows.
-_SPLIT_FIELDS = ("num_decodes", "num_decode_tokens", "num_prefills")
 _PRQ_SPLITTING_OPS = (
     "vllm::prq_linear_out",
     "vllm::prq_linear_nvfp4_out",
@@ -399,26 +418,6 @@ def prq_moe_layout(activation: MoEActivation) -> PrqMoELayout:
 # --------------------------------------------------------------------------
 
 
-def _decode_query(config) -> int:
-    """New tokens of the widest decode request: 1 + K speculative tokens plus
-    any extra drafting slots (vLLM's own decode/prefill builders use the same
-    limit)."""
-    from vllm.v1.attention.backend import max_decode_query_len
-
-    return max_decode_query_len(config)
-
-
-def _decode_capacity(config) -> int:
-    """Rows of the A16 decode plans: the largest decode step, padded up to a
-    CUDA graph size, and at most the largest graph size (FULL decode graphs are
-    no larger). Larger eager decode steps run A16 in pieces of this size."""
-    rows = config.scheduler_config.max_num_seqs * _decode_query(config)
-    sizes = config.compilation_config.cudagraph_capture_sizes or ()
-    return min(
-        (size for size in sizes if size >= rows), default=max(sizes, default=rows)
-    )
-
-
 def _pieces(start: int, stop: int, size: int):
     """Row slices of at most `size` rows that cover [start, stop)."""
     return [slice(i, min(i + size, stop)) for i in range(start, stop, size)]
@@ -489,8 +488,8 @@ def _prefill_rows(config, graph_sizes) -> int:
 
 def _check_parallel(config) -> None:
     if envs.VLLM_BATCH_INVARIANT:
-        # The activation precision of a request's rows depends on the other
-        # requests of its step (a step with any decode token runs A16).
+        # A request's rows run A16 or A4 by the step's decode/prefill split,
+        # so its activation format depends on the other requests of the step.
         raise ValueError("PRQ does not support VLLM_BATCH_INVARIANT=1")
     from vllm.model_executor.model_loader.reload.lifecycle import weight_update_reason
 
@@ -519,102 +518,6 @@ def _check_parallel(config) -> None:
     for field in ("enable_expert_parallel", "enable_eplb", "enable_dbo"):
         if getattr(parallel, field, False):
             raise ValueError(f"PRQ requires {field}=False")
-
-
-def _step_split(context) -> tuple[int | None, int | None]:
-    """(decode rows reported by a backend split or None, longest query or None).
-    Every PRQ call of a step reads the same split, so it is computed once and
-    kept on the step's forward context (same lifetime as the step). All values
-    are host ints of the attention metadata: no device read, no host sync."""
-    metadata = context.attn_metadata
-    cached = getattr(context, "_prq_step_split", None)
-    if cached is not None and cached[0] is metadata:
-        return cached[1]
-    decode = longest = None
-    seen: set[int] = set()  # layers of one group share one metadata object
-    for group in metadata if isinstance(metadata, list) else [metadata]:
-        for item in group.values() if isinstance(group, dict) else [group]:
-            if id(item) in seen:
-                continue
-            seen.add(id(item))
-            if isinstance(getattr(item, "max_query_len", None), int):
-                longest = max(longest or 0, item.max_query_len)
-            prefill_tokens = getattr(item, "num_prefill_tokens", None)
-            if getattr(item, "num_prefills", None) == 1 and isinstance(
-                prefill_tokens, int
-            ):
-                # One prefill request: its unpadded query length (FlashInfer and
-                # Mamba metadata have no max_query_len).
-                longest = max(longest or 0, prefill_tokens)
-            decodes, decode_tokens, prefills = (
-                getattr(item, f, None) for f in _SPLIT_FIELDS
-            )
-            if not (
-                isinstance(decodes, int)
-                and isinstance(decode_tokens, int)
-                and isinstance(prefills, int)
-            ):
-                continue
-            # GDN counts the speculative decode rows apart. A decode row that
-            # any backend reports counts (a backend reporting 0 must not hide
-            # another backend's decode rows).
-            spec = getattr(item, "num_spec_decode_tokens", None)
-            decode_tokens += spec if isinstance(spec, int) else 0
-            decode = max(decode or 0, decode_tokens)
-    split = (decode, longest)
-    context._prq_step_split = (metadata, split)
-    return split
-
-
-def _decode_rows(
-    rows: int, capacity: int, decode_query: int, single_request: bool = False
-) -> int:
-    """How many of the step's `rows` run as decode (A16): 0 or `rows`.
-
-    The rule is per step: a step with any decode token runs all rows A16, and
-    only a pure prefill step runs A4. A FULL CUDA graph step is a uniform
-    decode batch. Other steps read the decode/prefill split of an attention
-    backend that reports one (FlashInfer, Mamba: `num_decodes`,
-    `num_decode_tokens`, `num_prefills`; GDN also counts
-    `num_spec_decode_tokens`): any decode token gives `rows`. Without such
-    metadata, a step whose longest query has at most `decode_query` tokens is
-    all decode, and a step with a longer query runs A4 only when the engine
-    schedules a single request (`single_request`).
-
-    With speculative decoding (`decode_query` > 1) a backend's decode
-    threshold can be 1, so its count does not prove a pure prefill step. Such a
-    step runs A4 only for a single request whose query is longer than
-    `decode_query`; every other step runs all rows A16.
-
-    The callers keep a per-row path for 0 < decode < rows; this rule never
-    returns such a count."""
-    from vllm.config import CUDAGraphMode
-    from vllm.forward_context import get_forward_context, is_forward_context_available
-
-    if not is_forward_context_available():
-        # Load-time warmup: plan decode-size calls as decode.
-        return rows if rows <= capacity else 0
-    context = get_forward_context()
-    if context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
-        return rows
-    decode, longest = _step_split(context)
-    if decode is None and longest is None:
-        # No attention metadata (dummy and profile runs): no real tokens.
-        return 0
-    if decode_query > 1:
-        pure_prefill = single_request and longest is not None and longest > decode_query
-        return 0 if pure_prefill else rows
-    if decode is not None:
-        return rows if decode > 0 else 0
-    assert longest is not None
-    if longest <= decode_query or not single_request:
-        if longest > decode_query:
-            logger.warning_once(
-                "PRQ: the attention backend reports no decode/prefill split, so "
-                "steps with prefill tokens run all rows with BF16 activations"
-            )
-        return rows
-    return 0  # one request with prefill tokens: pure prefill
 
 
 def _check_capture(rows: int, graph_sizes, warmed) -> None:
@@ -907,6 +810,9 @@ class PrqLinearRuntime:
 
     single_request = False  # the engine schedules one request (max_num_seqs 1)
     static_input = False  # a static A4 input scale (input_scale) was loaded
+    # The most decode rows of a step (phase_split.decode_bound); None outside
+    # an engine (host split rule only).
+    decode_bound: int | None = None
 
     def __init__(
         self,
@@ -1049,14 +955,18 @@ class PrqLinearRuntime:
         if descriptor is None:
             return None
         rows = descriptor.num_tokens
-        if self._decode(rows) >= rows:
+        if self._split(rows)[0] >= rows:
             return None
         return kNvfp4Dynamic
 
-    def _decode(self, rows: int) -> int:
-        """Rows of the step that run A16 (decode rows first): the host rule."""
-        return _decode_rows(
-            rows, self.decode_capacity, self.decode_query, self.single_request
+    def _split(self, rows: int) -> tuple[int, torch.Tensor | None]:
+        """(decode rows, GPU decode count or None): phase_split.device_split,
+        else the host rule."""
+        return _device_split(rows, self.decode_bound) or (
+            _decode_rows(
+                rows, self.decode_capacity, self.decode_query, self.single_request
+            ),
+            None,
         )
 
     def call_nvfp4_input(self, x, bias=None, out=None) -> torch.Tensor:
@@ -1086,7 +996,7 @@ class PrqLinearRuntime:
                     f"capacity {self.capacity} and has no unquantized rows"
                 )
             return self(x.unquantized.reshape(*x.orig_shape), bias, out=out)
-        decode = self._decode(rows)
+        decode, count = self._split(rows)
         if decode and x.unquantized is None:
             raise RuntimeError(
                 "PRQ needs the unquantized rows (needs_unquantized_rows) for the "
@@ -1114,8 +1024,13 @@ class PrqLinearRuntime:
         )
         if decode:
             source = x.unquantized.reshape(rows, self.k)
+            # With a GPU count the A16 rows go to a buffer and replace the A4
+            # rows below the count.
+            a16 = result if count is None else result.new_empty((decode, self.outputs))
             for piece in _pieces(0, decode, self.decode_capacity):
-                self._run(_aligned_contiguous(source[piece]), None, True, result[piece])
+                self._run(_aligned_contiguous(source[piece]), None, True, a16[piece])
+            if count is not None:
+                _select_decode_rows(result, a16, count)
         if bias is not None:
             result += bias
         return out
@@ -1132,7 +1047,7 @@ class PrqLinearRuntime:
         if x.dtype != torch.bfloat16 or x.shape[-1] != self.k:
             raise ValueError("PRQ dense execution requires BF16 [..., K] input")
         rows = x.numel() // self.k
-        decode = self._decode(rows)
+        decode, count = self._split(rows)
         if x.is_cuda and torch.cuda.is_current_stream_capturing():
             _check_capture(rows, self.graph_sizes, self.warmed)
         elif decode == rows and rows <= max(self.graph_sizes, default=0):
@@ -1144,6 +1059,15 @@ class PrqLinearRuntime:
             return out
         source = _aligned_contiguous(x.reshape(-1, self.k))
         target = out.view(rows, self.outputs)
+        if count is not None:
+            # GPU split: A4 on all rows, A16 on the first `decode` rows (the
+            # most a step can hold), and the rows below the count keep A16.
+            self._run(source, bias, False, target)
+            a16 = target.new_empty((decode, self.outputs))
+            for piece in _pieces(0, decode, self.decode_capacity):
+                self._run(_aligned_contiguous(source[piece]), bias, True, a16[piece])
+            _select_decode_rows(target, a16, count)
+            return out
         # Decode rows come first in a step; they run A16 in pieces of at most
         # the decode capacity, the prefill rows after them run A4 in pieces of
         # at most the A4 plan's capacity (encoder calls can exceed the step's
@@ -1276,6 +1200,8 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         self.graph_sizes = _graph_sizes(config)
         self.decode_capacity = _decode_capacity(config)
         self.decode_query = _decode_query(config)
+        self.decode_bound = _decode_bound(config)
+        _enable_device_split(layer)
         # prq_linear_out finds the layer through the forward context, or without
         # one (a compiled multimodal encoder) by its prefix in this process.
         config.compilation_config.static_forward_context[self.prefix] = layer
@@ -1343,6 +1269,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         )
         del layer.prefill_global, layer.input_scale, layer.weight_scale_2
         self.runtime.single_request = config.scheduler_config.max_num_seqs == 1
+        self.runtime.decode_bound = self.decode_bound
         # The packed weight owns the storage; drop the loader parameters.
         del layer.weight, layer.weight_scale
         layer.register_buffer("prq2_seed_pairs", self.runtime.packed.values)
@@ -1455,6 +1382,7 @@ class PrqMoERuntime:
 
     single_request = False  # see PrqLinearRuntime
     prefill_rows = 0  # the largest prefill call; 0: exact plans above 128 rows
+    decode_bound: int | None = None  # see PrqLinearRuntime
 
     def __init__(
         self,
@@ -1877,9 +1805,23 @@ class PrqMoERuntime:
         rows = x.shape[0]
         if not rows:
             return torch.empty_like(x)
-        decode = _decode_rows(
-            rows, self.decode_capacity, self.decode_query, self.single_request
+        decode, count = _device_split(rows, self.decode_bound) or (
+            _decode_rows(
+                rows, self.decode_capacity, self.decode_query, self.single_request
+            ),
+            None,
         )
+        if count is not None:
+            # GPU split: A4 on all rows, A16 on the first `decode` rows (the
+            # most a step can hold), and the rows below the count keep A16.
+            output = self._run(x, topk_weights, topk_ids, False)
+            parts = [
+                self._run(x[r], topk_weights[r], topk_ids[r], True)
+                for r in _pieces(0, decode, self.decode_capacity)
+            ]
+            a16 = parts[0] if len(parts) == 1 else torch.cat(parts)
+            _select_decode_rows(output, a16, count)
+            return output
         if decode == 0:
             return self._run(x, topk_weights, topk_ids, False)
         if decode == rows <= self.decode_capacity:
@@ -2141,6 +2083,8 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         self.graph_sizes = _graph_sizes(config)
         self.decode_capacity = _decode_capacity(config)
         self.decode_query = _decode_query(config)
+        self.decode_bound = _decode_bound(config)
+        _enable_device_split(layer)
 
     def weight_loader(
         self,
@@ -2303,6 +2247,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         config = get_current_vllm_config()
         self.runtime.single_request = config.scheduler_config.max_num_seqs == 1
         self.runtime.prefill_rows = _prefill_rows(config, self.graph_sizes)
+        self.runtime.decode_bound = self.decode_bound
         self.runtime.check_long_prefill(
             self.moe.experts_per_token, self.runtime.prefill_rows
         )

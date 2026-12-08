@@ -83,6 +83,7 @@ def b12x_stub(monkeypatch):
     monkeypatch.setattr(prq, "_graph_sizes", lambda config: ())
     monkeypatch.setattr(prq, "_decode_capacity", lambda config: 8)
     monkeypatch.setattr(prq, "_decode_query", lambda config: 1)
+    monkeypatch.setattr(prq, "_decode_bound", lambda config: 8)
     return config
 
 
@@ -377,29 +378,29 @@ def test_prq2_decode_rows_come_from_host_step_data(monkeypatch):
     assert rows(4) == 4
     # Other steps: the split of a backend that reports one (Mamba, FlashInfer),
     # also next to a backend that does not (FlashAttention: num_decode_tokens 0).
-    # A step with any decode token runs all rows A16.
     split = SimpleNamespace(num_decodes=3, num_decode_tokens=3, num_prefills=1)
     flash = SimpleNamespace(num_decode_tokens=0, max_query_len=97)
     mixed = {"attn": flash, "mamba": split}
     for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE):
         _forward_context(monkeypatch, mode, mixed)
-        assert rows(100) == 100
+        assert rows(100) == 3
     _forward_context(monkeypatch, CUDAGraphMode.NONE, [{"attn": None}, mixed])
-    assert rows(100) == 100
+    assert rows(100) == 3
     # GDN counts speculative decode rows apart.
     gdn = SimpleNamespace(
         num_decodes=1, num_decode_tokens=0, num_prefills=1, num_spec_decode_tokens=4
     )
     _forward_context(monkeypatch, CUDAGraphMode.NONE, {"gdn": gdn})
-    assert rows(100) == 100
+    assert rows(100) == 4
     # Another backend's zero does not hide GDN's decode rows (either order).
     zero = SimpleNamespace(num_decodes=0, num_decode_tokens=0, num_prefills=1)
     for order in ((gdn, zero), (zero, gdn)):
         metadata = dict(zip(("a", "b"), order))
         _forward_context(monkeypatch, CUDAGraphMode.NONE, metadata)
-        assert rows(100) == 100
+        assert rows(100) == 4
+    # The most decode rows that any split reports (never fewer A16 rows).
     _forward_context(monkeypatch, CUDAGraphMode.NONE, {"gdn": gdn, "mamba": split})
-    assert rows(100) == 100
+    assert rows(100) == 4
     # No split: a decode-only step (longest query <= 1 + K) is all decode. A
     # step with prefill tokens may hold decode rows too, which never run A4:
     # all its rows run A16, unless one request is scheduled (pure prefill, A4).
@@ -1112,9 +1113,7 @@ def test_prq_moe_staged_capacity_plan_matches_exact_plans():
 
 @_GPU_SKIP
 @torch.inference_mode()
-def test_prq2_mixed_step_runs_all_rows_a16(monkeypatch):
-    """A mixed step (5 decode rows next to a prompt chunk) runs all 200 rows
-    with BF16 activations, in the routed and the dense runtime."""
+def test_prq2_mixed_step_runs_decode_rows_a16_and_prefill_rows_a4(monkeypatch):
     from vllm.config import CUDAGraphMode
 
     torch.manual_seed(0)
@@ -1140,8 +1139,13 @@ def test_prq2_mixed_step_runs_all_rows_a16(monkeypatch):
         moe_out, dense_out = runtime(x, probs, ids).float(), dense(x).float()
         up, down = _dequant(*w13), _dequant(*w2)
         weight = _dequant(dense_seeds, dense_scales)
-        _assert_rel_close(moe_out, _moe_reference(x, probs, ids, up, down, False))
-        _assert_rel_close(dense_out, x.float() @ weight.T)
+        for rows, a4 in ((slice(0, 5), False), (slice(5, 200), True)):
+            quant = _nvfp4_dense if a4 else (lambda t: t.float())
+            _assert_rel_close(
+                moe_out[rows],
+                _moe_reference(x[rows], probs[rows], ids[rows], up, down, a4),
+            )
+            _assert_rel_close(dense_out[rows], quant(x[rows]) @ weight.T)
     finally:
         runtime.close()
 
@@ -1278,7 +1282,7 @@ def test_prq_dense_nvfp4_input_above_the_a4_capacity_runs_bf16_pieces():
 
     runtime = object.__new__(prq.PrqLinearRuntime)
     runtime.k, runtime.outputs, runtime.capacity = 32, 4, 4
-    runtime.decode_capacity, runtime.decode_query = 2, 1
+    runtime.decode_capacity, runtime.decode_query, runtime.decode_bound = 2, 1, None
     runtime.graph_sizes, runtime.warmed = (), set()
     runtime.api = SimpleNamespace(mm_nvfp4_input=lambda *a, **k: pytest.fail("A4"))
     calls = []
@@ -1456,9 +1460,9 @@ def _dual_input(producer, rows, k, device):
 @pytest.mark.parametrize(
     "producer", ["scaled_fp4_quant", "relu2", "rms_norm", "gated_norm"]
 )
-def test_prq_dense_nvfp4_input_mixed_step_runs_a16(monkeypatch, producer):
-    """One mixed call on a dual producer output runs every row A16 on the
-    unquantized rows: bitwise equal to the BF16 path."""
+def test_prq_dense_nvfp4_input_mixed_step_matches_both_paths(monkeypatch, producer):
+    """One mixed call on a dual producer output: decode rows bitwise equal to
+    the BF16 (A16) path, prefill rows bitwise equal to the NVFP4-input path."""
     from vllm.config import CUDAGraphMode
 
     torch.manual_seed(0)
@@ -1479,11 +1483,12 @@ def test_prq_dense_nvfp4_input_mixed_step_runs_a16(monkeypatch, producer):
         _forward_context(monkeypatch, CUDAGraphMode.PIECEWISE, meta)
 
     split(decode)
-    assert torch.equal(runtime.call_nvfp4_input(qa), runtime(x))
-    # A pure prefill step runs the NVFP4-input (A4) path on all rows.
+    mixed = runtime.call_nvfp4_input(qa)
     split(0)
     prefill = runtime.call_nvfp4_input(qa)
-    assert prefill.shape == (rows, n) and torch.isfinite(prefill.float()).all()
+    a16 = runtime._run(x[:decode].contiguous(), None, True)
+    assert torch.equal(mixed[:decode], a16)
+    assert torch.equal(mixed[decode:], prefill[decode:])
     # A decode-only step (as under torch.compile, where the producer always
     # writes both outputs) runs every row A16 on the unquantized rows.
     split(rows)
@@ -1520,9 +1525,8 @@ def test_prq_dense_splitting_op_writes_into_a_traced_output(monkeypatch):
 def test_prq_dense_calls_follow_the_b12x_output_rule(monkeypatch):
     """A real PrqLinearRuntime on the B12X stub: every GEMM (A4 prefill, A16
     decode, mixed decode pieces, NVFP4 input with and without a caller output)
-    passes out= to a plan with a provided output, as B12X requires. The step
-    rule gives 0 or all rows; the per-row tails (mixed decode pieces) get a
-    fixed decode count here."""
+    passes out= to a plan with a provided output, as B12X requires."""
+    from vllm.config import CUDAGraphMode
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kNvfp4Dynamic,
@@ -1537,8 +1541,15 @@ def test_prq_dense_calls_follow_the_b12x_output_rule(monkeypatch):
     )
     x = torch.zeros(6, 32, dtype=torch.bfloat16)
 
-    monkeypatch.setattr(prq, "_decode_rows", lambda rows, cap, q, single=False: 3)
-    # 3 decode rows (A16 pieces of 2 + 1), 3 prefill rows (A4)
+    def step(decode):
+        meta = {
+            "m": SimpleNamespace(
+                num_decodes=decode, num_decode_tokens=decode, num_prefills=1
+            )
+        }
+        _forward_context(monkeypatch, CUDAGraphMode.NONE, meta)
+
+    step(3)  # 3 decode rows (A16 pieces of 2 + 1), 3 prefill rows (A4)
     out = runtime(x)
     assert calls == [("mm", 2, "a16"), ("mm", 1, "a16"), ("mm", 3, "quantized")]
     assert out[:3].eq(1.0).all() and out[3:].eq(4.0).all()
@@ -1828,12 +1839,6 @@ def test_prq_shared_expert_recipe_does_not_quantize_routed_experts(b12x_stub):
     assert per_expert._has_own_recipe(EXPERTS)
 
 
-def test_prq_rejects_batch_invariant_mode(monkeypatch):
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT"):
-        prq._check_parallel(SimpleNamespace(parallel_config=SimpleNamespace()))
-
-
 def test_qwen3_5_norms_decline_consumers_that_need_unquantized_rows():
     """The Qwen 3.5 fused norms do not hand over the unquantized rows, so they
     do not quantize for a PRQ consumer."""
@@ -2117,8 +2122,8 @@ def test_prq_step_split_is_read_once_per_step(monkeypatch):
 
     _forward_context(monkeypatch, CUDAGraphMode.NONE, {"a": Meta(), "b": Meta()})
     for _ in range(5):
-        assert prq._decode_rows(10, capacity=8, decode_query=1) == 10
-    assert len(reads) == 2  # once per metadata object of the step
+        assert prq._decode_rows(10, capacity=8, decode_query=1) == 2
+    assert len(reads) == 2  # each metadata object once, for the whole step
 
 
 def test_prq_moe_runner_installs_the_prq_entry(monkeypatch):
@@ -2181,48 +2186,119 @@ def test_prq_moe_runner_keeps_shared_experts_on_the_main_stream(monkeypatch):
     assert not runner(other_entry)._shared_experts.on_main_stream
 
 
-def test_prq_mixed_step_runs_all_rows_a16(monkeypatch):
-    """The step rule: any decode token in a step runs all rows A16; only a pure
-    prefill step runs A4. The rule reads host ints only (no device tensor)."""
+def test_prq_speculative_steps_keep_decode_rows_a16(monkeypatch):
+    """With speculative decoding only a pure prefill chunk runs A4; every other
+    step runs all rows A16. The splits come from vLLM's own batch order (Model
+    Runner V2) and split function, with the decode thresholds of Mamba2
+    (max_decode_query_len) and of FlashInfer without a speculative decode
+    kernel (1). Mamba2 proves a pure prefill chunk; FlashInfer alone does not."""
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
     from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backend import max_decode_query_len
+    from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
+    from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+    from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
 
-    def rows(metadata, n=4097, decode_query=1, single_request=False):
-        _forward_context(monkeypatch, CUDAGraphMode.PIECEWISE, metadata)
-        return prq._decode_rows(
-            n, capacity=64, decode_query=decode_query, single_request=single_request
+    spec = SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0)
+    decode_query = max_decode_query_len(SimpleNamespace(speculative_config=spec))
+
+    def split(cls, requests, threshold, mamba):
+        """requests: {id: (query tokens, drafts, prefilling)}, in the runner's
+        order; the split fields of a real `cls` metadata object."""
+        lengths = {r: q for r, (q, _, _) in requests.items()}
+        drafts = {r: [0] * d for r, (_, d, _) in requests.items()}
+        order = sort_batch_req_ids(lengths, drafts, decode_query)
+        common = create_common_attn_metadata(
+            BatchSpec(
+                seq_lens=[lengths[r] + 64 for r in order],
+                query_lens=[lengths[r] for r in order],
+            ),
+            block_size=16,
+            device=torch.device("cpu"),
         )
-
-    def split(decodes, prefills, decode_tokens=None, **extra):
-        return SimpleNamespace(
-            num_decodes=decodes,
-            num_decode_tokens=decodes if decode_tokens is None else decode_tokens,
-            num_prefills=prefills,
-            **extra,
+        if mamba:
+            prefilling = torch.tensor([requests[r][2] for r in order])
+            common = common.replace(is_prefilling=prefilling)
+        counts = split_decodes_and_prefills(
+            common,
+            decode_threshold=threshold,
+            require_uniform=not mamba,
+            treat_short_extends_as_decodes=not mamba,
         )
+        meta = cls.__new__(cls)  # the real type, carrying the split fields
+        meta.num_decodes, meta.num_prefills, meta.num_decode_tokens = counts[:3]
+        # A Mamba builder with acceptance counts uses the speculative threshold.
+        meta.num_accepted_tokens = torch.ones(1) if threshold > 1 else None
+        return meta
 
-    # Mamba2-like split: one decode request next to a prompt chunk.
-    assert rows({"mamba": split(1, 1)}) == 4097
-    assert rows({"mamba": split(0, 1)}) == 0  # pure prefill
-    assert rows({"mamba": split(4097, 0)}, n=4097) == 4097  # decode only
-    # A decode row reported by any backend wins over a backend reporting 0.
-    assert rows({"attn": split(1, 1), "mamba": split(0, 1)}) == 4097
-    # TRITON_ATTN-like (only max_query_len): several sequences run A16.
-    triton = {"attn": SimpleNamespace(max_query_len=97)}
-    assert rows(triton) == 4097
-    assert rows(triton, single_request=True) == 0
-    # Speculative decoding (K 3): conservative. Two requests run A16, even if a
-    # backend reports no decode token; a single-request prompt chunk runs A4.
-    spec = {"mamba": split(0, 2), "attn": SimpleNamespace(max_query_len=40)}
-    assert rows(spec, n=44, decode_query=4) == 44
-    assert rows(spec, n=40, decode_query=4, single_request=True) == 0
-    verify = {"attn": SimpleNamespace(max_query_len=4)}
-    assert rows(verify, n=4, decode_query=4, single_request=True) == 4
+    def rows(requests, mamba_cls=Mamba2AttentionMetadata, single_request=False):
+        metadata = {"attn": split(SimpleNamespace, requests, 1, mamba=False)}
+        if mamba_cls is not None:
+            threshold = decode_query if mamba_cls is Mamba2AttentionMetadata else 1
+            metadata["mamba"] = split(mamba_cls, requests, threshold, mamba=True)
+        _forward_context(monkeypatch, CUDAGraphMode.NONE, metadata)
+        total = sum(q for q, _, _ in requests.values())
+        decode = prq._decode_rows(
+            total, capacity=64, decode_query=decode_query, single_request=single_request
+        )
+        assert decode in (0, total)
+        return "A4" if decode == 0 else "A16"
+
+    verify, short_verify = (4, 3, False), (3, 2, False)
+    prompt = (40, 0, True)
+    # A mixed step: the verification rows must not run A4.
+    assert rows({"v": verify, "p": prompt}) == "A16"
+    # A verification query shorter than another request's.
+    assert rows({"v": verify, "s": short_verify, "p": prompt}) == "A16"
+    assert rows({"v": verify, "s": short_verify}) == "A16"
+    assert rows({"p": prompt, "q": (24, 0, True)}) == "A4"  # pure prefill chunk
+    # A one-token prompt chunk ordered before a decode without drafts: Mamba2
+    # stops at the prompt, FlashInfer counts both rows as decode.
+    assert rows({"p": (1, 0, True), "d": (1, 0, False)}) == "A16"
+    # Decode rows of metadata without a full split (TurboQuant) also count.
+    mamba = split(Mamba2AttentionMetadata, {"p": prompt}, decode_query, mamba=True)
+    turbo = SimpleNamespace(num_decode_tokens=1)
+    _forward_context(monkeypatch, CUDAGraphMode.NONE, {"m": mamba, "t": turbo})
+    assert prq._decode_rows(41, capacity=64, decode_query=decode_query) == 41
+    # Mamba2 built without acceptance counts (a standalone drafter: threshold
+    # 1) proves nothing: a verification query may look like a prompt chunk.
+    no_counts = split(Mamba2AttentionMetadata, {"v": verify}, 1, mamba=True)
+    _forward_context(monkeypatch, CUDAGraphMode.NONE, {"m": no_counts})
+    assert prq._decode_rows(4, capacity=64, decode_query=decode_query) == 4
+    # FlashInfer counts verification rows as prefill: never A4.
+    assert rows({"p": prompt}, None) == "A16"
+    assert rows({"v": verify, "p": prompt}, None) == "A16"
+    # GDN counts the speculative rows apart, but its zero proves no pure
+    # prefill: a builder without draft counts (spec_sequence_masks None, e.g.
+    # a standalone drafter) counts a verification query as prefill.
+    gdn = SimpleNamespace(
+        num_decodes=0, num_decode_tokens=0, num_prefills=1, num_spec_decode_tokens=0
+    )
+    _forward_context(monkeypatch, CUDAGraphMode.NONE, {"gdn": gdn})
+    assert prq._decode_rows(40, capacity=64, decode_query=decode_query) == 40
+    gdn.num_spec_decode_tokens, gdn.spec_sequence_masks = 8, torch.ones(2)
+    _forward_context(monkeypatch, CUDAGraphMode.NONE, {"gdn": gdn})
+    assert prq._decode_rows(48, capacity=64, decode_query=decode_query) == 48
+    # No split, only the longest query (FlashAttention): one request only.
+    flash = SimpleNamespace(max_query_len=36)
+    for single_request, expected in ((False, 36), (True, 0)):
+        _forward_context(monkeypatch, CUDAGraphMode.NONE, {"attn": flash})
+        assert (
+            prq._decode_rows(
+                36, capacity=64, decode_query=4, single_request=single_request
+            )
+            == expected
+        )
     # FlashInfer / Mamba metadata without max_query_len: one prefill request's
     # unpadded token count tells a prompt chunk from a verification query.
-    chunk = {"mamba": split(0, 1, num_prefill_tokens=40)}
-    assert rows(chunk, n=40, decode_query=4, single_request=True) == 0
-    short = {"mamba": split(0, 1, num_prefill_tokens=4)}
-    assert rows(short, n=4, decode_query=4, single_request=True) == 4
+    chunk = SimpleNamespace(
+        num_decodes=0, num_decode_tokens=0, num_prefills=1, num_prefill_tokens=40
+    )
+    _forward_context(monkeypatch, CUDAGraphMode.NONE, {"m": chunk})
+    assert prq._decode_rows(40, 64, decode_query=4, single_request=True) == 0
+    chunk.num_prefill_tokens = 4
+    _forward_context(monkeypatch, CUDAGraphMode.NONE, {"m": chunk})
+    assert prq._decode_rows(4, 64, decode_query=4, single_request=True) == 4
 
 
 def test_prq_decode_query_includes_drafting_slots():
@@ -2241,6 +2317,226 @@ def test_prq_rejects_context_parallelism():
         config = SimpleNamespace(parallel_config=SimpleNamespace(**{field: 2}))
         with pytest.raises(ValueError, match=field):
             prq._check_parallel(config)
+
+
+def test_prq_rejects_batch_invariant_mode(monkeypatch):
+    """A row runs A16 or A4 by the step's split: not batch invariant."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    config = SimpleNamespace(parallel_config=SimpleNamespace())
+    with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT"):
+        prq._check_parallel(config)
+
+
+def test_gpu_decode_count_and_row_select():
+    """Model Runner V2 counts the leading decode-like requests' tokens from the
+    device query_start_loc; the select keeps A16 rows below the count."""
+    from vllm.model_executor.layers.quantization.utils import phase_split
+
+    def count(starts, decode_query=1):
+        out = torch.full((1,), -1, dtype=torch.int32)
+        loc = torch.tensor(starts, dtype=torch.int32)
+        phase_split.count_decode_tokens(loc, decode_query, out=out)
+        return int(out)
+
+    assert count([0, 1, 2, 3, 4100, 4103]) == 3  # 3 decodes, 2 prefill chunks
+    assert count([0, 1, 2, 3]) == 3  # decode only
+    assert count([0, 4096, 4097]) == 0  # a prefill chunk first: no decode rows
+    assert count([0, 4096]) == 0
+    assert count([0, 3, 5, 6, 11], decode_query=3) == 6  # verification queries
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4), speculative_config=None
+    )
+    assert phase_split.decode_bound(config) == 4
+
+    out = torch.full((6, 2), 2.0)
+    phase_split.select_decode_rows(
+        out, torch.ones(4, 2), torch.tensor([3], dtype=torch.int32)
+    )
+    assert out[:, 0].tolist() == [1, 1, 1, 2, 2, 2]
+    phase_split.select_decode_rows(
+        out, torch.zeros(4, 2), torch.tensor([0], dtype=torch.int32)
+    )
+    assert out[:, 0].tolist() == [1, 1, 1, 2, 2, 2]
+
+
+def test_step_decode_count_is_written_only_for_steps_that_read_it():
+    """Model Runner V2 writes the decode-row count into one persistent buffer
+    only for non-FULL steps with prefill rows; a decode-only or FULL graph step
+    writes nothing (its layers keep the host rule: all rows A16)."""
+    from vllm.model_executor.layers.quantization.utils import phase_split
+
+    buffer = torch.full((1,), -1, dtype=torch.int32)
+
+    def count(has_prefill, starts, full_graph=False, decode_query=1):
+        loc = torch.tensor(starts, dtype=torch.int32)
+        out = phase_split.step_decode_count(
+            buffer, has_prefill, full_graph, loc, decode_query
+        )
+        assert out is None or out is buffer  # the same buffer every time
+        return None if out is None else int(buffer)
+
+    assert count(True, [0, 4, 8, 108], decode_query=4) == 8  # mixed, K=3
+    assert count(True, [0, 100]) == 0  # pure prefill
+    assert count(True, [0, 1, 2, 3, 4100]) == 3  # mixed, no speculation
+    assert int(buffer) == 3
+    assert count(False, [0, 4, 8], decode_query=4) is None  # decode only
+    assert count(True, [0, 1, 2, 3, 4100], full_graph=True) is None
+    assert int(buffer) == 3  # not written
+
+
+def test_device_split_uses_the_step_count():
+    """Without a count (decode-only, FULL, capture and warm-up steps) PRQ and
+    NVFP4 hybrid layers keep their host rule; with one they split on it."""
+    import vllm.forward_context as forward_context
+    from vllm.config import DeviceConfig, VllmConfig
+    from vllm.model_executor.layers.quantization.utils import phase_split
+
+    count = torch.tensor([3], dtype=torch.int32)
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with forward_context.set_forward_context(None, config):
+        assert phase_split.device_split(20, 8) is None
+    with forward_context.set_forward_context(None, config, num_decode_tokens=count):
+        assert phase_split.device_split(20, 8) == (8, count)
+        assert phase_split.device_split(6, 8) == (6, None)
+        assert phase_split.device_split(20, None) is None  # built outside an engine
+
+
+def test_prq_runtimes_split_rows_on_the_gpu_count(monkeypatch):
+    """With the GPU decode count, a call of more rows than the decode bound runs
+    A4 on all rows and A16 on the first `bound` rows (pieces of the decode
+    capacity); rows below the count keep A16. Smaller calls run all rows A16.
+    The host split is not read."""
+    import vllm.forward_context as forward_context
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    count = torch.tensor([3], dtype=torch.int32)
+    context = SimpleNamespace(num_decode_tokens=count, batch_descriptor=None)
+    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        prq, "_decode_rows", lambda *a, **k: pytest.fail("host split read")
+    )
+    calls = []
+
+    # Dense: A16 rows get 1, A4 rows get 2.
+    dense = object.__new__(prq.PrqLinearRuntime)
+    dense.k, dense.outputs, dense.decode_capacity, dense.decode_query = 32, 4, 2, 1
+    dense.capacity = 64
+    dense.decode_bound, dense.graph_sizes, dense.warmed = 4, frozenset(), set()
+
+    def run(x, bias, decode, out=None):
+        calls.append((x.shape[0], "a16" if decode else "a4"))
+        return out.fill_(1.0 if decode else 2.0)
+
+    dense._run = run
+    out = dense(torch.zeros(10, 32, dtype=torch.bfloat16))
+    assert out[:, 0].tolist() == [1] * 3 + [2] * 7
+    assert calls == [(10, "a4"), (2, "a16"), (2, "a16")]
+    calls.clear()
+    assert dense(torch.zeros(4, 32, dtype=torch.bfloat16))[:, 0].tolist() == [1] * 4
+    assert calls == [(2, "a16"), (2, "a16")]
+
+    # Dense on a producer-quantized input: A4 from the NVFP4 data on all rows.
+    dense.api = SimpleNamespace(
+        mm_nvfp4_input=lambda v, s, w, plan, out, **o: out.fill_(2.0)
+    )
+    dense.packed, dense.plans = "packed", {False: "a4", True: "a16"}
+    dense.workspace_bytes = {False: 0, True: 0}
+    data = QuantizedActivation(
+        torch.zeros(1, 10, 16, dtype=torch.uint8),
+        torch.zeros(1),
+        torch.bfloat16,
+        torch.Size((1, 10, 32)),
+        kNvfp4Dynamic,
+        unquantized=torch.ones(1, 10, 32),
+    )
+    count.fill_(1)
+    out = dense.call_nvfp4_input(data)
+    assert out[0, :, 0].tolist() == [1] + [2] * 9
+    context.batch_descriptor = SimpleNamespace(num_tokens=10)
+    assert dense.nvfp4_input_key() == kNvfp4Dynamic
+    context.batch_descriptor = SimpleNamespace(num_tokens=4)
+    assert dense.nvfp4_input_key() is None
+
+    # Routed experts.
+    moe = object.__new__(prq.PrqMoERuntime)
+    moe.hidden, moe.decode_capacity, moe.decode_query = 32, 8, 1
+    moe.single_request, moe.decode_bound = False, 4
+    calls.clear()
+
+    def moe_run(x, topk_weights, topk_ids, decode):
+        calls.append((x.shape[0], "a16" if decode else "a4"))
+        return torch.full_like(x, 1.0 if decode else 2.0)
+
+    moe._run = moe_run
+    ids = torch.zeros(10, 2, dtype=torch.int32)
+    count.fill_(2)
+    out = moe(torch.zeros(10, 32, dtype=torch.bfloat16), ids.float(), ids)
+    assert out[:, 0].tolist() == [1] * 2 + [2] * 8
+    assert calls == [(10, "a4"), (4, "a16")]
+    count.fill_(0)
+    out = moe(torch.zeros(10, 32, dtype=torch.bfloat16), ids.float(), ids)
+    assert out[:, 0].tolist() == [2] * 10
+
+
+@pytest.mark.parametrize(
+    "speculative,budget,slots,extra",
+    [
+        (False, 4096, 1, False),
+        (True, 4096, 1, True),
+        (True, 4096, 0, False),  # DFlash/DSpark: the main pass held the budget
+        # Below the decode bound too: one prompt can schedule more target rows
+        # than the drafting-slot profile batch held.
+        (True, 16, 1, True),
+    ],
+)
+def test_profile_run_adds_a_full_budget_target_pass(
+    monkeypatch, speculative, budget, slots, extra
+):
+    """Model Runner V2 profile_run adds one target-only forward of the whole
+    token budget (where a split layer runs A4 on all rows + A16 + select) only
+    with speculative drafting in extra slots, whatever the budget. The runner
+    itself needs CUDA, so a stub carries the attributes profile_run reads; the
+    path is the real one."""
+    from vllm.model_executor.layers.quantization.utils import phase_split
+    from vllm.v1.worker.gpu import model_runner as mr
+
+    spec = SimpleNamespace(
+        num_speculative_tokens=3, max_num_new_slots_for_drafting=slots
+    )
+    config = SimpleNamespace(
+        aux_output_config=SimpleNamespace(enabled=False),
+        speculative_config=spec if speculative else None,
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=budget),
+    )
+    monkeypatch.setattr(phase_split, "decode_query", lambda c: 4 if speculative else 1)
+    import weakref
+
+    runs, first = [], []
+    runner = object.__new__(mr.GPUModelRunner)
+    runner.vllm_config, runner.max_num_tokens = config, budget
+    runner.device_split = True
+    runner.supports_mm_inputs, runner.pooling_runner = False, None
+    runner.__dict__["is_last_pp_rank"] = True
+
+    def dummy_run(num_tokens, **kwargs):
+        runs.append((num_tokens, kwargs.get("target_only", False)))
+        if first:
+            # The main pass's outputs are released before the extra pass.
+            assert all(ref() is None for ref in first)
+        outputs = torch.zeros(1), torch.zeros(1)
+        first.extend(weakref.ref(t) for t in outputs)
+        return outputs
+
+    runner._dummy_run = dummy_run
+    runner._dummy_sampler_run = lambda h: runs.append(("sampler",))
+    runner.reset_encoder_cache = lambda: None
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    mr.GPUModelRunner.profile_run(runner)
+    assert runs == [(budget, False), ("sampler",)] + ([(budget, True)] if extra else [])
 
 
 def test_prq_repack_rewrites_only_seed_headers(tmp_path):

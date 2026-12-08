@@ -36,6 +36,7 @@ def b12x_stub(monkeypatch):
         ("_graph_sizes", ()),
         ("_decode_capacity", 8),
         ("_decode_query", 1),
+        ("_decode_bound", 8),
     ):
         monkeypatch.setattr(prq, name, lambda config, value=value: value)
     return config

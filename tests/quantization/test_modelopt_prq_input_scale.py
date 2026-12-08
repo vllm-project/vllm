@@ -450,6 +450,7 @@ def test_dense_producer_path_only_without_a_static_scale(b12x_stub, monkeypatch,
     b12x_stub.scheduler_config = SimpleNamespace(max_num_seqs=4)
     method = prq.ModelOptPrqLinearMethod(G128, SHARED)
     method.graph_sizes, method.decode_capacity, method.decode_query = (), 8, 1
+    method.decode_bound = None  # host split rule (no engine)
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(
         torch.zeros(256, 64, dtype=torch.uint8), requires_grad=False
@@ -477,7 +478,7 @@ def test_dense_producer_path_only_without_a_static_scale(b12x_stub, monkeypatch,
             unquantized=None,
             orig_shape=(3, 256),
         )
-        runtime._decode = lambda rows: 0
+        runtime._split = lambda rows: (0, None)
         with pytest.raises(RuntimeError, match="take BF16 input"):
             runtime.call_nvfp4_input(x)
 
