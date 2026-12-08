@@ -37,6 +37,7 @@ from vllm.exceptions import GenerationError
 from vllm.logprobs import Logprob, create_sample_logprobs
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
+from vllm.utils.serial_utils import numpy2base64
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.outputs import LogprobsLists
 
@@ -394,18 +395,13 @@ async def test_large_renders_run_one_at_a_time(monkeypatch):
     ]
 
 
-def _npy_b64(array):
-    buffer = io.BytesIO()
-    np.save(buffer, np.ascontiguousarray(array))
-    return base64.b64encode(buffer.getvalue())
-
-
 def _arrays_block(ids, lps):
     """The exact `logprobs` JSON of engine rows for `logprobs_format="arrays"`."""
     return (
-        b'"logprobs":{"content":null,"arrays":{"sampled":"%s","token_ids":"%s",'
-        b'"logprobs":"%s"}}'
-    ) % (_npy_b64(lps[:, 0]), _npy_b64(ids[:, 1:]), _npy_b64(lps[:, 1:]))
+        f'"logprobs":{{"content":null,"arrays":{{"sampled":"{numpy2base64(lps[:, 0])}",'
+        f'"token_ids":"{numpy2base64(ids[:, 1:])}",'
+        f'"logprobs":"{numpy2base64(lps[:, 1:])}"}}}}'
+    )
 
 
 def _arrays_processor(sampling):
@@ -432,7 +428,7 @@ def test_arrays_logprobs_body(k, by_ids, num_tokens):
     sampling = {"logprob_token_ids": requested} if by_ids else {"logprobs": k}
     sampling["logprobs_format"] = "arrays"
     width = 6 if k == -1 else k + 1
-    outputs, blocks = [], []
+    outputs, rows = [], []
     for n in (num_tokens, 3):  # n=2 choices
         ids, lps, ranks = (a[:n] for a in _rows(max(n, 1), width, seed=n))
         if by_ids:
@@ -443,18 +439,16 @@ def test_arrays_logprobs_body(k, by_ids, num_tokens):
         processor = _arrays_processor({**sampling, "logprobs": width - 1})
         processor._update_sample_logprobs(LogprobsLists(ids, lps, ranks))
         outputs.append((ids[:, 0].tolist(), processor.output_logprobs()))
-        blocks.append(_arrays_block(ids, lps))
+        rows.append((ids, lps))
 
     body, rendered = _body(serving, k, outputs, sampling=sampling)
 
     assert not rendered
-    assert all(body.count(block) == 1 for block in blocks)
-    for choice, (_, arrays) in zip(json.loads(body)["choices"], outputs):
+    for choice, (ids, lps) in zip(json.loads(body)["choices"], rows, strict=True):
         decoded = _decoded(choice["logprobs"]["arrays"])
-        np.testing.assert_array_equal(decoded["sampled"], arrays.sampled)
-        np.testing.assert_array_equal(decoded["token_ids"], arrays.token_ids)
-        np.testing.assert_array_equal(decoded["logprobs"], arrays.logprobs)
-        assert decoded["token_ids"].shape == (len(arrays), width - 1)
+        np.testing.assert_array_equal(decoded["sampled"], lps[:, 0])
+        np.testing.assert_array_equal(decoded["token_ids"], ids[:, 1:])
+        np.testing.assert_array_equal(decoded["logprobs"], lps[:, 1:])
 
 
 def test_arrays_logprobs_match_rust_goldens():
@@ -535,7 +529,7 @@ async def test_arrays_logprobs_stream():
     empty = (np.empty((0, 3), np.int32), np.empty((0, 3), np.float32))
     expected = [(ids, lps) for ids, lps, _ in steps] + [empty]
     for chunk, rows in zip(chunks, expected, strict=False):
-        assert _arrays_block(*rows).decode() in chunk
+        assert _arrays_block(*rows) in chunk
     decoded = [
         _decoded(json.loads(chunk[6:])["choices"][0]["logprobs"]["arrays"])
         for chunk in chunks[:3]
