@@ -21,7 +21,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
     Transition,
 )
-from vllm.parser.utils import extract_json_member_object
+from vllm.parser.utils import extract_json_member_object, json_member_value_extender
 from vllm.tokenizers.ergo import (
     FUNCTION_END,
     FUNCTION_START,
@@ -82,6 +82,9 @@ def ergo_config() -> ParserEngineConfig:
             ),
         },
         arg_converter=_ergo_arg_converter,
+        arg_value_extender=functools.partial(
+            json_member_value_extender, key="arguments"
+        ),
         tool_args_json=True,
         # The reference keeps reasoning and content text as generated.
         strip_trailing_reasoning_whitespace=False,

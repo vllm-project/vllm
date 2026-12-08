@@ -94,8 +94,9 @@ def test_reasoning_content_and_tool_call(tokenizer, streaming):
     assert calls == [{"name": "f", "arguments": '{"x":1}'}]
 
 
-def test_tool_call_arguments_stream_as_generated(tokenizer):
-    args = '{"path": "a.py","content":"x = 1\\n"}'
+@pytest.mark.parametrize("content", ["x = 1\\n", "x = 1\\n" * 2000])
+def test_tool_call_arguments_stream_as_generated(tokenizer, content):
+    args = f'{{"path": "a.py","content":"{content}"}}'
     ids = _output_ids(tokenizer, 2, 3, f'{{"name":"f","arguments":{args}}}', 4)
     request = _request(tools=TOOLS)
     parser = ErgoParser(tokenizer, request.tools)
