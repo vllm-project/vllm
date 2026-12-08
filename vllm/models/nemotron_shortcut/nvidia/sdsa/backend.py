@@ -235,13 +235,13 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     none has no lengths. `fused_ends` are its rows' ends in its 128-row tile.
     The step's query tokens go to query rows query_slots: decode tokens to
     their own rows, then prefill tokens to their rows in the plan's tiles.
-    `table_rows` are the step's requests whose pages `block_table` holds, row
-    by row, when unequal decodes are flattened (None: its first num_decodes),
-    so that the core takes the same rows of its own pages."""
+    `table_rows` select the step's requests whose pages `block_table` holds,
+    row by row (one per token when unequal decodes are flattened), so that the
+    core takes the same rows of its own pages."""
 
     num_decodes: int
     decode_rows: int
-    table_rows: torch.Tensor | None
+    table_rows: torch.Tensor | slice
     query_slots: torch.Tensor
     token_requests: torch.Tensor
     dense_lens: torch.Tensor | None
@@ -258,16 +258,6 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     dcp_row_lens: torch.Tensor | None = None
     dcp_group_requests: torch.Tensor | None = None
     dcp_rounds: list[DcpRound] | None = None
-
-
-def core_decode_table(
-    core: SdsaPagesMetadata, indexer: SdsaIndexerMetadata
-) -> torch.Tensor:
-    """The decode rows' K/V pages, row by row as the indexer's `block_table`:
-    their rows of the core's own table."""
-    if indexer.table_rows is None:
-        return core.block_table[: indexer.num_decodes]
-    return core.block_table[indexer.table_rows]
 
 
 class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
@@ -364,8 +354,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         query_lens = torch.diff(common.query_start_loc_cpu)
         rows = int(query_lens[:num_decodes].max()) if num_decodes else 1
         lengths = common.seq_lens[:num_decodes]
-        table = common.block_table_tensor[:num_decodes]
-        table_rows = None
+        table_rows = slice(None, num_decodes)
         if ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any():
             # Decodes of unequal lengths: each token a one-row decode of its own
             # length, as vLLM's indexer builder flattens them.
@@ -375,8 +364,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             )
             token = torch.arange(num_tokens, device=self.device)
             lengths = lengths[request] - starts[request + 1] + token + 1
-            table, num_decodes, rows = table[request], num_tokens, 1
-            table_rows = request
+            table_rows, num_decodes, rows = request, num_tokens, 1
         rule = self.sdsa_config.fused("decode")
         fused = _fused(rule, lengths)
         dense_lens = fused_lens = None
@@ -414,7 +402,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
-            block_table=table,
+            block_table=common.block_table_tensor[table_rows],
             slot_mapping=self.kernel_page_slots(common),
             num_decodes=num_decodes,
             decode_rows=rows,
@@ -556,7 +544,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             num_actual_tokens=common.num_actual_tokens,
             block_table=common.block_table_tensor[:num_reqs],
             slot_mapping=self.kernel_page_slots(common),
-            table_rows=None,  # the core's table holds its rows alike
+            table_rows=slice(None, num_reqs),
             num_decodes=groups,
             decode_rows=rows,
             query_slots=query_slots,
@@ -1030,8 +1018,9 @@ class SdsaAttentionImpl(AttentionImpl):
         assert isinstance(indexer, SdsaIndexerMetadata)
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
-        decode_table = core_decode_table(attn_metadata, indexer)
         core_table = attn_metadata.block_table
+        # The decode rows' K/V pages: the same rows of the core's own table.
+        decode_table = core_table[indexer.table_rows]
 
         block_scales = None
         if self.nvfp4_kv:
