@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Config of Cohere ASR v2 checkpoints (`model_type: cohere_asr_v2`).
 
-`config.json` holds the architecture, which the model reads as is. The audio
-front end and the decoder prompt live in `processor_config.json` and the
-decode length in `generation_config.json`; Transformers doesn't load either
-into the config, so this class attaches them.
+`config.json` holds the architecture, which the model reads at the top level.
+Newer exports nest the decoder settings in `decoder_config`; this class lifts
+them to the top level. The audio front end and the decoder prompt live in
+`processor_config.json` and the decode length in `generation_config.json`;
+Transformers doesn't load either into the config, so this class attaches them.
 """
 
 from transformers import PreTrainedConfig
@@ -18,6 +19,10 @@ class CohereAsrV2Config(PreTrainedConfig):
     has_no_defaults_at_init = True
 
     def __init__(self, **kwargs) -> None:
+        # Top-level keys win, so model_type stays cohere_asr_v2; the other
+        # shared keys (vocab size, special token ids) match in both places.
+        for key, value in (kwargs.pop("decoder_config", None) or {}).items():
+            kwargs.setdefault(key, value)
         super().__init__(**kwargs)
         from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 

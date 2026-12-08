@@ -3532,7 +3532,8 @@ class CohereAsrForConditionalGeneration(
             return name, loaded_weight
 
         loader = AutoWeightsLoader(self)
-        # Auxiliary CTC heads, if the checkpoint has them, are not used.
+        # Auxiliary heads, if the checkpoint has them, are not used: the CTC
+        # heads and the word-boundary head of newer exports (aux_ctc.*).
         weights = (weight for weight in weights if not weight[0].startswith("aux_ctc."))
         return loader.load_weights(
             map(transform, weights), mapper=self.hf_to_vllm_mapper
