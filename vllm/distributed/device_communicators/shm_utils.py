@@ -19,16 +19,15 @@ def attach_shared_memory(name: str | None) -> shared_memory.SharedMemory:
 
 
 def resolve_shm_wait_backend(mode: str) -> tuple[str, str | None]:
-    """Resolve local-writer policy; never hide a broken native installation."""
-    if mode not in ("auto", "stock", "futex"):
-        raise ValueError("VLLM_SHM_WAIT_BACKEND must be auto, stock, or futex")
+    """The backend that VLLM_SHM_WAIT_BACKEND's `mode` selects, and why `auto` fell
+    back to stock; never hides a broken native installation."""
     if mode == "stock":
         return "stock", None
 
     gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
     supported = (
         sys.platform.startswith("linux")
-        and platform.machine().lower() in ("x86_64", "amd64", "aarch64", "arm64")
+        and platform.machine() in ("x86_64", "aarch64")
         and sys.maxsize > 2**32
         and sys.implementation.name == "cpython"
         and gil_enabled
