@@ -57,6 +57,14 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import (
+    KdaRun,
+    RunMember,
+    Runs,
+)
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import (
+    install as install_runs,
+)
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
     WideLayer,
     WideRuntime,
@@ -64,7 +72,16 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
 
 logger = init_logger(__name__)
 
-Kernel = WholeLayer | FfnLayer | MlaOpsLayer | DsaM1Layer | WideDsaLayer | WideLayer
+Kernel = (
+    WholeLayer
+    | FfnLayer
+    | MlaOpsLayer
+    | DsaM1Layer
+    | WideDsaLayer
+    | WideLayer
+    | KdaRun
+    | RunMember
+)
 
 
 class Step(NamedTuple):
@@ -140,6 +157,9 @@ def agree(reasons: list[str], group, what: str) -> None:
 class SpecializedDecode:
     """The executor: builds the layer kernels, binds them to each KV cache and
     plans every step."""
+
+    # consecutive KDA layers as one launch (VLLM_KIMI_SD_RUN); None: none
+    runs: Runs | None = None
 
     def __init__(self, backbone, config: DecodeConfig):
         tp, dcp = get_tp_group(), get_dcp_group()
@@ -247,6 +267,7 @@ class SpecializedDecode:
         }
         for build in builds:
             compile_build(build)
+        self.runs = install_runs(self, kinds)
         self.failstop = FailStop(
             runner.health[FAILED : FAILED + 1], runner.rank, tp.world_size, tp.cpu_group
         )
@@ -405,8 +426,21 @@ class SpecializedDecode:
             )
         return Step(width, md, kernels)
 
+    def before_step(self) -> None:
+        """Before every forward, from the model state's ``prepare_attn`` (eager,
+        outside any capture; also before a graph replay): writes the descriptor
+        tables of the run launches captured since (``runs.RunTables``)."""
+        if self.runs is not None:
+            self.runs.tables.flush()
+
     def after_step(self) -> None:
         """Once per executed step, from compute_logits (eager on every rank, also
         under graph replay). Raises on every rank once a rank gave up an in-kernel
         wait."""
+        if self.runs is not None and self.runs.tables.flush():
+            # a captured run launch must not replay before its table is written
+            logger.error(
+                "Kimi-K3 specialized decode: run tables written after a step "
+                "(no prepare_attn before it)"
+            )
         self.failstop.after_step()

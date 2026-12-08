@@ -91,6 +91,9 @@ class KimiK3ModelState(MambaHybridModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        decode = self.language_model.specialized_decode
+        if decode is not None:
+            decode.before_step()
         attn_groups = self.target_attn_groups(attn_groups)
         if not lever_on(EAGERPREP):
             return super().prepare_attn(

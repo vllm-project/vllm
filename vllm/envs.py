@@ -266,6 +266,9 @@ if TYPE_CHECKING:
     VLLM_KIMI_SD_K1_XPAD: bool = False
     VLLM_KIMI_SD_DSA_IBATCH: int = 0
     VLLM_KIMI_SD_COMPILED_LAUNCH: bool = True
+    VLLM_KIMI_SD_RUN: int = 0
+    VLLM_KIMI_SD_RUN_BUILD: str = ""
+    VLLM_KIMI_SD_RUN_STUB: bool = False
     VLLM_KIMI_SD_DSA_FRONT: bool = False
     VLLM_K3_DSA_FUSED_NORM_GATE: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
@@ -2033,6 +2036,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0: the JIT function call.
     "VLLM_KIMI_SD_COMPILED_LAUNCH": lambda: bool(
         int(os.getenv("VLLM_KIMI_SD_COMPILED_LAUNCH", "1"))
+    ),
+    # The specialized decode's KDA run kernel (mono/run.py): consecutive KDA
+    # layers as one persistent launch. 0 (or 1): every layer its own K1 and K2
+    # launch; N >= 2: runs of up to N KDA layers. A run whose build does not
+    # compile, or that the deployment excludes, keeps the separate launches.
+    "VLLM_KIMI_SD_RUN": lambda: int(os.getenv("VLLM_KIMI_SD_RUN", "0")),
+    # RunBuild fields of the served run kernel, "name=int,..." (e.g.
+    # "late=2,tail=1"); empty: the build's defaults.
+    "VLLM_KIMI_SD_RUN_BUILD": lambda: os.getenv("VLLM_KIMI_SD_RUN_BUILD", ""),
+    # Debugging: a run's layers as the separate K1 / K2 launches issued from
+    # the run's descriptor rows (no run kernel).
+    "VLLM_KIMI_SD_RUN_STUB": lambda: bool(
+        int(os.getenv("VLLM_KIMI_SD_RUN_STUB", "0"))
     ),
     # The DSA layers' prologue, MXFP4 indexer scoring and exact top-k as one
     # launch (dsa_front), where it serves the layer and the step; elsewhere
