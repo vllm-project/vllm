@@ -48,7 +48,7 @@ class InterpolatedPosEmbed(PluggableLayer):
         self._weight_id: tuple[int, int, torch.dtype] | None = None
         self._entries: dict[tuple[int, int], torch.Tensor] = {}
 
-    def _apply(
+    def _apply(  # unref: ignore[unused-method]
         self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
     ) -> Self:
         old_ptr = self._buffer.data_ptr()

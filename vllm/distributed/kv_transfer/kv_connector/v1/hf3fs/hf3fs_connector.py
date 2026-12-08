@@ -88,7 +88,7 @@ except Exception:
         Hf3fsClient as _MockClient,
     )
 
-    Hf3fsClient = _MockClient  # type: ignore
+    Hf3fsClient = _MockClient
 
 # Constants
 DEFAULT_MAX_IO_ENTRIES = 8
@@ -486,6 +486,10 @@ class HF3FSKVConnector(KVConnectorBase_V1):
         cls, kv_transfer_config: KVTransferConfig
     ) -> bool:
         return False
+
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return True
 
     def __init__(
         self,

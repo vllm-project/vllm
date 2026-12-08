@@ -15,17 +15,20 @@ from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import msgspec
 import numpy as np
 import pytest
 import torch
 import zmq.asyncio
+from huggingface_hub.utils import httpx
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import envs
 from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    kv_connector_may_load_foreign_kv,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector,
     mooncake_utils,
@@ -47,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferRegion,
     _align_transfer_regions,
     _block_ids_for_region,
+    _build_pending_block_slice,
     _coalesce_contiguous_transfer_regions,
     _compute_sender_transfer_plan,
     _contiguous_runs,
@@ -639,10 +643,32 @@ def test_basic_interface():
         assert block_id == block.block_id
 
 
-def test_prompt_less_than_block_size():
+@pytest.mark.parametrize(
+    ("extra_config", "may_load_foreign_kv"),
+    [
+        (None, True),
+        ({"canonical_kv": True}, False),
+        # Only a JSON true opts in; a string is not parsed.
+        ({"canonical_kv": "false"}, True),
+    ],
+)
+def test_canonical_kv_is_opt_in(extra_config, may_load_foreign_kv):
+    """Backends keep foreign-KV-unsafe fast paths only when the operator opts in."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config=extra_config,
+    )
+    assert kv_connector_may_load_foreign_kv(vllm_config) is may_load_foreign_kv
+
+
+@pytest.mark.parametrize("transfer_mode", ["request", "layerwise"])
+def test_prompt_less_than_block_size(transfer_mode):
     """Test that we can handle case where prompt is < block."""
     vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector", kv_role="kv_consumer"
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"transfer_mode": transfer_mode},
     )
     scheduler = create_scheduler(vllm_config)
 
@@ -674,6 +700,8 @@ def test_prompt_less_than_block_size():
     assert kv_connector_metadata is not None
     assert isinstance(kv_connector_metadata, MooncakeConnectorMetadata)
     assert len(kv_connector_metadata.reqs_to_recv["my-engine-id"]) == 1
+    pull_meta = kv_connector_metadata.reqs_to_recv["my-engine-id"][request.request_id]
+    assert pull_meta.num_external_tokens == NUM_TOKENS
     assert len(scheduler_output.scheduled_new_reqs) == 0
 
 
@@ -1231,7 +1259,7 @@ def patch_worker_dependencies():
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.make_zmq_socket"
         ) as mock_make_zmq,
-        patch("httpx.AsyncClient") as mock_async_client,
+        patch.object(mooncake_connector.httpx, "AsyncClient") as mock_async_client,
     ):
         # Mock PP group
         mock_pp_group = MagicMock()
@@ -1317,13 +1345,16 @@ def mooncake_register_worker(
     kv_cache_config,
     *,
     kv_role: str = "kv_consumer",
+    transfer_mode: str = "request",
     vllm_config=None,
     tp_size=1,
     tp_rank=0,
 ):
     """Build a worker whose engine registration and sender thread are patched."""
     if vllm_config is None:
-        vllm_config = _make_worker_vllm_config(kv_role)
+        vllm_config = _make_worker_vllm_config(
+            kv_role, {"transfer_mode": transfer_mode}
+        )
     connector_mod = (
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
     )
@@ -1929,7 +1960,8 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             producer.reqs_need_send[send_meta.transfer_id] = send_meta
 
             async def expire_before_send():
-                assert await producer.fetch_finished_sending_reqs() == {"p-req-1"}
+                producer._expire_sends()
+                assert producer.get_finished()[0] == {"p-req-1"}
 
             metadata = _xfer_meta(
                 [
@@ -2105,12 +2137,58 @@ async def test_worker_get_finished_timeout(monkeypatch):
             expire_time=time.perf_counter() + 100,
         )
 
-        finished_reqs = await prefill_worker.fetch_finished_sending_reqs()
+        prefill_worker._expire_sends()
+        finished_reqs = prefill_worker.get_transfer_results().finished_sending
 
         assert "p-req-expired" in finished_reqs
         assert "p-req-active" not in finished_reqs
         assert "tx-expired" not in prefill_worker.reqs_need_send
         assert "tx-active" in prefill_worker.reqs_need_send
+
+
+def test_transfer_results_do_not_wait_for_the_sender_loop():
+    """The worker polls between steps, so a busy event loop must not block it.
+    Sends expire on that loop, without any call from the worker."""
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with (
+        set_current_vllm_config(vllm_config),
+        patch_worker_dependencies(),
+        patch.object(mooncake_connector, "_SEND_EXPIRY_CHECK_INTERVAL_S", 0.01),
+    ):
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+        unblock = threading.Event()
+        try:
+            producer.finished_sending_reqs.add("p-req-sent")
+            producer.sender_loop.call_soon_threadsafe(unblock.wait, 30)
+            start = time.perf_counter()
+            assert producer.get_transfer_results().finished_sending == {"p-req-sent"}
+            assert producer.get_transfer_results().finished_sending == set()
+            assert time.perf_counter() - start < 10
+            unblock.set()
+
+            producer.reqs_need_send["tx-expired"] = SendBlockMeta(
+                p_req_id="p-req-expired",
+                transfer_id="tx-expired",
+                local_block_ids=[[1]],
+                ready=MagicMock(),
+                expire_time=time.perf_counter() - 1,
+            )
+            expiry = asyncio.run_coroutine_threadsafe(
+                producer._expire_sends_periodically(), producer.sender_loop
+            )
+            deadline = time.perf_counter() + 10
+            finished: set[str] = set()
+            while not finished and time.perf_counter() < deadline:
+                finished = producer.get_transfer_results().finished_sending
+                time.sleep(0.01)
+            expiry.cancel()
+            assert finished == {"p-req-expired"}
+        finally:
+            unblock.set()
+            producer.shutdown()
 
 
 class _BootstrapClientStub:
@@ -2227,10 +2305,19 @@ def test_decode_renews_lease_until_pull_settles(settled_by):
 
 
 @pytest.mark.asyncio
-async def test_decode_heartbeat_reaches_every_paired_prefill_worker():
+@pytest.mark.parametrize(
+    ("mode", "role"),
+    [
+        ("request", "kv_consumer"),
+        ("request", "kv_both"),
+        ("layerwise", "kv_consumer"),
+    ],
+)
+async def test_decode_heartbeat_reaches_every_paired_prefill_worker(mode, role):
     """A renewal for a request still queued on D queries P's bootstrap first."""
     vllm_config = _make_worker_vllm_config(
-        "kv_consumer", kv_connector_extra_config={"kv_lease_duration": 30}
+        role,
+        kv_connector_extra_config={"kv_lease_duration": 30, "transfer_mode": mode},
     )
     # P TP=2 serves this D TP=1 worker from both of its ranks.
     workers = {
@@ -2294,6 +2381,7 @@ async def test_prefill_side_channel_renews_leases(kv_lease_duration):
         set_current_vllm_config(vllm_config),
         patch_worker_dependencies(),
         patch.object(mooncake_connector.httpx, "AsyncClient", _BootstrapClientStub),
+        patch.object(mooncake_connector, "_SEND_EXPIRY_CHECK_INTERVAL_S", 60.0),
     ):
         producer = MooncakeConnector(
             vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
@@ -2354,7 +2442,8 @@ async def test_prefill_side_channel_renews_leases(kv_lease_duration):
             assert response.err_msg is not None
             assert "not paired" in response.err_msg
 
-            assert await producer.fetch_finished_sending_reqs() == expired
+            producer._expire_sends()
+            assert producer.get_finished()[0] == expired
         finally:
             listener.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -2389,7 +2478,8 @@ async def test_pull_after_expiry_fails_without_waiting(with_live_req):
             ready=asyncio.Event(),
             expire_time=time.perf_counter() - 1,
         )
-        assert await producer.fetch_finished_sending_reqs() == {"p-req-expired"}
+        producer._expire_sends()
+        assert producer.get_finished()[0] == {"p-req-expired"}
 
         req_blocks = {"d-req-expired": ("xfer-expired", [[100]])}
         if with_live_req:
@@ -2722,37 +2812,48 @@ def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
     assert "region counts" in count_err
 
 
+# A nonzero tail is the ROCm page padding of the shared allocation; it must not
+# change the registered layout, or P and D ranks can disagree on it.
+@pytest.mark.parametrize("tail", [0, 512])
 @pytest.mark.parametrize(
     ("num_groups", "expected_group_index"),
     [(1, 0), (2, _SHARED_REGION_GROUP_ID)],
 )
-def test_register_kv_caches_collapses_shared_mla_storage(
-    num_groups, expected_group_index
+@pytest.mark.parametrize("transfer_mode", ["request", "layerwise"])
+def test_register_kv_caches_shared_mla_storage(
+    num_groups, expected_group_index, transfer_mode, tail
 ):
-    """Shared backing collapses to one packed region; two groups mark it -1."""
+    """Only request mode collapses writers sharing a packed region."""
     num_blocks = 4
-    packed_row = 256
+    packed_row = 1024
     with mooncake_register_worker(
-        _make_packed_mla_kv_cache_config(num_blocks, num_groups=num_groups)
+        _make_packed_mla_kv_cache_config(num_blocks, num_groups=num_groups),
+        transfer_mode=transfer_mode,
     ) as (worker, reg):
-        backing = torch.zeros((num_blocks, packed_row), dtype=torch.uint8)
-        worker.register_kv_caches(
-            {
-                "model.layers.0.mla_attn": backing,
-                "model.layers.1.indexer": backing,
-            }
+        raw = torch.zeros(num_blocks * packed_row + tail, dtype=torch.uint8)
+        backing = raw[: num_blocks * packed_row].view(num_blocks, packed_row)
+        caches = dict.fromkeys(
+            ["model.layers.0.mla_attn", "model.layers.1.indexer"], backing
         )
+        if transfer_mode == "layerwise" and num_groups == 1:
+            with pytest.raises(ValueError, match="aliased cache writers"):
+                worker.register_kv_caches(caches)
+            return
+        worker.register_kv_caches(caches)
 
     reg.assert_called_once()
     registered_ptrs, registered_lens = reg.call_args[0]
     assert registered_ptrs == [backing.data_ptr()]
     assert registered_lens == [backing.untyped_storage().nbytes()]
-    assert worker.kv_caches_base_addr == [backing.data_ptr()]
-    assert worker.block_len_per_layer == [packed_row]
-    assert worker.kv_block_len_per_layer == [packed_row]
-    assert worker.registered_layer_names == ["model.layers.0.mla_attn"]
-    assert worker.registered_group_indices == [expected_group_index]
-    if expected_group_index == _SHARED_REGION_GROUP_ID:
+    regions = 2 if transfer_mode == "layerwise" else 1
+    assert worker.kv_caches_base_addr == [backing.data_ptr()] * regions
+    assert worker.block_len_per_layer == [packed_row] * regions
+    assert worker.kv_block_len_per_layer == [packed_row] * regions
+    assert worker.registered_layer_names == list(caches)[:regions]
+    assert worker.registered_group_indices == (
+        [0, 1] if transfer_mode == "layerwise" else [expected_group_index]
+    )
+    if transfer_mode == "request" and expected_group_index == _SHARED_REGION_GROUP_ID:
         assert worker.region_shared_groups == [(0, 1)]
 
 
@@ -3162,6 +3263,113 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert worker._prepared_transfer_regions == {}
     worker._prepare_transfer_regions(meta)
     assert calls == 6
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("token_end", "destination", "expected_source", "expected_end"),
+    [
+        (79, (100,), (14,), 80),
+        (80, (100,), (14,), 80),
+        (81, (100, 101), (14, 15), 96),
+        (159, (100, 101, 102, 103, 104, 105), (14, 15, 16, 17, 18, 19), 160),
+    ],
+)
+def test_layerwise_explicit_start_preserves_final_tail(
+    token_end, destination, expected_source, expected_end
+):
+    mapping = _build_pending_block_slice(
+        tuple(range(10, 20)),
+        destination,
+        token_start=64,
+        token_end=token_end,
+        available=token_end,
+        sent=None,
+        block_size=16,
+        final=True,
+    )
+    assert mapping is not None
+    assert mapping.source == expected_source
+    assert mapping.destination == destination
+    assert mapping.end_tokens == expected_end
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("token_start", [None, 64])
+def test_layerwise_suffix_progress_waits_for_complete_blocks(token_start):
+    kwargs = dict(
+        source=tuple(range(10, 20)),
+        destination=(100, 101, 102, 103, 104, 105),
+        token_start=token_start,
+        token_end=159,
+        block_size=16,
+        final=False,
+    )
+    assert _build_pending_block_slice(**kwargs, available=79, sent=None) is None
+    first = _build_pending_block_slice(**kwargs, available=80, sent=None)
+    assert first is not None
+    assert first.source == (14,)
+    assert first.destination == (100,)
+    second = _build_pending_block_slice(**kwargs, available=100, sent=first.end_tokens)
+    assert second is not None
+    assert second.source == (15,)
+    assert second.destination == (101,)
+    assert second.end_tokens == 96
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("token_start", "error"),
+    [
+        (-16, "outside the P handoff range"),
+        (176, "outside the P handoff range"),
+        (65, "must align"),
+        (48, "disagrees with destination blocks"),
+        (80, "disagrees with destination blocks"),
+    ],
+)
+def test_layerwise_rejects_inconsistent_destination_start(token_start, error):
+    # A different start must fail even before any new source block is ready.
+    with pytest.raises(ValueError, match=error):
+        _build_pending_block_slice(
+            tuple(range(10, 20)),
+            (100, 101, 102, 103, 104, 105),
+            token_start=token_start,
+            token_end=159,
+            available=0,
+            sent=None,
+            block_size=16,
+            final=False,
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("include_layout", [False, True])
+def test_external_token_counts_survive_wire_roundtrip(include_layout):
+    """Token ranges remain request-specific even when D omits cached layouts."""
+    meta = MooncakeXferMetadata(
+        remote_hostname="decoder",
+        remote_port=9,
+        remote_tp_size=1,
+        remote_tp_rank=0,
+        req_blocks={"load": ("t1", [[1, 2]]), "release": ("t2", [])},
+        kv_caches_base_addr=[4096] if include_layout else [],
+        block_lens=[1024] if include_layout else [],
+        kv_block_lens=[1024] if include_layout else [],
+        req_num_external_tokens={"load": 95, "release": 0},
+    )
+    payload = msgspec.msgpack.encode(meta)
+    decoded = msgspec.msgpack.decode(payload, type=MooncakeXferMetadata)
+    assert decoded.req_num_external_tokens == {"load": 95, "release": 0}
+    assert decoded.req_blocks == meta.req_blocks
+
+    # A peer that omits the new field leaves its counts unknown, not zero.
+    legacy_payload = msgspec.msgpack.decode(payload)
+    del legacy_payload["req_num_external_tokens"]
+    legacy = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(legacy_payload), type=MooncakeXferMetadata
+    )
+    assert legacy.req_num_external_tokens == {}
 
 
 def _short_xfer_meta(worker, layout_id: int, req_blocks: dict) -> MooncakeXferMetadata:
