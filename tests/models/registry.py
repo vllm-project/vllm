@@ -1508,6 +1508,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "HybridAsrForConditionalGeneration": _HfExamplesInfo(
         "AI71ai/Sirocco-ASR-v1",
     ),
+    "CohereAsrV2ForConditionalGeneration": _HfExamplesInfo(
+        "CohereLabs/cohere-transcribe-2.0-nano-vllm",
+        is_available_online=False,
+    ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
         extras={"2.0": "nvidia/NVIDIA-Nemotron-Parse-2.0"},

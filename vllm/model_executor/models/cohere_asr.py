@@ -107,23 +107,52 @@ ISO639_1_SUPPORTED_LANGS = {
     "zh": "Chinese",
 }
 
-_ASR_ARCH_VERSIONS = (1, 2)
+
+def _resolve_prompt_slot(name: str, slot: Mapping[str, Any], value: str | None) -> str:
+    """Value of one `prompt_slots` entry: the request's value, else the
+    slot's `default`, else its `auto` value (e.g. the language token used
+    for automatic language detection)."""
+    if value is None:
+        value = slot["default"]
+    if value is None:
+        if "auto" not in slot:
+            raise ValueError(f"A value for {name} is required.")
+        return slot["auto"]
+    if value not in slot["values"]:
+        raise ValueError(
+            f"Unsupported {name}: {value!r}. Must be one of {list(slot['values'])}."
+        )
+    return value
 
 
 def get_asr_arch_version(hf_config: PreTrainedConfig) -> int:
-    """`asr_arch_version` of a CohereASR checkpoint; checkpoints without it
-    are version 1."""
-    version = getattr(hf_config, "asr_arch_version", 1)
-    if version not in _ASR_ARCH_VERSIONS:
+    """2 for Cohere ASR v2 checkpoints, which use the Transformers config
+    (`model_type: cohere_asr_v2`), else 1."""
+    if getattr(hf_config, "model_type", None) == "cohere_asr_v2":
+        return 2
+    if getattr(hf_config, "asr_arch_version", 1) != 1:
         raise ValueError(
-            f"Unsupported CohereASR asr_arch_version={version!r}; "
-            f"expected one of {_ASR_ARCH_VERSIONS}."
+            "This Cohere ASR checkpoint uses the old version-2 config layout "
+            "(asr_arch_version 2), which is no longer supported. Use its "
+            "Transformers export (model_type cohere_asr_v2)."
         )
-    return version
+    return 1
 
 
-def _qk_norm_eps(enabled: bool, epsilon: float) -> float | None:
-    return epsilon if enabled else None
+def _encoder_config(hf_config: PreTrainedConfig) -> Mapping[str, Any]:
+    """The encoder section of the config: `encoder_config` in version 2,
+    `encoder` in version 1."""
+    if get_asr_arch_version(hf_config) == 2:
+        return hf_config.encoder_config
+    return hf_config.encoder
+
+
+def _window_stride_s(hf_config: PreTrainedConfig) -> float:
+    """Seconds between feature frames."""
+    if get_asr_arch_version(hf_config) == 2:
+        feature_extractor = hf_config.feature_extractor
+        return feature_extractor["hop_length"] / feature_extractor["sampling_rate"]
+    return hf_config.preprocessor["window_stride"]
 
 
 _SUBSAMPLING_ACTIVATIONS: dict[str, Callable[[], nn.Module]] = {
@@ -735,28 +764,34 @@ class CohereASRSwiGLUMLP(nn.Module):
 
 
 class CohereASRRotaryDecoderLayer(nn.Module):
-    """Pre-RMSNorm self-attention, cross-attention and SwiGLU block."""
+    """Pre-RMSNorm self-attention, cross-attention and SwiGLU block.
+
+    Both attentions apply QK-norm with the decoder norm epsilon. Cross-attention
+    has as many key/value heads as query heads, with the self-attention head
+    count, head size and bias setting.
+    """
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        cfg = vllm_config.model_config.hf_config.transf_decoder["config_dict"]
+        config = vllm_config.model_config.hf_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
-        hidden_size = cfg["hidden_size"]
-        norm_eps = cfg["norm_epsilon"]
+        hidden_size = config.hidden_size
+        norm_eps = config.rms_norm_eps
+        num_heads = config.num_attention_heads
+        head_dim = config.head_dim
+        attention_bias = config.attention_bias
 
         self.self_norm = RMSNorm(hidden_size, eps=norm_eps)
         self.self_attention = CohereASRRotarySelfAttention(
             hidden_size=hidden_size,
-            num_heads=cfg["self_query_heads"],
-            num_kv_heads=cfg["self_kv_heads"],
-            head_dim=cfg["self_head_dim"],
-            rope_theta=cfg["self_rope_theta"],
-            max_position=cfg["max_sequence_length"],
-            qk_norm_epsilon=_qk_norm_eps(
-                cfg["self_qk_norm_enabled"], cfg["self_qk_norm_epsilon"]
-            ),
-            bias=cfg["self_attention_bias"],
+            num_heads=num_heads,
+            num_kv_heads=config.num_key_value_heads,
+            head_dim=head_dim,
+            rope_theta=config.rope_parameters["rope_theta"],
+            max_position=config.max_position_embeddings,
+            qk_norm_epsilon=norm_eps,
+            bias=attention_bias,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attention",
@@ -767,13 +802,11 @@ class CohereASRRotaryDecoderLayer(nn.Module):
             # The encoder output is bridged to the decoder width before
             # cross-attention (CohereASRModel.encoder_decoder_proj).
             encoder_hidden_size=hidden_size,
-            num_heads=cfg["cross_query_heads"],
-            num_kv_heads=cfg["cross_kv_heads"],
-            head_dim=cfg["cross_head_dim"],
-            qk_norm_epsilon=_qk_norm_eps(
-                cfg["cross_qk_norm_enabled"], cfg["cross_qk_norm_epsilon"]
-            ),
-            bias=cfg["cross_attention_bias"],
+            num_heads=num_heads,
+            num_kv_heads=num_heads,
+            head_dim=head_dim,
+            qk_norm_epsilon=norm_eps,
+            bias=attention_bias,
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.cross_attention",
@@ -781,8 +814,8 @@ class CohereASRRotaryDecoderLayer(nn.Module):
         self.ffn_norm = RMSNorm(hidden_size, eps=norm_eps)
         self.ffn = CohereASRSwiGLUMLP(
             hidden_size=hidden_size,
-            ffn_hidden_size=cfg["ffn_hidden_size"],
-            bias=cfg["ffn_bias"],
+            ffn_hidden_size=config.intermediate_size,
+            bias=config.mlp_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.ffn",
         )
@@ -818,29 +851,25 @@ class CohereASRRotaryDecoder(nn.Module):
     """Version-2 AED decoder: token-only embedding, rotary GQA self-attention,
     QK-norm cross-attention, SwiGLU, and a final RMSNorm."""
 
+    # The encoder bridge has no bias.
+    bridge_bias: ClassVar[bool] = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        transf_decoder = vllm_config.model_config.hf_config.transf_decoder
-        cfg = transf_decoder["config_dict"]
-        self.hidden_size = cfg["hidden_size"]
+        config = vllm_config.model_config.hf_config
+        self.hidden_size = config.hidden_size
         self.vocab_size = vllm_config.model_config.get_vocab_size()
-        self.bridge_bias = cfg["bridge_bias"]
-        self.tie_word_embeddings = cfg["tie_embeddings"]
-        self.output_bias = cfg["output_bias"]
+        self.tie_word_embeddings = config.tie_word_embeddings
 
         self.embedding = CohereASRTokenEmbedding(self.vocab_size, self.hidden_size)
         self.start_layer, self.end_layer, self.layers = make_layers(
-            cfg["num_layers"],
+            config.num_hidden_layers,
             lambda prefix: CohereASRRotaryDecoderLayer(
                 vllm_config=vllm_config, prefix=prefix
             ),
             prefix=f"{prefix}.layers",
         )
-        self.final_norm = (
-            RMSNorm(self.hidden_size, eps=cfg["norm_epsilon"])
-            if transf_decoder["pre_ln_final_layer_norm"]
-            else nn.Identity()
-        )
+        self.final_norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
         self,
@@ -1935,55 +1964,48 @@ class MacaronConformerLayer(nn.Module):
     """Offline Macaron Conformer layer of the version-2 encoder.
 
     RMSNorm pre-norms, two half-scaled SwiGLU branches, RoPE self-attention and
-    the standard Conformer convolution module. There is no per-layer output
-    norm, so the layer output is the raw residual stream.
+    the standard Conformer convolution module with BatchNorm. There is no
+    per-layer output norm, so the layer output is the raw residual stream.
     """
 
     def __init__(
-        self,
-        d_model: int,
-        n_heads: int,
-        config_dict: Mapping[str, Any],
-        conv_context_size: list[int],
+        self, encoder_config: Mapping[str, Any], conv_context_size: list[int]
     ) -> None:
         super().__init__()
-        ffn_cfg = config_dict["ffn"]
-        attn_cfg = config_dict["attention"]
-        conv_cfg = config_dict["convolution"]
-        qk_norm_cfg = config_dict["qk_norm"]
-        norm_eps = config_dict["norm"]["epsilon"]
+        d_model = encoder_config["hidden_size"]
+        ffn_hidden_size = encoder_config["intermediate_size"]
+        ffn_bias = encoder_config["mlp_bias"]
+        norm_eps = encoder_config["rms_norm_eps"]
 
-        self.fc_factor = ffn_cfg["residual_scale"]
+        self.fc_factor = encoder_config["feed_forward_residual_scale"]
 
         self.norm_feed_forward1 = nn.RMSNorm(d_model, eps=norm_eps)
         self.feed_forward1 = SwiGLUFeedForward(
-            d_model, ffn_cfg["hidden_size"], use_bias=ffn_cfg["bias"]
+            d_model, ffn_hidden_size, use_bias=ffn_bias
         )
 
         self.norm_self_att = nn.RMSNorm(d_model, eps=norm_eps)
         self.self_attn = RoPEMultiHeadAttention(
-            n_head=n_heads,
+            n_head=encoder_config["num_attention_heads"],
             n_feat=d_model,
-            rope_theta=attn_cfg["rope_theta"],
-            qkv_bias=attn_cfg["qkv_bias"],
-            output_bias=attn_cfg["output_bias"],
-            qk_norm_epsilon=_qk_norm_eps(
-                qk_norm_cfg["enabled"], qk_norm_cfg["epsilon"]
-            ),
+            rope_theta=encoder_config["rope_parameters"]["rope_theta"],
+            qkv_bias=encoder_config["attention_bias"],
+            output_bias=encoder_config["attention_output_bias"],
+            qk_norm_epsilon=norm_eps if encoder_config["qk_norm"] else None,
         )
 
         self.norm_conv = nn.RMSNorm(d_model, eps=norm_eps)
         self.conv = ConformerConvolution(
             d_model=d_model,
-            kernel_size=conv_cfg["kernel_size"],
-            norm_type=conv_cfg["norm_type"],
+            kernel_size=encoder_config["conv_kernel_size"],
+            norm_type="batch_norm",
             conv_context_size=conv_context_size,
-            use_bias=conv_cfg["bias"],
+            use_bias=encoder_config["convolution_bias"],
         )
 
         self.norm_feed_forward2 = nn.RMSNorm(d_model, eps=norm_eps)
         self.feed_forward2 = SwiGLUFeedForward(
-            d_model, ffn_cfg["hidden_size"], use_bias=ffn_cfg["bias"]
+            d_model, ffn_hidden_size, use_bias=ffn_bias
         )
 
     def forward(self, x: torch.Tensor, frames: PackedFrames) -> torch.Tensor:
@@ -2014,40 +2036,43 @@ class ConformerEncoder(nn.Module):
         super().__init__()
 
         self.hf_config = vllm_config.model_config.hf_config
-        encoder_cfg = self.hf_config.encoder
         self.arch_version = get_asr_arch_version(self.hf_config)
 
-        feat_in = encoder_cfg["feat_in"]
-        n_layers = encoder_cfg["n_layers"]
-        d_model = encoder_cfg["d_model"]
-        feat_out = encoder_cfg["feat_out"]
-        causal_downsampling = encoder_cfg["causal_downsampling"]
-        subsampling = encoder_cfg["subsampling"]
-        subsampling_factor = encoder_cfg["subsampling_factor"]
-        subsampling_conv_chunking_factor = encoder_cfg.get(
-            "subsampling_conv_chunking_factor", 1
-        )
-        subsampling_conv_channels = encoder_cfg["subsampling_conv_channels"]
-        self_attention_model = encoder_cfg["self_attention_model"]
-        n_heads = encoder_cfg["n_heads"]
-        att_context_size = encoder_cfg["att_context_size"]
-        att_context_probs = encoder_cfg.get("att_context_probs", None)
-        att_context_style = encoder_cfg.get("att_context_style", "regular")
-        xscaling = encoder_cfg["xscaling"]
-        pos_emb_max_len = encoder_cfg["pos_emb_max_len"]
         if self.arch_version == 2:
-            # Settings added after version 1, grouped by component.
-            config_dict = encoder_cfg["config_dict"]
-            conv_kernel_size = config_dict["convolution"]["kernel_size"]
-            conv_context_size = list(config_dict["convolution"]["context_size"])
-            subsampling_activation = config_dict["subsampling"]["activation"]
-            if self_attention_model != "rope":
-                raise ValueError(
-                    "The version-2 encoder requires "
-                    "encoder.self_attention_model='rope'; got "
-                    f"{self_attention_model!r}."
-                )
+            encoder_cfg = self.hf_config.encoder_config
+            feat_in = encoder_cfg["num_mel_bins"]
+            n_layers = encoder_cfg["num_hidden_layers"]
+            d_model = encoder_cfg["hidden_size"]
+            conv_kernel_size = encoder_cfg["conv_kernel_size"]
+            subsampling_activation = encoder_cfg["subsampling_act"]
+            # The version-2 architecture fixes the rest: depthwise-striding
+            # subsampling, RoPE self-attention over the full context, a
+            # symmetric convolution context, no input scaling and no output
+            # projection.
+            subsampling = "dw_striding"
+            self_attention_model = "rope"
+            feat_out = -1
+            causal_downsampling = False
+            att_context_size = None
+            att_context_probs = None
+            att_context_style = "regular"
+            conv_context_size = None
+            xscaling = False
         else:
+            encoder_cfg = self.hf_config.encoder
+            feat_in = encoder_cfg["feat_in"]
+            n_layers = encoder_cfg["n_layers"]
+            d_model = encoder_cfg["d_model"]
+            n_heads = encoder_cfg["n_heads"]
+            feat_out = encoder_cfg["feat_out"]
+            causal_downsampling = encoder_cfg["causal_downsampling"]
+            subsampling = encoder_cfg["subsampling"]
+            self_attention_model = encoder_cfg["self_attention_model"]
+            att_context_size = encoder_cfg["att_context_size"]
+            att_context_probs = encoder_cfg.get("att_context_probs", None)
+            att_context_style = encoder_cfg.get("att_context_style", "regular")
+            xscaling = encoder_cfg["xscaling"]
+            self.pos_emb_max_len = encoder_cfg["pos_emb_max_len"]
             ff_expansion_factor = encoder_cfg["ff_expansion_factor"]
             untie_biases = encoder_cfg["untie_biases"]
             conv_kernel_size = encoder_cfg["conv_kernel_size"]
@@ -2056,6 +2081,11 @@ class ConformerEncoder(nn.Module):
             use_bias = encoder_cfg.get("use_bias", True)
             d_ff = d_model * ff_expansion_factor
             subsampling_activation = "relu"
+        subsampling_factor = encoder_cfg["subsampling_factor"]
+        subsampling_conv_channels = encoder_cfg["subsampling_conv_channels"]
+        subsampling_conv_chunking_factor = encoder_cfg.get(
+            "subsampling_conv_chunking_factor", 1
+        )
 
         self.d_model = d_model
         self._feat_in = feat_in
@@ -2101,23 +2131,17 @@ class ConformerEncoder(nn.Module):
         )
 
         self._feat_out = d_model
-        self.pos_emb_max_len = pos_emb_max_len
 
         if self.arch_version == 2:
             # RoPE is applied inside attention, so there is no positional
             # encoding module; one RMSNorm follows the last layer.
             self.pos_enc: RelPositionalEncoding | None = None
             self.layers = nn.ModuleList(
-                MacaronConformerLayer(
-                    d_model=d_model,
-                    n_heads=n_heads,
-                    config_dict=config_dict,
-                    conv_context_size=self.conv_context_size,
-                )
+                MacaronConformerLayer(encoder_cfg, self.conv_context_size)
                 for _ in range(n_layers)
             )
             self.final_norm: nn.Module | None = nn.RMSNorm(
-                d_model, eps=config_dict["norm"]["epsilon"]
+                d_model, eps=encoder_cfg["rms_norm_eps"]
             )
         else:
             self._init_v1_layers(
@@ -2132,6 +2156,7 @@ class ConformerEncoder(nn.Module):
                 use_bias=use_bias,
             )
             self.final_norm = None
+            self.set_max_audio_length(self.pos_emb_max_len)
 
         if feat_out > 0 and feat_out != self._feat_out:
             self.out_proj = nn.Linear(self._feat_out, feat_out)
@@ -2139,19 +2164,24 @@ class ConformerEncoder(nn.Module):
         else:
             self.out_proj = None
             self._feat_out = d_model
-        self.set_max_audio_length(self.pos_emb_max_len)
         # Most padded post-subsampling frames (clips x longest clip) one
         # subsampling pass may hold; see _pre_encode_bounded. The scheduler
         # budgets real frames only, so without this a batch of short clips
         # padded to one long clip can need several times the memory profiled.
         # The memory profile runs as many of the longest clips as the encoder
         # budget holds, which is this cap.
-        preprocessor = self.hf_config.preprocessor
-        hop_length = int(preprocessor["window_stride"] * preprocessor["sample_rate"])
+        if self.arch_version == 2:
+            feature_extractor = self.hf_config.feature_extractor
+            sample_rate = feature_extractor["sampling_rate"]
+            hop_length = feature_extractor["hop_length"]
+            max_audio_clip_s = feature_extractor["max_audio_clip_s"]
+        else:
+            preprocessor = self.hf_config.preprocessor
+            sample_rate = preprocessor["sample_rate"]
+            hop_length = int(preprocessor["window_stride"] * sample_rate)
+            max_audio_clip_s = self.hf_config.max_audio_clip_s
         max_clip_frames = math.ceil(
-            int(self.hf_config.max_audio_clip_s * preprocessor["sample_rate"])
-            // hop_length
-            / subsampling_factor
+            int(max_audio_clip_s * sample_rate) // hop_length / subsampling_factor
         )
         budget = vllm_config.scheduler_config.max_num_encoder_input_tokens
         self.encoder_frame_cap = max(1, budget // max_clip_frames) * max_clip_frames
@@ -2694,38 +2724,12 @@ class CohereASRProcessingInfo(BaseProcessingInfo):
     def get_hf_processor(self, **kwargs: object) -> CohereASRProcessor:
         if not hasattr(self, "_cached_hf_processor"):
             hf_config = self.get_hf_config()
-            preproc = hf_config.preprocessor
-
-            sample_rate = preproc.get("sample_rate", 16000)
-            window_size = preproc.get("window_size", 0.02)
-            window_stride = preproc.get("window_stride", 0.01)
-
-            feature_extractor = CohereASRFeatureExtractor(
-                feature_size=preproc.get("features", 64),
-                sampling_rate=sample_rate,
-                padding_value=preproc.get("pad_value", 0.0),
-                max_duration=hf_config.max_audio_clip_s,
-                n_window_size=int(window_size * sample_rate),
-                n_window_stride=int(window_stride * sample_rate),
-                window=preproc.get("window", "hann"),
-                normalize=preproc.get("normalize", "per_feature"),
-                n_fft=preproc.get("n_fft", None),
-                preemph=preproc.get("preemph", 0.97),
-                lowfreq=preproc.get("lowfreq", 0),
-                highfreq=preproc.get("highfreq", None),
-                log=preproc.get("log", True),
-                log_zero_guard_type=preproc.get("log_zero_guard_type", "add"),
-                log_zero_guard_value=preproc.get("log_zero_guard_value", 2**-24),
-                dither=preproc.get("dither", 1e-05),
-                pad_to=preproc.get("pad_to", 16),
-                frame_splicing=preproc.get("frame_splicing", 1),
-                exact_pad=preproc.get("exact_pad", False),
-                mag_power=preproc.get("mag_power", 2.0),
-                mel_norm=preproc.get("mel_norm", "slaney"),
-                stft_exact_pad=preproc.get("stft_exact_pad", False),
-                stft_conv=preproc.get("stft_conv", False),
-                device="cpu",
-            )
+            if get_asr_arch_version(hf_config) == 2:
+                feature_extractor = self._v2_feature_extractor(
+                    hf_config.feature_extractor
+                )
+            else:
+                feature_extractor = self._v1_feature_extractor(hf_config)
 
             tokenizer = self.ctx.tokenizer
             self._cached_hf_processor = CohereASRProcessor(
@@ -2733,6 +2737,57 @@ class CohereASRProcessingInfo(BaseProcessingInfo):
                 tokenizer=tokenizer,
             )
         return self._cached_hf_processor
+
+    @staticmethod
+    def _v2_feature_extractor(config: Mapping[str, Any]) -> CohereASRFeatureExtractor:
+        return CohereASRFeatureExtractor(
+            feature_size=config["feature_size"],
+            sampling_rate=config["sampling_rate"],
+            padding_value=config["padding_value"],
+            max_duration=config["max_audio_clip_s"],
+            n_window_size=config["win_length"],
+            n_window_stride=config["hop_length"],
+            n_fft=config["n_fft"],
+            preemph=config["preemphasis"],
+            dither=config["dither"],
+            # The version-2 feature extractor doesn't pad the frame count.
+            pad_to=0,
+        )
+
+    @staticmethod
+    def _v1_feature_extractor(hf_config: PreTrainedConfig) -> CohereASRFeatureExtractor:
+        preproc = hf_config.preprocessor
+
+        sample_rate = preproc.get("sample_rate", 16000)
+        window_size = preproc.get("window_size", 0.02)
+        window_stride = preproc.get("window_stride", 0.01)
+
+        return CohereASRFeatureExtractor(
+            feature_size=preproc.get("features", 64),
+            sampling_rate=sample_rate,
+            padding_value=preproc.get("pad_value", 0.0),
+            max_duration=hf_config.max_audio_clip_s,
+            n_window_size=int(window_size * sample_rate),
+            n_window_stride=int(window_stride * sample_rate),
+            window=preproc.get("window", "hann"),
+            normalize=preproc.get("normalize", "per_feature"),
+            n_fft=preproc.get("n_fft", None),
+            preemph=preproc.get("preemph", 0.97),
+            lowfreq=preproc.get("lowfreq", 0),
+            highfreq=preproc.get("highfreq", None),
+            log=preproc.get("log", True),
+            log_zero_guard_type=preproc.get("log_zero_guard_type", "add"),
+            log_zero_guard_value=preproc.get("log_zero_guard_value", 2**-24),
+            dither=preproc.get("dither", 1e-05),
+            pad_to=preproc.get("pad_to", 16),
+            frame_splicing=preproc.get("frame_splicing", 1),
+            exact_pad=preproc.get("exact_pad", False),
+            mag_power=preproc.get("mag_power", 2.0),
+            mel_norm=preproc.get("mel_norm", "slaney"),
+            stft_exact_pad=preproc.get("stft_exact_pad", False),
+            stft_conv=preproc.get("stft_conv", False),
+            device="cpu",
+        )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": 1}
@@ -2749,8 +2804,7 @@ class CohereASRProcessingInfo(BaseProcessingInfo):
 
     def get_num_audio_tokens(self, num_samples: int) -> int:
         num_tokens = self.get_feature_extractor().get_seq_len(num_samples)
-        config = self.get_hf_config()
-        subsampling_factor = config.encoder["subsampling_factor"]
+        subsampling_factor = _encoder_config(self.get_hf_config())["subsampling_factor"]
         num_tokens = math.ceil(num_tokens / subsampling_factor)
         return num_tokens
 
@@ -2816,8 +2870,12 @@ class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessing
         # feature extractor is not a pure function of its input. Since the
         # processing cache assumes that processor outputs are invariant
         # across calls, bypass the cache when dithering is active.
-        preproc = self.info.get_hf_config().preprocessor
-        if preproc.get("dither", 1e-05) > 0:
+        hf_config = self.info.get_hf_config()
+        if get_asr_arch_version(hf_config) == 2:
+            dither = hf_config.feature_extractor["dither"]
+        else:
+            dither = hf_config.preprocessor.get("dither", 1e-05)
+        if dither > 0:
             return self._apply_hf_processor(inputs, timing_ctx)
 
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
@@ -2907,6 +2965,17 @@ class CohereAsrForConditionalGeneration(
         return super().validate_language(language)
 
     @classmethod
+    def validate_transcript_mode(
+        cls, transcript_mode: str | None, model_config: ModelConfig
+    ) -> str | None:
+        prompt_slots = getattr(model_config.hf_config, "prompt_slots", None)
+        if not prompt_slots or "transcript_mode" not in prompt_slots:
+            return super().validate_transcript_mode(transcript_mode, model_config)
+        return _resolve_prompt_slot(
+            "transcript_mode", prompt_slots["transcript_mode"], transcript_mode
+        )
+
+    @classmethod
     def get_generation_prompt(cls, stt_params: SpeechToTextParams) -> PromptType:
         if stt_params.task_type != "transcribe":
             raise ValueError(
@@ -2933,6 +3002,7 @@ class CohereAsrForConditionalGeneration(
             tokenizer,
             model_config,
             language,
+            cls.validate_transcript_mode(stt_params.transcript_mode, model_config),
         )
 
         return TokensPrompt(
@@ -2942,10 +3012,26 @@ class CohereAsrForConditionalGeneration(
 
     @classmethod
     def _get_default_prompt_tokens(
-        cls, hf_config: PreTrainedConfig, language: str
+        cls,
+        hf_config: PreTrainedConfig,
+        language: str,
+        transcript_mode: str | None = None,
     ) -> tuple[str, ...]:
         # Use token-level control tags so fast tokenizers do not have to parse
         # the raw string form of the decoder prefix.
+        prompt_slots = getattr(hf_config, "prompt_slots", None)
+        if prompt_slots is not None:
+            # One template whose {slot} fields are filled from prompt_slots.
+            requested = {
+                "language": None if language == "auto" else language,
+                "transcript_mode": transcript_mode,
+            }
+            values = {
+                name: _resolve_prompt_slot(name, slot, requested.get(name))
+                for name, slot in prompt_slots.items()
+            }
+            return tuple(token.format(**values) for token in hf_config.prompt_template)
+
         prompt_template = getattr(hf_config, "prompt_template", None)
         if language == "auto":
             # Automatic language detection: the decoder prompt leaves the
@@ -2998,8 +3084,11 @@ class CohereAsrForConditionalGeneration(
         tokenizer: Any,
         model_config: ModelConfig,
         language: str,
+        transcript_mode: str | None = None,
     ) -> list[int]:
-        prompt_tokens = cls._get_default_prompt_tokens(model_config.hf_config, language)
+        prompt_tokens = cls._get_default_prompt_tokens(
+            model_config.hf_config, language, transcript_mode
+        )
         cache_key = (
             getattr(model_config, "tokenizer", None),
             getattr(model_config, "tokenizer_revision", None),
@@ -3040,10 +3129,17 @@ class CohereAsrForConditionalGeneration(
     def get_speech_to_text_config(
         cls, model_config: ModelConfig, task_type: str
     ) -> SpeechToTextConfig:
-        sampling_rate = model_config.hf_config.sample_rate
+        hf_config = model_config.hf_config
+        if get_asr_arch_version(hf_config) == 2:
+            feature_extractor = hf_config.feature_extractor
+            sampling_rate = feature_extractor["sampling_rate"]
+            max_audio_clip_s = feature_extractor["max_audio_clip_s"]
+            overlap_chunk_second = feature_extractor["overlap_chunk_second"]
+        else:
+            sampling_rate = hf_config.sample_rate
+            max_audio_clip_s = hf_config.max_audio_clip_s
+            overlap_chunk_second = hf_config.overlap_chunk_second
         assert sampling_rate == 16000
-        max_audio_clip_s = model_config.hf_config.max_audio_clip_s
-        overlap_chunk_second = model_config.hf_config.overlap_chunk_second
 
         return SpeechToTextConfig(
             max_audio_clip_s=max_audio_clip_s,
@@ -3059,13 +3155,11 @@ class CohereAsrForConditionalGeneration(
         model_config: ModelConfig,
     ) -> int | None:
         hf_config = model_config.hf_config
-        preprocessor = hf_config.preprocessor
-        sample_rate = preprocessor["sample_rate"]
-        window_stride = preprocessor["window_stride"]
-        hop_length = int(window_stride * sample_rate)
+        sample_rate = stt_config.sample_rate
+        hop_length = round(_window_stride_s(hf_config) * sample_rate)
         # Floor-divide to match get_seq_len.
         num_frames = int(audio_duration_s * sample_rate) // hop_length
-        subsampling_factor = hf_config.encoder["subsampling_factor"]
+        subsampling_factor = _encoder_config(hf_config)["subsampling_factor"]
         return math.ceil(num_frames / subsampling_factor)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -3088,7 +3182,7 @@ class CohereAsrForConditionalGeneration(
                 decoder.vocab_size,
                 decoder.hidden_size,
                 quant_config=quant_config,
-                bias=decoder.output_bias,
+                bias=False,
             )
             if decoder.tie_word_embeddings:
                 self.proj_out = self.proj_out.tie_weights(

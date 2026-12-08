@@ -74,6 +74,11 @@ class TranscriptionRequest(OpenAIBaseModel):
     should pay extra attention to during transcription.
     """
 
+    transcript_mode: str | None = None
+    """The transcript style, for models that support it: `verbatim` keeps
+    disfluencies such as fillers and repetitions, `clean` removes them. When
+    left out, the model's default is used."""
+
     prompt: str = Field(default="")
     """An optional text to guide the model's style or continue a previous audio
     segment.
@@ -209,6 +214,7 @@ class TranscriptionRequest(OpenAIBaseModel):
             request_prompt=self.prompt,
             to_language=self.to_language,
             hotwords=self.hotwords,
+            transcript_mode=self.transcript_mode,
             extra_args=self.vllm_xargs,
         )
 

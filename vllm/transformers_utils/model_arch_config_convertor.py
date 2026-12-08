@@ -486,26 +486,15 @@ class ModelArchConfigConvertorBase:
 
 
 class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
-    def _v2_decoder_config(self) -> dict | None:
-        """The decoder config of an `asr_arch_version` 2 checkpoint, whose
-        geometry is that of its (GQA) self-attention."""
-        if getattr(self.hf_text_config, "asr_arch_version", 1) != 2:
-            return None
-        return self.hf_text_config.transf_decoder["config_dict"]
-
+    # Version-2 checkpoints (model_type cohere_asr_v2) use the base convertor:
+    # their Transformers config carries the standard attention fields.
     def get_vocab_size(self) -> int:
-        if (cfg := self._v2_decoder_config()) is not None:
-            return cfg["vocab_size"]
         return self.hf_text_config.head["num_classes"]
 
     def get_total_num_attention_heads(self) -> int:
-        if (cfg := self._v2_decoder_config()) is not None:
-            return cfg["self_query_heads"]
         return self.hf_text_config.transf_decoder["config_dict"]["num_attention_heads"]
 
     def get_head_size(self) -> int:
-        if (cfg := self._v2_decoder_config()) is not None:
-            return cfg["self_head_dim"]
         hidden_size = self.hf_text_config.transf_decoder["config_dict"]["hidden_size"]
         num_attention_heads = self.hf_text_config.transf_decoder["config_dict"][
             "num_attention_heads"
@@ -513,8 +502,6 @@ class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return hidden_size // num_attention_heads
 
     def get_total_num_kv_heads(self) -> int:
-        if (cfg := self._v2_decoder_config()) is not None:
-            return cfg["self_kv_heads"]
         enc_num_kv_heads = self.hf_text_config.encoder["n_heads"]
         dec_num_kv_heads = self.hf_text_config.transf_decoder["config_dict"][
             "num_attention_heads"

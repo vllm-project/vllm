@@ -671,6 +671,10 @@ _MULTIMODAL_MODELS = {
         "cohere_asr",
         "CohereAsrForConditionalGeneration",
     ),
+    "CohereAsrV2ForConditionalGeneration": (
+        "cohere_asr",
+        "CohereAsrForConditionalGeneration",
+    ),
     "HybridAsrForConditionalGeneration": (
         "cohere_asr",
         "HybridAsrForConditionalGeneration",

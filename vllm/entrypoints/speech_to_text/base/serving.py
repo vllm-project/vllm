@@ -41,6 +41,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
 
 from ..transcription.protocol import (
+    TranscriptionRequest,
     TranscriptionResponse,
     TranscriptionResponseDiarized,
     TranscriptionResponseStreamChoice,
@@ -282,6 +283,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             if request.to_language
             else None
         )
+        if isinstance(request, TranscriptionRequest):
+            request.transcript_mode = self.model_cls.validate_transcript_mode(
+                request.transcript_mode, self.model_config
+            )
 
         # Run cpu intensive preprocess step in a separate thread pool executor.
         chunks, duration = await self._decode_and_chunk_speech_async(audio_data)
