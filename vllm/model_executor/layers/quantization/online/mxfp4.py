@@ -29,6 +29,9 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     mxfp4_round_up_hidden_size_and_intermediate_size,
     select_mxfp4_moe_backend,
 )
+from vllm.model_executor.layers.quantization.input_hadamard import (
+    InputHadamardFusable,
+)
 from vllm.model_executor.layers.quantization.online.fp8 import (
     OnlineLinearBase,
 )
@@ -76,7 +79,7 @@ def _quantize_mxfp4_moe_weight(
     return w_quant, w_scales
 
 
-class Mxfp4OnlineLinearMethod(OnlineLinearBase):
+class Mxfp4OnlineLinearMethod(OnlineLinearBase, InputHadamardFusable):
     """Online MXFP4 linear method.
     Loads bf16/fp16 checkpoints and quantizes weights to MXFP4 (microscaling
     FP4 with block-32 scales) during weight loading.
@@ -145,6 +148,9 @@ class Mxfp4OnlineLinearMethod(OnlineLinearBase):
     ) -> torch.Tensor:
         return self.kernel.apply_weights(layer, x, bias)
 
+    def fuse_input_hadamard(self, layer: Module, size: int) -> bool:
+        return self.kernel.fuse_input_hadamard(size)
+
 
 class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
     """MoE method for online MXFP4 (block) quantization."""
@@ -173,8 +179,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
         )
-        # The oracle may fall back to a backend computing another activation
-        # format (EMULATION computes MXFP4): reject an override it cannot honour.
+        # Validate against the oracle's selection tier; EMULATION computes MXFP4.
         backend_key = (
             kMxfp4Dynamic
             if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
@@ -256,6 +261,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_weight_scale=w2_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
+                activation=self.moe.activation,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
             )
         )
@@ -320,6 +326,8 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),
             layer=layer,
+            moe_config=self.moe,
+            activation_key=self.activation_quant_key,
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:

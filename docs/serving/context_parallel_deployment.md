@@ -16,6 +16,24 @@ Depending on the use case, there are two possible strategies:
 
 Both approaches are under active development.
 
+### DeepSeek-V4.1-Flash on ROCm
+
+ROCm supports eager prefill context parallelism for the text-only
+DeepSeek-V4.1-Flash model:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --language-model-only \
+  --tensor-parallel-size 2 \
+  --prefill-context-parallel-size 2 \
+  --no-enable-prefix-caching \
+  --enforce-eager
+```
+
+This configuration requires PP=DP=DCP=1 and does not support microbatching,
+speculative decoding, KV transfer, prefix caching, MegaMoE, or the ROCm
+monokernel. TP and PCP multiply, so TP=2 with PCP=2 requires four GPUs.
+
 ## Decode Context Parallel
 
 Due to the auto-regressive nature of decoding, every decoding step needs to compute a small amount of query tokens w.r.t. a large number of key/value tokens stored in the paged KV cache. The core of decode context parallel is how to shard the KV cache across GPUs.
@@ -37,6 +55,13 @@ For a model with `H` kv-heads, a request with `T` tokens in the context needs to
 
 Theoretically, it is possible to extend the dcp size beyond `tp_size / H` to further shard the KV cache and accelerate the decoding phase. However, since the number of query tokens is limited in decoding, it's unclear what should we do for the remaining `dcp_size - tp_size / H` GPUs for non-attention layers. For the sake of simplicity, dcp size is upper bounded by `tp_size / H`. If you want to further accelerate the decoding phase, you can consider increasing the `tp_size` first, and then increasing the dcp size.
 
+For an out-of-tree GQA model, set `supports_multi_kv_head_dcp = True` on the
+model class if its attention kernels and KV cache layout support DCP across
+multiple KV heads on every participating layer. Without PCP, the wider DCP
+size must divide TP and be a multiple of the number of TP replicas per KV
+head. For example, TP=16 and eight KV heads give two replicas per head. A
+model with this capability can also use DCP=4 or DCP=8.
+
 Note that kv cache can grow during decoding, and the sharding strategy needs to be carefully implemented. We use an interleaving strategy to shard the KV cache along the `T` dimension, so that kv cache for future tokens can be naturally sharded along the `T` dimension. This is proposed by [Chao Hong from Moonshot](https://github.com/youzhedian), and also explained in details in [this paper](http://arxiv.org/abs/2507.07120).
 
 Case study:
@@ -50,6 +75,11 @@ For Qwen3-235B-A22B, we have 4 kv-heads. When we deploy it with `-tp 8`, the KV 
 In short, for decode context parallel, try to increase `-tp` size until you get satisfactory performance, and then add `-dcp` to reduce the KV cache duplication.
 
 Decode context parallel is supported in vLLM, for both MLA and GQA models. Some attention backends also support the combination of decode context parallel and MTP (multi-token prediction) to further accelerate the decoding phase.
+
+The `FLASH_ATTN_DIFFKV` backend supports DCP with unequal Q/K and V head
+dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
+`--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
+constraints described above.
 
 ## Technical Discussions
 

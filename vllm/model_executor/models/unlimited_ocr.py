@@ -64,6 +64,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.inputs import MultiModalHashes
 from vllm.model_executor.layers.dash_attention import DASHAttention
+from vllm.model_executor.layers.fused_moe import RoutedScaleMode
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -102,6 +103,7 @@ from .deepseek_ocr import (
     DeepseekOCRMultiModalProcessor,
     DeepseekOCRProcessingInfo,
 )
+from .interfaces import SupportsMRoPE
 from .utils import (
     get_fused_shared_expert_layers,
     make_empty_intermediate_tensors_factory,
@@ -197,7 +199,7 @@ class UnlimitedOCRProcessingInfo(DeepseekOCRProcessingInfo):
 class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
     """Multimodal processor for Unlimited-OCR.
 
-    Disables crop mode for multi-image requests (to stay consistent with
+    For v1, disables crop mode for multi-image requests (to stay consistent with
     `UnlimitedOCRProcessor.tokenize_with_images`), and -- since that makes the
     per-image output depend on the request's image count -- bypasses the
     per-item processing cache for multi-image requests, exactly like
@@ -214,9 +216,6 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
     ) -> Sequence[PromptUpdate]:
         hf_processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
 
-        mm_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_processor_mm_kwargs)
-        crop_mode = mm_kwargs.get("crop_mode", CROP_MODE)
-
         image_token_id = hf_processor.image_token_id
         assert isinstance(image_token_id, int)
 
@@ -228,23 +227,9 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
             if isinstance(images, ImageEmbeddingItems):
                 num_image_tokens = images.get_feature_size(item_idx)
             else:
-                assert isinstance(images, ImageProcessorItems)
-                size = images.get_image_size(item_idx)
-
-                # Only v1 disables cropping for multi-image input. Match the
-                # selected HF processor when expanding image placeholders.
-                effective_cropping = bool(crop_mode) and (
-                    len(images) == 1
-                    or getattr(
-                        self.info.get_hf_config().text_config, "unlimited_ocr2", False
-                    )
-                )
-
-                num_image_tokens = self.info.get_num_image_tokens(
-                    image_width=size.width,
-                    image_height=size.height,
-                    cropping=effective_cropping,
-                )
+                token_count = out_mm_kwargs["image"][item_idx]["num_image_tokens"].data
+                assert isinstance(token_count, torch.Tensor)
+                num_image_tokens = int(token_count.item())
             return [image_token_id] * num_image_tokens
 
         return [
@@ -282,11 +267,13 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
         inputs: ProcessorInputs,
         timing_ctx: TimingContext,
     ) -> MultiModalProcessingResult:
-        # The processor logic differs for single-image (crop) vs multi-image
+        # For v1, the processor logic differs for single-image (crop) vs multi-image
         # (no crop) requests. The processing cache assumes per-item output is
         # invariant of how many images are passed per prompt, so we only cache
         # the single-image case and recompute multi-image requests fresh.
-        if inputs.mm_data_items.get_count("image", strict=False) > 1:
+        if inputs.mm_data_items.get_count("image", strict=False) > 1 and not getattr(
+            self.info.get_hf_config().text_config, "unlimited_ocr2", False
+        ):
             return self._apply_hf_processor(inputs, timing_ctx)
 
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
@@ -325,7 +312,9 @@ class UnlimitedOCR2DecoderLayer(DeepseekV2DecoderLayer):
                 parallel_config=parallel_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
-                apply_routed_scale_to_output=not rocm_aiter_ops.is_fused_moe_enabled(),
+                routed_scale_mode=RoutedScaleMode.ROUTER
+                if rocm_aiter_ops.is_fused_moe_enabled()
+                else RoutedScaleMode.OUTPUT,
             )
         else:
             self.mlp = DeepseekV2MLP(
@@ -370,8 +359,13 @@ class UnlimitedOCR2Model(DeepseekV2Model):
             enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
         self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states", "residual"],
+            self.hidden_size,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
         self.aux_hidden_state_layers = tuple[int, ...]()
         self.use_mha = True
@@ -405,9 +399,8 @@ class UnlimitedOCR2TextForCausalLM(DeepseekV2ForCausalLM):
     info=UnlimitedOCRProcessingInfo,
     dummy_inputs=DeepseekOCRDummyInputsBuilder,
 )
-class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM):
+class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM, SupportsMRoPE):
     requires_raw_input_tokens = True
-    supports_mrope = True
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
         from vllm.model_executor.layers.dash_attention import prompt_page_positions

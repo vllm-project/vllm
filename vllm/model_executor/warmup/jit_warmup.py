@@ -11,12 +11,12 @@ import itertools
 import operator
 import textwrap
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from functools import wraps
-from typing import Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 __all__ = [
     "JitWarmupRegistry",
@@ -53,7 +53,7 @@ def kernel_launcher(call_fn: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WarmupIntRange:
     """Expand integers with range semantics or a custom monotonic progression."""
 
@@ -73,11 +73,6 @@ class WarmupChoices:
         object.__setattr__(self, "values", values)
 
 
-def _when(condition: bool) -> None:
-    """Filter symbolic cases in an AST-traced warmup-cases method."""
-    raise RuntimeError("_when() is only valid in an AST-traced warmup method")
-
-
 WarmupValues = Any
 CompileKeyDispatchFn = Callable[..., CompileKeyT]
 WarmupPredicateFn = Callable[..., bool]
@@ -95,7 +90,7 @@ def _eval_local_exprs(
     return evaluated_values
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _WarmupInputRows:
     """Warmup dispatch inputs expanded in lockstep."""
 
@@ -174,7 +169,7 @@ def _merge_warmup_kwargs(parts: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return merged
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _CompileKeyDispatchTrace:
     local_exprs: _LocalExprs
     field_exprs: tuple[tuple[str, ast.AST], ...]
@@ -213,7 +208,7 @@ class _CompileKeyDispatchTrace:
         return compile_key_type(**fields)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _WarmupPredicateTrace:
     local_exprs: _LocalExprs
     return_expr: ast.AST
@@ -651,7 +646,11 @@ def _trace_warmup_predicate(
 class VllmJitKernel(Generic[CompileKeyT], ABC):
     """Kernel wrapper that owns dispatch, warmup keys, and compilation."""
 
-    CompileKey: type[CompileKeyT]
+    if TYPE_CHECKING:
+
+        @property
+        def CompileKey(self) -> type[CompileKeyT]: ...
+
     bind_launch_inputs = True
 
     def __init__(self) -> None:
@@ -797,7 +796,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
 
         domains: list[tuple[str, tuple[Any, ...]]] = []
         local_exprs: list[tuple[str, ast.AST]] = []
-        predicates: list[ast.AST] = []
         return_expr: ast.AST | None = None
         for statement in function_def.body:
             if (
@@ -820,17 +818,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
                 else:
                     local_exprs.append((name, value_expr))
                 continue
-            if (
-                isinstance(statement, ast.Expr)
-                and isinstance(statement.value, ast.Call)
-                and (get_ast_full_name(statement.value.func) or "").endswith("_when")
-            ):
-                if len(statement.value.args) != 1 or statement.value.keywords:
-                    raise _dispatch_expr_error(
-                        statement, "_when requires exactly one positional expression"
-                    )
-                predicates.append(statement.value.args[0])
-                continue
             if isinstance(statement, ast.Return):
                 if return_expr is not None or statement.value is None:
                     raise _dispatch_expr_error(
@@ -840,7 +827,7 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
                 continue
             raise _dispatch_expr_error(
                 statement,
-                "AST-traced warmup cases support assignments, _when, and return",
+                "AST-traced warmup cases support assignments and return",
             )
 
         if return_expr is None or not isinstance(return_expr, ast.Call):
@@ -877,8 +864,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
 
         for _, expr in dynamic_local_exprs:
             _validate_dispatch_expr(expr)
-        for predicate in predicates:
-            _validate_dispatch_expr(predicate)
         _validate_dispatch_expr(return_expr)
 
         case_body: list[ast.stmt] = [
@@ -888,22 +873,6 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
             )
             for name, expr in dynamic_local_exprs
         ]
-        if predicates:
-            predicate = (
-                predicates[0]
-                if len(predicates) == 1
-                else ast.BoolOp(
-                    op=ast.And(),
-                    values=[cast(ast.expr, value) for value in predicates],
-                )
-            )
-            case_body.append(
-                ast.If(
-                    test=ast.UnaryOp(op=ast.Not(), operand=cast(ast.expr, predicate)),
-                    body=[ast.Return(value=ast.Constant(value=None))],
-                    orelse=[],
-                )
-            )
         case_body.append(ast.Return(value=cast(ast.expr, return_expr)))
         # FunctionDef fields vary across the supported Python versions, so no
         # single constructor overload matches every mypy target.
@@ -949,7 +918,7 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
                 raise TypeError("Warmup domains must be direct expressions")
             yield case
 
-    def dispatch(self, **kwargs: Any) -> CompileKeyT:
+    def dispatch(self, *args: Any, **kwargs: Any) -> CompileKeyT:
         """Build one compile key from one concrete dispatch point."""
         raise NotImplementedError
 
@@ -1034,7 +1003,7 @@ class JitWarmupRegistry:
         return wrapped
 
     @contextmanager
-    def activate(self) -> Iterator[None]:
+    def activate(self) -> Generator[None]:
         """Collect registrations made in this context."""
         token = self._active.set(self)
         try:
