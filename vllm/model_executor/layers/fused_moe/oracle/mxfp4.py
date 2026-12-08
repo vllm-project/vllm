@@ -425,13 +425,13 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "humming": [Mxfp4MoeBackend.HUMMING],
         "marlin": [Mxfp4MoeBackend.MARLIN],
         "aiter": [
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_FP8,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,  # gpt-oss's default policy.
         ],
         "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
         "aiter_mxfp4_a_mixed": [Mxfp4MoeBackend.AITER_MXFP4_A_MIXED],
@@ -594,8 +594,8 @@ def _aiter_deferred_activation_key(
     """Resolve the MXFP8 activation quantization MoRI EPv1 runs before dispatch.
 
     Only the interleaved (non-SiTU, non-a4w4) path can defer to MoRI, on the fixed
-    MXFP8 backend. `AITER_MXFP4_BF16` runs BF16 and `AITER_MXFP4_A_MIXED` keeps
-    AITER's token-count policy, so neither can defer; raise for any other explicit
+    MXFP8 backend. `AITER_MXFP4_BF16` pins BF16 and `AITER_MXFP4_A_MIXED` keeps
+    AITER's token-count policy, so neither can defer; raise for an explicit
     request those backends cannot run.
     """
     user_requested = _user_moe_activation_override_is_set()
@@ -612,7 +612,7 @@ def _aiter_deferred_activation_key(
         computed_key = kMxfp4Dynamic
     elif (
         activation_key == kMxfp8Dynamic
-        and (backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8 or user_requested)
+        and backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
         and config.use_mori_epv1_kernels
     ):
         return kMxfp8Dynamic
@@ -620,16 +620,16 @@ def _aiter_deferred_activation_key(
         computed_key = kMxfp8Dynamic
     elif backend == Mxfp4MoeBackend.AITER_MXFP4_BF16:
         computed_key = None
-    elif backend == Mxfp4MoeBackend.AITER_MXFP4_A_MIXED:
-        # AITER chooses BF16 or MXFP8 from the token count; nothing to defer.
-        return None
+    elif user_requested:
+        # `AITER_MXFP4_A_MIXED` runs BF16 below 256 tokens and MXFP8 above, so an
+        # explicit request is not honoured at every M: refuse it rather than
+        # silently picking one.
+        requested = "null (BF16)" if activation_key is None else activation_key
+        raise ValueError(
+            f"quantization_config.moe.activation={requested} cannot run on "
+            f"{backend.value} experts, which choose BF16 or MXFP8 by token count."
+        )
     else:
-        if user_requested:
-            requested = "null (BF16)" if activation_key is None else activation_key
-            raise ValueError(
-                f"quantization_config.moe.activation={requested} cannot run on "
-                f"{backend.value} experts, which choose BF16 or MXFP8 by token count."
-            )
         return None
     if activation_key != computed_key and user_requested:
         requested = "null (BF16)" if activation_key is None else activation_key
@@ -746,6 +746,12 @@ def _filter_by_activation(
     (`activation: null`); without a request the model's default AITER policy
     comes first (`A-MIXED` for gpt-oss, MXFP8 otherwise)."""
     bf16 = [b for b in backends if _backend_activation_key(b) is None]
+
+    # AITER_MXFP4_A_MIXED uses AITER policy for activation quantization,
+    # so it is not a BF16 variant. Only an explicit `aiter_mxfp4_a_mixed`
+    # (or the model defaults below) select it.
+    bf16 = [b for b in bf16 if b != Mxfp4MoeBackend.AITER_MXFP4_A_MIXED]
+
     if requested_activation_key is not None:
         matching = [
             b
@@ -760,8 +766,6 @@ def _filter_by_activation(
                 if _applies_requested_activation(b, requested_activation_key)
             ]
         return matching + [b for b in bf16 if b not in matching]
-    # A-MIXED keeps AITER's token-count policy, it is not a BF16 backend.
-    bf16 = [b for b in bf16 if b != Mxfp4MoeBackend.AITER_MXFP4_A_MIXED]
     if explicit_null:
         return bf16
     # No request: the model's default AITER policy first, then the BF16 variants.
@@ -1503,7 +1507,13 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
 
-    elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16:
+    elif mxfp4_backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+    ):
+        # All three build `AiterMxfp4Experts` on the same interleaved a16w4
+        # layout; only the activation dtype they run differs (`quant_dtype_a`).
         from vllm._aiter_ops import rocm_aiter_ops
 
         if w13_bias is not None:
@@ -2544,12 +2554,14 @@ def make_mxfp4_moe_kernel(
         },
         experts_log="Using %s",
     )
-    experts = getattr(kernel, "fused_experts", None)
-    if hasattr(experts, "q_dtype_a"):
+    if current_platform.is_rocm():
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+            AiterMxfp4Experts,
             aiter_mxfp4_q_dtype_a,
         )
 
-        # The selected backend decides the activation dtype AITER is passed.
-        experts.q_dtype_a = aiter_mxfp4_q_dtype_a(moe_config, mxfp4_backend)
+        experts = getattr(kernel, "fused_experts", None)
+        if isinstance(experts, AiterMxfp4Experts):
+            # The selected backend decides the activation dtype AITER is passed.
+            experts.q_dtype_a = aiter_mxfp4_q_dtype_a(moe_config, mxfp4_backend)
     return kernel

@@ -862,21 +862,45 @@ def test_aiter_moe_dispatch_policy_forwarded_to_fused_moe(
 
 
 @pytest.mark.parametrize(
-    ("activation", "biased", "expected_pad", "use_mxfp8"),
+    (
+        "activation",
+        "biased",
+        "expected_pad",
+        "pinned_dtype",
+        "deferred",
+        "expected",
+    ),
     [
         # Bias-less (DeepSeek-V4.1): AITER leaves the padded columns unwritten.
-        ("SILU", False, 0, False),
-        ("SILU", False, 0, True),
+        # Nothing pinned: AITER picks BF16 or MXFP8 from the token count.
+        ("SILU", False, 0, None, False, None),
+        # Pinned MXFP8 (`AITER_MXFP4_MXFP8`) reaches AITER as MXFP8.
+        ("SILU", False, 0, "mxfp8", False, "mxfp8"),
+        # Pinned BF16 (`AITER_MXFP4_BF16`, e.g. `activation: null`) must reach
+        # AITER as BF16 at every M, not AITER's token-count default.
+        ("SILU", False, 0, "bf16", False, "bf16"),
+        # MoRI EPv1 already quantized the activations before dispatch, which wins
+        # over the BF16 pinned on the experts it feeds.
+        ("SILU", False, 0, "bf16", True, "mxfp8"),
         # Biased (gpt-oss): the pad stays declared, undoubled at TP1.
-        ("SWIGLUOAI", True, 64, False),
-        # SITU zeroes its own scratch on a non-zero pad.
-        ("SITU", False, 64, False),
+        ("SWIGLUOAI", True, 64, None, False, None),
+        # SITU zeroes its own scratch on a non-zero pad and picks its own dtype
+        # (`VLLM_ROCM_USE_AITER_MOE_SITUV2`), pinned or deferred alike.
+        ("SITU", False, 64, "bf16", False, None),
+        ("SITU", False, 64, "bf16", True, None),
     ],
 )
 def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
-    activation: str, biased: bool, expected_pad: int, use_mxfp8: bool
+    activation: str,
+    biased: bool,
+    expected_pad: int,
+    pinned_dtype: str | None,
+    deferred: bool,
+    expected: str | None,
 ):
     """Check the intermediate pad and activation dtype passed to AITER."""
+    from dataclasses import replace
+
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -889,6 +913,7 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 
     _assert_aiter_supported()
+    dtype_names = {None: None, "bf16": torch.bfloat16, "mxfp8": kMxfp8Dynamic.dtype}
     num_experts, hidden_dim, padded, unpadded = 4, 256, 640, 576
     moe_config = make_dummy_moe_config(
         num_experts=num_experts,
@@ -899,16 +924,19 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     )
     moe_config.intermediate_size_per_partition_unpadded = unpadded
     bias1 = torch.zeros(num_experts, 2 * padded, device="cuda") if biased else None
-    quant_config = mxfp4_w4a16_moe_quant_config(
-        w1_scale=torch.empty(0, device="cuda"),
-        w2_scale=torch.empty(0, device="cuda"),
-        w1_bias=bias1,
+    quant_config = replace(
+        mxfp4_w4a16_moe_quant_config(
+            w1_scale=torch.empty(0, device="cuda"),
+            w2_scale=torch.empty(0, device="cuda"),
+            w1_bias=bias1,
+        ),
+        deferred_activation_key=kMxfp8Dynamic if deferred else None,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
     experts = AiterMxfp4Experts(moe_config, quant_config)
     # The kernel factory stamps this from the selected backend; this test builds
     # the experts directly, so pin it here.
-    experts.q_dtype_a = kMxfp8Dynamic.dtype if use_mxfp8 else None
+    experts.q_dtype_a = dtype_names[pinned_dtype]
     workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(
@@ -933,8 +961,7 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         )
 
     assert fused_moe_mock.call_args.kwargs["intermediate_pad"] == expected_pad
-    expected_dtype = kMxfp8Dynamic.dtype if use_mxfp8 else None
-    assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == expected_dtype
+    assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == dtype_names[expected]
 
 
 @pytest.mark.skipif(
