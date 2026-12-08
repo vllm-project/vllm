@@ -9,18 +9,23 @@ spatial merger, in front of the Nemotron Shortcut language model.
 
 import bisect
 import math
-from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property, partial
+import os
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
+from functools import cache, cached_property, partial
 from typing import Any, cast
 
 import cv2
 import numpy as np
+import PIL.Image
 import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import BatchFeature, PreTrainedConfig, ProcessorMixin
 from transformers.models.pixtral.configuration_pixtral import PixtralVisionConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
@@ -99,24 +104,98 @@ _TRAINING_VIDEO_MIN_FRAMES = 8
 _TRAINING_VIDEO_FPS = 2
 
 
-def resize_video_frame(
-    frame: object, width: int, height: int, image_processor: Any
+_FAST_IMAGE_PROCESSORS = ("Nemotron4ImageProcessor", "Nemotron4ImageProcessorPil")
+
+
+@cache
+def _transform_pool() -> ThreadPoolExecutor:
+    # Separate from the media loading pool, so that the frames of a long video
+    # do not queue ahead of the media of other requests.
+    return ThreadPoolExecutor(
+        envs.VLLM_MEDIA_LOADING_THREAD_COUNT, thread_name_prefix="nemotron-transform"
+    )
+
+
+# A forked child inherits the cached pool but none of its threads.
+os.register_at_fork(after_in_child=_transform_pool.cache_clear)
+
+
+# Inputs above this size run one at a time: their float32 scratch is 4x larger.
+_PARALLEL_MAX_BYTES = 8 << 20
+
+
+def _parallel_map(fn: Callable[[Any], torch.Tensor], items: Sequence) -> list:
+    """`fn` over `items` on the transform pool; on an error, stops the other
+    items before raising it."""
+    sizes = [
+        item.width * item.height * 3
+        if isinstance(item, PIL.Image.Image)
+        else item.nbytes
+        for item in items
+    ]
+    if max(sizes, default=0) > _PARALLEL_MAX_BYTES:
+        return [fn(item) for item in items]
+    futures = [_transform_pool().submit(fn, item) for item in items]
+    try:
+        return [future.result() for future in futures]
+    except Exception:
+        for future in futures:
+            future.cancel()
+        wait(futures)
+        # The traceback refers to this frame: release the results it holds.
+        futures.clear()
+        del future
+        raise
+
+
+def _output_size_fn(image_processor: Any) -> Callable[..., tuple[int, int]] | None:
+    """The checkpoint processor's own `get_resize_output_image_size`."""
+    module = sys.modules.get(type(image_processor).__module__)
+    return getattr(module, "get_resize_output_image_size", None)
+
+
+def resize_and_normalize(
+    array: np.ndarray, width: int, height: int, image_processor: Any, dtype: torch.dtype
 ) -> torch.Tensor:
-    """Apply the training video transform at the planned frame size."""
-    if isinstance(frame, torch.Tensor):
-        frame = frame.detach().cpu().numpy()
-    array = np.asarray(frame)
+    """Apply the training image transform at the planned size: rescale,
+    `cv2.INTER_AREA` resize and normalize, in float32."""
     if array.ndim != 3 or array.shape[-1] != 3:
         raise ValueError(
-            "Nemotron Shortcut video frames must be RGB (height, width, 3)"
+            "Nemotron Shortcut images and video frames must be RGB (height, width, 3)"
         )
-    array = array.astype(np.float32) / np.float32(1.0 / image_processor.rescale_factor)
+    array = array.astype(np.float32)
+    array /= np.float32(1.0 / image_processor.rescale_factor)
     if array.shape[:2] != (height, width):
         array = cv2.resize(array, (width, height), interpolation=cv2.INTER_AREA)
-    pixels = torch.from_numpy(np.ascontiguousarray(array)).permute(2, 0, 1)
-    mean = torch.tensor(image_processor.image_mean, dtype=torch.float32)[:, None, None]
-    std = torch.tensor(image_processor.image_std, dtype=torch.float32)[:, None, None]
-    return (pixels - mean) / std
+    array -= np.asarray(image_processor.image_mean, dtype=np.float32)
+    array /= np.asarray(image_processor.image_std, dtype=np.float32)
+    pixels = torch.empty((3, height, width), dtype=dtype)
+    return pixels.copy_(torch.from_numpy(array).permute(2, 0, 1))
+
+
+def use_fast_image_transform(image_processor: Any, images: Sequence) -> bool:
+    """Whether `resize_and_normalize` reproduces the checkpoint image processor
+    for `images`: PIL images or HWC uint8 RGB arrays, all transforms on."""
+    return (
+        type(image_processor).__name__ in _FAST_IMAGE_PROCESSORS
+        and _output_size_fn(image_processor) is not None
+        and image_processor.do_convert_rgb
+        and image_processor.do_rescale
+        and image_processor.do_resize
+        and image_processor.do_normalize
+        and all(
+            isinstance(image, PIL.Image.Image)
+            or (
+                isinstance(image, np.ndarray)
+                and image.dtype == np.uint8
+                and image.ndim == 3
+                and image.shape[-1] == 3
+                # The image processor reads these as channels-first.
+                and image.shape[0] not in (1, 3)
+            )
+            for image in images
+        )
+    )
 
 
 def get_video_temporal_patch_size(config: object) -> int:
@@ -734,6 +813,44 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
             token_ids, mm_prompt_updates, encode_segments_separately=True
         )
 
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        # Processor kwargs (size overrides, ...) keep the HF path.
+        if set(hf_data) != {"images"} or self.info.ctx.get_merged_mm_kwargs(hf_kwargs):
+            return super()._call_hf_processor(hf_data, hf_kwargs)
+        processor = self.info.get_hf_processor()
+        image_processor = processor.image_processor
+        images = cast(list, hf_data["images"])
+        if not use_fast_image_transform(image_processor, images):
+            return super()._call_hf_processor(hf_data, hf_kwargs)
+        longest_edge = image_processor.size["longest_edge"]
+        multiple = processor.patch_size * processor.spatial_merge_size
+        output_size = cast(Callable, _output_size_fn(image_processor))
+        dtype = self.info.ctx.model_config.dtype
+
+        def transform(image: PIL.Image.Image | np.ndarray) -> torch.Tensor:
+            if isinstance(image, PIL.Image.Image):
+                image = np.asarray(image_processor.convert_to_rgb(image))
+            height, width = output_size(*image.shape[:2], longest_edge, multiple)
+            return resize_and_normalize(image, width, height, image_processor, dtype)
+
+        try:
+            pixel_values = _parallel_map(transform, images)
+        except Exception:
+            pixel_values = None
+        if pixel_values is None:
+            # For example a side resized to 0: the HF path raises its own error.
+            return super()._call_hf_processor(hf_data, hf_kwargs)
+        return BatchFeature(
+            {
+                "pixel_values": pixel_values,
+                "image_sizes": [tuple(p.shape[-2:]) for p in pixel_values],
+            }
+        )
+
     def _get_cache_missing_items(self, cache, mm_data_items, mm_hashes):
         """Keep the loader metadata of the videos that miss the processor cache.
 
@@ -838,8 +955,8 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
                     "video max_frames."
                 )
             video_timestamps.append(torch.tensor(timestamps, dtype=torch.float64))
-            frame_pixels = []
-            for frame in selected_frames:
+
+            def transform(frame: object) -> torch.Tensor:
                 if isinstance(frame, torch.Tensor):
                     frame = frame.detach().cpu().numpy()
                 array = np.asarray(frame)
@@ -853,12 +970,15 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
                 size = cast(
                     NemotronShortcutProcessingInfo, self.info
                 ).get_video_frame_size(width, height)
-                frame_pixels.append(
-                    resize_video_frame(
-                        array, size.width, size.height, image_processor
-                    ).to(dtype=self.info.ctx.model_config.dtype)
+                return resize_and_normalize(
+                    array,
+                    size.width,
+                    size.height,
+                    image_processor,
+                    self.info.ctx.model_config.dtype,
                 )
-            pixel_values_videos.append(frame_pixels)
+
+            pixel_values_videos.append(_parallel_map(transform, selected_frames))
         output["pixel_values_videos"] = pixel_values_videos
         output["video_timestamps"] = video_timestamps
         return output
