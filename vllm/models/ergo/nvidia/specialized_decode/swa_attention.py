@@ -512,12 +512,6 @@ def compile_swa(
     )
 
 
-def prepare(
-    window: int, page_slots: int, query_rows: int, head_dim: int = 128, heads: int = 8
-) -> None:
-    compile_swa(window, page_slots, query_rows, head_dim, heads)
-
-
 def ergo_swa(
     q_pad: torch.Tensor,
     kv_cache: torch.Tensor,

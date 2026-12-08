@@ -275,7 +275,7 @@ class SpecializedDecode:
             heads = layer.attention.q_size // head_dim
             reason = swa.unsupported(kv_cache, window, self.q)
             if reason is None:
-                swa.prepare(window, kv_cache.shape[2], self.q, head_dim, heads)
+                swa.compile_swa(window, kv_cache.shape[2], self.q, head_dim, heads)
             self.attn_fallback[attn.layer_name] = reason
 
     def plan(self, positions: torch.Tensor) -> bool:

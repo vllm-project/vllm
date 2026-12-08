@@ -199,7 +199,7 @@ def _run_swa(q, kv, bt, seq_len, m):
     q_pad[:m] = q
     out_pad = torch.full_like(q_pad, float("nan"))
     sl = torch.tensor([seq_len], dtype=torch.int32, device=q.device)
-    swa.prepare(512, kv.shape[2], m)
+    swa.compile_swa(512, kv.shape[2], m)
 
     def run():
         return swa.ergo_swa(q_pad, kv, bt, sl, out_pad, 128.0**-0.5, 512, m)
