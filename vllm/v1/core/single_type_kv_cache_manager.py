@@ -2988,7 +2988,7 @@ class HiSparseSourceManager(FullAttentionManager):
             num_tokens_main_model,
         )
         required = self.block_pool.get_num_slabs_to_allocate(
-            [num_blocks], new_computed_blocks
+            num_blocks, new_computed_blocks
         )
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.

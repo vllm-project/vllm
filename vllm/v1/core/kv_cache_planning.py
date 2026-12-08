@@ -20,7 +20,6 @@ from vllm.v1.core.kv_cache_config_builder import (
 )
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
-    is_mamba_group,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -463,7 +462,7 @@ def get_kv_cache_config_from_groups(
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
-        slab_sharing=vllm_config.cache_config.slab_sharing,
+        slab_sharing_preference=vllm_config.cache_config.slab_sharing_preference,
     )
 
 
@@ -1119,15 +1118,7 @@ def resolve_mamba_block_size(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
 ) -> int | None:
-    """Mamba block size for every worker's prefix-caching Mamba specs, or None if
-    the workers already agree.
-
-    Without `prefix_match_unit`, a hybrid model's Mamba block holds the tokens
-    of a slab of each other group's blocks. Otherwise, as each worker sizes its
-    Mamba blocks from the attention layers it holds, which a pipeline stage may
-    lack, the result is the largest size that every attention block size of the
-    model is a multiple of.
-    """
+    """Reconcile Mamba checkpoint intervals when pipeline stages disagree."""
     cache_config = vllm_config.cache_config
     if not cache_config.enable_prefix_caching:
         return None
@@ -1135,18 +1126,10 @@ def resolve_mamba_block_size(
     mamba_sizes = {
         lc.spec.block_size for lc in configs if isinstance(lc.spec, MambaSpec)
     }
-    if vllm_config.model_config.is_hybrid and cache_config.prefix_match_unit is None:
-        # Mirrors main's default hit granularity for hybrids; TODO: revisit.
-        size = math.lcm(
-            *(
-                group.block_size * group.blocks_per_slab
-                for group in get_global_kv_cache_groups(vllm_config, layer_configs)
-                if group.prefix_cacheable and not is_mamba_group(group)
-            )
-        )
-        return None if mamba_sizes == {size} else size
     if len(mamba_sizes) <= 1:
         return None
+    if vllm_config.model_config.is_hybrid and cache_config.prefix_match_unit is None:
+        return math.lcm(*mamba_sizes)
     return math.gcd(
         *(
             lc.spec.block_size

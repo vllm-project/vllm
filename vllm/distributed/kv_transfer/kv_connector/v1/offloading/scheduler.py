@@ -5,7 +5,6 @@ from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -43,7 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, SlabPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -343,13 +342,13 @@ class OffloadingConnectorScheduler:
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
-        # Block IDs are pool-local: a block is keyed by its pool, the first
-        # group bound to it (until bound, one pool for the host groups and one
-        # for the device groups). Only the pools of offloaded groups are fenced.
+        # Groups with the same backing and block width fence the same block IDs.
         self._host_pool_keys = [
             int(group.host_resident) for group in kv_cache_config.kv_cache_groups
         ]
         self._set_pool_keys(self._host_pool_keys)
+        self._aliased_pools: dict[int, BlockPool] = {}
+        self._allocation_epochs: dict[int, int] = {}
         self.manager: OffloadingManager = spec.get_manager()
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
@@ -549,30 +548,39 @@ class OffloadingConnectorScheduler:
         }
 
     def bind_gpu_block_pools(self, gpu_block_pools: Sequence[BlockPool]) -> None:
-        # Host groups take blocks from their own pool, whichever they bind.
-        first_group: dict[tuple[BlockPool, int], int] = {}
+        first_group: dict[tuple[SlabPool, int, int], int] = {}
         pool_keys = [
-            first_group.setdefault(entry, i)
-            for i, entry in enumerate(zip(gpu_block_pools, self._host_pool_keys))
+            first_group.setdefault((pool.slab_pool, pool.blocks_per_slab, host), i)
+            for i, (pool, host) in enumerate(zip(gpu_block_pools, self._host_pool_keys))
         ]
         self._set_pool_keys(pool_keys)
-        # A pool reuses its blocks under the ids the write candidates name;
-        # only another device pool reuses their memory under other ids.
+        # Only a different block width can give the same device bytes another ID.
         device_pool_keys = {
             key for key, host in zip(pool_keys, self._host_pool_keys) if not host
         }
-        if len(device_pool_keys) > 1:
-            for key in device_pool_keys & self._offload_pool_keys:
-                pool = gpu_block_pools[key]
-                pool.slab_pool.on_slab_reuse.append(
-                    partial(self._add_slab_write_candidates, key, pool.blocks_per_slab)
-                )
+        widths = Counter(gpu_block_pools[key].slab_pool for key in device_pool_keys)
+        self._aliased_pools = {
+            key: gpu_block_pools[key]
+            for key in device_pool_keys & self._offload_pool_keys
+            if widths[gpu_block_pools[key].slab_pool] > 1
+        }
+        self._record_allocation_epochs()
 
-    def _add_slab_write_candidates(
-        self, key: int, blocks_per_slab: int, slab: int
-    ) -> None:
-        start = slab * blocks_per_slab
-        self._add_write_candidates(key, range(start, start + blocks_per_slab))
+    def _record_allocation_epochs(self) -> None:
+        self._allocation_epochs = {
+            key: pool.slab_pool.allocation_epoch
+            for key, pool in self._aliased_pools.items()
+        }
+
+    def _may_be_written(self, source: PoolBlock) -> bool:
+        if source in self._current_batch_write_candidate_block_ids:
+            return True
+        key, block_id = source
+        pool = self._aliased_pools.get(key)
+        return pool is not None and (
+            pool.slab_pool.last_allocation[block_id // pool.blocks_per_slab]
+            > self._allocation_epochs[key]
+        )
 
     def _add_write_candidates(self, group_idx: int, block_ids: Iterable[int]) -> None:
         """Add blocks of a group that may be written in the current step."""
@@ -1538,9 +1546,8 @@ class OffloadingConnectorScheduler:
         # ones are fresh allocations from this step. Positions past the
         # request's offload token limit are never stored, unless a streaming
         # update raises the limit of a resumable request.
-        if (
-            self._sliding_window_groups
-            and self._current_batch_write_candidate_block_ids
+        if self._sliding_window_groups and (
+            self._current_batch_write_candidate_block_ids or self._aliased_pools
         ):
             blocks_per_chunk = self.config.blocks_per_chunk
             for req_id, req_status in self._req_status.items():
@@ -1568,10 +1575,7 @@ class OffloadingConnectorScheduler:
                         limit_chunks = limit // group_config.tokens_per_chunk
                         end = min(end, limit_chunks * blocks_per_chunk)
                     for j in range(start, end):
-                        if (
-                            pool_key,
-                            group_state.block_ids[j],
-                        ) in self._current_batch_write_candidate_block_ids:
+                        if self._may_be_written((pool_key, group_state.block_ids[j])):
                             group_state.block_ids[j] = 0
 
     def _track_store_job(
@@ -1625,7 +1629,7 @@ class OffloadingConnectorScheduler:
             # Register non-sliding-window blocks for flush detection.
             for bid in job_status.deferred_fence_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
-                if bid in self._current_batch_write_candidate_block_ids:
+                if self._may_be_written(bid):
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
 
@@ -1697,18 +1701,16 @@ class OffloadingConnectorScheduler:
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
         # Fence stores whose source blocks may be written in this step.
-        if (
-            self._block_id_to_pending_jobs
-            and not self._block_id_to_pending_jobs.keys().isdisjoint(
-                self._current_batch_write_candidate_block_ids
-            )
-        ):
-            self._current_batch_jobs_to_flush.update(
-                jid
-                for bid in self._current_batch_write_candidate_block_ids
-                if bid in self._block_id_to_pending_jobs
-                for jid in self._block_id_to_pending_jobs[bid]
-            )
+        if self._aliased_pools:
+            for bid, jobs in self._block_id_to_pending_jobs.items():
+                if self._may_be_written(bid):
+                    self._current_batch_jobs_to_flush.update(jobs)
+        elif self._block_id_to_pending_jobs:
+            for bid in self._current_batch_write_candidate_block_ids:
+                if bid in self._block_id_to_pending_jobs:
+                    self._current_batch_jobs_to_flush.update(
+                        self._block_id_to_pending_jobs[bid]
+                    )
 
         store_jobs: dict[int, TransferJob] = {}
         if self._offloading_enabled and self.access_mode.can_write:
@@ -1742,6 +1744,8 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()
         self._current_batch_write_candidate_block_ids = set()
+        if self._aliased_pools:
+            self._record_allocation_epochs()
 
         # Last manager call of schedule(), after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at

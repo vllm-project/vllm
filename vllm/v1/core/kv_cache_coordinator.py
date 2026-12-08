@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
+from vllm.distributed.kv_events import AllBlocksCleared
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -20,8 +21,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
-    prefix_lookup_groups,
 )
 from vllm.v1.request import Request
 
@@ -124,6 +125,7 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
+        groups = kv_cache_config.kv_cache_groups
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -131,7 +133,8 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-            slab_sharing=kv_cache_config.slab_sharing,
+            slab_sharing_preference=kv_cache_config.slab_sharing_preference,
+            blocks_per_slab=groups[0].blocks_per_slab if groups else 1,
         )
 
         self.single_type_managers = tuple(
@@ -139,8 +142,10 @@ class KVCacheCoordinator(ABC):
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool.slab_pool.get_block_pool(
-                    kv_cache_group.blocks_per_slab
+                block_pool=(
+                    self.block_pool
+                    if i == 0
+                    else self.block_pool.new_group_pool(kv_cache_group.blocks_per_slab)
                 ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
@@ -149,7 +154,7 @@ class KVCacheCoordinator(ABC):
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
                 retention_interval=self.retention_interval,
             )
-            for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+            for i, kv_cache_group in enumerate(groups)
         )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
@@ -197,9 +202,7 @@ class KVCacheCoordinator(ABC):
             The number of free slabs to take.
 
         """
-        # Group demand and prefix hits to touch, by block pool.
-        demand: dict[BlockPool, list[int]] = {}
-        hit_blocks: dict[BlockPool, list[KVCacheBlock]] = {}
+        num_slabs = 0
         for i, manager in enumerate(self.single_type_managers):
             pool = manager.block_pool
             hits: Sequence[KVCacheBlock] = ()
@@ -251,12 +254,8 @@ class KVCacheCoordinator(ABC):
                 hits = manager.blocks_to_touch(
                     new_computed_blocks[i], total_computed_tokens
                 )
-            demand.setdefault(pool, []).append(num_blocks)
-            hit_blocks.setdefault(pool, []).extend(hits)
-        return sum(
-            pool.get_num_slabs_to_allocate(pool_demand, hit_blocks[pool])
-            for pool, pool_demand in demand.items()
-        )
+            num_slabs += pool.get_num_slabs_to_allocate(num_blocks, hits)
+        return num_slabs
 
     def allocate_new_computed_blocks(
         self,
@@ -389,14 +388,18 @@ class KVCacheCoordinator(ABC):
                 )
 
     def reset_prefix_cache(self) -> bool:
-        """Reset each manager's pool once."""
-        pools = dict.fromkeys(
-            manager.block_pool for manager in self.single_type_managers
-        )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
+        """Reset the group caches and emit a single global reset event."""
+        if not all(
+            [
+                m.block_pool.reset_prefix_cache(emit_event=False)
+                for m in self.single_type_managers
+            ]
+        ):
             return False
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
+        if self.block_pool.enable_kv_cache_events:
+            self.block_pool.kv_event_queue.append(AllBlocksCleared())
         return True
 
     def free(self, request: Request) -> None:
@@ -694,7 +697,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # per-request scratch and never take part in hit lookup; their slot in
         # the per-group hit tuple stays empty.
         groups = self.kv_cache_config.kv_cache_groups
-        self.attention_groups = prefix_lookup_groups(groups)
+        self.attention_groups = [
+            PrefixLookupGroup(group.manager_config, group.block_size, [i])
+            for i, group in enumerate(groups)
+            if group.prefix_cacheable
+        ]
 
         assert self.attention_groups, (
             "HybridKVCacheCoordinator requires at least one cacheable group."

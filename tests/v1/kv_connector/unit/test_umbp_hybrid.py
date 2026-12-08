@@ -839,7 +839,7 @@ def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish(
 
     mamba_pool = BlockPool(16, True, 4)
     pools = (
-        mamba_pool.slab_pool.get_block_pool(attention_blocks_per_slab),
+        mamba_pool.new_group_pool(attention_blocks_per_slab),
         mamba_pool,
     )
     scheduler.bind_gpu_block_pools(pools)

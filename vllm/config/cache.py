@@ -176,7 +176,7 @@ def is_known_kv_cache_dtype(name: str) -> bool:
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
-SlabSharing = Literal["exclusive", "shared"]
+SlabSharingPreference = Literal["exclusive", "shared"]
 
 
 @config
@@ -309,10 +309,11 @@ class CacheConfig:
     """The data type to use for the Mamba cache (ssm state only, conv state will
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
     for the ssm state will be determined by mamba_cache_dtype."""
-    slab_sharing: SlabSharing = "exclusive"
-    """Prefer the next contiguous free block. On a miss, "exclusive" prefers a
-    new slab and "shared" prefers an open slab. Exclusive admission budgets
-    whole slabs per growing group; shared admission credits open capacity."""
+    slab_sharing_preference: SlabSharingPreference = "exclusive"
+    """Prefer the next contiguous uncached free block. On a miss, "shared"
+    takes an available uncached block and "exclusive" prefers a free slab.
+    When no uncached block is available, both use release order to choose
+    between evicting a block in a held slab and reclaiming a cached slab."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
@@ -434,7 +435,7 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
-            "slab_sharing",
+            "slab_sharing_preference",
             "user_specified_block_size",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",

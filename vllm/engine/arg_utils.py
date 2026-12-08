@@ -77,7 +77,7 @@ from vllm.config.cache import (
     KVOffloadingBackend,
     MambaDType,
     PrefixCachingHashAlgo,
-    SlabSharing,
+    SlabSharingPreference,
 )
 from vllm.config.device import Device
 from vllm.config.kernel import (
@@ -822,7 +822,7 @@ class EngineArgs:
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
-    slab_sharing: SlabSharing = CacheConfig.slab_sharing
+    slab_sharing_preference: SlabSharingPreference = CacheConfig.slab_sharing_preference
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1459,7 +1459,9 @@ class EngineArgs:
             "--enable-mamba-shared-prefix-checkpoint",
             **cache_kwargs["enable_mamba_shared_prefix_checkpoint"],
         )
-        cache_group.add_argument("--slab-sharing", **cache_kwargs["slab_sharing"])
+        cache_group.add_argument(
+            "--slab-sharing-preference", **cache_kwargs["slab_sharing_preference"]
+        )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
         )
@@ -2380,7 +2382,7 @@ class EngineArgs:
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
             ),
-            slab_sharing=self.slab_sharing,
+            slab_sharing_preference=self.slab_sharing_preference,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,

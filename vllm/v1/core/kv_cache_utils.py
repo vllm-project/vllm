@@ -303,6 +303,12 @@ class FreeKVCacheBlockQueue:
             self.fake_free_list_head.next_free_block = self.fake_free_list_tail
             self.fake_free_list_tail.prev_free_block = self.fake_free_list_head
 
+    def peekleft(self) -> KVCacheBlock | None:
+        """Return the next free block, or None if the queue is empty."""
+        return (
+            self.fake_free_list_head.next_free_block if self.num_free_blocks else None
+        )
+
     def popleft(self) -> KVCacheBlock:
         """Pop the first free block and reduce num_free_blocks by 1.
 

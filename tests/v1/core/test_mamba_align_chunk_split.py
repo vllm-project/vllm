@@ -987,7 +987,9 @@ def test_mamba_prefill_split_declarative_matrix(
     assert actual_steps == list(spec.expected_steps)
 
     # Verify the exact Mamba prefix-cache positions available along target.
-    pool = scheduler.kv_cache_manager.block_pool
+    pool = scheduler.kv_cache_manager.coordinator.single_type_managers[
+        MAMBA_GROUP_ID
+    ].block_pool
     mamba_cached = [
         (idx + 1) * spec.hash_block_size
         for idx, block_hash in enumerate(target.block_hashes)

@@ -965,9 +965,9 @@ def test_finished_eager_store_caches_all_groups() -> None:
     assert len(meta.store_gpu_blocks) == 4
     simulate_store_completion(sched, meta.store_event)
 
-    for group_id in range(2):
+    for group_id, pool in enumerate(sched._cpu_block_pools):
         for block_hash in request.block_hashes[:2]:
-            cached = sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+            cached = pool.cached_block_hash_to_block.get_one_block(
                 make_block_hash_with_group_id(block_hash, group_id)
             )
             assert cached is not None
@@ -1664,7 +1664,7 @@ def _make_slab_scheduler(
     groups = kv_cache_config.kv_cache_groups
     groups[0] = replace(groups[0], blocks_per_slab=2)
     fix = make_scheduler(num_gpu_blocks=8, kv_cache_config=kv_cache_config, lazy=lazy)
-    pools = (fix.gpu_block_pool.slab_pool.get_block_pool(2), fix.gpu_block_pool)
+    pools = (fix.gpu_block_pool.new_group_pool(2), fix.gpu_block_pool)
     fix.scheduler.bind_gpu_block_pools(pools)
     return fix.scheduler, pools
 
@@ -1786,9 +1786,7 @@ def test_cpu_slab_holds_a_gpu_slab_of_attention_blocks() -> None:
         hash_block_size=BLOCK_SIZE,
         blocks_per_slab=blocks_per_slab,
     )
-    sched.bind_gpu_block_pools(
-        (attention_pool, attention_pool.slab_pool.get_block_pool(1))
-    )
+    sched.bind_gpu_block_pools((attention_pool, attention_pool.new_group_pool(1)))
 
     # The CPU slabs but the null one take all but the last attention block.
     num_blocks = (num_cpu_slabs - 1) * blocks_per_slab + 1
@@ -2404,7 +2402,9 @@ def test_chunked_local_cpu_lookup_requires_chunk_aligned_prefix(
     request = make_request(num_blocks=5)
     pool = scheduler.cpu_block_pool
     cached = _allocate_gpu_blocks(pool, request, 5, group_id=0)
-    cached += _allocate_gpu_blocks(pool, request, cached_chunk_blocks, group_id=1)
+    cached += _allocate_gpu_blocks(
+        scheduler._cpu_block_pools[1], request, cached_chunk_blocks, group_id=1
+    )
     pool.free_blocks(cached)
     free_before_lookup = pool.get_num_free_blocks()
 
@@ -2632,10 +2632,8 @@ def test_reset_releases_pending_cpu_hits(num_groups: int, lazy: bool) -> None:
     sched = fix.scheduler
     req = make_request(num_blocks=2)
     cpu_blocks = []
-    for group_id in range(num_groups):
-        cpu_blocks.extend(
-            _allocate_gpu_blocks(sched.cpu_block_pool, req, 2, group_id=group_id)
-        )
+    for group_id, pool in enumerate(sched._cpu_block_pools):
+        cpu_blocks.extend(_allocate_gpu_blocks(pool, req, 2, group_id=group_id))
     sched.cpu_block_pool.free_blocks(cpu_blocks)
 
     assert sched.get_num_new_matched_tokens(req, 0) == (2 * BLOCK_SIZE, True)
@@ -3644,8 +3642,9 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     other = _make_cp_request(num_blocks=2, virtual_block_size=block_size)
 
     def cache_on_cpu(request: Request, group_id: int) -> list[KVCacheBlock]:
-        blocks = cpu_pool.get_new_blocks(2)
-        cpu_pool.cache_full_blocks(
+        pool = sched._cpu_block_pools[group_id]
+        blocks = pool.get_new_blocks(2)
+        pool.cache_full_blocks(
             request=request,
             blocks=blocks,
             num_cached_blocks=0,
@@ -3667,9 +3666,13 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
         req, KVCacheBlocks(blocks=([], [])), num_external_tokens=0
     )
 
-    lru_order = list(cpu_pool.iter_free_blocks())
-    assert lru_order[-3:] == [mamba[1], attention[1], attention[0]]
-    assert lru_order.index(mamba[0]) < lru_order.index(newer[0])
+    lru_order = [b.block_id for b in cpu_pool.iter_free_blocks()]
+    assert lru_order[-3:] == [
+        mamba[1].block_id,
+        attention[1].block_id,
+        attention[0].block_id,
+    ]
+    assert lru_order.index(mamba[0].block_id) < lru_order.index(newer[0].block_id)
 
 
 def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:

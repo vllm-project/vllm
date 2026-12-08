@@ -907,14 +907,27 @@ def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     assert meta.jobs_to_flush == {job_id}
 
 
+@pytest.mark.parametrize("attention_blocks_per_slab", [1, 2])
+@pytest.mark.parametrize("shared_backing", [True, False])
 @pytest.mark.parametrize("takes_source_slab", [True, False])
-def test_store_fence_follows_block_reuse_across_pools(takes_source_slab):
-    """Attention holds two blocks per slab and the recurrent group one, so their
-    pools number blocks differently. A recurrent store from block 99 is fenced
-    when the attention pool takes the memory of block 99, whatever its ids."""
-    scheduler = _make_partial_tail_scheduler()
+@pytest.mark.parametrize("offload_attention", [True, False])
+def test_store_fence_follows_block_reuse_across_pools(
+    attention_blocks_per_slab, shared_backing, takes_source_slab, offload_attention
+):
+    """Fence a recurrent store when the attention pool reuses its source slab."""
+    scheduler = _make_partial_tail_scheduler(
+        change_config=None
+        if offload_attention
+        else lambda config: config._replace(
+            kv_group_configs=(config.kv_group_configs[1],)
+        )
+    )
     recurrent = BlockPool(200, True, 16)
-    attention = recurrent.slab_pool.get_block_pool(2)
+    attention = (
+        recurrent.new_group_pool(attention_blocks_per_slab)
+        if shared_backing
+        else BlockPool(200, True, 16, blocks_per_slab=attention_blocks_per_slab)
+    )
     scheduler.bind_gpu_block_pools((attention, recurrent))
     _make_partial_tail_request(scheduler)
     _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -933,11 +946,18 @@ def test_store_fence_follows_block_reuse_across_pools(takes_source_slab):
 
     # Block 99 is the 99th free slab in allocation order.
     num_free = 99 if takes_source_slab else 98
-    attention.get_new_blocks(2 * num_free)
-    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    blocks = attention.get_new_blocks(attention_blocks_per_slab * num_free)
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = ([blocks[-1].block_id], [])
+    meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
 
-    assert meta.jobs_to_flush == ({job_id} if takes_source_slab else set())
+    assert meta.jobs_to_flush == (
+        {job_id} if shared_backing and takes_source_slab else set()
+    )
+    next_meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(next_meta, OffloadingConnectorMetadata)
+    assert not next_meta.jobs_to_flush
 
 
 def _make_dcp_shaped_hybrid_scheduler(

@@ -125,7 +125,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
         ),
         cache_config=SimpleNamespace(
             prefix_cache_retention_interval=None,
-            slab_sharing="exclusive",
+            slab_sharing_preference="exclusive",
             kv_cache_layout=KVCacheLayout.BLHNC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
@@ -249,7 +249,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         ),
         cache_config=SimpleNamespace(
             prefix_cache_retention_interval=None,
-            slab_sharing="exclusive",
+            slab_sharing_preference="exclusive",
             enable_prefix_caching=False,
             kv_cache_layout=KVCacheLayout.BLNHC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
@@ -863,7 +863,7 @@ def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
-            slab_sharing="exclusive",
+            slab_sharing_preference="exclusive",
             kv_cache_layout=KVCacheLayout.BLHNC.name,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
@@ -1403,6 +1403,31 @@ def test_get_kv_cache_configs_attention_free():
             kv_cache_groups=[],
         )
     ]
+
+
+def test_mamba_checkpoint_interval_is_independent_of_slab_packing():
+    config = VllmConfig(
+        model_config=ModelConfig(model="Qwen/Qwen3.5-0.8B", max_model_len=8192),
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True),
+    )
+    config.cache_config.kv_cache_layout = "BLNHC"
+    layers = {
+        "attn": full_layer(new_kv_cache_spec(block_size=64)),
+        "mamba": new_mamba_layer(
+            block_size=64,
+            shapes=((65536,),),
+            dtypes=(torch.float32,),
+            enable_prefix_caching=True,
+        ),
+    }
+    groups = get_kv_cache_groups(config, layers)
+    assert next(g for g in groups if g.layer_names == ["attn"]).blocks_per_slab == 4
+    assert kv_cache_planning.resolve_mamba_block_size(config, [layers]) is None
+
+    other_stage = {"mamba2": new_mamba_layer(block_size=96, enable_prefix_caching=True)}
+    assert (
+        kv_cache_planning.resolve_mamba_block_size(config, [layers, other_stage]) == 192
+    )
 
 
 def test_packed_groups_glm5_like_hybrid():

@@ -81,7 +81,7 @@ class CPUSlabAllocator:
             slab = next(iter(open_slabs))
         else:
             # Hold one pool reference until the last resident key is removed.
-            (backing,) = self._pool.take([1])
+            backing = self._pool.take(1)
             slab = backing.block_id - 1
             open_slabs[slab] = list(range(n - 1, -1, -1))
             self._keys[slab] = {}

@@ -82,14 +82,15 @@ def lazy_scheduler(clock):
             topology,
         )
         made.append(scheduler)
+        first, *rest = kv_cache_config.kv_cache_groups
         pool = BlockPool(
-            num_gpu_blocks, enable_caching=True, hash_block_size=_BLOCK_SIZE
+            num_gpu_blocks,
+            enable_caching=True,
+            hash_block_size=_BLOCK_SIZE,
+            blocks_per_slab=first.blocks_per_slab,
         )
         scheduler.bind_gpu_block_pools(
-            tuple(
-                pool.slab_pool.get_block_pool(group.blocks_per_slab)
-                for group in kv_cache_config.kv_cache_groups
-            )
+            [pool, *(pool.new_group_pool(group.blocks_per_slab) for group in rest)]
         )
         return scheduler, pool
 
@@ -515,9 +516,11 @@ def test_lazy_offload_skips_non_transferable_groups(lazy_scheduler):
     )
     scheduler, pool = lazy_scheduler(kv_cache_config=config)
     request = _request("r", 1)
-    transferred, local = pool.get_new_blocks(2)
+    local_pool = scheduler._gpu_block_pools[1]
+    [transferred] = pool.get_new_blocks(1)
+    [local] = local_pool.get_new_blocks(1)
     _cache(pool, request, [transferred])
-    pool.cache_full_blocks(request, [local], 0, 1, _BLOCK_SIZE, 1)
+    local_pool.cache_full_blocks(request, [local], 0, 1, _BLOCK_SIZE, 1)
     pool.free_blocks([transferred, local])
 
     assert _planned(_build(scheduler)) == [
@@ -540,7 +543,7 @@ def test_lazy_offload_stores_each_group_from_its_own_pool(lazy_scheduler):
         ],
     )
     scheduler, pool = lazy_scheduler(kv_cache_config=config, num_gpu_blocks=3)
-    pair_pool = pool.slab_pool.get_block_pool(2)
+    pair_pool = scheduler._gpu_block_pools[1]
     request = _request("r", 1)
     [single] = pool.get_new_blocks(1)
     pair = pair_pool.get_new_blocks(1)

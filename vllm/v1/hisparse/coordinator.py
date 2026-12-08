@@ -291,8 +291,8 @@ class HiSparseCoordinator:
         if not copies:
             return
         host_indices = list(copies)
-        adopted: list[KVCacheBlock] = []
         for manager, column in zip(self.resident_managers, zip(*copies.values())):
+            adopted: list[KVCacheBlock] = []
             for host_idx, block in manager.adopt_resident_pages(
                 request_id, host_indices, column
             ):
@@ -300,7 +300,7 @@ class HiSparseCoordinator:
                 state.pinned_clean.add(host_idx)
                 if host_idx < state.synced_pages:
                     state.stale_pages.add(host_idx)
-        self.gpu_pool.touch(adopted)
+            manager.block_pool.touch(adopted)
 
     def _adopt_pending_copies(
         self, request_id: str, state: _HiSparseRequestState
@@ -774,17 +774,19 @@ class HiSparseCoordinator:
         spare_slabs = min(
             pool.slab_pool.get_num_free_slabs() - self.transition_watermark,
             pool.slab_pool.get_num_uncached_free_slabs(
-                cdiv(len(pages) * num_managers, k)
+                cdiv(len(pages), k) * num_managers
             ),
         )
-        pages = pages[: max(spare_slabs, 0) * k // num_managers]
+        pages = pages[: max(spare_slabs, 0) // num_managers * k]
         if not pages:
             return []
-        blocks = pool._take_fresh_blocks(len(pages) * num_managers)
-        for slot, manager in enumerate(self.resident_managers):
-            adopted = manager.adopt_resident_pages(
-                request_id, pages, blocks[slot::num_managers]
-            )
+        for manager in self.resident_managers:
+            blocks = []
+            while len(blocks) < len(pages):
+                blocks.extend(
+                    manager.block_pool._take_fresh_slab(len(pages) - len(blocks))
+                )
+            adopted = manager.adopt_resident_pages(request_id, pages, blocks)
             assert len(adopted) == len(pages), f"Cannot promote pages of {request_id}"
         state.stale_pages.update(
             page_idx for page_idx in pages if page_idx < state.synced_pages
@@ -847,7 +849,10 @@ class HiSparseCoordinator:
                 self.spills_to_send.append(plan)
         if pinned_blocks:
             self.host_manager.block_pool.touch(pinned_host_blocks)
-            self.gpu_pool.touch(pinned_blocks)
+            for i, manager in enumerate(self.resident_managers):
+                manager.block_pool.touch(
+                    pinned_blocks[i :: len(self.resident_managers)]
+                )
 
     # ------------------------------------------------------------------
     # Worker-facing views
@@ -1190,6 +1195,7 @@ def get_hisparse_coordinator(
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
     device_managers = (*coordinator.hot_managers, *coordinator.resident_managers)
-    assert len({manager.block_pool for manager in device_managers}) <= 1
+    # Resident block IDs name the same physical slab in every HiSparse device group.
+    assert len({m.block_pool.blocks_per_slab for m in device_managers}) <= 1
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator

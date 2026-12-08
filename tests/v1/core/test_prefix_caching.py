@@ -2,13 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compare the with and without prefix caching."""
 
-import copy
 import gc
 import weakref
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
-from itertools import islice
 from math import lcm
 from types import MethodType, SimpleNamespace
 from typing import Any
@@ -20,6 +18,7 @@ import torch
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config.cache import SlabSharingPreference
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -120,6 +119,11 @@ def _auto_init_hash_fn(request):
     else:
         hash_fn = sha256
     init_none_hash(hash_fn)
+
+
+def get_cached_block(manager: KVCacheManager, block_hash: BlockHash, group_id: int):
+    pool = manager.coordinator.single_type_managers[group_id].block_pool
+    return pool.get_cached_block(block_hash, [group_id])
 
 
 def make_request(
@@ -507,7 +511,7 @@ def test_hisparse_teardown_with_live_request_frees_pools():
     assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens))
     coordinator.take_residency_updates([request.request_id])
     _publish_hisparse_pages(manager)
-    pool = manager.block_pool
+    pool = coordinator.resident_managers[0].block_pool
     host_pool = coordinator.get_host_block_pool()
     assert host_pool is not None
     # The request is never freed, so its lists are alive at teardown.
@@ -818,15 +822,20 @@ def test_hisparse_aborted_tail_restore_retains_both_endpoints():
 
 
 @pytest.mark.parametrize("has_room", [True, False])
-def test_hisparse_import_promotes_host_pages_when_pool_has_room(has_room):
+@pytest.mark.parametrize("resident_groups", [1, 2])
+def test_hisparse_import_promotes_host_pages_when_pool_has_room(
+    has_room, resident_groups
+):
     """An import lands on host; spare GPU pages bring its whole prefix back."""
-    manager = make_hisparse_kv_cache_manager(256, 16)
+    manager = make_hisparse_kv_cache_manager(
+        256, 16, num_resident_groups=resident_groups
+    )
     num_tokens = 4 * HISPARSE_BLOCK_SIZE + 1
     request = make_request(
         "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
     )
     assert allocate_external_prefix(manager, request, num_tokens) is not None
-    source, _, resident, _ = manager.get_blocks(request.request_id).blocks
+    source = manager.get_blocks(request.request_id).blocks[0]
     coordinator = get_hisparse_coordinator(manager)
     pool = coordinator.gpu_pool
     assert pool is not None
@@ -844,17 +853,23 @@ def test_hisparse_import_promotes_host_pages_when_pool_has_room(has_room):
         source[-1].block_id,
         *(source[page].block_id for page in promoted),
     ]
-    row = _resident_block_ids(manager, request.request_id)
-    assert [block_id != 0 for block_id in row] == [has_room] * 4 + [True]
+    rows = [
+        m.get_residency_row(request.request_id) for m in coordinator.resident_managers
+    ]
+    for m, row in zip(coordinator.resident_managers, rows):
+        assert [not block.is_null for block in row] == [has_room] * 4 + [True]
+        assert all(block is m.block_pool.blocks[block.block_id] for block in row)
     assert [t.resident_block_ids for t in transfers[1:]] == [
-        (row[page],) for page in promoted
+        tuple(row[page].block_id for row in rows) for page in promoted
     ]
     # The worker reads promoted pages only once the residency update ships with
     # the restores that fill them.
     updates = coordinator.take_residency_updates([request.request_id])
-    assert updates[request.request_id].block_ids == (row,)
+    assert updates[request.request_id].block_ids == tuple(
+        [block.block_id for block in row] for row in rows
+    )
 
-    gpu_blocks = [pool.blocks[block_id] for block_id in row]
+    gpu_blocks = [block for row in rows for block in row if not block.is_null]
     counts = {t.transfer_id: 1 for t in transfers}
     coordinator.update_spills(counts, counts)
     # Promoted pages are clean copies of host pages, so the residency policy
@@ -863,7 +878,7 @@ def test_hisparse_import_promotes_host_pages_when_pool_has_room(has_room):
     assert state.pinned_clean | state.unpinned_pages == set(promoted)
 
     manager.free(request)
-    assert all(block.ref_cnt == 0 for block in gpu_blocks if not block.is_null)
+    assert all(block.ref_cnt == 0 for block in gpu_blocks)
     assert not coordinator.has_pending_work()
 
 
@@ -891,7 +906,7 @@ def test_hisparse_import_promotion_keeps_cached_prefixes():
     )
     assert allocate_external_prefix(manager, imported, num_tokens + 1) is not None
     coordinator = get_hisparse_coordinator(manager)
-    pool = coordinator.gpu_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     num_cached = sum(block.block_hash is not None for block in pool.iter_free_blocks())
     assert num_cached > coordinator.transition_watermark
     # Other requests hold every uncached block above the transition watermark.
@@ -910,7 +925,7 @@ def test_hisparse_import_promotion_keeps_cached_prefixes():
 
 def test_hisparse_import_promotion_preserves_cached_blocks_in_open_slabs():
     config = make_hisparse_kv_cache_config(64, 64)
-    config.slab_sharing = "shared"
+    config.slab_sharing_preference = "shared"
     for group in config.kv_cache_groups[1:]:
         group.blocks_per_slab = 4
     manager = make_kv_cache_manager(
@@ -927,11 +942,11 @@ def test_hisparse_import_promotion_preserves_cached_blocks_in_open_slabs():
     assert _allocate_scheduled(manager, prefix, n) is not None
     _publish_hisparse_pages(manager)
     coordinator = get_hisparse_coordinator(manager)
-    pool = coordinator.gpu_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     indexer = manager.get_blocks("prefix").blocks[1]
     pool.touch(indexer[:1])
     manager.free(prefix)
-    assert indexer[0].block_id // 4 in pool.free_blocks_by_slab
+    assert indexer[0].ref_cnt == 1 and indexer[1].ref_cnt == 0
     assert all(pool.get_cached_block(h, [1]) for h in prefix.block_hashes)
 
     coordinator.finish_host_import("import", failed=False)
@@ -999,7 +1014,7 @@ def test_hisparse_keeps_resident_pages_until_hot_buffer_is_allocated(enable_cach
 @pytest.mark.parametrize("sharing", ["exclusive", "shared"])
 def test_hisparse_reusing_half_a_slab_keeps_its_sibling_resident(sharing):
     config = make_hisparse_kv_cache_config(16, 16)
-    config.slab_sharing = sharing
+    config.slab_sharing_preference = sharing
     config.kv_cache_groups[2:] = [
         replace(group, blocks_per_slab=2) for group in config.kv_cache_groups[2:]
     ]
@@ -1022,10 +1037,16 @@ def test_hisparse_reusing_half_a_slab_keeps_its_sibling_resident(sharing):
     row = coordinator.resident_managers[0].get_residency_row("packed")
     old, sibling = row[2:4]
     pool = coordinator.gpu_pool
-    free = pool.slab_pool.get_num_free_slabs()
     assert (old.ref_cnt, sibling.ref_cnt) == (0, 1)
-    assert pool.get_new_blocks(1, pool.blocks[old.block_id - 1]) == [old]
-    assert pool.slab_pool.get_num_free_slabs() == free
+    # Keep allocating until the watched page is reclaimed under pressure.
+    while old.ref_cnt == 0:
+        assert _resident_block_ids(manager, "packed")[2:4] == [
+            old.block_id,
+            sibling.block_id,
+        ]
+        pool.get_new_blocks(1, pool.blocks[old.block_id - 1])
+    assert pool.slab_pool.get_num_free_slabs() == 0
+    assert sibling.ref_cnt == 1
     assert _resident_block_ids(manager, "packed")[2:4] == [0, sibling.block_id]
 
 
@@ -1046,7 +1067,7 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
         num_resident_groups=num_resident_groups,
     )
     if packed_indexer:
-        config.slab_sharing = "shared"
+        config.slab_sharing_preference = "shared"
         config.kv_cache_groups[1] = replace(
             config.kv_cache_groups[1], blocks_per_slab=4
         )
@@ -1070,7 +1091,7 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
     coordinator = get_hisparse_coordinator(manager)
     _publish_hisparse_pages(manager)
     for resident in coordinator.resident_managers:
-        manager.block_pool.touch(
+        resident.block_pool.touch(
             resident.get_residency_pages(request.request_id, shared_pages)
         )
     for hot in coordinator.hot_managers:
@@ -1127,7 +1148,7 @@ def test_hisparse_reclaim_must_fund_full_sequence(shared_pages, admitted):
     _publish_hisparse_pages(manager)
     coordinator = get_hisparse_coordinator(manager)
     for resident in coordinator.resident_managers:
-        manager.block_pool.touch(
+        resident.block_pool.touch(
             resident.get_residency_pages(request.request_id, shared_pages)
         )
     for hot in coordinator.hot_managers:
@@ -2301,7 +2322,7 @@ def test_hisparse_reused_copy_is_not_adopted():
     _publish_hisparse_pages(manager)
     indexer_blocks = list(manager.get_blocks("original").blocks[1])
     manager.free(original)
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     pool.touch(indexer_blocks)
     reused = pool.get_new_blocks(pool.get_num_free_blocks())
     pool.free_blocks(reused)
@@ -2646,7 +2667,8 @@ def test_prefill(hash_fn):
     blocks = manager.allocate_slots(
         req2, num_new_tokens, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    assert blocks is not None and blocks.get_block_ids() == ([5],)  # reuse partial [5]
+    # Block 4 is free and contiguous with the cached prefix.
+    assert blocks is not None and blocks.get_block_ids() == ([4],)
 
     # Although we only have 6 free blocks, we have 8 blocks in
     # the free block queue due to lazy removal.
@@ -2666,7 +2688,7 @@ def test_prefill(hash_fn):
     )
     # This block ID order also checks the eviction order.
     assert blocks is not None and blocks.get_block_ids() == (
-        [5, 4, 6, 7, 8, 9, 10, 3, 2, 1],
+        [4, 5, 6, 7, 8, 9, 10, 3, 2, 1],
     )
 
     assert manager.block_pool.get_num_free_blocks() == 0
@@ -2742,17 +2764,21 @@ def test_prefill_hybrid_model():
         block_tokens = tuple(all_token_ids[(length - 1) * 16 : length * 16])
         block_hash = hash_block_tokens(hash_fn, parent_block_hash, block_tokens)
         for group_id, block_id in enumerate(block_ids):
-            blk_hash = manager.block_pool.blocks[block_id].block_hash
+            block = manager.coordinator.single_type_managers[
+                group_id
+            ].block_pool.blocks[block_id]
+            blk_hash = block.block_hash
             assert blk_hash is not None
             assert get_block_hash(blk_hash) == block_hash
             assert get_group_id(blk_hash) == group_id
-            assert manager.block_pool.blocks[block_id].ref_cnt == 1
+            assert block.ref_cnt == 1
         parent_block_hash = block_hash
 
     # Check partial block metadata
-    for block_id in (4, 8, 12):
-        assert manager.block_pool.blocks[block_id].block_hash is None
-        assert manager.block_pool.blocks[block_id].ref_cnt == 1
+    for group, block_id in zip(manager.coordinator.single_type_managers, (4, 8, 12)):
+        block = group.block_pool.blocks[block_id]
+        assert block.block_hash is None
+        assert block.ref_cnt == 1
 
     # Cache hit in the common prefix
     # Incomplete 1 block (5 tokens)
@@ -2770,7 +2796,7 @@ def test_prefill_hybrid_model():
     assert blocks is not None and blocks.get_block_ids() == ([13], [14], [15])
     for block_per_group in computed_blocks.blocks:
         for block in block_per_group:
-            if block != manager.block_pool.null_block:
+            if not block.is_null:
                 assert block.ref_cnt == 2
 
     block_hashes = req1.block_hashes
@@ -2897,7 +2923,11 @@ def test_prefill_hybrid_model_hash_lookahead():
         )
         blocks, hit, _ = manager.get_computed_blocks(request)
         assert hit == expected
-        assert all(len(group) == expected // block_size for group in blocks.blocks)
+        for group, hits in zip(manager.coordinator.single_type_managers, blocks.blocks):
+            assert len(hits) == expected // block_size
+            assert all(
+                b.is_null or b is group.block_pool.blocks[b.block_id] for b in hits
+            )
     # Losing a full-attention block still limits every group's shared hit.
     cached = manager.block_pool.get_cached_block(prime.block_hashes[4], [0])
     assert cached is not None
@@ -2916,21 +2946,20 @@ def _test_partial_request_hit(
     hash_to_evict: list[BlockHashWithGroupId],
     expect_hit_length: int,
 ):
-    cached_block_hash_to_block_bak = copy.copy(
-        manager.block_pool.cached_block_hash_to_block._cache
-    )
+    removed = []
     req = make_request(request_id, prompt_token_ids, block_size, sha256)
     for hash_with_group_id in hash_to_evict:
-        manager.block_pool.cached_block_hash_to_block._cache.pop(hash_with_group_id)
+        group_id = get_group_id(hash_with_group_id)
+        pool = manager.coordinator.single_type_managers[group_id].block_pool
+        cache = pool.cached_block_hash_to_block._cache
+        removed.append((cache, hash_with_group_id, cache.pop(hash_with_group_id)))
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
     assert len(req.block_hashes) == num_full_blocks
     assert num_computed_tokens == expect_hit_length * block_size
     for block_per_group in computed_blocks.blocks:
         assert len(block_per_group) == num_computed_tokens // block_size
-    for hash_with_group_id in hash_to_evict:
-        manager.block_pool.cached_block_hash_to_block._cache[hash_with_group_id] = (
-            cached_block_hash_to_block_bak[hash_with_group_id]
-        )
+    for cache, key, blocks in removed:
+        cache[key] = blocks
     manager.free(req)
 
 
@@ -4186,6 +4215,25 @@ def test_reset_prefix_cache():
     assert all([blk.block_hash is None for blk in manager.block_pool.blocks])
 
 
+def test_reset_group_pools_emits_one_global_clear():
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(16, 32, 2),
+        max_model_len=128,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=16,
+    )
+    req = make_request("cached", list(range(49)), 16, sha256)
+    assert manager.allocate_slots(req, 49)
+    manager.free(req)
+    assert manager.get_computed_blocks(req)[1] == 48
+    manager.take_events()
+
+    assert manager.reset_prefix_cache()
+    assert manager.get_computed_blocks(req)[1] == 0
+    assert manager.take_events() == [AllBlocksCleared()]
+
+
 def test_prefix_cache_stats_disabled():
     """Test that prefix_cache_stats is None when collect_stats is False."""
     block_size = 16
@@ -5007,7 +5055,7 @@ def test_lookahead_checkpoint_has_available_hash(
     )
     assert new_blocks is not None
     checkpoint_hash = request.block_hashes[expected_boundary // 64 - 1]
-    blocks = manager.block_pool.get_cached_block(checkpoint_hash, [1])
+    blocks = get_cached_block(manager, checkpoint_hash, 1)
     assert blocks is not None
     assert blocks[0].block_hash_num_tokens == expected_boundary
     if checkpoint_blocks:
@@ -5176,10 +5224,10 @@ def test_hash_lookahead_grouped_swa_siblings_use_same_cache_mask():
     )
     assert blocks is not None
 
-    pool = manager.block_pool
     assert len(req0.block_hashes) == 8  # The last block has no lookahead yet.
-    assert pool.get_cached_block(req0.block_hashes[3], kv_cache_group_ids=[1, 2])
-    assert pool.get_cached_block(req0.block_hashes[7], kv_cache_group_ids=[1, 2])
+    for gid in (1, 2):
+        assert get_cached_block(manager, req0.block_hashes[3], gid)
+        assert get_cached_block(manager, req0.block_hashes[7], gid)
     manager.free(req0)
 
     req1 = make_request(
@@ -5253,12 +5301,11 @@ def test_different_block_size():
     # Evict some blocks to make sliding window cache hit length 5*16
     # But should return 4 * 16 because full attention cache hit length must be
     # a multiple of 32
-    manager.block_pool.cached_block_hash_to_block.pop(
-        make_block_hash_with_group_id(req1.block_hashes[6], 1), 11
-    )
-    manager.block_pool.cached_block_hash_to_block.pop(
-        make_block_hash_with_group_id(req1.block_hashes[5], 1), 10
-    )
+    swa_cache = manager.coordinator.single_type_managers[
+        1
+    ].block_pool.cached_block_hash_to_block
+    swa_cache.pop(make_block_hash_with_group_id(req1.block_hashes[6], 1), 11)
+    swa_cache.pop(make_block_hash_with_group_id(req1.block_hashes[5], 1), 10)
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
     assert len(computed_blocks.blocks[0]) == 2
     assert len(computed_blocks.blocks[1]) == 4
@@ -5322,7 +5369,7 @@ def test_hybrid_cache_blocks_swa_tail_window_only():
     assert blocks is not None
     assert len(req.block_hashes) == 8
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     # SWA group_id=1: only hash 3 and hash 7 (the last block of each
     # 32-token segment) should be cached. Hashes 0,1,2,4,5,6 cannot serve
     # a hit at any lcm-aligned length, so they must NOT be cached.
@@ -5472,7 +5519,7 @@ def test_hybrid_cache_blocks_clamped_to_lcm():
     assert blocks is not None
     assert len(req.block_hashes) == 7
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     # SWA group_id=1: hashes 0..5 cached (6 blocks * 16 tokens = 96), hash 6
     # spans tokens [96, 112) past the lcm boundary and must NOT be cached.
     for i in range(6):
@@ -5536,7 +5583,7 @@ def test_hybrid_local_kv_retention_interval_aligns_in_manager():
     )
     assert blocks is not None
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     expected_swa_cached = {7, 11, 15}
     for i in range(16):
         cached = pool.get_cached_block(req.block_hashes[i], kv_cache_group_ids=[1])
@@ -5784,7 +5831,7 @@ def test_hybrid_local_kv_retention_latest_only_reuses_replay_boundary():
     )
     assert blocks is not None
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     # A resend resumes at 96 (block 11); a longer request extending the
     # block-aligned prompt resumes at 128 (block 15).
     expected_swa_cached = {11, 15}
@@ -5866,7 +5913,7 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
     )
     assert blocks is not None
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     expected_swa_cached = {11}
     for i in range(15):
         cached = pool.get_cached_block(req0.block_hashes[i], kv_cache_group_ids=[1])
@@ -5938,7 +5985,7 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
         req0.num_computed_tokens = chunk_end
 
     # Both materialized replay checkpoints survive; resend and extension use 96.
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     expected_mamba_cached = {2}
     for i in range(len(req0.block_hashes)):
         cached = pool.get_cached_block(req0.block_hashes[i], kv_cache_group_ids=[1])
@@ -5992,7 +6039,7 @@ def test_hybrid_mamba_retention_lookahead_keeps_last_prompt_boundary():
         assert blocks is not None
         req0.num_computed_tokens = chunk_end
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     for i in range(4):
         cached = pool.get_cached_block(req0.block_hashes[i], kv_cache_group_ids=[1])
         if i == 3:
@@ -6270,8 +6317,7 @@ def test_cache_hit_local_and_external():
         hash_block_size=block_size,
     )
 
-    top_blocks = list(islice(manager.block_pool.iter_free_blocks(), 10))
-    cache_hit = KVCacheBlocks((top_blocks[:5], top_blocks[5:]))
+    cache_hit = _free_cache_hit(manager, 5)
 
     manager.allocate_slots(
         make_request(req_id, [0] * (8 * block_size), block_size, sha256),
@@ -6288,28 +6334,25 @@ def test_cache_hit_local_and_external():
     assert len(set(all_block_ids)) == len(all_block_ids), "Block IDs are not unique"
 
 
-def _take_free_blocks(manager: KVCacheManager, num_blocks: int) -> list[KVCacheBlock]:
-    """Grab the first `num_blocks` blocks at the head of the free queue
-    without removing them. These ref_cnt==0 blocks stand in for evictable
-    cache-hit blocks left behind by a previous (e.g. preempted) request, and
-    sitting at the head guarantees a later group's external `get_new_blocks`
-    would contend for them on unpatched code (issue #33775)."""
-    return list(islice(manager.block_pool.iter_free_blocks(), num_blocks))
+def _free_cache_hit(manager: KVCacheManager, num_blocks: int) -> KVCacheBlocks:
+    """Give each group a disjoint run of evictable blocks at the head of the queue."""
+    pools = [m.block_pool for m in manager.coordinator.single_type_managers]
+    groups = tuple(pool.get_new_blocks(num_blocks) for pool in pools)
+    for pool, blocks in zip(pools, groups):
+        pool.free_blocks(blocks)
+    return KVCacheBlocks(groups)
 
 
 def _assert_no_double_allocation(manager: KVCacheManager, req_id: str) -> None:
-    """No physical block may be handed out twice across groups, and every
-    block referenced by the request must have a live ref_cnt."""
-    block_ids = manager.get_blocks(req_id).get_block_ids()
-    flat = [block_id for group in block_ids for block_id in group]
-    assert len(set(flat)) == len(flat), "Block IDs are not unique across groups"
-    null_id = manager.block_pool.null_block.block_id
-    for block_id in flat:
-        if block_id == null_id:
-            continue
-        assert manager.block_pool.blocks[block_id].ref_cnt >= 1, (
-            f"block {block_id} referenced by the request has ref_cnt 0"
-        )
+    """Each block referenced by these one-block-per-slab groups owns distinct memory."""
+    blocks = [
+        block
+        for group in manager.get_blocks(req_id).blocks
+        for block in group
+        if not block.is_null
+    ]
+    assert len({block.block_id for block in blocks}) == len(blocks)
+    assert all(block.ref_cnt >= 1 for block in blocks)
 
 
 def _two_phase_block_size(manager: KVCacheManager) -> int:
@@ -6328,13 +6371,8 @@ def _cross_group_cache_hit(
     (connector) computed tokens, driving the coordinator's two-phase path.
     Returns the allocated request so callers can free it (e.g. to preempt)."""
     block_size = _two_phase_block_size(manager)
-    hit_blocks = _take_free_blocks(manager, num_groups * local_blocks_per_group)
-    cache_hit = KVCacheBlocks(
-        tuple(
-            hit_blocks[i * local_blocks_per_group : (i + 1) * local_blocks_per_group]
-            for i in range(num_groups)
-        )
-    )
+    cache_hit = _free_cache_hit(manager, local_blocks_per_group)
+    assert len(cache_hit.blocks) == num_groups
     prompt_blocks = local_blocks_per_group + num_external_blocks + num_new_blocks
     request = make_request(
         req_id, [0] * (prompt_blocks * block_size), block_size, sha256
@@ -6466,7 +6504,7 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
     assert blocks is not None
 
     swa_manager = manager.coordinator.single_type_managers[1]
-    null_block = manager.block_pool.null_block
+    null_block = swa_manager.block_pool.null_block
     cached_ids: set[int] = set()
     uncached_ids: set[int] = set()
     cached_hash_indices: list[int] = []
@@ -6491,12 +6529,7 @@ def test_swa_free_split_keeps_cached_tail_ahead_of_scratch():
     assert max(pos[bid] for bid in uncached_ids) < min(pos[bid] for bid in cached_ids)
     # The retained tails survive the free and still serve a prefix-cache hit.
     for i in cached_hash_indices:
-        assert (
-            manager.block_pool.get_cached_block(
-                req.block_hashes[i], kv_cache_group_ids=[1]
-            )
-            is not None
-        )
+        assert get_cached_block(manager, req.block_hashes[i], 1) is not None
 
 
 def _make_pure_swa_manager(block_size, sliding_window, num_blocks=100, **kwargs):
@@ -6832,7 +6865,7 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
         assert blocks is not None
         req0.num_computed_tokens += 1
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
 
     def cached_mamba_blocks() -> set[int]:
         return {
@@ -7050,8 +7083,8 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
     # The state at 64 was never computed and the one at 80 is transient, so
     # neither is cached; only the reusable prompt replay checkpoint at 48 is
     # exported into a detached block.
-    assert manager.block_pool.get_cached_block(req.block_hashes[3], [1]) is None
-    assert manager.block_pool.get_cached_block(req.block_hashes[4], [1]) is None
+    assert get_cached_block(manager, req.block_hashes[3], 1) is None
+    assert get_cached_block(manager, req.block_hashes[4], 1) is None
     probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
     _, num_hit_tokens, _ = manager.get_computed_blocks(probe)
     assert num_hit_tokens == 48
@@ -7484,7 +7517,7 @@ def test_mamba_deprioritize_superseded_state():
     turn2 = make_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, turn2, [64, 80]) == 32
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     # After turn2, turn1 is the immediate predecessor fallback and must stay
     # behind older's blocks in normal LRU order (not deprioritized yet).
     free_blocks = list(pool.iter_free_blocks())
@@ -7498,21 +7531,22 @@ def test_mamba_deprioritize_superseded_state():
     turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
 
-    free_blocks = list(pool.iter_free_blocks())
-    num_uncached = sum(b.block_hash is None for b in free_blocks)
+    num_uncached = pool.slab_pool.get_num_uncached_free_slabs(pool.num_gpu_blocks)
     assert num_uncached > 0
 
     # Consuming all uncached blocks keeps the deprioritized states alive.
     pool.get_new_blocks(num_uncached)
-    assert pool.get_cached_block(turn1.block_hashes[1], [1, 2]) is not None
+    assert all(get_cached_block(manager, turn1.block_hashes[1], gid) for gid in (1, 2))
 
     # The first 2 cached evictions take turn1's superseded states across both
     # Mamba groups while keeping turn2's fallback and older's prefix intact.
     pool.get_new_blocks(2)
     assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
-    assert pool.get_cached_block(turn1.block_hashes[1], [2]) is None
-    assert pool.get_cached_block(turn2.block_hashes[4], [1, 2]) is not None
-    assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2]) is not None
+    assert get_cached_block(manager, turn1.block_hashes[1], 2) is None
+    assert all(get_cached_block(manager, turn2.block_hashes[4], gid) for gid in (1, 2))
+    assert all(
+        get_cached_block(manager, older.block_hashes[1], gid) for gid in (0, 1, 2)
+    )
 
 
 def test_mamba_deprioritize_keeps_shared_prefix_junction():
@@ -7538,8 +7572,8 @@ def test_mamba_deprioritize_keeps_shared_prefix_junction():
     )
     assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
 
-    pool = manager.block_pool
-    num_uncached = sum(b.block_hash is None for b in pool.iter_free_blocks())
+    pool = manager.coordinator.single_type_managers[1].block_pool
+    num_uncached = pool.slab_pool.get_num_uncached_free_slabs(pool.num_gpu_blocks)
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(writer.block_hashes[1], [1]) is not None
 
@@ -7562,7 +7596,7 @@ def test_mamba_deprioritize_skips_referenced_state():
     turn2 = make_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, turn2, [64, 80]) == 32
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     t1_blocks = pool.get_cached_block(turn1.block_hashes[1], [1])
     assert t1_blocks is not None
     # Hold an external reference while turn3 supersedes turn1.
@@ -7611,8 +7645,8 @@ def test_mamba_deprioritize_preempted_request_keeps_old_state(status):
     assert turn3.request_id not in mamba_mgr._req_hit
     assert turn3.request_id not in mamba_mgr._req_tip
 
-    pool = manager.block_pool
-    num_uncached = sum(b.block_hash is None for b in pool.iter_free_blocks())
+    pool = manager.coordinator.single_type_managers[1].block_pool
+    num_uncached = pool.slab_pool.get_num_uncached_free_slabs(pool.num_gpu_blocks)
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
 
@@ -7648,7 +7682,7 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     branch_e = make_request("e", [1] * 40 + [3] * 40 + [5] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, branch_e, [112, 120]) == 80
 
-    pool = manager.block_pool
+    pool = manager.coordinator.single_type_managers[1].block_pool
     free_blocks = list(pool.iter_free_blocks())
     a_block = pool.get_cached_block(root_a.block_hashes[1], [1])
     older_block = pool.get_cached_block(older.block_hashes[1], [1])
@@ -7660,15 +7694,18 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
         "f", [1] * 40 + [2] * 40 + [4] * 40 + [6] * 40, block_size, sha256
     )
     assert _run_mamba_finished_request(manager, branch_f, [144, 160]) == 112
-    num_uncached = sum(b.block_hash is None for b in pool.iter_free_blocks())
+    num_uncached = pool.slab_pool.get_num_uncached_free_slabs(pool.num_gpu_blocks)
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
 
 
-def make_slab_kv_cache_manager(num_slabs: int) -> KVCacheManager:
+def make_slab_kv_cache_manager(
+    num_slabs: int, slab_sharing_preference: SlabSharingPreference = "exclusive"
+) -> KVCacheManager:
     """A one-group manager whose slabs hold four 16-token blocks each."""
     config = make_kv_cache_config(16, num_slabs)
+    config.slab_sharing_preference = slab_sharing_preference
     config.kv_cache_groups = [
         replace(group, blocks_per_slab=4) for group in config.kv_cache_groups
     ]
@@ -7720,6 +7757,106 @@ def test_slab_evict_blocks_evicts_one_block_of_a_slab():
     ]
 
 
+@pytest.mark.parametrize("still_reading", [False, True])
+def test_slab_last_hash_eviction_reuses_empty_slab_first(still_reading):
+    manager = make_slab_kv_cache_manager(num_slabs=3)
+    pool = manager.coordinator.single_type_managers[0].block_pool
+    first = make_request("first", [1] * 64, 16, sha256)
+    second = make_request("second", [2] * 64, 16, sha256)
+    a = manager.allocate_slots(first, 64)
+    b = manager.allocate_slots(second, 64)
+    assert a is not None and b is not None
+    manager.free(first)
+    if still_reading:
+        pool.touch(b.blocks[0])
+    manager.free(second)
+    if still_reading:
+        pool.unpin_blocks(b.blocks[0], lambda _: None)
+
+    manager.evict_blocks({block.block_id for block in b.blocks[0][:-1]})
+    assert manager.slab_pool.get_num_uncached_free_slabs(2) == 0
+    manager.evict_blocks({b.blocks[0][-1].block_id})
+    assert manager.slab_pool.get_num_uncached_free_slabs(2) == int(not still_reading)
+    expected = a if still_reading else b
+    assert pool.get_new_blocks(1)[0] is expected.blocks[0][0]
+
+
+def test_middle_slab_eviction_shortens_reusable_prefix():
+    manager = make_slab_kv_cache_manager(num_slabs=4)
+    pool = manager.coordinator.single_type_managers[0].block_pool
+    tokens = list(range(192))
+    source = make_request("source", tokens, 16, sha256)
+    probe = make_request("probe", tokens + [999], 16, sha256)
+    blocks = manager.allocate_slots(source, len(tokens))
+    assert blocks is not None
+    head, middle, tail = (blocks.blocks[0][i : i + 4] for i in (0, 4, 8))
+
+    # Release the middle slab first, then the two outside slabs.
+    pool.touch([head[0], tail[0]])
+    manager.free(source)
+    pool.free_blocks([head[0], tail[0]])
+    assert manager.get_computed_blocks(probe)[1] == 192
+
+    pressure = make_request("pressure", [999] * 16, 16, sha256)
+    allocated = manager.allocate_slots(pressure, 16)
+    assert allocated is not None and allocated.blocks[0][0] is middle[0]
+    assert pool.get_cached_block(source.block_hashes[4], [0]) is None
+    assert all(pool.get_cached_block(h, [0]) for h in source.block_hashes[8:12])
+    assert manager.get_computed_blocks(probe)[1] == 64
+
+
+@pytest.mark.parametrize(("sharing", "num_slabs"), [("shared", 4), ("exclusive", 3)])
+def test_slab_reuses_uncached_block_before_cached_block_in_another_slab(
+    sharing, num_slabs
+):
+    manager = make_slab_kv_cache_manager(num_slabs, sharing)
+    pool = manager.coordinator.single_type_managers[0].block_pool
+    source = make_request("source", list(range(64)), 16, sha256)
+    cached = manager.allocate_slots(source, 64)
+    assert cached is not None
+    uncached = pool.get_new_blocks(4)
+
+    # A prefix hit reopens the first slab with three cached siblings.
+    manager.free(source)
+    pool.touch(cached.blocks[0][:1])
+    pool.free_blocks(uncached[:1])
+    assert pool.get_new_blocks(1) == uncached[:1]
+    assert all(pool.get_cached_block(h, [0]) for h in source.block_hashes)
+
+
+@pytest.mark.parametrize("policy", ["shared", "exclusive"])
+def test_slab_policies_preserve_cached_holes_while_a_clean_slab_is_free(policy):
+    manager = make_slab_kv_cache_manager(4, policy)
+    pool = manager.coordinator.single_type_managers[0].block_pool
+    opened = make_request("opened", [1] * 64, 16, sha256)
+    closed = make_request("closed", [2] * 64, 16, sha256)
+    a = manager.allocate_slots(opened, 64)
+    b = manager.allocate_slots(closed, 64)
+    assert a is not None and b is not None
+    manager.free(opened)
+    manager.free(closed)
+    pool.touch(a.blocks[0][:1])
+
+    # One clean slab, three cached holes, and an entire cached slab remain.
+    taken = pool.get_new_blocks(3, a.blocks[0][0])
+    assert [block.block_id for block in taken] == [12, 13, 14]
+    assert all(pool.get_cached_block(h, [0]) for h in opened.block_hashes)
+    assert all(pool.get_cached_block(h, [0]) for h in closed.block_hashes)
+
+
+def test_reset_leaves_formerly_cached_blocks_in_free_queue_order():
+    manager = make_slab_kv_cache_manager(2, "shared")
+    pool = manager.block_pool
+    source = make_request("source", list(range(64)), 16, sha256)
+    assert manager.allocate_slots(source, 64) is not None
+    manager.free(source)
+    assert manager.reset_prefix_cache()
+
+    first = pool.get_new_blocks(1)
+    pool.free_blocks(first)
+    assert pool.get_new_blocks(1) != first
+
+
 def test_slab_cached_slab_is_evicted_whole_when_reused():
     manager = make_slab_kv_cache_manager(num_slabs=3)
     pool = manager.block_pool
@@ -7731,15 +7868,38 @@ def test_slab_cached_slab_is_evicted_whole_when_reused():
     assert all(block.block_hash is not None for block in cached_blocks)
 
     # The cached slab is reused last, and then all its blocks are evicted.
-    req_b = make_request("b", [9] * 16, 16, sha256)
-    blocks = manager.allocate_slots(req_b, 16)
-    assert blocks is not None and blocks.get_block_ids() == ([8],)
+    req_b = make_request("b", [9] * 64, 16, sha256)
+    blocks = manager.allocate_slots(req_b, 64)
+    assert blocks is not None and blocks.get_block_ids() == ([8, 9, 10, 11],)
     assert all(block.block_hash is not None for block in cached_blocks)
     req_c = make_request("c", [10] * 15, 16, sha256)
     blocks = manager.allocate_slots(req_c, 15)
     assert blocks is not None and blocks.get_block_ids() == ([4],)
     assert all(block.block_hash is None for block in cached_blocks)
     assert pool.get_cached_block(req_a.block_hashes[3], [0]) is None
+
+
+def test_prefix_hit_holds_cached_slab_until_takeover_by_another_group():
+    manager = make_slab_kv_cache_manager(2, "shared")
+    pool = manager.block_pool
+    other = pool.new_group_pool(blocks_per_slab=2)
+    source = make_request("source", list(range(64)), 16, sha256)
+    allocated = manager.allocate_slots(source, 64)
+    assert allocated is not None
+    manager.free(source)
+
+    hit = pool.get_cached_block(source.block_hashes[1], [0])
+    assert hit is not None and hit[0] is allocated.blocks[0][1]
+    pool.touch(hit)
+    with pytest.raises(ValueError):
+        other.get_new_blocks(1)
+    pool.free_blocks(hit)
+    assert all(pool.get_cached_block(h, [0]) for h in source.block_hashes)
+
+    assert [b.block_id for b in other.get_new_blocks(1)] == [2]
+    assert all(pool.get_cached_block(h, [0]) is None for h in source.block_hashes)
+    with pytest.raises(ValueError):
+        pool.get_new_blocks(1)
 
 
 def test_slab_cached_slab_is_not_counted_as_uncached():
@@ -7778,7 +7938,7 @@ def test_slab_chunked_prefill_completes_at_capacity(tmp_path, sharing):
         num_blocks=3,
     )
     config = make_kv_cache_config(16, 3)
-    config.slab_sharing = sharing
+    config.slab_sharing_preference = sharing
     config.kv_cache_groups = [
         replace(g, blocks_per_slab=4) for g in config.kv_cache_groups
     ]
@@ -7813,7 +7973,7 @@ def test_slab_admission_admits_blocks_the_request_already_holds():
 
 def test_slab_shared_preserves_reserved_headroom():
     config = make_kv_cache_config(16, 3)
-    config.slab_sharing = "shared"
+    config.slab_sharing_preference = "shared"
     config.kv_cache_groups = [
         replace(group, blocks_per_slab=4) for group in config.kv_cache_groups
     ]
@@ -7833,7 +7993,7 @@ def test_slab_shared_preserves_reserved_headroom():
 
 def test_slab_shared_leaves_each_pool_its_minimum():
     config = make_kv_cache_config(16, 4)
-    config.slab_sharing = "shared"
+    config.slab_sharing_preference = "shared"
     (group,) = config.kv_cache_groups
     config.kv_cache_groups = [
         replace(group, blocks_per_slab=4),
@@ -7853,3 +8013,64 @@ def test_slab_shared_leaves_each_pool_its_minimum():
     assert blocks is not None
     assert blocks.get_block_ids() == ([5], [3])
     assert manager.block_pool.get_num_free_blocks() == 0
+
+
+def test_shared_admission_budgets_clean_slab_before_evicting_a_cached_hole():
+    config = make_kv_cache_config(16, 4)
+    config.slab_sharing_preference = "shared"
+    (group,) = config.kv_cache_groups
+    config.kv_cache_groups = [
+        replace(group, blocks_per_slab=4),
+        new_kv_cache_group(["other"], group.distinct_specs[0], blocks_per_slab=4),
+    ]
+    manager = make_kv_cache_manager(
+        config, max_model_len=8192, enable_caching=True, hash_block_size=16
+    )
+    source = make_request("source", [1] * 64, 16, sha256)
+    allocated = manager.allocate_slots(source, 64)
+    assert allocated is not None
+    a, b = allocated.blocks
+    first, second = (m.block_pool for m in manager.coordinator.single_type_managers)
+    first.touch(a[:1])
+    second.touch(b)
+    manager.free(source)
+
+    # Both groups would take the last clean slab.
+    request = make_request("next", [2] * 16, 16, sha256)
+    assert manager.allocate_slots(request, 16) is None
+    assert first.get_num_free_blocks() == 1
+    assert all(first.get_cached_block(h, [0]) for h in source.block_hashes)
+
+    # Make one of the held slab's holes writable for group 0.
+    first.evict_blocks({a[1].block_id})
+    blocks = manager.allocate_slots(request, 16)
+    assert blocks is not None
+    assert blocks.blocks[0][0] is a[1]
+    assert blocks.blocks[1][0].block_id == 12
+    assert first.get_num_free_blocks() == 0
+    assert sum(bool(first.get_cached_block(h, [0])) for h in source.block_hashes) == 3
+
+
+def test_shared_admission_accounts_for_reactivating_two_idle_slabs():
+    config = make_kv_cache_config(16, 3)
+    config.slab_sharing_preference = "shared"
+    config.kv_cache_groups = [
+        replace(group, blocks_per_slab=2) for group in config.kv_cache_groups
+    ]
+    manager = make_kv_cache_manager(
+        config, max_model_len=8192, enable_caching=True, hash_block_size=16
+    )
+    pool = manager.block_pool
+    blocks = pool.get_new_blocks(4)
+    pool.free_blocks([blocks[1], blocks[3], blocks[0], blocks[2]])
+
+    with pytest.raises(ValueError):
+        pool.get_new_blocks(5)
+
+    # The queue head (3) and its successor (4) belong to different idle slabs.
+    request = make_request("next", [1] * 32, 16, sha256)
+    assert manager.allocate_slots(request, 32, reserved_blocks=1) is None
+    assert pool.get_num_free_blocks() == 2
+    allocated = manager.allocate_slots(request, 32)
+    assert allocated is not None and allocated.get_block_ids() == ([3, 4],)
+    assert pool.get_num_free_blocks() == 0
