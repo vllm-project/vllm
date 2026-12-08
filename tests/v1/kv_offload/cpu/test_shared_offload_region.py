@@ -1104,8 +1104,9 @@ def test_multiprocess_race_construct_and_write(iid):
 
 def test_cleanup_creator_all_effects(iid):
     """cleanup() on the creator closes mmap, closes fd, and removes the file."""
-    r = _make_region(iid)
+    r = _make_region(iid, unlink_owner=False)
     path = r.mmap_path
+    assert os.path.exists(path)
     # captured before cleanup(), which clears both attributes on the region
     fd = r.fd
     mmap_obj = r.mmap_obj
@@ -1139,21 +1140,6 @@ def test_cleanup_non_creator_all_effects(iid):
             os.fstat(fd1)  # fd should be closed
     finally:
         r0.cleanup()
-        _cleanup_file(path)
-
-
-def test_joiner_owner_unlinks_without_barrier(iid):
-    """An owner without a barrier unlinks after mapping the shared file."""
-    initializer = _make_region(iid, unlink_owner=False)
-    owner = _make_region(iid, unlink_owner=True)
-    path = initializer.mmap_path
-    try:
-        initializer.cleanup()
-        assert not os.path.exists(path)
-        owner.cleanup()
-    finally:
-        initializer.cleanup()
-        owner.cleanup()
         _cleanup_file(path)
 
 
@@ -1774,19 +1760,16 @@ def test_barrier_failure_unlinks_local_owner_and_raises(iid, populate_shard):
     assert not os.path.exists(path)
 
 
-def test_ready_joiners_unlink_after_barrier(iid, monkeypatch):
-    """Local rank 0 must unlink a ready stale file without an initializer."""
-    initializer = _make_region(iid, unlink_owner=False)
-    path = initializer.mmap_path
-    initializer.cleanup()
-    assert os.path.exists(path)
+@pytest.mark.parametrize("barrier", [None, lambda: None], ids=["no-barrier", "barrier"])
+def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
+    """The designated owner must unlink even if the creator has already exited."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = tmp_path / f"vllm_offload_{iid}.mmap"
+    with path.open("xb") as stale:
+        stale.truncate(4 * PAGE_SIZE)
 
-    joiner = _make_region(iid, barrier=lambda: None, unlink_owner=True)
-    try:
-        assert not os.path.exists(path)
-    finally:
-        joiner.cleanup()
-        _cleanup_file(path)
+    with _region(iid, barrier=barrier, unlink_owner=True):
+        assert not path.exists()
 
 
 @pytest.mark.parametrize("replicated", [False, True])

@@ -611,13 +611,10 @@ class SharedOffloadRegion:
         except Exception:
             logger.warning("Failed to unlink path %s", self.mmap_path, exc_info=True)
 
-    def unlink_if_creator(self) -> None:
-        """Remove our files if the scheduler never got to unlink them."""
-        if self._created_for_peers and self.fd is not None:
-            self._unlink_for_abort()
-
     def cleanup(self) -> None:
         """Release resources owned by this process during normal shutdown."""
+        if self._created_for_peers and self.fd is not None:
+            self._unlink_for_abort()
         self._cleanup_local_resources()
 
     def abort_startup_cleanup(self) -> None:
