@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use serial_test::file_serial;
 use tokio::time::timeout;
 use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _, ChatBackend, ChatEvent,
     ChatLlm, ChatMessage, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatRole,
     ChatTextBackend, ChatTool, ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor,
-    DynChatRenderer, FinishReason, GenerationPromptMode, ModelRegistry,
+    DynChatRenderer, FinishReason, GenerationPromptMode, LoadModelBackendsOptions, ModelRegistry,
     NewChatOutputProcessorOptions, ParserSelection, RenderedPrompt, ResolvedParsers,
-    ResolvedToolContext, SamplingParams, register_builtin_models,
+    ResolvedToolContext, SamplingParams, load_model_backends, register_builtin_models,
 };
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
@@ -31,7 +32,7 @@ use vllm_llm::EngineCoreLlm;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob, Prompt,
-    TextBackend,
+    TextBackend, TextDecodeOptions, TextLlm,
 };
 use vllm_tokenizer::Tokenizer as _;
 use vllm_tokenizer::test_utils::TestTokenizer;
@@ -433,6 +434,7 @@ async fn chat_streams_text_events() {
         backend,
     )
     .await;
+    assert!(!chat.has_output_parser());
 
     let mut stream = chat.chat(sample_request("chat-1")).await.unwrap();
 
@@ -1340,6 +1342,207 @@ async fn chat_collect_message_preserves_tool_call_arguments_in_final_only_mode()
         message.message.tool_calls().next().unwrap().arguments,
         r#"{"city":"Paris"}"#
     );
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    chat.shutdown().await.unwrap();
+}
+
+/// `derender_n` parses the output of an already tokenized prompt: no chat
+/// template is rendered, and the parsers start from the given prompt, here
+/// one that already opened a reasoning block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn derender_parses_output_of_tokenized_prompt_without_rendering() {
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let mut prompt_token_ids = bytes_to_token_ids(b"user: weather?\nassistant:");
+    prompt_token_ids.extend(token_ids("<think>"));
+    let expected_prompt_token_ids = prompt_token_ids.clone();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-chat-derender".to_vec(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                assert_eq!(
+                    decode_prompt_token_ids(&request).unwrap(),
+                    expected_prompt_token_ids
+                );
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![
+                            request_output(
+                                "chat-derender",
+                                token_ids("Need tool.</think>"),
+                                None,
+                                None,
+                            ),
+                            request_output(
+                                "chat-derender",
+                                bytes_to_token_ids(
+                                    b"<tool_call>\n{\"name\":\"get_weather\", \"arguments\":{\"city\":\"Paris\"}}\n</tool_call>",
+                                ),
+                                Some(EngineCoreFinishReason::Stop),
+                                None,
+                            ),
+                        ],
+                        finished_requests: Some(BTreeSet::from(["chat-derender".to_string()])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    // Rendering a chat template would fail on this backend.
+    let backend: Arc<dyn ChatTextBackend> = Arc::new(FakeChatBackend {
+        has_template: false,
+        ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+    });
+    let chat = connect_chat_llm_with_ipc(
+        EngineCoreClientConfig::new_single(handshake_address),
+        &ipc,
+        backend,
+    )
+    .await;
+    assert!(chat.has_output_parser());
+
+    let text_request = vllm_text::TextRequest {
+        request_id: "chat-derender".to_string(),
+        prompt: Prompt::TokenIds(prompt_token_ids),
+        sampling_params: SamplingParams {
+            max_tokens: Some(64),
+            ..Default::default()
+        },
+        ..vllm_text::TextRequest::for_test()
+    };
+    let tool_context = sample_tool_request("chat-derender").tool_context;
+    let mut streams = chat
+        .derender_n(text_request, tool_context, std::num::NonZeroU32::MIN)
+        .await
+        .unwrap();
+    assert_eq!(streams.len(), 1);
+    let collected = streams.pop().unwrap().collect_message().await.unwrap();
+
+    assert_eq!(collected.message.reasoning().as_deref(), Some("Need tool."));
+    assert_eq!(collected.message.text(), "");
+    let tool_calls = collected.message.tool_calls().collect::<Vec<_>>();
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].name, "get_weather");
+    assert_eq!(tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+    assert_eq!(collected.finish_reason, FinishReason::Stop(None));
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    chat.shutdown().await.unwrap();
+}
+
+/// When a parser requires special tokens (`preserve_special_tokens() == true`),
+/// `derender_n` overrides an explicit `skip_special_tokens = Some(true)` on the
+/// incoming `TextRequest` so detokenization keeps the protocol markers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[file_serial(hf_gemma4)]
+async fn derender_preserves_special_tokens_for_parser_despite_skip_special_tokens() {
+    let backends = load_model_backends(
+        "google/gemma-4-E4B-it",
+        LoadModelBackendsOptions {
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            language_model_only: true,
+            ..Default::default()
+        },
+        &builtin_registry(),
+    )
+    .await
+    .unwrap();
+    let tokenizer = backends.text_backend.tokenizer();
+    let prompt_token_ids = tokenizer
+        .encode(
+            "<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n",
+            false,
+        )
+        .unwrap();
+    let output_token_ids = tokenizer
+        .encode(
+            "<|channel>thought\nNeed tool.<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>",
+            false,
+        )
+        .unwrap();
+
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-chat-derender-special".to_vec(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let _ = recv_engine_message(dealer).await;
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(
+                            "chat-derender-special",
+                            output_token_ids,
+                            Some(EngineCoreFinishReason::Stop),
+                            None,
+                        )],
+                        finished_requests: Some(BTreeSet::from([
+                            "chat-derender-special".to_string()
+                        ])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let client = EngineCoreClient::connect(
+        EngineCoreClientConfig::new_single(handshake_address).with_local_input_output_addresses(
+            Some(ipc.input_endpoint()),
+            Some(ipc.output_endpoint()),
+        ),
+    )
+    .await
+    .unwrap();
+    let chat = ChatLlm::new(
+        TextLlm::new(
+            EngineCoreLlm::new(client).with_request_id_randomization(false),
+            backends.text_backend,
+        ),
+        backends.chat_backend,
+    );
+    assert!(chat.has_output_parser());
+
+    let text_request = vllm_text::TextRequest {
+        request_id: "chat-derender-special".to_string(),
+        prompt: Prompt::TokenIds(prompt_token_ids),
+        decode_options: TextDecodeOptions {
+            skip_special_tokens: Some(true),
+            ..Default::default()
+        },
+        ..vllm_text::TextRequest::for_test()
+    };
+    let tool_context = sample_tool_request("chat-derender-special").tool_context;
+    let mut streams = chat
+        .derender_n(text_request, tool_context, std::num::NonZeroU32::MIN)
+        .await
+        .unwrap();
+    let collected = streams.pop().unwrap().collect_message().await.unwrap();
+
+    assert_eq!(collected.message.reasoning().as_deref(), Some("Need tool."));
+    assert_eq!(collected.message.text(), "");
+    let tool_calls = collected.message.tool_calls().collect::<Vec<_>>();
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].name, "get_weather");
+    assert_eq!(tool_calls[0].arguments, r#"{"city": "Paris"}"#);
+    assert_eq!(collected.finish_reason, FinishReason::Stop(None));
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
