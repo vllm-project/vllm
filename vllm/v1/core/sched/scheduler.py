@@ -62,6 +62,7 @@ from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutp
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
+    SlidingWindowSpec,
     get_mamba_prefill_checkpoint_position,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -440,11 +441,21 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
+        managers = self.kv_cache_manager.coordinator.single_type_managers
         self.dead_branches: DeadBranches | None = (
             DeadBranches(
                 self.kv_cache_manager.block_pool,
                 hash_block_size,
-                [g.kv_cache_spec.block_size for g in kv_cache_config.kv_cache_groups],
+                [m.block_size for m in managers],
+                sliding_windows=[
+                    m.kv_cache_spec.sliding_window
+                    if isinstance(m.kv_cache_spec, SlidingWindowSpec)
+                    and m.kv_cache_spec.prefix_cacheable
+                    else None
+                    for m in managers
+                ],
+                hit_alignment=self.block_size,
+                eagle_groups=[m.use_eagle for m in managers],
             )
             if self.cache_config.enable_prefix_caching
             else None
@@ -3613,6 +3624,18 @@ class Scheduler(SchedulerInterface):
         self._set_kv_fetch_stage(request, None)
         if hasattr(self, "_clear_inflight_kv_load"):
             self._clear_inflight_kv_load(request.request_id)
+        if (
+            request.status != RequestStatus.FINISHED_ERROR
+            and not request.prefill_only
+            and request.num_output_tokens > 0
+        ):
+            processed_tokens = min(
+                request.num_tokens,
+                request.num_computed_tokens
+                - max(request.num_in_flight_tokens, request.num_output_placeholders),
+            )
+            if processed_tokens > request.num_prompt_tokens:
+                self.kv_cache_manager.cache_finished_blocks(request, processed_tokens)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing

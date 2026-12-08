@@ -5476,6 +5476,436 @@ def test_hybrid_local_kv_retention_mtp_reuses_latest_boundary():
     assert [len(blocks) for blocks in computed_blocks.blocks] == [2, 8]
 
 
+@pytest.mark.parametrize("use_eagle", [False, True])
+def test_swa_end_of_decode_checkpoint_caches_reply_under_sparse_retention(
+    use_eagle: bool,
+):
+    """Caching the end-of-decode SWA window under sparse retention lets the
+    next turn hit past the assistant reply, including when the window overlaps
+    already-cached prompt blocks."""
+    block_size = 16
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["full"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["swa"],
+                SlidingWindowSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                    # Retain one extra block when EAGLE needs a peek block.
+                    extra_retained_tokens=block_size if use_eagle else 0,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+        use_eagle=use_eagle,
+    )
+
+    # First check an overlapping short reply (prompt=48, decode=16 -> 64):
+    # prompt checkpoint already hashed SWA block 1 (for use_eagle=False: [0, 1],
+    # for use_eagle=True: [0, 1, 2]); end-of-decode overlaps without re-hashing
+    # already-hashed blocks.
+    prompt0 = list(range(3 * block_size))
+    req0 = make_request("0", prompt0, block_size, sha256)
+    computed, hit, _ = manager.get_computed_blocks(req0)
+    assert hit == 0
+    assert manager.allocate_slots(req0, len(prompt0), 0, computed) is not None
+    req0.num_computed_tokens = len(prompt0)
+    for tok in range(1000, 1000 + block_size):
+        req0.append_output_token_ids(tok)
+        assert manager.allocate_slots(req0, 1) is not None
+        req0.num_computed_tokens += 1
+    manager.cache_finished_blocks(req0, req0.num_computed_tokens)
+    full_tokens_0 = list(req0.all_token_ids)
+    manager.free(req0)
+
+    # Next turn extending past the short reply hits 64 (or 48 with EAGLE drop).
+    turn2_prompt = full_tokens_0 + list(range(2000, 2000 + 2 * block_size))
+    req1 = make_request("1", turn2_prompt, block_size, sha256)
+    computed, hit, _ = manager.get_computed_blocks(req1)
+    expected_hit_1 = 3 * block_size if use_eagle else 4 * block_size
+    assert hit == expected_hit_1
+
+    # Now decode a longer 3-block reply (48 tokens) from turn2 so the SWA
+    # window moves past turn2's prompt checkpoint.
+    assert manager.allocate_slots(req1, len(turn2_prompt) - hit, hit, computed)
+    req1.num_computed_tokens = len(turn2_prompt)
+    for tok in range(3000, 3000 + 3 * block_size):
+        req1.append_output_token_ids(tok)
+        assert manager.allocate_slots(req1, 1) is not None
+        req1.num_computed_tokens += 1
+    manager.cache_finished_blocks(req1, req1.num_computed_tokens)
+    full_tokens_1 = list(req1.all_token_ids)
+    manager.free(req1)
+
+    turn3_prompt = full_tokens_1 + list(range(4000, 4000 + 2 * block_size))
+    req2 = make_request("2", turn3_prompt, block_size, sha256)
+    _, hit2, _ = manager.get_computed_blocks(req2)
+    expected_hit_2 = (
+        len(full_tokens_1) - block_size if use_eagle else len(full_tokens_1)
+    )
+    assert hit2 == expected_hit_2
+
+
+def test_swa_end_of_decode_checkpoint_skips_incomplete_window():
+    """Do not cache orphan end-of-decode blocks if a block in the target
+    sliding window is already null and absent from the block pool."""
+    block_size = 16
+    kv_cache_config = make_kv_cache_config_hybrid_model(
+        block_size, num_blocks=100, sliding_window_blocks=2
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    prompt = list(range(3 * block_size))
+    req = make_request("0", prompt, block_size, sha256)
+    computed, hit, _ = manager.get_computed_blocks(req)
+    assert manager.allocate_slots(req, len(prompt), hit, computed) is not None
+    req.num_computed_tokens = len(prompt)
+    for tok in range(1000, 1000 + 3 * block_size):
+        req.append_output_token_ids(tok)
+        assert manager.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+
+    # Null out block 4 (start of the [4, 6) end-of-decode window) without
+    # caching it in the pool.
+    swa_mgr = manager.coordinator.single_type_managers[1]
+    swa_mgr._remove_blocks_in_range(req.request_id, 0, 5)
+    assert manager.block_pool.get_cached_block(req.block_hashes[4], [1]) is None
+
+    manager.cache_finished_blocks(req, req.num_computed_tokens)
+    # Block 5 must not be cached as an unreachable orphan.
+    assert manager.block_pool.get_cached_block(req.block_hashes[5], [1]) is None
+    manager.free(req)
+
+
+def test_swa_end_of_decode_checkpoint_emits_valid_kv_cache_events():
+    """End-of-decode SWA caching emits BlockStored only for newly cached tail
+    blocks, with the exact parent_block_hash of the overlap boundary."""
+    from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+
+    block_size = 16
+    kv_cache_config = make_kv_cache_config_hybrid_model(
+        block_size, num_blocks=100, sliding_window_blocks=3
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+        enable_kv_cache_events=True,
+    )
+    # Prompt=64 (4 blocks): prompt checkpoint caches SWA blocks [0, 1, 2].
+    prompt = list(range(4 * block_size))
+    req = make_request("0", prompt, block_size, sha256)
+    computed, hit, _ = manager.get_computed_blocks(req)
+    assert manager.allocate_slots(req, len(prompt), hit, computed) is not None
+    req.num_computed_tokens = len(prompt)
+    # Decode 16 tokens -> 80 tokens (5 blocks): target window is [2, 5).
+    # Block 2 is already cached from prefill, so only [3, 4] are newly cached.
+    for tok in range(1000, 1000 + block_size):
+        req.append_output_token_ids(tok)
+        assert manager.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+    manager.take_events()  # drain prefill + decode full-attention events
+
+    manager.cache_finished_blocks(req, req.num_computed_tokens)
+    events = manager.take_events()
+    swa_stored = [e for e in events if isinstance(e, BlockStored) and e.group_idx == 1]
+    assert len(swa_stored) == 1
+    assert swa_stored[0].block_hashes == [
+        maybe_convert_block_hash(req.block_hashes[3]),
+        maybe_convert_block_hash(req.block_hashes[4]),
+    ]
+    assert swa_stored[0].parent_block_hash == maybe_convert_block_hash(
+        req.block_hashes[2]
+    )
+    manager.free(req)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_scheduler_end_of_decode_swa_cache_dead_branches_and_guards(
+    async_scheduling: bool, monkeypatch
+):
+    """Real Scheduler / AsyncScheduler caches end-of-decode SWA checkpoints
+    before connector handoff and block free, excludes in-flight tokens and
+    FINISHED_ERROR requests, and composes with DeadBranches."""
+    from vllm.config import CacheConfig, ModelConfig, ParallelConfig, SchedulerConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorBase_V1,
+        SupportsHMA,
+    )
+    from vllm.v1.core.sched import dead_branches
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    monkeypatch.setattr(dead_branches, "ENABLED", True)
+    init_none_hash(sha256)
+    block_size = 16
+    eos_token = 99_999
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=2048,
+            max_model_len=2048,
+            enable_chunked_prefill=True,
+            async_scheduling=async_scheduling,
+            is_encoder_decoder=False,
+            watermark=0.0,
+        ),
+        model_config=ModelConfig(
+            model="facebook/opt-125m",
+            trust_remote_code=True,
+            dtype="float16",
+            seed=42,
+            max_model_len=2048,
+        ),
+        cache_config=CacheConfig(
+            block_size=block_size,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=True,
+        ),
+        parallel_config=ParallelConfig(),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=400,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["full"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["swa"],
+                SlidingWindowSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            ),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    vllm_config.cache_config.num_gpu_blocks = 400
+    register_all_kvcache_specs(vllm_config)
+    sched_cls = AsyncScheduler if async_scheduling else Scheduler
+    scheduler = sched_cls(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=block_size,
+        log_stats=False,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+    # Spy connector verifying end-of-decode SWA blocks are already hashed when
+    # _connector_finished runs.
+    connector_saw_hashed_tail: list[bool] = []
+
+    class _SpyConnector(KVConnectorBase_V1, SupportsHMA):
+        def __init__(self) -> None:
+            self._connector_metadata = None
+            self._vllm_config = vllm_config
+            self._role = KVConnectorRole.SCHEDULER
+            self._kv_cache_config = kv_cache_config
+
+        def start_load_kv(self, forward_context, **kwargs):
+            return None
+
+        def wait_for_layer_load(self, layer_name: str):
+            return None
+
+        def save_kv_layer(self, layer_name: str, kv_layer, attn_metadata, **kwargs):
+            return None
+
+        def wait_for_save(self):
+            return None
+
+        def get_num_new_matched_tokens(self, request, num_computed_tokens):
+            return 0, False
+
+        def update_state_after_alloc(self, request, blocks, num_external_tokens):
+            return None
+
+        def build_connector_meta(self, scheduler_output):
+            return None
+
+        def request_finished_all_groups(self, request, block_ids):
+            pool = scheduler.kv_cache_manager.block_pool
+            swa_ids = block_ids[1]
+            processed = min(
+                request.num_tokens,
+                request.num_computed_tokens
+                - max(request.num_in_flight_tokens, request.num_output_placeholders),
+            )
+            num_full = processed // block_size
+            if num_full >= 2 and request.status != RequestStatus.FINISHED_ERROR:
+                tail_hashed = all(
+                    pool.blocks[bid].block_hash is not None
+                    for bid in swa_ids[num_full - 2 : num_full]
+                )
+                # Any optimistic in-flight block past `num_full` must stay unhashed.
+                inflight_unhashed = all(
+                    pool.blocks[bid].block_hash is None for bid in swa_ids[num_full:]
+                )
+                connector_saw_hashed_tail.append(tail_hashed and inflight_unhashed)
+            return False, None
+
+    scheduler.connector = _SpyConnector()
+    hasher = get_request_block_hasher(block_size, sha256)
+
+    def _make_req(req_id: str, prompt: list[int], session_id: str) -> Request:
+        params = SamplingParams(max_tokens=128)
+        params.update_from_generation_config({}, eos_token_id=eos_token)
+        return Request(
+            request_id=req_id,
+            prompt_token_ids=prompt,
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=hasher,
+            session_id=session_id,
+        )
+
+    def _run_chat_turn(
+        req_id: str, prompt: list[int], gen_tokens: list[int], session_id: str
+    ) -> tuple[int, list[int]]:
+        req = _make_req(req_id, prompt, session_id)
+        scheduler.add_request(req)
+        # First schedule runs prefill and records prefix-cache hit.
+        out = scheduler.schedule()
+        hit = len(prompt) - out.num_scheduled_tokens[req_id]
+        pending: list[SchedulerOutput] = [out]
+        for tok in [*gen_tokens, eos_token]:
+            if async_scheduling:
+                # Overlap the next optimistic step while the current step runs.
+                pending.append(scheduler.schedule())
+            step_out = pending.pop(0)
+            req_ids = list(step_out.num_scheduled_tokens.keys())
+            mro = ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[tok] for _ in req_ids],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            )
+            scheduler.update_from_output(step_out, mro)
+            if req.is_finished():
+                break
+            if not async_scheduling:
+                pending.append(scheduler.schedule())
+        assert req.is_finished()
+        # Drain any stale in-flight async step left over after stop.
+        while pending:
+            stale = pending.pop(0)
+            req_ids = list(stale.num_scheduled_tokens.keys())
+            scheduler.update_from_output(
+                stale,
+                ModelRunnerOutput(
+                    req_ids=req_ids,
+                    sampled_token_ids=[[0] for _ in req_ids],
+                    logprobs=None,
+                    prompt_logprobs_dict={},
+                    pooler_output=[],
+                ),
+            )
+        # Return tokens with finalized KV (everything before final EOS).
+        return hit, list(req.all_token_ids[:-1])
+
+    # Turn 1: prompt=64, 48 computed output tokens (+ EOS) -> 112 tokens (7 blks).
+    hit1, hist1 = _run_chat_turn(
+        "t1", list(range(100, 164)), list(range(1000, 1048)), "s1"
+    )
+    assert hit1 == 0
+    assert connector_saw_hashed_tail == [True]
+
+    # Turn 2: extends Turn 1's reply by 48 tokens -> hits all 112 tokens
+    # (instead of stopping at Turn 1's 48-token prompt checkpoint).
+    hit2, hist2 = _run_chat_turn(
+        "t2", hist1 + list(range(200, 248)), list(range(2000, 2048)), "s1"
+    )
+    assert hit2 == 112
+
+    # Turn 3: extends Turn 2's reply (208 tokens) -> hits 208 and DeadBranches
+    # drops Turn 2's superseded prompt checkpoint block.
+    hit3, _ = _run_chat_turn(
+        "t3", hist2 + list(range(300, 348)), list(range(3000, 3048)), "s1"
+    )
+    assert hit3 == 208
+    assert scheduler.dead_branches is not None
+    assert scheduler.dead_branches.dropped_blocks > 0
+
+    # FINISHED_ERROR guard: a request terminated with FINISHED_ERROR must not
+    # cache its end-of-decode SWA window.
+    err_prompt = list(range(5000, 5064))
+    err_req = _make_req("err", err_prompt, "s-err")
+    scheduler.add_request(err_req)
+    out = scheduler.schedule()
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["err"],
+            sampled_token_ids=[[6000]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    for tok in range(6001, 6001 + 2 * block_size):
+        out = scheduler.schedule()
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=["err"],
+                sampled_token_ids=[[tok]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+    scheduler.finish_requests(["err"], RequestStatus.FINISHED_ERROR)
+    # Prompt checkpoint was at 48 (blocks [1, 2]); decode blocks 4, 5 stay uncached.
+    assert (
+        scheduler.kv_cache_manager.block_pool.get_cached_block(
+            err_req.block_hashes[5], [1]
+        )
+        is None
+    )
+
+
 def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
     """EAGLE resend and extension reuse the same retained checkpoint.
 

@@ -675,6 +675,11 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def cache_finished_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        """Cache final sparse-retention checkpoints for a finished request."""
+        if self.enable_caching:
+            self.coordinator.cache_finished_blocks(request, num_computed_tokens)
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted

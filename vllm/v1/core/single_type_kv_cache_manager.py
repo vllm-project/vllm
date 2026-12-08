@@ -622,6 +622,15 @@ class SingleTypeKVCacheManager(ABC):
                 self._joint_cache_reused_blocks.pop(request.request_id, None)
         self.num_cached_block[request.request_id] = num_full_blocks
 
+    def cache_finished_blocks(
+        self,
+        request: Request,
+        boundary_tokens: int,
+        retention_interval: int | None = None,
+    ) -> None:
+        """Cache any final sparse-retention checkpoint before request free."""
+        return
+
     @classmethod
     def reachable_block_mask(
         cls,
@@ -1226,6 +1235,98 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                     mask[j - start_block] = True
 
         return mask
+
+    def cache_finished_blocks(
+        self,
+        request: Request,
+        boundary_tokens: int,
+        retention_interval: int | None = None,
+    ) -> None:
+        """Cache the end-of-decode window at ``boundary_tokens`` under sparse
+        retention so a follow-up turn can resume past the assistant reply.
+        """
+        if retention_interval is None or not self.kv_cache_spec.prefix_cacheable:
+            return
+        alignment_tokens = self.cache_hit_alignment_tokens
+        if alignment_tokens is None or alignment_tokens % self.block_size != 0:
+            return
+        blocks = self.req_to_blocks.get(request.request_id)
+        if not blocks:
+            return
+
+        shift = 1 if self.use_eagle else 0
+        aligned_hit = boundary_tokens // alignment_tokens * alignment_tokens
+        if aligned_hit == 0:
+            return
+        end = aligned_hit // self.block_size + shift
+        num_hashed_blocks = (
+            len(request.block_hashes)
+            * self.block_pool.hash_block_size
+            // self.block_size
+        )
+        if end > len(blocks) or end > num_hashed_blocks:
+            return
+
+        need = self._contiguous_blocks_for_hit(
+            window_size=self.sliding_window,
+            block_size=self.block_size,
+            use_eagle=self.use_eagle,
+        )
+        start = max(0, end - need)
+        if start >= end:
+            return
+
+        # Skip caching if any block in the target window was nulled and is no
+        # longer in the pool, so we never insert unreachable orphan blocks.
+        resolved_hashes = None
+        for i in range(start, end):
+            if blocks[i].is_null:
+                if resolved_hashes is None:
+                    resolved_hashes = resolve_block_hashes(
+                        request.block_hashes,
+                        self.block_pool.hash_block_size,
+                        self.block_size,
+                    )
+                if (
+                    self.block_pool.get_cached_block(
+                        resolved_hashes[i], [self.kv_cache_group_id]
+                    )
+                    is None
+                ):
+                    return
+
+        # Hash contiguous runs of live uncached blocks so already-hashed
+        # overlap blocks are skipped and KV event parent hashes stay exact.
+        run_start: int | None = None
+        for i in range(start, end + 1):
+            blk = blocks[i] if i < end else None
+            needs_cache = (
+                blk is not None
+                and not blk.is_null
+                and (
+                    blk.block_hash is None
+                    or (
+                        blk.block_hash_num_tokens is not None
+                        and blk.block_hash_num_tokens < (i + 1) * self.block_size
+                    )
+                )
+            )
+            if needs_cache and run_start is None:
+                run_start = i
+            elif not needs_cache and run_start is not None:
+                self.block_pool.cache_full_blocks(
+                    request=request,
+                    blocks=blocks,
+                    num_cached_blocks=run_start,
+                    num_full_blocks=i,
+                    block_size=self.block_size,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                )
+                run_start = None
+
+        self.num_cached_block[request.request_id] = max(
+            self.num_cached_block.get(request.request_id, 0), end
+        )
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.

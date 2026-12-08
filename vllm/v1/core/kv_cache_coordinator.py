@@ -18,6 +18,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
     SingleTypeKVCacheManager,
+    SlidingWindowManager,
     get_manager_for_kv_cache_spec,
 )
 from vllm.v1.kv_cache_interface import (
@@ -394,6 +395,59 @@ class KVCacheCoordinator(ABC):
                 self.get_num_cacheable_tokens(num_computed_tokens, group_id),
                 retention_interval=self.retention_interval,
                 replay_boundaries=boundaries,
+            )
+
+    def cache_finished_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        """Cache final end-of-decode sparse-retention checkpoints before free."""
+        if self.retention_interval is None:
+            return
+        if not any(
+            isinstance(m, SlidingWindowManager)
+            and m.enable_caching
+            and m.kv_cache_spec.prefix_cacheable
+            for m in self.single_type_managers
+        ):
+            return
+        if self.retention_interval == 0 and any(
+            isinstance(m, MambaManager) for m in self.single_type_managers
+        ):
+            return
+
+        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+        alignment_tokens = self.scheduler_block_size
+        if isinstance(self, HybridKVCacheCoordinator):
+            alignment_tokens = self._cache_hit_alignment_tokens
+
+        # Highest aligned hit boundary every caching group can serve for an
+        # extending follow-up prompt (accounting for EAGLE block drops).
+        boundary_tokens: int | None = None
+        for group_id, manager in enumerate(self.single_type_managers):
+            if not manager.enable_caching or not manager.kv_cache_spec.prefix_cacheable:
+                continue
+            usable = min(
+                self.get_num_cacheable_tokens(num_computed_tokens, group_id),
+                num_hashed_tokens,
+            )
+            group_blocks_tokens = usable // manager.block_size * manager.block_size
+            if manager.use_eagle:
+                drop_unit = min(alignment_tokens, manager.block_size)
+                group_blocks_tokens = max(0, group_blocks_tokens - drop_unit)
+            group_boundary = group_blocks_tokens // alignment_tokens * alignment_tokens
+            boundary_tokens = (
+                group_boundary
+                if boundary_tokens is None
+                else min(boundary_tokens, group_boundary)
+            )
+        if not boundary_tokens:
+            return
+
+        for manager in self.single_type_managers:
+            if not manager.enable_caching:
+                continue
+            manager.cache_finished_blocks(
+                request,
+                boundary_tokens,
+                retention_interval=self.retention_interval,
             )
 
     def emit_cached_block_events(
