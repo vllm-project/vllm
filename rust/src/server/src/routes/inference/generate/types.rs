@@ -274,4 +274,23 @@ mod tests {
         .expect("`stream: null` is accepted");
         assert!(!request.stream);
     }
+
+    /// Python accepts `top_k: -1` as disabled, like `0`, and rejects values
+    /// below `-1`.
+    #[test]
+    fn top_k_accepts_python_disable_sentinels() {
+        let parse = |top_k: serde_json::Value| {
+            serde_json::from_value::<GenerateRequest>(json!({
+                "token_ids": [11, 22],
+                "sampling_params": {"top_k": top_k},
+            }))
+            .map(|request| request.sampling_params.inner.top_k)
+        };
+        assert_eq!(parse(json!(null)).unwrap(), None);
+        assert_eq!(parse(json!(-1)).unwrap(), Some(0));
+        assert_eq!(parse(json!(0)).unwrap(), Some(0));
+        assert_eq!(parse(json!(32)).unwrap(), Some(32));
+        let error = parse(json!(-2)).expect_err("top_k below -1 is rejected");
+        assert!(error.to_string().contains("top_k must be -1, 0, or a positive integer, got -2"));
+    }
 }

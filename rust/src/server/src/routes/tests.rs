@@ -1656,6 +1656,39 @@ async fn generate_rejects_unparsable_data_parallel_rank_header() {
     );
 }
 
+/// Python accepts `top_k: -1` as disabled; generate lowers it like `0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_top_k_minus_one() {
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-generate-top-k-minus-one",
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let params = request.sampling_params.as_ref().expect("sampling params");
+            assert_eq!(params.top_k, 0);
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({"token_ids": [11, 22], "sampling_params": {"top_k": -1}}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
 /// Like Python, `/inference/v1/abort_requests` parses its body as JSON
 /// whatever the `Content-Type`, and `request_ids` is a required string or list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
