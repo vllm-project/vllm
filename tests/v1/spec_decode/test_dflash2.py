@@ -999,3 +999,50 @@ def test_top_k_tokens_stay_in_the_processor_vocabulary(default_vllm_config):
     _, ids = processor.get_top_k_tokens(head, hidden_states, 4)
     assert (ids < vocab_size).all()
     assert (processor.get_top_tokens(head, hidden_states) < vocab_size).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@torch.inference_mode()
+def test_beam_conv_residual_norm_batch_invariant(monkeypatch: pytest.MonkeyPatch):
+    """VLLM_BATCH_INVARIANT=1 keeps conv_residual_norm bitwise identical across
+    the 256 and 4096 row num_warps thresholds."""
+    from vllm.models.beam import conv_residual_norm
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    torch.manual_seed(0)
+    width, query, group, taps = 4096, 8, 16, 2
+    ref_r = 256
+    max_r = 4096
+    hidden = torch.randn(max_r, width, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn_like(hidden)
+    weight = torch.ones(width, device="cuda", dtype=torch.bfloat16) + (
+        0.1 * torch.randn(width, device="cuda", dtype=torch.bfloat16)
+    )
+    base = torch.randn(taps, width, device="cuda", dtype=torch.bfloat16)
+    delta = torch.randn(
+        max_r, taps, width // group, device="cuda", dtype=torch.bfloat16
+    )
+
+    out_ref, res_ref = conv_residual_norm(
+        hidden[:ref_r],
+        delta[:ref_r],
+        base,
+        residual[:ref_r].clone(),
+        weight,
+        1e-6,
+        query,
+        group,
+    )
+    for r in (257, max_r):
+        out, res = conv_residual_norm(
+            hidden[:r],
+            delta[:r],
+            base,
+            residual[:r].clone(),
+            weight,
+            1e-6,
+            query,
+            group,
+        )
+        assert torch.equal(res[:ref_r], res_ref), f"Residual mismatch at rows={r}"
+        assert torch.equal(out[:ref_r], out_ref), f"Output mismatch at rows={r}"

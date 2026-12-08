@@ -716,3 +716,36 @@ def test_packed_attention_projection(rows, qkv_rows, gate_rows):
     ):
         expected = (x.double() @ weight.double().T).to(x.dtype)
         torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@torch.inference_mode()
+def test_qk_norm_rope_batch_invariant(monkeypatch: pytest.MonkeyPatch):
+    """VLLM_BATCH_INVARIANT=1 keeps beam_qk_norm_rope bitwise identical across
+    the 512 and 2048 token tile-selection thresholds."""
+    from vllm.models.beam import beam_qk_norm_rope
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    torch.manual_seed(0)
+    q_heads, k_heads, head_dim = 48, 8, 128
+    ref_m = 511
+    max_m = 2049
+    q = torch.randn(max_m, q_heads * head_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(max_m, k_heads * head_dim, device="cuda", dtype=torch.bfloat16)
+    qw = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16) + (
+        0.1 * torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+    )
+    kw = torch.ones(head_dim, device="cuda", dtype=torch.bfloat16) + (
+        0.1 * torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+    )
+    positions = torch.arange(max_m, device="cuda", dtype=torch.int64)
+
+    q_ref, k_ref = beam_qk_norm_rope(
+        q[:ref_m], k[:ref_m], qw, kw, 1e-6, positions[:ref_m], None, head_dim, 0
+    )
+    for m in (512, max_m):
+        q_out, k_out = beam_qk_norm_rope(
+            q[:m], k[:m], qw, kw, 1e-6, positions[:m], None, head_dim, 0
+        )
+        assert torch.equal(q_out[:ref_m], q_ref), f"Q mismatch at M={m}"
+        assert torch.equal(k_out[:ref_m], k_ref), f"K mismatch at M={m}"
