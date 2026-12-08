@@ -29,9 +29,8 @@ vllm-proto = "0.7"
 ```
 
 For example, import `vllm_proto::inference_client::InferenceClient`,
-`vllm_proto::control_client::ControlClient`,
-`vllm_proto::kv_events_client::KvEventsClient`, or
-`vllm_proto::render_client::RenderClient`. The vLLM frontend uses this same crate.
+`vllm_proto::control_client::ControlClient`, or
+`vllm_proto::kv_events_client::KvEventsClient`. The vLLM frontend uses this same crate.
 The package includes the canonical `.proto` files and generates bindings during
 compilation using `protox` and `tonic-prost-build`. Consumers do not need Buf
 credentials, the vLLM checkout, or a separately installed `protoc`.
