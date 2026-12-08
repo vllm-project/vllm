@@ -117,6 +117,7 @@ class PEFTHelper:
             heads = dict.fromkeys(
                 [*(self.modules_to_save or []), "classifier", "score"]
             )
+            # PEFT adds pre_classifier even if the model has no such layer, so skip it.
             heads.pop("pre_classifier", None)
             self.modules_to_save = list(heads)
         if self.use_rslora:

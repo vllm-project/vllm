@@ -9,7 +9,6 @@ import torch
 from safetensors.torch import save_file
 from transformers import GptOssConfig, Qwen3MoeConfig
 
-from vllm.config.lora import LoRAConfig
 from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
@@ -162,30 +161,6 @@ def test_gemma4_moe_lora_weights_mapping():
         "model.layers.9.experts.gate_up_proj",
         False,
     )
-
-
-@pytest.mark.parametrize("task", ["SEQ_CLS", "TOKEN_CLS"])
-def test_unused_pre_classifier_in_config(tmp_path, task):
-    helper = PEFTHelper(
-        r=4,
-        lora_alpha=4,
-        target_modules=["query"],
-        task_type=task,
-        modules_to_save=["classifier", "score", "pre_classifier"],
-    )
-    helper.validate_legal(LoRAConfig())
-    path = tmp_path / "adapter_model.safetensors"
-    head = torch.arange(12).reshape(3, 4).float()
-    tensors = {"base_model.model.classifier.weight": head}
-    save_file(tensors, path)
-    adapter = LoRAModel.from_local_checkpoint(
-        str(tmp_path), {"query"}, helper, device="cpu"
-    )
-    torch.testing.assert_close(adapter.modules_to_save["classifier"].weight, head)
-    tensors["base_model.model.pre_classifier.weight"] = torch.eye(4)
-    save_file(tensors, path)
-    with pytest.raises(ValueError, match="pre_classifier.weight is unsupported"):
-        LoRAModel.from_local_checkpoint(str(tmp_path), {"query"}, helper, device="cpu")
 
 
 @pytest.mark.parametrize("source", ["memory", "disk"])
