@@ -7473,6 +7473,71 @@ def test_delayed_kv_connector_free_keeps_scheduler_active():
     assert not scheduler.has_finished_requests()
 
 
+def test_delayed_kv_connector_free_drains_on_empty_model_runner_output():
+    """Scheduler-side KV connectors must drain delayed frees on 0-token steps
+    even when workers return EMPTY_MODEL_RUNNER_OUTPUT (kv_connector_output=None)."""
+    scheduler = create_scheduler(
+        num_blocks=5, use_kv_connector=True, kv_role="kv_producer"
+    )
+    req1, req2 = create_requests(
+        num_requests=2, num_tokens=48, max_tokens=1, req_ids=["r1", "r2"]
+    )
+    assert scheduler.connector is not None
+    pending_acks: set[str] = set()
+
+    def request_finished(request, block_ids):
+        return True, None
+
+    def update_connector_output(connector_output: KVConnectorOutput):
+        if pending_acks:
+            finished = set(pending_acks)
+            pending_acks.clear()
+            if connector_output.finished_sending is None:
+                connector_output.finished_sending = finished
+            else:
+                connector_output.finished_sending.update(finished)
+
+    scheduler.connector.request_finished = (  # type: ignore[method-assign]
+        request_finished
+    )
+    scheduler.connector.update_connector_output = (  # type: ignore[method-assign]
+        update_connector_output
+    )
+
+    # Step 1: schedule and finish req1; blocks remain pinned awaiting ACK.
+    scheduler.add_request(req1)
+    sched_out1 = scheduler.schedule()
+    assert sched_out1.total_num_scheduled_tokens == 48
+    scheduler.update_from_output(
+        sched_out1,
+        ModelRunnerOutput(
+            req_ids=[req1.request_id],
+            sampled_token_ids=[[0]],
+        ),
+    )
+    assert req1.is_finished()
+    assert req1.request_id in scheduler.requests
+    assert scheduler.has_finished_requests()
+
+    # Step 2: req2 needs 3 blocks while only 1 remains free -> 0-token step.
+    scheduler.add_request(req2)
+    sched_out2 = scheduler.schedule()
+    assert sched_out2.total_num_scheduled_tokens == 0
+
+    # Scheduler-side ACK arrives for req1 while UniprocExecutor returns
+    # EMPTY_MODEL_RUNNER_OUTPUT (kv_connector_output=None) on no_forward().
+    pending_acks.add(req1.request_id)
+    scheduler.update_from_output(sched_out2, EMPTY_MODEL_RUNNER_OUTPUT)
+
+    assert req1.request_id not in scheduler.requests
+    assert not scheduler.has_finished_requests()
+
+    # Step 3: with req1's blocks freed, req2 can now be scheduled.
+    sched_out3 = scheduler.schedule()
+    assert sched_out3.total_num_scheduled_tokens == 48
+    assert req2.request_id in sched_out3.num_scheduled_tokens
+
+
 def test_scheduler_kv_connector_stats():
     """Test worker-side, scheduler-side, and combined KV connector stats."""
 
