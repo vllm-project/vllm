@@ -13,6 +13,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.transformers_utils.config import (
     InvalidSentenceTransformersModulePath,
     get_sentence_transformers_module_file,
@@ -57,6 +58,32 @@ _GENERATE_SUFFIXES = [
 ]
 
 
+class _ResidualProjector(nn.Sequential):
+    """Keep the flat Dense weight names used by vLLM sharded state."""
+
+    def __init__(
+        self,
+        layers: list[nn.Module],
+        residuals: dict[str, nn.Module],
+        residual_starts: set[str],
+    ) -> None:
+        super().__init__(*layers)
+        self.residuals = nn.ModuleDict(residuals)
+        self.residual_starts = residual_starts
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual_input = x
+        for name, layer in self._modules.items():
+            if layer is self.residuals:
+                break
+            if name in self.residual_starts:
+                residual_input = x
+            x = layer(x)
+            if name in self.residuals:
+                x = x + self.residuals[name](residual_input)
+        return x
+
+
 def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
     """Load Sentence-Transformers Dense projection layers."""
     dense_modules = try_get_dense_modules(
@@ -68,20 +95,41 @@ def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
 
     try:
         layers = []
+        residuals = {}
+        residual_starts = set()
         for layer_config in dense_modules:
             folder = layer_config["folder"]
+            in_features = layer_config["in_features"]
+            out_features = layer_config["out_features"]
+            use_residual = layer_config.get("use_residual", False)
             linear = nn.Linear(
-                layer_config["in_features"],
-                layer_config["out_features"],
+                in_features,
+                out_features,
                 bias=layer_config.get("bias", True),
                 dtype=model_config.head_dtype,
             )
-            if not _load_dense_weights(linear, folder, model_config):
+            residual = None
+            if use_residual and in_features != out_features:
+                residual = nn.Linear(
+                    in_features, out_features, bias=False, dtype=model_config.head_dtype
+                )
+            if not _load_dense_weights(linear, folder, model_config, residual=residual):
                 continue
+            if residual is not None:
+                set_weight_attrs(residual.weight, {"st_residual_preloaded": True})
+            if use_residual:
+                residual_starts.add(str(len(layers)))
             layers.append(linear)
             if act_name := layer_config.get("activation_function"):
                 layers.append(get_act_fn(act_name))
-        return nn.Sequential(*layers).to(dtype=model_config.head_dtype)
+            if use_residual:
+                residuals[str(len(layers) - 1)] = residual or nn.Identity()
+        projector = (
+            _ResidualProjector(layers, residuals, residual_starts)
+            if residuals
+            else nn.Sequential(*layers)
+        )
+        return projector.to(dtype=model_config.head_dtype)
     except InvalidSentenceTransformersModulePath:
         raise
     except Exception:
@@ -91,7 +139,11 @@ def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
 
 
 def _load_dense_weights(
-    linear: nn.Linear, folder: str, model_config: "ModelConfig"
+    linear: nn.Linear,
+    folder: str,
+    model_config: "ModelConfig",
+    *,
+    residual: nn.Linear | None = None,
 ) -> bool:
     """Load weights using vLLM's weight_loader pattern."""
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -121,6 +173,10 @@ def _load_dense_weights(
 
             for weight_key in ["weight", "linear.weight", "dense.weight"]:
                 if weight_key in state_dict:
+                    if residual is not None:
+                        default_weight_loader(
+                            residual.weight, state_dict["residual.weight"]
+                        )
                     weight_loader = getattr(
                         linear.weight, "weight_loader", default_weight_loader
                     )

@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from safetensors.torch import save_file
-from transformers import Gemma3Config, PreTrainedConfig, Qwen2Config
+from transformers import BertConfig, Gemma3Config, PreTrainedConfig, Qwen2Config
 
-from vllm.config import LoadConfig, VllmConfig
+from vllm.config import LoadConfig, ModelConfig, VllmConfig
+from vllm.model_executor.model_loader.sharded_state_loader import ShardedStateLoader
 from vllm.model_executor.models.adapters import (
     _create_pooling_model_cls,
     _load_dense_weights,
@@ -84,6 +85,143 @@ def test_st_projector_rejects_outside_weight_file(tmp_path):
     config = SimpleNamespace(model=str(model), revision=None, head_dtype=torch.float32)
     with pytest.raises(InvalidSentenceTransformersModulePath):
         _load_st_projector(config)
+
+
+def save_st_dense(
+    folder,
+    weight,
+    *,
+    bias=None,
+    use_residual=True,
+    residual_weight=None,
+    safe_serialization=True,
+):
+    from sentence_transformers.base.modules import Dense
+
+    out_features, in_features = weight.shape
+    supports_residual = "use_residual" in Dense.config_keys
+    kwargs = {"use_residual": use_residual} if supports_residual else {}
+    dense = Dense(
+        in_features,
+        out_features,
+        bias=bias is not None,
+        init_weight=weight,
+        init_bias=bias,
+        **kwargs,
+    )
+    # ST 5.6 (CI) can serialize the weights but predates residual Dense.
+    if use_residual and not supports_residual:
+        dense.config_keys = [*dense.config_keys, "use_residual"]
+        dense.use_residual = True
+        if residual_weight is not None:
+            dense.residual = torch.nn.Linear(in_features, out_features, bias=False)
+    if residual_weight is not None:
+        dense.residual.weight = torch.nn.Parameter(residual_weight)
+    folder.mkdir()
+    dense.save(str(folder), safe_serialization=safe_serialization)
+
+    def reference(x):
+        projected = dense({"sentence_embedding": x})["sentence_embedding"]
+        if use_residual and not supports_residual:
+            projected = projected + (
+                x if residual_weight is None else x @ residual_weight.T
+            )
+        return projected
+
+    return reference
+
+
+@pytest.mark.parametrize(
+    ("out_dims", "use_residual", "bias", "safe_serialization"),
+    [
+        pytest.param((4,), True, True, True, id="identity"),
+        pytest.param((3,), True, False, True, id="projected"),
+        pytest.param((3,), True, True, False, id="projected-bin-fallback"),
+        pytest.param((3,), False, True, True, id="legacy"),
+        pytest.param((4, 3), True, False, True, id="stack"),
+    ],
+)
+@torch.inference_mode()
+def test_st_projector_matches_dense(
+    tmp_path, out_dims, use_residual, bias, safe_serialization
+):
+    BertConfig(architectures=["BertModel"]).save_pretrained(tmp_path)
+    rng = torch.Generator().manual_seed(17)
+    x = torch.randn(5, 4, generator=rng)
+    expected = x
+    modules = []
+    residual_weights = []
+    in_features = x.shape[-1]
+    for idx, out_features in enumerate(out_dims):
+        residual_weight = None
+        if use_residual and in_features != out_features:
+            residual_weight = torch.randn(out_features, in_features, generator=rng)
+            residual_weights.append(residual_weight)
+        weight = torch.randn(out_features, in_features, generator=rng)
+        linear_bias = torch.randn(out_features, generator=rng) if bias else None
+        folder = tmp_path / f"{idx}_Dense"
+        dense = save_st_dense(
+            folder,
+            weight,
+            bias=linear_bias,
+            use_residual=use_residual,
+            residual_weight=residual_weight,
+            safe_serialization=safe_serialization,
+        )
+        if not safe_serialization:
+            # An incomplete safetensors file must fall back to the complete bin.
+            incomplete = {"linear.weight": -weight}
+            if linear_bias is not None:
+                incomplete["linear.bias"] = linear_bias
+            save_file(incomplete, folder / "model.safetensors")
+        modules.append(
+            {
+                "path": folder.name,
+                "type": "sentence_transformers.base.modules.dense.Dense",
+            }
+        )
+        expected = dense(expected)
+        in_features = out_features
+
+    (tmp_path / "modules.json").write_text(json.dumps(modules))
+    config = ModelConfig(model=str(tmp_path), runner="pooling", dtype="float32")
+    projector = _load_st_projector(config)
+    assert projector is not None
+    torch.testing.assert_close(projector(x), expected)
+    for weight in residual_weights:
+        assert any(torch.equal(param, weight) for param in projector.parameters())
+
+
+def test_st_residual_projector_loads_legacy_sharded_state(tmp_path, dist_init):
+    BertConfig(architectures=["BertModel"]).save_pretrained(tmp_path)
+    rng = torch.Generator().manual_seed(93)
+    weight1 = torch.randn(4, 4, generator=rng)
+    weight2 = torch.randn(3, 4, generator=rng)
+    residual = torch.randn(3, 4, generator=rng)
+    dense1 = save_st_dense(tmp_path / "1_Dense", weight1)
+    dense2 = save_st_dense(tmp_path / "2_Dense", weight2, residual_weight=residual)
+    (tmp_path / "modules.json").write_text(
+        json.dumps(
+            [
+                {"path": path, "type": "sentence_transformers.models.Dense"}
+                for path in ("1_Dense", "2_Dense")
+            ]
+        )
+    )
+    shard = tmp_path / "model-rank-0-part-0.safetensors"
+    save_file({"0.weight": weight1, "2.weight": weight2}, shard)
+
+    config = ModelConfig(model=str(tmp_path), runner="pooling", dtype="float32")
+    projector = _load_st_projector(config)
+    assert projector is not None
+    loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+    loader.load_weights(projector, config)
+
+    x = torch.randn(5, 4, generator=rng)
+    torch.testing.assert_close(projector(x), dense2(dense1(x)))
+    save_file({"0.weight": weight1}, shard)
+    with pytest.raises(ValueError, match=r"Missing keys .*2\.weight"):
+        loader.load_weights(projector, config)
 
 
 class SimpleInnerModel(torch.nn.Module):

@@ -330,6 +330,11 @@ classification activation is applied.
 Both compact `pooling_mode` values written by Sentence Transformers 5.4+ and
 legacy boolean `pooling_mode_*` fields are supported.
 
+For supported Sentence Transformers and PyLate Dense modules, a checkpoint
+with `use_residual: true` adds the layer input after the Dense activation when
+the dimensions match. When the dimensions differ, it adds the input projected
+with the saved `residual.weight`. The Dense stack runs before normalization.
+
 For converted models and predefined models using the standard DispatchPooler
 adapters, `embed` and `token_embed` construct an L2-normalization head, while
 `classify` and `token_classify` construct the selected classification activation.
