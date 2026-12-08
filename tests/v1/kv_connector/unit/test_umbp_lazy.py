@@ -666,3 +666,118 @@ def test_lazy_prefix_chain_skips_blocks_without_lookahead_hash(lazy_scheduler):
     assert len(request.block_hashes) == 1
     scheduler.request_finished(request, ([3, 4],))
     assert set(scheduler._lazy_prefix_chains_by_block) == {3}
+
+
+def _adaptive_kv_cache_config() -> KVCacheConfig:
+    kv_cache_config = _kv_cache_config()
+    kv_cache_config.num_blocks = 1000
+    return kv_cache_config
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"lazy_offload": False, "lazy_offload_adaptive": True},
+        {"lazy_offload_max_blocks": 0, "lazy_offload_adaptive": True},
+    ],
+    ids=["default", "eager", "scan_off"],
+)
+def test_lazy_adaptive_window_is_off_unless_enabled(lazy_scheduler, extra):
+    scheduler, pool = lazy_scheduler(
+        kv_cache_config=_adaptive_kv_cache_config(), num_gpu_blocks=400, **extra
+    )
+    base = scheduler._lazy_target_blocks
+    assert "get_new_blocks" not in vars(pool)
+
+    scheduler.get_num_new_matched_tokens(_request("r", 30), 0)
+    pool.free_blocks(pool.get_new_blocks(300))
+    _build(scheduler)
+
+    assert scheduler._lazy_target_blocks == base
+    assert not scheduler._lazy_pending_blocks
+
+
+@pytest.mark.parametrize(
+    ("max_blocks", "cap"),
+    [(None, 100), (50, 50), (4, 8)],
+    ids=["derived", "configured", "below_base"],
+)
+def test_lazy_adaptive_window_follows_per_step_allocation(
+    lazy_scheduler, max_blocks, cap
+):
+    extra = (
+        {} if max_blocks is None else {"lazy_offload_adaptive_max_blocks": max_blocks}
+    )
+    scheduler, pool = lazy_scheduler(
+        kv_cache_config=_adaptive_kv_cache_config(),
+        num_gpu_blocks=400,
+        lazy_offload_adaptive=True,
+        **extra,
+    )
+    base = scheduler._lazy_target_blocks
+    assert base == 2 * cdiv(64, _BLOCK_SIZE)
+    # Binding the same pool again must not count allocations twice.
+    scheduler.bind_gpu_block_pool(pool)
+
+    def step(*allocations: int) -> int:
+        for num_blocks in allocations:
+            pool.free_blocks(pool.get_new_blocks(num_blocks))
+        _build(scheduler)
+        return scheduler._lazy_target_blocks
+
+    # One step's allocations add up; steps without allocation are not recorded.
+    assert step(8, 12) == min(cap, 2 * 20)
+    for _ in range(19):
+        target = step()
+    assert target == min(cap, 2 * 20)
+    assert step(300) == cap
+    # The 90th percentile ignores a rare burst.
+    for _ in range(19):
+        target = step(2)
+    assert target == base
+
+    history = umbp_scheduler._LAZY_ADAPTIVE_HISTORY_STEPS
+    for _ in range(history):
+        target = step(300)
+    assert target == cap
+    # Only the most recent steps count.
+    for _ in range(history):
+        target = step(2)
+    assert target == base
+
+
+def test_lazy_adaptive_window_covers_requests_waiting_for_admission(lazy_scheduler):
+    scheduler, pool = lazy_scheduler(
+        kv_cache_config=_adaptive_kv_cache_config(),
+        num_gpu_blocks=400,
+        lazy_offload_adaptive=True,
+    )
+    base = scheduler._lazy_target_blocks
+    small = _request("small", 4)
+    large = _request("large", 30, first_token=1000)
+    scheduler.get_num_new_matched_tokens(small, 0)
+    scheduler.get_num_new_matched_tokens(large, 2 * _BLOCK_SIZE)
+    assert scheduler._lazy_pending_blocks == {"small": 4, "large": 28}
+    _build(scheduler)
+    assert scheduler._lazy_target_blocks == base + 28
+
+    # Aborted while waiting.
+    scheduler.request_finished(large, ([],))
+    assert scheduler._lazy_pending_blocks == {"small": 4}
+    _build(scheduler)
+    assert scheduler._lazy_target_blocks == base + 4
+
+    blocks = pool.get_new_blocks(4)
+    scheduler.update_state_after_alloc(small, KVCacheBlocks((blocks,)), 0)
+    assert not scheduler._lazy_pending_blocks
+    _build(scheduler)
+    assert scheduler._lazy_target_blocks == base
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "4", True])
+def test_lazy_adaptive_rejects_invalid_max_blocks(lazy_scheduler, value):
+    with pytest.raises(ValueError, match="lazy_offload_adaptive_max_blocks"):
+        lazy_scheduler(
+            lazy_offload_adaptive=True, lazy_offload_adaptive_max_blocks=value
+        )

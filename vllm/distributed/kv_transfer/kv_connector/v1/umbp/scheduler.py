@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -69,6 +70,7 @@ logger = init_logger(__name__)
 _LAZY_RETRY_INITIAL_S = 0.1
 _LAZY_RETRY_MAX_S = 5.0
 _LAZY_RECHECK_S = 1.0
+_LAZY_ADAPTIVE_HISTORY_STEPS = 256
 
 
 @lru_cache(maxsize=8192)
@@ -413,6 +415,41 @@ class UMBPStoreConnectorScheduler:
                 dcp_size,
             )
         )
+        # lazy_offload_max_blocks=0 turns the scan off; adaptation keeps it off.
+        self._lazy_adaptive = (
+            self.lazy_offload
+            and self._lazy_target_blocks > 0
+            and bool(extra.get("lazy_offload_adaptive", False))
+        )
+        configured_adaptive_max = extra.get("lazy_offload_adaptive_max_blocks")
+        if configured_adaptive_max is not None and (
+            type(configured_adaptive_max) is not int or configured_adaptive_max < 0
+        ):
+            raise ValueError(
+                "lazy_offload_adaptive_max_blocks must be a non-negative integer"
+            )
+        self._lazy_base_blocks = self._lazy_target_blocks
+        self._lazy_adaptive_max_blocks = max(
+            self._lazy_base_blocks,
+            configured_adaptive_max
+            if configured_adaptive_max is not None
+            else min(8192, kv_cache_config.num_blocks // 10),
+        )
+        # Blocks core allocated since the last window update, the per-step
+        # totals of recent steps that allocated, and the blocks each looked-up
+        # request still needs once admitted.
+        self._lazy_new_blocks = 0
+        self._lazy_alloc_history: deque[int] = deque(
+            maxlen=_LAZY_ADAPTIVE_HISTORY_STEPS
+        )
+        self._lazy_pending_blocks: dict[str, int] = {}
+        if self._lazy_adaptive:
+            logger.info(
+                "UMBP lazy offload adaptive window: base=%d cap=%d gpu_blocks=%d",
+                self._lazy_base_blocks,
+                self._lazy_adaptive_max_blocks,
+                kv_cache_config.num_blocks,
+            )
         self._store_event_counter = 0
 
     @staticmethod
@@ -438,7 +475,38 @@ class UMBPStoreConnectorScheduler:
         return 2 * target
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        rebind = gpu_block_pool is self._gpu_block_pool
         self._gpu_block_pool = gpu_block_pool
+        if not self._lazy_adaptive or rebind:
+            return
+        get_new_blocks = gpu_block_pool.get_new_blocks
+
+        def count_new_blocks(num_blocks: int) -> list[KVCacheBlock]:
+            self._lazy_new_blocks += num_blocks
+            return get_new_blocks(num_blocks)
+
+        gpu_block_pool.get_new_blocks = count_new_blocks  # type: ignore[method-assign]
+
+    def _update_lazy_target_blocks(self) -> None:
+        # Loading an external prefix allocates all of its blocks in one step,
+        # beyond max_num_batched_tokens. Free-queue blocks past the window are
+        # handed out before a scan can store them.
+        if self._lazy_new_blocks > 0:
+            self._lazy_alloc_history.append(self._lazy_new_blocks)
+            self._lazy_new_blocks = 0
+        p90 = 0
+        if self._lazy_alloc_history:
+            ordered = sorted(self._lazy_alloc_history)
+            p90 = ordered[min(len(ordered) - 1, (9 * len(ordered)) // 10)]
+        pending = max(self._lazy_pending_blocks.values(), default=0)
+        self._lazy_target_blocks = min(
+            self._lazy_adaptive_max_blocks,
+            max(
+                self._lazy_base_blocks,
+                2 * p90,
+                self._lazy_base_blocks + pending,
+            ),
+        )
 
     def bind_local_cache_lookup(self, lookup: Callable[[int, bytes], bool]) -> None:
         self._local_cache_lookup = lookup
@@ -460,6 +528,10 @@ class UMBPStoreConnectorScheduler:
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
+        if self._lazy_adaptive:
+            self._lazy_pending_blocks[request.request_id] = cdiv(
+                max(0, request.num_tokens - num_computed_tokens), self.block_size
+            )
         if not self.enable_lookup:
             return 0, False
         if self.runtime is None:
@@ -726,6 +798,8 @@ class UMBPStoreConnectorScheduler:
         num_external_tokens: int,
     ) -> None:
         self._requests[request.request_id] = request
+        if self._lazy_adaptive:
+            self._lazy_pending_blocks.pop(request.request_id, None)
         block_groups = blocks.get_block_ids(
             group_ids=self.kv_cache_config.prefix_cacheable_group_ids
         )
@@ -759,6 +833,8 @@ class UMBPStoreConnectorScheduler:
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UMBPConnectorMetadata:
+        if self._lazy_adaptive:
+            self._update_lazy_target_blocks()
         meta = UMBPConnectorMetadata(async_load=self.load_async)
         reserved_store_keys = {
             key for event in self._store_events.values() for key in event.iter_keys()
@@ -1640,6 +1716,8 @@ class UMBPStoreConnectorScheduler:
         self._pending_loads.pop(request.request_id, None)
         self._load_specs.pop(request.request_id, None)
         self._requests.pop(request.request_id, None)
+        if self._lazy_adaptive:
+            self._lazy_pending_blocks.pop(request.request_id, None)
         pending = self._pending_lookups.pop(request.request_id, None)
         if pending is not None:
             pending.future.cancel()
