@@ -164,8 +164,9 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         # Output text offsets at the boundaries of the new tokens.
         token_offsets = [len(self.output_text)] if self.stop else None
         if len(new_token_ids) == 1:
-            self.token_ids.append(new_token_ids[0])
-            self.output_text += self.decode_next(new_token_ids[0])
+            new_token_id = new_token_ids[0]
+            self.token_ids.append(new_token_id)
+            self.output_text += self.decode_next(new_token_id)
             if token_offsets is not None:
                 token_offsets.append(len(self.output_text))
         else:
