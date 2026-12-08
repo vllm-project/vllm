@@ -24,7 +24,7 @@ from cutlass import (
     const_expr,
 )
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm, nvvm, vector
+from cutlass._mlir.dialects import llvm, vector
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental.cuda import (
@@ -420,22 +420,25 @@ class ErgoAttnTcKernel:
         recv_bar = Int32(b_recv.toint())
         tm_ptr = tm.get_ptr().toint()
 
-        if tid == Int32(PRODUCER * 32):
-            for s in cutlass.range_constexpr(STAGES):
-                cute.arch.mbarrier_init(b_full + s, 1)
-                cute.arch.mbarrier_init(b_empty + s, 1)
-            for b in cutlass.range_constexpr(2):
-                cute.arch.mbarrier_init(b_sfull + b, 1)
-                cute.arch.mbarrier_init(b_sempty + b, SOFT)
-            for b in cutlass.range_constexpr(PBUF):
-                cute.arch.mbarrier_init(b_pfull + b, SOFT)
-                cute.arch.mbarrier_init(b_pempty + b, 1)
-            cute.arch.mbarrier_init(b_qfull, SOFT)
-            cute.arch.mbarrier_init(b_odone, 1)
-            cute.arch.mbarrier_init(b_tmem, 1)
-            cute.arch.mbarrier_init(b_recv, 1)
-            cute.arch.mbarrier_init_fence()
-            cute.arch.mbarrier_arrive_and_expect_tx(b_recv, CLUSTER * QT * SLOT_BYTES)
+        if warp == Int32(PRODUCER):
+            with cute.arch.elect_one():
+                for s in cutlass.range_constexpr(STAGES):
+                    cute.arch.mbarrier_init(b_full + s, 1)
+                    cute.arch.mbarrier_init(b_empty + s, 1)
+                for b in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(b_sfull + b, 1)
+                    cute.arch.mbarrier_init(b_sempty + b, SOFT)
+                for b in cutlass.range_constexpr(PBUF):
+                    cute.arch.mbarrier_init(b_pfull + b, SOFT)
+                    cute.arch.mbarrier_init(b_pempty + b, 1)
+                cute.arch.mbarrier_init(b_qfull, SOFT)
+                cute.arch.mbarrier_init(b_odone, 1)
+                cute.arch.mbarrier_init(b_tmem, 1)
+                cute.arch.mbarrier_init(b_recv, 1)
+                cute.arch.mbarrier_init_fence()
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    b_recv, CLUSTER * QT * SLOT_BYTES
+                )
         cute.arch.barrier()
         cute.arch.cluster_arrive_relaxed()
         if const_expr(self.early):
@@ -462,18 +465,18 @@ class ErgoAttnTcKernel:
                         entry * self.page + (tile % tiles_per_page) * TILE
                     )
             cute.arch.sync_warp()
-            if lane == Int32(0):
-                for i in range(count):
-                    s = i % STAGES
-                    if i >= STAGES:
-                        cute.arch.mbarrier_wait(b_empty + s, ((i // STAGES) - 1) & 1)
-                    tile = t_begin + i
-                    if (tile + 1) * TILE > new_from:
-                        cute.arch.griddepcontrol_wait()
-                    row = Int32(s_bt[i])
-                    bar = b_full + s
-                    bar_addr = Int32(bar.toint())
-                    dst = ring + s * STAGE_BYTES
+            for i in range(count):
+                s = i % STAGES
+                if i >= STAGES:
+                    cute.arch.mbarrier_wait(b_empty + s, ((i // STAGES) - 1) & 1)
+                tile = t_begin + i
+                if (tile + 1) * TILE > new_from:
+                    cute.arch.griddepcontrol_wait()
+                row = Int32(s_bt[i])
+                bar = b_full + s
+                bar_addr = Int32(bar.toint())
+                dst = ring + s * STAGE_BYTES
+                with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive_and_expect_tx(bar, STAGE_BYTES)
                     tma_load_2d(dst, tm_ptr, Int32(0), row, bar_addr)
                     tma_load_2d(dst + TILE * 128, tm_ptr, Int32(D), row, bar_addr)
@@ -482,16 +485,13 @@ class ErgoAttnTcKernel:
             tcgen05.alloc(s_taddr.iterator)
             cute.arch.relinquish_tmem_alloc_permit()
             tcgen05.fence_before_thread_sync()
-            if lane == Int32(0):
+            with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(b_tmem)
-                self.qk_loop(smem, s_taddr[0], count, bars)
-            cute.arch.sync_warp()
+            self.qk_loop(smem, s_taddr[0], count, bars)
         elif warp == Int32(PV_WARP):
-            if lane == Int32(0):
-                cute.arch.mbarrier_wait(b_tmem, 0)
-                tcgen05.fence_after_thread_sync()
-                self.pv_loop(smem, s_taddr[0], count, bars)
-            cute.arch.sync_warp()
+            cute.arch.mbarrier_wait(b_tmem, 0)
+            tcgen05.fence_after_thread_sync()
+            self.pv_loop(smem, s_taddr[0], count, bars)
         else:
             cute.arch.griddepcontrol_wait()
             self.prep_q(smem, q, tid, warp, lane, scale_log2)
@@ -619,18 +619,15 @@ class ErgoAttnTcKernel:
                 ((smem + S_RING + sj * STAGE_BYTES + TILE * 128) >> 4) & 0x3FFF
             )
             p_desc = Int64(DESC_P) | Int64(((smem + S_P + b * P_BYTES) >> 4) & 0x3FFF)
-            for k in cutlass.range_constexpr(4):
-                acc = Int32(k > 0)
-                if j > 0:
-                    acc = Int32(1)
-                umma(tbase + T_O, v_desc + 256 * k, p_desc + 32 * k, IDESC_PV, acc)
-            nvvm.tcgen05_commit(
-                (b_empty + sj).to_llvm_ptr(), group=nvvm.CTAGroupKind.CTA_1
-            )
-            nvvm.tcgen05_commit(
-                (b_pempty + b).to_llvm_ptr(), group=nvvm.CTAGroupKind.CTA_1
-            )
-        nvvm.tcgen05_commit((b_odone).to_llvm_ptr(), group=nvvm.CTAGroupKind.CTA_1)
+            with cute.arch.elect_one():
+                for k in cutlass.range_constexpr(4):
+                    acc = Int32(k > 0)
+                    if j > 0:
+                        acc = Int32(1)
+                    umma(tbase + T_O, v_desc + 256 * k, p_desc + 32 * k, IDESC_PV, acc)
+            tcgen05.commit(b_empty + sj)
+            tcgen05.commit(b_pempty + b)
+        tcgen05.commit(b_odone)
 
     @cute.jit
     def issue_qk(self, smem, tbase, q_desc, i, b_full, b_sfull) -> None:
@@ -641,15 +638,16 @@ class ErgoAttnTcKernel:
         k_desc = Int64(DESC_KMAJ) | Int64(
             ((smem + S_RING + s * STAGE_BYTES) >> 4) & 0x3FFF
         )
-        for k in cutlass.range_constexpr(4):
-            umma(
-                tbase + T_S + b * NCOL,
-                k_desc + 2 * k,
-                q_desc + 2 * k,
-                IDESC_QK,
-                Int32(k > 0),
-            )
-        nvvm.tcgen05_commit((b_sfull + b).to_llvm_ptr(), group=nvvm.CTAGroupKind.CTA_1)
+        with cute.arch.elect_one():
+            for k in cutlass.range_constexpr(4):
+                umma(
+                    tbase + T_S + b * NCOL,
+                    k_desc + 2 * k,
+                    q_desc + 2 * k,
+                    IDESC_QK,
+                    Int32(k > 0),
+                )
+        tcgen05.commit(b_sfull + b)
 
     @cute.jit
     def prep_q(self, smem, q, tid, warp, lane, scale_log2) -> None:
