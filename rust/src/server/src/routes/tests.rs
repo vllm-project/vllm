@@ -6796,6 +6796,10 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
     let rendered: serde_json::Value =
         serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
             .expect("decode render response");
+    // The same CPU-only item sent as `kwargs_data` has no encoder input either.
+    let mut as_kwargs = rendered.clone();
+    let features = &mut as_kwargs["features"];
+    features["kwargs_data"] = features["mm_metadata"].take();
     let mut ready = default_ready_response();
     ready.allow_missing_mm_embeddings = true;
     let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
@@ -6811,11 +6815,14 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
     let mut app = multimodal_generate_app(chat);
 
     // Like Python, only a JSON `true` requests remote prefill.
-    for kv_transfer_params in [
-        None,
-        Some(json!({"do_remote_prefill": false})),
-        Some(json!({"do_remote_prefill": "true"})),
-    ] {
+    for (rendered, kv_transfer_params) in [&rendered, &as_kwargs].into_iter().flat_map(|rendered| {
+        [
+            None,
+            Some(json!({"do_remote_prefill": false})),
+            Some(json!({"do_remote_prefill": "true"})),
+        ]
+        .map(|params| (rendered, params))
+    }) {
         let mut request = rendered.clone();
         if let Some(kv_transfer_params) = kv_transfer_params {
             request["kv_transfer_params"] = kv_transfer_params;
