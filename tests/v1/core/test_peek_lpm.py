@@ -409,6 +409,14 @@ def test_tier_mirror_whole_chunks_orphans_and_gone_parents():
     mirror.apply([e4])
     # With the first chunk on the GPU, the tier serves the rest.
     assert mirror.hit_blocks(req.block_hashes, start=4) == 16
+    # Past the cap of remembered ends, a long-gone parent no longer chains.
+    small = _mirror()
+    small.MAX_GONE = 1
+    f1, (k1,) = _stored([prompt[0:64]], None, start=11)
+    f2, (k2,) = _stored([prompt[64:128]], None, start=12)
+    small.apply([f1, f2, BlockRemoved(block_hashes=[k1, k2], medium="CPU")])
+    small.apply([_stored([prompt[128:192]], k1, start=13)[0]])
+    assert len(small._end) == 0 and len(small._orphans) == 1
     # An orphan removed before its parent arrives never appears.
     e6, (h6,) = _stored([list(range(64))], 999, start=6)
     mirror.apply([e6, BlockRemoved(block_hashes=[h6], medium="CPU")])
@@ -511,6 +519,20 @@ def test_tier_extends_the_gpu_hit_and_respects_external_kv_limits():
         scheduler.add_request(r)
     scheduler.pending_tree.sync(reqs)
     assert scheduler._peek_cached_tokens(reqs) == [192, 64]
+    # A GPU hit ending mid-chunk: the connector starts at that chunk's start.
+    other = list(range(8000, 8200))
+    _cache(scheduler, _prompt_requests([other[:96]]))  # 6 blocks on GPU
+    e2, (g1, _, _) = _stored(
+        [other[0:64], other[64:128], other[128:192]], None, start=5
+    )
+    mirror.apply([e2])
+    (late,) = _prompt_requests([other])
+    late.request_id = "late"
+    scheduler.add_request(late)
+    scheduler.pending_tree.sync(reqs + [late])
+    assert scheduler._peek_cached_tokens(reqs + [late])[2] == 192
+    mirror.apply([BlockRemoved(block_hashes=[g1], medium="CPU")])
+    assert scheduler._peek_cached_tokens(reqs + [late])[2] == 192
 
 
 def _lmcache_scheduler(**extra):
@@ -548,27 +570,28 @@ def test_tier_mirror_scope():
     for urls in (["tcp://a", "tcp://b"], "tcp://a,tcp://b"):
         two = _lmcache_scheduler(**{"lmcache.mp.server_urls": urls})
         assert two._make_tier_mirror() is None
-    one = _lmcache_scheduler(**{"lmcache.mp.server_urls": "tcp://a"})
-    assert one._make_tier_mirror().from_gpu_end
+    for urls in ("tcp://a", ["tcp://a", " "]):
+        one = _lmcache_scheduler(**{"lmcache.mp.server_urls": urls})
+        assert one._make_tier_mirror() is not None
+    # Off with eager prefetch: LMCache keeps each request's arrival-time hit.
     eager = _lmcache_scheduler(**{"lmcache.mp.eager_prefetch": True})
-    assert not eager._make_tier_mirror().from_gpu_end
+    assert eager._make_tier_mirror() is None
 
 
-def test_tier_hit_from_the_first_token_with_eager_prefetch():
-    # With eager prefetch LMCache looks up from token 0: a tier missing the
-    # first chunk serves nothing, though the GPU holds that chunk.
-    scheduler = _lmcache_scheduler(**{"lmcache.mp.eager_prefetch": True})
-    prompt = list(range(7000, 7200))
-    _cache(scheduler, _prompt_requests([prompt[:64]]))
-    mirror = scheduler.tier_mirror = scheduler._make_tier_mirror()
-    e1, (h1, _, _) = _stored([prompt[0:64], prompt[64:128], prompt[128:192]], None)
-    reqs = _prompt_requests([prompt])
-    scheduler.add_request(reqs[0])
-    scheduler.pending_tree.sync(reqs)
-    mirror.apply([e1])
-    assert scheduler._peek_cached_tokens(reqs) == [192]
-    mirror.apply([BlockRemoved(block_hashes=[h1], medium="CPU")])
-    assert scheduler._peek_cached_tokens(reqs) == [64]
+def test_tier_mirror_built_from_an_lmcache_config():
+    # Through the scheduler's own construction, not only _make_tier_mirror.
+    from vllm.config import KVTransferConfig
+
+    scheduler = create_scheduler(
+        scheduling_policy="peek-lpm",
+        enable_prefix_caching=True,
+        use_kv_connector=KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"shared_storage_path": "/tmp/peek-lpm"},
+        ),
+    )
+    assert scheduler.tier_mirror is None  # not LMCache, and events off
 
 
 def test_connector_events_reach_the_tier_mirror():

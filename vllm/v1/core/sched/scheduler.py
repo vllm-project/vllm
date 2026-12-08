@@ -3287,16 +3287,20 @@ class Scheduler(SchedulerInterface):
             return None
         servers = transfer.get_from_extra_config("lmcache.mp.server_urls", None)
         if isinstance(servers, str):
-            servers = [u for u in servers.split(",") if u.strip()]
-        if servers and len(servers) > 1:
+            servers = servers.split(",")
+        if servers and sum(1 for u in servers if str(u).strip()) > 1:
             # A chunk loads only if every server holds it; the events do
             # not say which server stored a chunk.
+            return None
+        # Parsed as the connector parses it. With eager prefetch, LMCache
+        # answers each request's lookup on arrival and keeps that answer,
+        # while the mirror follows the tier as it changes.
+        if bool(transfer.get_from_extra_config("lmcache.mp.eager_prefetch", False)):
             return None
         from vllm.utils.hashing import get_hash_fn_by_name
 
         hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
-        eager = bool(transfer.get_from_extra_config("lmcache.mp.eager_prefetch", False))
-        return TierMirror(self.hash_block_size, hash_fn, from_gpu_end=not eager)
+        return TierMirror(self.hash_block_size, hash_fn)
 
     def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
         """Each request's cached prefix: the GPU prefix cache's, as
@@ -3318,12 +3322,13 @@ class Scheduler(SchedulerInterface):
                 out.append(hit)
                 continue
             # The connector loads from where the GPU hit ends, chunk-aligned.
-            start = hit // bs if mirror.from_gpu_end else 0
+            start = hit // bs
             start -= start % cb
             blocks = -1 if tier is None else tier[tree.tree_id(r)]
             if blocks < start:
                 blocks = mirror.hit_blocks(r.block_hashes, start)
-            # The last token is always recomputed, as for the GPU cache.
+            # Capped below the last token, as the GPU hit is (the connector
+            # may load a whole prompt; the cap is the same for every request).
             out.append(max(hit, min(blocks, (r.num_tokens - 1) // bs) * bs))
         return out
 

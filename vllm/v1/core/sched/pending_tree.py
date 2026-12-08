@@ -190,14 +190,15 @@ class TierMirror:
     when the connector serves it. Only the CPU medium counts: a hit on a
     slower tier is not as cheap as a GPU hit.
 
-    Under-counted, never loaded wrongly: requests with extra hash keys (cache
-    salt, multimodal inputs, prompt embeddings) never match; partial chunks
-    are not mirrored; a chunk whose parent was never announced (stored after
-    a GPU-covered prefix, or before a restart) stays unplaced. Over-counted
-    at worst for ranking: the events carry no cache-salt identity, so a chunk
-    stored for a salted request can count for an unsalted one with the same
-    tokens. With `from_gpu_end` False (the connector looks up from token 0),
-    the tier hit runs from the first block only.
+    The mirror affects ranking only, never what is loaded. It under-counts:
+    requests with extra hash keys (cache salt, multimodal inputs, prompt
+    embeddings) never match; partial chunks are not mirrored; a chunk whose
+    parent was never announced (stored after a GPU-covered prefix, or before
+    a restart) stays unplaced. It can over-count: the events carry no cache
+    salt or request tag, so a chunk stored for a salted or tagged request
+    counts for a plain one with the same tokens; a chunk announced without
+    its parent mid-sequence is taken as a prompt's first; and a request whose
+    connector lookup was already answered is ranked by the tier as it is now.
     """
 
     # Ends of chunks no longer held, kept so their children still chain.
@@ -205,19 +206,11 @@ class TierMirror:
     # Chunks stored before their parent was seen, awaiting it.
     MAX_ORPHANS = 1 << 12
 
-    def __init__(
-        self,
-        block_size: int,
-        hash_fn: Callable[[Any], bytes],
-        from_gpu_end: bool = True,
-    ) -> None:
+    def __init__(self, block_size: int, hash_fn: Callable[[Any], bytes]) -> None:
         self.block_size = block_size
         self.hash_fn = hash_fn
-        # Whether the connector loads from where the GPU hit ends (LMCache's
-        # default) rather than from the first token.
-        self.from_gpu_end = from_gpu_end
-        # Held chunks: vLLM block hash at the chunk's end, and how many stores
-        # hold it (several connector servers can announce the same chunk).
+        # Held chunks: vLLM block hash at the chunk's end, and how many
+        # announcements hold it (one per announcement, defensively).
         self._end: dict[ExternalBlockHash, BlockHash] = {}
         self._stores: dict[ExternalBlockHash, int] = {}
         # Chunk ends held, with how many held chunks end there.
@@ -327,8 +320,8 @@ class TierMirror:
 
     def _hold(self, chunk_hash: ExternalBlockHash, end: BlockHash) -> None:
         if chunk_hash in self._end:
-            # Announced again (another server): one more store of the chunk,
-            # at the end first seen.
+            # Announced again: one more store of the chunk, at the end first
+            # seen.
             self._stores[chunk_hash] += 1
             return
         self._gone.pop(chunk_hash, None)
