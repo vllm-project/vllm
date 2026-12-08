@@ -918,6 +918,70 @@ async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
     }
 }
 
+const KIMI_OUTPUT_WITH_TWO_TOOL_CALLS: &str = concat!(
+    "<|tool_calls_section_begin|>",
+    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
+    r#"{"city":"Paris"}"#,
+    "<|tool_call_end|>",
+    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
+    r#"{"city":"Rome"}"#,
+    "<|tool_call_end|>",
+    "<|tool_calls_section_end|>",
+);
+
+/// Like Python, which declares `disable_parallel_tool_use` as `bool | None`,
+/// an explicit `null` means the same as omitting it: parallel tool calls stay
+/// allowed. Only `true` limits the response to one tool call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_treat_null_disable_parallel_tool_use_as_omitted() {
+    for (disable_parallel_tool_use, expected_tool_calls) in [
+        (None, 2),
+        (Some(json!(null)), 2),
+        (Some(json!(false)), 2),
+        (Some(json!(true)), 1),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+            vec![(
+                token_ids(KIMI_OUTPUT_WITH_TWO_TOOL_CALLS),
+                Some(EngineCoreFinishReason::Stop),
+            )],
+        )
+        .await;
+        let mut body = messages_request();
+        body["tools"] = json!([weather_tool()]);
+        body["tool_choice"] = json!({"type": "auto"});
+        if let Some(value) = disable_parallel_tool_use.clone() {
+            body["tool_choice"]["disable_parallel_tool_use"] = value;
+        }
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{disable_parallel_tool_use:?}: {response}"
+        );
+        engine_task.await.unwrap();
+        let tool_calls = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .count();
+        assert_eq!(
+            tool_calls, expected_tool_calls,
+            "{disable_parallel_tool_use:?}: {response}"
+        );
+    }
+
+    let (mut app, _engine_task) = test_app().await;
+    let mut body = messages_request();
+    body["tools"] = json!([weather_tool()]);
+    body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": null});
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+    assert_eq!(status, StatusCode::OK, "count_tokens null: {response}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn streams_thinking_and_tools_in_order_with_named_events() {
