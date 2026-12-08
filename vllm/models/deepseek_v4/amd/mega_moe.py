@@ -28,6 +28,35 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+# AITER release that captures the MegaMoEV2 small-input decode route without the
+# multi-group CUDA-graph warm-up hang seen on older FlyDSL builds.
+_SMALL_ROUTE_MIN_AITER = "0.1.31"
+
+
+def _small_route_enabled() -> bool:
+    """Whether to build MegaMoEV2's fused small-input decode route.
+
+    Tri-state on VLLM_ROCM_MEGAMOE_SMALL_ROUTE: set truthy forces it on (e.g. a
+    hand-built newer AITER), set falsy forces it off, and unset auto-enables it
+    on AITER >= _SMALL_ROUTE_MIN_AITER (where the capture hang is fixed) and
+    leaves it off on older AITER so those users are not regressed.
+    """
+    import os
+
+    raw = os.environ.get("VLLM_ROCM_MEGAMOE_SMALL_ROUTE")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true")
+    try:
+        from importlib.metadata import version
+
+        from packaging.version import Version
+
+        return Version(version("amd-aiter").split("+")[0]) >= Version(
+            _SMALL_ROUTE_MIN_AITER
+        )
+    except Exception:
+        return False
+
 
 @triton.jit
 def _append_shared_expert_kernel(
@@ -303,10 +332,11 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
             extra: dict[str, Any] = {}
-            # The small-input route can hang multi-group CUDA-graph capture;
-            # off by default, small steps take the staged route instead. See
-            # VLLM_ROCM_MEGAMOE_SMALL_ROUTE.
-            if not envs.VLLM_ROCM_MEGAMOE_SMALL_ROUTE:
+            # The small-input decode route hung multi-group CUDA-graph capture
+            # on older FlyDSL, so it was gated off. AITER >= 0.1.31 captures it
+            # safely, so enable it by default there; VLLM_ROCM_MEGAMOE_SMALL_ROUTE
+            # forces it on (older AITER) or off regardless. See _small_route_enabled.
+            if not _small_route_enabled():
                 extra["small_m_mtprs"] = ()
             runtime = MegaMoEV2(
                 rank=self.ep_rank,
