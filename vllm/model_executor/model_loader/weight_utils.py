@@ -1281,16 +1281,12 @@ def runai_safetensors_weights_iterator(
 
 
 @contextmanager
-def _fastsafetensors_process_group(
-    distributed: bool, world_size: int
-) -> Generator[Any, None, None]:
-    # Other pipeline stages do not load a model built as a single stage, so
-    # collectives that include their ranks would hang.
-    if not distributed or in_single_pp_stage():
+def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
+    # Single-rank loading needs no collectives. Other pipeline stages do not
+    # load a model built as a single stage, so collectives including their ranks
+    # would hang.
+    if world_size == 1 or in_single_pp_stage():
         yield SingleGroup()
-        return
-    if world_size == 1:
-        yield torch.distributed.group.WORLD
         return
 
     pg = torch.distributed.new_group(
@@ -1317,15 +1313,16 @@ def fastsafetensors_weights_iterator(
     """
     from fastsafetensors.parallel_loader import ParallelLoader
 
-    distributed = torch.distributed.is_initialized()
-    world_size = torch.distributed.get_world_size() if distributed else 1
+    world_size = (
+        torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    )
     device = torch.device(f"cuda:{current_platform.current_device()}")
     hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     # Use nogds=True for TP > 1 to avoid cuFileDriverOpen() which
     # initializes the GDS DMA subsystem for all visible GPUs, creating
     # unwanted CUDA contexts on every device.
-    nogds = distributed and world_size > 1
+    nogds = world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
@@ -1345,9 +1342,9 @@ def fastsafetensors_weights_iterator(
     # CU_FILE_HANDLE_NOT_REGISTERED on a filesystem without GDS support).
     # Catch both and fall back to nogds, but only before yielding any
     # tensor -- restarting mid-stream would reload earlier shards.
-    yielded = False
-    with _fastsafetensors_process_group(distributed, world_size) as pg:
+    with _fastsafetensors_process_group(world_size) as pg:
         pl = None
+        yielded = False
         try:
             try:
                 pl = _make_loader(nogds)
