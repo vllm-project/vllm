@@ -32,7 +32,12 @@ def uses_qwen35_hybrid_pcp(vllm_config: VllmConfig) -> bool:
     return (
         vllm_config.parallel_config.prefill_context_parallel_size > 1
         and vllm_config.model_config.architecture
-        in ("Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration")
+        in (
+            "Qwen3_5ForCausalLM",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForCausalLM",
+            "Qwen3_5MoeForConditionalGeneration",
+        )
     )
 
 
