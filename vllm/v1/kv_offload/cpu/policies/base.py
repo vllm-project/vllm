@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import ctypes
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 
@@ -22,7 +21,7 @@ def order_request_keys(
     return keys
 
 
-class ChunkStatus(ctypes.Structure):
+class ChunkStatus:
     """Offloading status for a single chunk of KV data.
     Holds the following information:
 
@@ -38,21 +37,25 @@ class ChunkStatus(ctypes.Structure):
         in use; lookups miss it and it is removed once its transfers complete.
     """
 
-    _fields_ = [
-        ("ref_cnt", ctypes.c_int32),
-        ("lease_cnt", ctypes.c_int32),
-        ("chunk_id", ctypes.c_int64),
-        ("ready_time", ctypes.c_double),
-        ("last_demand_time", ctypes.c_double),
-        ("ever_used", ctypes.c_bool),
-        ("invalidated", ctypes.c_bool),
-    ]
+    __slots__ = (
+        "ref_cnt",
+        "lease_cnt",
+        "chunk_id",
+        "ready_time",
+        "last_demand_time",
+        "ever_used",
+        "invalidated",
+    )
 
     def __init__(self, chunk_id: int):
-        super().__init__()
         # initialize chunk as "not ready" (ref_cnt = -1)
         self.ref_cnt = -1
+        self.lease_cnt = 0
         self.chunk_id = chunk_id
+        self.ready_time = 0.0
+        self.last_demand_time = 0.0
+        self.ever_used = False
+        self.invalidated = False
 
     @property
     def retained(self) -> bool:

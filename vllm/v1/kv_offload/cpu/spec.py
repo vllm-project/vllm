@@ -262,7 +262,14 @@ class CPUOffloadingSpec(OffloadingSpec):
             # Maximum entries in the internal tracker's LRU table.
             "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
             "info": self.cpu_info,
+            "max_store_usage_ratio": self._max_store_usage_ratio(),
         }
+
+    def _max_store_usage_ratio(self) -> float:
+        ratio = self.extra_config.get("max_store_usage_ratio", 1.0)
+        if type(ratio) not in (int, float):
+            raise ValueError("max_store_usage_ratio must be a number")
+        return float(ratio)
 
     @override
     def get_manager(self) -> OffloadingManager:
