@@ -45,6 +45,9 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.fusion.rms_nvfp4_quant import (
+    maybe_rms_norm_nvfp4_dual,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -421,11 +424,10 @@ class NemotronHMambaDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         **kwargs,
     ):
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.norm(hidden_states)
-        else:
-            hidden_states, residual = self.norm(hidden_states, residual)
+        # A dual norm hands the in_proj group that needs it both outputs.
+        hidden_states, residual = maybe_rms_norm_nvfp4_dual(
+            self.norm, hidden_states, residual, self.mixer.in_proj_linears()
+        )
 
         output = self.mixer(hidden_states)
         return output, residual
@@ -543,11 +545,9 @@ class NemotronHAttentionDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         **kwargs,
     ):
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.norm(hidden_states)
-        else:
-            hidden_states, residual = self.norm(hidden_states, residual)
+        hidden_states, residual = maybe_rms_norm_nvfp4_dual(
+            self.norm, hidden_states, residual, [self.mixer.qkv_proj]
+        )
 
         hidden_states = self.mixer(hidden_states=hidden_states)
         return hidden_states, residual

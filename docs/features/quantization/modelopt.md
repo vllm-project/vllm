@@ -102,7 +102,9 @@ works with `FULL_AND_PIECEWISE` and `FULL_DECODE_ONLY` CUDA graphs (PRQ layers
 are piecewise splitting ops that write into preallocated outputs);
 `cudagraph_mode=FULL`, breakable CUDA graphs and `VLLM_BATCH_INVARIANT=1` are
 rejected. MoE layers with PRQ routed or shared experts run their shared
-experts on the main CUDA stream. PRQ layers support tensor parallelism
+experts on the main CUDA stream. Nemotron-H's fused RMSNorm, gated
+RMSNorm and ReLU2 producers hand a PRQ layer its NVFP4 prefill input together
+with the 16-bit rows, so prefill skips a separate quantize pass. PRQ layers support tensor parallelism
 only (no expert, data, pipeline or context parallelism) and no LoRA on PRQ routed
 experts. LoRA on a PRQ linear with `VLLM_LORA_ENABLE_DUAL_STREAM=1` fails at
 piecewise CUDA graph capture (`FULL_AND_PIECEWISE`, the default); keep
@@ -128,8 +130,9 @@ projection's input activations. Rows with NVFP4 activations then use the static
 quantizer multiplier 1 / input_scale instead of 1. Routed experts give it for
 every expert projection, with one value per layer projection: all experts of a
 layer share one input quantization, so different values fail at load. The same
-coverage rules as for `prefill_global` apply. Decode rows are unchanged.
-Routed experts need a B12X build whose PRQ2Weights accepts static input scales;
+coverage rules as for `prefill_global` apply. Decode rows are unchanged. A
+dense layer with a static input scale quantizes its own BF16 input (it takes no
+producer-quantized NVFP4 input). Routed experts need a B12X build whose PRQ2Weights accepts static input scales;
 on an older build they fail at load. Both optional tensors load through the
 generic weight loaders; model loaders that look weights up in
 `named_parameters()` only do not find these buffers.

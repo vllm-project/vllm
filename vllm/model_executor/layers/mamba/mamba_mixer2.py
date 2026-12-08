@@ -22,6 +22,12 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
+from vllm.model_executor.layers.fusion.fused_act_quant import _bound_forward_is
+from vllm.model_executor.layers.fusion.rms_nvfp4_quant import (
+    for_consumer,
+    gated_rms_norm_nvfp4_dual_for,
+    unquantized,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -775,12 +781,21 @@ class MambaMixer2(MambaBase, PluggableLayer):
             layer.requires_shared_weight_global_scale = True
         setattr(self, name, layer)
 
-    def _project_in(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def in_proj_linears(self) -> list[nn.Module]:
+        """The in_proj linear (or one per slice group), in row order."""
+        if len(self.in_proj_groups) == 1:
+            return [self.in_proj]
+        return [
+            getattr(self, mamba2_in_proj_group_name(g)) for g in self.in_proj_groups
+        ]
+
+    def _project_in(self, hidden_states) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the gate (`z`) and the conv + SSM input. The SSM input is
         either the fused in_proj output (`z` included, which the custom op
-        skips) or `x, B, C, dt` alone, so `z` is never copied."""
+        skips) or `x, B, C, dt` alone, so `z` is never copied.
+
+        hidden_states: the normed activation, or a dual producer output
+        (QuantizedActivation with the unquantized rows) for one group."""
         if len(self.in_proj_groups) == 1:
             projected_states = self.in_proj(hidden_states)[0]
             gate = projected_states[..., : self.tped_intermediate_size]
@@ -788,7 +803,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
         slices: dict[str, torch.Tensor] = {}
         outputs: dict[tuple[str, ...], torch.Tensor] = {}
         for group in self.in_proj_groups:
-            output, _ = getattr(self, mamba2_in_proj_group_name(group))(hidden_states)
+            linear = getattr(self, mamba2_in_proj_group_name(group))
+            output, _ = linear(for_consumer(hidden_states, linear))
             outputs[group] = output
             sizes = [self._in_proj_local_sizes[name] for name in group]
             slices.update(zip(group, output.split(sizes, dim=-1)))
@@ -805,6 +821,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
     ):
         # 1. Gated MLP's linear projection
         gate, projected_states = self._project_in(hidden_states)
+        hidden_states = unquantized(hidden_states)
         if mup_vector is not None:
             if projected_states.shape[-1] == mup_vector.shape[-1]:
                 projected_states = projected_states * mup_vector
@@ -838,7 +855,30 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # GatedRMSNorm internally applying SiLU to the gate
         # SiLU is applied internally before normalization, unlike standard
         # norm usage
-        hidden_states = self.norm(ssm_output, gate)
+        hidden_states = None
+        norm = self.norm
+        if (
+            norm.use_rms_norm
+            and norm.n_groups % norm.tp_size == 0
+            # forward_cuda runs rms_norm_gated (other rounding) for one group.
+            and (
+                norm.n_groups != 1
+                or _bound_forward_is(norm, Mixer2RMSNormGated.forward_native)
+            )
+        ):
+            # Per-group norm as forward_native, quantized for a PRQ out_proj.
+            hidden_states = gated_rms_norm_nvfp4_dual_for(
+                ssm_output,
+                gate,
+                norm.weight,
+                norm.variance_epsilon,
+                norm.group_size,
+                self.out_proj,
+                weight_per_head=True,
+                round_normed=True,
+            )
+        if hidden_states is None:
+            hidden_states = norm(ssm_output, gate)
 
         # 5. Final linear projection
         output, _ = self.out_proj(hidden_states)

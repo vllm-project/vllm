@@ -428,3 +428,89 @@ def test_prq_dense_w2s_global_changes_prefill_only():
     assert torch.equal(
         runtimes[0](decode), runtimes[1](decode)
     )  # A16 rows (decode size)
+
+
+@pytest.mark.parametrize("value", [None, 4e-3])
+def test_dense_producer_path_only_without_a_static_scale(b12x_stub, monkeypatch, value):
+    """The real runtime (B12X stubbed) on a scale loaded through the layer: a
+    static-scale layer quantizes its own BF16 input; without one, NVFP4
+    producers feed it with the unit multiplier, as before."""
+    calls = []
+    api = _dense_api(calls)
+    api.is_supported = lambda: True
+
+    def mm_nvfp4_input(
+        values, scales, packed, *, plan, out=None, activation_global_scale=None
+    ):
+        return None  # a B12X entry that takes a multiplier: still not used
+
+    api.mm_nvfp4_input = mm_nvfp4_input
+    monkeypatch.setattr(prq, "get_b12x_blockscaled", lambda: api)
+    monkeypatch.setattr(prq, "_token_capacity", lambda config, sizes: 8)
+    b12x_stub.scheduler_config = SimpleNamespace(max_num_seqs=4)
+    method = prq.ModelOptPrqLinearMethod(G128, SHARED)
+    method.graph_sizes, method.decode_capacity, method.decode_query = (), 8, 1
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.zeros(256, 64, dtype=torch.uint8), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.ones(256, 2).to(torch.float8_e4m3fn), requires_grad=False
+    )
+    for name in ("prefill_global", "input_scale", "weight_scale_2"):
+        prq._prefill_global_buffer(layer, name, (), prq._copy_prefill_global, (None,))
+    if value is not None:
+        layer.input_scale.weight_loader(layer.input_scale, torch.tensor(value))
+    method.process_weights_after_loading(layer)
+    runtime = method.runtime
+    assert runtime.static_input is (value is not None)
+    assert hasattr(layer, "input_global_scale_inv") is (value is None)
+    assert hasattr(layer, "input_quant_key_for_step") is (value is None)
+    assert layer.weight.shape == (0, 128)  # kept for both (LoRA reads its device)
+    if value is None:
+        assert torch.equal(layer.input_global_scale_inv, torch.ones(1))
+    else:
+        assert torch.equal(runtime.activation_scale, 1.0 / torch.tensor([value]))
+        x = SimpleNamespace(
+            data=torch.zeros(3, 128, dtype=torch.uint8),
+            scale=torch.zeros(1),
+            unquantized=None,
+            orig_shape=(3, 256),
+        )
+        runtime._decode = lambda rows: 0
+        with pytest.raises(RuntimeError, match="take BF16 input"):
+            runtime.call_nvfp4_input(x)
+
+
+def test_static_scale_layer_uses_the_unquantized_rows(b12x_stub, monkeypatch):
+    """A producer-quantized activation that still reaches a static-scale layer
+    runs on its BF16 rows: the layer quantizes with its own multiplier."""
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    seen = []
+
+    class Runtime:
+        static_input = True
+
+        def __call__(self, x, bias=None):
+            seen.append(x)
+            return x
+
+    method = prq.ModelOptPrqLinearMethod(G128, SHARED)
+    method.runtime = Runtime()
+    rows = torch.ones(3, 256, dtype=torch.bfloat16)
+    x = QuantizedActivation(
+        data=torch.zeros(3, 128, dtype=torch.uint8),
+        scale=torch.zeros(1),
+        orig_dtype=torch.bfloat16,
+        orig_shape=rows.shape,
+        quant_key=kNvfp4Dynamic,
+        unquantized=rows,
+    )
+    method.apply(torch.nn.Module(), x)
+    assert len(seen) == 1 and torch.equal(seen[0], rows)

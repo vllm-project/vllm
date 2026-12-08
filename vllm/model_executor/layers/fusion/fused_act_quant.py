@@ -27,10 +27,12 @@ from vllm.model_executor.layers.activation import (
 from vllm.model_executor.layers.fusion.act_nvfp4_quant import (
     _act_nvfp4_max_rows,
     act_nvfp4_quant,
+    act_nvfp4_quant_dual,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
+    needs_unquantized_rows,
 )
 from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
     relu_squared_static_fp8_quant,
@@ -157,6 +159,11 @@ def _silu_and_mul_nvfp4_dynamic(
     )
 
 
+# Producers that also fill QuantizedActivation.unquantized (all rows), for
+# consumers with needs_unquantized_rows. Same keys as _FUSED_ACT_QUANT; called
+# as producer(act_fn, x, linear), since the 16-bit rows follow the dispatch.
+_FUSED_ACT_QUANT_DUAL: dict[tuple[type, QuantKey], Callable] = {}
+
 # (activation module type, consumer input quantization key) -> fused producer.
 # Add a row for each supported manual producer.
 _FUSED_ACT_QUANT: dict[tuple[type, QuantKey], Callable] = {
@@ -186,6 +193,11 @@ def _relu_squared_static_fp8_quant_supported(
 def _uses_native_relu_squared(act_fn: torch.nn.Module) -> bool:
     if not isinstance(act_fn, ReLUSquaredActivation):
         return False
+    return _bound_forward_is(act_fn, ReLUSquaredActivation.forward_native)
+
+
+def _bound_forward_is(act_fn: torch.nn.Module, method: Callable) -> bool:
+    """Return whether the CustomOp act_fn dispatches to `method`."""
     forward = act_fn._forward_method
     if type(forward) is FunctionType:
         try:
@@ -194,10 +206,7 @@ def _uses_native_relu_squared(act_fn: torch.nn.Module) -> bool:
             forward = forward._torchdynamo_inline  # type: ignore[attr-defined]
         except AttributeError:
             return False
-    return (
-        type(forward) is MethodType
-        and forward.__func__ is ReLUSquaredActivation.forward_native
-    )
+    return type(forward) is MethodType and forward.__func__ is method
 
 
 def _act_nvfp4_quant_supported(
@@ -234,9 +243,60 @@ def _relu_squared_nvfp4_quant_supported(
     )
 
 
+def _relu_squared_nvfp4_dual_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    """The dual ReLU2 producer reproduces both the native and the CUDA op."""
+    return (
+        _uses_native_relu_squared(act_fn)
+        or _bound_forward_is(act_fn, ReLUSquaredActivation.forward_cuda)
+    ) and _act_nvfp4_quant_supported(act_fn, x, linear)
+
+
+def _relu_squared_nvfp4_dual(
+    act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase
+) -> QuantizedActivation:
+    act = "relu2" if _uses_native_relu_squared(act_fn) else "relu2_cuda"
+    return act_nvfp4_quant_dual(x, linear, act=act)
+
+
+def _silu_and_mul_nvfp4_dual_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    """Return whether the Triton dual SiLU-mul + NVFP4 producer can take x.
+
+    Its unquantized output reproduces the CUDA silu_and_mul bit for bit, so
+    it serves only a SiluAndMul that dispatches to that op.
+    """
+    scale = getattr(linear, "input_global_scale_inv", None)
+    return (
+        _bound_forward_is(act_fn, SiluAndMul.forward_cuda)
+        and x.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.ndim == 2
+        and x.shape[-1] > 0
+        and x.shape[-1] % 32 == 0
+        and x.shape[0] <= _act_nvfp4_max_rows(x.shape[-1] // 2)
+        and x.is_contiguous()
+        and isinstance(scale, torch.Tensor)
+        and scale.dtype == torch.float32
+        and scale.device == x.device
+        and scale.numel() == 1
+    )
+
+
 # Optional per-entry predicates preserve the unconditional fallback contract
 # for producers whose supported inputs are narrower than their registry key.
 _FUSED_ACT_QUANT_SUPPORT: dict[
+    tuple[type, QuantKey], Callable[[torch.nn.Module, torch.Tensor, LinearBase], bool]
+] = {}
+# The same for _FUSED_ACT_QUANT_DUAL, whose producers differ from the
+# single-output ones under the same key.
+_FUSED_ACT_QUANT_DUAL_SUPPORT: dict[
     tuple[type, QuantKey], Callable[[torch.nn.Module, torch.Tensor, LinearBase], bool]
 ] = {}
 
@@ -264,6 +324,14 @@ if current_platform.is_cuda() and current_platform.has_device_capability(100):
     _GELU_NVFP4_KEY = (GELU, kNvfp4Dynamic)
     _FUSED_ACT_QUANT[_GELU_NVFP4_KEY] = partial(act_nvfp4_quant, act="gelu")
     _FUSED_ACT_QUANT_SUPPORT[_GELU_NVFP4_KEY] = _act_nvfp4_quant_supported
+    # Dual producers: the same NVFP4 bits plus the 16-bit activation.
+    _FUSED_ACT_QUANT_DUAL[_RELU2_NVFP4_KEY] = _relu_squared_nvfp4_dual
+    _FUSED_ACT_QUANT_DUAL_SUPPORT[_RELU2_NVFP4_KEY] = _relu_squared_nvfp4_dual_supported
+    _SILU_NVFP4_KEY = (SiluAndMul, kNvfp4Dynamic)
+    _FUSED_ACT_QUANT_DUAL[_SILU_NVFP4_KEY] = lambda act_fn, x, linear: (
+        act_nvfp4_quant_dual(x, linear, act="silu_mul")
+    )
+    _FUSED_ACT_QUANT_DUAL_SUPPORT[_SILU_NVFP4_KEY] = _silu_and_mul_nvfp4_dual_supported
 
 
 def maybe_fused_act_quant(
@@ -279,8 +347,13 @@ def maybe_fused_act_quant(
     key = get_input_quant_key(linear)
     if key is not None:
         registry_key = (type(act_fn), key)
-        producer = _FUSED_ACT_QUANT.get(registry_key)
-        support = _FUSED_ACT_QUANT_SUPPORT.get(registry_key)
+        # A consumer that runs some rows unquantized needs a producer that also
+        # writes the unquantized rows; without one it gets the plain activation.
+        dual = needs_unquantized_rows(linear)
+        registry = _FUSED_ACT_QUANT_DUAL if dual else _FUSED_ACT_QUANT
+        supports = _FUSED_ACT_QUANT_DUAL_SUPPORT if dual else _FUSED_ACT_QUANT_SUPPORT
+        producer = registry.get(registry_key)
+        support = supports.get(registry_key)
         if producer is not None and (support is None or support(act_fn, x, linear)):
-            return producer(x, linear)
+            return producer(act_fn, x, linear) if dual else producer(x, linear)
     return act_fn(x)

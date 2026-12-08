@@ -82,10 +82,12 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _resolve_layer_name,
     get_layer_from_name,
 )
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.platforms import current_platform
 from vllm.utils.b12x import (
@@ -102,6 +104,7 @@ logger = init_logger(__name__)
 _SPLIT_FIELDS = ("num_decodes", "num_decode_tokens", "num_prefills")
 _PRQ_SPLITTING_OPS = (
     "vllm::prq_linear_out",
+    "vllm::prq_linear_nvfp4_out",
     "vllm::prq_moe_forward_out",
 )
 # Routed prefill chunks in this token range run the B12X staged kernels. Up to
@@ -875,6 +878,29 @@ def _prq_linear_out_fake(x, bias, out, prefix) -> None:
     return None
 
 
+@torch.library.custom_op("vllm::prq_linear_nvfp4_out", mutates_args=("out",))
+def _prq_linear_nvfp4_out_op(
+    data: torch.Tensor,
+    scale: torch.Tensor,
+    unquantized: torch.Tensor,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    prefix: str,
+) -> None:
+    """prq_linear_out on a dual producer output (NVFP4 data, its swizzled scales
+    and the unquantized rows): the runtime picks A16 or A4 per row each step."""
+    layer = _linear_layer(prefix)
+    qa = QuantizedActivation(
+        data, scale, unquantized.dtype, unquantized.shape, kNvfp4Dynamic, unquantized
+    )
+    layer.quant_method.runtime.call_nvfp4_input(qa, bias, out=out)
+
+
+@_prq_linear_nvfp4_out_op.register_fake
+def _prq_linear_nvfp4_out_fake(data, scale, unquantized, bias, out, prefix) -> None:
+    return None
+
+
 class PrqLinearRuntime:
     """Prepared B12X PRQ dense matrix: an A16 plan for decode rows and an A4
     plan for prefill rows, on the same packed weight."""
@@ -911,6 +937,7 @@ class PrqLinearRuntime:
         self.outputs, seed_k = seeds.shape
         stored, self.device = codec.in_features(seed_k), seeds.device
         self.k = stored if in_features is None else in_features
+        self.padded = self.k != stored
         self.packed = api.pack_weight(
             _aligned_contiguous(seeds),
             _aligned_contiguous(scales),
@@ -1002,11 +1029,96 @@ class PrqLinearRuntime:
             x, self.packed, out, plan=self.plans[decode], bias=bias, **options
         )
 
+    def nvfp4_input_key(self):
+        """kNvfp4Dynamic for steps with prefill rows, else None: what vLLM's
+        NVFP4 producers may hand this layer (QuantizedActivation with the
+        unquantized rows). Decode-only steps keep the BF16 input. A traced
+        graph serves every step, so under torch.compile the key is always
+        offered: a dual producer then writes both outputs and the splitting op
+        picks A16 or A4 per row at run time."""
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+
+        if torch.compiler.is_compiling():
+            return kNvfp4Dynamic
+        if not is_forward_context_available():
+            return None
+        descriptor = get_forward_context().batch_descriptor
+        if descriptor is None:
+            return None
+        rows = descriptor.num_tokens
+        if self._decode(rows) >= rows:
+            return None
+        return kNvfp4Dynamic
+
     def _decode(self, rows: int) -> int:
         """Rows of the step that run A16 (decode rows first): the host rule."""
         return _decode_rows(
             rows, self.decode_capacity, self.decode_query, self.single_request
         )
+
+    def call_nvfp4_input(self, x, bias=None, out=None) -> torch.Tensor:
+        """A step on a producer-quantized activation (QuantizedActivation,
+        kNvfp4Dynamic: packed E2M1 `[M, K/2]`, F8_128x4 E4M3 scales, global
+        scale 1, plus the unquantized rows). Prefill rows run the A4 plan on the
+        NVFP4 data through mm_nvfp4_input; decode rows (the first ones) run A16
+        on the unquantized rows. The swizzled scales cannot be sliced at an
+        arbitrary row, so the A4 GEMM covers all rows and the decode rows of
+        its result are replaced. With `out` ([..., N], BF16) the GEMMs write
+        into it (B12X mm_nvfp4_input out=)."""
+        if self.static_input:
+            # Producers quantize with their own multiplier, which several
+            # consumers may share; a static-scale layer quantizes its input itself.
+            raise RuntimeError("PRQ layers with a static input scale take BF16 input")
+        values = x.data
+        if values.shape[-1] * 2 != self.k:
+            raise ValueError("PRQ NVFP4 input K does not match the weights")
+        rows = values.numel() // (self.k // 2)
+        if rows > self.capacity:
+            # Above the A4 plan (a multimodal encoder call can exceed the
+            # decoder token budget). The swizzled scales cannot be sliced at an
+            # arbitrary row: run the 16-bit rows in pieces of the capacity.
+            if x.unquantized is None:
+                raise ValueError(
+                    f"PRQ NVFP4 input of {rows} rows exceeds the A4 plan "
+                    f"capacity {self.capacity} and has no unquantized rows"
+                )
+            return self(x.unquantized.reshape(*x.orig_shape), bias, out=out)
+        decode = self._decode(rows)
+        if decode and x.unquantized is None:
+            raise RuntimeError(
+                "PRQ needs the unquantized rows (needs_unquantized_rows) for the "
+                "decode rows of an NVFP4 input"
+            )
+        shape = (*x.orig_shape[:-1], self.outputs)
+        if decode == rows:
+            return self(x.unquantized.reshape(*x.orig_shape), bias, out=out)
+        if values.is_cuda and torch.cuda.is_current_stream_capturing():
+            _check_capture(rows, self.graph_sizes, self.warmed)
+        if out is None:
+            out = values.new_empty(shape, dtype=torch.bfloat16)
+        options: dict[str, Any] = {"out": out.view(rows, self.outputs)}
+        if self.workspace_bytes[False]:
+            options["workspace"] = _workspace_views(
+                (((self.workspace_bytes[False],), torch.uint8),),
+                self.device,
+            )[0]
+        result = self.api.mm_nvfp4_input(
+            values.reshape(rows, self.k // 2),
+            x.scale,
+            self.packed,
+            plan=self.plans[False],
+            **options,
+        )
+        if decode:
+            source = x.unquantized.reshape(rows, self.k)
+            for piece in _pieces(0, decode, self.decode_capacity):
+                self._run(_aligned_contiguous(source[piece]), None, True, result[piece])
+        if bias is not None:
+            result += bias
+        return out
 
     def __call__(
         self,
@@ -1244,6 +1356,30 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             ),
             persistent=False,
         )
+        if (
+            hasattr(self.runtime.api, "mm_nvfp4_input")
+            and not self.runtime.static_input
+            # B12X takes producer rows Kp wide; producers write K.
+            and not self.runtime.padded
+        ):
+            # vLLM's NVFP4 producers may feed prefill steps (with the
+            # unquantized rows for the decode rows). They read the inverse
+            # global input scale (B12X A4 uses 1). A producer quantizes once
+            # for all its consumers (for example the Mamba2 in_proj groups),
+            # so a static-scale layer quantizes its own BF16 input.
+            # Older B12X builds have mm_nvfp4_input without out=, which
+            # call_nvfp4_input always passes: keep the BF16 input there.
+            takes_out = (
+                "out" in inspect.signature(self.runtime.api.mm_nvfp4_input).parameters
+            )
+            if takes_out:
+                layer.needs_unquantized_rows = True
+                layer.input_quant_key_for_step = self.runtime.nvfp4_input_key
+            layer.register_buffer(
+                "input_global_scale_inv",
+                torch.ones(1, dtype=torch.float32, device=self.runtime.device),
+                persistent=False,
+            )
         # Prepare every decode graph size before capture.
         for rows in sorted(self.graph_sizes):
             if rows > self.decode_capacity:
@@ -1259,6 +1395,33 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 
     def apply(self, layer, x, bias=None):
         runtime = self.runtime
+        if (
+            isinstance(x, QuantizedActivation)
+            and runtime.static_input
+            and x.unquantized is not None
+        ):
+            # A static-scale layer quantizes its own input (see call_nvfp4_input).
+            x = x.unquantized.reshape(*x.orig_shape)
+        if isinstance(x, QuantizedActivation):
+            if x.quant_key != kNvfp4Dynamic:
+                raise ValueError(f"PRQ cannot consume a {x.quant_key} activation")
+            if torch.compiler.is_compiling():
+                if x.unquantized is None:
+                    raise ValueError("PRQ needs the unquantized rows under compile")
+                # As prq_linear_out: a splitting op into a traced output.
+                out = x.data.new_empty(
+                    (*x.orig_shape[:-1], runtime.outputs), dtype=x.orig_dtype
+                )
+                torch.ops.vllm.prq_linear_nvfp4_out(
+                    x.data.reshape(-1, x.data.shape[-1]),
+                    x.scale,
+                    x.unquantized.reshape(-1, x.orig_shape[-1]),
+                    bias,
+                    out.view(-1, runtime.outputs),
+                    self.prefix,
+                )
+                return out
+            return runtime.call_nvfp4_input(x, bias)
         if not torch.compiler.is_compiling():
             return runtime(x, bias)
         # The runtime picks its plans per step; keep that out of the traced graph

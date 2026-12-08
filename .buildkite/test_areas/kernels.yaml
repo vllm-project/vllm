@@ -996,6 +996,12 @@ steps:
   - csrc/attention/dsa/fused_mqa_topk/
   - tests/kernels/attention/test_fused_mqa_topk.py
   - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+  - tests/kernels/quantization/test_act_nvfp4_quant_dual.py
+  - tests/kernels/quantization/test_rms_nvfp4_quant_dual.py
+  - tests/kernels/quantization/test_gated_rms_nvfp4_quant_dual.py
+  - vllm/model_executor/layers/fusion/
+  - vllm/models/qwen3_5/nvidia/ops/fused_norm_quant.py
+  - vllm/models/qwen3_5/common/fused_gdn_gated_norm.py
   - tests/kernels/quantization/test_block_fp8.py
   - tests/kernels/quantization/test_flashinfer_mxfp8_unaligned_n.py
   - tests/kernels/quantization/test_flashinfer_mxfp8_trtllm.py
@@ -1018,6 +1024,9 @@ steps:
     - pytest -v -s tests/kernels/test_top_k_per_row.py
     - pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+    - pytest -v -s tests/kernels/quantization/test_act_nvfp4_quant_dual.py
+    - pytest -v -s tests/kernels/quantization/test_rms_nvfp4_quant_dual.py
+    - pytest -v -s tests/kernels/quantization/test_gated_rms_nvfp4_quant_dual.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
     - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format

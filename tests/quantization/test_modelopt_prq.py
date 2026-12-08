@@ -1204,6 +1204,292 @@ def test_prq_decode_capacity_stays_within_the_graph_sizes():
     assert prq._pieces(0, 5, 2) == [slice(0, 2), slice(2, 4), slice(4, 5)]
 
 
+def test_prq_dense_takes_a_producer_quantized_nvfp4_input(monkeypatch):
+    """A QuantizedActivation (kNvfp4Dynamic) runs the A4 plan through
+    mm_nvfp4_input on all rows; the decode rows (the first ones) are replaced
+    by A16 results on the unquantized rows, which a flagged layer needs."""
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+        kNvfp4Dynamic,
+    )
+
+    calls = []
+    runtime = object.__new__(prq.PrqLinearRuntime)
+    runtime.api = SimpleNamespace(
+        # The A4 plan has a provided output: every call passes out=.
+        mm_nvfp4_input=lambda v, s, w, plan, out, **o: (
+            calls.append((v.shape, plan)) or out.fill_(1.0)
+        )
+    )
+    runtime.k, runtime.outputs, runtime.decode_capacity = 32, 4, 2
+    runtime.decode_query, runtime.capacity = 1, 64
+    runtime.packed, runtime.plans = "packed", {False: "a4", True: "a16"}
+    runtime.workspace_bytes = {False: 0, True: 0}
+    runtime.graph_sizes, runtime.warmed = frozenset(), set()
+    a16 = []
+
+    def run(x, bias, decode, out=None):
+        a16.append(x.shape)
+        return torch.zeros(x.shape[0], 4) if out is None else out.zero_()
+
+    runtime._run = run
+    method = object.__new__(prq.ModelOptPrqLinearMethod)
+    method.runtime = runtime
+    decode_rows = []
+    monkeypatch.setattr(
+        prq, "_decode_rows", lambda rows, cap, q, single=False: decode_rows[0]
+    )
+
+    def activation(rows, key=kNvfp4Dynamic, unquantized=True):
+        data = torch.zeros(1, rows, 16, dtype=torch.uint8)
+        return QuantizedActivation(
+            data,
+            torch.zeros(1),
+            torch.bfloat16,
+            torch.Size((1, rows, 32)),
+            key,
+            unquantized=torch.ones(1, rows, 32) if unquantized else None,
+        )
+
+    decode_rows[:] = [0]  # prefill only: all rows from the NVFP4 data
+    out = method.apply(None, activation(12), bias=torch.ones(4))
+    assert torch.equal(out, torch.full((1, 12, 4), 2.0)) and not a16
+    assert calls == [((12, 16), "a4")]
+    decode_rows[:] = [3]  # mixed: 3 decode rows in A16 pieces of 2 rows
+    out = method.apply(None, activation(12))
+    assert torch.equal(out[0, :3], torch.zeros(3, 4))
+    assert torch.equal(out[0, 3:], torch.ones(9, 4))
+    assert a16 == [(2, 32), (1, 32)]
+    with pytest.raises(RuntimeError, match="unquantized rows"):
+        method.apply(None, activation(12, unquantized=False))
+    with pytest.raises(ValueError, match="cannot consume"):
+        method.apply(None, activation(12, kFp8DynamicTokenSym))
+
+
+def test_prq_dense_nvfp4_input_above_the_a4_capacity_runs_bf16_pieces():
+    """A producer-quantized input above the A4 plan's capacity (a compiled
+    multimodal encoder) runs its 16-bit rows A4 in pieces of the capacity: the
+    swizzled scales cannot be sliced."""
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    runtime = object.__new__(prq.PrqLinearRuntime)
+    runtime.k, runtime.outputs, runtime.capacity = 32, 4, 4
+    runtime.decode_capacity, runtime.decode_query = 2, 1
+    runtime.graph_sizes, runtime.warmed = (), set()
+    runtime.api = SimpleNamespace(mm_nvfp4_input=lambda *a, **k: pytest.fail("A4"))
+    calls = []
+    runtime._run = lambda x, bias, decode, out: calls.append((x.shape[0], decode))
+    rows = torch.zeros(10, 32, dtype=torch.bfloat16)
+    qa = QuantizedActivation(
+        torch.zeros(10, 16, dtype=torch.uint8),
+        torch.zeros(128, 4),
+        rows.dtype,
+        rows.shape,
+        kNvfp4Dynamic,
+        unquantized=rows,
+    )
+    runtime.call_nvfp4_input(qa)
+    assert calls == [(4, False), (4, False), (2, False)]
+    qa.unquantized = None
+    with pytest.raises(ValueError, match="exceeds the A4 plan capacity"):
+        runtime.call_nvfp4_input(qa)
+
+
+def test_prq_dense_offers_the_nvfp4_input_only_for_prefill_steps(monkeypatch):
+    import vllm.forward_context as forward_context
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    runtime = object.__new__(prq.PrqLinearRuntime)
+    runtime.decode_capacity, runtime.decode_query = 8, 1
+    assert runtime.nvfp4_input_key() is None  # no forward context
+    context = SimpleNamespace(batch_descriptor=SimpleNamespace(num_tokens=64))
+    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: context)
+    decode_rows = [64]
+    monkeypatch.setattr(
+        prq, "_decode_rows", lambda rows, cap, q, single=False: decode_rows[0]
+    )
+    assert runtime.nvfp4_input_key() is None  # decode-only step keeps BF16
+    decode_rows[:] = [5]
+    assert runtime.nvfp4_input_key() == kNvfp4Dynamic
+    # A traced graph serves every step: offer the key, the splitting op splits.
+    decode_rows[:] = [64]
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert runtime.nvfp4_input_key() == kNvfp4Dynamic
+
+
+def test_prq_dense_dual_input_under_compile_is_a_splitting_op(monkeypatch):
+    """Under torch.compile a dual producer output goes to
+    vllm::prq_linear_nvfp4_out (a splitting op) with an output allocated in
+    traced code; the runtime gets the NVFP4 data and all unquantized rows."""
+    import vllm.forward_context as forward_context
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    seen = []
+
+    def call(qa, bias=None, out=None):
+        seen.append((qa, out))
+        return out.fill_(3.0)
+
+    runtime = SimpleNamespace(outputs=4, call_nvfp4_input=call, static_input=False)
+    method = object.__new__(prq.ModelOptPrqLinearMethod)
+    method.runtime, method.prefix = runtime, "layer.0"
+    layer = SimpleNamespace(quant_method=method)
+    context = SimpleNamespace(no_compile_layers={"layer.0": layer})
+    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    y = torch.randn(2, 3, 32).bfloat16()
+    data = torch.zeros(2, 3, 16, dtype=torch.uint8)
+    scale = torch.zeros(128, 4)
+    qa = QuantizedActivation(data, scale, y.dtype, y.shape, kNvfp4Dynamic, y)
+    out = method.apply(None, qa)
+    assert out.shape == (2, 3, 4) and out.dtype == torch.bfloat16
+    assert torch.equal(out, torch.full((2, 3, 4), 3.0, dtype=torch.bfloat16))
+    got, target = seen[0]
+    assert target.data_ptr() == out.data_ptr()
+    assert got.quant_key == kNvfp4Dynamic and got.scale is scale
+    assert torch.equal(got.data, data.view(6, 16))
+    assert torch.equal(got.unquantized, y.view(6, 32)) and got.orig_shape == (6, 32)
+    assert "vllm::prq_linear_nvfp4_out" in prq._PRQ_SPLITTING_OPS
+    # An NVFP4-only input cannot reach the decode rows under compile either.
+    with pytest.raises(ValueError, match="unquantized rows"):
+        method.apply(
+            None, QuantizedActivation(data, scale, y.dtype, y.shape, kNvfp4Dynamic)
+        )
+
+
+def test_prq_dense_dual_input_traces_to_the_splitting_op(monkeypatch):
+    """torch.compile(fullgraph=True) of the consumer on a dual producer output:
+    the captured graph holds vllm::prq_linear_nvfp4_out (fake impl traced) and
+    no BF16 prq_linear_out; the compiled call reaches the runtime."""
+    import vllm.forward_context as forward_context
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    calls = []
+
+    def call(qa, bias=None, out=None):
+        calls.append(qa.unquantized.shape)
+        return out.fill_(5.0)
+
+    runtime = SimpleNamespace(outputs=4, call_nvfp4_input=call, static_input=False)
+    method = object.__new__(prq.ModelOptPrqLinearMethod)
+    method.runtime, method.prefix = runtime, "layer.0"
+    context = SimpleNamespace(
+        no_compile_layers={"layer.0": SimpleNamespace(quant_method=method)}
+    )
+    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(forward_context, "get_forward_context", lambda: context)
+    graphs = []
+
+    def backend(gm, inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    def fn(data, scale, y):
+        qa = QuantizedActivation(data, scale, y.dtype, y.shape, kNvfp4Dynamic, y)
+        return method.apply(None, qa)
+
+    torch.compiler.reset()
+    compiled = torch.compile(fn, backend=backend, fullgraph=True)
+    y = torch.randn(6, 32).bfloat16()
+    out = compiled(torch.zeros(6, 16, dtype=torch.uint8), torch.zeros(128, 4), y)
+    targets = {str(n.target) for g in graphs for n in g.graph.nodes}
+    assert any("prq_linear_nvfp4_out" in t for t in targets), targets
+    assert not any("prq_linear_out.default" in t for t in targets), targets
+    assert calls == [(6, 32)] and torch.equal(out, torch.full((6, 4), 5.0).bfloat16())
+
+
+def _dual_input(producer, rows, k, device):
+    """A dual producer output (QuantizedActivation with the unquantized rows)
+    for a PRQ layer (global scale 1): from scaled_fp4_quant, the ReLU2 dual
+    producer or the RMSNorm dual producer."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    one = torch.ones(1, dtype=torch.float32, device=device)
+    x = (torch.randn(rows, k, device=device) * 0.125).bfloat16()
+    if producer == "relu2":
+        data, block_scale, x = torch.ops.vllm.act_nvfp4_quant_dual(
+            x * 8, one, "relu2", None
+        )
+    elif producer == "rms_norm":
+        import vllm.model_executor.layers.fusion.rms_nvfp4_quant  # noqa: F401
+
+        weight = (torch.rand(k, device=device) * 2).bfloat16()
+        residual = torch.randn(rows, k, device=device).bfloat16()
+        data, block_scale, x = torch.ops.vllm.rms_norm_nvfp4_dual(
+            x, residual, weight, 1e-5, one
+        )
+    elif producer == "gated_norm":
+        import vllm.model_executor.layers.fusion.rms_nvfp4_quant  # noqa: F401
+
+        weight = (torch.rand(k, device=device) * 2).bfloat16()
+        gate = torch.randn(rows, k, device=device).bfloat16()
+        data, block_scale, x = torch.ops.vllm.gated_rms_norm_nvfp4_dual(
+            x, gate, weight, 1e-5, 128, one, False, True, True
+        )
+    else:
+        data, block_scale = ops.scaled_fp4_quant(x, one)
+    return QuantizedActivation(
+        data, block_scale, x.dtype, x.shape, kNvfp4Dynamic, unquantized=x
+    )
+
+
+@_GPU_SKIP
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "producer", ["scaled_fp4_quant", "relu2", "rms_norm", "gated_norm"]
+)
+def test_prq_dense_nvfp4_input_mixed_step_runs_a16(monkeypatch, producer):
+    """One mixed call on a dual producer output runs every row A16 on the
+    unquantized rows: bitwise equal to the BF16 path."""
+    from vllm.config import CUDAGraphMode
+
+    torch.manual_seed(0)
+    n, k, rows, decode, device = 256, 512, 200, 5, "cuda"
+    seeds, scales = _planes((), n, k, device)
+    runtime = prq.PrqLinearRuntime(
+        seeds, scales, capacity=512, graph_sizes=(), decode_capacity=8
+    )
+    if not hasattr(runtime.api, "mm_nvfp4_input"):
+        pytest.skip("B12X without mm_nvfp4_input")
+    qa = _dual_input(producer, rows, k, device)
+    x = qa.unquantized
+
+    def split(d):
+        meta = {
+            "m": SimpleNamespace(num_decodes=d, num_decode_tokens=d, num_prefills=1)
+        }
+        _forward_context(monkeypatch, CUDAGraphMode.PIECEWISE, meta)
+
+    split(decode)
+    assert torch.equal(runtime.call_nvfp4_input(qa), runtime(x))
+    # A pure prefill step runs the NVFP4-input (A4) path on all rows.
+    split(0)
+    prefill = runtime.call_nvfp4_input(qa)
+    assert prefill.shape == (rows, n) and torch.isfinite(prefill.float()).all()
+    # A decode-only step (as under torch.compile, where the producer always
+    # writes both outputs) runs every row A16 on the unquantized rows.
+    split(rows)
+    assert torch.equal(runtime.call_nvfp4_input(qa), runtime(x))
+
+
 def test_prq_dense_splitting_op_writes_into_a_traced_output(monkeypatch):
     """Under torch.compile the dense call is vllm::prq_linear_out, a splitting op
     that writes into an output allocated in traced code (stable address across
@@ -1233,10 +1519,15 @@ def test_prq_dense_splitting_op_writes_into_a_traced_output(monkeypatch):
 
 def test_prq_dense_calls_follow_the_b12x_output_rule(monkeypatch):
     """A real PrqLinearRuntime on the B12X stub: every GEMM (A4 prefill, A16
-    decode, mixed decode pieces, with and without a caller output)
+    decode, mixed decode pieces, NVFP4 input with and without a caller output)
     passes out= to a plan with a provided output, as B12X requires. The step
     rule gives 0 or all rows; the per-row tails (mixed decode pieces) get a
     fixed decode count here."""
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
     calls = []
     monkeypatch.setattr(prq, "get_b12x_blockscaled", lambda: _b12x_dense_stub(calls))
     seeds = torch.zeros(16, 32 // 4, dtype=torch.uint8)
@@ -1254,6 +1545,24 @@ def test_prq_dense_calls_follow_the_b12x_output_rule(monkeypatch):
     calls.clear()
     given = torch.empty(6, 16, dtype=torch.bfloat16)
     assert runtime(x, out=given) is given
+    qa = QuantizedActivation(
+        torch.zeros(6, 16, dtype=torch.uint8),
+        torch.zeros(128, 4),
+        torch.bfloat16,
+        torch.Size((6, 32)),
+        kNvfp4Dynamic,
+        unquantized=x,
+    )
+    for out in (None, torch.empty(6, 16, dtype=torch.bfloat16)):
+        calls.clear()
+        result = runtime.call_nvfp4_input(qa, out=out)
+        assert out is None or result is out
+        assert calls == [
+            ("mm_nvfp4_input", 6, "quantized"),
+            ("mm", 2, "a16"),
+            ("mm", 1, "a16"),
+        ]
+        assert result[:3].eq(1.0).all() and result[3:].eq(4.0).all()
     # The stub keeps B12X's rule: a functional plan rejects out=.
     api = _b12x_dense_stub([])
     plan = api.plan_regimes(api.BlockscaledQuery(activation_mode="a16"), ())
@@ -1523,6 +1832,23 @@ def test_prq_rejects_batch_invariant_mode(monkeypatch):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT"):
         prq._check_parallel(SimpleNamespace(parallel_config=SimpleNamespace()))
+
+
+def test_qwen3_5_norms_decline_consumers_that_need_unquantized_rows():
+    """The Qwen 3.5 fused norms do not hand over the unquantized rows, so they
+    do not quantize for a PRQ consumer."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+    from vllm.models.qwen3_5.nvidia import model as qwen
+
+    linear = torch.nn.Module()
+    linear._input_quant_key = kNvfp4Dynamic
+    linear.input_size_per_partition = 256
+    linear.weight = torch.nn.Parameter(torch.zeros(8, 128, dtype=torch.uint8), False)
+    assert qwen._norm_quant_key(linear) == kNvfp4Dynamic
+    linear.needs_unquantized_rows = True
+    assert qwen._norm_quant_key(linear) is None
 
 
 def test_prq_routed_experts_check_every_expert_entry(b12x_stub):

@@ -194,3 +194,78 @@ def test_as_quantized_activation_validates_key():
         as_quantized_activation(qa, None)
     assert as_quantized_activation(torch.zeros(2, 4), kFp8StaticTensorSym) is None
     assert as_quantized_activation(qa, kFp8StaticTensorSym) is qa
+
+
+def test_unquantized_rows_ride_along_and_gate_producers(monkeypatch):
+    """A consumer with needs_unquantized_rows gets the unquantized rows with a
+    QuantizedActivation; producers without a dual variant hand it the plain
+    activation instead of a QuantizedActivation without them."""
+    from vllm.model_executor.layers.fusion import fused_act_quant
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+        needs_unquantized_rows,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    y = torch.arange(24.0).view(1, 3, 8)
+    qa = QuantizedActivation(
+        torch.zeros(1, 3, 4, dtype=torch.uint8),
+        torch.zeros(128, 4),
+        torch.bfloat16,
+        y.shape,
+        kNvfp4Dynamic,
+        unquantized=y,
+    )
+    flat = qa.flatten()
+    assert flat.unquantized.shape == (3, 8) and flat.data.shape == (3, 4)
+    assert torch.equal(flat.unquantized, y.view(3, 8))
+    assert (
+        QuantizedActivation(
+            qa.data, qa.scale, qa.orig_dtype, qa.orig_shape, qa.quant_key
+        )
+        .flatten()
+        .unquantized
+        is None
+    )
+
+    class Act(torch.nn.Module):
+        def forward(self, x):
+            return x * 2
+
+    linear = torch.nn.Module()
+    linear._input_quant_key = kNvfp4Dynamic
+    produced = QuantizedActivation(
+        qa.data, qa.scale, qa.orig_dtype, qa.orig_shape, kNvfp4Dynamic
+    )
+    monkeypatch.setitem(
+        fused_act_quant._FUSED_ACT_QUANT, (Act, kNvfp4Dynamic), lambda x, lin: produced
+    )
+    x = torch.ones(2, 8)
+    assert fused_act_quant.maybe_fused_act_quant(Act(), x, linear) is produced
+    linear.needs_unquantized_rows = True
+    assert needs_unquantized_rows(linear)
+    plain = fused_act_quant.maybe_fused_act_quant(Act(), x, linear)
+    assert torch.equal(plain, x * 2)
+    monkeypatch.setitem(
+        fused_act_quant._FUSED_ACT_QUANT_DUAL,
+        (Act, kNvfp4Dynamic),
+        lambda act_fn, x, lin: qa,
+    )
+    assert fused_act_quant.maybe_fused_act_quant(Act(), x, linear) is qa
+
+
+def test_input_quant_key_for_step_is_asked_per_call():
+    from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    layer = torch.nn.Module()
+    keys = [None, kNvfp4Dynamic]
+    layer.input_quant_key_for_step = lambda: keys.pop(0)
+    assert get_input_quant_key(layer) is None
+    assert get_input_quant_key(layer) == kNvfp4Dynamic
+    layer.requires_unquantized_input = True
+    assert get_input_quant_key(layer) is None
