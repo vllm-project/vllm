@@ -62,6 +62,7 @@ from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferCutlassNvFp4LinearKernel,
     FlashInferTrtllmNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.hybrid import NvFp4HybridLinearKernel
 from vllm.model_executor.kernels.linear.nvfp4.pytorch import TorchNvFp4LinearKernel
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -98,6 +99,7 @@ SUPPORTING = {
     FlashInferB12xNvFp4LinearKernel,
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
+    NvFp4HybridLinearKernel,
 }
 if current_platform.is_cuda():
     SUPPORTING.add(TorchMxFp8LinearKernel)

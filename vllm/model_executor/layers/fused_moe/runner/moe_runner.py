@@ -318,24 +318,33 @@ class MoERunner(MoERunnerInterface):
             yield f"routed_experts.{name}"
 
     def _shared_expert_methods(self) -> Iterator[Any]:
-        """Quant methods of the layers inside the shared experts."""
+        """Quant methods and linear kernels of the layers inside the shared
+        experts."""
         if isinstance(self._shared_experts, torch.nn.Module):
             for module in self._shared_experts.modules():
-                yield getattr(module, "quant_method", None)
+                method = getattr(module, "quant_method", None)
+                # Compressed-tensors and Quark keep the kernel on the scheme.
+                scheme = getattr(module, "scheme", None)
+                yield method
+                yield getattr(method, "kernel", None)
+                yield getattr(scheme, "kernel", None)
 
     def _custom_forward_entry(self) -> Callable | None:
         # A quant method may supply its own forward entry (same signature and
         # result as moe_forward / moe_forward_shared), for example one that
-        # writes into outputs allocated in traced code.
+        # writes into outputs allocated in traced code; None keeps the default.
         moe_forward_entry = getattr(self._quant_method, "moe_forward_entry", None)
         if moe_forward_entry is not None:
-            return moe_forward_entry(self._shared_experts is not None)
-        # Shared experts may hold layers that need the entry too (e.g. PRQ
-        # shared experts next to non-PRQ routed experts).
-        for method in self._shared_expert_methods():
-            entry = getattr(method, "moe_forward_entry", None)
+            entry = moe_forward_entry(self._shared_experts is not None)
             if entry is not None:
-                return entry(True)
+                return entry
+        # Shared experts may hold layers that need the entry too (e.g. PRQ
+        # shared experts or NVFP4 hybrid linears next to routed experts of
+        # another kernel): their quant method or linear kernel supplies it.
+        for owner in self._shared_expert_methods():
+            entry = getattr(owner, "moe_forward_entry", None)
+            if entry is not None and (result := entry(True)) is not None:
+                return result
         return None
 
     def _select_forward(self) -> Callable:

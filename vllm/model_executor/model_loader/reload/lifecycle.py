@@ -53,11 +53,15 @@ def check_reload_supported(model: torch.nn.Module) -> None:
     """Refuse a weight update before it writes anything when a quant method
     cannot follow one (`check_weight_reload` raises)."""
     for module in model.modules():
-        check = getattr(
-            getattr(module, "quant_method", None), "check_weight_reload", None
-        )
-        if check is not None:
-            check()
+        # The quant method, and the NVFP4 dense hybrid kernel of a linear layer
+        # (any NVFP4 quant method can select it).
+        for owner in (
+            getattr(module, "quant_method", None),
+            getattr(module, "nvfp4_hybrid_kernel", None),
+        ):
+            check = getattr(owner, "check_weight_reload", None)
+            if check is not None:
+                check()
 
 
 def start_reload(model: torch.nn.Module) -> None:

@@ -1170,7 +1170,9 @@ steps:
         tests/kernels/test_rocm_fp32_router_gemm.py
         tests/kernels/test_gate_linear_rocm_dispatch.py
 
-# Disabled until b12x transitive dependencies are locked.
+# Disabled until b12x transitive dependencies are locked. The NVFP4 hybrid and
+# PRQ GPU tests (SM12x + b12x only) skip on the H200 quantization step and run
+# here once it is enabled.
 # - label: ":nvidia: (DGX Spark) [Nightly] b12x Linear Kernels"
 #   key: b12x-linear-kernels-dgx-spark-nightly
 #   timeout_in_minutes: 60
@@ -1210,6 +1212,10 @@ steps:
 #   - tests/quantization/test_modelopt_prq_weight_scale_2.py
 #   - tests/quantization/test_modelopt_prq_padding.py
 #   - tests/quantization/test_modelopt_prq_llm.py
+#   - vllm/model_executor/layers/fused_moe/nvfp4_hybrid.py
+#   - vllm/model_executor/layers/quantization/utils/phase_split.py
+#   - tests/quantization/test_nvfp4_hybrid.py
+#   - tests/quantization/test_nvfp4_moe_hybrid.py
 #   commands:
 #   - pytest -v -s model_executor/kernels/test_b12x_linear.py
 #       model_executor/test_b12x_warmup.py
@@ -1218,6 +1224,8 @@ steps:
 #       quantization/test_auto_round.py -k b12x
 #   - >-
 #     pytest -v -s
+#     quantization/test_nvfp4_hybrid.py
+#     quantization/test_nvfp4_moe_hybrid.py
 #     quantization/test_modelopt_prq.py
 #     quantization/test_modelopt_prq_groups.py
 #     quantization/test_modelopt_prq_w2s.py

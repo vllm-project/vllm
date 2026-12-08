@@ -915,6 +915,13 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         )
 
 
+_HYBRID_RELOAD_ERROR = (
+    "Weight reloading is not supported for NVFP4 MoE layers that run decode "
+    "rows on B12X W4A16 (SM12x). Set VLLM_STRICT_QUANT_SCHEME=1 to keep the "
+    "W4A4 kernel for these layers."
+)
+
+
 class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     """MoE Method for FP4 Quantization.
 
@@ -972,6 +979,11 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         )
         if self.csf_scales:
             logger.info_once("Keeping CSF-compressed NVFP4 MoE scales on the GPU.")
+        # SM12x: W4A16 decode rows on B12X next to the CUTLASS W4A4 prefill rows
+        # (fused_moe/nvfp4_hybrid.py); decided per layer in create_weights.
+        self.nvfp4_hybrid_reason: str | None = "not created"
+        self.nvfp4_hybrid = None
+        self.nvfp4_hybrid_loaded = False
 
     def uses_weight_scale_2_pattern(self) -> bool:
         """FP4 variants use 'weight_scale_2' pattern for per-tensor weight scales."""
@@ -1119,9 +1131,65 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             (w2_input_scale, 1e-2),
         ):
             set_weight_attrs(param, {"dummy_weight_value": value})
+        self._select_nvfp4_hybrid(layer)
+
+    def _select_nvfp4_hybrid(self, layer: RoutedExperts) -> None:
+        from vllm.config import get_current_vllm_config_or_none
+        from vllm.model_executor.layers.fused_moe import nvfp4_hybrid
+
+        config = get_current_vllm_config_or_none()
+        reason = nvfp4_hybrid.unsupported_reason(self, config)
+        if reason is None and layer.apply_router_weight_on_input:
+            reason = "router weight on input"
+        self.nvfp4_hybrid_reason = reason
+        if reason is not None:
+            if self.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTLASS and (
+                current_platform.is_device_capability_family(120)
+            ):
+                logger.warning_once(
+                    "NVFP4 MoE decode rows run W4A4 on SM12x (%s)", reason
+                )
+            return
+        if config is not None:
+            from vllm.model_executor.kernels.linear.nvfp4.hybrid import (
+                _add_splitting_op,
+            )
+
+            _add_splitting_op(config, nvfp4_hybrid.SPLITTING_OP)
+
+    def moe_forward_entry(self, has_shared_experts: bool):
+        """Hybrid layers enter through vllm::prq_moe_forward_out (a piecewise
+        splitting op); None keeps the default MoE forward op."""
+        if self.nvfp4_hybrid_reason is None and has_shared_experts:
+            from vllm.config import get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
+            breakable = config is not None and getattr(
+                config.compilation_config, "use_breakable_cudagraph", False
+            )
+            if breakable and not envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM:
+                # This layer's shared experts can run on their own stream; an
+                # eager break would end a capture segment while it runs.
+                self.nvfp4_hybrid_reason = (
+                    "breakable CUDA graphs with the shared-experts stream"
+                )
+                logger.warning_once(
+                    "NVFP4 MoE decode rows run W4A4 on SM12x (%s)",
+                    self.nvfp4_hybrid_reason,
+                )
+        if self.nvfp4_hybrid_reason is not None:
+            return None
+        from vllm.model_executor.layers.quantization.modelopt_prq import (
+            _prq_moe_entry,
+            _prq_moe_shared_entry,
+        )
+
+        return _prq_moe_shared_entry if has_shared_experts else _prq_moe_entry
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
+        if self.nvfp4_hybrid is not None:
+            raise RuntimeError(_HYBRID_RELOAD_ERROR)
         if is_weights_pre_processed():
             if self.nvfp4_backend not in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
@@ -1194,7 +1262,85 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             retire_parameter(layer, "w13_input_scale")
             retire_parameter(layer, "w2_input_scale")
 
+        # FlashInferExperts folds the input scale into weight_scale_2 in place;
+        # B12X W4A16 needs the weight-only global scales from before the fold.
+        hybrid = self.nvfp4_hybrid_reason is None
+        if hybrid:
+            w13_global_scale = layer.w13_weight_scale_2.detach().clone()
+            w2_global_scale = layer.w2_weight_scale_2.detach().clone()
         self._build_moe_kernel(layer)
+        if hybrid:
+            self._build_nvfp4_hybrid(layer, w13_global_scale, w2_global_scale)
+
+    def _build_nvfp4_hybrid(
+        self,
+        layer: RoutedExperts,
+        w13_global_scale: torch.Tensor,
+        w2_global_scale: torch.Tensor,
+    ) -> None:
+        from vllm.config import get_current_vllm_config_or_none
+        from vllm.model_executor.layers.fused_moe.nvfp4_hybrid import NvFp4HybridMoE
+
+        assert self.moe_kernel is not None
+        if self.moe_kernel.can_overlap_shared_experts:
+            raise RuntimeError(
+                "NVFP4 MoE hybrid needs a synchronous prepare/finalize: the "
+                "decode rows do not run the shared experts inside the kernel"
+            )
+        config = get_current_vllm_config_or_none()
+        prefix = getattr(layer, "layer_name", "")
+        if self.nvfp4_hybrid_loaded:
+            # A reload of a layer that kept W4A4 at load: it stays on W4A4
+            # (hybrid layers reject reloads, see process_weights_after_loading).
+            return
+        self.nvfp4_hybrid_loaded = True
+        # Random dummy weights have no meaningful scales to check. An
+        # inconclusive check (W4A4 clipping) keeps this layer on W4A4; this
+        # happens before the warmup and before any graph capture, so nothing
+        # recorded holds the hybrid. So does an expert shape without a B12X
+        # W4A16 tile (planning raises ValueError "no valid W4A16 tile config").
+        dummy = config is not None and config.load_config.load_format == "dummy"
+        try:
+            hybrid = NvFp4HybridMoE(
+                layer, self, w13_global_scale, w2_global_scale, config
+            )
+            if not dummy and hybrid.check_scales(prefix) is None:
+                return
+            hybrid.warmup()
+        except ValueError as error:
+            if "no valid W4A16 tile config" not in str(error):
+                raise
+            logger.warning(
+                "NVFP4 MoE decode rows run W4A4 for %s: B12X has no W4A16 tile "
+                "for this expert shape (%s)",
+                prefix,
+                error,
+            )
+            return
+        # Only an accepted layer asks Model Runner V2 for the GPU decode count
+        # (a layer that keeps W4A4 needs no count kernel or extra profile).
+        from vllm.model_executor.layers.quantization.utils.phase_split import (
+            enable_device_split,
+        )
+
+        enable_device_split(layer)
+        self.nvfp4_hybrid = hybrid
+        logger.info_once(
+            "NVFP4 MoE hybrid: prefill rows on FlashInfer CUTLASS W4A4, decode "
+            "rows on B12X W4A16"
+        )
+        logger.debug(
+            "NVFP4 MoE hybrid %s: shared B12X scratch %d bytes for this layer; "
+            "separate eager and per-graph-size buffers would hold %d bytes",
+            prefix,
+            hybrid.scratch_bytes,
+            hybrid.separate_scratch_bytes,
+        )
+
+    def check_weight_reload(self) -> None:
+        """Called by the reload entry before any parameter is written."""
+        if self.nvfp4_hybrid is not None:
+            raise RuntimeError(_HYBRID_RELOAD_ERROR)
 
     def _build_moe_kernel(self, layer: RoutedExperts) -> None:
         """Build the modular MoE kernel from the (already in-format) weights."""
@@ -1278,6 +1424,23 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
+        if self.nvfp4_hybrid is not None:
+            # The kernel is synchronous: shared experts run outside it.
+            return self.nvfp4_hybrid(x, topk_weights, topk_ids)
+        return self.apply_a4(
+            layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+        )
+
+    def apply_a4(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        """The selected backend's call on all rows (W4A4 for W4A4 checkpoints)."""
         assert not self.is_monolithic
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
