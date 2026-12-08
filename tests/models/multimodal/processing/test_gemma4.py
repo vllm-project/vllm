@@ -537,11 +537,10 @@ def test_video_cache_is_independent_of_image_kwargs(
 
 
 @pytest.mark.usefixtures("default_vllm_config")
-def test_mm_device_do_normalize():
+@pytest.mark.parametrize("model_id", [GEMMA4_MODEL_ID, DIFFUSION_GEMMA_MODEL_ID])
+def test_mm_device_do_normalize(model_id: str):
     device = current_platform.device_type
-    ctx = build_model_context(
-        GEMMA4_MODEL_ID, limit_mm_per_prompt={"image": 2, "video": 1}
-    )
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 2, "video": 1})
     assert ctx.model_config.multimodal_config.mm_device_do_normalize
 
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
