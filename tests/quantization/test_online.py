@@ -2478,7 +2478,7 @@ def test_online_quantization(
             assert not method.requantization_source_parameters
             assert layer.weight is not source_parameters["weight"]
             assert layer.weight_scale is not source_parameters["weight_scale"]
-            assert layer.weight_scale.shape[-1] == 1
+            assert layer.weight_scale.numel() == layer.output_size_per_partition
 
         monkeypatch.setattr(
             Fp8PtpcOnlineLinearMethod,
