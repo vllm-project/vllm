@@ -3088,3 +3088,56 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("num_requests", [1, 2])
+@pytest.mark.parametrize("query_offset", [0, 1])
+def test_qsa_fp8_indexer_h20_tiling_keeps_visible_tails(
+    num_requests: int, query_offset: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The H20 scorer tiling stores every row's alignment tail and handles
+    offset windows. The H20 tiling is forced so CI covers it on other GPUs."""
+    if not current_platform.has_device_capability(89):
+        pytest.skip("Native FP8 pointers require sm_89 or newer")
+    monkeypatch.setattr(qsa_indexer_ops, "_is_h20", lambda: True)
+    torch.manual_seed(617)
+    rows, width = 17, 800
+    q = torch.randn(rows, 4, 128, device="cuda").to(torch.float8_e4m3fn)
+    cache = torch.randn(num_requests * 2, 400, 1, 128, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    table = torch.arange(num_requests * 2, device="cuda", dtype=torch.int32).view(
+        num_requests, 2
+    )
+    starts = [0, rows] if num_requests == 1 else [0, 5, rows]
+    query_start_loc = torch.tensor(starts, device="cuda", dtype=torch.int32)
+    visible = torch.tensor(
+        [0, 7, 8, 9, 17, 31, 32, 33, 399, 400, 401, 511, 512, 513, 798, 799, 800],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    count = rows - query_offset
+    workspace = torch.full((count * width,), torch.nan, device="cuda")
+    actual = qsa_indexer_ops._prefill_logits(
+        q,
+        cache,
+        table,
+        query_start_loc,
+        visible,
+        workspace,
+        max_query_len=max(b - a for a, b in zip(starts, starts[1:])),
+        logits_width=width,
+        query_offset=query_offset,
+        num_queries=count,
+    )
+    expected = torch.full_like(actual, torch.nan)
+    for row in range(query_offset, rows):
+        request = int(num_requests == 2 and row >= 5)
+        keys = cache[table[request].long(), :, 0].reshape(width, 128).float()
+        scores = (q[row].float() @ keys.T).clamp_min(0).sum(0)
+        live = int(visible[row])
+        expected[row - query_offset, :live] = scores[:live]
+    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    valid = torch.isfinite(expected)
+    torch.testing.assert_close(actual[valid], expected[valid], atol=2e-2, rtol=2e-2)

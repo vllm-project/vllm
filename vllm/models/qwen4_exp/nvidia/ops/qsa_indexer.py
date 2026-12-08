@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernels for Qwen4Exp QSA index selection."""
 
+from functools import lru_cache
+
 import torch
 
 import vllm.envs as envs
@@ -15,6 +17,19 @@ from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
+_H20_NUM_SMS = 78
+
+
+@lru_cache(maxsize=1)
+def _is_h20() -> bool:
+    """True on an H20 (78 SMs): selects the H20 tuning tables."""
+    if (
+        current_platform.get_device_capability() != (9, 0)
+        or "H20" not in current_platform.get_device_name()
+    ):
+        return False
+    device = torch.accelerator.current_device_index()
+    return current_platform.num_compute_units(device) == _H20_NUM_SMS
 
 
 @triton.jit
@@ -145,6 +160,7 @@ def _qsa_mqa_paged_prefill_kernel(
     BLOCK_N: tl.constexpr,
     K_TILES: tl.constexpr,
     STAGES: tl.constexpr,
+    ALIGNED_STORE: tl.constexpr = False,
 ) -> None:
     num_columns = page_table_width * PAGE_SIZE
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
@@ -225,11 +241,31 @@ def _qsa_mqa_paged_prefill_kernel(
             & (columns[:, None] < visible[None, :])
             & (columns[:, None] < num_columns)
         )
-        tl.store(
-            logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
-            score,
-            mask=store_mask,
-        )
+        if ALIGNED_STORE:
+            # The per-row visible bound defeats vectorized stores; split each
+            # row at its largest multiple of eight so the bulk is aligned.
+            aligned_visible = tl.multiple_of(visible & (-8), 8)
+            aligned_mask = (
+                valid_rows[None, :]
+                & (columns[:, None] < aligned_visible[None, :])
+                & (columns[:, None] < num_columns)
+            )
+            tl.store(
+                logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
+                score,
+                mask=aligned_mask,
+            )
+            tl.store(
+                logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
+                score,
+                mask=store_mask & (columns[:, None] >= aligned_visible[None, :]),
+            )
+        else:
+            tl.store(
+                logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
+                score,
+                mask=store_mask,
+            )
 
 
 @triton.jit
@@ -428,6 +464,17 @@ def _prefill_logits(
         TILE_R, STAGES, num_warps = 64, 2, 4
     BLOCK_N = 64
     K_TILES = 16
+    h20_fp8 = (
+        k_cache.dtype == torch.float8_e4m3fn
+        and q.shape[1:] == (4, 128)
+        and k_cache.shape[1:3] == (400, 1)
+        and 1 <= num_queries <= 4096
+        and 1 <= page_table.shape[0] <= 2
+        and _is_h20()
+    )
+    if h20_fp8:
+        # tuned on H20 (78 SMs)
+        TILE_R, K_TILES = 16, 8
     grid = (
         page_table.shape[0],
         triton.cdiv(min(num_queries, max_query_len), TILE_R),
@@ -454,6 +501,7 @@ def _prefill_logits(
         BLOCK_N=BLOCK_N,
         K_TILES=K_TILES,
         STAGES=STAGES,
+        ALIGNED_STORE=h20_fp8,
         num_warps=num_warps,
     )
     return logits
