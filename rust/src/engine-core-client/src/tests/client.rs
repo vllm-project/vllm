@@ -23,7 +23,7 @@ use zeromq::util::PeerIdentity;
 use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, ZmqMessage};
 
 use crate::metrics::SchedulerStatsRecorder;
-use crate::mock_engine::{MockEngineConfig, default_ready_response};
+use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
 use crate::protocol::handshake::{
     EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
     ReadyMessage,
@@ -339,6 +339,7 @@ fn handshake_test_config(
         model_name: model_name.to_string(),
         client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     }
 }
 
@@ -370,6 +371,7 @@ fn bootstrapped_test_config(
         model_name: "test-model".to_string(),
         client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     }
 }
 
@@ -423,6 +425,7 @@ fn client_config_validates_bootstrapped_dp_range() {
         model_name: "test-model".to_string(),
         client_index: 0,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     };
     config.validate().expect("frontend may own a subset of global DP ranks");
 
@@ -618,17 +621,12 @@ fn ndarray_value(dtype: &str, shape: &[usize], data: Value) -> Value {
 }
 
 fn multipart_logprob_output_frames(request_id: &str) -> Vec<bytes::Bytes> {
+    // The sample logprobs travel batched in `packed_logprobs`.
     let main = Value::Array(vec![
         Value::from(0),
         Value::Array(vec![Value::Array(vec![
             Value::from(request_id),
             Value::Array(vec![Value::from(7), Value::from(8)]),
-            Value::Array(vec![
-                ndarray_value("<i4", &[2, 3], Value::from(1)),
-                ndarray_value("<f4", &[2, 3], Value::from(2)),
-                ndarray_value("<i4", &[2], Value::from(3)),
-                Value::Nil,
-            ]),
             Value::Nil,
             Value::Nil,
             Value::from(EngineCoreFinishReason::Length as u8),
@@ -637,6 +635,15 @@ fn multipart_logprob_output_frames(request_id: &str) -> Vec<bytes::Bytes> {
         Value::from(0.0),
         Value::Nil,
         Value::Array(vec![Value::from(request_id)]),
+        Value::Nil,
+        Value::Nil,
+        Value::Nil,
+        Value::Array(vec![
+            ndarray_value("<i4", &[2, 3], Value::from(1)),
+            ndarray_value("<f4", &[2, 3], Value::from(2)),
+            ndarray_value("<i4", &[2], Value::from(3)),
+            Value::Array(vec![Value::from(0)]),
+        ]),
     ]);
 
     vec![
@@ -2270,8 +2277,13 @@ async fn connect_times_out_without_ready_message() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let engine_handshake = handshake_address.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    // The engine sends HELLO as soon as the handshake socket accepts
+    // connections, so the client reaches the READY stage well within its
+    // timeout. It never sends READY and keeps its socket open until the client
+    // has given up, without depending on receiving INIT before then.
     let engine_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_endpoint(&engine_handshake, Duration::from_secs(5)).await.unwrap();
 
         let mut options = SocketOptions::default();
         options.peer_identity(PeerIdentity::try_from(b"engine-timeout".to_vec()).unwrap());
@@ -2284,7 +2296,7 @@ async fn connect_times_out_without_ready_message() {
             .await
             .unwrap();
 
-        let _ = handshake.recv().await.unwrap();
+        let _ = shutdown_rx.await;
     });
 
     let result = EngineCoreClient::connect(
@@ -2306,8 +2318,9 @@ async fn connect_times_out_without_ready_message() {
     };
 
     let message = error.to_report_string();
-    assert!(message.contains("timed out"));
-    assert!(message.contains("READY"));
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("READY"), "{message}");
+    let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
 }
 
@@ -3967,6 +3980,11 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let simple_cpu_offload_stats_hex =
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
+    let hisparse_stats_hex = lines.next().expect("missing HiSparse stats fixture line");
+    let inline_packed_logprobs_frames =
+        lines.next().expect("missing inline packed logprobs fixture line");
+    let multipart_packed_logprobs_frames =
+        lines.next().expect("missing multipart packed logprobs fixture line");
 
     let request_bytes = hex::decode(request_hex).unwrap();
     let multimodal_request_bytes = hex::decode(multimodal_request_hex).unwrap();
@@ -4061,7 +4079,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         vec![vec![2, 12, 16, 17, 18]]
     );
 
-    let decoded_outputs: EngineCoreOutputs = rmp_serde::from_slice(&outputs_bytes).unwrap();
+    let decoded_outputs =
+        EngineCoreOutputs::from_frames(&[bytes::Bytes::copy_from_slice(&outputs_bytes)]).unwrap();
     // Match msgspec's base-schema result for the same extended Python message.
     let extended_frames = [bytes::Bytes::from(
         hex::decode(extended_outputs_hex).unwrap(),
@@ -4124,6 +4143,15 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         watermarking: Some(
                             true,
                         ),
+                        aux_objects: Some(
+                            [
+                                (
+                                    "job/@none/ab",
+                                    0,
+                                    16,
+                                ),
+                            ],
+                        ),
                     },
                 ],
                 scheduler_stats: None,
@@ -4183,6 +4211,28 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             .expect("multipart prompt logprobs decoded"),
     );
 
+    // Sample logprobs batched for transport: each output gets its rows back.
+    for frames in [
+        inline_packed_logprobs_frames,
+        multipart_packed_logprobs_frames,
+    ] {
+        let packed = EngineCoreOutputs::from_frames(&decode_frames(frames)).unwrap();
+        let outputs = &packed.as_request_batch().unwrap().outputs;
+        assert_eq!(outputs.len(), 3);
+        expect_sample_logprobs(outputs[0].new_logprobs.as_ref().expect("packed logprobs unpacked"));
+        assert!(outputs[1].new_logprobs.is_none());
+        let last = &outputs[2].new_logprobs.as_ref().unwrap().positions;
+        assert_eq!(last.len(), 1);
+        assert_eq!(
+            last[0]
+                .entries
+                .iter()
+                .map(|entry| (entry.token_id, entry.logprob, entry.rank))
+                .collect::<Vec<_>>(),
+            vec![(7, 7.0, 3), (8, 8.0, 1), (9, 9.0, 2)]
+        );
+    }
+
     let nixl_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(nixl_stats_hex).unwrap()).unwrap();
     assert!(matches!(nixl_stats, KvConnectorStats::Nixl(_)));
@@ -4209,6 +4259,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         KvConnectorStats::Umbp(stats) if stats.0["store"].num_bytes == 4096
     ));
 
+    let hisparse_stats: KvConnectorStats =
+        rmp_serde::from_slice(&hex::decode(hisparse_stats_hex).unwrap()).unwrap();
+    assert!(matches!(
+        hisparse_stats,
+        KvConnectorStats::HiSparse(stats) if stats.host_to_device_bytes == [8192, 4096]
+    ));
+
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
     let KvConnectorStats::Multi(multi_connector_stats) = multi_connector_stats else {
@@ -4220,6 +4277,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(multi_connector_stats.umbp.is_some());
     assert!(multi_connector_stats.simple_cpu_offload.is_some());
     assert!(multi_connector_stats.offloading.is_some());
+    assert!(multi_connector_stats.hisparse.is_some());
     assert!(multi_connector_stats.other.contains_key("UnsupportedConnector"));
     let nixl_stats = multi_connector_stats.nixl.as_ref().expect("NIXL stats decode");
     assert_eq!(nixl_stats.num_failed_handshakes, [1]);
@@ -4280,6 +4338,17 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     ));
     assert!(rendered_metrics.contains(
         "vllm:kv_offload_load_bytes_total{model_name=\"test-model\",engine=\"0\"} 4096.0"
+    ));
+    assert!(
+        rendered_metrics
+            .contains("vllm:hisparse_cache_hits_total{model_name=\"test-model\",engine=\"0\"} 15")
+    );
+    assert!(rendered_metrics.contains(
+        "vllm:hisparse_host_cache_usage_perc{model_name=\"test-model\",engine=\"0\"} 0.5"
+    ));
+    assert!(rendered_metrics.contains(
+        "vllm:hisparse_host_block_reuse_gap_seconds_count{model_name=\"test-model\",\
+         engine=\"0\"} 2"
     ));
 
     let simple_cpu_offload_stats: KvConnectorStats =

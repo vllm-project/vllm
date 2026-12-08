@@ -52,6 +52,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.mem_constants import GB_bytes
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import (
+    available_cpu_count,
     set_random_seed,  # noqa: F401 - re-exported for use in test files
 )
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
@@ -1630,29 +1631,6 @@ def wait_for_gpu_memory_to_clear(
     unless every device is at or below `idle_bytes`.
     """
     assert threshold_bytes is not None or threshold_ratio is not None
-    if (
-        current_platform.is_rocm()
-        and not torch.cuda.is_initialized()
-        and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
-    ):
-        # HIP memory queries initialize HIP, which forces vLLM to spawn instead
-        # of fork its engine processes; poll from a child instead. Spawn it: HIP
-        # may already be initialized outside torch, and a forked child can't use it.
-        with ProcessPoolExecutor(
-            max_workers=1, mp_context=get_context("spawn")
-        ) as pool:
-            pool.submit(
-                _wait_for_gpu_memory_to_clear_with_hip,
-                devices=devices,
-                threshold_bytes=threshold_bytes,
-                threshold_ratio=threshold_ratio,
-                timeout_s=timeout_s,
-                stable_duration_s=stable_duration_s,
-                stable_tolerance_bytes=stable_tolerance_bytes,
-                poll_interval_s=poll_interval_s,
-                idle_bytes=idle_bytes,
-            ).result()
-        return
     # HIP already applies device visibility; keep logical IDs and threshold keys.
     if not current_platform.is_rocm():
         devices = get_physical_device_indices(devices)
@@ -1675,11 +1653,61 @@ def wait_for_gpu_memory_to_clear(
                 ROCM_IDLE_FOOTPRINT_BYTES if ratio < 0.05 else 0,
             )
 
+    with ExitStack() as stack:
+        read_usage: Callable[[], dict[int, tuple[float, float]]] = functools.partial(
+            record_gpu_memory_usage_stats, devices=devices
+        )
+        if (
+            current_platform.is_rocm()
+            and not torch.cuda.is_initialized()
+            and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
+        ):
+            # HIP memory queries initialize HIP, which forces vLLM to spawn
+            # instead of fork its engine processes; query from a child instead.
+            # Spawn it: HIP may already be initialized outside torch, and a
+            # forked child can't use it.
+            pool = stack.enter_context(
+                ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+            )
+            read_usage = functools.partial(_read_hip_memory_in_pool, pool, devices)
+        _poll_gpu_memory(
+            read_usage,
+            devices=devices,
+            threshold_bytes=threshold_bytes,
+            threshold_ratio=threshold_ratio,
+            timeout_s=timeout_s,
+            stable_duration_s=stable_duration_s,
+            stable_tolerance_bytes=stable_tolerance_bytes,
+            poll_interval_s=poll_interval_s,
+            idle_bytes=idle_bytes,
+        )
+
+
+def _read_hip_memory_in_pool(
+    pool: ProcessPoolExecutor, devices: list[int]
+) -> dict[int, tuple[float, float]]:
+    from tests.hip_memory import read_hip_memory_usage
+
+    return pool.submit(read_hip_memory_usage, devices).result()
+
+
+def _poll_gpu_memory(
+    read_usage: Callable[[], dict[int, tuple[float, float]]],
+    *,
+    devices: list[int],
+    threshold_bytes: dict[int, int] | None,
+    threshold_ratio: dict[int, float] | None,
+    timeout_s: float,
+    stable_duration_s: float,
+    stable_tolerance_bytes: int,
+    poll_interval_s: float,
+    idle_bytes: int | None,
+) -> None:
     start_time = time.time()
     stable_since: float | None = None
     stable_used_bytes: dict[int, int] | None = None
     while True:
-        output_raw = record_gpu_memory_usage_stats(devices=devices)
+        output_raw = read_usage()
         used_bytes_by_device = {
             device: int(gb_used * 2**30) for device, (gb_used, _) in output_raw.items()
         }
@@ -1774,11 +1802,6 @@ def wait_for_gpu_memory_to_clear(
             )
 
         time.sleep(poll_interval_s)
-
-
-def _wait_for_gpu_memory_to_clear_with_hip(**kwargs) -> None:
-    torch.cuda.init()
-    wait_for_gpu_memory_to_clear(**kwargs)
 
 
 def wait_for_memory_to_settle(
@@ -1940,6 +1963,8 @@ def _format_subprocess_exit(returncode: int) -> str:
 # child resolves `module.qualname` back to its own decorated form, instead of
 # launching another subprocess.
 _SPAWN_CHILD_ENV = "VLLM_TEST_SPAWN_CHILD"
+# Tells the spawn child to drop the `OMP_NUM_THREADS` the wrapper set for it.
+_SPAWN_CHILD_OMP_ENV = "VLLM_TEST_SPAWN_CHILD_OMP"
 
 
 def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]:
@@ -1984,7 +2009,7 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
             )
 
             child_script = (
-                "import sys, importlib, cloudpickle, traceback, json\n"
+                "import os, sys, importlib, cloudpickle, traceback, json\n"
                 "try:\n"
                 "    from _pytest.outcomes import Skipped\n"
                 "except ImportError:\n"
@@ -1994,6 +2019,10 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
                 "target = mod\n"
                 "for name in data['qualname'].split('.'):\n"
                 "    target = getattr(target, name)\n"
+                f"if os.environ.pop({_SPAWN_CHILD_OMP_ENV!r}, None):\n"
+                "    import torch\n"
+                "    torch.get_num_threads()\n"
+                "    os.environ.pop('OMP_NUM_THREADS', None)\n"
                 "try:\n"
                 "    target(*data['args'], **data['kwargs'])\n"
                 "except Skipped as exc:\n"
@@ -2010,6 +2039,13 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
             env = os.environ.copy()
             env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
             env[_SPAWN_CHILD_ENV] = "1"
+            # Size the child's torch CPU thread pool to the CPU quota (see conftest.py).
+            if (
+                sys.platform == "linux"
+                and "OMP_NUM_THREADS" not in env
+                and (cpus := available_cpu_count()) < len(os.sched_getaffinity(0))
+            ):
+                env["OMP_NUM_THREADS"] = env[_SPAWN_CHILD_OMP_ENV] = str(cpus)
 
             result = subprocess.run(
                 [sys.executable, "-c", child_script],
@@ -2123,12 +2159,12 @@ def multi_gpu_marks(*, num_gpus: int):
     return [test_selector, test_skipif]
 
 
-def multi_gpu_test(*, num_gpus: int):
+def multi_gpu_test(*, num_gpus: int, method: Literal["spawn", "fork"] | None = None):
     """Decorate a test to be run only when multiple GPUs are available."""
     marks = multi_gpu_marks(num_gpus=num_gpus)
 
     def wrapper(f: Callable[_P, None]) -> Callable[_P, None]:
-        func = create_new_process_for_each_test()(f)
+        func = create_new_process_for_each_test(method)(f)
         for mark in reversed(marks):
             func = mark(func)
 
