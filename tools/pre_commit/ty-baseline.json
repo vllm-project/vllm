@@ -37,112 +37,6 @@
         "lineCount": 1
       }
     ],
-    "tests/compile/passes/test_noop_elimination.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      }
-    ],
-    "tests/compile/passes/test_rmsnorm_reshape_fusion.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      }
-    ],
-    "tests/compile/passes/test_scatter_split_replace.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      }
-    ],
-    "tests/compile/passes/test_split_coalescing.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 9,
-        "endColumn": 20,
-        "lineCount": 1
-      }
-    ],
-    "tests/compile/test_config.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 26,
-        "endColumn": 40,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-base",
-        "startColumn": 27,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-base",
-        "startColumn": 30,
-        "endColumn": 44,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-base",
-        "startColumn": 31,
-        "endColumn": 45,
-        "lineCount": 1
-      }
-    ],
     "tests/distributed/aux_output_connector/test_object_store.py": [
       {
         "rule": "missing-attribute",
@@ -585,32 +479,6 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/llm/offline_mode/test_offline_mode.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      }
-    ],
     "tests/entrypoints/openai/responses/test_serving_responses.py": [
       {
         "rule": "missing-attribute",
@@ -801,20 +669,6 @@
         "lineCount": 1
       }
     ],
-    "tests/kernels/mamba/test_mamba_mixer2.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 8,
-        "endColumn": 21,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 8,
-        "endColumn": 21,
-        "lineCount": 1
-      }
-    ],
     "tests/kernels/mhc/test_mhc_tilelang_jit.py": [
       {
         "rule": "missing-attribute",
@@ -922,26 +776,6 @@
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 78,
-        "lineCount": 1
-      }
-    ],
-    "tests/lora/test_gptoss_tp.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 27,
-        "endColumn": 38,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 27,
-        "endColumn": 38,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 27,
-        "endColumn": 38,
         "lineCount": 1
       }
     ],
@@ -1238,20 +1072,6 @@
         "rule": "not-subscriptable",
         "startColumn": 22,
         "endColumn": 46,
-        "lineCount": 1
-      }
-    ],
-    "tests/models/kimi_k3/test_latent_moe_tail.py": [
-      {
-        "rule": "invalid-attribute-access",
-        "startColumn": 11,
-        "endColumn": 21,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-attribute-access",
-        "startColumn": 11,
-        "endColumn": 21,
         "lineCount": 1
       }
     ],
@@ -1882,14 +1702,6 @@
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 58,
-        "lineCount": 1
-      }
-    ],
-    "tests/test_triton_utils.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 26,
-        "endColumn": 45,
         "lineCount": 1
       }
     ],
@@ -2979,14 +2791,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/compilation/caching.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 31,
-        "endColumn": 51,
-        "lineCount": 1
-      }
-    ],
     "vllm/compilation/cuda_graph.py": [
       {
         "rule": "not-callable",
@@ -3797,28 +3601,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_client.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 25,
-        "endColumn": 54,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 25,
-        "endColumn": 54,
-        "lineCount": 1
-      }
-    ],
-    "vllm/distributed/kv_transfer/kv_connector/v1/hf3fs/hf3fs_connector.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 28,
-        "endColumn": 46,
-        "lineCount": 1
-      }
-    ],
     "vllm/distributed/kv_transfer/kv_connector/v1/lmcache_connector.py": [
       {
         "rule": "missing-union-attribute",
@@ -3890,12 +3672,6 @@
         "rule": "unknown-argument",
         "startColumn": 8,
         "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-base",
-        "startColumn": 53,
-        "endColumn": 64,
         "lineCount": 1
       },
       {
@@ -5791,134 +5567,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/kernels/mhc/tilelang_kernels.py": [
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 14,
-        "endColumn": 46,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 17,
-        "endColumn": 49,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 14,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 10,
-        "endColumn": 38,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 14,
-        "endColumn": 49,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 12,
-        "endColumn": 52,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 12,
-        "endColumn": 45,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 18,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 7,
-        "endColumn": 39,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 7,
-        "endColumn": 39,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 7,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 7,
-        "endColumn": 35,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 7,
-        "endColumn": 39,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 7,
-        "endColumn": 57,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 8,
-        "endColumn": 52,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 9,
-        "endColumn": 59,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 12,
-        "endColumn": 55,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 7,
-        "endColumn": 57,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 8,
-        "endColumn": 52,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 9,
-        "endColumn": 52,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 12,
-        "endColumn": 48,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/layers/attention/attention.py": [
       {
         "rule": "invalid-assignment",
@@ -5928,12 +5576,6 @@
       }
     ],
     "vllm/model_executor/layers/attention/cross_attention.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 29,
-        "endColumn": 44,
-        "lineCount": 1
-      },
       {
         "rule": "missing-attribute",
         "startColumn": 20,
@@ -6813,14 +6455,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/layers/quantization/torchao.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 29,
-        "endColumn": 47,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/layers/quantization/utils/config_utils.py": [
       {
         "rule": "missing-attribute",
@@ -6995,12 +6629,6 @@
         "lineCount": 1
       },
       {
-        "rule": "unsupported-base",
-        "startColumn": 26,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-explicit-return",
         "startColumn": 11,
         "endColumn": 26,
@@ -7010,12 +6638,6 @@
         "rule": "shadowed-type-variable",
         "startColumn": 10,
         "endColumn": 59,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-base",
-        "startColumn": 28,
-        "endColumn": 58,
         "lineCount": 1
       },
       {
@@ -7029,12 +6651,6 @@
         "startColumn": 10,
         "endColumn": 5,
         "lineCount": 4
-      },
-      {
-        "rule": "unsupported-base",
-        "startColumn": 8,
-        "endColumn": 38,
-        "lineCount": 1
       },
       {
         "rule": "invalid-explicit-return",
@@ -7288,12 +6904,6 @@
         "rule": "shadowed-type-variable",
         "startColumn": 10,
         "endColumn": 44,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-base",
-        "startColumn": 34,
-        "endColumn": 43,
         "lineCount": 1
       },
       {
@@ -8385,14 +7995,6 @@
         "lineCount": 5
       }
     ],
-    "vllm/model_executor/models/whisper_causal.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 53,
-        "endColumn": 68,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/parameter.py": [
       {
         "rule": "invalid-assignment",
@@ -9083,14 +8685,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/models/deepseek_v41/common/engram.py": [
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 12,
-        "endColumn": 58,
-        "lineCount": 1
-      }
-    ],
     "vllm/models/deepseek_v41/common/mm_preprocess.py": [
       {
         "rule": "missing-union-attribute",
@@ -9616,14 +9210,6 @@
         "rule": "not-subscriptable",
         "startColumn": 34,
         "endColumn": 42,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/kimi_k3/amd/specialized_decode/mono/layer.py": [
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 13,
-        "endColumn": 19,
         "lineCount": 1
       }
     ],
@@ -11891,18 +11477,6 @@
         "startColumn": 8,
         "endColumn": 62,
         "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 16,
-        "endColumn": 41,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 16,
-        "endColumn": 41,
-        "lineCount": 1
       }
     ],
     "vllm/models/qwen4_exp/nvidia/low_latency_gemm.py": [
@@ -12531,12 +12105,6 @@
     ],
     "vllm/parser/response_template_grammar.py": [
       {
-        "rule": "missing-module-member",
-        "startColumn": 19,
-        "endColumn": 26,
-        "lineCount": 1
-      },
-      {
         "rule": "not-subscriptable",
         "startColumn": 30,
         "endColumn": 39,
@@ -12614,22 +12182,6 @@
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 80,
-        "lineCount": 1
-      }
-    ],
-    "vllm/reasoning/minimax_m2_reasoning_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 31,
-        "endColumn": 62,
-        "lineCount": 1
-      }
-    ],
-    "vllm/reasoning/muse_engine_reasoning_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 32,
-        "endColumn": 58,
         "lineCount": 1
       }
     ],
@@ -12931,70 +12483,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/tool_parsers/deepseekv32_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 34,
-        "endColumn": 62,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/deepseekv41_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 34,
-        "endColumn": 62,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/deepseekv4_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 33,
-        "endColumn": 60,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/ergo_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 27,
-        "endColumn": 48,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/gemma4_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 29,
-        "endColumn": 52,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/glm47_moe_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 30,
-        "endColumn": 55,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/granite_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 30,
-        "endColumn": 54,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/granite_toolcall_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 32,
-        "endColumn": 64,
-        "lineCount": 1
-      }
-    ],
     "vllm/tool_parsers/hy_v4_tool_parser.py": [
       {
         "rule": "incompatible-mutable-override",
@@ -13003,131 +12491,11 @@
         "lineCount": 1
       }
     ],
-    "vllm/tool_parsers/inkling_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 30,
-        "endColumn": 54,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/kimi_k2_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 23,
-        "endColumn": 46,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/ling3_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 22,
-        "endColumn": 44,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/llama_json_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 32,
-        "endColumn": 58,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/mimo_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 21,
-        "endColumn": 42,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/minimax_m2_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 26,
-        "endColumn": 52,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/minimax_m3_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 26,
-        "endColumn": 52,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/mistral_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 24,
-        "endColumn": 48,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/muse_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 27,
-        "endColumn": 48,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/plamo3_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 29,
-        "endColumn": 52,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/qwen3_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 28,
-        "endColumn": 50,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/qwen4_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 28,
-        "endColumn": 50,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/ripple_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 29,
-        "endColumn": 52,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/seed_oss_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 30,
-        "endColumn": 54,
-        "lineCount": 1
-      }
-    ],
     "vllm/tool_parsers/step3_tool_parser.py": [
       {
         "rule": "invalid-argument-type",
         "startColumn": 24,
         "endColumn": 59,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/step3p5_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 24,
-        "endColumn": 48,
         "lineCount": 1
       }
     ],
@@ -13142,14 +12510,6 @@
         "rule": "missing-attribute",
         "startColumn": 27,
         "endColumn": 37,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/zaya_engine_tool_parser.py": [
-      {
-        "rule": "unsupported-base",
-        "startColumn": 27,
-        "endColumn": 48,
         "lineCount": 1
       }
     ],
@@ -13280,14 +12640,6 @@
         "rule": "missing-union-attribute",
         "startColumn": 27,
         "endColumn": 44,
-        "lineCount": 1
-      }
-    ],
-    "vllm/transformers_utils/processors/isaac.py": [
-      {
-        "rule": "invalid-type-form",
-        "startColumn": 18,
-        "endColumn": 46,
         "lineCount": 1
       }
     ],
@@ -14177,14 +13529,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/v1/attention/backends/mla/rocm_aiter_mla.py": [
-      {
-        "rule": "invalid-attribute-access",
-        "startColumn": 12,
-        "endColumn": 34,
-        "lineCount": 1
-      }
-    ],
     "vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py": [
       {
         "rule": "missing-attribute",
@@ -14721,12 +14065,6 @@
         "lineCount": 1
       },
       {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 19,
-        "endColumn": 45,
-        "lineCount": 1
-      },
-      {
         "rule": "incompatible-method-override",
         "startColumn": 8,
         "endColumn": 68,
@@ -14737,12 +14075,6 @@
         "startColumn": 8,
         "endColumn": 54,
         "lineCount": 3
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 20,
-        "endColumn": 46,
-        "lineCount": 1
       }
     ],
     "vllm/v1/executor/ray_executor_v2.py": [
@@ -15067,18 +14399,6 @@
     ],
     "vllm/v1/structured_output/backend_outlines.py": [
       {
-        "rule": "missing-module-member",
-        "startColumn": 15,
-        "endColumn": 25,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-module-member",
-        "startColumn": 27,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 67,
@@ -15270,20 +14590,6 @@
         "rule": "missing-attribute",
         "startColumn": 12,
         "endColumn": 46,
-        "lineCount": 1
-      }
-    ],
-    "vllm/vllm_flash_attn/flash_attn_interface.py": [
-      {
-        "rule": "missing-module-member",
-        "startColumn": 18,
-        "endColumn": 29,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-module-member",
-        "startColumn": 18,
-        "endColumn": 29,
         "lineCount": 1
       }
     ]

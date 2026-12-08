@@ -581,7 +581,7 @@ def _ensure_transport_scheme(server_url: str) -> str:
     return f"tcp://{server_url}"
 
 
-class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
+class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):  # ty: ignore[unsupported-base]
     """The connector for LMCache multi-process mode.
 
     Extra configs (kv_transfer_config.extra_config):

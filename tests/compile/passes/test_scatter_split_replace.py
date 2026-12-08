@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 import vllm
+import vllm.config
 from tests.compile.backend import TestBackend
 from vllm import _custom_ops as ops
 from vllm.compilation.passes.utility.scatter_split_replace import (

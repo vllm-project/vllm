@@ -5,6 +5,7 @@
 import pytest
 
 import vllm
+import vllm.config
 from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
 

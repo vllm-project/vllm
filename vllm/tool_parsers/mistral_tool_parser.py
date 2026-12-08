@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from vllm.parser.engine.registered_adapters import MistralParserToolAdapter
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+    from vllm.parser.mistral import MistralParser
 
 
 class MistralToolParser(MistralParserToolAdapter):  # type: ignore[valid-type, misc]
@@ -28,12 +29,12 @@ class MistralToolParser(MistralParserToolAdapter):  # type: ignore[valid-type, m
     @property
     def bot_token(self) -> str:
         """Return the Mistral tool-call marker exposed by the legacy parser."""
-        return self._parser_engine.bot_token
+        return cast("MistralParser", self._parser_engine).bot_token
 
     @property
     def bot_token_id(self) -> int | None:
         """Return the token id for `bot_token`."""
-        return self._parser_engine.bot_token_id
+        return cast("MistralParser", self._parser_engine).bot_token_id
 
     def adjust_request(
         self,
