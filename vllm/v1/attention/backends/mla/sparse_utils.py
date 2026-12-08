@@ -169,7 +169,7 @@ class ConvertReqIndexToGlobalIndexKernel(
 
         # Only token == -1 should propagate as -1
         is_invalid_tok = tok < 0
-        is_prefill = False
+        is_prefill = tl.zeros_like(is_invalid_tok)
         if HAS_PREFILL:
             prefill_req_id = tl.load(prefill_request_id_ptr + token_id)
             is_prefill = prefill_req_id >= 0
@@ -192,8 +192,8 @@ class ConvertReqIndexToGlobalIndexKernel(
         # Guard block_table access
         valid_block = (block_id < max_num_blocks_per_req) & (block_id >= 0)
         bt_ptr = block_table_ptr + req * bt_stride0 + block_id * bt_stride1
-        is_invalid_tok |= ~valid_block | (is_remote & ~is_prefill)  # ty: ignore[deprecated]
-        base = tl.load(bt_ptr, mask=valid_block & ~is_prefill & ~is_remote, other=0)  # ty: ignore[deprecated]
+        is_invalid_tok |= ~valid_block | (is_remote & ~is_prefill)
+        base = tl.load(bt_ptr, mask=valid_block & ~is_prefill & ~is_remote, other=0)
         out_val = base * BLOCK_STRIDE_ROWS + inblock_off
 
         # Override with prefill output if prefill is enabled

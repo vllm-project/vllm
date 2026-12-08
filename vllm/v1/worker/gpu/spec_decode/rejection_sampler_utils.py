@@ -955,7 +955,7 @@ def _resample_kernel(
             != 0
         )
 
-    skip_watermarking = False
+    skip_watermarking = tl.full((), False, tl.int1)
     if DEDUPLICATE_CONTEXTS:
         skip_watermarking = (
             (tl.load(watermarking_skip_mask_ptr + resample_token_idx) != 0)
@@ -1027,7 +1027,7 @@ def _resample_kernel(
     # Resample the rejected/bonus token.
     if WATERMARK:
         # Padded and greedy rows retain the stock draw.
-        if is_watermarked & (temp != 0.0) & ~skip_watermarking:  # ty: ignore[deprecated]
+        if is_watermarked & (temp != 0.0) & ~skip_watermarking:
             watermark_value, idx = philox_gumbel_block_argmax(
                 residual_logits,
                 target_mask,
