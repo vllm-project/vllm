@@ -485,10 +485,10 @@ class DefaultModelLoader(BaseModelLoader):
         for module in model.modules():
             if isinstance(module, RoutedExperts):
                 count = module.moe_config.num_logical_experts
-            elif not isinstance(module, MixtureOfExperts):
-                count = getattr(module, "num_logical_experts", None)
             else:
-                continue
+                count = getattr(module, "num_logical_experts", None)
+                if type(count) is not int or isinstance(module, MixtureOfExperts):
+                    continue
             if type(count) is int and count > 0:
                 expert_counts.add(count)
 
