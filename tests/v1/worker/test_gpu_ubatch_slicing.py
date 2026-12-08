@@ -475,7 +475,9 @@ def test_rocm_sparse_indexer_without_metadata_reserves_only_before_the_workspace
     monkeypatch.setattr(sparse, "current_workspace_manager", lambda: manager)
     monkeypatch.setattr(sparse, "_decode_logits_workspace", Mock())
     monkeypatch.setattr(
-        sparse, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None)
+        sparse,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=None, no_compile_layers={}),
     )
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
     topk_indices_buffer = torch.full((4, 8), -1, dtype=torch.int32)
