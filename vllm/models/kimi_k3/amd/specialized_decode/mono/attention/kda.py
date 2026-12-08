@@ -154,6 +154,9 @@ class KdaPreBuild:
     # not 16 x 64 B), traded into the MFMA layout by DPP: same operands. A CU
     # streams 90 MB / 197 CTAs in 14.9 us so, 21.4 us in half lines (1 GPU)
     lines: bool = True
+    # byte offset of the XRDY flags a 64 B line each (``layer.k1_xrdy_at()``);
+    # 0: 8 B slots (8 CTAs' flags a line, polled by every CTA in the wait for x)
+    xrdy_at: int = 0
     ring: bool = False  # ReplaySSM: the ring instead of a state a token
     # Token-major AttnRes (``tok_stages``; up to K1_TOK_ROWS rows, else the
     # 56-slice stages): 0 off, 1 / 2 / 3 ``tok_geom``'s layouts. Bit-exact.
@@ -230,6 +233,11 @@ def scratch_layout(key: KdaPreBuild) -> dict:
     end = max(o + n for o, n in lay.values())
     # the plain bf16 x rows (not pairs), 16 B aligned
     lay["x"] = ((end + 15) // 16 * 16, s * HIDDEN * 2)
+    if key.xrdy_at:
+        # the XRDY flags a 64 B line each, at ``layer.k1_xrdy_at()``: past every
+        # launch's layout
+        assert key.xrdy_at % 64 == 0 and key.xrdy_at >= lay["x"][0] + lay["x"][1]
+        lay["xrdy"] = (key.xrdy_at, NA * 64)
     return lay
 
 
@@ -451,6 +459,7 @@ def stage_mix(c, task):
     # read here, not in a traced branch (a method call on ``c`` there makes
     # FlyDSL carry ``c`` as branch state)
     tag_x = c.get("tag_x", False)
+    xp = c.get("xpad", 1)  # (KdaPreBuild.xrdy_at) pairs an XRDY slot
     early_w = c.get("waits", False)
     if const_expr(early_w):
         # (layer.OPT_WAITS) the norm weight's load in flight across the
@@ -514,7 +523,7 @@ def stage_mix(c, task):
                 # which the router and latent GEMVs poll (no XRDY wait)
                 c["put_words"](c["xt"], at, [xw[0], xw[1]])
             bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
-    publish(c["put"], c["xrdy"], task, fx.Int32(1), tid == 0)
+    publish(c["put"], c["xrdy"], task * xp, fx.Int32(1), tid == 0)
     gpu.barrier()
 
 
@@ -937,6 +946,7 @@ def stage_tmix(c, t, ld, pw):
     and the token's XRDY flag; ``tk_own``: then the updated prefix stored."""
     ns, nb, tid, lane, red = c["NS"], c["NB"], c["tid"], c["lane"], c["red"]
     a = c["args"]
+    xp = c.get("xpad", 1)
     assert 8 * ns * 2 <= WG0 and WG0 + ns < MS0 and MS0 + NA <= MG0
     tag_x = c.get("tag_x", False)
     local = c["ar_tok"] == 1
@@ -1003,7 +1013,7 @@ def stage_tmix(c, t, ld, pw):
             if const_expr(tag_x):
                 c["put_words"](c["xt"], at, [xw[0], xw[1]])
             bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
-    publish(c["put"], c["xrdy"], t, fx.Int32(1), tid == 0)
+    publish(c["put"], c["xrdy"], t * xp, fx.Int32(1), tid == 0)
     gpu.barrier()
     if const_expr(own):
         # the slices are done with the input prefix (their partials landed)
@@ -1029,6 +1039,7 @@ def stage_smix(c, t, mm):
     through MSQ among the token's CTAs, x and the CTA's XRDY flag."""
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
     a = c["args"]
+    xp = c.get("xpad", 1)
     tag_x = c.get("tag_x", False)
     per = tok_geom(s, c["ar_tok"])[3]
     n = per * QC
@@ -1076,7 +1087,7 @@ def stage_smix(c, t, mm):
             if const_expr(tag_x):
                 c["put_words"](c["xt"], at, [xw[0], xw[1]])
             bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
-    publish(c["put"], c["xrdy"], c["bid"], fx.Int32(1), tid == 0)
+    publish(c["put"], c["xrdy"], c["bid"] * xp, fx.Int32(1), tid == 0)
     gpu.barrier()
 
 
@@ -1091,6 +1102,7 @@ def tok_stages(c, bid, before=None):
     slots, m, m0, _ = tok_geom(s, mode)
     on, tls = c.get("on", False), c.get("tls")
     pre = c.get("ar_pre", False)
+    xp = c.get("xpad", 1)  # (not inside the traced `if`)
     p_sl, p_gt, p_mx = c.get("tok_pts", (1, 2, 3))
     t = bid % slots
     mm = bid // slots
@@ -1110,7 +1122,7 @@ def tok_stages(c, bid, before=None):
             stamp(on, tls, tid, p_mx)
         if (bid < NA) & ~live:
             # an idle attn CTA's flag: x's consumers wait for all NA
-            publish(c["put"], c["xrdy"], bid, fx.Int32(1), tid == 0)
+            publish(c["put"], c["xrdy"], bid * xp, fx.Int32(1), tid == 0)
         return
     if bid < s:
         ld = tmix_loads(c, bid)
@@ -1245,8 +1257,9 @@ def line_ops(ld):
 @traced
 def wait_x(c):
     """Every slice's (token-major AttnRes: every token's) x ready."""
+    xp = c.get("xpad", 1)  # (not inside the traced `if`)
     if c["tid"] < tok_xflags(c["S"], c.get("ar_tok", 0)):
-        c["poll"]([(c["xrdy"], c["tid"], 1)])
+        c["poll"]([(c["xrdy"], c["tid"] * xp, 1)])
     gpu.barrier()
 
 
@@ -1699,6 +1712,7 @@ def build(key: KdaPreBuild):
         + ("_ns" if key.stream_states else "")
         + f"_ip{key.inproj}"
         + ("_ln" if key.lines else "")
+        + ("_xp" if key.xrdy_at else "")
         + ("_ring" if key.ring else "")
         + (f"_at{ar_tok}" if ar_tok else "")
         + ("_ap" if key.ar_pre else "")
@@ -1779,6 +1793,7 @@ def build(key: KdaPreBuild):
             "lines": key.lines,
             "ar_tok": ar_tok,
             "ar_pre": key.ar_pre,
+            "xpad": 8 if key.xrdy_at else 1,
             "tk_own": True,  # the delta is in memory: no PFX hand-off
             "put": mb.put,
             "put_words": mb.put_words,

@@ -361,6 +361,15 @@ def tag_layout() -> dict:
     return {"xt": (off, S * HIDDEN // 2 * 8)}
 
 
+K1_FLAG_GAP = 16384
+
+
+def k1_xrdy_at() -> int:
+    """``KdaPreBuild.xrdy_at``: K1's XRDY flags a 64 B line each, in the gap
+    under the tagged rows (past every launch's layout)."""
+    return tag_layout()["xt"][0] - K1_FLAG_GAP
+
+
 def tag_end() -> int:
     return max(o + n for o, n in tag_layout().values())
 

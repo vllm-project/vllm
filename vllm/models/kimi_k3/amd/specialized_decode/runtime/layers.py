@@ -65,6 +65,18 @@ def k1_ar() -> dict:
     return dict(ar_tok=3, ar_pre=True, g1_early=1)
 
 
+def k1_xpad() -> dict:
+    """K1's XRDY flags a 64 B line each (``VLLM_KIMI_SD_K1_XPAD``; bit-exact):
+    8 CTAs' one-pair flags no longer share the line every CTA polls in the wait
+    for x. Off: the build without it."""
+    import vllm.envs as envs
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+
+    if not envs.VLLM_KIMI_SD_K1_XPAD:
+        return {}
+    return dict(xrdy_at=k2.k1_xrdy_at())
+
+
 def _k2_key(
     layer,
     runner: MonoRunner,
@@ -323,6 +335,7 @@ class WholeLayer(_Layer):
             stream_states=lever_on(KDAK1),
             ring=attn.use_kda_replayssm and qlen > 1,
             **k1_ar(),
+            **k1_xpad(),
         )
 
     def builds(self) -> list:
@@ -371,6 +384,12 @@ class WholeLayer(_Layer):
                 rstate,
             )
         if core is None:
+            if key.xrdy_at:
+                logger.info_once(
+                    "Kimi-K3 specialized decode: K1 XRDY flags a line each at %d "
+                    "(VLLM_KIMI_SD_K1_XPAD)",
+                    key.xrdy_at,
+                )
             if key.ar_tok or key.ar_pre or key.g1_early:
                 logger.info_once(
                     "Kimi-K3 specialized decode: K1 AttnRes ar_tok %d (<= %d rows) "

@@ -263,6 +263,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_SD_DSA_PROLOGUE_OPT: int = -1
     VLLM_KIMI_SD_K2_OPT_BITS: int = -1
     VLLM_KIMI_SD_K1_AR: bool = False
+    VLLM_KIMI_SD_K1_XPAD: bool = False
     VLLM_KIMI_SD_DSA_IBATCH: int = 0
     VLLM_KIMI_SD_COMPILED_LAUNCH: bool = True
     VLLM_KIMI_SD_DSA_FRONT: bool = False
@@ -2018,6 +2019,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # slice loads issued first, in_proj's last chunks issued inside row group
     # 0's pass (runtime.layers.k1_ar). 0: the build without them.
     "VLLM_KIMI_SD_K1_AR": lambda: bool(int(os.getenv("VLLM_KIMI_SD_K1_AR", "0"))),
+    # K1's XRDY flags a 64 B line each (runtime.layers.k1_xpad, bit-exact).
+    # 0: 8 B slots (8 CTAs' flags a line).
+    "VLLM_KIMI_SD_K1_XPAD": lambda: bool(
+        int(os.getenv("VLLM_KIMI_SD_K1_XPAD", "0"))
+    ),
     # The K2 DSA stage's index loads (DsaAttnBuild.ibatch, bit-exact): 1 a
     # group's top-k entries before its block-table entries, 2 no look-ahead
     # loads when a slice is one tile; 3 both. 0: the served order.
