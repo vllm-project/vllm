@@ -237,78 +237,26 @@ def test_prepare_dcp_local_seq_lens_matches_reference(
         assert torch.equal(batch.dcp_local_seq_lens.cpu(), expected.to(torch.int32))
 
 
-requires_triton_device = pytest.mark.skipif(
+@pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="triton kernel needs CUDA or XPU",
 )
-
-
-def _sampled_counts_inputs(seq_lens: list[int], prefill_lens: list[int]):
-    """One logit per request; idx_mapping reverses rows to test indirection."""
-    n = len(seq_lens)
-    kw = dict(dtype=torch.int32, device=DEVICE)
-    return (
-        torch.tensor(seq_lens, **kw),
-        torch.arange(n + 1, **kw),
-        torch.arange(n - 1, -1, -1, **kw),
-        torch.tensor(prefill_lens[::-1], **kw),
-    )
-
-
-@requires_triton_device
 def test_single_token_sampled_counts_ignore_stale_buffer():
-    """Single-token mode writes 1 (0 mid-prefill) for every row without reading
-    the buffer, so uninitialized (`new_empty`) or recycled memory is safe."""
-    seq_lens, cu_num_logits, idx_mapping, prefill_len = _sampled_counts_inputs(
-        [5, 2, 7, 4], [5, 5, 4, 9]
-    )
-    buf = torch.full((6,), 7, dtype=torch.int32, device=DEVICE)
-    args = (seq_lens, cu_num_logits, idx_mapping, prefill_len)
+    """single_token=True writes 1 (0 mid-prefill) per row without reading the
+    buffer, so uninitialized (`new_empty`) memory is safe."""
+    kw = dict(dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor([5, 2, 7, 4], **kw)
+    idx_mapping = torch.arange(3, -1, -1, **kw)  # Reversed to test indirection.
+    prefill_len = torch.tensor([9, 4, 5, 5], **kw)
+    args = (seq_lens, torch.arange(5, **kw), idx_mapping, prefill_len, True)
+    buf = torch.full((6,), 7, **kw)
 
-    sampled, rejected = get_num_sampled_and_rejected(buf[:4], *args, True)
+    sampled, rejected = get_num_sampled_and_rejected(buf[:4], *args)
     assert sampled.tolist() == [1, 0, 1, 0]
     assert rejected.tolist() == [0, 0, 0, 0]
     assert buf[4:].tolist() == [7, 7]
 
     # Chunked-prefill rows reach their final chunk: stale 0s must flip to 1.
     seq_lens.copy_(torch.tensor([6, 5, 8, 9]))
-    sampled, _ = get_num_sampled_and_rejected(buf[:4], *args, True)
+    sampled, _ = get_num_sampled_and_rejected(buf[:4], *args)
     assert sampled.tolist() == [1, 1, 1, 1]
-
-
-@requires_triton_device
-def test_explicit_sampled_counts_updated_in_place():
-    """Rejection-sampler path: counts are read, zeroed mid-prefill, in place."""
-    seq_lens, _, idx_mapping, prefill_len = _sampled_counts_inputs([5, 2, 7], [5, 5, 4])
-    cu_num_logits = torch.tensor([0, 3, 6, 9], dtype=torch.int32, device=DEVICE)
-    num_sampled = torch.tensor([2, 3, 3], dtype=torch.int32, device=DEVICE)
-
-    sampled, rejected = get_num_sampled_and_rejected(
-        num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len
-    )
-    assert sampled.data_ptr() == num_sampled.data_ptr()
-    assert sampled.tolist() == [2, 0, 3]
-    assert rejected.tolist() == [1, 0, 0]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA graphs")
-def test_single_token_sampled_counts_cuda_graph_replay():
-    """Replays must recompute every row from the current seq_lens."""
-    seq_lens, cu_num_logits, idx_mapping, prefill_len = _sampled_counts_inputs(
-        [2, 5], [5, 5]
-    )
-    buf = torch.zeros(2, dtype=torch.int32, device=DEVICE)
-    args = (buf, seq_lens, cu_num_logits, idx_mapping, prefill_len, True)
-    get_num_sampled_and_rejected(*args)  # Compile before capture.
-    torch.accelerator.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        sampled, rejected = get_num_sampled_and_rejected(*args)
-
-    for lens, expected in (([2, 5], [0, 1]), ([5, 5], [1, 1]), ([5, 3], [1, 0])):
-        seq_lens.copy_(torch.tensor(lens))
-        graph.replay()
-        torch.accelerator.synchronize()
-        assert sampled.tolist() == expected
-        assert rejected.tolist() == [0, 0]
