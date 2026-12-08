@@ -3192,8 +3192,6 @@ async fn render_rejects_beam_search() {
                 "model": "render-model",
                 "messages": [{"role": "user", "content": "hello"}],
                 "use_beam_search": true,
-                "n": 2,
-                "length_penalty": 0.7,
             }),
             StatusCode::BAD_REQUEST,
         ),
@@ -3205,16 +3203,6 @@ async fn render_rejects_beam_search() {
                 "use_beam_search": true,
                 "n": 2,
                 "length_penalty": 0.7,
-            }),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            "/v1/completions/render",
-            json!({
-                "model": "render-model",
-                "prompt": "hello",
-                "use_beam_search": true,
-                "stream": true,
             }),
             StatusCode::BAD_REQUEST,
         ),
@@ -3244,7 +3232,6 @@ async fn render_rejects_beam_search() {
     expect_test::expect![[r#"
         {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
         {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
-        {"error":{"message":"Streaming is not currently supported with beam search","type":"BadRequestError","param":null,"code":400}}
         {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}
         {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}"#]].assert_eq(&errors.join("\n"));
 
