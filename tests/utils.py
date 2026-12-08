@@ -1392,10 +1392,9 @@ def init_test_distributed_environment(
     from vllm.platforms import current_platform
     from vllm.utils.network_utils import aiter_requires_tcp_store
 
-    # get_open_port() closes its probe socket before the ranks bind, leaving
-    # the port unreserved, so prefer a file store as the executors do. This
-    # runs in every Ray worker, so the path must come from the shared token
-    # rather than a per-call uuid4(), or each rank would get its own file.
+    # Prefer a file store, as the executors do. This runs in every Ray
+    # worker, so the path must come from the shared token rather than a
+    # per-call uuid4(), or each rank would get its own file.
     if aiter_requires_tcp_store():
         distributed_init_method = f"tcp://localhost:{distributed_init_port}"
     else:

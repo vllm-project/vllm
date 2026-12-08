@@ -118,6 +118,7 @@ def allgather_worker(rank, WORLD_SIZE, port1, port2):
 def test_stateless_process_group(worker):
     port1 = get_open_port()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("", port1))
         port2 = get_open_port()
     WORLD_SIZE = 4

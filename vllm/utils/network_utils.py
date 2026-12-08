@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import errno
 import ipaddress
 import os
 import socket
 import sys
 import tempfile
+import threading
 import warnings
 from collections.abc import (
     Generator,
@@ -24,6 +26,9 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+_held_ports: dict[int, socket.socket] = {}
+_held_ports_lock = threading.Lock()
 
 
 @dataclass(slots=True)
@@ -189,8 +194,47 @@ def _get_reserved_port_range() -> range:
     return range(dp_master_port, dp_master_port + 10)
 
 
+def _bind_port(family: int, port: int) -> socket.socket:
+    """Bind `port` (0 lets the kernel choose) and return the open socket.
+
+    The bind is exclusive, so a concurrent probe fails with EADDRINUSE.
+    SO_REUSEADDR is set afterwards: libzmq and TCPStore set it too and can
+    still listen, while this socket keeps the port away from exclusive binds.
+    """
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.bind(("", port))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _hold_socket(sock: socket.socket) -> int:
+    port = sock.getsockname()[1]
+    with _held_ports_lock:
+        previous = _held_ports.pop(port, None)
+        _held_ports[port] = sock
+    if previous is not None:
+        previous.close()
+    return port
+
+
+def _release_held_port(port: int) -> None:
+    with _held_ports_lock:
+        sock = _held_ports.pop(port, None)
+    if sock is not None:
+        sock.close()
+
+
 def get_open_port() -> int:
     """Get an open port for the vLLM process to listen on.
+
+    The returned port stays bound in this process. Bind it with
+    SO_REUSEADDR, as libzmq and TCPStore do. An exclusive bind sees it
+    as in use, including a later `get_open_port` call.
+
     An edge case to handle, is when we run data parallel,
     we need to avoid ports that are potentially used by
     the data parallel master process.
@@ -200,6 +244,7 @@ def get_open_port() -> int:
     reserved_port_range = _get_reserved_port_range()
     port = _get_open_port()
     if port in reserved_port_range:
+        _release_held_port(port)
         port = _get_open_port(start_port=reserved_port_range.stop, max_attempts=1000)
     return port
 
@@ -217,6 +262,7 @@ def get_open_ports_list(count: int = 5) -> list[int]:
         for _ in range(count):
             port = _get_open_port(start_port=next_port, max_attempts=1000)
             if port in reserved_port_range:
+                _release_held_port(port)
                 port = _get_open_port(
                     start_port=reserved_port_range.stop, max_attempts=1000
                 )
@@ -240,9 +286,7 @@ def _get_open_port(
         attempts = 0
         while True:
             try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.bind(("", port))
-                    return port
+                return _hold_socket(_bind_port(socket.AF_INET, port))
             except OSError:
                 port += 1  # Increment port number if already in use
                 logger.info("Port %d is already in use, trying port %d", port - 1, port)
@@ -254,14 +298,10 @@ def _get_open_port(
                 )
     # try ipv4
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("", 0))
-            return s.getsockname()[1]
+        return _hold_socket(_bind_port(socket.AF_INET, 0))
     except OSError:
         # try ipv6
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("", 0))
-            return s.getsockname()[1]
+        return _hold_socket(_bind_port(socket.AF_INET6, 0))
 
 
 def find_process_using_port(port: int) -> psutil.Process | None:
@@ -404,12 +444,27 @@ def make_zmq_socket(
 
     # Determine if the path is a TCP socket with an IPv6 address.
     # Enable IPv6 on the zmq socket if so.
-    scheme, host, _ = split_zmq_path(path)
+    scheme, host, port = split_zmq_path(path)
     if scheme == "tcp" and is_valid_ipv6_address(host):
         socket.setsockopt(zmq.IPV6, 1)
 
     if bind:
-        socket.bind(path)
+        # Port 0 is assigned inside bind. Retry that assignment on EADDRINUSE.
+        # An explicit port is left unchanged: peers may already be using it.
+        retriable = scheme == "tcp" and port in ("", "0")
+        attempts = 3 if retriable else 1
+        for attempt in range(attempts):
+            try:
+                socket.bind(path)
+                break
+            except zmq.ZMQError as exc:
+                if (
+                    not retriable
+                    or exc.errno != errno.EADDRINUSE
+                    or attempt + 1 == attempts
+                ):
+                    raise
+                logger.info("ZMQ address %s is already in use, retrying bind", path)
     else:
         socket.connect(path)
 
