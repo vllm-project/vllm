@@ -31,7 +31,6 @@ logger = init_logger(__name__)
 def uses_qwen35_hybrid_pcp(vllm_config: VllmConfig) -> bool:
     return (
         vllm_config.parallel_config.prefill_context_parallel_size > 1
-        and not vllm_config.model_config.use_mla
         and vllm_config.model_config.architecture
         in ("Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration")
     )
@@ -190,7 +189,14 @@ class PCPManager:
         if pcp_size <= 1:
             return
 
-        if uses_qwen35_hybrid_pcp(vllm_config):
+        if vllm_config.lora_config is not None:
+            raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
+
+        if not model_config.use_mla:
+            if not uses_qwen35_hybrid_pcp(vllm_config):
+                raise NotImplementedError(
+                    "MRV2 PCP currently supports MLA models only."
+                )
             if (
                 not current_platform.is_cuda()
                 or supports_mm_inputs
@@ -201,10 +207,8 @@ class PCPManager:
                 or parallel_config.pipeline_parallel_size != 1
                 or parallel_config.data_parallel_size != 1
                 or parallel_config.decode_context_parallel_size != 1
-                or parallel_config.enable_expert_parallel
                 or vllm_config.cache_config.enable_prefix_caching
                 or vllm_config.speculative_config is not None
-                or vllm_config.lora_config is not None
                 or vllm_config.kv_transfer_config is not None
                 or vllm_config.attention_config.backend
                 not in (None, AttentionBackendEnum.FLASH_ATTN)
@@ -212,13 +216,10 @@ class PCPManager:
                 raise NotImplementedError(
                     "Qwen3.5 hybrid PCP requires text-only NVIDIA eager execution "
                     "with FlashAttention, unquantized weights, TP=PP=DP=DCP=1, "
-                    "and no APC, speculative decoding, LoRA, EP, prompt embeds, "
-                    "or KV transfer."
+                    "and no APC, speculative decoding, prompt embeds, or KV transfer."
                 )
             return
 
-        if not model_config.use_mla:
-            raise NotImplementedError("MRV2 PCP currently supports MLA models only.")
         if model_config.is_encoder_decoder:
             raise NotImplementedError(
                 "MRV2 PCP does not support encoder-decoder models yet."
@@ -230,8 +231,6 @@ class PCPManager:
             raise NotImplementedError(
                 "MRV2 PCP supports MM inputs only for DeepSeek-V4.1 on CUDA."
             )
-        if vllm_config.lora_config is not None:
-            raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None and (
             reason := speculative_config.speculator_config.pcp_unsupported_reason(
