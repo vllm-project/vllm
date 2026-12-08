@@ -23,6 +23,10 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     DeepGemmExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingGroupedExperts,
+    HummingIndexedExperts,
+)
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
@@ -250,6 +254,8 @@ class ErgoMoE(nn.Module):
         experts = None if moe_kernel is None else moe_kernel.fused_experts
         hookable = (
             DeepGemmExperts,
+            HummingGroupedExperts,
+            HummingIndexedExperts,
             MarlinExperts,
             TritonExperts,
             TrtLlmMxfp4ExpertsModularBase,
@@ -257,7 +263,7 @@ class ErgoMoE(nn.Module):
         if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
+                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes

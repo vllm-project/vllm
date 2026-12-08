@@ -377,7 +377,7 @@ presets:
     variants: [default]
     workload: "Chat / agentic"
     default: true
-    description: "One engine on one 8 x H200 node: attention TP4 and DP2, routed experts EP8 on Marlin (MXFP4 weights), all-gather / reduce-scatter dispatch, one API server per DP rank behind vllm-router, DSpark draft with 8 tokens."
+    description: "One engine on one 8 x H200 node: attention TP4 and DP2, routed experts EP8 on Humming (MXFP4 weights), all-gather / reduce-scatter dispatch, one API server per DP rank behind vllm-router, DSpark draft with 8 tokens."
     select:
       frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
@@ -390,9 +390,6 @@ presets:
       - "2"
       # One API server per DP rank (:8100 and :8101) for vllm-router.
       - "--data-parallel-multi-port-external-lb"
-      # The MegaMoE per-expert norm runs only in the SM100 kernel.
-      - "--moe-backend"
-      - "marlin"
       - "--all2all-backend"
       - "allgather_reducescatter"
       - "--attention-backend"
@@ -418,7 +415,7 @@ presets:
         --worker-startup-timeout-secs 1800
       ```
 
-      One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Marlin with the MXFP4 expert weights. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
+      One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Humming with the MXFP4 expert weights. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
 

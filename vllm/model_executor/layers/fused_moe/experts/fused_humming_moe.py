@@ -30,6 +30,10 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    permuted_moe_output,
+    route_major_moe_output,
+)
 from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
     get_moe_permute_scratch,
@@ -985,6 +989,19 @@ class HummingIndexedExperts(HummingExpertsBase):
         if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            if valid_tokens is not None:
+                raise NotImplementedError(
+                    "post_gemm2_hook does not support deferred-globalization dispatch."
+                )
+            self._run_post_gemm2_hook(
+                route_major_moe_output(
+                    buffers["down_output"], topk_weights, topk_ids, expert_map
+                ),
+                output,
+            )
+            return
+
         moe_fused_mul_sum(
             inputs=buffers["down_output"].view(*topk_ids.shape, -1),
             topk_weights=topk_weights,
@@ -1119,6 +1136,15 @@ class HummingGroupedExperts(HummingExpertsBase):
             compute_config=self.compute_config_str,
             tuning_config=self.w2_tuning_config_str,
         )
+
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            self._run_post_gemm2_hook(
+                permuted_moe_output(
+                    buffers["down_output"], topk_weights, topk_ids, expert_map, inv_perm
+                ),
+                output,
+            )
+            return
 
         moe_unpermute(
             out=output,
