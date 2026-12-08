@@ -27,7 +27,7 @@ def test_summary_shows_the_resolved_settings():
 
 def test_secrets_are_not_logged():
     """Only listed settings are logged, so secrets in nested configs are not."""
-    secret = "SECRET-987654321"
+    secret = "my-mock-secret"
     extra_config = {"s3_secret_access_key": secret}
     args = EngineArgs(
         model=MODEL, hf_token=secret, model_loader_extra_config=extra_config
