@@ -14,7 +14,11 @@ import pytest
 from tokenizers import AddedToken, Tokenizer, models
 from transformers import TokenizersBackend
 
-from tests.tokenizers_.test_deepseek_v4 import FakeHfTokenizer
+from tests.tokenizers_.test_deepseek_v4 import (
+    FakeHfTokenizer,
+    _install_plain_spy,
+    _long_clean_messages,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import BaseMultiModalItemTracker
@@ -860,3 +864,65 @@ def test_rendering_does_not_modify_the_request():
     _TOK.apply_chat_template(messages, tools=tools, tokenize=True)
     # Same content as the deep copy taken before rendering.
     assert (messages, tools) == expected
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_clean_long_prompt_uses_parallel_split_bit_exact_and_truncates(
+    monkeypatch, side
+):
+    spies = _install_plain_spy(monkeypatch)
+    base = _tiny_tokenizer()
+    tok = get_deepseek_v41_tokenizer(base)
+    tok.truncation_side = side
+    messages = _long_clean_messages()
+
+    prompt_str = tok.apply_chat_template(messages, tokenize=False, drop_thinking=False)
+    assert len(prompt_str) >= 1024
+
+    ids = tok.apply_chat_template(messages, tokenize=True, drop_thinking=False)
+    expected = base.encode(prompt_str, add_special_tokens=False)
+    assert ids == expected
+    assert len(spies) == 1
+    assert len(spies[0].batch_calls) == 1
+    assert len(spies[0].batch_calls[0]) >= 2
+    assert all(spies[0].batch_calls[0])
+
+    cut = tok.apply_chat_template(
+        messages,
+        tokenize=True,
+        drop_thinking=False,
+        truncation=True,
+        max_length=25,
+    )
+    assert cut == (expected[-25:] if side == "left" else expected[:25])
+
+
+def test_clean_short_prompt_skips_parallel_split(monkeypatch):
+    spies = _install_plain_spy(monkeypatch)
+    base = _tiny_tokenizer()
+    tok = get_deepseek_v41_tokenizer(base)
+    messages = [{"role": "user", "content": "short hello"}]
+
+    prompt_str = tok.apply_chat_template(messages, tokenize=False, thinking=False)
+    assert len(prompt_str) < 1024
+
+    ids = tok.apply_chat_template(messages, tokenize=True, thinking=False)
+    assert ids == base.encode(prompt_str, add_special_tokens=False)
+    assert spies == []
+
+
+def test_escaped_path_skips_empty_regions(monkeypatch):
+    spies = _install_plain_spy(monkeypatch)
+    tok = get_deepseek_v41_tokenizer(_tiny_tokenizer())
+    ids = tok.apply_chat_template(
+        [{"role": "user", "content": "a </think> b"}],
+        tokenize=True,
+        thinking=False,
+    )
+    assert ids.count(_ID["</think>"]) == 1
+    assert len(spies) == 1
+    all_regions = [
+        *spies[0].single_calls,
+        *(r for batch in spies[0].batch_calls for r in batch),
+    ]
+    assert all(all_regions)
