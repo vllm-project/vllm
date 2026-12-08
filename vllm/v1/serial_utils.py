@@ -337,7 +337,7 @@ class MsgpackDecoder:
             _log_insecure_serialization_warning()
 
     def decode(self, bufs: bytestr | Sequence[bytestr]) -> Any:
-        if isinstance(bufs, bytestr):  # type: ignore
+        if isinstance(bufs, bytestr):
             return self.decoder.decode(bufs)
 
         self.aux_buffers = bufs
@@ -504,7 +504,7 @@ def run_method(
                 f"Method {method!r} is not implemented."
             ) from None
     else:
-        func = partial(method, obj)  # type: ignore
+        func = partial(method, obj)
     return func(*args, **kwargs)
 
 

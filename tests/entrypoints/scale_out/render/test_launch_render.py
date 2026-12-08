@@ -14,16 +14,28 @@ from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_video_url
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
+THINK_START_ID = 4
+THINK_END_ID = 5
 
 
 @pytest.fixture
 def local_chat_model(tmp_path):
-    vocab = {"[UNK]": 0, "<s>": 1, "</s>": 2, "rendered": 3}
-    LlamaConfig(max_position_embeddings=32, vocab_size=len(vocab)).save_pretrained(
-        tmp_path
-    )
+    vocab = {
+        "[UNK]": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "rendered": 3,
+        "<think>": THINK_START_ID,
+        "</think>": THINK_END_ID,
+    }
+    LlamaConfig(
+        max_position_embeddings=1024,
+        vocab_size=len(vocab),
+    ).save_pretrained(tmp_path)
+    backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    backend.add_special_tokens(["<think>", "</think>"])
     tokenizer = TokenizersBackend(
-        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        tokenizer_object=backend,
         unk_token="[UNK]",
         bos_token="<s>",
         eos_token="</s>",
@@ -76,6 +88,55 @@ def test_chat_render_reserves_hf_tokenizer_output_options(local_chat_model, key,
         error = rejected.json()["error"]
         assert error["param"] == "chat_template_kwargs"
         assert key in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("enable_thinking", "thinking_condition"),
+    [(None, "enable_thinking is none"), ("auto", "enable_thinking == 'auto'")],
+)
+def test_responses_render_preserves_explicit_custom_values(
+    local_chat_model, enable_thinking, thinking_condition
+):
+    template = (
+        "{{ 'rendered' if reasoning_strength == 'auto' and custom_value is none "
+        f"and reasoning_effort == 'high' and {thinking_condition} "
+        "else 'missing' }}"
+    )
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "hf", "--chat-template", template]
+    ) as server:
+        response = httpx.post(
+            server.url_for("v1/responses/render"),
+            json={
+                "input": "Hello",
+                "reasoning": {"effort": "high"},
+                "chat_template_kwargs": {
+                    "reasoning_strength": "auto",
+                    "custom_value": None,
+                    "enable_thinking": enable_thinking,
+                },
+            },
+            timeout=10,
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["token_ids"] == [3]
+
+
+def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
+    ) as server:
+        url = server.url_for("v1/responses/render")
+        for kwargs, expected in (
+            ({}, THINK_START_ID),
+            ({"enable_thinking": None}, THINK_END_ID),
+        ):
+            response = httpx.post(
+                url, json={"input": "Hello", "chat_template_kwargs": kwargs}, timeout=10
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["token_ids"][-1] == expected
 
 
 @pytest.mark.parametrize(
