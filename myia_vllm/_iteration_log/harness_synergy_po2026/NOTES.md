@@ -51,6 +51,12 @@ someone else's figure, not re-measured here; **SUPPOSÉ** = inference.
   of its classification misses fall inside the same routing arm (tools/fr/qa confusions,
   all routed to MiniCPM5), so on this bench the deployed routing is indistinguishable from
   the oracle. Detail in "Results — montage (e)".
+- **Reading one model twice does not stand in for a second model.** Montage (d), the control
+  of (c): two passes of MiniCPM5 behind the same verifier score **79/83 on full verification**,
+  against 80 for the two models and 82 for Swift alone — below its pre-registered bar, so a
+  negative result. The pair's ceiling falls to 80 (both passes fail `c19` and `f08`), where
+  two different models share only `t05`. Its agreement gate saves 28 calls of 83 and accepts
+  no wrong answer. Detail in "Results — montage (d)".
 
 ## Inputs
 
@@ -266,13 +272,49 @@ fallback stage the workshop brief said to stop on.
   never model text, never the key. Batch envelopes carry `turns` and `dt_s` only (no token
   counts), so the cost triplet for the router is wall time, not tokens.
 
+## Results — montage (d), MiniCPM5 twice behind the verifier
+
+Montage (d) is the control of (c): the same verifier and the same rule, with one model read
+twice instead of two models. Pre-registered in `montage-d-preregistration.md` (commit
+`a16d0b5924`, 14:01Z) before the first verifier call. The rule, fixed there: worth a harness
+only if full verification reaches 82/83, the score of Swift alone. **VÉRIFIÉ**, 2026-12-08
+14:04–14:31Z: two stored passes of 2026-12-06 (`bench91-seed42`, `bench91-seed43`, 86/91
+each), plan `--seed 42`, no stratum filter, no sampling. Plan sha256 `fa3c92790c34…`, run
+sha256 `7116a6d36998…`.
+
+| on the 83 covered items | (d) MiniCPM5 twice | (c) MiniCPM5 + Mellum | Swift alone |
+|---|:--:|:--:|:--:|
+| each pass alone | 78 and 78 | 78 and 77 | — |
+| ceiling (either pass right) | 80 | 82 | — |
+| **full verification** (the primary reading) | **79** | 80 | 82 |
+| agreement gate | 79, 55 calls | 80, 56 calls | — |
+| verifier calls | 83 | 83 | 83 |
+
+- **Full verification is 79/83, under the bar of 82/83: a negative result.** Three under
+  Swift alone, one under (c), one above a single pass. Misses: `c19`, `c27`, `f08`, `t05`.
+- **Two passes of one model fail together where two models do not.** The ceiling of the pair
+  is 80/83: both passes fail `c19` and `f08`, and `t05` is failed by every model on record.
+  In (c) the ceiling was 82/83 and only `t05` was shared. The two passes disagree on `c26`,
+  `c27`, `f09`, `f12`; the verifier takes the right one on three (`f09` against the first
+  pass, `c26` and `f12` against the second) and the wrong one on `c27`, which the second pass
+  had right.
+- **The agreement gate saves 28 calls of 83 (34 %) and accepts no wrong answer**, against 27
+  of 83 in (c). Two passes of one model agree byte for byte on 28 covered items, two models
+  on 27: the same frequency within one item, and as safe.
+- Cost: 48,924 prompt and 43,688 completion tokens, 26.4 min of wall time for 83 calls, 0
+  failed call. By section: code 28/30, tools 14/15, fr 14/15, qa 20/20, niah 3/3.
+- Limits: the two passes are two days old and were not re-run; one greedy verifier pass;
+  accuracy only. In a plan, the slot `a` is the first position shown to the verifier, not
+  producer A — count by label, not by slot.
+
 ## What is not measured
 
 - **Cost and availability, the two axes where the local pair could still win.** Swift alone
   is 2 items ahead for the same 83 calls; the producers cost nothing external. No measurement
   of tokens per correct answer, of the pair under a loaded Swift, or of the pair when the
   engine is absent was taken. The bench ranks accuracy only.
-- Montage (d) (MiniCPM5 twice): not run. Montage (e) is measured above. Voltron's service
+- Montages (a) and (b), one producer alone, are its own pass: 78/83 and 77/83 on the covered
+  items, 86/91 each on the whole bench. (c), (d) and (e) are measured above. Voltron's service
   refuses judgments by contract (`extract`, `classify`, `numbers`, `diff` only), so it
   cannot replace the verifier: its place is upstream, as a router.
 - **The router on ambiguous tasks.** This bench has no item that is honestly both code and
