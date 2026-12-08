@@ -184,8 +184,7 @@ def test_sharing_layer_reads_its_own_microbatch(
     checkpoint, dist_init, monkeypatch, indexer_dtype
 ):
     """A computing layer and the layers sharing its top-k use the buffers of the
-    microbatch that runs them, so another microbatch cannot overwrite them
-    between the two."""
+    microbatch that runs them."""
     model_config = ModelConfig(
         checkpoint,
         dtype="bfloat16",

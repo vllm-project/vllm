@@ -1747,9 +1747,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self.indexer_cp = False
         sparse_layers = _sparse_attention_layer_ids(config)
         skip_layers = {i for i in sparse_layers if _should_skip_index_topk(config, i)}
-        # A sharing layer reads the selection after the TP all-reduces that
-        # follow the layer that computed it, where DBO runs the other microbatch
-        # through the same layers: one copy per microbatch.
+        # One copy per DBO microbatch: a sharing layer reads the selection
+        # after TP all-reduces, where the other microbatch runs.
         parallel_config = vllm_config.parallel_config
         ubatch_shape = (
             (parallel_config.num_ubatches,)

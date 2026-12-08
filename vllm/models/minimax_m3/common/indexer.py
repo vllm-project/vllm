@@ -69,13 +69,8 @@ logger = init_logger(__name__)
 
 
 def ubatch_buffer(buffer: torch.Tensor | None, ndim: int) -> torch.Tensor | None:
-    """The calling microbatch's copy of a persistent buffer.
-
-    A buffer one layer writes and a later layer reads has to survive the
-    hand-offs between them, where another microbatch runs the same layers. A
-    model keeps such a buffer once per microbatch, under a leading dimension;
-    `ndim` is the rank of one copy, so a buffer kept once is returned as is.
-    """
+    """The calling DBO microbatch's copy of `buffer`, which holds one copy per
+    microbatch under a leading dimension unless its rank is `ndim`."""
     if buffer is None or buffer.ndim == ndim:
         return buffer
     return buffer[dbo_current_ubatch_id()]
