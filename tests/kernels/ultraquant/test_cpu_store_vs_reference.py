@@ -37,7 +37,7 @@ from vllm.v1.attention.ops.ultraquant.reference import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cpu._is_avx512_supported(), reason="requires AVX-512"
+    not torch.cpu._is_avx512_bf16_supported(), reason="requires AVX-512-BF16"
 )
 
 

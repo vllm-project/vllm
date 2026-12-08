@@ -37,6 +37,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 from vllm.v1.attention.backends.cpu_ultraquant_attn import (
     _CONTINUATION_DECODE_RATIO,
+    CPUUltraQuantAttentionBackend,
     CPUUltraQuantAttentionImpl,
     CPUUltraQuantAttentionMetadata,
     CPUUltraQuantAttentionMetadataBuilder,
@@ -49,7 +50,7 @@ from vllm.v1.attention.ops.ultraquant.reference import (
 from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
 
 pytestmark = pytest.mark.skipif(
-    not torch.cpu._is_avx512_supported(), reason="requires AVX-512"
+    not torch.cpu._is_avx512_bf16_supported(), reason="requires AVX-512-BF16"
 )
 
 BLOCK_SIZE = 32
@@ -109,6 +110,7 @@ def _reference_row(
     scale: float,
     route: _Route,
     sinks: torch.Tensor | None,
+    shift: int = 0,
 ) -> torch.Tensor:
     """One request's causal attention, in the Hadamard basis, in fp32.
 
@@ -140,7 +142,7 @@ def _reference_row(
     ).repeat_interleave(group, dim=1)
 
     scores = torch.einsum("qhd,chd->qhc", q, k) * scale
-    positions = torch.arange(ctx - q_len, ctx)
+    positions = torch.arange(ctx - q_len, ctx) + shift
     causal = torch.arange(ctx)[None, :] > positions[:, None]
     scores.masked_fill_(causal[:, None, :], float("-inf"))
 
@@ -181,6 +183,13 @@ def _check_staging_page(
         assert attn_metadata.scratch is not None
         assert attn_metadata.scratch.size(0) >= needed, (
             f"staging page holds {attn_metadata.scratch.size(0)} blocks, needs {needed}"
+        )
+    else:
+        # A continuation that reads the cache in place stages nothing, so
+        # handing it a page would size one against max_model_len for no reader.
+        assert attn_metadata.scratch is None, (
+            f"nothing in this batch stages, but a "
+            f"{attn_metadata.scratch.size(0)}-block page was built"
         )
 
 
@@ -371,6 +380,33 @@ def _run_batch(
                     f"{layer.layer_name} req {req} ({route.kind}, "
                     f"q={query_lens[req]} ctx={seq_lens[req]}): rel err {err:.4f}"
                 )
+                # The quantized tolerance is wide enough to swallow a causal
+                # off-by-one, so the routes that build their own seq_lens are
+                # held to fitting the right boundary better than a short one.
+                # Only the short direction is testable: a row at the end of its
+                # context has no later token, so widening it changes nothing.
+                # A row whose context is its own single token has no boundary
+                # to get wrong, and shortening it would attend nothing at all.
+                if route.kind in ("decode", "cont_decode") and (
+                    seq_lens[req] - query_lens[req] >= 1
+                ):
+                    short = _rel_err(
+                        output[lo:hi],
+                        _reference_row(
+                            query[lo:hi],
+                            key[req],
+                            value[req],
+                            scale=scale,
+                            route=route,
+                            sinks=sinks,
+                            shift=-1,
+                        ),
+                    )
+                    assert err < short, (
+                        f"{layer.layer_name} req {req} ({route.kind}): fits a causal "
+                        f"boundary one token short as well as the correct one "
+                        f"({short:.4f} vs {err:.4f}) -- the tolerance cannot see it"
+                    )
 
 
 @pytest.mark.parametrize(
@@ -398,6 +434,9 @@ def _run_batch(
             query_lens=[64, 1, 96, 1],
             name="scattered_prefills",
         ),
+        # Only a continuation short enough to read the cache in place, so the
+        # batch stages nothing at all.
+        BatchSpec(seq_lens=[256], query_lens=[8], name="cont_decode_only"),
     ],
     ids=lambda s: s.name,
 )
@@ -456,6 +495,12 @@ def _make_impl(
         )
 
 
+def test_rejects_non_causal() -> None:
+    """Inherited as True from CPU_ATTN, which would take a bidirectional
+    request and answer it causally, every route here being causal."""
+    assert CPUUltraQuantAttentionBackend.supports_non_causal() is False
+
+
 # Both are applied by _attend and dropped by the decode kernel, so a model that
 # used either would have its prompt scored differently from its continuation.
 def test_rejects_alibi() -> None:
@@ -494,6 +539,7 @@ def test_staging_page_preallocated_only_under_chunked_prefill() -> None:
 # turned away here; the shared builder would otherwise blame FP8 for it.
 def test_rejects_host_without_avx512_bf16(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.platforms.cpu import CpuPlatform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
     monkeypatch.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)
@@ -504,4 +550,4 @@ def test_rejects_host_without_avx512_bf16(monkeypatch: pytest.MonkeyPatch) -> No
         block_size=BLOCK_SIZE,
     )
     with pytest.raises(ValueError, match="AVX-512-BF16"):
-        CpuPlatform.get_attn_backend_cls(None, config)
+        CpuPlatform.get_attn_backend_cls(AttentionBackendEnum.CPU_ULTRAQUANT, config)

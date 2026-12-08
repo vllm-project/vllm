@@ -14,6 +14,15 @@
 #include "cpu_arch_macros.h"
 #include "cpu_types.hpp"
 
+// Everything here is AVX-512-BF16 only. A lesser build compiles none of it and
+// gets the throwing stubs at the bottom instead, which the platform's host
+// check keeps unreachable.
+#if !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512BF16__))
+  #define VLLM_ULTRAQUANT_NO_KERNEL 1
+#endif
+
+#ifndef VLLM_ULTRAQUANT_NO_KERNEL
+
 namespace {
 
 constexpr int kGroupSize = 32;
@@ -36,19 +45,10 @@ inline float ue8m0_scale(uint8_t byte) {
   return byte == 0 ? 0.0f : std::exp2(static_cast<float>(byte - kUE8M0Bias));
 }
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
-constexpr bool kPermutedNibbles = true;
-#else
-constexpr bool kPermutedNibbles = false;
-#endif
-
 // Element that decoded lane `i` of a group carries. See nibble_indices.
 inline int64_t perm_elem(int64_t i) {
-  if (!kPermutedNibbles) return i;
   return i < kGroupSize / 2 ? 2 * i : 2 * (i - kGroupSize / 2) + 1;
 }
-
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512BF16__)
 
 // The 16 FP4 levels as bf16 bit patterns, padded to a 32-entry VPERMW table.
 alignas(64) constexpr uint16_t kFp4Bf16[32] = {
@@ -295,14 +295,6 @@ inline void pv_accum_block(const uint8_t* __restrict__ blk, int64_t bsz_stride,
                          prob_stride, ntok, q_per_kv, head_dim, acc);
 }
 
-#else
-
-// Nothing below AVX-512-BF16. A second scalar decode that no CI job can reach
-// is a worse bet than refusing the op, so the entry points below throw instead.
-  #define VLLM_ULTRAQUANT_NO_KERNEL 1
-
-#endif
-
 // Round-half-up on the log, matching reference.py's floor(log2(s) + 0.5). A
 // zero or non-finite group encodes as byte 0, which dequantizes to zero.
 inline uint8_t ue8m0_byte(float s_raw, float& s_recip) {
@@ -315,8 +307,6 @@ inline uint8_t ue8m0_byte(float s_raw, float& s_recip) {
   s_recip = std::exp2(static_cast<float>(-exp));
   return static_cast<uint8_t>(exp + kUE8M0Bias);
 }
-
-#if defined(__AVX512F__)
 
 // Sorted position of each lane in the FP4 grid as the count of midpoints below
 // it, re-expressed as the sign-magnitude E2M1 code. One compare per 16 lanes
@@ -339,10 +329,6 @@ inline __m512i snap_fp4(__m512 xn) {
       _mm512_set1_epi32(0x0F));
 }
 
-#endif
-
-#if defined(__AVX512F__)
-
 // A group of 32 as two fp32 vectors. Widening bf16 in register is exact, so
 // the caller can hand over the model's own tensor instead of an fp32 copy.
 inline void load_group(const float* __restrict__ x, __m512& a, __m512& b) {
@@ -359,14 +345,11 @@ inline void load_group(const c10::BFloat16* __restrict__ x, __m512& a,
       _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(v, 1)), 16));
 }
 
-#endif
-
 // Encodes one group of 32 values into 16 packed bytes plus one scale byte.
 // Even elements land in the low nibble, odd in the high nibble.
 template <typename T>
 inline uint8_t encode_group(const T* __restrict__ x,
                             uint8_t* __restrict__ codes, float constant_c) {
-#if defined(__AVX512F__)
   alignas(64) static constexpr int32_t kEven[16] = {
       0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
   alignas(64) static constexpr int32_t kOdd[16] = {
@@ -391,29 +374,6 @@ inline uint8_t encode_group(const T* __restrict__ x,
       reinterpret_cast<__m128i*>(codes),
       _mm512_cvtepi32_epi8(_mm512_or_si512(lo, _mm512_slli_epi32(hi, 4))));
   return byte;
-#else
-  float amax = 0.0f;
-  for (int i = 0; i < kGroupSize; ++i)
-    amax = std::max(amax, std::fabs(static_cast<float>(x[i])));
-
-  float s_recip;
-  const uint8_t byte = ue8m0_byte(constant_c * amax, s_recip);
-
-  for (int i = 0; i < kGroupSize; i += 2) {
-    uint8_t lo = 0, hi = 0;
-    for (int half = 0; half < 2; ++half) {
-      const float xn = static_cast<float>(x[i + half]) * s_recip;
-      int idx = 0;
-      for (const float m : kMidpoints) idx += (xn > m);
-      const int d = idx - 7;
-      const uint8_t code =
-          static_cast<uint8_t>(d < 0 ? (8 | (-d)) : d) & uint8_t{0x0F};
-      (half == 0 ? lo : hi) = code;
-    }
-    codes[i >> 1] = static_cast<uint8_t>(lo | (hi << 4));
-  }
-  return byte;
-#endif
 }
 
 // Online softmax over one block, rescaling the running accumulator whenever
@@ -425,9 +385,9 @@ inline void apply_block_softmax(const float* __restrict__ logits,
                                 float* __restrict__ l, int64_t q_per_kv,
                                 int64_t ntok, int64_t block_size,
                                 int64_t head_dim) {
-#if defined(DEFINE_FAST_EXP)
+  #if defined(DEFINE_FAST_EXP)
   DEFINE_FAST_EXP
-#endif
+  #endif
   for (int64_t j = 0; j < q_per_kv; ++j) {
     const float* lg = logits + j * block_size;
     float bmax = -std::numeric_limits<float>::infinity();
@@ -437,14 +397,14 @@ inline void apply_block_softmax(const float* __restrict__ logits,
     const float corr = std::exp(m[j] - m_new);
     if (corr != 1.0f) {
       float* a = acc + j * head_dim;
-#pragma omp simd
+  #pragma omp simd
       for (int64_t d = 0; d < head_dim; ++d) a[d] *= corr;
       l[j] *= corr;
     }
     float* pr = prob + j * block_size;
     float sum = 0.0f;
     int64_t n = 0;
-#if defined(DEFINE_FAST_EXP)
+  #if defined(DEFINE_FAST_EXP)
     const vec_op::FP32Vec16 mv(m_new);
     vec_op::FP32Vec16 sum_v(0.0f);
     for (; n + 16 <= ntok; n += 16) {
@@ -453,7 +413,7 @@ inline void apply_block_softmax(const float* __restrict__ logits,
       sum_v = sum_v + e;
     }
     sum = sum_v.reduce_sum();
-#endif
+  #endif
     for (; n < ntok; ++n) {
       pr[n] = std::exp(lg[n] - m_new);
       sum += pr[n];
@@ -470,7 +430,7 @@ void store_slots(const T* __restrict__ kp, const T* __restrict__ vp,
                  int64_t num_groups, int64_t codes_bytes, int64_t block_size,
                  int64_t block_stride, int64_t head_stride, int64_t bsz_stride,
                  float c) {
-#pragma omp parallel for collapse(2) schedule(static)
+  #pragma omp parallel for collapse(2) schedule(static)
   for (int64_t t = 0; t < num_tokens; ++t) {
     for (int64_t h = 0; h < num_kv_heads; ++h) {
       const int64_t slot = slots[t];
@@ -494,6 +454,8 @@ void store_slots(const T* __restrict__ kp, const T* __restrict__ vp,
 }
 
 }  // namespace
+
+#endif  // !VLLM_ULTRAQUANT_NO_KERNEL
 
 #ifdef VLLM_ULTRAQUANT_NO_KERNEL
 

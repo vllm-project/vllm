@@ -11,7 +11,7 @@ into a bf16 page so vLLM's own CPU attention kernel can run over it.
 """
 
 from dataclasses import dataclass, field, fields, replace
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import torch
 
@@ -49,6 +49,50 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 _CONTINUATION_DECODE_RATIO = 8
 
 
+class _PrefillPlan(NamedTuple):
+    """How the prefill group is laid out in the staging page.
+
+    None of it depends on the layer, so the builder computes it once per step
+    rather than letting all 32 layers rebuild the same tensors.
+    """
+
+    lens: torch.Tensor
+    qsl: torch.Tensor
+    block_table: torch.Tensor
+    slot_mapping: torch.Tensor
+    num_blocks: int
+    # Filled only for the contiguous group the builder plans; a scattered group
+    # is staged a request at a time, so each row's is built where it is used.
+    scheduler_metadata: torch.Tensor | None = None
+
+
+def _prefill_layout(lens: list[int], block_size: int) -> _PrefillPlan:
+    """Pack `lens` consecutive prompts into the staging page, one after another."""
+    lens_t = torch.tensor(lens, dtype=torch.int32)
+    blocks = (lens_t + block_size - 1) // block_size
+    start_blk = torch.zeros_like(blocks)
+    torch.cumsum(blocks[:-1], 0, out=start_blk[1:])
+    block_table = start_blk[:, None] + torch.arange(
+        int(blocks.max()), dtype=blocks.dtype
+    )
+
+    qsl = torch.zeros(len(lens) + 1, dtype=torch.int32)
+    torch.cumsum(lens_t, 0, out=qsl[1:])
+    offs = torch.arange(int(qsl[-1]), dtype=torch.int64) - qsl[:-1].to(
+        torch.int64
+    ).repeat_interleave(lens_t)
+    slot_mapping = (start_blk.to(torch.int64) * block_size).repeat_interleave(
+        lens_t
+    ) + offs
+    return _PrefillPlan(
+        lens=lens_t,
+        qsl=qsl,
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+        num_blocks=int(blocks.sum()),
+    )
+
+
 class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
     """CPU backend for the `ultraquant_4bit` KV-cache dtype."""
 
@@ -61,6 +105,12 @@ class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "CPU_ULTRAQUANT"
+
+    @classmethod
+    def supports_non_causal(cls) -> bool:
+        # Every route here attends causally, so inheriting the parent's True
+        # would take a bidirectional request and quietly answer a causal one.
+        return False
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -127,6 +177,9 @@ class CPUUltraQuantAttentionMetadata(CPUAttentionMetadata):
     # runs. Shared by every layer in the group, which is safe because CPU
     # layers run one at a time and each stages what it reads before reading it.
     scratch: torch.Tensor | None = None
+    # None when the prefill group is not one contiguous token range, which the
+    # impl then stages a request at a time.
+    prefill_plan: _PrefillPlan | None = None
 
 
 class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
@@ -192,6 +245,41 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
             query_start_loc_list=qsl,
             seq_lens_list=seq_lens,
             scratch=self._staging_page(prefill_rows, cont_rows, qsl, seq_lens),
+            prefill_plan=self._prefill_plan(prefill_rows, qsl),
+        )
+
+    def _prefill_plan(
+        self, prefill_rows: list[int], qsl: list[int]
+    ) -> _PrefillPlan | None:
+        """The staging layout and scheduler metadata for a contiguous group."""
+        if not prefill_rows:
+            return None
+        lens = [qsl[r + 1] - qsl[r] for r in prefill_rows]
+        lo, hi = qsl[prefill_rows[0]], qsl[prefill_rows[-1] + 1]
+        if hi - lo != sum(lens):
+            return None
+        plan = _prefill_layout(lens, self.block_size)
+        # Declared as the config's dtype union, but resolved to a torch dtype
+        # long before a builder exists.
+        dtype = self.dtype
+        assert isinstance(dtype, torch.dtype)
+        # The kernel reads the same ISA and dtype for every layer in the group
+        # -- the builder hands each layer its own `isa` -- so this is one call
+        # per step rather than one per layer.
+        return plan._replace(
+            scheduler_metadata=ops.cpu_attn_get_scheduler_metadata(
+                num_reqs=plan.lens.numel(),
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                seq_lens=plan.lens,
+                dtype=dtype,
+                query_start_loc=plan.qsl,
+                causal=True,
+                sliding_window_size=self.window_size,
+                isa=self.isa,
+                enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+            )
         )
 
     def _staging_page(
@@ -206,10 +294,17 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
         """
         bs = self.block_size
         # A scattered prefill group is staged a request at a time, so the
-        # contiguous case bounds both; a continuation stages its whole context.
+        # contiguous case bounds both; a continuation stages its whole context,
+        # but only on the dequant route -- the in-place one reads the 4-bit
+        # cache, and sizing for it would grow the page toward max_model_len.
+        staged_ctx = (
+            seq_lens[r]
+            for r in cont_rows
+            if (qsl[r + 1] - qsl[r]) * _CONTINUATION_DECODE_RATIO > seq_lens[r]
+        )
         blocks = max(
             sum((qsl[r + 1] - qsl[r] + bs - 1) // bs for r in prefill_rows),
-            max(((seq_lens[r] + bs - 1) // bs for r in cont_rows), default=0),
+            max(((ctx + bs - 1) // bs for ctx in staged_ctx), default=0),
         )
         if not blocks:
             return None
@@ -301,26 +396,28 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         cont_rows = attn_metadata.cont_rows
         decode_rows = attn_metadata.decode_rows
         # Both staging routes share the one page the builder sized for them.
+        # It is None when nothing in the batch stages, which is every
+        # continuation row taking the in-place route and no prefill row.
         if prefill_rows or cont_rows:
             scratch = attn_metadata.scratch
-            assert scratch is not None
 
             if prefill_rows:
-                lo, hi = qsl[prefill_rows[0]], qsl[prefill_rows[-1] + 1]
-                lens = [qsl[r + 1] - qsl[r] for r in prefill_rows]
-                # The scratch page is addressed by a dense token range, so a
-                # scattered set of prefill rows has to go one request at a time.
-                if hi - lo == sum(lens):
+                assert scratch is not None
+                plan = attn_metadata.prefill_plan
+                if plan is not None:
+                    lo, hi = qsl[prefill_rows[0]], qsl[prefill_rows[-1] + 1]
                     self._prefill(
                         layer,
                         query[lo:hi],
                         key[lo:hi],
                         value[lo:hi],
                         output[lo:hi],
-                        lens,
+                        plan,
                         scratch,
                     )
                 else:
+                    # The scratch page is addressed by a dense token range, so
+                    # a scattered group has to go one request at a time.
                     for r in prefill_rows:
                         s, e = qsl[r], qsl[r + 1]
                         self._prefill(
@@ -329,7 +426,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
                             key[s:e],
                             value[s:e],
                             output[s:e],
-                            [e - s],
+                            _prefill_layout([e - s], scratch.size(2)),
                             scratch,
                         )
 
@@ -382,7 +479,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         output: torch.Tensor,
-        lens: list[int],
+        plan: _PrefillPlan,
         scratch: torch.Tensor,
     ) -> None:
         """Attend the unquantized K/V of prompts that have no prior context.
@@ -391,27 +488,19 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         raw tensors are the exact inputs. Staging them into a bf16 scratch page
         buys vLLM's own CPU attention kernel, which beats per-request SDPA.
         """
-        block_size = scratch.size(2)
-        lens_t = torch.tensor(lens, dtype=torch.int32)
-        blocks = (lens_t + block_size - 1) // block_size
-        start_blk = torch.zeros_like(blocks)
-        torch.cumsum(blocks[:-1], 0, out=start_blk[1:])
-        block_table = start_blk[:, None] + torch.arange(
-            int(blocks.max()), dtype=blocks.dtype
+        kc, vc = self._split_scratch(scratch[: plan.num_blocks])
+        ops.cpu_attn_reshape_and_cache(key, value, kc, vc, plan.slot_mapping, layer.isa)  # type: ignore
+        self._attend(
+            layer,
+            query,
+            kc,
+            vc,
+            output,
+            plan.qsl,
+            plan.lens,
+            plan.block_table,
+            plan.scheduler_metadata,
         )
-
-        qsl = torch.zeros(len(lens) + 1, dtype=torch.int32)
-        torch.cumsum(lens_t, 0, out=qsl[1:])
-        offs = torch.arange(int(qsl[-1]), dtype=torch.int64) - qsl[:-1].to(
-            torch.int64
-        ).repeat_interleave(lens_t)
-        slot_mapping = (start_blk.to(torch.int64) * block_size).repeat_interleave(
-            lens_t
-        ) + offs
-
-        kc, vc = self._split_scratch(scratch[: int(blocks.sum())])
-        ops.cpu_attn_reshape_and_cache(key, value, kc, vc, slot_mapping, layer.isa)  # type: ignore
-        self._attend(layer, query, kc, vc, output, qsl, lens_t, block_table)
 
     def _attend(
         self,
@@ -423,7 +512,22 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         qsl: torch.Tensor,
         seq_lens: torch.Tensor,
         block_table: torch.Tensor,
+        scheduler_metadata: torch.Tensor | None = None,
     ) -> None:
+        if scheduler_metadata is None:
+            scheduler_metadata = ops.cpu_attn_get_scheduler_metadata(
+                num_reqs=seq_lens.numel(),
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_size,
+                seq_lens=seq_lens,
+                dtype=query.dtype,
+                query_start_loc=qsl,
+                causal=True,
+                sliding_window_size=self.sliding_window,
+                isa=layer.isa,  # type: ignore
+                enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+            )
         ops.cpu_attention_with_kv_cache(
             query=query,
             key_cache=kc,
@@ -437,19 +541,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             sliding_window=self.sliding_window,
             block_table=block_table,
             softcap=self.logits_soft_cap,
-            scheduler_metadata=ops.cpu_attn_get_scheduler_metadata(
-                num_reqs=seq_lens.numel(),
-                num_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_size,
-                seq_lens=seq_lens,
-                dtype=query.dtype,
-                query_start_loc=qsl,
-                causal=True,
-                sliding_window_size=self.sliding_window,
-                isa=layer.isa,  # type: ignore
-                enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
-            ),
+            scheduler_metadata=scheduler_metadata,
             s_aux=self.sinks,
             dynamic_causal=None,
         )
@@ -483,7 +575,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         kv_cache: torch.Tensor,
         block_table: torch.Tensor,
         ctx_len: int,
-        scratch: torch.Tensor,
+        scratch: torch.Tensor | None,
     ) -> None:
         """Attend a chunk whose prefix is already in the 4-bit cache.
 
@@ -501,6 +593,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
                 output,
             )
             return
+        assert scratch is not None
 
         # Rotating the query and this chunk's K costs less than un-rotating the
         # cached prefix and leaves the scores unchanged, the Hadamard being
