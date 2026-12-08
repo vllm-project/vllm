@@ -65,6 +65,7 @@ class TensorDecodeBudget:
             self._reserved_bytes -= bytes_to_release
             assert self._reserved_bytes >= 0
 
+
 # How much of torch's own reason is repeated back to the caller. The reason is
 # built from bytes the caller sent, so it is bounded rather than echoed whole.
 _MAX_EMBED_ERROR_REASON_CHARS: Final = 200
@@ -175,7 +176,14 @@ def load_torch_payload(
                     parameter=parameter,
                 ) from exc
 
-            return safe_to_dense(tensor, parameter=parameter, budget=budget)
+            dense = safe_to_dense(
+                tensor,
+                parameter=parameter,
+                budget=budget,
+                archive_reserved=archive_bytes,
+            )
+            archive_bytes = 0
+            return dense
     finally:
         if budget is not None:
             budget.release(archive_bytes)
@@ -186,6 +194,7 @@ def safe_to_dense(
     *,
     parameter: str,
     budget: TensorDecodeBudget | None = None,
+    archive_reserved: int = 0,
 ) -> torch.Tensor:
     """Densify a client-supplied embedding tensor within a memory budget.
 
@@ -208,23 +217,51 @@ def safe_to_dense(
         )
 
     max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
-    if max_bytes > 0:
-        dense_bytes = (
-            tensor.numel() * tensor.element_size()
-            if tensor.layout != torch.strided
-            else tensor.untyped_storage().nbytes()
+    logical_bytes = tensor.numel() * tensor.element_size()
+    if max_bytes > 0 and logical_bytes > max_bytes:
+        raise VLLMValidationError(
+            f"`{parameter}` declares shape {tuple(tensor.shape)}, which "
+            f"would allocate {logical_bytes} bytes "
+            f"({logical_bytes / MiB_bytes:.0f} MiB) once densified, "
+            f"exceeding the {max_bytes} byte limit. Set "
+            f"VLLM_MAX_EMBED_DECODE_BYTES to increase this limit.",
+            parameter=parameter,
+            value=logical_bytes,
         )
+
+    if tensor.layout == torch.strided:
+        retained_bytes = tensor.untyped_storage().nbytes()
+    else:
+        retained_bytes = logical_bytes
+
+    if max_bytes > 0:
         if budget is not None:
-            budget.reserve(dense_bytes, parameter=parameter)
-        elif dense_bytes > max_bytes:
+            if tensor.layout == torch.strided:
+                budget.reserve(
+                    max(0, retained_bytes - archive_reserved), parameter=parameter
+                )
+            else:
+                budget.reserve(retained_bytes, parameter=parameter)
+        elif retained_bytes > max_bytes:
             raise VLLMValidationError(
                 f"`{parameter}` declares shape {tuple(tensor.shape)}, which "
-                f"would allocate {dense_bytes} bytes "
-                f"({dense_bytes / MiB_bytes:.0f} MiB) once densified, "
+                f"would retain {retained_bytes} bytes "
+                f"({retained_bytes / MiB_bytes:.0f} MiB), "
                 f"exceeding the {max_bytes} byte limit. Set "
                 f"VLLM_MAX_EMBED_DECODE_BYTES to increase this limit.",
                 parameter=parameter,
-                value=dense_bytes,
+                value=retained_bytes,
             )
 
-    return tensor.to_dense()
+    try:
+        dense = tensor.to_dense()
+    except BaseException:
+        if budget is not None and max_bytes > 0 and tensor.layout != torch.strided:
+            budget.release(retained_bytes)
+        raise
+    if budget is not None and max_bytes > 0:
+        if tensor.layout == torch.strided:
+            budget.release(max(0, archive_reserved - retained_bytes))
+        else:
+            budget.release(archive_reserved)
+    return dense

@@ -258,9 +258,9 @@ def _build_mixed_prompt_embeds(
         tensor_bytes = sum(
             tensor.untyped_storage().nbytes() for tensor in prompt_embeds_tensors
         )
-        combined_bytes = total_len * hidden_size * torch.empty(
-            (), dtype=dtype
-        ).element_size()
+        combined_bytes = (
+            total_len * hidden_size * torch.empty((), dtype=dtype).element_size()
+        )
         total_bytes = tensor_bytes + combined_bytes
         if budget is not None:
             budget.reserve(combined_bytes, parameter="prompt_embeds")
@@ -1670,17 +1670,19 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             side = (tok_params.truncation_side if tok_params else None) or (
                 self.tokenizer.truncation_side
             )
-            tensors = tensors[-num_placeholders:] if side == "left" else tensors[
-                :num_placeholders
-            ]
+            tensors = (
+                tensors[-num_placeholders:]
+                if side == "left"
+                else tensors[:num_placeholders]
+            )
 
         if tok_params is not None and tok_params.truncate_prompt_tokens is not None:
-            expanded_length = len(token_ids) - num_placeholders + sum(
-                tensor.shape[0] for tensor in tensors
+            expanded_length = (
+                len(token_ids)
+                - num_placeholders
+                + sum(tensor.shape[0] for tensor in tensors)
             )
-            truncation = tok_params._truncation_slice(
-                self.tokenizer, expanded_length
-            )
+            truncation = tok_params._truncation_slice(self.tokenizer, expanded_length)
             if truncation is not None:
                 keep_start, keep_stop, _ = truncation.indices(expanded_length)
                 new_token_ids: list[int] = []
@@ -1711,6 +1713,13 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
 
                 token_ids[:] = new_token_ids
                 tensors = new_tensors
+
+        if tok_params is not None:
+            tok_params.validate_token_count(
+                len(token_ids)
+                - token_ids.count(placeholder_token_id)
+                + sum(tensor.shape[0] for tensor in tensors)
+            )
 
         if not tensors:
             return

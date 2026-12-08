@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import base64
 from dataclasses import replace
+from io import BytesIO
 from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
 import requests
+import torch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -150,6 +153,7 @@ def tokenizer_server():
         "8192",
         "--max-tokenize-tokens",
         "64",
+        "--enable-prompt-embeds",
         "--enforce-eager",
         "--max-num-seqs",
         "128",
@@ -163,6 +167,30 @@ def test_tokenize_request_rejects_over_limit_requests(tokenizer_server):
     response = requests.post(
         tokenizer_server.url_for("tokenize"),
         json={"model": MODEL_NAME, "prompt": "hello " * 80},
+    )
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["param"] == "input_tokens"
+    assert "maximum context length" in error["message"]
+
+
+def test_tokenize_chat_checks_expanded_prompt_embeds_length(tokenizer_server):
+    buffer = BytesIO()
+    torch.save(torch.ones((65, 576), dtype=torch.bfloat16), buffer)
+    encoded_embeds = base64.b64encode(buffer.getvalue()).decode("ascii")
+    response = requests.post(
+        tokenizer_server.url_for("tokenize"),
+        json={
+            "model": MODEL_NAME,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "prompt_embeds", "data": encoded_embeds}],
+                }
+            ],
+        },
+        timeout=10,
     )
 
     assert response.status_code == 400, response.text

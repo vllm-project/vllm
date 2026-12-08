@@ -129,10 +129,7 @@ def test_prompt_embeds_decode_budget_is_shared(monkeypatch):
     payload = _encode_tensor(tensor)
     archive_bytes = len(base64.b64decode(payload))
     tensor_bytes = tensor.numel() * tensor.element_size()
-    monkeypatch.setattr(
-        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
-        archive_bytes + tensor_bytes,
-    )
+    monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes))
     budget = TensorDecodeBudget()
 
     safe_load_prompt_embeds(_make_mock_model_config(), payload, budget)
@@ -140,9 +137,7 @@ def test_prompt_embeds_decode_budget_is_shared(monkeypatch):
         safe_load_prompt_embeds(_make_mock_model_config(), payload, budget)
 
     # The budget belongs to one request and must not leak into the next one.
-    safe_load_prompt_embeds(
-        _make_mock_model_config(), payload, TensorDecodeBudget()
-    )
+    safe_load_prompt_embeds(_make_mock_model_config(), payload, TensorDecodeBudget())
 
 
 def test_prompt_embeds_decode_budget_includes_combined_buffer(monkeypatch):
@@ -152,9 +147,7 @@ def test_prompt_embeds_decode_budget_includes_combined_buffer(monkeypatch):
     total_bytes = 2 * tensor.numel() * tensor.element_size() + (
         len(token_ids) * tensor.shape[1] * tensor.element_size()
     )
-    monkeypatch.setattr(
-        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES", total_bytes - 1
-    )
+    monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(total_bytes - 1))
 
     with pytest.raises(VLLMValidationError, match="combined prompt"):
         _build_mixed_prompt_embeds(token_ids, [tensor, tensor], positions)
@@ -169,10 +162,7 @@ async def test_chat_prompt_embeds_decode_budget_is_request_scoped(
     payload = _encode_tensor(tensor)
     archive_bytes = len(base64.b64decode(payload))
     tensor_bytes = tensor.numel() * tensor.element_size()
-    monkeypatch.setattr(
-        "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
-        archive_bytes + tensor_bytes,
-    )
+    monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes))
     messages = [
         {
             "role": "user",
