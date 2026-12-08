@@ -135,7 +135,6 @@ def unmet_requirements(
     """The requirements of SoloSpec that this setup does not meet, by name."""
     # Imported here, as in adapter_dir: every process imports this module.
     from vllm import envs
-    from vllm.platforms import current_platform
     from vllm.utils.platform_utils import is_uva_available
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
@@ -163,11 +162,6 @@ def unmet_requirements(
         ),
         "the FlashInfer attention backend": (
             backend is None or backend.name == "FLASHINFER"
-        ),
-        # FlashInfer runs a non-causal block on an NVFP4 KV cache with XQA only.
-        "no NVFP4 KV cache, except on compute capability 12.x": (
-            not cache_config.cache_dtype.startswith("nvfp4")
-            or current_platform.is_device_capability_family(120)
         ),
         # The draft pass runs the attention layers again, which would save
         # their KV a second time.

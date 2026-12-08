@@ -206,7 +206,7 @@ def test_hash_factors_follow_the_adapter_factors_and_scale(tmp_path):
 def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused):
     """A backend selected for the full-attention kind is the backend of the
     layers that the draft pass runs: SoloSpec refuses one that is not
-    FlashInfer."""
+    FlashInfer, which the model would otherwise replace without a word."""
     config = create_vllm_config()
     config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=3
