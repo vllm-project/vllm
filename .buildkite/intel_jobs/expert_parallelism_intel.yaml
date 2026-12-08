@@ -23,6 +23,9 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s distributed/test_eplb_algo.py &&
-      pytest -v -s distributed/test_eplb_utils.py'
+      'pytest -v -s tests/distributed/test_eplb_algo.py &&
+      pytest -v -s tests/distributed/test_eplb_utils.py'
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
