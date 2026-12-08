@@ -139,6 +139,15 @@ def _lfm3_vl_dummy_hf_overrides(hf_config):
     return hf_config
 
 
+def _cosmos3_edge_dummy_hf_overrides(hf_config):
+    """Shrink Cosmos3EdgeForConditionalGeneration while keeping vision layers."""
+    if hasattr(hf_config, "text_config"):
+        hf_config.text_config.num_hidden_layers = 2
+    if hasattr(hf_config, "vision_config"):
+        hf_config.vision_config.num_hidden_layers = 2
+    return hf_config
+
+
 def _phi4siglip_dummy_hf_overrides(hf_config):
     """Shrink Phi4ForCausalLMV while keeping at least one vision encoder layer."""
     # Phi4ForCausalLMV slices vision layers with layer_idx=-2 (leaving
@@ -618,6 +627,28 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
             "hf_overrides": _lfm3_vl_dummy_hf_overrides,
             "enable_chunked_prefill": True,
             "gpu_memory_utilization": 0.80,
+        },
+        marks=[pytest.mark.core_model],
+    ),
+    "cosmos3_edge": VitCudagraphTestConfig(
+        model="nvidia/Cosmos3-Edge",
+        image_prompt=qwen_vl_chat_template(
+            "<|vision_start|><|image_pad|><|vision_end|>What is in this image?"
+        ),
+        video_prompt=qwen_vl_chat_template(
+            "<|vision_start|><|video_pad|><|vision_end|>"
+            "Describe this video in one sentence."
+        ),
+        max_model_len=4096,
+        num_video_frames=4,
+        needs_video_metadata=True,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [256, 1024],
+            "encoder_cudagraph_max_frames_per_batch": 8,
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": _cosmos3_edge_dummy_hf_overrides,
         },
         marks=[pytest.mark.core_model],
     ),
@@ -1569,3 +1600,162 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.multi_modal_projector.linear_1.to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
+def test_cosmos3_edge_encoder_cudagraph(dist_init, mm_device_do_normalize: bool):
+    """Verify Cosmos3-Edge encoder CUDA graph replay, parity, and fallbacks."""
+    import torch
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.models.cosmos3_edge import (
+        Cosmos3EdgeForConditionalGeneration,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+
+    def build(attn_backend: str):
+        vllm_cfg = VllmConfig(
+            model_config=ModelConfig(
+                "nvidia/Cosmos3-Edge",
+                dtype="bfloat16",
+                max_model_len=2048,
+                hf_overrides=_cosmos3_edge_dummy_hf_overrides,
+                mm_encoder_attn_backend=attn_backend,
+                mm_device_do_normalize=mm_device_do_normalize,
+            ),
+            compilation_config=CompilationConfig(
+                cudagraph_mm_encoder=True,
+                encoder_cudagraph_token_budgets=[64, 160],
+                encoder_cudagraph_max_vision_items_per_batch=3,
+                encoder_cudagraph_max_frames_per_batch=6,
+            ),
+        )
+        with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
+            model = (
+                Cosmos3EdgeForConditionalGeneration(vllm_config=vllm_cfg)
+                .to(device)
+                .eval()
+            )
+        torch.manual_seed(0)
+        for name, param in model.named_parameters():
+            if "norm" in name and param.ndim == 1:
+                param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+            else:
+                param.data.normal_(std=0.02)
+        return model, vllm_cfg
+
+    sdpa_model, _ = build("TORCH_SDPA")
+    assert sdpa_model.get_encoder_cudagraph_config().modalities == []
+
+    default_backend = current_platform.get_vit_attn_backend(head_size=72, dtype=dtype)
+    if default_backend == AttentionBackendEnum.TORCH_SDPA:
+        pytest.skip("No CUDA-graph-safe ViT attention backend on this platform.")
+
+    model, vllm_cfg = build(default_backend.name)
+    assert model.get_encoder_cudagraph_config().modalities == ["image", "video"]
+
+    patch_dim = model.visual.encoder.embeddings.patch_embedding.input_size
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+    )
+    gen = torch.Generator(device=device).manual_seed(42)
+
+    # With the flag on, the processor sends raw uint8 pixels and the graph
+    # must normalize them on device.
+    input_dtype = model.visual.input_norm.input_dtype
+    assert input_dtype == (torch.uint8 if mm_device_do_normalize else None)
+
+    def make_pixels(num_patches: int) -> torch.Tensor:
+        if input_dtype is None:
+            return torch.randn(
+                (num_patches, patch_dim), generator=gen, device=device, dtype=dtype
+            )
+        return torch.randint(
+            0,
+            256,
+            (num_patches, patch_dim),
+            generator=gen,
+            device=device,
+            dtype=input_dtype,
+        )
+
+    with torch.inference_mode():
+        with graph_capture(device=device):
+            mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+        # Multi-image batch with distinct resolutions to test reorder & scatter.
+        grid_img = torch.tensor([[1, 6, 8], [1, 8, 10]], dtype=torch.int64)
+        pv_img = make_pixels(48 + 80)
+        eager_img = model.embed_multimodal(pixel_values=pv_img, image_grid_thw=grid_img)
+        before = mgr.get_cumulative_stats()
+        cg_img = mgr.execute({"pixel_values": pv_img, "image_grid_thw": grid_img})
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_img, eager_img):
+            assert actual.shape == ref.shape and torch.isfinite(actual).all()
+            cos = torch.nn.functional.cosine_similarity(
+                actual.float().flatten(), ref.float().flatten(), dim=0
+            ).item()
+            assert cos > 0.999
+
+        # Multi-frame video batch (5 total frames <= max_frames_per_batch=6).
+        grid_vid = torch.tensor([[2, 4, 6], [3, 6, 6]], dtype=torch.int64)
+        pv_vid = make_pixels(48 + 108)
+        eager_vid = model.embed_multimodal(
+            pixel_values_videos=pv_vid, video_grid_thw=grid_vid
+        )
+        before = mgr.get_cumulative_stats()
+        cg_vid = mgr.execute(
+            {"pixel_values_videos": pv_vid, "video_grid_thw": grid_vid}
+        )
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_vid, eager_vid):
+            assert actual.shape == ref.shape and torch.isfinite(actual).all()
+            cos = torch.nn.functional.cosine_similarity(
+                actual.float().flatten(), ref.float().flatten(), dim=0
+            ).item()
+            assert cos > 0.999
+
+        # Frame-count overflow falls back to eager.
+        grid_over = torch.tensor([[7, 4, 4]], dtype=torch.int64)
+        pv_over = make_pixels(7 * 16)
+        eager_over = model.embed_multimodal(
+            pixel_values_videos=pv_over, video_grid_thw=grid_over
+        )
+        before = mgr.get_cumulative_stats()
+        cg_over = mgr.execute(
+            {"pixel_values_videos": pv_over, "video_grid_thw": grid_over}
+        )
+        after = mgr.get_cumulative_stats()
+        assert after["graph_misses"] - before["graph_misses"] == 1
+        for actual, ref in zip(cg_over, eager_over):
+            torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-5)
+
+        # Token-budget overflow falls back to eager.
+        grid_big = torch.tensor([[1, 26, 26]], dtype=torch.int64)
+        pv_big = make_pixels(26 * 26)
+        eager_big = model.embed_multimodal(pixel_values=pv_big, image_grid_thw=grid_big)
+        before = mgr.get_cumulative_stats()
+        cg_big = mgr.execute({"pixel_values": pv_big, "image_grid_thw": grid_big})
+        after = mgr.get_cumulative_stats()
+        assert after["graph_misses"] - before["graph_misses"] == 1
+        for actual, ref in zip(cg_big, eager_big):
+            torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-5)
