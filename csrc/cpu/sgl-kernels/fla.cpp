@@ -2483,7 +2483,7 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
           initial_state_source.stride(-3) == head_dim * v_head_dim,
       "fused_sigmoid_gating_delta_rule_update_cpu: expect initial_state_source "
       "to be contiguous per pool slot.");
-  CHECK(initial_state_source.size(0) >= batch_size);
+  CHECK(batch_size == 0 || initial_state_source.size(0) > 0);
   CHECK_EQ(v_num_heads % num_heads, 0);
   TORCH_CHECK(
       A_log.sizes() == at::IntArrayRef({v_num_heads}),
@@ -2649,9 +2649,8 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_spec_cpu(
           initial_state_source.stride(-3) == head_dim * v_head_dim,
       "fused_sigmoid_gating_delta_rule_update_spec_cpu: expect "
       "initial_state_source to be contiguous per pool slot.");
-  TORCH_CHECK(initial_state_source.size(0) >= batch_size,
-      "initial_state_source capacity too small: size(0)=",
-      initial_state_source.size(0), ", batch_size=", batch_size);
+  TORCH_CHECK(batch_size == 0 || initial_state_source.size(0) > 0,
+      "initial_state_source must be non-empty when batch_size > 0");
 
   int64_t q_strideT = q.stride(0);
   int64_t q_strideH = q.stride(1);

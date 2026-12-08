@@ -434,6 +434,63 @@ def test_fused_sigmoid_gating_delta_rule_update_spec_cpu(
     )
 
 
+@torch.inference_mode()
+def test_gdn_update_allows_wrapped_dummy_slots_smaller_than_batch() -> None:
+    """Dummy profiling runs wrap state indices modulo pool size, so batch_size
+    may exceed initial_state_source.size(0) while every index stays in-bounds."""
+    batch_size = 8
+    num_slots = 3
+    num_heads = (2, 4)
+    head_dims = (64, 64)
+    _, num_v_heads = num_heads
+    head_dim, v_head_dim = head_dims
+    q, k, v, a, b, A_log, dt_bias = gdn_inputs(
+        num_tokens=batch_size,
+        num_heads=num_heads,
+        head_dims=head_dims,
+    )
+    state = torch.zeros(
+        num_slots, num_v_heads, head_dim, v_head_dim, dtype=torch.float32
+    )
+    cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32)
+    indices = torch.arange(batch_size, dtype=torch.int32) % num_slots
+
+    out = ops.fused_sigmoid_gating_delta_rule_update_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert out.shape == (batch_size, 1, num_v_heads, v_head_dim)
+    assert torch.isfinite(out).all()
+
+    spec_indices = indices.unsqueeze(1).expand(batch_size, 2).contiguous()
+    num_accepted = torch.ones(batch_size, dtype=torch.int32)
+    out_spec = ops.fused_sigmoid_gating_delta_rule_update_spec_cpu(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q.squeeze(0),
+        k=k.squeeze(0),
+        v=v.squeeze(0),
+        a=a,
+        b=b,
+        initial_state_source=state,
+        spec_state_indices=spec_indices,
+        num_accepted_tokens=num_accepted,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+    )
+    assert out_spec.shape == (batch_size, num_v_heads, v_head_dim)
+    assert torch.isfinite(out_spec).all()
+
+
 # prefill path
 @pytest.mark.parametrize("seq_lens", PREFILL_SEQ_LENS)
 @pytest.mark.parametrize("num_heads,head_dims,state_dtype", PREFILL_DTYPE_CASES)

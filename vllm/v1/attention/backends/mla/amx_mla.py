@@ -139,6 +139,10 @@ class AMXMLABackend(MLACommonBackend):
             return True
         return block_size % 32 == 0
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return False
+
     @staticmethod
     def get_name() -> str:
         return "AMX_MLA"

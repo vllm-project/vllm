@@ -277,6 +277,8 @@ class CPUWorker(Worker):
                 self.execute_model,
                 self.sample_tokens,
             )
+        if getattr(self.model_runner, "adaptive_verification", None) is not None:
+            self.model_runner.profile_adaptive_verification()
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(
