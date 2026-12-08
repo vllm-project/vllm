@@ -13,7 +13,11 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
+from vllm.model_executor.models.llama import (
+    LlamaDecoderLayer,
+    LlamaForCausalLM,
+    LlamaModel,
+)
 from vllm.model_executor.models.mistral import MistralAttention
 from vllm.model_executor.models.nemotron_packed_layout import (
     MAX_KEY_ROWS,
@@ -247,7 +251,7 @@ class NemotronDecisionDecoderLayer(LlamaDecoderLayer):
 class NemotronForDecision(LlamaForCausalLM):
     """Score the final prompt position with the checkpoint's vocabulary head."""
 
-    hf_to_vllm_mapper = LlamaForCausalLM.hf_to_vllm_mapper | WeightsMapper(
+    hf_to_vllm_mapper = LlamaModel.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={"encoder.": "model.", "diffusion_head.": "lm_head."}
     )
 
