@@ -1675,6 +1675,9 @@ def test_act_and_mul_derived_from_module(default_vllm_config):
     assert isinstance(gelu_tanh, GeluAndMul) and gelu_tanh.approximate == "tanh"
     gelu = GLUFuser._get_act_and_mul(nn.GELU())
     assert isinstance(gelu, GeluAndMul) and gelu.approximate == "none"
+    # Remote code's copy of a Transformers activation class
+    vendored = type("SiLUActivation", (nn.Module,), {"forward": nn.SiLU.forward})
+    assert isinstance(GLUFuser._get_act_and_mul(vendored()), SiluAndMul)
     # Not activations at all -> no fusion
     assert GLUFuser._get_act_and_mul_name(nn.Dropout()) is None
     assert GLUFuser._get_act_and_mul_name(nn.LayerNorm(8)) is None

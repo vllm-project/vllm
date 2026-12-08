@@ -82,6 +82,7 @@ class MoEActivation(Enum):
 # Module-level lookup tables used by MoEActivation functions.
 _STR_ALIASES: dict[str, str] = {
     "gelu_pytorch_tanh": "gelu_tanh",
+    "swish": "silu",
 }
 
 _CUSTOM_OP_NAMES: dict[MoEActivation, str] = {

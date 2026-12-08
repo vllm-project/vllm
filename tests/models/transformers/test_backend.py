@@ -15,6 +15,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -1030,6 +1031,150 @@ def test_attention_scale_rejects_unresolvable_expression():
 
     with pytest.raises(ValueError, match="Cannot resolve attention scaling expression"):
         fuser.scale(Attention())
+
+
+MOE_ACTIVATIONS = [
+    ("qwen3_moe", {}, {"activation": "silu"}),
+    pytest.param(
+        "qwen3_moe", {"hidden_act": "swish"}, {"activation": "silu"}, id="swish"
+    ),
+    (
+        "gemma4_text",
+        {
+            "enable_moe_block": True,
+            "num_experts": 4,
+            "top_k_experts": 2,
+            "moe_intermediate_size": 32,
+        },
+        {"activation": "gelu_tanh"},
+    ),
+    # Non-gated, so the stacked `up_proj` is the whole of `w13`
+    (
+        "nemotron_h",
+        {"layers_block_type": ["full_attention", "moe"]},
+        {"activation": "relu2_no_mul", "ckpt_names": ("up_proj", "down_proj", None)},
+    ),
+    # Interleaves gate and up
+    ("gpt_oss", {}, {"activation": "swigluoai"}),
+    # A softcapped SwiGLU `act_fn`
+    (
+        "inkling2_text",
+        {},
+        {
+            "activation": "situ",
+            "activation_situ_beta": 4.0,
+            "activation_situ_linear_beta": 25.0,
+        },
+    ),
+    # The rest override `_apply_gate`, read as Transformers' `FP8Experts` reads it
+    ("deepseek_v4", {}, {"activation": "silu", "swiglu_limit": 10.0}),
+    # No `act_fn`: the gate applies SiLU itself
+    ("hy_v4", {"pad_token_id": 0}, {"activation": "silu", "swiglu_limit": 10.0}),
+    (
+        "minimax_m3_vl_text",
+        {},
+        {
+            "activation": "swigluoai_uninterleave",
+            "swiglu_limit": 7.0,
+            "swiglu_alpha": 1.702,
+            "swiglu_beta": 1.0,
+        },
+    ),
+    # Its SwiGLU-OAI `alpha` is on the experts (and only there before 5.19)
+    (
+        "openai_privacy_filter",
+        {"pad_token_id": 0},
+        {
+            "activation": "swigluoai_uninterleave",
+            "swiglu_limit": 7.0,
+            "swiglu_alpha": 1.702,
+            "swiglu_beta": 1.0,
+        },
+    ),
+    # Clips after the activation, by a per-layer limit
+    pytest.param(
+        "bailing_hybrid",
+        {
+            "pad_token_id": 0,
+            "first_k_dense_replace": 0,
+            "swiglu_limits": [7.0, 0, 0, 0],
+        },
+        {"activation": "swiglustep", "swiglu_limit": 7.0},
+        marks=pytest.mark.skipif(
+            Version(transformers.__version__) < Version("5.25.0.dev0"),
+            reason="Transformers < 5.25 doesn't clip Bailing hybrid's experts",
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("model_type", "overrides", "expected"),
+    MOE_ACTIVATIONS,
+    ids=[getattr(case, "values", case)[0] for case in MOE_ACTIVATIONS],
+)
+def test_moe_activation_is_the_experts_own(model_type, overrides, expected):
+    """The `FusedMoE` activation kwargs are those of each experts family's gate."""
+    from vllm.model_executor.models.transformers.moe import moe_activation_kwargs
+
+    model = build_model(model_type, **overrides)
+    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
+    kwargs = moe_activation_kwargs(experts, model.config.get_text_config())
+    assert kwargs == expected
+
+
+def test_moe_activation_fails_without_a_fused_moe_equivalent():
+    """An activation `FusedMoE` doesn't have fails instead of running SiLU."""
+    from vllm.model_executor.models.transformers.moe import moe_activation_kwargs
+
+    model = build_model("qwen3_moe", hidden_act="relu")
+    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
+    with pytest.raises(ValueError, match="which `FusedMoE` doesn't have"):
+        moe_activation_kwargs(experts, model.config.get_text_config())
+
+
+def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
+    """The stacked `up_proj` of non-gated experts loads as the whole of `w13`."""
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.models.transformers.moe import TransformersRoutedExperts
+    from vllm.platforms import current_platform
+
+    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+        pytest.skip("Non-gated FusedMoE needs CUDA, ROCm or XPU")
+
+    experts = FusedMoEFactory(
+        num_experts=4,
+        top_k=2,
+        hidden_size=16,
+        intermediate_size=32,
+        prefix="experts",
+        routed_experts_cls=TransformersRoutedExperts,
+        activation="relu2_no_mul",
+        ckpt_names=("up_proj", "down_proj", None),
+    )
+    mapping = experts.routed_experts.get_expert_mapping(include_fused=True)
+    fused = [(param, weight, shard) for param, weight, _, shard in mapping[:4]]
+    assert fused == [
+        ("experts.w13_weight", "experts.up_proj", "w1"),
+        ("experts.w2_weight", "experts.down_proj", "w2"),
+        ("experts.w13_weight", "experts.w1", "w1"),
+        ("experts.w2_weight", "experts.w2", "w2"),
+    ]
+
+
+def test_moe_activation_of_naive_experts():
+    """`nn.ModuleList` experts run the activation of their GLU."""
+    from vllm.model_executor.models.transformers.moe import moe_activation_kwargs
+
+    from .fusers.test_linear import GLUMLP, SoftcappedGLUMLP
+
+    expert = GLUMLP()
+    expert.act_fn = nn.GELU(approximate="tanh")
+    kwargs = moe_activation_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
+    assert kwargs == {"activation": "gelu_tanh"}
+    expert = SoftcappedGLUMLP()
+    kwargs = moe_activation_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
+    assert kwargs["activation"] == "situ"
 
 
 class _ImageOnlyMRoPEModel:

@@ -48,7 +48,45 @@ for _act_name, _act_cls in ACT2CLS.items():
         _act_cls = _act_cls[0]
     CLS2ACT.setdefault(_act_cls, []).append(_act_name)
 
+# Remote code may vendor a copy of a Transformers activation class
+NAME2ACT = {cls.__name__: names for cls, names in CLS2ACT.items()}
+
 ACT_AND_MUL_NAMES = frozenset(_ACTIVATION_AND_MUL_REGISTRY.keys())
+
+
+def get_act_names(act: nn.Module) -> list[str]:
+    """Transformers names of the activation `act` (a module, or a function such
+    as `F.silu`)."""
+    # nn.GELU is not in ACT2CLS, but could be in model code
+    if type(act) is nn.GELU:
+        return ["gelu_pytorch_tanh" if act.approximate == "tanh" else "gelu"]
+    names = CLS2ACT.get(type(act)) or NAME2ACT.get(type(act).__name__)
+    return names or [getattr(act, "__name__", type(act).__name__)]
+
+
+def get_situ_betas(act: nn.Module) -> tuple[float, float | None] | None:
+    """`SituAndMul`'s `beta` and `linear_beta` if the two-input `act(gate, up)`
+    computes SiTU with the softcaps of its `gate_softcap` and `up_softcap`."""
+    beta, linear_beta = (
+        getattr(getattr(act, name, None), "softcap", None)
+        for name in ("gate_softcap", "up_softcap")
+    )
+    if beta is None or not all(
+        isinstance(cap, (int, float)) and cap > 0
+        for cap in (beta, linear_beta)
+        if cap is not None
+    ):
+        return None
+    # On the CPU in float64, like `probe_output_head`
+    probe = torch.linspace(-50, 50, 32, dtype=torch.float64, device="cpu")
+    gate, up = torch.cartesian_prod(probe, probe).unbind(-1)
+    situ = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+    situ *= up if linear_beta is None else linear_beta * torch.tanh(up / linear_beta)
+    try:
+        is_situ = torch.allclose(act(gate, up).double(), situ)
+    except Exception:
+        return None
+    return (beta, linear_beta) if is_situ else None
 
 
 class ActAndMulQuant(nn.Module):
@@ -113,7 +151,7 @@ class GLUFuser(MergedColumnParallelFuser):
                 glu.op == "call_module"
                 and is_linear(a, module)
                 and is_linear(b, module)
-                and cls._get_situ_betas(module.get_submodule(glu.target)) is not None
+                and get_situ_betas(module.get_submodule(glu.target)) is not None
             ):
                 act, gate, up = glu, a, b
             else:
@@ -129,45 +167,12 @@ class GLUFuser(MergedColumnParallelFuser):
     @staticmethod
     def _get_act_and_mul_name(act: nn.Module) -> str | None:
         """Get the name of `act` if it has an `...AndMul` equivalent."""
-        for name in CLS2ACT.get(type(act), []):
-            if name in ACT_AND_MUL_NAMES:
-                return name
-        # nn.GELU is not in ACT2CLS, but could be in model code
-        if type(act) is nn.GELU:
-            return "gelu_pytorch_tanh" if act.approximate == "tanh" else "gelu"
-        return None
-
-    @staticmethod
-    def _get_situ_betas(act: nn.Module) -> tuple[float, float | None] | None:
-        """`SituAndMul`'s `beta` and `linear_beta` if the two-input `act(gate, up)`
-        computes SiTU with the softcaps of its `gate_softcap` and `up_softcap`."""
-        beta, linear_beta = (
-            getattr(getattr(act, name, None), "softcap", None)
-            for name in ("gate_softcap", "up_softcap")
-        )
-        if beta is None or not all(
-            isinstance(cap, (int, float)) and cap > 0
-            for cap in (beta, linear_beta)
-            if cap is not None
-        ):
-            return None
-        # On the CPU in float64, like `probe_output_head`
-        probe = torch.linspace(-50, 50, 32, dtype=torch.float64, device="cpu")
-        gate, up = torch.cartesian_prod(probe, probe).unbind(-1)
-        situ = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
-        situ *= (
-            up if linear_beta is None else linear_beta * torch.tanh(up / linear_beta)
-        )
-        try:
-            is_situ = torch.allclose(act(gate, up).double(), situ)
-        except Exception:
-            return None
-        return (beta, linear_beta) if is_situ else None
+        return next((n for n in get_act_names(act) if n in ACT_AND_MUL_NAMES), None)
 
     @classmethod
     def _get_act_and_mul(cls, act: nn.Module) -> nn.Module:
         """Get the `...AndMul` equivalent of a Transformers activation module."""
-        if (betas := cls._get_situ_betas(act)) is not None:
+        if (betas := get_situ_betas(act)) is not None:
             beta, linear_beta = betas
             situ_and_mul = hw_agnostic.resolve("activation", "SituAndMul")
             return situ_and_mul(beta=beta, linear_beta=linear_beta)
@@ -239,7 +244,7 @@ class GLUFuser(MergedColumnParallelFuser):
             logger.debug("%s and %s differ in size; skipping fusion", gate, up)
             return False
         act = module.get_submodule(self.act_name)
-        get = self._get_situ_betas if self.two_input else self._get_act_and_mul_name
+        get = get_situ_betas if self.two_input else self._get_act_and_mul_name
         if get(act) is None:
             logger.debug("%s has no AndMul equivalent; skipping fusion", act)
             return False
