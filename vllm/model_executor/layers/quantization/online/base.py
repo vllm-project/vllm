@@ -239,6 +239,15 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.quantized_layers: dict[str, tuple[str, str, str | None]] = {}
         self.online_quantization_time = 0.0
 
+    def is_ignored_layer(self, prefix: str) -> bool:
+        """Whether `quantization_config.ignore` leaves `prefix` unquantized."""
+        return should_ignore_layer(
+            prefix,
+            ignore=self.ignored_layers,
+            fused_mapping=self.packed_modules_mapping,
+            use_fnmatch=True,
+        )
+
     @property
     def quantized_layer_summaries(self) -> list[str]:
         counts: dict[tuple[str, str, str | None, str], int] = {}
@@ -378,12 +387,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
             else:
                 return None
 
-            if should_ignore_layer(
-                prefix,
-                ignore=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-                use_fnmatch=True,
-            ):
+            if self.is_ignored_layer(prefix):
                 return None
             quant_key_str = str(quant_spec)
             target_pattern = None
@@ -445,12 +449,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
 
         """
         assert self.args.targets is not None
-        ignored = should_ignore_layer(
-            prefix,
-            ignore=self.ignored_layers,
-            fused_mapping=self.packed_modules_mapping,
-            use_fnmatch=True,
-        )
+        ignored = self.is_ignored_layer(prefix)
         matches = _find_matching_targets(
             prefix, self.args.targets, fused_mapping=self.packed_modules_mapping
         )

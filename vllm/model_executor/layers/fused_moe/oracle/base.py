@@ -53,7 +53,10 @@ def resolve_moe_activation_key(
     unlike a key the checkpoint's weights depend on.
 
     A requested key must be dynamic: static activation scales are calibrated
-    per checkpoint, so they cannot be requested, only declared by one.
+    per checkpoint, so they cannot be requested, only declared by one. A key a
+    checkpoint declares as static cannot be overridden either, for the same
+    reason: the scales it calibrated would no longer describe the activations
+    the layer then runs.
 
     This is the single place MoE selections read the override from, online
     quantized and pre-quantized alike, so they all apply the same rules.
@@ -61,12 +64,22 @@ def resolve_moe_activation_key(
     user_key, user_set = moe_activation_override()
     if not user_set:
         return checkpoint_key
+
+    # Only a checkpoint can have static activation scales.
     if user_key is not None and user_key.scale.static:
         raise NotImplementedError(
             f"quantization_config.moe.activation={user_key} is not supported: "
             "static activation scales are not supported, as they are calibrated "
             "per checkpoint. Use a dynamic activation key, or 'activation: null'."
         )
+
+    if checkpoint_key is not None and checkpoint_key.scale.static:
+        raise NotImplementedError(
+            "Activation override from a checkpoint using static activation "
+            f"quantization is not yet supported, got {checkpoint_key=}. Please "
+            "open an issue."
+        )
+
     if not is_default and checkpoint_key is not None and checkpoint_key != user_key:
         logger.warning_once(
             "Overriding the checkpoint MoE activation=%s with "
@@ -316,17 +329,24 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             f"deployment configuration{since}."
         )
 
-    def backend_activation_key(self, backend: BackendT) -> "QuantKey | None":
+    def backend_activation_key(
+        self,
+        backend: BackendT,
+        kernel_classes: list[type[mk.FusedMoEExperts]] | None = None,
+    ) -> "QuantKey | None":
         """The activation quantization `backend` runs, None for fp16/bf16.
 
-        The kernels answer this themselves, so the oracle asks the first class it
-        would use for the requested key. An oracle whose backends differ only in
-        the activation they run, while sharing a kernel class, overrides this with
-        the per-backend variant (e.g. MXFP4's BF16 and MXFP8 backends).
+        The kernels answer this themselves, so the oracle asks the classes it is
+        about to probe, which `try_backend` passes down: a backend may be a
+        registration the oracle cannot map back to classes. An oracle whose
+        backends differ only in the activation they run, while sharing a kernel
+        class, overrides this with the per-backend variant (e.g. MXFP4's BF16 and
+        MXFP8 backends).
         """
         if backend is self.placeholder_backend:
             return self.activation_key
-        kernel_classes = self.backend_to_kernel_cls(backend)
+        if kernel_classes is None:
+            kernel_classes = self.backend_to_kernel_cls(backend)
         if not kernel_classes:
             return self.activation_key
         executed = {
@@ -346,22 +366,20 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
     def filter_by_activation(
         self, backends: list[BackendT], activation_key: "QuantKey | None"
     ) -> list[BackendT]:
-        """Order `backends` for a deployment requesting `activation_key`.
-
-        Backends running the requested activation come first, followed by the
-        fp16/bf16 ones, which `check_activation_fallback` warns about or forbids
-        under `VLLM_STRICT_QUANT_SCHEME`. A backend running another quantization is
-        not a fallback and is left out. Without a request, the fp16/bf16 variants
-        are preferred when the list has any; otherwise it is kept as-is, so an
-        explicit non-BF16 pick still lands.
+        """Filters `backends` to keep only backends that run unquantized activation or
+        `activation_key` activation. This does not reorder.
         """
-        bf16 = [b for b in backends if self.backend_activation_key(b) is None]
-        if activation_key is None:
-            return bf16 if bf16 else backends
-        matching = [
-            b for b in backends if self.backend_activation_key(b) == activation_key
-        ]
-        return matching + [b for b in bf16 if b not in matching]
+        kept: list[BackendT] = []
+        for backend in backends:
+            executed_activation_key = self.backend_activation_key(backend)
+            # The backend runs the activation the layer asks for.
+            if (
+                activation_key == executed_activation_key
+                or activation_key is not None
+                and executed_activation_key is None
+            ):
+                kept.append(backend)
+        return kept
 
     def check_activation_fallback(
         self,
@@ -371,24 +389,31 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
     ) -> str | None:
         """Why running `requested_activation_key` on `backend` is not acceptable.
 
-        An activation the user requested is never traded for another one: that is
-        an error. A fallback for a key a checkpoint or the model declares is
-        allowed, but `VLLM_STRICT_QUANT_SCHEME` forbids it, and it warns once
-        otherwise. `executed_activation_key` is what the probed kernel reports it
-        runs, which is what `try_backend` passes.
+        A requested activation is never traded for another quantization, and the
+        drop to unquantized activations is a fallback: `VLLM_STRICT_QUANT_SCHEME`
+        forbids it, it warns once otherwise, and it is an error when the user asked
+        for a quantization. A backend that *adds* quantization to a layer asking
+        for none is still allowed, strict mode included. `executed_activation_key`
+        is what the probed kernel reports it runs, which is what `try_backend`
+        passes.
         """
         if executed_activation_key == requested_activation_key:
             return None
         label = f"{self.name} MoE backend '{backend.value}'"
+        runs = (
+            "unquantized"
+            if executed_activation_key is None
+            else str(executed_activation_key)
+        )
         if moe_activation_override()[1]:
-            runs = (
-                "unquantized"
-                if executed_activation_key is None
-                else str(executed_activation_key)
-            )
             return (
                 f"{label} cannot honour the requested "
                 f"activation={requested_activation_key}: it runs {runs} activations"
+            )
+        if requested_activation_key is not None and executed_activation_key is not None:
+            return (
+                f"{label} runs activation={executed_activation_key} instead of the "
+                f"declared activation={requested_activation_key}"
             )
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
             check_activation_quant_fallback,
@@ -420,7 +445,7 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         rejected: list[Rejection] = []
         if kernel_classes is None:
             kernel_classes = self.backend_to_kernel_cls(backend)
-        executed_activation_key = self.backend_activation_key(backend)
+        executed_activation_key = self.backend_activation_key(backend, kernel_classes)
         for kernel_cls in kernel_classes:
             supported, reason = kernel_cls.is_supported_config(
                 kernel_cls,

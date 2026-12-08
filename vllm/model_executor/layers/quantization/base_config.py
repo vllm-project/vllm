@@ -312,7 +312,7 @@ def resolve_quant_method(
     quant_config: QuantizationConfig, layer: torch.nn.Module, prefix: str
 ) -> QuantizeMethodBase | None:
     """Return the checkpoint method with configured online quantization."""
-    from vllm.config.quantization import layer_target_spec_scope
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
         UnquantizedFusedMoEMethod,
@@ -345,8 +345,10 @@ def resolve_quant_method(
 
     online_target = None
     target_spec = None
+    ignored = False
     if online_config is not None and is_online_supported_layer:
         online_config.packed_modules_mapping = quant_config.packed_modules_mapping
+        ignored = online_config.is_ignored_layer(prefix)
         online_target = online_config.resolve_quant_method_cls(type(layer), prefix)
         if online_config.args.targets is not None:
             target = online_config._resolve_targets_quant_method_metadata(
@@ -357,6 +359,16 @@ def resolve_quant_method(
     if online_target is not None:
         current_platform.verify_quantization("online")
 
+    # An ignored layer stays unquantized, so it must not inherit
+    # `quantization_config.moe.activation`: the checkpoint method it falls back
+    # to, unquantized MoE above all, rejects an activation request. `QuantSpec`
+    # with an explicit `activation=None` is how a layer asks for no activation
+    # quantization, which the unquantized oracle reads as such.
+    scope_spec = (
+        QuantSpec(activation=None)
+        if ignored
+        else (target_spec if online_target is None else None)
+    )
     # With an online target, the checkpoint method is never used for compute: it
     # is either a dequantization source or discarded in favour of the online
     # method (all paths below return the online method or raise). It therefore
@@ -367,7 +379,7 @@ def resolve_quant_method(
             if online_target is not None
             else nullcontext()
         ),
-        layer_target_spec_scope(target_spec if online_target is None else None),
+        layer_target_spec_scope(scope_spec),
     ):
         # A `targets` spec without a weight key overrides the activation of the
         # checkpoint method.

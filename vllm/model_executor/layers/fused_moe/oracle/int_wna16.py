@@ -386,7 +386,11 @@ class WNA16MoEKernelOracle(MoEKernelOracle[WNA16MoEBackend]):
     ) -> list[type[mk.FusedMoEExperts]]:
         return backend_to_kernel_cls(backend)
 
-    def backend_activation_key(self, backend: WNA16MoEBackend) -> QuantKey | None:
+    def backend_activation_key(
+        self,
+        backend: WNA16MoEBackend,
+        kernel_classes: list[type[mk.FusedMoEExperts]] | None = None,
+    ) -> QuantKey | None:
         return _backend_activation_key(backend)
 
 

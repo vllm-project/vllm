@@ -413,6 +413,8 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
 
     Vendor families return all activation variants; the caller picks one
     via `activation_key` and `is_supported_config`.
+
+    NOTE: `filter_by_activation` does not filter out backends with bf16 activation.
     """
     mapping: dict[str, list[Mxfp4MoeBackend]] = {
         "b12x": list(B12X_BACKENDS),
@@ -642,12 +644,32 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
     ) -> list[type[mk.FusedMoEExperts]]:
         return backend_to_kernel_cls(backend)
 
-    def backend_activation_key(self, backend: Mxfp4MoeBackend) -> QuantKey | None:
+    def backend_activation_key(
+        self,
+        backend: Mxfp4MoeBackend,
+        kernel_classes: list[type[mk.FusedMoEExperts]] | None = None,
+    ) -> QuantKey | None:
         # EMULATION and Humming quantize activations themselves, the latter to the
         # user's override; other backends run the key their variant names.
         if backend in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.HUMMING):
             return self.activation_key
         return _backend_activation_key(backend)
+
+    def filter_by_activation(
+        self,
+        backends: list[Mxfp4MoeBackend],
+        activation_key: QuantKey | None,
+    ) -> list[Mxfp4MoeBackend]:
+        """The MXFP4 tables list a vendor family's BF16 variant before its
+        activation-quantized ones, so the variant running the requested activation
+        is promoted here; everything else keeps the table order."""
+        # TODO: _get_priority_backends_for_gpt_oss and _get_priority_backends
+        # are a bit of a mess, and should not order A-BF16 backends first.
+        kept = super().filter_by_activation(backends, activation_key)
+        if activation_key is None:
+            return kept
+        matching = [b for b in kept if self.backend_activation_key(b) == activation_key]
+        return matching + [b for b in kept if b not in matching]
 
 
 def _requested_kernel_cls(

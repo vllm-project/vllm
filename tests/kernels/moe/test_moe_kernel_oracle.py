@@ -528,16 +528,29 @@ def _oot_experts(weight_key) -> type[TritonExperts]:
 
 @pytest.fixture
 def oot_backends(monkeypatch):
-    """Register `int4`, `foo` and `bar` backends, without in-tree FP8 kernels."""
+    """Register `int4`, `foo` and `bar` backends, without in-tree FP8 kernels.
+
+    In-tree backends report no kernel classes, so selection falls through to the
+    registrations. `OOT` keeps the real lookup: an OOT backend's activation key has
+    to come from the class it will actually run, so anything that re-derives the
+    oracle's classes for it fails here instead of only on an OOT platform.
+    """
     backends = {
         "oot_int4": _oot_experts(kInt4Static),
         "foo": _oot_experts(kFp8Static128BlockSym),
         "bar": _oot_experts(kFp8Static128BlockSym),
     }
+    in_tree_backend_to_kernel_cls = fp8_oracle.backend_to_kernel_cls
+
+    def backend_to_kernel_cls(backend):
+        if backend is Fp8MoeBackend.OOT:
+            return in_tree_backend_to_kernel_cls(backend)
+        return []
+
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(current_platform, "get_moe_backends", lambda: backends)
-    monkeypatch.setattr(fp8_oracle, "backend_to_kernel_cls", lambda backend: [])
+    monkeypatch.setattr(fp8_oracle, "backend_to_kernel_cls", backend_to_kernel_cls)
     return backends
 
 
@@ -939,18 +952,19 @@ def test_deepseek_v4_mxfp4_selection_resolves_the_activation_request(monkeypatch
 @pytest.mark.parametrize(
     ("emulation_available", "strict", "expected"),
     [
-        pytest.param(True, False, NvFp4MoeBackend.EMULATION, id="emulation"),
+        pytest.param(True, False, NvFp4MoeBackend.MARLIN, id="marlin-in-order"),
         pytest.param(True, True, NvFp4MoeBackend.EMULATION, id="emulation-strict"),
-        pytest.param(False, False, NvFp4MoeBackend.MARLIN, id="marlin-fallback"),
+        pytest.param(False, False, NvFp4MoeBackend.MARLIN, id="marlin-only"),
         pytest.param(False, True, NotImplementedError, id="marlin-forbidden"),
     ],
 )
 def test_nvfp4_runs_w4a4_or_falls_back_to_marlin(
     monkeypatch, emulation_available, strict, expected
 ):
-    """Emulation runs the checkpoint's W4A4 activations while Marlin would run them
-    as W4A16, so emulation wins wherever it exists; the fallback only remains
-    without it, which VLLM_STRICT_QUANT_SCHEME forbids."""
+    """The NVFP4 oracle keeps its priority order: Marlin comes before emulation, so
+    it runs the checkpoint's W4A4 request as W4A16 with a warning. Emulation, which
+    runs the requested activations, only wins where VLLM_STRICT_QUANT_SCHEME=1
+    forbids that fallback, and is a NotImplementedError without it."""
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     kernels = {NvFp4MoeBackend.MARLIN: MarlinExperts}
     if emulation_available:

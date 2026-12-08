@@ -430,7 +430,12 @@ _layer_target_spec: ContextVar[QuantSpec | None] = ContextVar(
 
 @contextmanager
 def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
-    """Apply a layer's `targets` spec to `user_activation_override`."""
+    """Apply a layer's `targets` spec to `user_activation_override`.
+
+    Also carries "this layer stays unquantized" as `QuantSpec(activation=None)`,
+    which the unquantized methods read as an explicit request for no activation
+    quantization.
+    """
     token = _layer_target_spec.set(spec)
     try:
         yield
