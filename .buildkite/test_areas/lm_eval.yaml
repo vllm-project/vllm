@@ -2,6 +2,20 @@ group: LM Eval
 depends_on: 
   - image-build
 steps:
+- label: ":computer: (CPU) GSM8K Scoring"
+  key: gsm8k-scoring
+  device: cpu-small
+  depends_on:
+  - image-build-cpu
+  working_dir: /vllm-workspace
+  timeout_in_minutes: 5
+  source_file_dependencies:
+  - .buildkite/test_areas/lm_eval.yaml
+  - tests/evals/gsm8k/gsm8k_eval.py
+  - tests/evals/gsm8k/test_gsm8k_scoring.py
+  commands:
+  - python3 -m pytest --noconftest -v -s tests/evals/gsm8k/test_gsm8k_scoring.py
+
 - label: ":nvidia: (H200 MIG 35GB) LM Eval Small Models"
   device: h200_35gb
   key: lm-eval-small-models

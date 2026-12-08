@@ -4,13 +4,13 @@
 """Isolated GSM8K evaluation script for vLLM serve endpoint."""
 
 import argparse
-import ast
 import asyncio
 import json
 import os
 import tempfile
 import time
 from collections.abc import Generator
+from decimal import Decimal
 
 import aiohttp
 import numpy as np
@@ -20,7 +20,12 @@ from tqdm.asyncio import tqdm
 
 from vllm.assets.base import VLLM_S3_BUCKET_URL
 
-INVALID = -9999999
+# Keep malformed numeric runs and attached exponents or fractions together so
+# their trailing digits cannot be scored as a separate answer.
+_NUMBER_CANDIDATE = re.compile(
+    r"(?:(?<!\d)[+-]+)?\.?\d(?:[\d.,_]*\d)?(?:[eE/][+-]?\d(?:[\d.,_/]*\d)?)?"
+)
+_PLAIN_DECIMAL = re.compile(r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
 
 
 def download_and_cache_file(url: str, filename: str | None = None) -> str:
@@ -64,16 +69,12 @@ def read_jsonl(filename: str) -> Generator[dict, None, None]:
                 yield json.loads(line)
 
 
-def get_answer_value(answer_str: str) -> int:
-    """Extract the numerical answer from the response."""
-    answer_str = answer_str.replace(",", "")
-    numbers = re.findall(r"\d+", answer_str)
-    if len(numbers) < 1:
-        return INVALID
-    try:
-        return ast.literal_eval(numbers[-1])
-    except SyntaxError:
-        return INVALID
+def get_answer_value(answer_str: str) -> Decimal | None:
+    """Return the last numeric candidate as a plain decimal, or `None` if invalid."""
+    candidates = _NUMBER_CANDIDATE.findall(answer_str.replace("−", "-"))
+    if not candidates or not _PLAIN_DECIMAL.fullmatch(candidates[-1]):
+        return None
+    return Decimal(candidates[-1].replace(",", ""))
 
 
 def _optional_params(**params: object) -> dict[str, object]:
@@ -176,7 +177,7 @@ def _build_gsm8k_prompts(
     num_questions: int = 1319,
     num_shots: int = 5,
     gen_prefix: str = "",
-) -> tuple[list[str], list[int]]:
+) -> tuple[list[str], list[Decimal]]:
     """Build few-shot GSM8K completion prompts and ground-truth labels."""
     if num_questions == 0:
         return [], []
@@ -197,16 +198,16 @@ def _build_gsm8k_prompts(
             few_shot_examples
             + f"Question: {test_data[i]['question']}\nAnswer:{gen_prefix}"
         )
-        labels.append(get_answer_value(test_data[i]["answer"]))
-
-    assert all(label != INVALID for label in labels), "Some labels are invalid"
+        label = get_answer_value(test_data[i]["answer"])
+        assert label is not None, f"Invalid GSM8K label for question {i + 1}"
+        labels.append(label)
     return prompts, labels
 
 
 def _score_gsm8k(
     states: list[str],
     output_tokens: list[int],
-    labels: list[int],
+    labels: list[Decimal],
     num_shots: int,
     max_tokens: int,
     latency: float,
@@ -214,8 +215,10 @@ def _score_gsm8k(
     """Score GSM8K responses and return a results dict."""
     num_questions = len(labels)
     preds = [get_answer_value(state) for state in states]
-    accuracy = np.mean(np.array(preds) == np.array(labels))
-    invalid_rate = np.mean(np.array(preds) == INVALID)
+    accuracy = np.mean(
+        [pred == label for pred, label in zip(preds, labels, strict=True)]
+    )
+    invalid_rate = np.mean([pred is None for pred in preds])
     total_output_tokens = sum(output_tokens)
     tokens_per_second = total_output_tokens / latency if latency > 0 else 0.0
 
