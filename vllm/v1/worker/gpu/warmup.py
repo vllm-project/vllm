@@ -266,9 +266,9 @@ def run_mixed_prefill_decode_warmup(
     num_draft_slots = _num_draft_slots(model_runner)
     max_num_reqs = model_runner.max_num_reqs
     if spread_prefills:
-        # The scheduler admits at most max_num_active_seqs requests into a step,
-        # e.g. so that the DFlash/DSpark draft pass, a row per query token of
-        # every request, fits in max_num_batched_tokens.
+        # The scheduler admits at most max_num_active_seqs requests into a step:
+        # DFlash/DSpark lower it so that their draft pass, num_lookahead_tokens
+        # rows per request, fits in max_num_batched_tokens.
         max_num_active_seqs = model_runner.scheduler_config.max_num_active_seqs
         if max_num_active_seqs is not None:
             max_num_reqs = min(max_num_reqs, max_num_active_seqs)
