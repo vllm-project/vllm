@@ -1450,6 +1450,13 @@ class SupportsTranscription(Protocol):
         ...
 
     @classmethod
+    def get_no_speech_scoring_tokens(
+        cls, tokenizer: "TokenizerLike"
+    ) -> tuple[int, int] | None:
+        """Return the decoder prompt anchor and the token to score for no speech."""
+        return None
+
+    @classmethod
     def get_other_languages(cls) -> Mapping[str, str]:
         # other possible language codes from the whisper map
         return {k: v for k, v in LANGUAGES.items() if k not in cls.supported_languages}

@@ -109,7 +109,10 @@ For `verbose_json` response format:
       ]
     }
     ```
-Currently “verbose_json” response format doesn’t support no_speech_prob.
+Whisper reports `no_speech_prob` in `verbose_json` using the model's
+start-of-transcript score. Segments from the same audio chunk share the same
+value. The field is `null` for beam search, other models, and configurations
+that disable raw prompt scoring.
 
 For models with hotword support, `hotwords` takes a comma-separated list of terms
 (names, jargon) to bias recognition toward. Currently, this is supported by

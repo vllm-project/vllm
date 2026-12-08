@@ -892,6 +892,13 @@ class WhisperForConditionalGeneration(
         )
 
     @classmethod
+    def get_no_speech_scoring_tokens(cls, tokenizer: TokenizerLike) -> tuple[int, int]:
+        return (
+            tokenizer.convert_tokens_to_ids("<|startoftranscript|>"),
+            tokenizer.convert_tokens_to_ids("<|nospeech|>"),
+        )
+
+    @classmethod
     def get_language_token_ids(
         cls,
         tokenizer: TokenizerLike,
