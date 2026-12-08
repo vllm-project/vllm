@@ -349,19 +349,15 @@ class EngineCoreClient(ABC):
     async def is_sleeping_async(self) -> bool:
         raise NotImplementedError
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
         raise NotImplementedError
 
     async def checkpoint_restore_async(self) -> None:
         raise NotImplementedError
 
     async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
-        raise NotImplementedError
-
-    async def prepare_snapshot_resources_async(self) -> None:
-        raise NotImplementedError
-
-    async def restore_snapshot_resources_async(self) -> None:
         raise NotImplementedError
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
@@ -1455,8 +1451,12 @@ class AsyncMPClient(MPClient):
     async def is_sleeping_async(self) -> bool:
         return await self.call_utility_consensus_async("is_sleeping")
 
-    async def checkpoint_prepare_async(self, mode: PauseMode) -> str | None:
-        return await self.call_utility_async("checkpoint_prepare", mode)
+    async def checkpoint_prepare_async(
+        self, mode: PauseMode, release_weights: bool = False
+    ) -> str | None:
+        return await self.call_utility_async(
+            "checkpoint_prepare", mode, release_weights
+        )
 
     async def checkpoint_restore_async(self) -> None:
         await self.call_utility_async("checkpoint_restore")
@@ -1464,12 +1464,6 @@ class AsyncMPClient(MPClient):
     async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
         state, error = await self.call_utility_async("checkpoint_state")
         return CheckpointState(state), error
-
-    async def prepare_snapshot_resources_async(self) -> None:
-        await self.call_utility_async("prepare_snapshot_resources")
-
-    async def restore_snapshot_resources_async(self) -> None:
-        await self.call_utility_async("restore_snapshot_resources")
 
     async def execute_dummy_batch_async(self) -> None:
         await self.call_utility_async("execute_dummy_batch")

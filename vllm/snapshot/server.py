@@ -127,6 +127,8 @@ def parse_vllm_args(argv: list[str]) -> Any:
         raise ValueError("snapshot server supports one API server")
     if args.checkpoint_prepare_on_startup:
         raise ValueError("snapshot create cannot use --checkpoint-prepare-on-startup")
+    if args.kv_transfer_config is not None:
+        raise ValueError("snapshot create does not support --kv-transfer-config")
     args.api_server_count = None
     validate_parsed_serve_args(args)
     return args

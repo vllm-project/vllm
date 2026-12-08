@@ -222,9 +222,13 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def checkpoint_prepare(self, mode: "PauseMode" = "wait") -> str | None:
+    async def checkpoint_prepare(
+        self, mode: "PauseMode" = "wait", release_weights: bool = False
+    ) -> str | None:
         """Drain with `mode`, then release what a checkpoint must not contain.
-        Returns why the engine cannot prepare, with nothing changed, or None."""
+        With `release_weights`, also release model weights (reloaded on
+        restore). Returns why the engine cannot prepare, with nothing changed,
+        or None."""
         ...
 
     @abstractmethod
@@ -236,15 +240,6 @@ class EngineClient(ABC):
     async def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
         """Return the checkpoint lifecycle state and the error that failed it."""
         ...
-
-    async def prepare_snapshot_resources(self) -> None:
-        """Prepare and synchronize engine resources for a snapshot.
-        The caller must have paused generation and must own admission."""
-        raise NotImplementedError
-
-    async def restore_snapshot_resources(self) -> None:
-        """Restore the resources released by `prepare_snapshot_resources`."""
-        raise NotImplementedError
 
     @abstractmethod
     async def add_lora(self, lora_request: LoRARequest) -> bool:

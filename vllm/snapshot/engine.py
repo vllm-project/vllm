@@ -6,8 +6,10 @@ import math
 from typing import Any, Literal
 
 from vllm.snapshot.types import Oracle, oracles_match
+from vllm.v1.engine import CheckpointState
 
 _CANARY_PROMPT = "The capital of France is"
+_CHECKPOINT_POLL_INTERVAL_S = 0.01
 
 
 class SnapshotCanaryError(RuntimeError):
@@ -77,21 +79,33 @@ class SnapshotSession:
         await self._release()
 
     async def _release(self) -> None:
-        self.phase = "pause generation"
-        await self.engine.pause_generation(mode="wait")
-        self.phase = "prepare engine resources"
-        await self.engine.prepare_snapshot_resources()
+        self.phase = "prepare checkpoint"
+        refusal = await self.engine.checkpoint_prepare(
+            mode="wait", release_weights=True
+        )
+        if refusal is not None:
+            raise RuntimeError(refusal)
+        self.phase = "wait for checkpoint prepare"
+        while True:
+            state, error = await self.engine.checkpoint_state()
+            if state == CheckpointState.PREPARED:
+                return
+            if state == CheckpointState.FAILED:
+                raise RuntimeError(error or "checkpoint preparation failed")
+            if state != CheckpointState.PREPARING:
+                raise RuntimeError(
+                    f"unexpected checkpoint state during preparation: {state}"
+                )
+            await asyncio.sleep(_CHECKPOINT_POLL_INTERVAL_S)
 
     async def _restore(self, phase: str) -> None:
-        self.phase = f"{phase}: restore engine resources"
-        await self.engine.restore_snapshot_resources()
+        self.phase = f"{phase}: restore checkpoint"
+        await self.engine.checkpoint_restore()
         await self._validate(phase)
 
     async def _validate(self, phase: str) -> None:
         self.phase = f"{phase}: synchronize device"
         await self.engine.collective_rpc("synchronize_device", timeout=self.timeout_s)
-        self.phase = f"{phase}: resume private generation"
-        await self.engine.resume_generation()
         self.phase = f"{phase}: canary"
         oracle = await run_engine_canary(self.engine)
         assert self._oracle is not None

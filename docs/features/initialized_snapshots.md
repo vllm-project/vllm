@@ -42,8 +42,8 @@ The `vllm snapshot create/restore` CLI currently requires:
   TLS, middleware, Unix sockets, and speculative decoding are unsupported.
 - A local executor (`mp`, `uni`, or the default). Ray, external launchers and
   custom executors are unsupported.
-- The CLI rejects `--checkpoint-prepare-on-startup`; the snapshot session owns
-  resource preparation.
+- The CLI rejects `--kv-transfer-config` and `--checkpoint-prepare-on-startup`;
+  the snapshot session owns checkpoint preparation with weight release.
 - Because snapshot mode requires an unauthenticated plaintext HTTP server, use
   a trusted host or network boundary, or external controls. See the vLLM
   [Security guide](../usage/security.md).
@@ -192,34 +192,37 @@ solely because its PID appears in the manifest, since PIDs can be reused.
 The artifact is reusable after its previous restored tree stops. Only one
 snapshot or external CRIU operation may use a shared `/dev/shm` mount at a time.
 
-## Shared engine resource operations
+## Shared checkpoint lifecycle
 
-Snapshot sessions and the `/checkpoint/*` lifecycle drive the same engine-side
-executor. `SnapshotEngineOps` runs a `SnapshotResourcePlan`: a memory
-release/restore pair, communicator prepare/restore hooks, and a device
-synchronization step. Both current plans release memory before preparing
-communicators and restore communicators before memory. A failed operation
-retains its phase and is terminal for the engine.
+`vllm snapshot create`/`restore` and the `/checkpoint/*` HTTP endpoints share
+the same engine checkpoint lifecycle (`CheckpointState`) and engine-side
+resource coordinator (`EngineSnapshotResources`). During preparation, the
+engine pauses and drains in-flight requests, releases device memory, runs the
+communicator checkpoint-prepare hooks, and synchronizes devices before entering
+`PREPARED`. During recovery, it restores communicators before restoring memory
+and resuming the scheduler. Any failure transitions the engine to `FAILED`,
+which is terminal for that engine process.
 
-`SnapshotSession` is the session lifecycle used by the CLI. It records a
-reference canary, pauses the engine with `wait`, releases level-2 memory,
-restores it once to rehearse recovery, then releases it again for capture. A
-final restore runs the communicator and memory recovery, then validates the
-canary before the caller binds HTTP. The engine must be a private startup
-engine; a failed session is not retried in the same process.
+The two paths differ in whether model weights are released:
 
-The checkpoint endpoints are the second consumer, not a session backend. They
-keep their existing states, pause modes, repeated-call behavior, supported
-configurations and `/health` semantics. Their plan keeps model weights resident,
-releases and restores only KV memory, and still runs the existing communicator
-hooks. Resource recovery does not reopen request admission; each caller owns
-that decision.
-
-Snapshot session preparation requires that no worker reports an incomplete
-weight update, so an interrupted weight-transfer session cannot be captured as a
-valid engine. The checkpoint endpoints keep their existing behavior. Pausing
-keeps inference readiness false through preparation, and recovery only makes the
-engine ready after memory restoration and the session canary complete.
+- `SnapshotSession` (used by `vllm snapshot create`/`restore`) invokes
+  `checkpoint_prepare(mode="wait", release_weights=True)` and polls
+  `checkpoint_state()` until `PREPARED`. It records a reference canary,
+  prepares and restores once to rehearse recovery, then prepares again for CRIU
+  capture. Preparation with `release_weights=True` uses sleep level 2
+  (releasing both weights and KV cache), checks that no worker reports an
+  incomplete weight update, and reloads weights on restore before waking the KV
+  cache and resuming the scheduler. Because the snapshot server does not bind
+  its HTTP listener until `SnapshotSession.restore()` finishes device
+  synchronization and the canary check, external requests cannot arrive before
+  validation succeeds. `vllm snapshot create` rejects `--kv-transfer-config`
+  and `--checkpoint-prepare-on-startup` before loading the model.
+- The `/checkpoint/prepare`, `/checkpoint/status`, and `/checkpoint/restore`
+  endpoints use the default `release_weights=False`, keeping model weights
+  resident while releasing and restoring only the KV cache and running the
+  configured communicator and KV-connector checkpoint hooks. They preserve
+  their existing pause modes, repeated-call behavior, supported configurations,
+  and `/health` semantics.
 
 ## Tradeoffs and limitations
 

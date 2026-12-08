@@ -19,6 +19,8 @@ else:
 def validate_create_args(args: argparse.Namespace) -> None:
     if getattr(args, "checkpoint_prepare_on_startup", False):
         raise ValueError("snapshot create cannot use --checkpoint-prepare-on-startup")
+    if getattr(args, "kv_transfer_config", None) is not None:
+        raise ValueError("snapshot create does not support --kv-transfer-config")
     model = str(getattr(args, "model_tag", None) or args.model)
     revision = str(getattr(args, "revision", None) or "")
     if (

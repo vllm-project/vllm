@@ -100,10 +100,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
-from vllm.v1.engine.snapshot_resources import (
-    EngineSnapshotResources,
-    unsupported_kv_connector_reason,
-)
+from vllm.v1.engine.snapshot_resources import EngineSnapshotResources
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -138,9 +135,6 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
-    _snapshot_resources: EngineSnapshotResources | None = None
-    _startup_kv_engine_id: str | None = None
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -152,6 +146,8 @@ class EngineCore:
         # Process checkpoint lifecycle (prepare/restore).
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
+        self._checkpoint_release_weights = False
+        self._snapshot_resources = EngineSnapshotResources(self)
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
 
@@ -1055,7 +1051,9 @@ class EngineCore:
                 if (metadata := aux_connector.flush_metadata()) is not None:
                     self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
-                self._prepare_checkpoint_resources()
+                self._snapshot_resources.prepare(
+                    release_weights=self._checkpoint_release_weights
+                )
                 self._checkpoint_state = CheckpointState.PREPARED
         except Exception as e:
             if not preparing:
@@ -1115,7 +1113,6 @@ class EngineCore:
                 f"Cannot resume scheduling while the checkpoint state is "
                 f"{self._checkpoint_state}"
             )
-        self._require_snapshot_resources_idle()
         self._set_kv_cache_reclaimable(False)
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
         if self._checkpoint_state == CheckpointState.RESTORING:
@@ -1160,7 +1157,6 @@ class EngineCore:
             raise RuntimeError(
                 f"Cannot sleep while the checkpoint state is {self._checkpoint_state}"
             )
-        self._require_snapshot_resources_idle()
         # Pause scheduler before sleeping.
         clear_prefix_cache = level >= 1
         pause_future = self.pause_scheduler(
@@ -1208,8 +1204,11 @@ class EngineCore:
             # Remove "scheduling" from tags if there are other tags to process.
             tags = [t for t in tags if t != "scheduling"]
 
-        self._require_snapshot_resources_idle()
-        self._wake_up_memory(tags)
+        if tags is None or tags:
+            self.model_executor.wake_up(tags)
+            if tags is None or "kv_cache" in tags:
+                # Peers must load the re-registered KV cache.
+                self._set_kv_connector_handshake_metadata()
 
         # Partial wakes intentionally keep the remaining allocations asleep.
         # Resume scheduling only once all executor memory is resident again.
@@ -1218,44 +1217,7 @@ class EngineCore:
             self.resume_scheduler()
         return fully_awake
 
-    def _wake_up_memory(self, tags: list[str] | None) -> None:
-        if tags is None or tags:
-            self.model_executor.wake_up(tags)
-            if tags is None or "kv_cache" in tags:
-                # Peers must load the re-registered KV cache.
-                self._set_kv_connector_handshake_metadata()
-
-    def _require_snapshot_resources_idle(self) -> None:
-        if self._snapshot_resources is not None:
-            self._snapshot_resources.require_idle()
-
-    def _prepare_checkpoint_resources(self) -> None:
-        self._require_snapshot_resources_idle()
-        self._snapshot_resources = EngineSnapshotResources(self)
-        self._snapshot_resources.prepare_checkpoint()
-
-    def _prepare_session_resources(self) -> None:
-        self._require_snapshot_resources_idle()
-        self._snapshot_resources = EngineSnapshotResources(self)
-        self._snapshot_resources.prepare_session()
-
-    def prepare_snapshot_resources(self) -> None:
-        self._prepare_session_resources()
-
-    def restore_snapshot_resources(self) -> None:
-        if self._checkpoint_state != CheckpointState.RUNNING:
-            raise RuntimeError("Use checkpoint_restore for checkpoint resources")
-        resources = self._snapshot_resources
-        if resources is None:
-            raise RuntimeError("Snapshot resources have not been prepared")
-        resources.restore()
-
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
-        """Discard KV cache physical memory for an external caller."""
-        self._require_snapshot_resources_idle()
-        self._release_kv_cache_memory(reset_connector=reset_connector)
-
-    def _release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Discard KV cache physical memory. Requires a completed pause
         and all executor memory to be resident. Kept requests are recomputed
         after wake-up. `reset_connector` is as for `sleep`.
@@ -2622,10 +2584,14 @@ class EngineCoreProc(EngineCore):
         super().resume_scheduler()
         self.reject_new_requests = False
 
-    def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        """Drain with `mode`, then release the KV cache and what a process
-        checkpoint must not contain, such as communicator state. The state
-        becomes PREPARED once the drain completes. Repeating is a no-op.
+    def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        """Drain with `mode`, then release the KV cache (and model weights
+        when `release_weights` is True) and what a process checkpoint must not
+        contain, such as communicator state. The state becomes PREPARED once
+        the drain completes. Repeating with the same `release_weights` is a
+        no-op.
 
         Returns:
             Why the engine cannot prepare, with nothing changed, or None.
@@ -2633,6 +2599,12 @@ class EngineCoreProc(EngineCore):
         """
         state = self._checkpoint_state
         if state in (CheckpointState.PREPARING, CheckpointState.PREPARED):
+            if release_weights != self._checkpoint_release_weights:
+                return (
+                    f"Cannot prepare with release_weights={release_weights} "
+                    f"while checkpoint is {state} with "
+                    f"release_weights={self._checkpoint_release_weights}"
+                )
             return None
         if state != CheckpointState.RUNNING:
             return f"Cannot prepare while the checkpoint state is {state}"
@@ -2640,22 +2612,29 @@ class EngineCoreProc(EngineCore):
             return "Preparing for a checkpoint requires --enable-sleep-mode"
         if self.model_executor.is_sleeping:
             return "Preparing for a checkpoint requires an awake engine"
-        resources = self._snapshot_resources
-        if resources is not None and not resources.is_idle:
-            return f"Snapshot resources are unavailable in phase {resources.phase}"
-        if (refusal := unsupported_kv_connector_reason(self)) is not None:
-            return refusal
+        kv_connector = self.scheduler.get_kv_connector()
+        if kv_connector is not None and not kv_connector.supports_checkpoint(
+            self.vllm_config
+        ):
+            return (
+                f"{type(kv_connector).__name__} does not support process "
+                "checkpoints with this configuration"
+            )
+        if release_weights and any(self.collective_rpc("has_incomplete_weight_update")):
+            return "Preparing for a checkpoint requires completed weight updates"
         self._checkpoint_state = CheckpointState.PREPARING
+        self._checkpoint_release_weights = release_weights
         try:
             self.pause_generation(mode=mode, clear_cache=False)
         except Exception:
             # Raised for an invalid mode, before anything is paused.
             self._checkpoint_state = CheckpointState.RUNNING
+            self._checkpoint_release_weights = False
             raise
         return None
 
     def checkpoint_restore(self) -> None:
-        """Bring back what preparing released, wake the KV cache and resume
+        """Bring back what preparing released, wake memory and resume
         scheduling. Repeating is a no-op."""
         state = self._checkpoint_state
         if state.is_restored:
@@ -2665,10 +2644,11 @@ class EngineCoreProc(EngineCore):
         logger.info("Restoring from a process checkpoint")
         self._checkpoint_state = CheckpointState.RESTORING
         try:
-            assert self._snapshot_resources is not None
-            self._snapshot_resources.restore()
-            if not self.model_executor.is_sleeping:
-                self.resume_scheduler()
+            self._snapshot_resources.restore(
+                release_weights=self._checkpoint_release_weights,
+                startup_kv_engine_id=self._startup_kv_engine_id,
+            )
+            self._checkpoint_release_weights = False
         except Exception as e:
             self._fail_checkpoint(e)
             raise

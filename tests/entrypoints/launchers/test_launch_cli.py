@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock, create_autospec, patch
+from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
 
 import pytest
 
@@ -65,6 +65,7 @@ from vllm.snapshot.runtime import (
 )
 from vllm.snapshot.types import Oracle, oracles_match
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.v1.engine import CheckpointState
 
 
 @pytest.fixture
@@ -563,6 +564,8 @@ def test_snapshot_create_cli_accepts_only_pinned_compact_mode(
         ("spec_method", "ngram", "does not support speculative decoding"),
         ("spec_model", "draft-model", "does not support speculative decoding"),
         ("spec_tokens", 3, "does not support speculative decoding"),
+        ("checkpoint_prepare_on_startup", True, "checkpoint-prepare-on-startup"),
+        ("kv_transfer_config", {}, "kv-transfer-config"),
         (
             "distributed_executor_backend",
             "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor",
@@ -590,6 +593,41 @@ def test_snapshot_create_rejects_invalid_config(
     setattr(args, attribute, value)
     with pytest.raises(ValueError, match=message):
         snapshot_cli.validate_create_args(args)
+
+
+@pytest.mark.parametrize(
+    ("extra_argv", "message"),
+    [
+        (
+            (
+                "--kv-transfer-config",
+                '{"kv_connector":"NixlConnector","kv_role":"kv_both"}',
+            ),
+            "does not support --kv-transfer-config",
+        ),
+        (
+            ("--checkpoint-prepare-on-startup",),
+            "cannot use --checkpoint-prepare-on-startup",
+        ),
+    ],
+)
+def test_snapshot_rejects_unsupported_checkpoint_and_kv_transfer_flags(
+    extra_argv: tuple[str, ...],
+    message: str,
+):
+    args = parse_snapshot(
+        "create",
+        "Qwen/Qwen3-0.6B",
+        "--snapshot-dir=/tmp/snapshot",
+        "--revision",
+        _MODEL_REVISION,
+        *extra_argv,
+    )
+    with pytest.raises(ValueError, match=message):
+        snapshot_cli.validate_create_args(args)
+
+    with pytest.raises(ValueError, match=message):
+        snapshot_server.parse_vllm_args(["Qwen/Qwen3-0.6B", *extra_argv])
 
 
 def _oracle(
@@ -754,10 +792,9 @@ def snapshot_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     engine = SimpleNamespace(
         get_num_unfinished_requests=Mock(return_value=0),
-        pause_generation=AsyncMock(),
-        resume_generation=AsyncMock(),
-        prepare_snapshot_resources=AsyncMock(),
-        restore_snapshot_resources=AsyncMock(),
+        checkpoint_prepare=AsyncMock(return_value=None),
+        checkpoint_state=AsyncMock(return_value=(CheckpointState.PREPARED, None)),
+        checkpoint_restore=AsyncMock(),
         collective_rpc=AsyncMock(),
         shutdown=Mock(),
     )
@@ -831,14 +868,18 @@ async def test_snapshot_child_waits_for_workers_and_canary_before_binding(
     canary_entered, canary_done = asyncio.Event(), asyncio.Event()
     preparations = recoveries = canaries = 0
 
-    async def prepare_resources():
+    async def checkpoint_prepare(*_args, **_kwargs):
         nonlocal preparations
         preparations += 1
-        if preparations == 2:
-            prepare_entered.set()
-            await prepare_done.wait()
+        return None
 
-    async def restore_resources():
+    async def checkpoint_state():
+        if preparations == 2 and not prepare_done.is_set():
+            prepare_entered.set()
+            return CheckpointState.PREPARING, None
+        return CheckpointState.PREPARED, None
+
+    async def checkpoint_restore():
         nonlocal recoveries
         recoveries += 1
         if recoveries == 2:
@@ -853,8 +894,9 @@ async def test_snapshot_child_waits_for_workers_and_canary_before_binding(
             await canary_done.wait()
         return _oracle()
 
-    child.engine.prepare_snapshot_resources.side_effect = prepare_resources
-    child.engine.restore_snapshot_resources.side_effect = restore_resources
+    child.engine.checkpoint_prepare.side_effect = checkpoint_prepare
+    child.engine.checkpoint_state.side_effect = checkpoint_state
+    child.engine.checkpoint_restore.side_effect = checkpoint_restore
     child.canary.side_effect = canary
     task = asyncio.create_task(
         snapshot_server.run_vllm_snapshot_child(child.control, child.args)
@@ -908,7 +950,7 @@ async def test_snapshot_recovery_failure_never_binds_and_keeps_diagnostic(
             if failure == "synchronize" and syncs == 2:
                 raise RuntimeError("injected recovery failure")
 
-    child.engine.restore_snapshot_resources.side_effect = restore_resources
+    child.engine.checkpoint_restore.side_effect = restore_resources
     child.engine.collective_rpc.side_effect = rpc
     if failure == "canary":
         child.canary.side_effect = [_oracle(), _oracle(), _oracle((42,), " Lyon")]
@@ -957,19 +999,89 @@ async def test_snapshot_recovery_deadline_or_cancellation_is_terminal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_phase", "expected_error"),
+    [
+        ("refusal", "prepare checkpoint", "incomplete weight update"),
+        ("prepare-error", "prepare checkpoint", "prepare rpc failed"),
+        ("failed-state", "wait for checkpoint prepare", "failure after releasing"),
+        (
+            "failed-state-empty",
+            "wait for checkpoint prepare",
+            "checkpoint preparation failed",
+        ),
+        ("unexpected-state", "wait for checkpoint prepare", "unexpected checkpoint"),
+    ],
+)
 async def test_snapshot_partial_preparation_failure_cannot_be_recovered(
+    snapshot_child,
+    mode: str,
+    expected_phase: str,
+    expected_error: str,
+):
+    child = snapshot_child
+    if mode == "refusal":
+        child.engine.checkpoint_prepare.return_value = "incomplete weight update"
+    elif mode == "prepare-error":
+        child.engine.checkpoint_prepare.side_effect = RuntimeError("prepare rpc failed")
+    elif mode == "failed-state":
+        child.engine.checkpoint_state.return_value = (
+            CheckpointState.FAILED,
+            "failure after releasing memory",
+        )
+    elif mode == "failed-state-empty":
+        child.engine.checkpoint_state.return_value = (CheckpointState.FAILED, None)
+    else:
+        child.engine.checkpoint_state.return_value = (CheckpointState.RUNNING, None)
+
+    session = snapshot_engine.SnapshotSession(child.engine, timeout_s=1)
+    with pytest.raises(RuntimeError, match=expected_error):
+        await session.prepare()
+    assert session.state == "failed"
+    assert session.phase == expected_phase
+    if mode in {"refusal", "prepare-error"}:
+        child.engine.checkpoint_state.assert_not_awaited()
+    with pytest.raises(RuntimeError, match="state failed"):
+        await session.restore()
+    child.engine.checkpoint_restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_session_polls_until_checkpoint_prepared(snapshot_child):
+    child = snapshot_child
+    child.engine.checkpoint_state.side_effect = [
+        (CheckpointState.PREPARING, None),
+        (CheckpointState.PREPARING, None),
+        (CheckpointState.PREPARED, None),
+        (CheckpointState.PREPARING, None),
+        (CheckpointState.PREPARED, None),
+    ]
+    session = snapshot_engine.SnapshotSession(child.engine, timeout_s=1)
+    assert await session.prepare() == _oracle()
+    assert session.state == "prepared"
+    assert child.engine.checkpoint_prepare.await_args_list == [
+        call(mode="wait", release_weights=True),
+        call(mode="wait", release_weights=True),
+    ]
+    assert child.engine.checkpoint_state.await_count == 5
+    assert child.engine.checkpoint_restore.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_snapshot_session_prepare_timeout_while_preparing_is_terminal(
     snapshot_child,
 ):
     child = snapshot_child
-    child.engine.prepare_snapshot_resources.side_effect = RuntimeError(
-        "failure after releasing memory"
-    )
-    session = snapshot_engine.SnapshotSession(child.engine, timeout_s=1)
-    with pytest.raises(RuntimeError, match="after releasing"):
+    child.engine.checkpoint_state.return_value = (CheckpointState.PREPARING, None)
+    session = snapshot_engine.SnapshotSession(child.engine, timeout_s=0.05)
+    with pytest.raises(asyncio.TimeoutError):
         await session.prepare()
+    assert session.state == "failed"
+    assert session.phase == "wait for checkpoint prepare"
     with pytest.raises(RuntimeError, match="state failed"):
         await session.restore()
-    child.engine.restore_snapshot_resources.assert_not_awaited()
+    with pytest.raises(RuntimeError, match="state failed"):
+        await session.prepare()
 
 
 @pytest.mark.asyncio
@@ -977,13 +1089,15 @@ async def test_snapshot_session_completed_operations_are_not_repeated(snapshot_c
     child = snapshot_child
     session = snapshot_engine.SnapshotSession(child.engine, timeout_s=1)
     assert await session.prepare() == await session.prepare() == _oracle()
-    assert child.engine.prepare_snapshot_resources.await_count == 2
+    assert child.engine.checkpoint_prepare.await_args_list == [
+        call(mode="wait", release_weights=True),
+        call(mode="wait", release_weights=True),
+    ]
+    assert child.engine.checkpoint_state.await_count == 2
     await session.restore()
     await session.restore()
     assert child.canary.await_count == 3
-    child.engine.pause_generation.assert_awaited_with(mode="wait")
-    assert child.engine.restore_snapshot_resources.await_count == 2
-    assert child.engine.resume_generation.await_count == 2
+    assert child.engine.checkpoint_restore.await_count == 2
     with pytest.raises(RuntimeError, match="state ready"):
         await session.prepare()
 
@@ -996,7 +1110,7 @@ async def test_snapshot_session_rejects_existing_requests(snapshot_child):
     with pytest.raises(RuntimeError, match="idle engine"):
         await session.prepare()
     child.canary.assert_not_awaited()
-    child.engine.prepare_snapshot_resources.assert_not_awaited()
+    child.engine.checkpoint_prepare.assert_not_awaited()
 
 
 @pytest.mark.asyncio

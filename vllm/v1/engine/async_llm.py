@@ -1349,8 +1349,10 @@ class AsyncLLM(EngineClient):
 
         return fully_awake
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        refusal = await self.engine_core.checkpoint_prepare_async(mode)
+    async def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.
             await self.renderer.clear_mm_cache_async()
@@ -1361,12 +1363,6 @@ class AsyncLLM(EngineClient):
 
     async def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
         return await self.engine_core.checkpoint_state_async()
-
-    async def prepare_snapshot_resources(self) -> None:
-        await self.engine_core.prepare_snapshot_resources_async()
-
-    async def restore_snapshot_resources(self) -> None:
-        await self.engine_core.restore_snapshot_resources_async()
 
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()
