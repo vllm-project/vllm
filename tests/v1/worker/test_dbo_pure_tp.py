@@ -115,20 +115,32 @@ def _config(
     spec=False,
     mm=False,
     enc_dec=False,
+    hybrid=False,
     schedule=None,
+    dcp=1,
+    eplb=False,
+    engram_config=None,
+    use_replayssm=False,
+    use_recoverssm=False,
 ):
+    parallel_config = _parallel_config(tp, dp, ep, schedule=schedule)
+    parallel_config.decode_context_parallel_size = dcp
+    parallel_config.enable_eplb = eplb
     return SimpleNamespace(
         model_config=SimpleNamespace(
             is_multimodal_model=mm,
             is_encoder_decoder=enc_dec,
-            is_hybrid=False,
+            is_hybrid=hybrid,
             architecture="ErgoForCausalLM",
             hf_text_config=SimpleNamespace(enable_ihc=False),
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
-        parallel_config=_parallel_config(tp, dp, ep, schedule=schedule),
+        parallel_config=parallel_config,
         lora_config=None,
         speculative_config=object() if spec else None,
+        engram_config=engram_config,
+        use_replayssm_trackers=use_replayssm,
+        cache_config=SimpleNamespace(use_kda_recoverssm=use_recoverssm),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
         is_mm_encoder_only=False,
     )
@@ -151,6 +163,24 @@ def _config(
         (dict(mm=True, tp=1), "multimodal"),
         # encoder-decoder models stay out under pure TP too
         (dict(enc_dec=True), "multimodal"),
+        # tp-ep-overlap supports both standard and hybrid MoE models
+        (dict(ep=True, schedule="tp-ep-overlap"), None),
+        (dict(ep=True, schedule="tp-ep-overlap", hybrid=True), None),
+        (dict(ep=True, schedule="tp-ep-overlap", mm=True), None),
+        (dict(ep=True, schedule="tp-ep-overlap", dcp=2), "decode context parallelism"),
+        (dict(ep=True, schedule="tp-ep-overlap", eplb=True), "EPLB"),
+        (dict(ep=True, schedule="tp-ep-overlap", use_replayssm=True), "ReplaySSM"),
+        (dict(ep=True, schedule="tp-ep-overlap", use_recoverssm=True), "RecoverSSM"),
+        (
+            dict(
+                ep=True,
+                schedule="tp-ep-overlap",
+                engram_config=SimpleNamespace(
+                    cpu_offload=True, disk_offload=False, peer_group_size=0
+                ),
+            ),
+            "PLE",
+        ),
     ],
 )
 def test_dbo_unsupported_features(kwargs, rejected):
@@ -204,10 +234,12 @@ def test_all_reduce_overlap_rejects_cuda_residual_sequence_parallel(
     assert not VllmConfig._get_dbo_unsupported_features(cfg)
 
 
-def _parallel(threshold_prefill=8192, threshold_decode=32768):
+def _parallel(
+    threshold_prefill=8192, threshold_decode=32768, schedule="all-reduce-overlap"
+):
     return SimpleNamespace(
         use_ubatching=True,
-        dbo_schedule="all-reduce-overlap",
+        dbo_schedule=schedule,
         num_ubatches=2,
         dbo_prefill_token_threshold=threshold_prefill,
         dbo_decode_token_threshold=threshold_decode,
@@ -216,6 +248,7 @@ def _parallel(threshold_prefill=8192, threshold_decode=32768):
 
 @pytest.mark.parametrize(
     (
+        "schedule",
         "num_tokens",
         "uniform_decode",
         "allow",
@@ -225,20 +258,24 @@ def _parallel(threshold_prefill=8192, threshold_decode=32768):
     ),
     [
         # prefill above its threshold: split
-        (16384, False, True, True, CUDAGraphMode.NONE, 2),
+        ("all-reduce-overlap", 16384, False, True, True, CUDAGraphMode.NONE, 2),
         # below: whole
-        (4096, False, True, True, CUDAGraphMode.NONE, 1),
+        ("all-reduce-overlap", 4096, False, True, True, CUDAGraphMode.NONE, 1),
         # a decode step uses the decode threshold
-        (16384, True, True, True, CUDAGraphMode.NONE, 1),
+        ("all-reduce-overlap", 16384, True, True, True, CUDAGraphMode.NONE, 1),
         # the caller did not allow a split
-        (16384, False, False, True, CUDAGraphMode.NONE, 1),
+        ("all-reduce-overlap", 16384, False, False, True, CUDAGraphMode.NONE, 1),
         # decode at/above threshold with FULL graph candidate: split eagerly
-        (32768, True, True, False, CUDAGraphMode.NONE, 2),
+        ("all-reduce-overlap", 32768, True, True, False, CUDAGraphMode.NONE, 2),
         # decode below threshold with FULL graph candidate: keep FULL graph
-        (16384, True, True, False, CUDAGraphMode.FULL, 1),
+        ("all-reduce-overlap", 16384, True, True, False, CUDAGraphMode.FULL, 1),
+        # tp-ep-overlap: prefill above threshold splits; decode stays single-batch
+        ("tp-ep-overlap", 16384, False, True, True, CUDAGraphMode.NONE, 2),
+        ("tp-ep-overlap", 65536, True, True, False, CUDAGraphMode.FULL, 1),
     ],
 )
 def test_single_dp_rank_splits_on_its_own(
+    schedule,
     num_tokens,
     uniform_decode,
     allow,
@@ -263,7 +300,7 @@ def test_single_dp_rank_splits_on_its_own(
         dp_size=1,
         dp_rank=0,
         need_eager=need_eager,
-        parallel_config=_parallel(),
+        parallel_config=_parallel(schedule=schedule),
         allow_ubatching=allow,
         uniform_decode=uniform_decode,
     )
@@ -362,3 +399,157 @@ def test_all_reduce_uses_device_communicator_outside_a_microbatch(
     monkeypatch.setattr(parallel_state, "_TP", group if is_tp_group else None)
     x = torch.ones(2)
     assert torch.equal(group._all_reduce_out_place(x), x + 1)
+
+
+def test_tp_ep_overlap_parallel_config_and_sequence_parallel_moe():
+    config = ParallelConfig(
+        tensor_parallel_size=4,
+        data_parallel_size=1,
+        enable_expert_parallel=True,
+        enable_dbo=True,
+        dbo_schedule="tp-ep-overlap",
+        distributed_executor_backend="mp",
+    )
+    assert config.all2all_backend == "allgather_reducescatter"
+    assert config.use_sequence_parallel_moe
+    assert config.use_all2all
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(tp=1, dp=1, ep=True),
+        dict(tp=4, dp=2, ep=True),
+        dict(tp=4, dp=1, ep=False),
+    ],
+)
+def test_tp_ep_overlap_rejected_for_invalid_topology(kwargs):
+    with pytest.raises(ValueError, match="tp-ep-overlap"):
+        _parallel_config(schedule="tp-ep-overlap", **kwargs)
+
+
+def test_tp_ep_overlap_rejects_unsupported_a2a_backend():
+    with pytest.raises(ValueError, match="tp-ep-overlap"):
+        ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=1,
+            enable_expert_parallel=True,
+            enable_dbo=True,
+            dbo_schedule="tp-ep-overlap",
+            all2all_backend="deepep_high_throughput",
+            distributed_executor_backend="mp",
+        )
+
+
+def test_tp_ep_overlap_collectives_handoff_via_dbo_tp_ep_comm(monkeypatch):
+    calls = []
+
+    def fake_comm(fn, *args, **kwargs):
+        calls.append(fn.__name__)
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(ubatching, "dbo_tp_ep_comm", fake_comm)
+    monkeypatch.setattr(
+        ubatching,
+        "dbo_enabled",
+        lambda schedule=None: schedule in (None, "tp-ep-overlap"),
+    )
+    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+
+    def all_reduce(x):
+        return x + 1
+
+    def all_gather(x, dim):
+        return torch.cat([x, x], dim=dim)
+
+    def reduce_scatter(x, dim):
+        return x[:1]
+
+    group.device_communicator = SimpleNamespace(
+        all_reduce=all_reduce,
+        all_gather=all_gather,
+        reduce_scatter=reduce_scatter,
+    )
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    x = torch.ones(2, 4)
+    assert torch.equal(group._all_reduce_out_place(x), x + 1)
+    assert group._all_gather_out_place(x, 0).shape == (4, 4)
+    assert group._reduce_scatter_out_place(x, 0).shape == (1, 4)
+    assert calls == ["all_reduce", "all_gather", "reduce_scatter"]
+
+
+def test_sp_collectives_bypass_custom_fast_path_under_tp_ep_overlap(monkeypatch):
+    from vllm.models.common.ops import sequence_parallel
+
+    custom_called = False
+
+    def fail_custom(name, x):
+        nonlocal custom_called
+        custom_called = True
+        return x
+
+    monkeypatch.setattr(sequence_parallel, "_custom_collective", fail_custom)
+    monkeypatch.setattr(
+        sequence_parallel,
+        "dbo_enabled",
+        lambda schedule=None: schedule == "tp-ep-overlap",
+    )
+    monkeypatch.setattr(
+        sequence_parallel, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.setattr(
+        sequence_parallel, "tensor_model_parallel_all_gather", lambda x, dim: x + 2
+    )
+    monkeypatch.setattr(
+        sequence_parallel, "tensor_model_parallel_reduce_scatter", lambda x, dim: x + 3
+    )
+
+    x = torch.zeros(2, 4)
+    assert torch.equal(sequence_parallel.sp_all_gather(x), x + 2)
+    assert torch.equal(sequence_parallel.sp_reduce_scatter(x), x + 3)
+    assert not custom_called
+
+
+def test_dbo_comm_stream_priority_high_on_cuda(monkeypatch):
+    from vllm import platforms
+
+    monkeypatch.setattr(
+        platforms, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
+    )
+    assert ubatching.dbo_comm_stream_priority() == -1
+    monkeypatch.setattr(
+        platforms, "current_platform", SimpleNamespace(is_cuda_alike=lambda: False)
+    )
+    assert ubatching.dbo_comm_stream_priority() == 0
+
+
+def test_ag_rs_all2all_manager_caps_dbo_comm_sms():
+    from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
+
+    manager = AgRsAll2AllManager.__new__(AgRsAll2AllManager)
+    assert manager.max_sms_used() == 8
+
+
+def test_non_tp_all_reduce_skips_dbo_tp_ep_comm(monkeypatch):
+    called = False
+
+    def fail_comm(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("non-TP group should not use dbo_tp_ep_comm")
+
+    monkeypatch.setattr(ubatching, "dbo_tp_ep_comm", fail_comm)
+    monkeypatch.setattr(
+        ubatching,
+        "dbo_enabled",
+        lambda schedule=None: schedule in (None, "tp-ep-overlap"),
+    )
+    other_group = parallel_state.GroupCoordinator.__new__(
+        parallel_state.GroupCoordinator
+    )
+    other_group.device_communicator = SimpleNamespace(all_reduce=lambda x: x + 1)
+    tp_group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+    x = torch.ones(2, 4)
+    assert torch.equal(other_group._all_reduce_out_place(x), x + 1)
+    assert not called
