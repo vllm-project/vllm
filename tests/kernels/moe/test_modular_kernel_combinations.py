@@ -528,7 +528,7 @@ def _aiter_sort_backend_hooks_available() -> bool:
     AITER_USE_CK_MOE_SORTING / AITER_USE_FLYDSL_MOE_SORTING select between.
     """
     try:
-        import aiter.fused_moe as aiter_fused_moe
+        import aiter.moev2.segments.sort as aiter_sort
     except ImportError:
         return False
 
@@ -538,7 +538,7 @@ def _aiter_sort_backend_hooks_available() -> bool:
         "_USE_CK_MOE_SORTING",
         "_USE_FLYDSL_MOE_SORTING",
     )
-    return all(hasattr(aiter_fused_moe, name) for name in required)
+    return all(hasattr(aiter_sort, name) for name in required)
 
 
 # Deliberately does NOT call _aiter_sort_backend_hooks_available() here: this
@@ -581,36 +581,36 @@ def _aiter_sorting_backend_worker(
 ):
     # Imported lazily in the spawned child, after env vars are applied, so
     # aiter's import-time globals pick up this case's env.
-    import aiter.fused_moe as aiter_fused_moe
+    import aiter.moev2.segments.sort as aiter_sort
 
     # Assert the env vars actually stuck in aiter's import-time globals,
     # rather than inferring it indirectly from which sorting function fires.
-    assert bool(ck) == aiter_fused_moe._USE_CK_MOE_SORTING, (
-        f"aiter.fused_moe._USE_CK_MOE_SORTING={aiter_fused_moe._USE_CK_MOE_SORTING} "
+    assert bool(ck) == aiter_sort._USE_CK_MOE_SORTING, (
+        f"{aiter_sort.__name__}._USE_CK_MOE_SORTING={aiter_sort._USE_CK_MOE_SORTING} "
         f"but AITER_USE_CK_MOE_SORTING={ck} was set before this process started -- "
         "the env var never reached aiter's import-time globals."
     )
-    assert bool(flydsl) == aiter_fused_moe._USE_FLYDSL_MOE_SORTING, (
-        "aiter.fused_moe._USE_FLYDSL_MOE_SORTING="
-        f"{aiter_fused_moe._USE_FLYDSL_MOE_SORTING} but AITER_USE_FLYDSL_MOE_SORTING="
+    assert bool(flydsl) == aiter_sort._USE_FLYDSL_MOE_SORTING, (
+        f"{aiter_sort.__name__}._USE_FLYDSL_MOE_SORTING="
+        f"{aiter_sort._USE_FLYDSL_MOE_SORTING} but AITER_USE_FLYDSL_MOE_SORTING="
         f"{flydsl} was set before this process started -- the env var never "
         "reached aiter's import-time globals."
     )
 
     # Captured before patching, since the patched attribute would resolve to
     # the mock's own (*args, **kwargs) signature instead of the real one.
-    original_moe_sorting_impl = aiter_fused_moe._moe_sorting_impl
+    original_moe_sorting_impl = aiter_sort._moe_sorting_impl
 
     with (
         mock.patch.object(
-            aiter_fused_moe,
+            aiter_sort,
             "_moe_sorting_impl",
             wraps=original_moe_sorting_impl,
         ) as sorting_impl_mock,
         mock.patch.object(
-            aiter_fused_moe,
+            aiter_sort,
             "_flydsl_moe_sorting",
-            wraps=aiter_fused_moe._flydsl_moe_sorting,
+            wraps=aiter_sort._flydsl_moe_sorting,
         ) as flydsl_mock,
     ):
         # Reuses the real correctness/accuracy checking rank_worker already
@@ -885,21 +885,21 @@ def _aiter_mxfp4_sort_backend_worker(
     verbose: bool,
     backend: str,
 ):
-    import aiter.fused_moe as aiter_fused_moe
+    import aiter.moev2.segments.sort as aiter_sort
 
     # Captured before patching: a patched attribute's signature would be the
     # mock's (*args, **kwargs), not the real one.
-    original_moe_sorting_impl = aiter_fused_moe._moe_sorting_impl
-    original_adaptive_sort = aiter_fused_moe._adaptive_moe_sort
+    original_moe_sorting_impl = aiter_sort._moe_sorting_impl
+    original_adaptive_sort = aiter_sort._adaptive_moe_sort
 
     with (
         mock.patch.object(
-            aiter_fused_moe,
+            aiter_sort,
             "_moe_sorting_impl",
             wraps=original_moe_sorting_impl,
         ) as sorting_impl_mock,
         mock.patch.object(
-            aiter_fused_moe,
+            aiter_sort,
             "_adaptive_moe_sort",
             wraps=original_adaptive_sort,
         ) as adaptive_mock,
@@ -926,7 +926,7 @@ def _aiter_mxfp4_sort_backend_worker(
     block_size = bound.arguments["block_size"]
     num_experts = bound.arguments["num_experts"]
     routed_rows = bound.arguments["topk_ids"].numel()
-    aux_uses_opus = aiter_fused_moe._aux_uses_opus(
+    aux_uses_opus = aiter_sort._aux_uses_opus(
         output_aux, block_size, routed_rows, num_experts
     )
     # Assert (don't derive expect_adaptive from) this predicate: otherwise a
@@ -965,10 +965,10 @@ def test_aiter_moe_sort_backend_dispatch_env_matrix_mxfp4(backend: str):
             "(_moe_sorting_impl, _flydsl_moe_sorting, _USE_CK_MOE_SORTING, "
             "_USE_FLYDSL_MOE_SORTING)."
         )
-    import aiter.fused_moe as aiter_fused_moe
+    import aiter.moev2.segments.sort as aiter_sort
 
-    if not hasattr(aiter_fused_moe, "_adaptive_moe_sort") or not hasattr(
-        aiter_fused_moe, "_aux_uses_opus"
+    if not hasattr(aiter_sort, "_adaptive_moe_sort") or not hasattr(
+        aiter_sort, "_aux_uses_opus"
     ):
         pytest.skip(
             "Installed aiter build lacks the MXFP4 adaptive-sort hooks "

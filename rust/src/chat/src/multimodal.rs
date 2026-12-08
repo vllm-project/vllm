@@ -31,7 +31,7 @@ use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, MmKwargsItem};
-use vllm_mm_cache::MmProcessorShmCache;
+use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_tokenizer::parse_checkpoint_json;
@@ -48,17 +48,74 @@ mod input;
 mod item;
 mod models;
 pub(crate) mod preprocessed;
+mod registry;
 mod tensor;
 mod timing;
 mod video;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
+pub(crate) use self::models::register_builtin;
+pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
-pub type MmProcessorCache = MmProcessorShmCache<(MmKwargsItem, Arc<PromptReplacement>)>;
+pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
+
+/// One prepared media item as the SHM processor cache takes and returns it.
+///
+/// The item goes to SHM, and the engine receives an address item in its
+/// place. The writer keeps the prompt replacement and the item's
+/// `keep_on_cpu` fields, and the address item carries those fields too, so
+/// the frontend can still return them (gRPC `prompt_media`). The engine
+/// replaces the whole address item with the cached one.
+#[derive(Debug)]
+pub struct MmCacheItem {
+    pub data: MmKwargsItem,
+    pub replacement: Arc<PromptReplacement>,
+}
+
+/// What the writer keeps beside an item's SHM payload.
+#[derive(Clone, Debug)]
+pub struct MmCacheLocal {
+    replacement: Arc<PromptReplacement>,
+    cpu_fields: MmKwargsItem,
+}
+
+impl MmCacheEntry for MmCacheItem {
+    type Local = MmCacheLocal;
+}
+
+impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
+    fn from(MmCacheItem { data, replacement }: MmCacheItem) -> Self {
+        let cpu_fields = data
+            .iter()
+            .filter(|(_, elem)| elem.field.keep_on_cpu())
+            .map(|(key, elem)| (key.clone(), elem.clone()))
+            .collect();
+        (
+            data,
+            MmCacheLocal {
+                replacement,
+                cpu_fields,
+            },
+        )
+    }
+}
+
+impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
+    fn from((mut data, local): (MmKwargsItem, MmCacheLocal)) -> Self {
+        // An item sent inline already has these fields.
+        for (key, elem) in local.cpu_fields {
+            data.entry(key).or_insert(elem);
+        }
+        Self {
+            data,
+            replacement: local.replacement,
+        }
+    }
+}
 
 /// Resolved multimodal support for one loaded model.
 #[derive(Clone)]
@@ -145,10 +202,12 @@ impl MultimodalModelContext {
 
     /// Resolve a static model processor spec for one loaded model.
     ///
-    /// Local model support ([`models`]) is consulted before the
-    /// `llm-multimodal` registry.
-    fn resolve_model_spec(&self) -> Option<&'static dyn ModelProcessorSpec> {
-        models::lookup_spec(&self.metadata())
+    /// Specs in `registry` are consulted before the `llm-multimodal` registry.
+    fn resolve_model_spec(
+        &self,
+        registry: &MultimodalRegistry,
+    ) -> Option<&'static dyn ModelProcessorSpec> {
+        registry.lookup_spec(&self.metadata())
     }
 
     /// Build a vision preprocessor for one loaded model and modality.
@@ -526,6 +585,7 @@ impl MultimodalModelInfo {
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+        registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let config = match files.config {
             Some(path) => {
@@ -567,7 +627,7 @@ impl MultimodalModelInfo {
             tokenizer: TokenizerResolver(tokenizer),
         };
 
-        let Some(model_spec) = context.resolve_model_spec() else {
+        let Some(model_spec) = context.resolve_model_spec(registry) else {
             // Every limit at 0 is Python's `--language-model-only`.
             let media_disabled = [MmModality::Image, MmModality::Video, MmModality::Audio]
                 .into_iter()
@@ -600,6 +660,7 @@ impl MultimodalModelInfo {
                 "audio_kwargs",
             )?,
             limit_mm_per_prompt,
+            registry,
         )
     }
 
@@ -612,6 +673,7 @@ impl MultimodalModelInfo {
         video_preprocessor_config: PreProcessorConfig,
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
+        registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let (image, video) = Self::resolve_vision_lanes(
             &context,
@@ -667,13 +729,7 @@ impl MultimodalModelInfo {
             return Ok(None);
         }
 
-        let media_connector = Arc::new(MediaConnector::new(
-            // The connector finishes the build (forcing its redirect policy
-            // and DNS resolver). llm-multimodal enables no reqwest TLS
-            // backend; this workspace's `native-tls` feature provides it.
-            reqwest_0_13::Client::builder(),
-            MediaConnectorConfig::default(),
-        )?);
+        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig::default())?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -691,7 +747,7 @@ impl MultimodalModelInfo {
             .map(|modality| {
                 let limit = (limit_mm_per_prompt.get(&modality))
                     .and_then(MmLimitSpec::count)
-                    .or_else(|| models::default_item_limit(&context.metadata(), modality))
+                    .or_else(|| registry.default_item_limit(&context.metadata(), modality))
                     .unwrap_or(DEFAULT_MM_ITEMS_PER_PROMPT);
                 (modality, limit)
             })
@@ -873,6 +929,34 @@ impl MultimodalModelInfo {
         prompt
     }
 
+    fn rewrite_tokenized_markers(
+        &self,
+        token_ids: &mut Vec<u32>,
+        media_parts: &[MediaContentPart],
+    ) -> Result<()> {
+        let specs = [
+            self.image.as_ref().map(|support| &support.spec),
+            self.video.as_ref().map(|support| &support.spec),
+            self.audio.as_ref().map(|support| &support.spec),
+        ];
+        if !specs
+            .into_iter()
+            .flatten()
+            .any(|spec| spec.raw.rendered_marker_for(spec.modality).is_some())
+        {
+            return Ok(());
+        }
+
+        let tokenizer = self.context.tokenizer();
+        let prompt = tokenizer.decode(token_ids, false).map_err(|error| multimodal!("{error}"))?;
+        let rewritten = self.rewrite_rendered_markers(prompt.clone(), media_parts);
+        if rewritten != prompt {
+            *token_ids =
+                tokenizer.encode(&rewritten, false).map_err(|error| multimodal!("{error}"))?;
+        }
+        Ok(())
+    }
+
     fn vision_preprocessing_context(
         &self,
         prompt_token_ids: &[u32],
@@ -1031,6 +1115,16 @@ pub enum InputAudioFormat {
     Mp3,
 }
 
+fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
+    Ok(MediaConnector::new(
+        // The connector finishes the build (forcing its redirect policy
+        // and DNS resolver). llm-multimodal enables no reqwest TLS
+        // backend; this workspace's `native-tls` feature provides it.
+        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::VERSION)),
+        config,
+    )?)
+}
+
 /// Wrap OpenAI base64 audio in a data URL consumed by `MediaConnector`.
 fn input_audio_data_url(data: &str, format: Option<InputAudioFormat>) -> String {
     let mime_type = match format {
@@ -1153,15 +1247,18 @@ impl MultimodalModelInfo {
 
         let mut tail = prompt_token_ids.split_off(start);
         // The expanded prefix takes up context the new media cannot use.
-        let prepared = self
-            .prepare_multimodal(
+        let prepared = async {
+            self.rewrite_tokenized_markers(&mut tail, &media_parts)?;
+            self.prepare_multimodal(
                 media_parts,
                 &mut tail,
                 model_dtype,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
                 mm_cache,
             )
-            .await;
+            .await
+        }
+        .await;
         prompt_token_ids.append(&mut tail);
         let appended = prepared.map_err(|source| match start {
             0 => source,
@@ -1518,7 +1615,8 @@ mod tests {
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
     ) -> Result<Option<MultimodalModelInfo>> {
-        let model_spec = context.resolve_model_spec().expect("model spec should resolve");
+        let registry = models::test_helpers::builtin();
+        let model_spec = context.resolve_model_spec(&registry).expect("model spec should resolve");
         MultimodalModelInfo::from_loaded(
             context,
             model_spec,
@@ -1526,6 +1624,7 @@ mod tests {
             video_preprocessor_config,
             audio_preprocessor_config,
             limit_mm_per_prompt,
+            &registry,
         )
     }
 
@@ -2013,6 +2112,33 @@ mod tests {
         ));
     }
 
+    /// Llama 4 keeps no image field on the CPU, so the CPU subset of its
+    /// image feature is an empty kwargs map, accepted again as a preprocessed
+    /// feature without encoder input.
+    #[tokio::test]
+    async fn features_without_cpu_fields_round_trip_as_empty_kwargs() {
+        let info = llama4_info();
+        let mut tokens = vec![11; 100];
+        tokens.push(LLAMA4_IMAGE_ID);
+        let features = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(features[0].has_encoder_input());
+        let subset: MmFeatures = features.iter().map(MmFeatureSpec::cpu_subset).collect();
+        assert_eq!(subset[0].data, Some(MmKwargsItem::new()));
+
+        let prepared = info.prepare_preprocessed(subset.clone(), tokens.len()).unwrap();
+        assert_eq!(prepared, subset);
+        assert!(!prepared[0].has_encoder_input());
+    }
+
     /// A 640x480 image, which keeps a 30x40 patch grid (300 tokens inside
     /// `<img>`) on Nemotron-H Omni when the token budget allows.
     fn png_640x480() -> MediaContentPart {
@@ -2126,13 +2252,29 @@ mod tests {
     /// before tokenizing, once per video in the request.
     #[test]
     fn rewrites_one_rendered_marker_per_media_item() {
-        let info = nemotron_omni_info();
+        let mut info = nemotron_omni_info();
+        info.context.tokenizer = TokenizerResolver(Arc::new(
+            TestTokenizer::new()
+                .with_regular_token("<SPECIAL_30>", 1030)
+                .with_regular_token("prefix <video>", 1040),
+        ));
         let video = MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
         };
+        let tokenizer = info.context.tokenizer();
+        for (prompt, expected) in [
+            ("prefix <video>\n", "prefix <SPECIAL_30>\n"),
+            ("<video> <SPECIAL_30>", "<SPECIAL_30> <SPECIAL_30>"),
+        ] {
+            let mut tokens = tokenizer.encode(prompt, false).unwrap();
+            info.rewrite_tokenized_markers(&mut tokens, std::slice::from_ref(&video))
+                .unwrap();
+            assert_eq!(tokenizer.decode(&tokens, false).unwrap(), expected);
+        }
+
         let prompt = "<image> <video>\nwhat is a <video> tag?".to_string();
         assert_eq!(
             info.rewrite_rendered_markers(prompt.clone(), &[video]),
@@ -2426,6 +2568,7 @@ mod tests {
             Arc::new(muse_spark_tokenizer()),
             HashMap::new(),
             &std::collections::HashMap::new(),
+            &models::test_helpers::builtin(),
         )
         .unwrap()
         .unwrap();
@@ -2533,7 +2676,10 @@ mod tests {
     #[test]
     fn step5_vl_declares_unlimited_image_modality_only() {
         let info = step5_vl_info();
-        let raw = info.context.resolve_model_spec().expect("step3_vl spec should resolve");
+        let raw = info
+            .context
+            .resolve_model_spec(&models::test_helpers::builtin())
+            .expect("step3_vl spec should resolve");
         let limits = raw.modality_limits(&info.context.metadata()).unwrap();
 
         assert_eq!(limits.get(&Modality::Image), Some(&usize::MAX));
@@ -2580,6 +2726,7 @@ mod tests {
             Arc::new(qwen3_vl_tokenizer()),
             limit_mm_per_prompt,
             &HashMap::new(),
+            &models::test_helpers::builtin(),
         )
     }
 
@@ -2701,7 +2848,9 @@ mod tests {
             config: serde_json::json!({"model_type": "deepseek_v41"}),
             tokenizer: TokenizerResolver(Arc::new(TestTokenizer::new())),
         };
-        let raw = context.resolve_model_spec().expect("deepseek_v41 spec should resolve");
+        let raw = context
+            .resolve_model_spec(&models::test_helpers::builtin())
+            .expect("deepseek_v41 spec should resolve");
         let spec = ResolvedMultimodalSpec::new(raw, Modality::Image);
 
         assert_eq!(spec.primary_key(), "patches");
@@ -3008,7 +3157,10 @@ mod tests {
             config,
             tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
         };
-        assert_eq!(context.resolve_model_spec().unwrap().name(), "qwen3_vl");
+        assert_eq!(
+            context.resolve_model_spec(&models::test_helpers::builtin()).unwrap().name(),
+            "qwen3_vl"
+        );
         let path_matched = from_context(
             context,
             PreProcessorConfig::default(),
@@ -3352,5 +3504,46 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// Some media hosts (e.g. Wikimedia Commons) reject requests without a
+    /// `User-Agent`; Python sends `vLLM/<version>`.
+    #[tokio::test]
+    async fn media_fetch_sends_vllm_user_agent() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut user_agent = None;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > "\r\n".len() {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("user-agent")
+                {
+                    user_agent = Some(value.trim().to_owned());
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .unwrap();
+            user_agent
+        });
+
+        let connector = new_media_connector(MediaConnectorConfig {
+            allow_private_hosts: true,
+            ..MediaConnectorConfig::default()
+        })
+        .unwrap();
+        connector
+            .fetch_image_bytes(llm_multimodal::MediaSource::Url(Arc::new(url)))
+            .await
+            .unwrap();
+
+        let expected = format!("vLLM/{}", vllm_build_info::VERSION);
+        assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
     }
 }
