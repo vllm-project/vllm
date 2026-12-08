@@ -3946,18 +3946,6 @@ class VllmConfig:
             raise ValueError(
                 f"--mamba-ssm-cache-dtype {ssm_dtype} requires BF16 activations"
             )
-        if ssm_dtype == "fp8":
-            from vllm.utils.flashinfer import (
-                _REPLAYSSM_FP8_MIN_FLASHINFER,
-                has_flashinfer_replayssm_fp8_checkpoints,
-            )
-
-            if not has_flashinfer_replayssm_fp8_checkpoints():
-                raise ValueError(
-                    "--mamba-ssm-cache-dtype fp8 requires FlashInfer "
-                    f">= {_REPLAYSSM_FP8_MIN_FLASHINFER}, which bounds FP8 "
-                    "checkpoint scales; use --mamba-ssm-cache-dtype int8"
-                )
         return self
 
     @model_validator(mode="after")

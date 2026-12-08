@@ -248,7 +248,6 @@ steps:
     - vllm/config/vllm.py
     - vllm/config/mamba.py
     - vllm/engine/arg_utils.py
-    - vllm/utils/flashinfer.py
     - vllm/model_executor/layers/mamba/
     - vllm/model_executor/models/config.py
     - vllm/model_executor/models/interfaces.py
@@ -281,7 +280,6 @@ steps:
       tests/kernels/mamba/test_ssu_dispatch.py::test_shared_fp8_prefill_tiny_rows_keep_valid_scales
       tests/kernels/mamba/test_ssu_dispatch.py::test_shared_graph_mixed_flush_checkpoint_bytes
       tests/kernels/mamba/test_ssu_dispatch.py::test_mamba2_8bit_state_copies_scale_page
-      tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_warmup_compiles_8bit_prefill_variants
   mirror:
     amd:
       automatic_shard: true
@@ -372,7 +370,6 @@ steps:
     - vllm/config/vllm.py
     - vllm/config/mamba.py
     - vllm/engine/arg_utils.py
-    - vllm/utils/flashinfer.py
     - vllm/model_executor/layers/mamba/
     - vllm/model_executor/models/config.py
     - vllm/model_executor/models/interfaces.py

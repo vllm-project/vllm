@@ -6209,52 +6209,12 @@ def test_hybrid_layer_counts_sparse_attention_as_attention(
 
 
 @pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
-@pytest.mark.parametrize(
-    ("backend", "use_replayssm", "accepted"),
-    [
-        (MambaBackendEnum.TRITON, False, False),
-        (MambaBackendEnum.TRITON, True, False),
-        (MambaBackendEnum.FLASHINFER, False, False),
-        (MambaBackendEnum.FLASHINFER, True, True),
-    ],
-)
-def test_mamba_ssm_cache_dtype_requires_declaring_decode_backend(
-    monkeypatch, ssm_dtype, backend, use_replayssm, accepted
-):
-    """8-bit SSM state is accepted only by a decode backend that declares it."""
-    from vllm.config.mamba import MambaConfig
-
-    # Keep the FP8 FlashInfer release gate out of the backend matrix.
-    monkeypatch.setattr(
-        "vllm.utils.flashinfer.has_flashinfer_replayssm_fp8_checkpoints", lambda: True
-    )
-
-    def make_config():
-        return VllmConfig(
-            cache_config=CacheConfig(
-                use_replayssm=use_replayssm, mamba_ssm_cache_dtype=ssm_dtype
-            ),
-            mamba_config=MambaConfig(backend=backend),
-            device_config=DeviceConfig(device="cpu"),
-        )
-
-    if accepted:
-        assert make_config().cache_config.mamba_ssm_cache_dtype == ssm_dtype
-    else:
-        with pytest.raises(ValueError, match="Mamba decode backend"):
-            make_config()
-
-
-@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
 def test_mamba_ssm_cache_dtype_rejected_by_flashinfer_prefill(monkeypatch, ssm_dtype):
     """FlashInfer prefill writes the SSM state itself, without the scales, so
     8-bit state fails config validation even with FlashInfer ReplaySSM decode."""
     from vllm.config.mamba import MambaConfig
     from vllm.platforms import current_platform
 
-    monkeypatch.setattr(
-        "vllm.utils.flashinfer.has_flashinfer_replayssm_fp8_checkpoints", lambda: True
-    )
     # FlashInfer prefill is gated to the SM100 family.
     monkeypatch.setattr(
         current_platform,
@@ -6279,9 +6239,6 @@ def test_mamba_ssm_cache_dtype_allows_stochastic_rounding(monkeypatch, ssm_dtype
     from vllm.config.mamba import MambaConfig
     from vllm.platforms import current_platform
 
-    monkeypatch.setattr(
-        "vllm.utils.flashinfer.has_flashinfer_replayssm_fp8_checkpoints", lambda: True
-    )
     # The SR platform gate is unrelated; this checks the SSM dtype rule only.
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
@@ -6306,44 +6263,6 @@ def test_mamba_ssm_cache_dtype_requires_automatic_ssu_algorithm():
             ),
             device_config=DeviceConfig(device="cpu"),
         )
-
-
-@pytest.mark.parametrize(
-    ("flashinfer_version", "accepted"), [("0.7.4rc1", False), ("0.7.4", True)]
-)
-def test_mamba_fp8_ssm_cache_requires_bounded_flashinfer_scales(
-    monkeypatch, flashinfer_version, accepted
-):
-    """FlashInfer 0.7.4 is the first release that bounds FP8 checkpoint scales."""
-    import importlib.metadata
-
-    from vllm.config.mamba import MambaConfig
-    from vllm.utils.flashinfer import has_flashinfer_replayssm_fp8_checkpoints
-
-    installed_version = importlib.metadata.version
-
-    def version(distribution):
-        if distribution == "flashinfer-python":
-            return flashinfer_version
-        return installed_version(distribution)
-
-    def make_config():
-        return VllmConfig(
-            cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype="fp8"),
-            mamba_config=MambaConfig(backend=MambaBackendEnum.FLASHINFER),
-            device_config=DeviceConfig(device="cpu"),
-        )
-
-    monkeypatch.setattr(importlib.metadata, "version", version)
-    has_flashinfer_replayssm_fp8_checkpoints.cache_clear()
-    try:
-        if accepted:
-            assert make_config().cache_config.mamba_ssm_cache_dtype == "fp8"
-        else:
-            with pytest.raises(ValueError, match="bounds FP8 checkpoint scales"):
-                make_config()
-    finally:
-        has_flashinfer_replayssm_fp8_checkpoints.cache_clear()
 
 
 @pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])

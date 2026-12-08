@@ -6,6 +6,7 @@ from typing import Any, Literal, get_args
 
 from pydantic import field_validator
 
+from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES
 from vllm.config.utils import config
 
 
@@ -33,7 +34,6 @@ class MambaBackendEnum(Enum, metaclass=_MambaBackendEnumMeta):
 MambaSSUAlgorithm = Literal["auto", "simple", "vertical", "horizontal"]
 
 _FLOAT_SSM_DTYPES = ("auto", "float32", "float16", "bfloat16")
-_SCALED_SSM_DTYPES = ("int8", "fp8")
 
 
 def decode_backend_ssm_dtypes(
@@ -45,7 +45,7 @@ def decode_backend_ssm_dtypes(
     read and write; only FlashInfer ReplaySSM has one.
     """
     if backend == MambaBackendEnum.FLASHINFER and use_replayssm:
-        return _FLOAT_SSM_DTYPES + _SCALED_SSM_DTYPES
+        return _FLOAT_SSM_DTYPES + QUANTIZED_MAMBA_SSM_DTYPES
     return _FLOAT_SSM_DTYPES
 
 
@@ -56,7 +56,7 @@ def prefill_backend_ssm_dtypes(backend: MambaBackendEnum) -> tuple[str, ...]:
     around it. FlashInfer's fused scan reads and writes the state itself.
     """
     if backend == MambaBackendEnum.TRITON:
-        return _FLOAT_SSM_DTYPES + _SCALED_SSM_DTYPES
+        return _FLOAT_SSM_DTYPES + QUANTIZED_MAMBA_SSM_DTYPES
     return _FLOAT_SSM_DTYPES
 
 

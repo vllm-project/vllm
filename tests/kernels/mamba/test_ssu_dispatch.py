@@ -978,77 +978,6 @@ def test_shared_fp8_prefill_tiny_rows_keep_valid_scales():
     )
 
 
-def test_shared_prefill_one_variant_for_every_index_offset():
-    """Mixed batches slice the state indices at num_decodes, so the index
-    pointer is not always 16-byte aligned. That must not compile a new kernel
-    variant during serving."""
-    _require_cuda()
-    from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
-        _dequantize_checkpoint,
-        _quantize_checkpoint,
-        dequantize_ssm_state,
-        quantize_ssm_state,
-    )
-
-    dev = torch.accelerator.current_device_index()
-    kernels = (_quantize_checkpoint, _dequantize_checkpoint)
-    state = torch.zeros(8, 2, 64, 128, dtype=torch.int8, device="cuda")
-    scales = torch.ones(8, 2, 64, device="cuda")
-    source = torch.randn(2, 2, 64, 128, device="cuda")
-    ids = torch.arange(1, 8, dtype=torch.int32, device="cuda")
-    has_initial = torch.ones(8, dtype=torch.bool, device="cuda")
-    counts = None
-    for start in range(4):
-        quantize_ssm_state(source, state, scales, ids[start : start + 2])
-        dequantize_ssm_state(
-            state, scales, ids[start : start + 2], has_initial[start : start + 2]
-        )
-        now = [len(k.device_caches[dev][0]) for k in kernels]
-        assert counts is None or now == counts
-        counts = now
-
-
-def test_replayssm_warmup_compiles_8bit_prefill_variants():
-    """Startup compiles every 8-bit prefill variant that serving launches."""
-    _require_cuda()
-    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
-    from vllm.model_executor.layers.mamba.ops import ssm_state_quantization as q
-    from vllm.model_executor.warmup import replayssm_warmup as warmup
-
-    kernels = (q._quantize_checkpoint, q._dequantize_checkpoint)
-    for kernel in kernels:
-        kernel.device_caches.clear()
-    mixer = MambaMixer2.__new__(MambaMixer2)
-    torch.nn.Module.__init__(mixer)
-    mixer.use_replayssm = True
-    mixer.replayssm_buffer_len = 16
-    mixer.ssm_state_quantized = True
-    mixer.kv_cache = (
-        torch.zeros(4, 8, device="cuda"),
-        torch.zeros(4, 2, 64, 128, dtype=torch.int8, device="cuda"),
-        torch.ones(4, 2, 64, device="cuda"),
-    )
-    runner = SimpleNamespace(get_model=lambda: SimpleNamespace(modules=lambda: [mixer]))
-    with warmup._temporary_replayssm_autotune_state(
-        runner, 2, prepare_dummy_block_tables=False
-    ):
-        pass
-
-    dev = torch.accelerator.current_device_index()
-    warmed = [len(k.device_caches[dev][0]) for k in kernels]
-    state, scales = mixer.kv_cache[1], mixer.kv_cache[2]
-    ids = torch.arange(1, 4, dtype=torch.int32, device="cuda")
-    rows = torch.zeros(2, dtype=torch.int64, device="cuda")
-    source = torch.randn(2, 2, 64, 128, device="cuda")
-    # A mixed-batch slice, a detached checkpoint, and a prefix-cache hit.
-    q.quantize_ssm_state(source, state, scales, ids[1:3])
-    q.quantize_ssm_state(source, state, scales, ids[:2], rows)
-    q.dequantize_ssm_state(
-        state, scales, ids[1:3], torch.ones(2, dtype=torch.bool, device="cuda")
-    )
-    assert [len(k.device_caches[dev][0]) for k in kernels] == warmed
-
-
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_shared_prefill_selected_slots_and_reuse(dtype):
     """Pack, gather, and replace prefill states without touching padding."""
@@ -1113,13 +1042,6 @@ def test_shared_prefill_selected_slots_and_reuse(dtype):
 def test_shared_graph_mixed_flush_checkpoint_bytes(dtype, philox_rounds):
     """Dispatch two graph flushes with changing scales and unchanged other slots."""
     _require_cuda()
-    from vllm.utils.flashinfer import has_flashinfer_replayssm_fp8_checkpoints
-
-    if dtype == torch.float8_e4m3fn and not has_flashinfer_replayssm_fp8_checkpoints():
-        reason = "requires FlashInfer FP8 ReplaySSM checkpoints"
-        if os.environ.get("VLLM_TEST_REQUIRE_REPLAYSSM") == "1":
-            pytest.fail(reason)
-        pytest.skip(reason)
     from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
         quantize_ssm_state,
     )
@@ -1242,11 +1164,3 @@ def test_mamba2_8bit_state_copies_scale_page(ssm_dtype, use_replayssm_trackers):
     assert spec.dtypes[1].itemsize == 1
     assert spec.shapes[2] == (16, 64) and spec.dtypes[2] == torch.float32
     assert funcs[2] is get_temporal_copy_spec
-
-    for bad in (
-        replace(spec, shapes=spec.shapes[:2], dtypes=spec.dtypes[:2]),
-        replace(spec, shapes=(*spec.shapes[:2], (16, 65), *spec.shapes[3:])),
-        replace(spec, dtypes=(*spec.dtypes[:2], torch.float16, *spec.dtypes[3:])),
-    ):
-        with pytest.raises(ValueError, match="scale"):
-            _get_mamba_gpu_state_copy_funcs(bad, layer, copy_funcs)

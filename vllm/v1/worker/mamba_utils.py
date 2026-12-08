@@ -716,23 +716,10 @@ def _mamba2_ssm_scale_pages(spec: MambaSpec) -> int:
     The FP32 `(heads, head_dim)` scale page directly follows the SSM state and
     must move with it.
     """
-    if (
-        spec.mamba_type != MambaAttentionBackendEnum.MAMBA2
-        or len(spec.dtypes) < 2
-        or spec.dtypes[1] not in (torch.int8, torch.float8_e4m3fn)
-    ):
-        return 0
-    if (
-        len(spec.shapes) < 3
-        or len(spec.dtypes) != len(spec.shapes)
-        or spec.dtypes[2] != torch.float32
-        or tuple(spec.shapes[2]) != tuple(spec.shapes[1][:2])
-    ):
-        raise ValueError(
-            "8-bit Mamba2 SSM state requires an FP32 (heads, head_dim) scale "
-            "page right after it"
-        )
-    return 1
+    return int(
+        spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
+        and spec.dtypes[1] in (torch.int8, torch.float8_e4m3fn)
+    )
 
 
 def _get_mamba_gpu_state_copy_funcs(

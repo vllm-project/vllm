@@ -10,7 +10,6 @@ import pytest
 import vllm.envs as envs
 from vllm import SamplingParams
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_replayssm_fp8_checkpoints
 from vllm.v1.metrics.reader import Counter
 
 from ...models.utils import check_logprobs_close
@@ -100,10 +99,6 @@ FLASHINFER_PROMPTS = [
 requires_flashinfer_replayssm_materialization = pytest.mark.skipif(
     not (HAS_FLASHINFER_CHECKPOINTING_SSU and HAS_FLASHINFER_REPLAYSSM_MATERIALIZE),
     reason="FlashInfer ReplaySSM materialization APIs not available",
-)
-requires_flashinfer_replayssm_fp8_checkpoints = pytest.mark.skipif(
-    not has_flashinfer_replayssm_fp8_checkpoints(),
-    reason="Installed FlashInfer does not bound FP8 checkpoint scales",
 )
 
 
@@ -439,12 +434,7 @@ def _check_replayssm_prefix_caching(
     [
         pytest.param(True, None, id="align-ngram-t4"),
         pytest.param(False, None, id="align-stp"),
-        pytest.param(
-            False,
-            "fp8",
-            id="align-fp8",
-            marks=requires_flashinfer_replayssm_fp8_checkpoints,
-        ),
+        pytest.param(False, "fp8", id="align-fp8"),
         pytest.param(False, "int8", id="align-int8"),
     ],
 )

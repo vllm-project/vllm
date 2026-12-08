@@ -100,8 +100,7 @@ vllm serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
 Replace `int8` with `fp8` for FP8 E4M3FN state.
 The stochastic-rounding options control decode state writes. Prefill conversion uses nearest rounding.
 Quantization can change model output.
-The FlashInfer kernel requires Mamba2 head dimension 64, state size 128, BF16 activations, the automatic SSU algorithm, and FlashInfer 0.7.2 or newer.
-FP8 requires FlashInfer 0.7.4 or newer, which bounds FP8 scales for tiny state rows.
+The FlashInfer kernel requires Mamba2 head dimension 64, state size 128, BF16 activations, and the automatic SSU algorithm.
 
 ### Gated DeltaNet ReplaySSM
 
