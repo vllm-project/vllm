@@ -2,10 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::num::NonZeroU32;
-use std::sync::Once;
 
 use itertools::Itertools as _;
-use tracing::{debug, warn};
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
@@ -26,8 +24,9 @@ use crate::routes::openai::utils::{
     resolve_beam_search, resolve_generation_prompt_truncation, resolve_n,
 };
 use crate::utils::{
-    ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id, strip_system_billing_headers,
+    RenderMessagesReason, ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params,
+    merge_kv_transfer_params, resolve_forwarded_prompt_token_ids, resolve_session_id,
+    strip_system_billing_headers, take_kv_prompt_token_ids,
 };
 
 /// Lowered chat request plus the public response metadata carried by every SSE
@@ -75,8 +74,6 @@ pub(super) struct ResponseOptions {
     pub is_named_tool_choice: bool,
 }
 
-static FORWARDED_PROMPT_TOKEN_IDS_IGNORED_ONCE: Once = Once::new();
-
 /// Take the prompt token IDs a prefill stage forwarded in
 /// `kv_transfer_params`, like Python's `_reused_prompt_token_ids`.
 ///
@@ -86,63 +83,17 @@ pub(super) fn take_forwarded_prompt_token_ids(
     request: &mut ChatCompletionRequest,
     trusted: bool,
 ) -> Result<Option<Vec<u32>>, ApiError> {
-    let Some(params) = request.kv_transfer_params.as_mut() else {
-        return Ok(None);
+    let token_ids = take_kv_prompt_token_ids(request.kv_transfer_params.as_mut());
+    let render_reason = if request.echo {
+        Some(RenderMessagesReason::Echo)
+    } else if request.return_prompt_text == Some(true) {
+        Some(RenderMessagesReason::ReturnPromptText)
+    } else if request.media_modalities().next().is_some() {
+        Some(RenderMessagesReason::Media)
+    } else {
+        None
     };
-    let token_ids = params.remove("prompt_token_ids");
-    // Forwarded features only have meaning together with the ids.
-    params.remove("prompt_features");
-    let Some(token_ids) = token_ids.filter(|token_ids| !token_ids.is_null()) else {
-        return Ok(None);
-    };
-    if request.echo {
-        debug!(
-            "Ignoring kv_transfer_params['prompt_token_ids']: \
-             echo is set, so messages are rendered instead."
-        );
-        return Ok(None);
-    }
-    if request.return_prompt_text == Some(true) {
-        debug!(
-            "Ignoring kv_transfer_params['prompt_token_ids']: \
-             return_prompt_text is set, so messages are rendered instead."
-        );
-        return Ok(None);
-    }
-    if request.media_modalities().next().is_some() {
-        debug!(
-            "Ignoring kv_transfer_params['prompt_token_ids']: \
-             messages have non-text content and are rendered instead."
-        );
-        return Ok(None);
-    }
-    // Without a connector, accepting forwarded ids would skip chat templating
-    // and tokenization on any client-supplied text.
-    if !trusted {
-        FORWARDED_PROMPT_TOKEN_IDS_IGNORED_ONCE.call_once(|| {
-            warn!(
-                "Ignoring kv_transfer_params['prompt_token_ids']: the server has no KV \
-                 transfer connector configured for prompt id reuse and \
-                 --enable-prompt-token-ids is not set, so messages are rendered instead. \
-                 Set --enable-prompt-token-ids to keep reusing ids forwarded by a trusted \
-                 caller."
-            );
-        });
-        return Ok(None);
-    }
-    let invalid = || {
-        ApiError::invalid_request(
-            "`kv_transfer_params['prompt_token_ids']` must be a non-empty list of \
-             non-negative integers.",
-            Some("kv_transfer_params.prompt_token_ids"),
-        )
-    };
-    let token_ids = token_ids.as_array().filter(|ids| !ids.is_empty()).ok_or_else(invalid)?;
-    let token_ids = token_ids
-        .iter()
-        .map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()).ok_or_else(invalid))
-        .try_collect()?;
-    Ok(Some(token_ids))
+    resolve_forwarded_prompt_token_ids(token_ids, trusted, render_reason)
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat

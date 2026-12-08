@@ -47,7 +47,10 @@ use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    EventExt as _, RenderMessagesReason, resolve_forwarded_prompt_token_ids,
+    resolve_request_context, sse_response, take_kv_prompt_token_ids, unix_timestamp,
+};
 
 /// Create one response (`POST /v1/responses`).
 pub async fn create_responses(
@@ -55,14 +58,21 @@ pub async fn create_responses(
     headers: HeaderMap,
     body: Result<Json<ResponsesRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
+    let Json(mut body) = body?;
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
     let lora_resolution = state
         .resolve_model_with_loras(body.model.as_deref().filter(|model| !model.is_empty()))
         .await;
 
-    let prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
+    let forwarded_prompt_token_ids = take_kv_prompt_token_ids(body.kv_transfer_params.as_mut());
+    let mut prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
+    let chat_request = &mut prepared.chat_request;
+    chat_request.forwarded_prompt_token_ids = resolve_forwarded_prompt_token_ids(
+        forwarded_prompt_token_ids,
+        state.api_server_options.trust_forwarded_prompt_token_ids,
+        chat_request.has_multimodal().then_some(RenderMessagesReason::Media),
+    )?;
     validate_max_output_tokens(
         "max_output_tokens",
         prepared.chat_request.sampling_params.max_tokens,

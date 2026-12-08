@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
+use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use asynk_strim_attr::{TryYielder, try_stream};
@@ -14,11 +15,12 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt as _, pin_mut};
+use itertools::Itertools as _;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror_ext::AsReport;
-use tracing::trace;
+use tracing::{debug, trace, warn};
 use uuid::Uuid;
 use vllm_chat::{ChatContent, ChatContentPart};
 
@@ -192,6 +194,94 @@ pub fn merge_kv_transfer_params(
         );
     }
     xargs
+}
+
+/// Remove the pre-rendered prompt that a prefill stage forwarded in
+/// `kv_transfer_params`, so neither `prompt_token_ids` nor `prompt_features`
+/// reaches the engine. Returns the forwarded ids, unvalidated.
+pub(crate) fn take_kv_prompt_token_ids(
+    kv_transfer_params: Option<&mut HashMap<String, Value>>,
+) -> Option<Value> {
+    let params = kv_transfer_params?;
+    let token_ids = params.remove("prompt_token_ids");
+    // Forwarded features only have meaning together with the ids.
+    params.remove("prompt_features");
+    token_ids.filter(|token_ids| !token_ids.is_null())
+}
+
+/// Why a request renders `messages` even when prompt token ids were forwarded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RenderMessagesReason {
+    /// `echo` returns the rendered prompt.
+    Echo,
+    /// `return_prompt_text` returns the rendered prompt.
+    ReturnPromptText,
+    /// The messages carry media that the model has to see.
+    Media,
+}
+
+impl RenderMessagesReason {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Echo => "echo is set, so messages are rendered instead.",
+            Self::ReturnPromptText => {
+                "return_prompt_text is set, so messages are rendered instead."
+            }
+            Self::Media => "messages have non-text content and are rendered instead.",
+        }
+    }
+}
+
+static FORWARDED_PROMPT_TOKEN_IDS_IGNORED_ONCE: Once = Once::new();
+
+/// Decide whether to submit the prompt token ids taken by
+/// [`take_kv_prompt_token_ids`] in place of rendering `messages`, like
+/// Python's `_reused_prompt_token_ids`.
+///
+/// Returns `None` when `messages` must be rendered instead: a request with a
+/// `render_reason`, or a server that does not trust forwarded ids.
+pub(crate) fn resolve_forwarded_prompt_token_ids(
+    token_ids: Option<Value>,
+    trusted: bool,
+    render_reason: Option<RenderMessagesReason>,
+) -> Result<Option<Vec<u32>>, ApiError> {
+    let Some(token_ids) = token_ids else {
+        return Ok(None);
+    };
+    if let Some(reason) = render_reason {
+        debug!(
+            "Ignoring kv_transfer_params['prompt_token_ids']: {}",
+            reason.describe()
+        );
+        return Ok(None);
+    }
+    // Without a connector, accepting forwarded ids would skip chat templating
+    // and tokenization on any client-supplied text.
+    if !trusted {
+        FORWARDED_PROMPT_TOKEN_IDS_IGNORED_ONCE.call_once(|| {
+            warn!(
+                "Ignoring kv_transfer_params['prompt_token_ids']: the server has no KV \
+                 transfer connector configured for prompt id reuse and \
+                 --enable-prompt-token-ids is not set, so messages are rendered instead. \
+                 Set --enable-prompt-token-ids to keep reusing ids forwarded by a trusted \
+                 caller."
+            );
+        });
+        return Ok(None);
+    }
+    let invalid = || {
+        ApiError::invalid_request(
+            "`kv_transfer_params['prompt_token_ids']` must be a non-empty list of \
+             non-negative integers.",
+            Some("kv_transfer_params.prompt_token_ids"),
+        )
+    };
+    let token_ids = token_ids.as_array().filter(|ids| !ids.is_empty()).ok_or_else(invalid)?;
+    let token_ids = token_ids
+        .iter()
+        .map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()).ok_or_else(invalid))
+        .try_collect()?;
+    Ok(Some(token_ids))
 }
 
 /// Merge `ec_transfer_params` into the `vllm_xargs` map, mirroring the Python

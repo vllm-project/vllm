@@ -1170,3 +1170,106 @@ async fn log_outputs_logs_messages_tool_calls_and_stream_deltas() {
         INFO message=generated response stream="delta" output="[tool_calls: {\"city\":\"Paris\"}]" finish_reason="tool_use"
         INFO message=generated response stream="complete" output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="tool_use""#]].assert_eq(&logs.join("\n---\n"));
 }
+
+/// A trusted server submits forwarded ids instead of rendering `messages`,
+/// keeps the reasoning parser kwargs, and strips the ids and their features
+/// from the transfer params the engine sees, as on chat completions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_submit_trusted_forwarded_prompt_token_ids() {
+    let (mut app, engine_task) =
+        test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), true, |request| {
+            assert_eq!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+            assert_eq!(
+                engine_kv_transfer_params(request),
+                Some(&json!({"do_remote_prefill": true}))
+            );
+            assert_eq!(
+                request
+                    .reasoning_parser_kwargs
+                    .as_ref()
+                    .map(|kwargs| &kwargs.chat_template_kwargs["enable_thinking"]),
+                Some(&json!(false))
+            );
+        })
+        .await;
+
+    let mut body = messages_request();
+    body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    body["kv_transfer_params"] = json!({
+        "prompt_token_ids": [10, 20, 30],
+        "prompt_features": {"mm_hashes": []},
+        "do_remote_prefill": true
+    });
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["usage"]["input_tokens"], 3, "{response}");
+    engine_task.await.expect("mock engine task");
+}
+
+/// Without a KV connector or `--enable-prompt-token-ids`, forwarded ids are
+/// dropped and `messages` are rendered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_render_when_forwarded_ids_untrusted() {
+    let (mut app, engine_task) =
+        test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), false, |request| {
+            assert_ne!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+            assert_eq!(
+                engine_kv_transfer_params(request),
+                Some(&json!({"do_remote_prefill": true}))
+            );
+        })
+        .await;
+
+    let mut body = messages_request();
+    body["kv_transfer_params"] = json!({
+        "prompt_token_ids": [10, 20, 30],
+        "prompt_features": {"mm_hashes": []},
+        "do_remote_prefill": true
+    });
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_ne!(response["usage"]["input_tokens"], 3, "{response}");
+    engine_task.await.expect("mock engine task");
+}
+
+/// Media must reach the model, so even a trusted server renders messages that
+/// carry an image.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_render_media_with_trusted_forwarded_ids() {
+    let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
+    let (mut app, engine_task) =
+        test_app_with_forwarded_prompt_token_ids(backend, true, |request| {
+            assert_ne!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+            assert_eq!(request.mm_features.as_ref().map(Vec::len), Some(1));
+            assert_eq!(engine_kv_transfer_params(request), Some(&json!({})));
+        })
+        .await;
+
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png",
+        "data": TINY_PNG_DATA_URI.strip_prefix("data:image/png;base64,").unwrap()
+    }});
+    let mut body = messages_request();
+    body["messages"] = json!([{"role": "user", "content": [image]}]);
+    body["kv_transfer_params"] = json!({"prompt_token_ids": [10, 20, 30]});
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.expect("mock engine task");
+}
+
+/// A trusted server checks the ids' shape and reports it in the Messages error
+/// envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_reject_malformed_forwarded_prompt_token_ids() {
+    let (mut app, _engine_task) =
+        test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), true, |_| {}).await;
+    let mut body = messages_request();
+    body["kv_transfer_params"] = json!({"prompt_token_ids": [-1]});
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    expect_test::expect![[r#"{"type":"error","error":{"type":"invalid_request_error","message":"`kv_transfer_params['prompt_token_ids']` must be a non-empty list of non-negative integers."}}"#]].assert_eq(&response.to_string());
+}
