@@ -4,6 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from openai.types.chat.chat_completion_audio import (
@@ -18,26 +19,31 @@ from pydantic import (
     model_validator,
 )
 
+import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
     PRIORITY_MIN,
     AnyResponseFormat,
+    BadWordsParam,
     DeltaMessage,
     FunctionCall,
     FunctionDefinition,
     MMPayload,
     PerRequestMetrics,
     StopParam,
+    StopTokenIdsParam,
     StreamOptions,
     ToolCall,
     TopLogprobsParam,
     resolve_return_mm_kwargs_alias,
     structured_outputs_from_response_format,
+    validate_beam_search_request,
     validate_cache_salt,
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
 )
+from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -47,12 +53,10 @@ from vllm.renderers import (
     ChatParams,
     ReasoningEffort,
     TokenizeParams,
-    map_reasoning_effort,
     merge_kwargs,
 )
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
     has_non_text_content,
 )
 from vllm.sampling_params import (
@@ -73,6 +77,25 @@ logger = init_logger(__name__)
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
+
+
+def _coerce_tool_calls_to_list(tool_calls: Any) -> Any:
+    """Materialize one-shot tool_calls iterators without crashing on bad types.
+
+    Generators must be converted to lists before union-type matching, but
+    `list()` on a non-iterable scalar (for example `tool_calls: 1`) raises
+    `TypeError`, which escapes Pydantic as an HTTP 500. Non-iterable scalars
+    are surfaced so field validation can reject them (400). Strings and
+    mappings are left to field validation, and handling of empty
+    string/object — normalized to [] — is unchanged by this patch.
+    """
+    if tool_calls is None or isinstance(tool_calls, list):
+        return tool_calls
+    if isinstance(tool_calls, (str, bytes, bytearray, Mapping)) or not isinstance(
+        tool_calls, Iterable
+    ):
+        return tool_calls
+    return list(tool_calls)
 
 
 class ChatMessage(OpenAIBaseModel):
@@ -288,12 +311,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     # --8<-- [start:chat-completion-sampling-params]
     use_beam_search: bool = False
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     repetition_penalty: float | None = None
     watermarking: bool | None = None
     length_penalty: float = 1.0
-    stop_token_ids: list[int] | None = []
+    stop_token_ids: StopTokenIdsParam = []
     include_stop_str_in_output: bool = False
     ignore_eos: bool = False
     min_tokens: int = 0
@@ -303,9 +326,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
     truncation_side: Literal["left", "right"] | None = Field(
         default=None,
         description=(
-            "Which side to truncate from when truncate_prompt_tokens is active. "
-            "'right' keeps the first N tokens. "
-            "'left' keeps the last N tokens."
+            "'left' truncates from the start. 'right' truncates from the end. "
+            "Special tokens that the tokenizer adds when add_special_tokens is set "
+            "(such as BOS) are kept and take slots within the truncate_prompt_tokens "
+            "limit, unless there are more of them than the limit. Tokens from the "
+            "chat template are part of the text and can be cut. Multimodal prompts "
+            "are sliced without this exception."
         ),
     )
     prompt_logprobs: int | None = None
@@ -322,7 +348,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
     allowed_token_ids: list[int] | None = None
-    bad_words: list[str] = Field(default_factory=list)
+    bad_words: BadWordsParam = Field(default_factory=list)
     # --8<-- [end:chat-completion-sampling-params]
 
     # --8<-- [start:chat-completion-extra-params]
@@ -491,9 +517,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
         description=(
             "What the render response's `features` carry for multimodal "
             "items. 'tensors' serializes the processed tensors into "
-            "`kwargs_data` and `mm_metadata`. 'none' sets both to null for "
-            "callers that need only the token layout and item hashes, such as "
-            "cache-aware routers. Do not send a 'none' response to "
+            "`kwargs_data` and `mm_metadata`. 'metadata' sets `kwargs_data` to "
+            "null and keeps `mm_metadata` for prefill with "
+            "`ec_transfer_params`. 'none' sets both to null for callers that "
+            "need only the token layout and item hashes, such as cache-aware "
+            "routers. `mm_metadata` is null if any modality has no metadata, "
+            "which 'metadata' rejects. Do not send a 'none' response to "
             "`/inference/v1/generate` which reads a null `kwargs_data` as "
             "every item being cached. Only supported on the render endpoints. "
             "Ignored on regular generation endpoints."
@@ -552,7 +581,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         "can detect such behavior and terminate early, saving time and tokens.",
     )
 
-    stream_interval: Annotated[int, Field(ge=1)] | None = Field(
+    stream_interval: Annotated[int, Field(ge=1, le=_INT64_MAX)] | None = Field(
         default=None,
         description=(
             "Number of tokens to batch into each streamed chunk. Raises the "
@@ -598,7 +627,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 continue
             tool_calls = msg.get("tool_calls")
             if tool_calls is not None and not isinstance(tool_calls, list):
-                msg["tool_calls"] = list(tool_calls)
+                msg["tool_calls"] = _coerce_tool_calls_to_list(tool_calls)
             reasoning_content = msg.pop("reasoning_content", None)
             if reasoning_content is not None and msg.get("reasoning") is None:
                 msg["reasoning"] = reasoning_content
@@ -619,7 +648,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 continue
             tool_calls = msg.get("tool_calls")
             if tool_calls is not None and not isinstance(tool_calls, list):
-                msg["tool_calls"] = list(tool_calls)
+                msg["tool_calls"] = _coerce_tool_calls_to_list(tool_calls)
         return self
 
     _grammar_from_parser: bool = PrivateAttr(default=False)
@@ -644,39 +673,21 @@ class ChatCompletionRequest(OpenAIBaseModel):
             return parser.is_reasoning_end(prompt_token_ids)
         return None
 
-    def build_chat_params(
-        self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-        reasoning_effort_map: dict[str, str] | None = None,
-    ) -> ChatParams:
-        reasoning_effort = map_reasoning_effort(
-            self.reasoning_effort, reasoning_effort_map
-        )
-
+    def build_chat_params(self) -> ChatParams:
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
-            reasoning_effort=reasoning_effort,
         )
 
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
         return ChatParams(
-            chat_template=self.chat_template or default_template,
-            chat_template_content_format=default_template_content_format,
+            chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
+            reasoning_effort=self.reasoning_effort,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
             # model-visible tool-choice instruction only for requests with a
@@ -878,11 +889,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def check_logprobs(cls, data):
         if not isinstance(data, dict):
             return data
-        if data.get("logprob_token_ids") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`logprob_token_ids` is not supported with beam search.",
-                parameter="logprob_token_ids",
-            )
+        validate_beam_search_request(data)
 
         if data.get("logprob_token_ids") and not data.get("logprobs"):
             raise VLLMValidationError(
@@ -895,13 +902,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         # reach the comparisons below and raise TypeError -> HTTP 500. Reject
         # it here so the client gets a clean 400 instead.
         for field_name in ("prompt_logprobs", "top_logprobs"):
-            field_value = data.get(field_name)
-            if field_value is not None and not isinstance(field_value, (int, float)):
-                raise VLLMValidationError(
-                    f"`{field_name}` must be an integer.",
-                    parameter=field_name,
-                    value=field_value,
-                )
+            validate_integer_input(data.get(field_name), field_name)
         if (prompt_logprobs := data.get("prompt_logprobs")) is not None:
             if data.get("stream") and (prompt_logprobs > 0 or prompt_logprobs == -1):
                 raise VLLMValidationError(
@@ -1153,7 +1154,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     """
 
     messages: list[Annotated[list[ChatCompletionMessageParam], Field(min_length=1)]] = (
-        Field(..., min_length=1)
+        Field(..., min_length=1, max_length=envs.VLLM_MAX_COMPLETION_PROMPTS)
     )
     model: str | None = None
 
@@ -1186,7 +1187,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     # vLLM extensions
     best_of: int | None = None
     use_beam_search: bool = False
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     repetition_penalty: float | None = None
     watermarking: bool | None = None

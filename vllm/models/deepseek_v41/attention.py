@@ -374,6 +374,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         backend. A platform subclass returns one with its own builder."""
         return DeepseekV4IndexerCache
 
+    @classmethod
+    def _wo_a_quant_config(
+        cls, quant_config: QuantizationConfig | None
+    ) -> QuantizationConfig | None:
+        return quant_config
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -487,7 +493,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.n_groups * self.o_lora_rank,
             n_groups=self.n_groups,
             bias=False,
-            quant_config=quant_config,
+            quant_config=self._wo_a_quant_config(quant_config),
             return_bias=False,
             prefix=f"{prefix}.wo_a",
         )
@@ -520,7 +526,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         self.indexer_rotary_emb = self.rotary_emb
         self.topk_indices_buffer = topk_indices_buffer
-        self.candidate_block_buffer = candidate_block_buffer
 
         # Register with compilation context for metadata lookup. Done before
         # indexer/compressor creation so consumers can resolve their source

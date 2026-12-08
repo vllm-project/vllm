@@ -129,7 +129,7 @@ class TrtLlmMxfp4ExpertsBase:
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -138,6 +138,7 @@ class TrtLlmMxfp4ExpertsBase:
         return activation in (
             MoEActivation.SWIGLUOAI,
             MoEActivation.SILU,
+            MoEActivation.RELU2_NO_MUL,
         )
 
     @staticmethod
@@ -463,12 +464,17 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
         # launch can leave the top-k reduction to a deferring consumer.
         M = x_quant.size(0)
         chunk_size = self._max_supported_tokens(topk, global_num_experts)
-        defer = chunk_size >= M and self.moe_config.should_defer_moe_finalize(M)
+        hooked = self._uses_post_gemm2_hook(M)
+        defer = (
+            not hooked
+            and chunk_size >= M
+            and self.moe_config.should_defer_moe_finalize(M)
+        )
         unfinalized: UnfinalizedMoEOutput | None = None
         for start in range(0, M, chunk_size):
             end = min(start + chunk_size, M)
             unfinalized = self._invoke_kernel(
-                None if defer else output[start:end],
+                None if defer or hooked else output[start:end],
                 x_quant[start:end],
                 None if x_scale is None else x_scale[start:end],
                 topk_ids[start:end],
@@ -481,8 +487,12 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
                 local_expert_offset,
                 topk,
             )
+            if hooked:
+                assert unfinalized is not None
+                unfinalized.topk_ids = topk_ids[start:end]
+                self._run_post_gemm2_hook(unfinalized, output[start:end])
 
-        return unfinalized
+        return None if hooked else unfinalized
 
 
 class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsModularBase):

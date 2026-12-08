@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
@@ -54,6 +54,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -73,6 +74,35 @@ logger = init_logger(__name__)
 # so when the per-rank head count is below MIN_HEADS_FOR_BF16_PREFILL we use the mixed
 # batch mode (#1).
 MIN_HEADS_FOR_BF16_PREFILL = 32
+
+# Mixed batch mode runs prefill steps through the decode kernel, whose transient
+# memory grows with the token count; longer steps run in chunks of this many
+# tokens (about 1/4 the transient memory of one call at 32k tokens, for a
+# small slowdown).
+FP8_MIXED_BATCH_CHUNK_TOKENS = 8192
+
+
+def fp8_mixed_batch_chunk_tokens(num_heads: int) -> int:
+    """Tokens per mixed-batch kernel call. FP8_MIXED_BATCH_CHUNK_TOKENS is
+    for 64 padded heads; ShardQ calls attend every head (up to 128 padded), so
+    they take proportionally fewer tokens at the same transient memory."""
+    padded_heads = FlashMLASparseImpl._compute_fp8_decode_padded_heads(num_heads)
+    return max(1, FP8_MIXED_BATCH_CHUNK_TOKENS * 64 // padded_heads)
+
+
+# The fp8 sparse decode kernel runs 64 or 128 query heads.
+FP8_SPARSE_DECODE_MAX_HEADS = 128
+
+
+def use_fp8_mixed_batch(
+    num_heads: int, use_hisparse: bool, pcp_dcp_kv_gather: bool
+) -> bool:
+    return (
+        num_heads < MIN_HEADS_FOR_BF16_PREFILL
+        and not use_hisparse
+        and not pcp_dcp_kv_gather
+    )
+
 
 # Under DCP each rank owns ~1/dcp of the top-k slots. From this many tokens on,
 # compacting them to the row front and bounding the kernel with `topk_length`
@@ -295,6 +325,10 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
         scheduler_metadata: FlashMLASchedMeta
         dummy_block_table: torch.Tensor
         cache_lens: torch.Tensor
+        # Mixed-batch chunks, keyed by chunk length; shared across layers.
+        chunk_scheduler_metadata: dict[int, FlashMLASchedMeta] = field(
+            default_factory=dict
+        )
 
     @dataclass(slots=True)
     class FP8SeparatePrefillDecode:
@@ -340,6 +374,8 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
 
         decode: Decode | None = None
         prefill: Prefill | None = None
+
+        is_shardq_local: bool = False
 
     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
     fp8_use_mixed_batch: bool = False
@@ -389,6 +425,39 @@ def _resolve_decode_rows(
     return num_decode_tokens // decode_query_len, num_decode_tokens, decode_query_len
 
 
+def _localize_prefill_chunks(
+    query_start_loc_cpu: torch.Tensor,
+    num_decodes: int,
+    chunks: list["FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk"],
+    local_ids: np.ndarray,
+) -> tuple[np.ndarray, list[tuple[int, int, int]]]:
+    """Per-token prefill request ids of a ShardQ rank's tokens, and the
+    `(chunk index, start, stop)` of each full-batch chunk holding some of them."""
+    bounds = query_start_loc_cpu[num_decodes:].numpy()
+    bounds = bounds - bounds[0]
+    request_ids = np.searchsorted(bounds[1:], local_ids, side="right").astype(np.int32)
+
+    ranges = []
+    for index, chunk in enumerate(chunks):
+        start = int(np.searchsorted(request_ids, chunk.req_start_idx, side="left"))
+        end = int(
+            np.searchsorted(
+                request_ids,
+                chunk.req_start_idx + len(chunk.block_table),
+                side="left",
+            )
+        )
+        if end != start:
+            ranges.append((index, start, end))
+
+    covered = sum(end - start for _, start, end in ranges)
+    assert covered == len(local_ids), (
+        "ShardQ prefill chunks must cover every local token: "
+        f"covered {covered}, local {len(local_ids)}"
+    )
+    return request_ids, ranges
+
+
 class FlashMLASparseMetadataBuilder(
     SparseMLACommonMetadataBuilder[FlashMLASparseMetadata]
 ):
@@ -423,13 +492,7 @@ class FlashMLASparseMetadataBuilder(
             supports_dcp_with_varlen=(parallel_config.cp_kv_cache_interleave_size == 1),
         )
 
-        sm_count = num_compute_units(device.index)
-
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
-        # FP8 decode kernel only supports h_q = 64 or 128, so we need to pad
-        self.fp8_decode_padded_heads = (
-            FlashMLASparseImpl._compute_fp8_decode_padded_heads(self.num_heads)
-        )
 
         self.use_fp8_kv_cache = (
             cache_config.cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
@@ -451,41 +514,11 @@ class FlashMLASparseMetadataBuilder(
             (max_num_seqs, 1), dtype=torch.int32, device=self.device
         )
 
-        # Equation taken from FlashMLA/csrc/api/sparse_decode.h
-        # For sparse FP8 decode, the formula depends on architecture:
-        # - SM90 (Hopper): num_sm_parts = num_sms / s_q / (h_q/64)
-        # - SM100 (Blackwell head64/head64x2): num_sm_parts = num_sms / s_q
-        # - SM100 (Blackwell head128): num_sm_parts = num_sms / s_q / 2
-        # For max buffer size, use s_q = 1 (the case that produces largest output)
-        # Use padded head count since that's what will be passed to the kernel
-        h_q = self.fp8_decode_padded_heads
-        if current_platform.is_device_capability_family(100):
-            # SM100 head64 or head64x2 uses full SM count
-            max_num_sm_parts = sm_count
-        else:
-            # SM90 uses h_q/64 divisor
-            max_num_sm_parts = sm_count // max(1, h_q // 64)
-        self.tile_scheduler_metadata_buffer = torch.empty(
-            # TileSchedulerMetaDataSize = 8
-            # see: FlashMLA/csrc/params.h
-            (max_num_sm_parts, 8),
-            dtype=torch.int32,
-            device=device,
-        )
-        # Sized for per-request batching (num_decodes + 1)
-        self.num_splits_buffer = torch.empty(
-            (max_num_seqs + 1,),
-            dtype=torch.int32,
-            device=device,
-        )
-
         # PCP+DCP attends prefill rows over the DCP-gathered KV, which only the
         # separate prefill/decode path can do.
         self.pcp_dcp_kv_gather = self.use_pcp and self.dcp_world_size > 1
-        self.fp8_use_mixed_batch = (
-            self.num_heads < MIN_HEADS_FOR_BF16_PREFILL
-            and not self.use_hisparse
-            and not self.pcp_dcp_kv_gather
+        self.fp8_use_mixed_batch = use_fp8_mixed_batch(
+            self.num_heads, self.use_hisparse, self.pcp_dcp_kv_gather
         )
 
         if self.pcp_dcp_kv_gather and cache_config.cache_dtype != "fp8_ds_mla":
@@ -504,9 +537,9 @@ class FlashMLASparseMetadataBuilder(
                     "prefill/decode path returns the LSE for decode tokens "
                     "only, while the DCP merge needs it for every token"
                 )
-            # Head padding (and the tile-scheduler metadata sized from it) is
-            # computed from the local head count, but the kernel runs on the
-            # DCP-gathered heads.
+            # The fp8 kernel runs on the DCP-gathered query heads: it pads them
+            # to 64 or 128 at run time and FlashMLA builds its scheduler
+            # metadata on the first call, so only its head limit applies.
             if self.use_pcp:
                 gathered_num_heads = (
                     self.num_heads * parallel_config.tensor_parallel_size
@@ -517,17 +550,12 @@ class FlashMLASparseMetadataBuilder(
                 gathered_num_heads = (
                     self.num_heads * parallel_config.decode_context_parallel_size
                 )
-            gathered_padded_heads = FlashMLASparseImpl._compute_fp8_decode_padded_heads(
-                gathered_num_heads
-            )
-            if self.fp8_decode_padded_heads != gathered_padded_heads:
+            if gathered_num_heads > FP8_SPARSE_DECODE_MAX_HEADS:
                 raise NotImplementedError(
-                    "DCP for FlashMLA sparse requires the local and "
-                    "DCP-gathered head counts to pad to the same fp8 decode "
-                    f"kernel envelope; got {self.num_heads} local heads "
-                    f"(pad to {self.fp8_decode_padded_heads}) vs "
-                    f"{gathered_num_heads} gathered heads (pad to "
-                    f"{gathered_padded_heads})"
+                    "DCP for FlashMLA sparse gathers "
+                    f"{gathered_num_heads} query heads ({self.num_heads} per "
+                    "rank); the fp8 sparse decode kernel runs at most "
+                    f"{FP8_SPARSE_DECODE_MAX_HEADS}"
                 )
 
     def _build_fp8_mixed_decode_prefill(
@@ -733,6 +761,45 @@ class FlashMLASparseMetadataBuilder(
 
         return fp8_metadata
 
+    def _build_fp8_separate_prefill_decode_local(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        metadata: FlashMLASparseMetadata,
+    ) -> "FlashMLASparseMetadata.FP8SeparatePrefillDecode":
+        """Narrow the separate prefill metadata to a ShardQ rank's tokens,
+        keeping the full batch's chunks."""
+        assert not self.pcp_dcp_kv_gather
+        full = metadata.fp8_extra_metadata
+        assert isinstance(full, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
+        prefill = full.prefill
+        assert prefill is not None
+        assert metadata.shardq is not None
+        local_ids = metadata.shardq.local_token_ids_cpu
+        assert local_ids is not None
+
+        local_request_ids, chunk_ranges = _localize_prefill_chunks(
+            common_attn_metadata.query_start_loc_cpu,
+            metadata.num_decodes,
+            prefill.chunks,
+            local_ids,
+        )
+        chunks = [
+            replace(prefill.chunks[index], tokens_slice=slice(start, end))
+            for index, start, end in chunk_ranges
+        ]
+
+        FP8Meta = FlashMLASparseMetadata.FP8SeparatePrefillDecode
+        return FP8Meta(
+            num_prefills=full.num_prefills,
+            num_prefill_tokens=len(local_ids),
+            prefill=FP8Meta.Prefill(
+                request_ids=async_tensor_h2d(local_request_ids, device=self.device),
+                workspace_starts=prefill.workspace_starts,
+                chunks=chunks,
+            ),
+            is_shardq_local=True,
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -750,12 +817,18 @@ class FlashMLASparseMetadataBuilder(
                     common_attn_metadata, metadata
                 )
         if metadata.shardq is not None:
-            # ShardQ's tokens run in their own mixed-batch kernel call, with
-            # all heads, so they need their own lazily initialized scheduler.
+            # ShardQ's tokens run in their own kernel call, with all heads, so
+            # they need their own metadata.
             shardq_metadata = metadata.shardq.attn_metadata
             assert isinstance(shardq_metadata, FlashMLASparseMetadata)
-            shardq_metadata.fp8_use_mixed_batch = True
-            shardq_metadata.fp8_extra_metadata = self._build_fp8_mixed_decode_prefill()
+            shardq_metadata.fp8_use_mixed_batch = self.fp8_use_mixed_batch
+            shardq_metadata.fp8_extra_metadata = (
+                self._build_fp8_mixed_decode_prefill()
+                if self.fp8_use_mixed_batch
+                else self._build_fp8_separate_prefill_decode_local(
+                    common_attn_metadata, metadata
+                )
+            )
 
         return metadata
 
@@ -824,7 +897,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # kv_lora_rank-wide workspace, too narrow for the 576 rows.
             self.supports_dense_mha_prefill = False
 
-        # ShardQ runs on the mixed-batch fp8 kernel.
         self.use_shardq = (
             self.use_shardq
             and kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
@@ -849,18 +921,29 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
 
         self.pcp_dcp_kv_gather = False
+        self.fp8_use_mixed_batch = False
         self.workspace_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
             (q_concat_shape, torch.bfloat16)
         ]
         if kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS:
-            # Reserve workspace during initialization
             assert vllm_config is not None and vllm_config.model_config is not None
-            prefill_workspace_size = get_prefill_workspace_size(vllm_config)
             parallel_config = vllm_config.parallel_config
             self.pcp_dcp_kv_gather = (
                 parallel_config.prefill_context_parallel_size > 1
                 and parallel_config.decode_context_parallel_size > 1
             )
+            # Same decision as the metadata builder.
+            self.fp8_use_mixed_batch = use_fp8_mixed_batch(
+                num_heads,
+                vllm_config.attention_config.hisparse_config is not None,
+                self.pcp_dcp_kv_gather,
+            )
+        if kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS and (
+            not self.fp8_use_mixed_batch
+        ):
+            # Reserve the BF16 prefill workspace during initialization. Mixed
+            # batch mode attends straight from the fp8 cache and never uses it.
+            prefill_workspace_size = get_prefill_workspace_size(vllm_config)
             shard_rows = prefill_workspace_size
             if self.pcp_dcp_kv_gather:
                 # PCP+DCP upconverts this rank's KV shard, then all-gathers the
@@ -875,20 +958,72 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             prefill_query_heads = num_heads
             if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
                 prefill_query_heads *= parallel_config.tensor_parallel_size
-            padded_prefill_query_heads = round_up(
+            padded_head_rows = max_tokens * round_up(
                 prefill_query_heads, self.prefill_padding
             )
+            if self.use_shardq and not self.fp8_use_mixed_batch:
+                padded_head_rows = max(
+                    padded_head_rows,
+                    shardq_rank_tokens(vllm_config, max_tokens)
+                    * round_up(
+                        num_heads * parallel_config.tensor_parallel_size,
+                        self.prefill_padding,
+                    ),
+                )
             self.workspace_specs.extend(
                 (shape, torch.bfloat16)
                 for shape in (
-                    (max_tokens, padded_prefill_query_heads, self.q_head_size),
-                    (max_tokens, padded_prefill_query_heads, self.kv_lora_rank),
+                    (padded_head_rows * self.q_head_size,),
+                    (padded_head_rows * self.kv_lora_rank,),
                     (max_tokens, prefill_query_heads, self.kv_lora_rank),
                 )
             )
         # Reserve capacity without retaining views that prevent old storage
         # from being released when another layer grows the shared workspace.
         current_workspace_manager().get_simultaneous(*self.workspace_specs)
+
+        # Transient peak of one mixed-batch kernel call, claimed in the profile
+        # run (which returns before attention). flash_mla_with_kvcache sizes
+        # its split-KV accumulators by b + num_sm_parts splits.
+        self.mixed_batch_profile_bytes = 0
+        if self.fp8_use_mixed_batch:
+            self.mixed_batch_profile_bytes = self._mixed_batch_peak_bytes(
+                max_tokens, num_heads
+            )
+            if self.use_shardq:
+                # A ShardQ call attends this rank's token slice with all heads.
+                tp_size = vllm_config.parallel_config.tensor_parallel_size
+                self.mixed_batch_profile_bytes = max(
+                    self.mixed_batch_profile_bytes,
+                    self._mixed_batch_peak_bytes(
+                        shardq_rank_tokens(vllm_config, max_tokens),
+                        num_heads * tp_size,
+                    ),
+                )
+
+    def _mixed_batch_peak_bytes(self, num_tokens: int, num_heads: int) -> int:
+        heads = self._compute_fp8_decode_padded_heads(num_heads)
+        chunk = min(num_tokens, fp8_mixed_batch_chunk_tokens(num_heads))
+        num_splits = 1 + max(1, num_compute_units() // chunk)
+        per_token = (
+            heads * self.q_head_size * 2  # head-padded Q
+            + heads * 512 * 2  # output
+            + heads * 4  # LSE
+            + num_splits * heads * (512 + 1) * 4  # o_accum, lse_accum
+        )
+        peak = chunk * per_token
+        if num_tokens > chunk:
+            # The chunked path's assembled output.
+            peak += num_tokens * num_heads * 512 * 2
+        return peak
+
+    def reserve_workspace(self) -> None:
+        if self.mixed_batch_profile_bytes > 0:
+            _ = torch.empty(
+                self.mixed_batch_profile_bytes,
+                dtype=torch.uint8,
+                device=current_platform.device_type,
+            )
 
     def _forward_bf16_kv(
         self,
@@ -1218,7 +1353,14 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             _, prefill_bf16_workspace, *_, padded_out, compact_out = (
                 current_workspace_manager().get_simultaneous(*self.workspace_specs)
             )
-            attn_out = compact_out[:num_mqa_tokens]
+            padded_heads = round_up(q.shape[1], self.prefill_padding)
+            padded_out = padded_out[
+                : num_mqa_tokens * padded_heads * self.kv_lora_rank
+            ].view(num_mqa_tokens, padded_heads, self.kv_lora_rank)
+            if fp8_metadata.is_shardq_local:
+                attn_out = padded_out[:, : q.shape[1]]
+            else:
+                attn_out = compact_out[:num_mqa_tokens]
 
             if num_decode_tokens > 0:
                 attn_out[:num_decode_tokens] = _fp8_decode(
@@ -1375,21 +1517,49 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     NUM_TOPK_TOKENS=topk_indices.shape[1],
                 )
 
-        _attn_out, _lse = self._fp8_flash_mla_kernel(
-            q=q.unsqueeze(0),  # unsqueeze to add batch_dim: (T, H, D) -> (1, T, H, D)
-            kv_c_and_k_pe_cache=kv_pages,
-            topk_indices=topk_indices.unsqueeze(0),  # (T, topk) -> (1, T, topk)
-            kernel_metadata=fp8_metadata,
-            topk_length=topk_length,
-        )
-        # Output is (1, T, H, D_v), squeeze back to (T, H, D_v)
-        out = _attn_out.squeeze(0)
+        num_tokens = q.shape[0]
+        chunk_tokens = fp8_mixed_batch_chunk_tokens(q.shape[1])
+        if num_tokens <= chunk_tokens:
+            _attn_out, _lse = self._fp8_flash_mla_kernel(
+                q=q.unsqueeze(0),  # add batch_dim: (T, H, D) -> (1, T, H, D)
+                kv_c_and_k_pe_cache=kv_pages,
+                topk_indices=topk_indices.unsqueeze(0),  # (T, topk) -> (1, T, topk)
+                kernel_metadata=fp8_metadata,
+                topk_length=topk_length,
+            )
+            # Output is (1, T, H, D_v), squeeze back to (T, H, D_v)
+            out = _attn_out.squeeze(0)
+            if _lse is not None:
+                _lse = _lse.squeeze(0)
+        else:
+            # The kernel's head-padded Q, output and split-KV accumulators grow
+            # with the token count (~400 KB per token at 64 padded heads), so
+            # long prefill steps run in chunks. Tokens attend independently
+            # (sparse indices), so chunking does not change the result.
+            out = q.new_empty((num_tokens, q.shape[1], 512))
+            _lse = q.new_empty((q.shape[1], num_tokens), dtype=torch.float32)
+            chunk_metas = fp8_metadata.chunk_scheduler_metadata
+            for start in range(0, num_tokens, chunk_tokens):
+                end = min(num_tokens, start + chunk_tokens)
+                # A scheduler metadata is reusable only for one query shape.
+                if (sched := chunk_metas.get(end - start)) is None:
+                    sched = chunk_metas[end - start] = get_mla_metadata()[0]
+                chunk_out, chunk_lse = self._fp8_flash_mla_kernel(
+                    q=q[start:end].unsqueeze(0),
+                    kv_c_and_k_pe_cache=kv_pages,
+                    topk_indices=topk_indices[start:end].unsqueeze(0),
+                    kernel_metadata=replace(fp8_metadata, scheduler_metadata=sched),
+                    topk_length=topk_length,
+                )
+                out[start:end] = chunk_out[0]
+                _lse[:, start:end] = chunk_lse[0]
+                del chunk_out, chunk_lse
 
         if not self.need_to_return_lse_for_decode:
             return out, None
 
-        # Kernel LSE is (1, H, T); the DCP merge consumes (T, H).
-        lse = _lse.squeeze(0).transpose(0, 1)
+        # Kernel LSE is (H, T); the DCP merge consumes (T, H).
+        lse = _lse.transpose(0, 1)
         # Rows where this rank owns none of the selected tokens have undefined
         # out/lse; (0, -inf) drops this rank from their cross-rank LSE merge.
         neutralize_dcp_empty_rows_(out, lse, topk_indices)
@@ -1529,7 +1699,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
                 )
-                q_padded = q_padded[:num_tokens]
+                q_padded = q_padded[: num_tokens * padded_num_heads * q.shape[2]].view(
+                    num_tokens, padded_num_heads, q.shape[2]
+                )
                 q_padded[:, actual_num_heads:].zero_()
             q_padded[:, :actual_num_heads, :] = q
             q = q_padded

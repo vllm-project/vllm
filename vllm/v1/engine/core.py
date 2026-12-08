@@ -30,6 +30,8 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -46,7 +48,7 @@ from vllm.outputs import RequestError
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
-from vllm.utils import numa_utils
+from vllm.utils import numa_utils, random_uuid
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -61,6 +63,8 @@ from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
     get_kv_cache_configs,
+    get_pipeline_stages,
+    resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -87,6 +91,7 @@ from vllm.v1.engine import (
     EngineCoreReadyResponse,
     EngineCoreRequest,
     EngineCoreRequestType,
+    EngineHealthState,
     FinishReason,
     PauseMode,
     PrefixHashConfig,
@@ -133,7 +138,7 @@ class EngineCore:
         self,
         vllm_config: VllmConfig,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         executor_fail_callback: Callable | None = None,
         include_finished_set: bool = False,
     ):
@@ -156,7 +161,7 @@ class EngineCore:
                 vllm_config,
             )
 
-        self.log_stats = log_stats
+        self.collect_stats = collect_stats
         # Opaque weight version supplied by the caller.
         self._weight_version = "default"
 
@@ -204,7 +209,7 @@ class EngineCore:
             kv_cache_config=kv_cache_config,
             structured_output_manager=self.structured_output_manager,
             include_finished_set=include_finished_set,
-            log_stats=self.log_stats,
+            collect_stats=self.collect_stats,
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
@@ -213,9 +218,9 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
-        if self.scheduler.connector is not None:  # type: ignore
-            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
-        if self.scheduler.ec_connector is not None:  # type: ignore
+        if self.scheduler.connector is not None:
+            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+        if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
         self.mm_receiver_cache = engine_receiver_cache_from_config(vllm_config)
@@ -234,6 +239,15 @@ class EngineCore:
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
+        # Step awaiting prior outputs before sampling (see step_with_batch_queue).
+        self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
+        # Not with DP, whose busy loop runs a dummy batch on idle steps.
+        parallel_config = vllm_config.parallel_config
+        self._pp_admission = (
+            self.batch_queue_size > 1
+            and parallel_config.pipeline_parallel_size > 1
+            and parallel_config.data_parallel_size == 1
+        )
 
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
@@ -287,6 +301,11 @@ class EngineCore:
 
         # Get all kv cache needed by the model
         layer_configs = self.model_executor.get_kv_cache_layer_configs()
+        mamba_block_size = resolve_mamba_block_size(vllm_config, layer_configs)
+        if mamba_block_size is not None:
+            vllm_config.cache_config.mamba_block_size = mamba_block_size
+            self.model_executor.set_mamba_block_size(mamba_block_size)
+            layer_configs = self.model_executor.get_kv_cache_layer_configs()
 
         # Resolve the KV cache layout before memory profiling: workers that
         # capture full cudagraphs initialize a minimal KV cache during it.
@@ -379,12 +398,14 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
+        pipeline_stages = get_pipeline_stages(vllm_config, kv_cache_configs)
         # The scheduler's config is a deep copy taken before these are resolved,
         # so set them there too: the KV connector's scheduler side reads the same
         # fields as its workers.
         for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
             kv_cache_config.hash_block_size = hash_block_size
             kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+            kv_cache_config.pipeline_stages = pipeline_stages
 
         self.model_executor.initialize_from_config(kv_cache_configs)
         compilation_times = []
@@ -401,23 +422,13 @@ class EngineCore:
             if max_model_len != max_model_len_after:
                 self.collective_rpc("update_max_model_len", args=(max_model_len,))
             self.model_executor.extend_kv_cache(num_blocks)
-        # Under the extensible KV cache, workers create the connector in
-        # `extend_kv_cache`, so ask for its block count only afterwards.
+
         kv_transfer_config = vllm_config.kv_transfer_config
         if (
             kv_transfer_config is not None
-            and kv_transfer_config.has_connector("SimpleCPUOffloadConnector")
-            and vllm_config.cache_config.enable_prefix_caching
+            and kv_transfer_config.is_kv_transfer_instance
         ):
-            aligned_num_cpu_blocks = (
-                self.model_executor.get_simple_cpu_offload_num_blocks()
-            )
-            assert aligned_num_cpu_blocks is not None, (
-                "SimpleCPUOffloadConnector workers must report their block count"
-            )
-            vllm_config.cache_config.simple_cpu_offload_num_blocks = (
-                aligned_num_cpu_blocks
-            )
+            self.collective_rpc("notify_kv_cache_ready")
 
         elapsed = time.time() - start
         compile_time = vllm_config.compilation_config.compilation_time
@@ -618,23 +629,24 @@ class EngineCore:
             )
             raise err
 
-    @contextmanager
-    def capture_iteration_details(
+    def _untimed_iteration_details(
         self, scheduler_output: SchedulerOutput | None
-    ) -> Generator[SchedulerIterationDetails | None, None, None]:
+    ) -> SchedulerIterationDetails | None:
+        """Details of a finished iteration that the output worker does not time."""
         enable_details = (
             self.vllm_config.observability_config.enable_logging_iteration_details
+            # With GPU timing the worker returns the iteration's record later.
+            and not self.vllm_config.gpu_iteration_timing
         )
-        if not self.log_stats or not enable_details:
-            yield None
-            return
-        # 0-token step: let the dummy_batch wrapper log it (avoids double-log).
+        if not self.collect_stats or not enable_details:
+            return None
+        # 0-token step: DPEngineCoreProc logs the dummy batch it runs instead
+        # (avoids double-log).
         if (
             scheduler_output is not None
             and scheduler_output.total_num_scheduled_tokens == 0
         ):
-            yield None
-            return
+            return None
 
         iteration_index = getattr(self, "_iteration_index", 0)
         # scheduler_output=None marks a DP dummy iteration.
@@ -645,7 +657,6 @@ class EngineCore:
                 num_ctx_tokens=0,
                 num_generation_requests=0,
                 num_generation_tokens=0,
-                elapsed_ms=0.0,
                 is_dummy=True,
             )
         else:
@@ -657,21 +668,18 @@ class EngineCore:
                 num_ctx_tokens=details.num_ctx_tokens,
                 num_generation_requests=details.num_generation_requests,
                 num_generation_tokens=details.num_generation_tokens,
-                elapsed_ms=0.0,
                 num_encoder_inputs=details.num_encoder_inputs,
                 num_encoder_output_tokens=details.num_encoder_output_tokens,
+                scheduled_workload=details.scheduled_workload,
             )
-
-        start_time = time.monotonic()
-        yield iteration_details
-        iteration_details.elapsed_ms = (time.monotonic() - start_time) * 1000
         self._iteration_index = iteration_index + 1
+        return iteration_details
 
     def _make_iteration_details_stats(
         self, iteration_details: SchedulerIterationDetails
     ) -> SchedulerStats:
         stats = self.scheduler.make_stats() or SchedulerStats()
-        stats.iteration_details = iteration_details
+        stats.iteration_records = [iteration_details]
         return stats
 
     def _attach_iteration_details(
@@ -687,7 +695,8 @@ class EngineCore:
         if eco.scheduler_stats is None:
             eco.scheduler_stats = self._make_iteration_details_stats(iteration_details)
         else:
-            eco.scheduler_stats.iteration_details = iteration_details
+            # Replaces the worker output's (empty) list rather than extending it.
+            eco.scheduler_stats.iteration_records = [iteration_details]
 
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
@@ -715,13 +724,11 @@ class EngineCore:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-        with (
-            self.capture_iteration_details(scheduler_output) as iteration_details,
-            self.log_error_detail(scheduler_output),
-        ):
+        with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+        iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -734,9 +741,26 @@ class EngineCore:
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
+    def _wait_for_new_request(self, batch_queue: deque) -> bool:
+        """PP, with a free batch slot: wait on the oldest batch, but return True
+        as soon as a request is added, to schedule it into the slot."""
+        return (
+            (self._pp_admission and self.deferred_step is None)
+            and len(batch_queue) < self.batch_queue_size
+            and self._handle_inputs_while_waiting(batch_queue[-1][0], stop_on_add=True)
+        )
+
     def _wait_for_output(self, future: Future[Any]) -> Any:
-        """Block until a step's model output is ready."""
+        """Wait for a step's model output, meanwhile handling inputs if possible."""
+        self._handle_inputs_while_waiting(future)
         return future.result()
+
+    def _handle_inputs_while_waiting(
+        self, future: Future[Any], stop_on_add: bool = False
+    ) -> bool:
+        """Handle inputs until the output is ready. Returns True if `stop_on_add`
+        and a request was added first."""
+        return False
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
@@ -772,8 +796,8 @@ class EngineCore:
         assert len(batch_queue) < self.batch_queue_size
 
         model_executed = False
-        deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        # Workers need a deferred step's sample_tokens() before the next step.
+        if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -804,15 +828,15 @@ class EngineCore:
                         grammar_output, non_block=True
                     )
                 else:
-                    # We need to defer sampling until we have processed the model output
-                    # from the prior step.
-                    deferred_scheduler_output = scheduler_output
+                    # We need to defer sampling until we have processed the model
+                    # outputs from the prior steps.
+                    self.deferred_step = (scheduler_output, exec_future)
 
-            if not deferred_scheduler_output:
+            if self.deferred_step is None:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
                 if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.has_requests()
+                    model_executed or self.scheduler.should_schedule()
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
@@ -824,18 +848,20 @@ class EngineCore:
             # is non-empty.
             return None, False
 
+        if self._wait_for_new_request(batch_queue):
+            # Schedule the newly arrived request into the free slot.
+            return None, model_executed
+
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
-        with (
-            self.capture_iteration_details(scheduler_output) as iteration_details,
-            self.log_error_detail(scheduler_output),
-        ):
+        with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
+        iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -849,7 +875,13 @@ class EngineCore:
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
         # re-called. The latter slightly favors TTFT over TPOT/throughput.
-        if deferred_scheduler_output:
+        # With async scheduling depth > 2, wait until no queued step shares a
+        # request with the deferred one.
+        if self.deferred_step is not None and not any(
+            so.shares_requests_with(self.deferred_step[0]) for _, so, _ in batch_queue
+        ):
+            deferred_scheduler_output, exec_future = self.deferred_step
+            self.deferred_step = None
             # Update the deferred scheduler output before computing its grammar
             # bitmask.
             if deferred_scheduler_output.has_structured_output_spec_decode:
@@ -982,6 +1014,7 @@ class EngineCore:
         self,
         reset_running_requests: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> None:
         # reset_connector=True so external connectors clear alongside
         # local caches, matching the pause_generation(clear_cache=True)
@@ -991,10 +1024,13 @@ class EngineCore:
             reset_connector=reset_connector,
         ):
             raise RuntimeError("Failed to reset the KV connector cache.")
-        self.reset_mm_cache()
+        if reset_mm_cache:
+            self.reset_mm_cache()
         self.reset_encoder_cache()
 
-    def _finish_pause(self, clear_cache: bool, reset_connector: bool) -> None:
+    def _finish_pause(
+        self, clear_cache: bool, reset_connector: bool, reset_mm_cache: bool
+    ) -> None:
         # The drain of a checkpoint prepare is complete. A failure leaves the
         # engine FAILED instead of serving, as nothing waits on this pause.
         preparing = self._checkpoint_state == CheckpointState.PREPARING
@@ -1003,10 +1039,19 @@ class EngineCore:
             # the last dummy batch an idle DP rank launches.
             self.model_executor.collective_rpc("synchronize_device")
             if clear_cache:
-                self._reset_caches(reset_connector=reset_connector)
+                self._reset_caches(
+                    reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
+                )
                 self._set_kv_cache_reclaimable(True)
+            if self.vllm_config.aux_output_config.enabled:
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
+                # The scheduler-side connector stops first and restarts last.
+                if (kv_connector := self.scheduler.get_kv_connector()) is not None:
+                    kv_connector.checkpoint_prepare()
                 self.collective_rpc("checkpoint_prepare")
                 self.collective_rpc("synchronize_device")
                 self._checkpoint_state = CheckpointState.PREPARED
@@ -1020,6 +1065,7 @@ class EngineCore:
         mode: PauseMode = "abort",
         clear_cache: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
@@ -1034,8 +1080,8 @@ class EngineCore:
         - `keep`: Set PAUSED_ALL; return a Future that completes when the
           output queue is empty.
 
-        `reset_connector` decides whether clearing caches also resets the
-        KV connector's cache.
+        `reset_connector` and `reset_mm_cache` decide whether clearing caches
+        also resets the KV connector's cache and the multimodal processor cache.
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
@@ -1056,7 +1102,7 @@ class EngineCore:
                 self.post_step(model_executed)
                 if not model_executed:
                     time.sleep(0.001)
-        self._finish_pause(clear_cache, reset_connector)
+        self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
 
         return None
 
@@ -1269,8 +1315,13 @@ class EngineCore:
                 request.mm_features
             )
 
-        watermark_config = self.vllm_config.watermark_config
+        # The sender cache has already been updated, even for rejected requests.
+        lora_config = self.vllm_config.lora_config
         params = request.sampling_params
+        if lora_config is not None and params is not None:
+            lora_config.validate_prompt_logprobs(params)
+
+        watermark_config = self.vllm_config.watermark_config
         # Greedy decoding and trace replay cannot be watermarked; leave their
         # flag as the frontend resolved it.
         if (
@@ -1284,6 +1335,8 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        if self.vllm_config.aux_output_config.object_key_prefix is not None:
+            prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
@@ -1323,6 +1376,8 @@ _INPUTS_HANDLED_DURING_STEP = (
 # While waiting for a step's output, how long to busy-poll for new inputs
 # before falling back to a blocking wait for the output.
 _INPUT_SPIN_DURATION_S = 1.0
+# With a free batch slot, how often to check for new requests after spinning.
+_INPUT_POLL_INTERVAL_S = 0.001
 
 
 class EngineCoreProc(EngineCore):
@@ -1330,6 +1385,8 @@ class EngineCoreProc(EngineCore):
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
+    # Whether _report_idle() last reported the engine as idle.
+    _reported_idle = False
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1338,7 +1395,7 @@ class EngineCoreProc(EngineCore):
         local_client: bool,
         handshake_address: str,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
         *,
@@ -1359,6 +1416,11 @@ class EngineCoreProc(EngineCore):
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
         self.reject_new_requests = False
+        # Restores suffix this id, which already has the DP rank.
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._startup_kv_engine_id = (
+            kv_transfer_config.engine_id if kv_transfer_config is not None else None
+        )
 
         # Receiver for tensor IPC
         self.tensor_ipc_receiver: TensorIpcReceiver | None = None
@@ -1394,12 +1456,14 @@ class EngineCoreProc(EngineCore):
 
             self.addresses = addresses
             self.process_input_queue_block = True
+            if (kv_events_config := vllm_config.kv_events_config) is not None:
+                kv_events_config._frontend_endpoint = addresses.kv_events
             self._init_data_parallel(vllm_config)
 
             super().__init__(
                 vllm_config,
                 executor_class,
-                log_stats,
+                collect_stats,
                 executor_fail_callback,
                 internal_dp_balancing,
             )
@@ -1523,6 +1587,7 @@ class EngineCoreProc(EngineCore):
                 #    (client_addresses).
                 addresses.inputs = client_addresses.inputs
                 addresses.outputs = client_addresses.outputs
+                addresses.kv_events = client_addresses.kv_events
                 yield addresses
 
         # Update config which may have changed from the handshake
@@ -1785,6 +1850,21 @@ class EngineCoreProc(EngineCore):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
+    def check_health_generate(self) -> EngineHealthState:
+        """Health check served by the busy loop between steps.
+
+        A busy engine adds no GPU work; an idle one runs the forward probe.
+        """
+        if self.is_sleeping():
+            return EngineHealthState.SLEEPING
+        if self.has_work():
+            return EngineHealthState.BUSY
+        self._probe_forward()
+        return EngineHealthState.OK
+
+    def _probe_forward(self) -> None:
+        self.model_executor.probe_forward()
+
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
         return (
@@ -1834,6 +1914,7 @@ class EngineCoreProc(EngineCore):
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
+            self._report_idle(True)
             if self.input_queue.empty():
                 # Drain aborts queue; all aborts are also processed via input_queue.
                 with self.aborts_queue.mutex:
@@ -1858,6 +1939,29 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+
+        if self._reported_idle and self.has_work():
+            self._report_idle(False)
+
+    def _report_idle(self, idle: bool) -> None:
+        """Send stat loggers the scheduler stats when the engine stops or
+        resumes stepping."""
+        if idle == self._reported_idle:
+            return
+        self._reported_idle = idle
+        if (
+            self.vllm_config.observability_config.enable_logging_iteration_details
+            and (stats := self.scheduler.make_stats()) is not None
+        ):
+            stats.engine_idle = idle
+            self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
+
+    def execute_dummy_batch(self) -> None:
+        records = self.model_executor.execute_dummy_batch()
+        # No request output carries the iteration records a dummy batch returns.
+        if records and (stats := self.scheduler.make_stats()) is not None:
+            stats.iteration_records = records
+            self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
@@ -1932,9 +2036,10 @@ class EngineCoreProc(EngineCore):
 
         return True
 
-    def _wait_for_output(self, future: Future[Any]) -> Any:
-        """Wait for a step's model output, meanwhile handling new requests and
-        aborts as they arrive."""
+    def _handle_inputs_while_waiting(
+        self, future: Future[Any], stop_on_add: bool = False
+    ) -> bool:
+        """Handle new requests and aborts while waiting for a step's output."""
         poll: Callable[[], bool] | None = getattr(future, "poll", None)
         wait_briefly: Callable[[Sized, float], None] | None = getattr(
             future, "wait_briefly", None
@@ -1948,18 +2053,23 @@ class EngineCoreProc(EngineCore):
                     # Some kinds of request must wait until the step completes.
                     if req[0] in _INPUTS_HANDLED_DURING_STEP:
                         self._handle_client_request(*req)
+                        if stop_on_add and req[0] == EngineCoreRequestType.ADD:
+                            return True
                     else:
                         self._deferred_inputs.append(req)
                 elif time.monotonic() < spin_deadline:
                     # Spin on something cheaper than poll(), to leave the GIL
                     # free more of the time for the input and output threads.
                     wait_briefly(pending_inputs, spin_deadline)
+                elif stop_on_add:
+                    # A new request could use the free batch slot, so keep
+                    # checking, but without holding the GIL.
+                    time.sleep(_INPUT_POLL_INTERVAL_S)
                 else:
                     # Long-running step: stop busy-looping and block until the
                     # output arrives. Later inputs are handled after the step.
                     break
-
-        return future.result()
+        return False
 
     def _handle_client_request(
         self, request_type: EngineCoreRequestType, request: Any
@@ -2105,6 +2215,7 @@ class EngineCoreProc(EngineCore):
     def _make_ready_response(self) -> EngineCoreReadyResponse:
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
+        mm_config = self.vllm_config.model_config.multimodal_config
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2166,6 +2277,17 @@ class EngineCoreProc(EngineCore):
             supports_prompt_logprobs=(
                 not self.vllm_config.cache_config.kv_sharing_fast_prefill
             ),
+            allow_missing_mm_embeddings=(
+                mm_config is not None and mm_config.allow_missing_mm_embeddings
+            ),
+            is_kv_consumer=(
+                self.vllm_config.kv_transfer_config is not None
+                and self.vllm_config.kv_transfer_config.is_kv_consumer
+            ),
+            max_mm_embeds_per_request=getattr(
+                self.scheduler, "max_mm_embeds_per_request", None
+            ),
+            device_type=self.vllm_config.device_config.device_type,
         )
 
     def process_input_sockets(
@@ -2419,6 +2541,7 @@ class EngineCoreProc(EngineCore):
         mode: PauseMode = "abort",
         clear_cache: bool = True,
         reset_connector: bool = True,
+        reset_mm_cache: bool = True,
     ) -> Future | None:
         """Pause generation; behavior depends on mode.
 
@@ -2438,7 +2561,7 @@ class EngineCoreProc(EngineCore):
 
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
             try:
-                engine._finish_pause(clear_cache, reset_connector)
+                engine._finish_pause(clear_cache, reset_connector, reset_mm_cache)
             except Exception as e:
                 future.set_exception(e)
             else:
@@ -2454,7 +2577,7 @@ class EngineCoreProc(EngineCore):
         self.scheduler.set_pause_state(pause_state)
 
         if self._pause_complete():
-            self._finish_pause(clear_cache, reset_connector)
+            self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
             return None
 
         future = Future[Any]()
@@ -2466,8 +2589,12 @@ class EngineCoreProc(EngineCore):
     ) -> Future | None:
         """`pause_scheduler` for a user pause: "abort" and "wait" also reject
         new requests with a retryable error until resume, rather than queue
-        them. Other pauses (e.g. sleep) leave this policy unchanged."""
-        future = self.pause_scheduler(mode, clear_cache)
+        them. Other pauses (e.g. sleep) leave this policy unchanged.
+
+        "keep" also keeps the multimodal processor cache, which the requests it
+        keeps may still read and which does not depend on the weights.
+        `clear_cache` still clears the prefix and encoder caches."""
+        future = self.pause_scheduler(mode, clear_cache, reset_mm_cache=mode != "keep")
         self.reject_new_requests = mode != "keep"
         return future
 
@@ -2494,6 +2621,14 @@ class EngineCoreProc(EngineCore):
             return "Preparing for a checkpoint requires --enable-sleep-mode"
         if self.model_executor.is_sleeping:
             return "Preparing for a checkpoint requires an awake engine"
+        kv_connector = self.scheduler.get_kv_connector()
+        if kv_connector is not None and not kv_connector.supports_checkpoint(
+            self.vllm_config
+        ):
+            return (
+                f"{type(kv_connector).__name__} does not support process "
+                "checkpoints with this configuration"
+            )
         self._checkpoint_state = CheckpointState.PREPARING
         try:
             self.pause_generation(mode=mode, clear_cache=False)
@@ -2514,7 +2649,15 @@ class EngineCoreProc(EngineCore):
         logger.info("Restoring from a process checkpoint")
         self._checkpoint_state = CheckpointState.RESTORING
         try:
-            self.collective_rpc("checkpoint_restore")
+            args: tuple[str, ...] = ()
+            if (kv_transfer_config := self.vllm_config.kv_transfer_config) is not None:
+                # New KV engine to avoid caching on peers
+                engine_id = f"{self._startup_kv_engine_id}_{random_uuid()}"
+                kv_transfer_config.engine_id = engine_id
+                args = (engine_id,)
+            self.collective_rpc("checkpoint_restore", args=args)
+            if (kv_connector := self.scheduler.get_kv_connector()) is not None:
+                kv_connector.checkpoint_restore()
             self.wake_up(["kv_cache"])
         except Exception as e:
             self._fail_checkpoint(e)
@@ -2552,6 +2695,8 @@ class EngineCoreProc(EngineCore):
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
@@ -2572,7 +2717,7 @@ class DPEngineCoreProc(EngineCoreProc):
         local_client: bool,
         handshake_address: str,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
     ):
@@ -2606,7 +2751,7 @@ class DPEngineCoreProc(EngineCoreProc):
             local_client,
             handshake_address,
             executor_class,
-            log_stats,
+            collect_stats,
             client_handshake_address,
             engine_index=dp_rank,
             tensor_queue=tensor_queue,
@@ -2695,6 +2840,13 @@ class DPEngineCoreProc(EngineCoreProc):
             self.enable_fault_tolerance and self.ft_sentinel.coordinator_disabled
         ):
             self.engines_running = True
+
+    def _probe_forward(self) -> None:
+        """Liveness only: the reply proves the busy loop is not wedged.
+
+        A dummy batch here would run outside the DP wave and could deadlock
+        against a peer's wave collectives.
+        """
 
     def barrier(self):
         """Blocking barrier on the DP process group (test-only utility)."""
@@ -2790,8 +2942,8 @@ class DPEngineCoreProc(EngineCoreProc):
                 # Execute a dummy pass when no ready requests ran, unless the
                 # engine is sleeping.
                 elif not self.model_executor.is_sleeping:
-                    with self.capture_iteration_details(None) as iteration_details:
-                        self.execute_dummy_batch()
+                    self.execute_dummy_batch()
+                    iteration_details = self._untimed_iteration_details(None)
                     if iteration_details is not None and not self.has_coordinator:
                         stats = self._make_iteration_details_stats(iteration_details)
                         self.output_queue.put_nowait(
@@ -2841,15 +2993,24 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        scheduler_state = self.scheduler.collect_dp_state()
+        if scheduler_state is None and (
+            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
 
-        parallel_config = self.vllm_config.parallel_config
-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
-            self.dp_group,
-            has_unfinished=local_unfinished,
-            pending_pause=self.pending_pause,
+        has_unfinished, pause_consensus, scheduler_states = (
+            self.vllm_config.parallel_config.sync_dp_state(
+                self.dp_group,
+                has_unfinished=local_unfinished,
+                pending_pause=self.pending_pause,
+                scheduler_state=scheduler_state,
+            )
         )
+        if scheduler_states is not None:
+            self.scheduler.update_dp_state(
+                scheduler_states, all_idle=not has_unfinished
+            )
 
         if pause_consensus:
             self.ignore_start_dp_wave = True
@@ -3108,7 +3269,7 @@ class DPMoEEngineCoreActor(EngineCoreActorMixin, DPEngineCoreProc):
         local_client: bool,
         addresses: EngineZmqAddresses,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         dp_rank: int = 0,
         local_dp_rank: int = 0,
     ):
@@ -3118,7 +3279,7 @@ class DPMoEEngineCoreActor(EngineCoreActorMixin, DPEngineCoreProc):
             self, vllm_config, addresses, dp_rank, local_dp_rank
         )
         DPEngineCoreProc.__init__(
-            self, vllm_config, local_client, "", executor_class, log_stats
+            self, vllm_config, local_client, "", executor_class, collect_stats
         )
 
 
@@ -3131,7 +3292,7 @@ class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
         local_client: bool,
         addresses: EngineZmqAddresses,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         dp_rank: int = 0,
         local_dp_rank: int = 0,
     ):
@@ -3145,6 +3306,6 @@ class EngineCoreActor(EngineCoreActorMixin, EngineCoreProc):
             local_client,
             "",
             executor_class,
-            log_stats,
+            collect_stats,
             engine_index=dp_rank,
         )

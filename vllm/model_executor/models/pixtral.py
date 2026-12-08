@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import importlib.metadata
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -15,12 +14,14 @@ import torch.nn.functional as F
 from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
 from mistral_common.protocol.instruct.messages import UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
-from packaging.version import Version
 from transformers import PixtralVisionConfig
 from transformers.models.pixtral.image_processing_pixtral import (
     _num_image_tokens as _get_pixtral_hf_num_image_tokens,
 )
-from transformers.models.pixtral.modeling_pixtral import apply_rotary_pos_emb
+from transformers.models.pixtral.modeling_pixtral import (
+    PixtralVisionRotaryEmbedding,
+    apply_rotary_pos_emb,
+)
 
 from vllm.compilation.decorators import (
     should_torch_compile_mm_encoder,
@@ -105,20 +106,6 @@ from .vision import (
 )
 
 PATCH_MERGE = "patch_merge"
-
-# Transformers 5.17 renamed Pixtral's rotary embedding and switched it to axial
-# RoPE, which takes 2D (height, width) positions instead of flattened grid ids.
-TRANSFORMERS_VERSION = importlib.metadata.version("transformers")
-TRANSFORMERS_WITH_AXIAL_ROPE = Version(TRANSFORMERS_VERSION) >= Version("5.17.0.dev0")
-
-if TRANSFORMERS_WITH_AXIAL_ROPE:
-    from transformers.models.pixtral.modeling_pixtral import (
-        PixtralVisionRotaryEmbedding,
-    )
-else:
-    from transformers.models.pixtral.modeling_pixtral import (
-        PixtralRotaryEmbedding as PixtralVisionRotaryEmbedding,
-    )
 
 
 def _patch_grid_sizes(
@@ -439,7 +426,7 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         )
         # Graph replays only handle pixel inputs, not precomputed embeddings.
         mm_config = self.multimodal_config
-        pixels_only = mm_config is None or not mm_config.enable_mm_embeds
+        pixels_only = mm_config is None or not mm_config.is_mm_embeds_enabled("image")
         return EncoderCudaGraphConfig(
             modalities=["image"] if graph_safe and pixels_only else [],
             buffer_keys=[
@@ -814,10 +801,6 @@ class PixtralForConditionalGeneration(
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self._require_language_model_eagle3()
         self.language_model.set_aux_hidden_state_layers(layers)
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        self._require_language_model_eagle3()
-        return self.language_model.get_eagle3_aux_hidden_state_layers()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         _vision_encoder_stacked_params = [
@@ -1453,7 +1436,6 @@ class PatchMerger(nn.Module):
         mlp_input_dim = vision_encoder_dim * (spatial_merge_size**2)
 
         self.spatial_merge_size = spatial_merge_size
-        self.mlp_input_dim = mlp_input_dim
 
         self.merging_layer = ReplicatedLinear(
             mlp_input_dim, vision_encoder_dim, bias=use_mlp_bias, return_bias=False
@@ -1604,7 +1586,7 @@ class PixtralHFEncoderInfo(VisionEncoderInfo[PixtralVisionConfig]):
         nrows, ncols = _get_pixtral_hf_num_image_tokens(
             (image_height, image_width),
             (patch_height, patch_width),
-        )  # type: ignore
+        )
 
         return ncols, nrows
 
@@ -2015,9 +1997,6 @@ class PixtralHFVisionModel(nn.Module):
         patch_embeds = F.linear(patches, weight.reshape(weight.shape[0], -1))
         patch_embeds = self.ln_pre(patch_embeds.unsqueeze(0))
 
-        if not TRANSFORMERS_WITH_AXIAL_ROPE:
-            max_width = self.config.image_size // self.config.patch_size
-            positions = positions[:, 0] * max_width + positions[:, 1]
         position_embedding = self.patch_positional_embedding(patch_embeds, positions)
 
         out = self.transformer(
