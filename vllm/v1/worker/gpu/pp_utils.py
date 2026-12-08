@@ -42,9 +42,8 @@ class PendingRecv:
 
 @dataclass(slots=True)
 class DeferredRecv:
-    """Sampled-token receive posted when its outputs are consumed."""
+    """Sampled-token receive whose posting is deferred."""
 
-    event: torch.cuda.Event
     num_reqs: int
     sample_len: int
     recv_drafts: bool
@@ -81,10 +80,12 @@ class PPHandler:
     `device_group`), so they do not serialize on the wire with the
     inter-stage hidden-state p2p ops.
 
-    With NCCL broadcasts, non-last ranks post step T's receive only when step
-    T+pp_size consumes it. Its broadcast-stream wait uses an event recorded
-    after step T's forward, without adding later steps' activation sends as
-    dependencies. Posted right after step T's forward, the receive
+    With NCCL broadcasts, non-last ranks post the receive for the next execute
+    during the current sample call, after the current main-stream work. This
+    posts it before the next execute waits for activation sends. Waiting for
+    the current main stream at consume time would include the current
+    activation receive, which upstream stages cannot satisfy before this
+    broadcast. Posted right after step T's forward, the receive
     kernel would occupy a CU until the last rank has sampled step T, i.e.
     through the whole forward of the next step,
     and GEMMs sized to fill the GPU would lose a wave to it. The last rank does
@@ -106,6 +107,7 @@ class PPHandler:
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
+        self._main_stream_event = torch.cuda.Event()
         self._broadcast_ready = False
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
@@ -401,20 +403,22 @@ class PPHandler:
         requests in the batch. `recv_drafts` must match whether the last rank
         calls `broadcast_drafts` for this step."""
         assert not self.is_last_rank
+        # Post the next receive before the next execute waits for activation
+        # sends. Record even without a current broadcast to retain this cadence.
+        self._main_stream_event.record(self.main_stream)
+        if isinstance(self.queue[0], DeferredRecv):
+            self.queue[0] = self._post_recv(self.queue[0])
+
         need_sampled_mask = compute_need_sampled_mask(input_batch)
         if need_sampled_mask is None:
             # Leave this step's reserved slot as None.
             return False
-
-        # Do not add any later activation sends to this receive's dependencies.
-        event = self.main_stream.record_event()
 
         # Snapshot the per-slot generation counter so a later free of any of
         # these RequestStates request indices is detectable at consume time.
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
         recv = DeferredRecv(
-            event,
             input_batch.num_reqs,
             self._sample_len(input_batch),
             recv_drafts,
@@ -435,10 +439,10 @@ class PPHandler:
         return bool(need_sampled_mask.all())
 
     def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
-        """Post a recorded receive after its own post-forward main-stream work."""
+        """Post a recorded receive after the preceding main-stream work."""
         num_reqs = recv.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_event(recv.event)
+            self.broadcast_stream.wait_event(self._main_stream_event)
             received = self.broadcasts["sampled"].recv(
                 {
                     "tokens": (num_reqs, recv.sample_len),

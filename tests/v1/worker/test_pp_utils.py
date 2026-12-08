@@ -243,11 +243,13 @@ def test_copy_engine_receive_is_posted_immediately():
     assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
 
 
-def test_receive_waits_for_its_own_step_event():
-    """A deferred receive must not depend on later steps' activation sends."""
+def test_receive_does_not_wait_for_current_activation_receive():
+    """The broadcast joins after the previous step, not behind the activation
+    receive that upstream stages can only satisfy with this broadcast."""
     handler = Mock(
         main_stream=Mock(),
         broadcast_stream=Mock(),
+        _main_stream_event=Mock(),
         broadcasts={"sampled": Mock(spec=NcclBroadcast)},
         num_speculative_steps=1,
     )
@@ -257,18 +259,19 @@ def test_receive_waits_for_its_own_step_event():
         "tokens": sampled_tokens,
         "counts": combined,
     }
-    event = Mock()
-    recv = pp_utils.DeferredRecv(event, 2, 1, False, Mock(), Mock(), Mock(), Mock())
+    recv = pp_utils.DeferredRecv(2, 1, False, Mock(), Mock(), Mock(), Mock())
 
     with patch.object(pp_utils.torch.cuda, "stream", return_value=nullcontext()):
         pp_utils.PPHandler._post_recv(handler, recv)
 
-    handler.broadcast_stream.wait_event.assert_called_once_with(event)
+    handler.broadcast_stream.wait_event.assert_called_once_with(
+        handler._main_stream_event
+    )
     handler.broadcast_stream.wait_stream.assert_not_called()
 
 
-def test_receive_is_posted_when_consumed():
-    """Step T's receive is posted by step T+pp_size, not by step T."""
+def test_receive_is_posted_before_next_activation_wait():
+    """Step T posts at T+pp_size-1, before the next execute consumes it."""
     posted: list[int] = []
     handler = _handler(posted)
 
@@ -277,10 +280,11 @@ def test_receive_is_posted_when_consumed():
     assert posted == []
 
     _step(handler, _decode_batch(4))
-    assert posted == []
+    assert posted == [3]
+    assert isinstance(handler.queue[0], pp_utils.PendingRecv)
 
     outputs = _step(handler, _decode_batch(5))
-    assert posted == [3]
+    assert posted == [3, 4]
     assert outputs is not None
     handler.main_stream.wait_event.assert_called_once()
 
