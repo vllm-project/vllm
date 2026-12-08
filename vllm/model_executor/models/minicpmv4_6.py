@@ -13,7 +13,7 @@ import transformers
 from packaging.version import Version
 from PIL import Image as PILImage
 from torch import nn
-from transformers import MiniCPMV4_6Config
+from transformers import MiniCPMV4_6Config, MiniCPMV4_6ImageProcessor
 from transformers.image_utils import SizeDict
 
 from vllm.config import VllmConfig
@@ -119,20 +119,34 @@ def _fast_patchify_4d(images: torch.Tensor, patch_size: int) -> torch.Tensor:
 def _can_use_fast_preprocess(
     image_processor: Any, proc_kwargs: Mapping[str, object]
 ) -> bool:
+    # Restrict to the exact stock MiniCPMV4_6ImageProcessor class so subclasses
+    # with different resize policies (e.g. MiniCPMOcrImageProcessor's
+    # `small_image_upsize`) keep their own preprocessing path.
+    if type(image_processor) is not MiniCPMV4_6ImageProcessor:
+        return False
     if not set(proc_kwargs).issubset(_FAST_PREPROC_ALLOWED_KWARGS):
         return False
     if proc_kwargs.get("return_tensors") not in (None, "pt"):
         return False
-    if not proc_kwargs.get("do_resize", getattr(image_processor, "do_resize", True)):
-        return False
-    required = (
-        "get_sliced_grid",
-        "find_best_resize",
-        "get_refine_size",
-        "resize",
-        "rescale_and_normalize",
+    return bool(
+        proc_kwargs.get("do_resize", getattr(image_processor, "do_resize", True))
     )
-    return all(hasattr(image_processor, attr) for attr in required)
+
+
+def _to_unambiguous_rgb_nchw(tensor: torch.Tensor) -> torch.Tensor | None:
+    """Convert an unambiguous 4D uint8 RGB tensor (NHWC or NCHW) to NCHW.
+
+    Returns ``None`` when channel vs. spatial axes are ambiguous (e.g.
+    ``(N, 3, 100, 3)`` or ``(N, 1, 100, 3)``) so the caller falls back to
+    the HF image processor's channel-layout inference.
+    """
+    c_first = tensor.shape[1]
+    c_last = tensor.shape[-1]
+    if c_last == 3 and c_first not in (1, 3, 4):
+        return tensor.permute(0, 3, 1, 2)
+    if c_first == 3 and c_last not in (1, 3, 4):
+        return tensor
+    return None
 
 
 def _try_image_to_rgb_1chw_uint8(image: Any) -> torch.Tensor | None:
@@ -146,21 +160,14 @@ def _try_image_to_rgb_1chw_uint8(image: Any) -> torch.Tensor | None:
             return None
         if not image.flags.writeable:
             image = image.copy()
-        if image.shape[-1] == 3:
-            return torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0)
-        if image.shape[0] == 3:
-            return torch.from_numpy(image).unsqueeze(0)
-        return None
+        return _to_unambiguous_rgb_nchw(torch.from_numpy(image).unsqueeze(0))
     if (
         isinstance(image, torch.Tensor)
         and image.dtype == torch.uint8
         and image.device.type == "cpu"
         and image.ndim == 3
     ):
-        if image.shape[-1] == 3:
-            return image.permute(2, 0, 1).unsqueeze(0)
-        if image.shape[0] == 3:
-            return image.unsqueeze(0)
+        return _to_unambiguous_rgb_nchw(image.unsqueeze(0))
     return None
 
 
@@ -170,11 +177,7 @@ def _try_video_to_rgb_nchw_uint8(video: Any) -> torch.Tensor | None:
             return None
         if not video.flags.writeable:
             video = video.copy()
-        if video.shape[-1] == 3:
-            return torch.from_numpy(video).permute(0, 3, 1, 2)
-        if video.shape[1] == 3:
-            return torch.from_numpy(video)
-        return None
+        return _to_unambiguous_rgb_nchw(torch.from_numpy(video))
     if isinstance(video, torch.Tensor):
         if (
             video.dtype != torch.uint8
@@ -183,11 +186,7 @@ def _try_video_to_rgb_nchw_uint8(video: Any) -> torch.Tensor | None:
             or video.shape[0] == 0
         ):
             return None
-        if video.shape[-1] == 3:
-            return video.permute(0, 3, 1, 2)
-        if video.shape[1] == 3:
-            return video
-        return None
+        return _to_unambiguous_rgb_nchw(video)
     if isinstance(video, (list, tuple)) and len(video) > 0:
         first = video[0]
         if isinstance(first, PILImage.Image):
@@ -212,12 +211,7 @@ def _try_video_to_rgb_nchw_uint8(video: Any) -> torch.Tensor | None:
                 )
             ):
                 return None
-            stacked = np.stack(video, axis=0)
-            if stacked.shape[-1] == 3:
-                return torch.from_numpy(stacked).permute(0, 3, 1, 2)
-            if stacked.shape[1] == 3:
-                return torch.from_numpy(stacked)
-            return None
+            return _to_unambiguous_rgb_nchw(torch.from_numpy(np.stack(video, axis=0)))
         if isinstance(first, torch.Tensor):
             shape0 = first.shape
             if (
@@ -233,12 +227,7 @@ def _try_video_to_rgb_nchw_uint8(video: Any) -> torch.Tensor | None:
                 )
             ):
                 return None
-            stacked = torch.stack(list(video), dim=0)
-            if stacked.shape[-1] == 3:
-                return stacked.permute(0, 3, 1, 2)
-            if stacked.shape[1] == 3:
-                return stacked
-            return None
+            return _to_unambiguous_rgb_nchw(torch.stack(list(video), dim=0))
     return None
 
 

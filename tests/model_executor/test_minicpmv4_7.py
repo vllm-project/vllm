@@ -458,6 +458,7 @@ def test_fast_preprocess_pil_image_bit_exact_with_image_processor(
 
 
 def test_fast_preprocess_guards_fallback_safely():
+    import numpy as np
     from PIL import Image
     from transformers import MiniCPMV4_6ImageProcessor
 
@@ -471,6 +472,24 @@ def test_fast_preprocess_guards_fallback_safely():
     assert not _can_use_fast_preprocess(ip, {"do_resize": False})
     assert not _can_use_fast_preprocess(ip, {"return_tensors": "np"})
     assert not _can_use_fast_preprocess(ip, {"unknown_kwarg": 1})
+
+    # Subclasses (e.g. MiniCPMOcrImageProcessor with small_image_upsize) must
+    # bypass the generic fast path so their custom resize semantics are kept.
+    class _OcrLikeImageProcessor(MiniCPMV4_6ImageProcessor):
+        small_image_upsize = "never"
+
+    assert not _can_use_fast_preprocess(_OcrLikeImageProcessor(), {})
+
+    # Ambiguous channel layouts (e.g. (3, 100, 3), (1, 100, 3), (T, 3, 100, 3))
+    # must fall back to HF's channel-layout inference.
+    for shape in ((3, 100, 3), (1, 100, 3), (4, 100, 3), (3, 100, 1)):
+        arr = np.zeros(shape, dtype=np.uint8)
+        assert _try_image_to_rgb_1chw_uint8(arr) is None
+        assert _try_image_to_rgb_1chw_uint8(torch.from_numpy(arr)) is None
+        vid = np.zeros((2, *shape), dtype=np.uint8)
+        assert _try_video_to_rgb_nchw_uint8(vid) is None
+        assert _try_video_to_rgb_nchw_uint8(torch.from_numpy(vid)) is None
+        assert _try_video_to_rgb_nchw_uint8([arr, arr]) is None
 
     # Mixed frame sizes must fall back to the per-frame path.
     mixed = [Image.new("RGB", (320, 240)), Image.new("RGB", (640, 480))]
