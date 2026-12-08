@@ -390,7 +390,7 @@ class ServingGenerativeScoring(BaseServing):
         engine_inputs: list[EngineInput] = []
         prompt_token_counts: list[int] = []
 
-        for item in request.items:
+        for i, item in enumerate(request.items):
             # Tokenize item if it's a string
             if isinstance(item, str):
                 # Don't add special tokens for items to avoid duplicate BOS/EOS
@@ -403,14 +403,20 @@ class ServingGenerativeScoring(BaseServing):
 
             # Concatenate based on item_first setting
             if request.item_first:
-                prompt_token_ids = item_token_ids + query_token_ids
+                head, tail = item_token_ids, query_token_ids
             else:
-                prompt_token_ids = query_token_ids + item_token_ids
+                head, tail = query_token_ids, item_token_ids
 
-            # Truncate to max_model_len - 1 to leave room for 1 output token
+            # Truncate to max_model_len - 1 to leave room for 1 output token.
+            # The start is kept, so the first part must leave room for the other.
             max_prompt_len = max_model_len - 1
-            if len(prompt_token_ids) > max_prompt_len:
-                prompt_token_ids = prompt_token_ids[:max_prompt_len]
+            if tail and len(head) >= max_prompt_len:
+                cut = "query" if request.item_first else "item"
+                raise ValueError(
+                    f"The prompt for item at index {i} is truncated to "
+                    f"{max_prompt_len} tokens, which leaves no room for the {cut}."
+                )
+            prompt_token_ids = (head + tail)[:max_prompt_len]
 
             engine_inputs.append(
                 tokens_input(prompt_token_ids, cache_salt=request.cache_salt)

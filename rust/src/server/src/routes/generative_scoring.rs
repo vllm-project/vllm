@@ -86,6 +86,7 @@ pub async fn generative_scoring(
     };
     let query_token_ids = tokenize(query, add_special_tokens)?;
     let sampling_params = label_read_sampling_params(&label_token_ids);
+    let max_prompt_len = text.request_processor().max_model_len().saturating_sub(1) as usize;
 
     // Prepare every item before submitting any, so a request that fails
     // validation leaves nothing in flight.
@@ -95,11 +96,21 @@ pub async fn generative_scoring(
         .map(|(index, item)| {
             // Don't add special tokens for items to avoid duplicate BOS/EOS.
             let item_token_ids = tokenize(item, false)?;
-            let prompt_token_ids = if item_first {
-                [&item_token_ids[..], &query_token_ids].concat()
+            let (head, tail) = if item_first {
+                (&item_token_ids, &query_token_ids)
             } else {
-                [&query_token_ids[..], &item_token_ids].concat()
+                (&query_token_ids, &item_token_ids)
             };
+            // Truncation keeps the start, so the first part must leave room
+            // for the other.
+            if !tail.is_empty() && head.len() >= max_prompt_len {
+                let (param, cut) = if item_first { ("items", "query") } else { ("query", "item") };
+                bail_invalid_request!(
+                    param = param,
+                    "The prompt for item at index {index} is truncated to {max_prompt_len} tokens, which leaves no room for the {cut}."
+                );
+            }
+            let prompt_token_ids = [&head[..], tail].concat();
             let text_request = TextRequest {
                 request_id: format!("{request_id}-{index}"),
                 prompt: Prompt::TokenIds(prompt_token_ids),

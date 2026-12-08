@@ -267,14 +267,17 @@ class TestPromptBuilding:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "item_first,expected",
+        "item_first,max_model_len,expected",
         [
-            (False, [[100, 101, 200, 201], [100, 101, 300, 301]]),  # query + item
-            (True, [[200, 201, 100, 101], [300, 301, 100, 101]]),  # item + query
+            (False, 4096, [[100, 101, 200, 201], [100, 101, 300, 301]]),  # query + item
+            (True, 4096, [[200, 201, 100, 101], [300, 301, 100, 101]]),  # item + query
+            # Truncated to the first max_model_len - 1 tokens
+            (False, 4, [[100, 101, 200], [100, 101, 300]]),
+            (True, 4, [[200, 201, 100], [300, 301, 100]]),
         ],
-        ids=["query_first", "item_first"],
+        ids=["query_first", "item_first", "truncated", "item_first_truncated"],
     )
-    async def test_item_ordering(self, item_first, expected):
+    async def test_item_ordering(self, item_first, max_model_len, expected):
         """Test that item_first flag controls prompt concatenation order."""
         mock_engine = _create_mock_engine()
         serving = _create_serving(mock_engine)
@@ -286,11 +289,28 @@ class TestPromptBuilding:
             item_first=item_first,
         )
         engine_inputs, _ = await serving._build_prompts(
-            request, MagicMock(), max_model_len=4096
+            request, MagicMock(), max_model_len=max_model_len
         )
 
         for i, exp in enumerate(expected):
             assert engine_inputs[i]["prompt_token_ids"] == exp  # type: ignore[typeddict-item]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "item_first,cut", [(False, "item"), (True, "query")], ids=["item", "query"]
+    )
+    async def test_rejects_prompt_truncated_to_one_part(self, item_first, cut):
+        """Truncation must not leave a prompt without the item or the query."""
+        serving = _create_serving(_create_mock_engine())
+        request = GenerativeScoringRequest(
+            query=[100, 101],
+            items=[[200, 201]],
+            label_token_ids=[500, 501],
+            item_first=item_first,
+        )
+        # max_model_len=3 leaves 2 prompt tokens, all taken by the first part.
+        with pytest.raises(ValueError, match=f"leaves no room for the {cut}"):
+            await serving._build_prompts(request, MagicMock(), max_model_len=3)
 
 
 class TestGeneration:

@@ -152,6 +152,33 @@ class TestGenerativeScoringAPI:
         r2_score = r2.json()["data"][0]["score"]
         assert abs(r1_score - r2_score) < 1e-6
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query,items,item_first,expected_error",
+        [
+            # --max-model-len 512 leaves 511 prompt tokens.
+            ([100] * 511, [[200], [300]], False, "leaves no room for the item"),
+            ([100], [[200] * 511], True, "leaves no room for the query"),
+        ],
+        ids=["item_cut_away", "query_cut_away"],
+    )
+    async def test_rejects_prompt_truncated_to_one_part(
+        self, server: RemoteOpenAIServer, query, items, item_first, expected_error
+    ):
+        """A prompt whose truncation would drop the item or the query is rejected."""
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={
+                "model": MODEL_NAME,
+                "query": query,
+                "items": items,
+                "label_token_ids": [9454, 2753],
+                "item_first": item_first,
+            },
+        )
+        assert response.status_code == 400
+        assert expected_error in response.json()["error"]["message"]
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

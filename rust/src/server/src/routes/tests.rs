@@ -1468,6 +1468,35 @@ async fn generative_scoring_joins_and_truncates_item_prompts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn generative_scoring_rejects_prompts_truncated_to_one_part() {
+    let mut ready = default_ready_response();
+    ready.max_model_len = 6;
+    let mut errors = Vec::new();
+    for body in [
+        json!({"query": [1, 2, 3, 4, 5], "items": [[6], [7]]}),
+        json!({"query": [1], "items": [[2], [3, 4, 5, 6, 7]], "item_first": true}),
+    ] {
+        let (state, _engine_task) = test_admin_state_with_ready_and_engine_script(
+            ready.clone(),
+            generative_scoring_script(vec![vec![-1.0]; 2], Arc::default()),
+        )
+        .await;
+        let mut request = body.clone();
+        request["label_token_ids"] = json!([1]);
+        let (status, json) =
+            post_json(&mut build_router(state), "/generative_scoring", request).await;
+        errors.push(format!("{body} -> {status}: {}", json["error"]["message"]));
+    }
+    expect_test::expect![[r#"
+        [
+            "{\"query\":[1,2,3,4,5],\"items\":[[6],[7]]} -> 400 Bad Request: \"The prompt for item at index 0 is truncated to 5 tokens, which leaves no room for the item.\"",
+            "{\"query\":[1],\"items\":[[2],[3,4,5,6,7]],\"item_first\":true} -> 400 Bad Request: \"The prompt for item at index 1 is truncated to 5 tokens, which leaves no room for the query.\"",
+        ]
+    "#]].assert_debug_eq(&errors);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn generative_scoring_rejects_invalid_requests_before_submission() {
     let (mut app, _engine_task) = test_app().await;
     let mut errors = Vec::new();

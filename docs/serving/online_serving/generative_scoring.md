@@ -18,6 +18,14 @@ This endpoint is automatically available when the server is started with a gener
 4. **Softmax Normalization**: Applies softmax over only the label tokens (when `apply_softmax=true`)
 5. **Score**: Returns the normalized probability of the first label token
 
+## Context length
+
+A prompt longer than `max_model_len - 1` tokens is truncated to its first
+`max_model_len - 1` tokens, leaving room for the scored next token. If the
+first part alone fills that limit, truncation would remove the whole item (or
+the whole query when `item_first=true`), so the request returns an input error
+instead of a score that ignores it.
+
 ## Finding Token IDs
 
 To find the token IDs for your labels, use the tokenizer:
