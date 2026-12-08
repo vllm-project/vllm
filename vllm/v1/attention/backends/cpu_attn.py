@@ -494,12 +494,6 @@ class CPUAttentionBackendImpl(AttentionImpl):
             kv_cache_dtype=self.kv_cache_dtype,
         )
 
-def _arm_supports_sve() -> bool:
-    """Whether the loaded CPU extension contains SVE attention kernels."""
-    try:
-        return bool(torch.ops._C.cpu_attn_has_isa("sve"))
-    except (AttributeError, RuntimeError):
-        return False
 
 @functools.lru_cache(maxsize=1)
 def _riscv_supports_rvv() -> bool:
@@ -531,6 +525,12 @@ def _riscv_supports_rvv() -> bool:
     return any(f"zvl{n}b" in cpuinfo for n in (128, 256))
 
 
+@functools.cache
+def _arm_supports_sve() -> bool:
+    """Whether the loaded extension (_C_SVE128/_C_SVE256) has the SVE path."""
+    return torch.ops._C.cpu_attn_has_isa("sve")
+
+
 def _get_attn_isa(
     dtype: torch.dtype,
     block_size: int,
@@ -558,10 +558,7 @@ def _get_attn_isa(
     if supports_amx and dtype in (torch.bfloat16,) and block_size % 32 == 0:
         return "amx"
     elif supports_arm:
-        if _arm_supports_sve() and (block_size % 32 == 0):
-            return "sve"
-        else:
-            return "neon"
+        return "sve" if _arm_supports_sve() else "neon"
     elif block_size % 32 == 0:
         if supports_riscv and _riscv_supports_rvv():
             return "rvv"

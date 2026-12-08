@@ -3,12 +3,15 @@
 #ifndef CPU_ATTN_SVE_BFMMLA_HPP
 #define CPU_ATTN_SVE_BFMMLA_HPP
 
-// SVE256 BF16 attention (ISA::SVE). The kernel needs two 128-bit segments per
-// vector; other builds alias AttentionImplSVEBFMMLA to the NEON BFMMLA backend.
+// BF16 attention backend for ISA::SVE built on svbfmmla.
+//
+// The kernel needs exactly two 128-bit segments per vector, so it is only
+// built for SVE256; other vector lengths (_C_SVE128) forward
+// AttentionImplSVEBFMMLA to the NEON BFMMLA backend.
 
-#include "cpu_attn_impl.hpp"
+#include "../cpu_attn_impl.hpp"
 
-#if CPU_CAPABILITY_SVE256
+#if defined(CPU_CAPABILITY_SVE256)
 
   #include <arm_sve.h>
 
@@ -20,16 +23,18 @@ namespace cpu_attention {
 namespace sve_bfmmla {
 
 // svbfmmla: C[2x2] += A[2x4] * B[4x2], once per 128-bit segment.
-constexpr int32_t kChunkK = 4;
-constexpr int32_t kColGroup = 8;
-constexpr int32_t kGroupElems = kColGroup * kChunkK;
-constexpr int32_t kRowPairChunkElems = 2 * kChunkK;
+constexpr int32_t kChunkK = 4;                        // reduction depth per op
+constexpr int32_t kColGroup = 8;                      // columns per B group
+constexpr int32_t kGroupElems = kColGroup * kChunkK;  // 32 bf16 = 2 vectors
+constexpr int32_t kRowPairChunkElems = 2 * kChunkK;   // packed 2 rows x 4 k
 constexpr int32_t kMaxPanelRows = 8;
 constexpr int32_t kKCacheTokenGroup = 8;
 constexpr int32_t kVCacheTokenGroup = 4;
 constexpr int32_t kPvPackTokens = 256;
 
-// a: row pairs, each [k/4][r0 x4 | r1 x4]; b: [N/8][k/4][32].
+// Operands of C[m, N] (+)= A[m, k] * B[k, N] for m <= kMaxPanelRows.
+//   a: row pairs, each [k/4][r0 x4 | r1 x4], a_pair_stride apart
+//   b: [N/8][k/4][32], b_col_group_stride apart per 8 columns
 struct GemmOperands {
   const bfloat16_t* a;
   const bfloat16_t* b;
@@ -54,6 +59,7 @@ FORCE_INLINE constexpr int32_t rows_in_pair(int32_t m, int32_t pair) {
   return left >= 2 ? 2 : (left > 0 ? left : 0);
 }
 
+// Scales 8 bf16 values in fp32 and rounds back; result in the low 128 bits.
 FORCE_INLINE svuint64_t scale_8_bf16(const uint16_t* src,
                                      const svfloat32_t scale) {
   const svbool_t all32 = svptrue_b32();
@@ -66,6 +72,8 @@ FORCE_INLINE svuint64_t scale_8_bf16(const uint16_t* src,
   return svreinterpret_u64_u16(svuzp1_u16(rounded, rounded));
 }
 
+// Interleaves two row-major rows into row-pair layout; a partial final
+// chunk is zero padded.
 FORCE_INLINE void pack_row_pair(const uint16_t* __restrict__ row0,
                                 const uint16_t* __restrict__ row1,
                                 uint16_t* __restrict__ dst, const int32_t len) {
@@ -100,8 +108,9 @@ FORCE_INLINE void pack_row_pair(const uint16_t* __restrict__ row0,
   }
 }
 
-  // SVE types cannot form arrays, so macros expand one named accumulator per
-  // (row pair, column group) slot; unused slots compile away.
+  // Accumulators must be named locals (SVE types cannot form arrays), so the
+  // micro-tile is unrolled over (row pair, column group) slots with macros;
+  // slots beyond RP x CG compile away.
   // clang-format off
   #define SVB_FOR_0_TO_3(X) X(0) X(1) X(2) X(3)
   #define SVB_FOR_SLOTS(X)                                            \
@@ -109,9 +118,11 @@ FORCE_INLINE void pack_row_pair(const uint16_t* __restrict__ row0,
     X(2, 0) X(2, 1) X(2, 2) X(2, 3) X(3, 0) X(3, 1) X(3, 2) X(3, 3)
 // clang-format on
 
-// One ld1rq A load feeds both segments, so each bfmmla computes two 2x2 tiles
-// (acc*_lo: cols 0..3, acc*_hi: cols 4..7 of a group). kLastRowUnpaired: the
-// last row is a single row-major row, read with a 4-lane ld1rq.
+// C[2*RP rows, 8*CG cols] (+)= A * B. Each vector holds two 2x2 tiles:
+// acc<p><g>_lo covers columns 0..3 of group g, acc<p><g>_hi columns 4..7.
+// One A load (replicated to both segments) feeds 2*CG bfmmla.
+// kLastRowUnpaired: the last row pair is a single plain row-major row
+// (odd q-iteration chunk); it is read with a 4-lane ld1rq.
 template <int32_t RP, int32_t CG, bool kLastRowUnpaired>
 FORCE_INLINE void micro_tile(const GemmOperands& op) {
   static_assert(RP >= 1 && RP <= 4 && CG >= 1 && CG <= 4);
@@ -136,6 +147,7 @@ FORCE_INLINE void micro_tile(const GemmOperands& op) {
   SVB_FOR_0_TO_3(SVB_DECLARE_GROUP)
   #undef SVB_DECLARE_GROUP
 
+  // C rows r0/r1 interleave into tile order via zip on the f64 view.
   #define SVB_INIT(p, g)                                                     \
     [[maybe_unused]] svfloat32_t acc##p##g##_lo, acc##p##g##_hi;             \
     if constexpr (RP > p && CG > g) {                                        \
@@ -209,7 +221,8 @@ FORCE_INLINE void micro_tile(const GemmOperands& op) {
   #undef SVB_FOR_SLOTS
   #undef SVB_FOR_0_TO_3
 
-// Fewer row pairs leave registers for wider tiles.
+// All N columns for one panel of up to 2*RP rows. Fewer row pairs leave
+// registers for wider tiles: 4 column groups for RP <= 2, else 2.
 template <int32_t RP, int32_t N, bool kLastRowUnpaired>
 FORCE_INLINE void row_panel(const GemmOperands& op) {
   static_assert(N % kColGroup == 0);
@@ -273,7 +286,8 @@ class TileGemmSVEBFMMLA {
 
     if constexpr (phase == AttentionGemmPhase::QK) {
       const auto* q = reinterpret_cast<const bfloat16_t*>(a_tile);
-      // Only the last panel of an odd chunk ends with an unpaired row.
+      // Panels start at multiples of 8 rows, so only the last panel of an
+      // odd chunk can end with an unpaired row.
       for (int32_t row = 0; row < m_size; row += kMaxPanelRows) {
         const GemmOperands op{
             .a = q + row * HeadDim,
@@ -335,7 +349,7 @@ class AttentionImplSVEBFMMLA {
   using prob_buffer_t = c10::BFloat16;
 
   static constexpr int64_t BlockSizeAlignment = block_size_alignment;
-  static constexpr int64_t HeadDimAlignment = head_dim;
+  static constexpr int64_t HeadDimAlignment = head_dim;  // one PV call per head
   static constexpr int64_t MaxQHeadNumPerIteration = 16;
   static constexpr int64_t HeadDim = head_dim;
   static constexpr ISA ISAType = isa_type;
@@ -374,8 +388,11 @@ class AttentionImplSVEBFMMLA {
     return head_dim * block_size;
   }
 
-  // Rows are paired within each q-iteration chunk, which has an odd row count
-  // when q_heads_per_kv is odd; an odd chunk's last row stays row-major.
+  // Writes scaled bf16 Q in row-pair layout. The main loop slices q_buffer
+  // into chunks of (MaxQHeadNumPerIteration / q_heads_per_kv) * q_heads_per_kv
+  // rows, which is odd for odd q_heads_per_kv, so rows are paired within a
+  // chunk only and an odd chunk's last row stays row-major. Each row keeps its
+  // own head_dim slot either way.
   static void copy_q_heads_tile(c10::BFloat16* __restrict__ src,
                                 c10::BFloat16* __restrict__ q_buffer,
                                 const int32_t q_num,
@@ -454,7 +471,8 @@ class AttentionImplSVEBFMMLA {
         const int64_t cache_offset = (slot / block_size) * num_blocks_stride +
                                      head * cache_head_num_stride;
 
-        // K: one 64-bit scatter writes 16 dims (4-dim chunks, 32 apart).
+        // K: a token's 4-dim chunks land 32 elements apart; one 64-bit
+        // scatter writes 16 dims. Within a group, tokens are paired like A.
         {
           const auto* src = reinterpret_cast<const uint16_t*>(
               key + token * key_token_num_stride + head * key_head_num_stride);
@@ -499,7 +517,7 @@ class AttentionImplSVEBFMMLA {
 
 #else
 
-  #include "cpu_attn_neon_bfmmla.hpp"
+  #include "../neon/cpu_attn_neon_bfmmla.hpp"
 
 namespace cpu_attention {
 

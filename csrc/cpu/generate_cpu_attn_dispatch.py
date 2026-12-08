@@ -39,7 +39,7 @@ KV_CACHE_CPP_TYPES = {
 }
 
 # ISAs supported for head_dims divisible by 32
-ISA_FOR_32 = ["AMX", "AMX_FP8", "NEON", "VEC", "VEC16", "VXE", "RVV", "VSX", "SVE"]
+ISA_FOR_32 = ["AMX", "AMX_FP8", "NEON", "SVE", "VEC", "VEC16", "VXE", "RVV", "VSX"]
 
 # ISAs supported for head_dims divisible by 16 only
 ISA_FOR_16 = ["VEC16"]
@@ -161,8 +161,8 @@ def generate_header_file() -> str:
   #include "neon/cpu_attn_neon.hpp"
 #endif
 
-#if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
-  #include "cpu_attn_sve.hpp"
+#if defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128)
+  #include "sve/cpu_attn_sve.hpp"
 #endif
 
 #ifdef __s390x__
@@ -230,18 +230,15 @@ def generate_header_file() -> str:
         fp8=True,
     )
     header += _macro_block(
-        "#elif defined(__aarch64__) && "
-        "(defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256))",
-        ["SVE", "NEON", "VEC", "VEC16"],
+        "#elif defined(CPU_CAPABILITY_AMXBF16)",
+        ["AMX", "VEC", "VEC16"],
         fp8=True,
     )
-
     header += _macro_block(
-        "#elif defined(__aarch64__)",
-        ["NEON", "VEC", "VEC16"],
+        "#elif defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128)",
+        ["SVE", "NEON", "VEC", "VEC16"],
         fp8=False,
     )
-        
     header += _macro_block(
         "#elif defined(__aarch64__)",
         ["NEON", "VEC", "VEC16"],

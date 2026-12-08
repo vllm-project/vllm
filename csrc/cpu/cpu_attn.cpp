@@ -15,13 +15,6 @@ static inline cpu_attention::Fp8KVCacheDataType parse_fp8_kv_dtype(
 }
 
 bool cpu_attn_has_isa(const std::string& isa) {
-  if (isa == "sve") {
-#if defined(CPU_CAPABILITY_SVE128) || defined(CPU_CAPABILITY_SVE256)
-    return true;
-#else
-    return false;
-#endif
-  }
   if (isa == "rvv") {
 #if defined(__riscv) && defined(__riscv_v_min_vlen) && \
     (__riscv_v_min_vlen == 128 || __riscv_v_min_vlen == 256)
@@ -36,6 +29,13 @@ bool cpu_attn_has_isa(const std::string& isa) {
     // -mamx-fp8 (CPU_CAPABILITY_AMXFP8 defined) but run on a CPU that
     // has AMX-BF16 without AMX-FP8 (e.g. Sapphire Rapids, Emerald Rapids).
     return runtime_has_amx_fp8();
+#else
+    return false;
+#endif
+  }
+  if (isa == "sve") {
+#if defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128)
+    return true;
 #else
     return false;
 #endif
@@ -63,14 +63,14 @@ torch::Tensor get_scheduler_metadata(
     isa = cpu_attention::ISA::VEC16;
   } else if (isa_hint == "neon") {
     isa = cpu_attention::ISA::NEON;
-  } else if (isa_hint == "sve") {
-    isa = cpu_attention::ISA::SVE;
   } else if (isa_hint == "vxe") {
     isa = cpu_attention::ISA::VXE;
   } else if (isa_hint == "rvv") {
     isa = cpu_attention::ISA::RVV;
   } else if (isa_hint == "vsx") {
     isa = cpu_attention::ISA::VSX;
+  } else if (isa_hint == "sve") {
+    isa = cpu_attention::ISA::SVE;
   } else {
     TORCH_CHECK(false, "Unsupported CPU attention ISA hint: " + isa_hint);
   }
@@ -163,14 +163,14 @@ void cpu_attn_reshape_and_cache(
       return cpu_attention::ISA::VEC16;
     } else if (isa == "neon") {
       return cpu_attention::ISA::NEON;
-    } else if (isa == "sve") {
-      return cpu_attention::ISA::SVE;
     } else if (isa == "vxe") {
       return cpu_attention::ISA::VXE;
     } else if (isa == "rvv") {
       return cpu_attention::ISA::RVV;
     } else if (isa == "vsx") {
       return cpu_attention::ISA::VSX;
+    } else if (isa == "sve") {
+      return cpu_attention::ISA::SVE;
     } else {
       TORCH_CHECK(false, "Invalid ISA type: " + isa);
     }
