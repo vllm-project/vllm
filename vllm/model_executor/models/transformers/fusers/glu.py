@@ -6,6 +6,7 @@ gate/up linear."""
 import ast
 import copy
 import operator
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
@@ -42,29 +43,28 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-CLS2ACT: dict[type, list[str]] = {}
+# By class name, as remote code may vendor a copy of a Transformers activation class
+CLS2ACT: dict[str, list[str]] = {}
 for _act_name, _act_cls in ACT2CLS.items():
     if isinstance(_act_cls, tuple):
         _act_cls = _act_cls[0]
-    CLS2ACT.setdefault(_act_cls, []).append(_act_name)
-
-# Remote code may vendor a copy of a Transformers activation class
-NAME2ACT = {cls.__name__: names for cls, names in CLS2ACT.items()}
+    CLS2ACT.setdefault(_act_cls.__name__, []).append(_act_name)
 
 ACT_AND_MUL_NAMES = frozenset(_ACTIVATION_AND_MUL_REGISTRY.keys())
 
 
-def get_act_names(act: nn.Module) -> list[str]:
+def get_act_names(act: nn.Module | Callable) -> list[str]:
     """Transformers names of the activation `act` (a module, or a function such
     as `F.silu`)."""
     # nn.GELU is not in ACT2CLS, but could be in model code
     if type(act) is nn.GELU:
-        return ["gelu_pytorch_tanh" if act.approximate == "tanh" else "gelu"]
-    names = CLS2ACT.get(type(act)) or NAME2ACT.get(type(act).__name__)
+        tanh = getattr(act, "approximate", None) == "tanh"
+        return ["gelu_pytorch_tanh" if tanh else "gelu"]
+    names = CLS2ACT.get(type(act).__name__)
     return names or [getattr(act, "__name__", type(act).__name__)]
 
 
-def get_situ_betas(act: nn.Module) -> tuple[float, float | None] | None:
+def get_situ_betas(act: nn.Module | Callable) -> tuple[float, float | None] | None:
     """`SituAndMul`'s `beta` and `linear_beta` if the two-input `act(gate, up)`
     computes SiTU with the softcaps of its `gate_softcap` and `up_softcap`."""
     beta, linear_beta = (

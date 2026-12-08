@@ -39,11 +39,14 @@ from vllm.config.compilation import CompilationMode
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
 from vllm.model_executor.models.transformers.base import Base
@@ -55,6 +58,10 @@ from vllm.model_executor.models.transformers.causal import (
 )
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.moe import (
+    TransformersRoutedExperts,
+    moe_activation_kwargs,
+)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -77,6 +84,7 @@ from ...conftest import HfRunner, VllmRunner
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
 from ..registry import HF_EXAMPLE_MODELS
 from ..utils import check_embeddings_close, check_logprobs_close
+from .fusers.test_linear import GLUMLP, SoftcappedGLUMLP
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1038,16 +1046,6 @@ MOE_ACTIVATIONS = [
     pytest.param(
         "qwen3_moe", {"hidden_act": "swish"}, {"activation": "silu"}, id="swish"
     ),
-    (
-        "gemma4_text",
-        {
-            "enable_moe_block": True,
-            "num_experts": 4,
-            "top_k_experts": 2,
-            "moe_intermediate_size": 32,
-        },
-        {"activation": "gelu_tanh"},
-    ),
     # Non-gated, so the stacked `up_proj` is the whole of `w13`
     (
         "nemotron_h",
@@ -1115,18 +1113,40 @@ MOE_ACTIVATIONS = [
 )
 def test_moe_activation_is_the_experts_own(model_type, overrides, expected):
     """The `FusedMoE` activation kwargs are those of each experts family's gate."""
-    from vllm.model_executor.models.transformers.moe import moe_activation_kwargs
-
     model = build_model(model_type, **overrides)
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
     kwargs = moe_activation_kwargs(experts, model.config.get_text_config())
     assert kwargs == expected
 
 
+def test_moe_layer_runs_the_experts_activation(tmp_path, tp_init):
+    """Gemma 4's experts run GELU-tanh, not the SiLU `FusedMoE` defaults to."""
+    AutoConfig.for_model(
+        "gemma4_text",
+        num_hidden_layers=1,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=VOCAB_SIZE,
+        vocab_size_per_layer_input=PER_LAYER_VOCAB_SIZE,
+        enable_moe_block=True,
+        num_experts=4,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+        architectures=["Gemma4ForCausalLM"],
+    ).save_pretrained(tmp_path)
+    model_config = ModelConfig(str(tmp_path), model_impl="transformers")
+    vllm_config = VllmConfig(model_config=model_config)
+    with set_current_vllm_config(vllm_config):
+        model = initialize_model(vllm_config=vllm_config)
+    experts = next(m for m in model.modules() if isinstance(m, RoutedExperts))
+    assert experts.moe_config.activation is MoEActivation.GELU_TANH
+
+
 def test_moe_activation_fails_without_a_fused_moe_equivalent():
     """An activation `FusedMoE` doesn't have fails instead of running SiLU."""
-    from vllm.model_executor.models.transformers.moe import moe_activation_kwargs
-
     model = build_model("qwen3_moe", hidden_act="relu")
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
     with pytest.raises(ValueError, match="which `FusedMoE` doesn't have"):
@@ -1135,8 +1155,6 @@ def test_moe_activation_fails_without_a_fused_moe_equivalent():
 
 def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
     """The stacked `up_proj` of non-gated experts loads as the whole of `w13`."""
-    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-    from vllm.model_executor.models.transformers.moe import TransformersRoutedExperts
     from vllm.platforms import current_platform
 
     if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
@@ -1164,10 +1182,6 @@ def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
 
 def test_moe_activation_of_naive_experts():
     """`nn.ModuleList` experts run the activation of their GLU."""
-    from vllm.model_executor.models.transformers.moe import moe_activation_kwargs
-
-    from .fusers.test_linear import GLUMLP, SoftcappedGLUMLP
-
     expert = GLUMLP()
     expert.act_fn = nn.GELU(approximate="tanh")
     kwargs = moe_activation_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
