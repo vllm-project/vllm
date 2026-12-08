@@ -21,7 +21,8 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.multimodal.image import normalize_image
 from vllm.multimodal.utils import encode_image_url
-from vllm.renderers import ChatParams
+from vllm.renderers import ChatParams, TokenizeParams
+from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.renderers.mistral import MistralRenderer, safe_apply_chat_template
 from vllm.tokenizers.mistral import MistralTokenizer
 
@@ -257,3 +258,31 @@ def test_render_chat_image_pil_matches_image_url(
 
     assert pil_prompt["prompt_token_ids"] == url_prompt["prompt_token_ids"]
     assert pil_prompt["mm_placeholders"] == url_prompt["mm_placeholders"]
+
+
+@pytest.mark.parametrize("truncation_side", ["left", "right"])
+def test_explicit_truncation_side_keeps_bos(truncation_side):
+    """Truncating from an explicit side must keep BOS, as the tokenizer's own
+    truncation does."""
+    renderer = MistralRenderer(
+        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+        tokenizer=MistralTokenizer.from_pretrained(MODEL_NAME),
+    )
+    text = "The quick brown fox jumps over the lazy dog."
+
+    prompts = renderer.render_prompts([parse_model_prompt(renderer.model_config, text)])
+    (result,) = renderer.tokenize_prompts(
+        prompts,
+        TokenizeParams(
+            max_total_tokens=100,
+            truncate_prompt_tokens=4,
+            truncation_side=truncation_side,
+        ),
+    )
+
+    expected = MistralTokenizer.from_pretrained(
+        MODEL_NAME, truncation_side=truncation_side
+    )(text, truncation=True, max_length=4)
+    # `.get`, as the result is typed as any `TokPrompt` and not every member of
+    # that union has this key.
+    assert result.get("prompt_token_ids") == expected["input_ids"]
