@@ -77,7 +77,22 @@ class SymmMemAGMMKernel(AGMMKernel):
 
     Supports unquantized BF16 layers only; quantized layers keep the unfused
     path so their QuantMethod GEMM semantics are preserved.
+
+    Optional token window on top of the backend's own threshold, in per-rank
+    shard rows (the kernel's input is the sequence shard). Models that
+    measured a different break-even point register a subclass with the
+    window baked in, mirroring the MMRS windowed subclasses.
     """
+
+    min_tokens: int | None = None
+    max_tokens: int | None = None
+
+    def __init__(
+        self, min_tokens: int | None = None, max_tokens: int | None = None
+    ) -> None:
+        """Optional per-rank token window on top of the backend default."""
+        self.min_tokens = min_tokens
+        self.max_tokens = max_tokens
 
     @classmethod
     def can_implement(
@@ -97,11 +112,17 @@ class SymmMemAGMMKernel(AGMMKernel):
     def should_run(
         self, x: torch.Tensor, forward_context: "ForwardContext | None"
     ) -> bool:
+        min_tokens = (
+            self.min_tokens
+            if self.min_tokens is not None
+            else FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+        )
         if (
             not isinstance(x, torch.Tensor)
             or x.ndim != 2
             or x.dtype != torch.bfloat16
-            or x.shape[0] < FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+            or x.shape[0] < min_tokens
+            or (self.max_tokens is not None and x.shape[0] > self.max_tokens)
             or torch.cuda.is_current_stream_capturing()
         ):
             return False

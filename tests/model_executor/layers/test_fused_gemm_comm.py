@@ -604,6 +604,27 @@ def test_symm_mem_agmm_should_run_token_threshold(monkeypatch):
     assert kernel.should_run(large, None)
 
 
+def test_symm_mem_agmm_windowed_subclass(monkeypatch):
+    """A model may bake its own per-rank token window into a subclass,
+    mirroring the MMRS windowed subclasses."""
+
+    class WindowedAGMM(SymmMemAGMMKernel):
+        def __init__(self):
+            super().__init__(min_tokens=64, max_tokens=128)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    kernel = WindowedAGMM()
+    below = torch.zeros(63, 4, dtype=torch.bfloat16)
+    inside_low = torch.zeros(64, 4, dtype=torch.bfloat16)
+    inside_high = torch.zeros(128, 4, dtype=torch.bfloat16)
+    above = torch.zeros(129, 4, dtype=torch.bfloat16)
+
+    assert not kernel.should_run(below, None)
+    assert kernel.should_run(inside_low, None)
+    assert kernel.should_run(inside_high, None)
+    assert not kernel.should_run(above, None)
+
+
 def test_symm_mem_agmm_should_run_skips_graph_capture(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     kernel = _symm_mem_agmm()
