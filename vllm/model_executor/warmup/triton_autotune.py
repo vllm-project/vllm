@@ -128,7 +128,18 @@ def run_config_tuning(
     tables: list[TunableConfigTable], worker: Worker, world: GroupCoordinator
 ) -> dict[TuningItem, Config]:
     by_name = {table.name: table for table in tables}
-    local = [item for table in tables for item in table.pending_items(worker)]
+    # Tuned configs only change speed, so no failure here may fail startup, and
+    # a failure on one rank must not make it skip the collectives below.
+    local: list[TuningItem] = []
+    for table in tables:
+        try:
+            local += table.pending_items(worker)
+        except Exception:
+            logger.warning(
+                "Triton autotune could not list items for %s.",
+                table.name,
+                exc_info=True,
+            )
     union = {item for items in _all_gather(world, local) for item in items}
     if not union:
         return {}
@@ -140,7 +151,6 @@ def run_config_tuning(
 
     tuned: dict[TuningItem, Config] = {}
     for item in mine:
-        # A failure on one rank must not skip the collective below.
         try:
             config = by_name[item.table].tune(item)
         except Exception:
@@ -152,11 +162,20 @@ def run_config_tuning(
     results: dict[TuningItem, Config] = {}
     for part in _all_gather(world, tuned):
         results.update(part)
+    saved: dict[TuningItem, Config] = {}
     for table in tables:
         own = {item: cfg for item, cfg in results.items() if item.table == table.name}
-        if own:
+        if not own:
+            continue
+        try:
             table.commit(own)
-    return results
+        except Exception:
+            logger.warning(
+                "Triton autotune could not save %s configs.", table.name, exc_info=True
+            )
+            continue
+        saved.update(own)
+    return saved
 
 
 def _tables() -> list[TunableConfigTable]:
