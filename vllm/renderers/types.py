@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,6 +42,35 @@ class ChatTemplateConfig:
         self.trust_request_chat_template = trust_request_chat_template
         self.default_chat_template_kwargs = default_chat_template_kwargs
         self.reasoning_effort_map = reasoning_effort_map
+
+    @classmethod
+    def resolve_offline_chat_template_config(
+        cls,
+        config: "ChatTemplateConfig | None",
+        *,
+        legacy_chat_template: Path | str | None = None,
+    ) -> "ChatTemplateConfig | None":
+        """Resolve the startup template config for `LLM`."""
+        if legacy_chat_template is not None:
+            warning = (
+                "LLM(chat_template=...) is deprecated. "
+                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
+            )
+            if config is None:
+                config = cls(chat_template=legacy_chat_template)
+            elif config.chat_template is None:
+                config = replace(
+                    config, chat_template=cls(legacy_chat_template).chat_template
+                )
+            else:
+                warning += (
+                    " chat_template_config.chat_template overrides chat_template."
+                )
+            warnings.warn(warning, DeprecationWarning, stacklevel=3)
+
+        if config is None:
+            return None
+        return replace(config, chat_template=config.resolve_offline_template())
 
     def resolve_offline_template(self) -> str | None:
         """Resolve a startup template source for `LLM`."""

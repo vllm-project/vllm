@@ -77,7 +77,7 @@ def test_pooling_chat_uses_renderer_template_defaults(renderer: HfRenderer):
     assert params.chat_template_kwargs["enable_thinking"] is False
 
 
-def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
+def test_pooling_chat_keeps_initialized_config(renderer: HfRenderer):
     renderer.set_chat_template_config(ChatTemplateConfig(chat_template="first"))
     processor = PoolingIOProcessor(renderer.config, renderer)
     request = ClassificationChatRequest(messages=[{"role": "user", "content": "Hi"}])
@@ -96,14 +96,14 @@ def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
     assert first["chat_params"].chat_template == "first"
 
     renderer.set_chat_template_config(ChatTemplateConfig(chat_template="second"))
-    (second,) = processor.get_request_factory_online(ctx)
+    (retained,) = processor.get_request_factory_online(ctx)
+    retained = cast(EncodeChatRenderParams, retained)
+    assert retained["chat_params"].chat_template == "first"
+
+    new_processor = PoolingIOProcessor(renderer.config, renderer)
+    (second,) = new_processor.get_request_factory_online(ctx)
     second = cast(EncodeChatRenderParams, second)
     assert second["chat_params"].chat_template == "second"
-
-    renderer.set_chat_template_config(None)
-    (cleared,) = processor.get_request_factory_online(ctx)
-    cleared = cast(EncodeChatRenderParams, cleared)
-    assert cleared["chat_params"].chat_template is None
 
 
 def test_rejects_mismatched_pooling_params(processor: PoolingIOProcessor):

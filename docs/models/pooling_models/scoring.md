@@ -479,7 +479,9 @@ Example template file: [examples/pooling/score/template/nemotron-rerank.jinja](.
 
 #### Templates declared by Sentence Transformers checkpoints
 
-vLLM does not apply a checkpoint's chat template by default, since many rerankers inherit an unrelated template from their base LLM. The exception is a Sentence Transformers (v5.4+) `CrossEncoder` with a single `sequence-classification` Transformer module whose `sentence_bert_config.json` declares the `message` modality. Sentence Transformers formats the pairs of such checkpoints as `query`/`document` messages, so vLLM does the same with the saved template:
+vLLM can load the default chat template and `default_chat_template_kwargs` from a Sentence Transformers checkpoint. This applies to Sentence Transformers (v5.4+) `CrossEncoder` checkpoints with a single `sequence-classification` Transformer module whose `sentence_bert_config.json` declares the `message` modality. vLLM renders each pair as `query` and `document` messages. Models with a built-in score template continue to use it.
+
+For example, this `sentence_bert_config.json` selects the tokenizer's default template and sets `add_generation_prompt` to `true`.
 
 ```json
 {
@@ -493,15 +495,11 @@ vLLM does not apply a checkpoint's chat template by default, since many reranker
 }
 ```
 
-- The default chat template is used, unless `processing_kwargs.chat_template.chat_template` names another template saved with the tokenizer (e.g. `additional_chat_templates/score.jinja` for `"score"`).
-- The other `processing_kwargs.chat_template` settings, such as `add_generation_prompt`, are passed to the template; the request's `chat_template_kwargs` override them.
-- Message contents are passed as strings, as with `--chat-template`.
-- vLLM does not restore the template suffix after truncation (`restore_suffix`). Use `max_tokens_per_doc` rather than `truncate_prompt_tokens` to truncate long documents.
-- An explicit template supplied through `--chat-template` or `LLM(chat_template_config=...)` takes precedence over the saved template and its settings.
-- With the checkpoint template, `ChatTemplateConfig.default_chat_template_kwargs` override the checkpoint defaults. Request kwargs take precedence over both.
-- Models with a built-in score template keep using it.
+`processing_kwargs.chat_template.chat_template` can select a named template saved with the tokenizer. For example, `"score"` selects `additional_chat_templates/score.jinja`. If the name is omitted or set to `"default"`, vLLM uses the tokenizer's default template. vLLM uses the other supported settings in `processing_kwargs.chat_template`, such as `add_generation_prompt`, as `default_chat_template_kwargs`.
 
-The template in use is logged at startup.
+An explicit startup template supplied through `--chat-template` or `LLM(chat_template_config=...)` replaces both the checkpoint template and its kwargs. When the checkpoint supplies the startup template, `ChatTemplateConfig.default_chat_template_kwargs` override its kwargs. A template passed to `LLM.score()` inherits the resulting defaults. Request `chat_template_kwargs` take precedence over the defaults.
+
+vLLM logs the checkpoint template at startup when it uses one. The `restore_suffix` setting is ignored. Use `max_tokens_per_doc` to truncate long documents before applying the template.
 
 ### Activation function
 

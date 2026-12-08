@@ -371,15 +371,16 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 it is used to create the progress bar.
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
-            chat_template: The chat template to use for scoring. If None, use
-                the template in `LLM(chat_template_config=...)` when configured,
-                then fall back to the checkpoint's scoring template and kwargs.
-                Default kwargs from `chat_template_config` override checkpoint
-                kwargs.
+            chat_template: The template used to render messages for this request.
+                Defaults to the template in `LLM(chat_template_config=...)`,
+                then to the checkpoint template when available. A per-call
+                template inherits the default template kwargs. Request kwargs
+                override configured kwargs, which override checkpoint kwargs
+                when the checkpoint supplies the default template.
             chat_template_content_format: The format of message content passed
-                to the scoring template: "string" for plain text, "openai" for
-                structured content blocks, or "auto" to use the LLM's default
-                format and detect it from the template if still unset.
+                to the template. Use "string" for plain text, "openai" for
+                structured content blocks, or "auto" to use the configured
+                format or detect it from the template.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.

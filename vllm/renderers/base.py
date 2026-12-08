@@ -604,7 +604,7 @@ class BaseRenderer(ABC, Generic[_T]):
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        """Resolve request reasoning effort and apply startup defaults."""
+        """Resolve chat params, using generation defaults without a task config."""
         config = template_config or self.chat_template_config
         effort = chat_params.reasoning_effort
         if config is not None:
@@ -617,9 +617,13 @@ class BaseRenderer(ABC, Generic[_T]):
             chat_params = replace(
                 chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
             )
-        defaults = None
+        defaults = (
+            {"add_generation_prompt": True, "continue_final_message": False}
+            if template_config is None
+            else {}
+        )
         if config is not None:
-            defaults = config.default_chat_template_kwargs
+            defaults.update(config.default_chat_template_kwargs or {})
             chat_params = replace(
                 chat_params,
                 chat_template=chat_params.chat_template or config.chat_template,

@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import warnings
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
@@ -59,58 +57,6 @@ class OfflineInferenceMixin:
     llm_engine: "LLMEngine"
     model_config: ModelConfig
     runner_type: str
-
-    def setup_renderer(
-        self,
-        chat_template_config: ChatTemplateConfig | None = None,
-        chat_template: Path | str | None = None,
-    ) -> None:
-        if chat_template is not None:
-            warning = (
-                "LLM(chat_template=...) is deprecated. "
-                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
-            )
-            if chat_template_config is None:
-                chat_template_config = ChatTemplateConfig(chat_template=chat_template)
-            elif chat_template_config.chat_template is None:
-                chat_template_config = replace(
-                    chat_template_config,
-                    chat_template=ChatTemplateConfig(chat_template).chat_template,
-                )
-            else:
-                warning += (
-                    " chat_template_config.chat_template overrides chat_template."
-                )
-            warnings.warn(warning, DeprecationWarning, stacklevel=3)
-        if chat_template_config is not None:
-            chat_template_config = replace(
-                chat_template_config,
-                chat_template=chat_template_config.resolve_offline_template(),
-            )
-
-        self.renderer = self.llm_engine.renderer
-        self.renderer.set_chat_template_config(chat_template_config)
-        self.renderer.warmup()
-
-        # The renderer thread pool is only consumed by the async renderer
-        # path; the synchronous `LLM` entrypoint runs multimodal
-        # preprocessing serially. Warn so the setting is not a silent
-        # no-op. See vllm-project/vllm#42901.
-        renderer_num_workers = self.model_config.renderer_num_workers
-        if (
-            renderer_num_workers is not None
-            and renderer_num_workers > 1
-            and self.runner_type != "pooling"
-        ):
-            logger.warning_once(
-                "`renderer_num_workers=%d` was set, but the offline `LLM` "
-                "entrypoint uses the synchronous renderer path and runs "
-                "multimodal preprocessing serially across prompts. The "
-                "renderer thread pool is only consumed by the async "
-                "renderer path used by `vllm serve` / `AsyncLLM`, so this "
-                "setting has no effect here.",
-                renderer_num_workers,
-            )
 
     @property
     def chat_template(self) -> str | None:
@@ -443,43 +389,27 @@ class OfflineInferenceMixin:
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
         renderer = self.renderer
-        config = renderer.chat_template_config or ChatTemplateConfig()
-        chat_params = ChatParams(
-            chat_template=(
-                config.chat_template if chat_template is None else chat_template
-            ),
-            chat_template_content_format=(
-                config.chat_template_content_format
-                if chat_template_content_format == "auto"
-                else chat_template_content_format
-            ),
-            chat_template_kwargs=merge_kwargs(
-                {
-                    "add_generation_prompt": True,
-                    "continue_final_message": False,
-                    **(config.default_chat_template_kwargs or {}),
-                    **(chat_template_kwargs or {}),
-                },
-                dict(
-                    add_generation_prompt=add_generation_prompt,
-                    continue_final_message=continue_final_message,
-                    tools=tools,
-                    tokenize=(
-                        renderer.is_mistral_tokenizer
-                        or self.model_config.enable_prompt_embeds
+        chat_params = renderer.resolve_chat_params(
+            ChatParams(
+                chat_template=chat_template,
+                chat_template_content_format=chat_template_content_format,
+                chat_template_kwargs=merge_kwargs(
+                    chat_template_kwargs,
+                    dict(
+                        add_generation_prompt=add_generation_prompt,
+                        continue_final_message=continue_final_message,
+                        tools=tools,
+                        tokenize=(
+                            renderer.is_mistral_tokenizer
+                            or self.model_config.enable_prompt_embeds
+                        ),
                     ),
                 ),
             ),
             mm_processor_kwargs=mm_processor_kwargs,
         )
-
-        # When thinking is enabled or tools are provided, and the model
-        # uses special tokens for structured output (e.g. Gemma4's
-        # <|channel>, <|tool_call>, <|"|>), automatically set
-        # skip_special_tokens=False so these tokens are preserved in
-        # output.text for downstream parsing.
-        resolved_kwargs = chat_params.chat_template_kwargs
-        if resolved_kwargs.get("enable_thinking") or resolved_kwargs.get("tools"):
+        template_kwargs = chat_params.chat_template_kwargs
+        if template_kwargs.get("enable_thinking") or template_kwargs.get("tools"):
             seq_params = self._adjust_params_for_parsing(seq_params)
 
         return self._render_and_add_requests(

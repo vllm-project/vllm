@@ -3,6 +3,8 @@
 
 from collections.abc import Sequence
 from concurrent.futures import Executor
+from copy import copy
+from dataclasses import replace
 from typing import cast
 
 from vllm import PoolingParams, PoolingRequestOutput
@@ -57,6 +59,7 @@ class PoolingIOProcessor:
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.renderer = renderer
+        self.chat_template_config = self._resolve_chat_template_config()
 
         # Shared thread pool executor for preprocessing
         self._executor: Executor = self.renderer._executor
@@ -267,6 +270,18 @@ class PoolingIOProcessor:
             priorities=render_params["priorities"],
         )
 
+    @property
+    def has_chat_template(self) -> bool:
+        return (
+            resolve_chat_template(
+                self.renderer.tokenizer,
+                chat_template=self.chat_template_config.chat_template,
+                tools=None,
+                model_config=self.model_config,
+            )
+            is not None
+        )
+
     def _render_with_media_budgets(
         self, render_params: AnyRenderParam, budgets: MediaRequestBudgets
     ) -> PoolingEngineInput:
@@ -274,35 +289,27 @@ class PoolingIOProcessor:
         with use_media_request_budgets(budgets):
             return self.render(render_params)
 
-    @property
-    def chat_template_config(self) -> ChatTemplateConfig:
-        return self.renderer.chat_template_config or ChatTemplateConfig()
-
-    @property
-    def has_chat_template(self) -> bool:
-        config = self.chat_template_config
-        return (
-            resolve_chat_template(
-                self.renderer.tokenizer,
-                chat_template=config.chat_template,
-                tools=None,
-                model_config=self.model_config,
-            )
-            is not None
+    def _resolve_chat_template_config(self) -> ChatTemplateConfig:
+        config = self.renderer.chat_template_config
+        if config is None:
+            return ChatTemplateConfig()
+        return replace(
+            config,
+            default_chat_template_kwargs=copy(config.default_chat_template_kwargs),
+            reasoning_effort_map=copy(config.reasoning_effort_map),
         )
 
     def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
         renderer = self.renderer
-        config = self.chat_template_config
         renderer.validate_chat_template(
             chat_params.chat_template,
             chat_params.chat_template_kwargs,
-            template_config=config,
+            template_config=self.chat_template_config,
         )
         renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
         return renderer.resolve_chat_params(
             chat_params,
-            template_config=config,
+            template_config=self.chat_template_config,
             template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
         )
 

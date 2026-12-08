@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from tests.utils import create_new_process_for_each_test
-from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
@@ -19,8 +18,6 @@ from vllm.sampling_params import SamplingParams
 def _make_template_config(template_path: Path) -> ChatTemplateConfig:
     template_path.write_text(
         "{{ messages[-1].content[0].text }} {{ suffix }}"
-        "{% if mode == 'auto' %} auto{% endif %}"
-        "{% if marker is none %} none{% endif %}"
         "{% if add_generation_prompt %} assistant{% endif %}",
         encoding="utf-8",
     )
@@ -29,8 +26,6 @@ def _make_template_config(template_path: Path) -> ChatTemplateConfig:
         chat_template_content_format="openai",
         default_chat_template_kwargs={
             "suffix": "default",
-            "mode": "manual",
-            "marker": "default",
             "add_generation_prompt": False,
             "continue_final_message": True,
         },
@@ -152,14 +147,14 @@ class TestChatTemplateDefaultsAndOverrides:
         "kwargs,expected",
         [
             pytest.param(
-                {"chat_template_kwargs": {"mode": "auto"}},
-                "Hello default auto",
-                id="literal-auto-kwarg",
+                {"chat_template_kwargs": {"suffix": "auto"}},
+                "Hello default",
+                id="auto-inherits-default",
             ),
             pytest.param(
-                {"chat_template_kwargs": {"marker": None}},
-                "Hello default none",
-                id="literal-none-kwarg",
+                {"chat_template_kwargs": {"suffix": None}},
+                "Hello default",
+                id="none-inherits-default",
             ),
             pytest.param(
                 {"add_generation_prompt": True},
@@ -173,20 +168,25 @@ class TestChatTemplateDefaultsAndOverrides:
             ),
         ],
     )
-    def test_explicit_request_values_override_template_defaults(
-        self, llm, kwargs, expected
-    ):
+    def test_request_values_merge_with_template_defaults(self, llm, kwargs, expected):
         output = _call_chat(llm, self.messages, continue_final_message=False, **kwargs)
         assert output.prompt_token_ids == llm.get_tokenizer().encode(
             expected, add_special_tokens=False
         )
 
     @pytest.mark.parametrize("method", ["chat", "enqueue_chat"])
-    def test_empty_template_override_raises_for_empty_prompt(self, llm, method):
+    def test_empty_template_uses_configured_template(self, llm, method):
         chat = getattr(llm, method)
         params = SamplingParams(max_tokens=1, temperature=0)
-        with pytest.raises(VLLMValidationError, match="decoder prompt cannot be empty"):
-            chat(self.messages, params, chat_template="", continue_final_message=False)
+        result = chat(
+            self.messages, params, chat_template="", continue_final_message=False
+        )
+        if method == "enqueue_chat":
+            result = llm.wait_for_completion()
+        (output,) = result
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            "Hello default", add_special_tokens=False
+        )
 
 
 # =============================================================================

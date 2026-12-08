@@ -517,7 +517,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         self.supports_score_template = supports_score_template(model)
         self.model = model if self.supports_score_template else None
         self.use_sep_token = self.model_config.use_sep_token
-        self._resolve_scoring_template_config()
+        self.chat_template_config = self._resolve_scoring_template_config()
 
     #######################################
     # online APIs
@@ -745,20 +745,13 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_params = chat_params or ChatParams()
-        chat_template = chat_params.chat_template
         chat_params = self.renderer.resolve_chat_params(
-            chat_params,
-            template_config=(
-                self._resolve_scoring_template_config()
-                if chat_template is None
-                else None
-            ),
+            chat_params or ChatParams(),
+            template_config=self.chat_template_config,
             template_kwargs=chat_template_kwargs,
         )
         chat_template_kwargs = chat_params.chat_template_kwargs
-        if chat_template is None:
-            chat_template = chat_params.chat_template
+        chat_template = chat_params.chat_template
         given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
@@ -904,15 +897,15 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         if config.chat_template is not None:
             return config
 
-        checkpoint = self.load_sentence_transformers_config
-        if checkpoint is None:
+        st_config = self.load_sentence_transformers_config
+        if st_config is None:
             return config
 
         return replace(
             config,
-            chat_template=checkpoint.chat_template,
+            chat_template=st_config.chat_template,
             default_chat_template_kwargs=(
-                (checkpoint.default_chat_template_kwargs or {})
+                (st_config.default_chat_template_kwargs or {})
                 | (config.default_chat_template_kwargs or {})
             ),
         )

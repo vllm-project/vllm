@@ -412,6 +412,19 @@ class TestResolveChatParamsContentFormat:
 class TestResolveChatParamsTemplateKwargs:
     """Priority: `request.chat_template_kwargs > template_kwargs > config`."""
 
+    def test_generation_defaults_apply_without_task_config(self, make_renderer) -> None:
+        renderer = make_renderer()
+        resolved = _call_resolve(renderer, _make_chat_params())
+        assert resolved.chat_template_kwargs == {
+            "add_generation_prompt": True,
+            "continue_final_message": False,
+        }
+
+        task_params = _call_resolve(
+            renderer, _make_chat_params(), template_config=ChatTemplateConfig()
+        )
+        assert task_params.chat_template_kwargs == {}
+
     def test_template_kwargs_merged_into_defaults(self, make_renderer) -> None:
         renderer = make_renderer(
             chat_template_config=_make_config(
@@ -488,6 +501,8 @@ class TestResolveResponsesChatParamsTemplateKwargs:
         assert resolved.chat_template_kwargs == {
             "mode": value,
             "enable_thinking": value,
+            "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_explicit_values_defer_to_server_defaults(self, make_renderer) -> None:
@@ -505,6 +520,8 @@ class TestResolveResponsesChatParamsTemplateKwargs:
         assert resolved.chat_template_kwargs == {
             "mode": "strict",
             "enable_thinking": True,
+            "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_resolved_values_take_precedence(self, make_renderer) -> None:
@@ -521,4 +538,6 @@ class TestResolveResponsesChatParamsTemplateKwargs:
             "reasoning_effort": "high",
             "enable_thinking": True,
             "mode": "strict",
+            "add_generation_prompt": True,
+            "continue_final_message": False,
         }

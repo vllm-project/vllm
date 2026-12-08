@@ -211,11 +211,19 @@ def test_llm_reranker_tokenization_is_independent_of_nonbinding_doc_limit(
 
 
 @pytest.mark.parametrize(
-    "default_template,request_template,expected",
+    "scoring_chat_template_config,request_template,expected",
     [
-        ("{{ messages[0].content }} {{ messages[1].content }}", None, "a bc"),
         (
-            "{{ messages[0].content }} {{ messages[1].content }}",
+            ChatTemplateConfig(
+                chat_template="{{ messages[0].content }} {{ messages[1].content }}"
+            ),
+            None,
+            "a bc",
+        ),
+        (
+            ChatTemplateConfig(
+                chat_template="{{ messages[0].content }} {{ messages[1].content }}"
+            ),
             "{{ messages[1].content }} {{ messages[0].content }}",
             "bc a",
         ),
@@ -224,12 +232,9 @@ def test_llm_reranker_tokenization_is_independent_of_nonbinding_doc_limit(
     ],
 )
 def test_offline_scoring_uses_default_template_unless_overridden(
-    llm_reranker_processor, default_template, request_template, expected
+    llm_reranker_processor, request_template, expected
 ):
     processor = llm_reranker_processor
-    processor.renderer.set_chat_template_config(
-        ChatTemplateConfig(chat_template=default_template)
-    )
     ctx = OfflineScoringInputsContext(
         pooling_task="classify",
         tokenization_kwargs=None,
@@ -628,18 +633,19 @@ def test_scoring_detects_structured_content_with_saved_template(
         processor.get_score_prompt(query, document, {})
 
 
-def test_scoring_uses_current_renderer_config_and_preserves_checkpoint_fallback(
+@pytest.mark.parametrize(
+    "scoring_chat_template_config",
+    [ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"})],
+)
+def test_scoring_keeps_initialized_config_with_checkpoint_fallback(
     multimodal_reranker_processor,
 ):
     processor = multimodal_reranker_processor
-    assert processor.renderer.chat_template_config == ChatTemplateConfig(
-        chat_template_content_format="openai"
-    )
-    processor.renderer.set_chat_template_config(
-        ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"})
-    )
     prompt, _ = processor.get_score_prompt("a", "bc", {})
     assert prompt == "query:adocument:bcb"
+    assert processor.renderer.chat_template_config == ChatTemplateConfig(
+        default_chat_template_kwargs={"suffix": "b"}
+    )
 
     template = "{{ prefix | default('') }}{{ messages[0].content }}{{ suffix }}"
     processor.renderer.set_chat_template_config(
@@ -648,7 +654,7 @@ def test_scoring_uses_current_renderer_config_and_preserves_checkpoint_fallback(
         )
     )
     prompt, _ = processor.get_score_prompt("a", "bc", {})
-    assert prompt == "ac"
+    assert prompt == "query:adocument:bcb"
 
 
 @pytest.mark.parametrize(
@@ -685,19 +691,28 @@ def test_scoring_overrides_checkpoint_template_kwargs(
     "scoring_chat_template_config",
     [ChatTemplateConfig(default_chat_template_kwargs={"suffix": "b"})],
 )
-def test_scoring_per_call_template_uses_only_configured_kwargs(
-    multimodal_reranker_processor,
+@pytest.mark.parametrize(
+    "request_kwargs,expected", [({}, "aab"), ({"suffix": "c"}, "aac")]
+)
+def test_scoring_per_call_template_inherits_defaults(
+    multimodal_reranker_processor, request_kwargs, expected
 ):
-    template = "{{ prefix | default('') }}{{ messages[0].content }}{{ suffix }}"
+    template = (
+        "{{ prefix | default('') }}{{ messages[0].content }}{{ suffix }}"
+        "{{ add_generation_prompt | default('') }}"
+        "{{ continue_final_message | default('') }}"
+    )
     prompt, _ = multimodal_reranker_processor.get_score_prompt(
         "a",
         "bc",
         {},
         chat_params=ChatParams(
-            chat_template=template, chat_template_content_format="string"
+            chat_template=template,
+            chat_template_content_format="string",
+            chat_template_kwargs=request_kwargs,
         ),
     )
-    assert prompt == "ab"
+    assert prompt == expected
 
 
 # =============================================================================
