@@ -60,7 +60,6 @@ from vllm.sequence import IntermediateTensors
 from . import resid_fast as _resid_fast
 from . import resid_quant as _resid_quant
 from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
-from .mixed_fast import maybe_install_triton_fast_launch
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
 from .sdsa import (
@@ -811,7 +810,6 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        maybe_install_triton_fast_launch()
         config = vllm_config.model_config.hf_text_config
         self.quant_config = vllm_config.quant_config
         self.config = config

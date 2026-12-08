@@ -57,8 +57,6 @@ from vllm.models.nemotron_shortcut.nvidia import (
     resid_quant,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_splitnorm import split_heads_l2norm
-from vllm.models.nemotron_shortcut.nvidia.launch_replay import layout
-from vllm.models.nemotron_shortcut.nvidia.launch_replay import run as replay_run
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     CakeMtpLauncher,
     gdp_gates,
@@ -1090,61 +1088,17 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         state_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
     ) -> torch.Tensor:
-        """The prefill conv over the rows; its launch is replayed per step
-        layout (launch_replay.py: its grid is the step's
-        `nums_dict[8]["tot"]`, and `batch_ptr` is the metadata's, so the call
-        makes no copies)."""
-        x_t = mixed_vkq.transpose(0, 1)
-        his = attn_metadata.has_initial_state
-
-        def conv() -> torch.Tensor:
-            return causal_conv1d_fn(
-                x_t,
-                conv_weights,
-                None,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=his,
-                cache_indices=state_indices,
-                query_start_loc=query_start_loc,
-                metadata=attn_metadata,
-            )
-
-        nums_dict = attn_metadata.nums_dict
-        if (
-            mixed_vkq.dtype != conv_state.dtype
-            or nums_dict is None
-            or 8 not in nums_dict
-            or nums_dict[8].get("batch_ptr") is None
-        ):
-            return conv().transpose(0, 1)
-        bptr = attn_metadata.batch_ptr
-        tptr = attn_metadata.token_chunk_offset_ptr
-        return replay_run(
-            (
-                "conv_fn",
-                layout(x_t),
-                layout(conv_weights),
-                layout(conv_state),
-                layout(his),
-                layout(state_indices),
-                layout(query_start_loc),
-                layout(bptr),
-                layout(tptr),
-                nums_dict[8]["tot"],
-                self.activation,
-            ),
-            (
-                x_t,
-                conv_weights,
-                conv_state,
-                his,
-                state_indices,
-                query_start_loc,
-                bptr,
-                tptr,
-            ),
-            conv,
+        """The prefill conv over the rows."""
+        return causal_conv1d_fn(
+            mixed_vkq.transpose(0, 1),
+            conv_weights,
+            None,
+            activation=self.activation,
+            conv_states=conv_state,
+            has_initial_state=attn_metadata.has_initial_state,
+            cache_indices=state_indices,
+            query_start_loc=query_start_loc,
+            metadata=attn_metadata,
         ).transpose(0, 1)
 
     def _non_spec_branch(
@@ -1220,20 +1174,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             if front is not None:
                 gates = front[3]
             else:
-                # g and beta in one kernel (mixed_fast.gdp_gates), replayed.
-                nh = self.num_householder
-                gates = replay_run(
-                    (
-                        "gates",
-                        layout(a),
-                        layout(b),
-                        layout(dt_bias),
-                        layout(neg_exp_a),
-                        nh,
-                        pdl,
-                    ),
-                    (a, b, dt_bias, neg_exp_a),
-                    lambda: gdp_gates(a, b, dt_bias, neg_exp_a, nh, pdl=pdl),
+                # g and beta in one kernel (mixed_fast.gdp_gates).
+                gates = gdp_gates(
+                    a, b, dt_bias, neg_exp_a, self.num_householder, pdl=pdl
                 )
             decay = beta = None
             if gates is None:
@@ -1353,32 +1296,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     ) -> None:
         """Publish each checkpoint: the state there (`last_1`, one row per
         non-spec row, or row `rows[i]` for row i) and the conv window before
-        it. The exporter's launch is replayed per layout (launch_replay.py)."""
-        exporter = self._checkpoint_exporter
-        offs, cidx = checkpoint.checkpoint_offsets, checkpoint.state_indices
-        replay_run(
-            (
-                "export",
-                layout(raw_vkq),
-                layout(conv_state),
-                layout(query_start_loc),
-                layout(last_1),
-                layout(ssm_state),
-                layout(offs),
-                layout(cidx),
-                exporter.state_len,
-                layout(rows),
-            ),
-            (raw_vkq, conv_state, last_1, ssm_state, query_start_loc, offs, cidx, rows),
-            lambda: exporter.export(
-                checkpoint,
-                raw_qkv=raw_vkq,
-                conv_state=conv_state,
-                cu_seqlens=query_start_loc,
-                recurrent_checkpoint=last_1,
-                recurrent_state=ssm_state,
-                recurrent_rows=rows,
-            ),
+        it."""
+        self._checkpoint_exporter.export(
+            checkpoint,
+            raw_qkv=raw_vkq,
+            conv_state=conv_state,
+            cu_seqlens=query_start_loc,
+            recurrent_checkpoint=last_1,
+            recurrent_state=ssm_state,
+            recurrent_rows=rows,
         )
 
     def _series_prefill(

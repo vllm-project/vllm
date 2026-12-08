@@ -40,7 +40,6 @@ import functools
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.nemotron_shortcut.nvidia import launch_replay
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 logger = init_logger(__name__)
@@ -451,7 +450,6 @@ def front(
     num_householder: int,
     eps: float = 1e-6,
     pdl: bool = True,
-    replay: bool = True,
 ):
     """(value [T, nv, 64], key [T, nk, 128], query [T, nq, 128], g [T, H],
     beta [T, num_householder, H]) as causal_conv1d_fn (SiLU, conv_state updated
@@ -577,50 +575,8 @@ def front(
         return v, k, q, g, beta
 
     _count("calls")
-    lay = launch_replay.layout
     try:
-        if not replay:
-            got = launch()
-        else:
-            got = launch_replay.run(
-                (
-                    "gdp_front",
-                    lay(x),
-                    lay(w),
-                    lay(conv_state),
-                    lay(cache_indices),
-                    lay(has_initial_state),
-                    lay(query_start_loc),
-                    lay(a),
-                    lay(b),
-                    lay(dt_bias),
-                    lay(neg_exp_a),
-                    T,
-                    nseq,
-                    tiles,
-                    nv,
-                    nk,
-                    nq,
-                    num_householder,
-                    eps,
-                    pdl,
-                    bt,
-                    warps,
-                ),
-                (
-                    x,
-                    w,
-                    conv_state,
-                    cache_indices,
-                    has_initial_state,
-                    query_start_loc,
-                    a,
-                    b,
-                    dt_bias,
-                    neg_exp_a,
-                ),
-                launch,
-            )
+        got = launch()
     except Exception as e:
         # A Triton without the Gluon features the kernel uses fails to build it,
         # before anything is launched: keep the three kernels from now on.

@@ -13,7 +13,6 @@ from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.models.nemotron_shortcut.nvidia import launch_replay
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import SparseDecodeLauncher
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     DcpPrefillGather,
@@ -105,39 +104,11 @@ def in_place_draft_refresh_supported(vllm_config: VllmConfig) -> bool:
     return True
 
 
-# compact_nvfp4_kv_cache's keyword tensors.
-_COMPACT_TENSORS = (
-    "out",
-    "block_tables",
-    "seq_lens",
-    "scratch",
-    "bitmap",
-    "group_dense",
-    "lengths",
-)
-
-
 def _compact_nvfp4(kv, scales, *args, **kwargs) -> None:
-    """FlashInfer's compact_nvfp4_kv_cache, its launches replayed per layout
-    after the first call (launch_replay)."""
+    """FlashInfer's compact_nvfp4_kv_cache, imported where it is used."""
     from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
 
-    def call() -> None:
-        compact_nvfp4_kv_cache(kv, scales, *args, **kwargs)
-
-    tensors = (*kv, *scales, *args, *map(kwargs.get, _COMPACT_TENSORS))
-    if not all(t is None or isinstance(t, torch.Tensor) for t in tensors):
-        call()
-        return
-    scalars = tuple(
-        sorted(
-            (name, value)
-            for name, value in kwargs.items()
-            if value is not None and not isinstance(value, torch.Tensor)
-        )
-    )
-    key = ("compact", len(args), scalars, *map(launch_replay.layout, tensors))
-    launch_replay.run(key, tensors, call)
+    compact_nvfp4_kv_cache(kv, scales, *args, **kwargs)
 
 
 class SdsaIndexerBackend(AttentionBackend):
