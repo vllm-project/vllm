@@ -6498,3 +6498,41 @@ steps:
   - tests/evals/gpt_oss/
   commands:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (Strix Halo) Attention"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - vllm/v1/attention
+  - vllm/model_executor/layers/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/
+  - tests/v1/attention/
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
+
+- label: ":amd: (R9700) Attention"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - vllm/v1/attention
+  - vllm/model_executor/layers/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/
+  - tests/v1/attention/
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
