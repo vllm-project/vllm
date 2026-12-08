@@ -125,7 +125,7 @@ impl PrefixCacheMetrics {
         let shared_prefix_misses = Family::default();
         registry.register(
             "vllm:prefix_cache_shared_prefix_misses",
-            "Prompt tokens at least one KV cache group had cached but that were recomputed because another group (e.g. Mamba or sliding window) had no reusable state there. Local lookup, new requests only.",
+            "Shared-prefix tokens the local hybrid lookup matched and then left out of the hit because another KV cache group (e.g. Mamba or sliding window) had no reusable state there. New requests only.",
             shared_prefix_misses.clone(),
         );
 

@@ -137,9 +137,8 @@ class PrefixCacheStats(BaseCacheStats):
     """`hits` split by the cache tier that supplied them (connector stats only)."""
 
     shared_prefix_misses: int = 0
-    """Prompt tokens at least one KV cache group had cached but the reconciled
-    hit left out, so they are recomputed. Like `hits`, not counted for
-    preempted requests."""
+    """Prompt tokens the local hybrid lookup matched and then left out of the
+    reconciled hit. Like `hits`, not counted for preempted requests."""
 
     def record(
         self,
