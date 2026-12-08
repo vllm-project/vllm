@@ -1459,6 +1459,7 @@ def try_get_dense_modules(
     model: str | Path,
     revision: str | None = None,
 ) -> list[dict[str, Any]] | None:
+    """Return the configs for all declared Sentence Transformers Dense modules."""
     try:
         modules = get_hf_file_to_dict("modules.json", model, revision)
         if not modules:
@@ -1468,26 +1469,37 @@ def try_get_dense_modules(
             modules = modules.get("modules", [])
 
         dense_modules = [m for m in modules if m.get("type") in _DENSE_MODULE_TYPES]
-        if not dense_modules:
-            return None
-
-        layer_configs = []
-        for module in dense_modules:
-            folder = module.get("path", "")
-
-            config_path = get_sentence_transformers_module_file(
-                model, folder, "config.json"
-            )
-            layer_config = get_hf_file_to_dict(config_path, model, revision)
-            if not layer_config:
-                continue
-            layer_config["folder"] = folder
-            layer_configs.append(layer_config)
-        return layer_configs
-    except InvalidSentenceTransformersModulePath:
-        raise
     except Exception:
         return None
+
+    if not dense_modules:
+        return None
+
+    layer_configs = []
+    for module in dense_modules:
+        folder = module.get("path", "")
+        config_path = get_sentence_transformers_module_file(
+            model, folder, "config.json"
+        )
+        try:
+            layer_config = get_hf_file_to_dict(config_path, model, revision)
+        except Exception as exc:
+            raise ValueError(
+                f"Failed to read Sentence Transformers Dense config {config_path!r}: "
+                f"{exc}"
+            ) from exc
+        if not layer_config:
+            raise ValueError(
+                f"Sentence Transformers Dense config {config_path!r} not found or empty"
+            )
+        if not isinstance(layer_config, dict):
+            raise ValueError(
+                f"Sentence Transformers Dense config {config_path!r} "
+                "must be a JSON object"
+            )
+        layer_config["folder"] = folder
+        layer_configs.append(layer_config)
+    return layer_configs
 
 
 @cache

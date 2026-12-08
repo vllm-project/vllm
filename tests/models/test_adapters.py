@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from safetensors.torch import save_file
-from transformers import Gemma3Config, PreTrainedConfig, Qwen2Config
+from transformers import BertConfig, Gemma3Config, PreTrainedConfig, Qwen2Config
 
-from vllm.config import LoadConfig, VllmConfig
+from vllm.config import LoadConfig, ModelConfig, VllmConfig
 from vllm.model_executor.models.adapters import (
     _create_pooling_model_cls,
     _load_dense_weights,
@@ -55,16 +55,107 @@ def test_dense_weights_reject_outside_model(tmp_path, escape, filename):
         _load_dense_weights(torch.nn.Linear(4, 2), folder, config)
 
 
-def test_dense_weights_load_within_model(tmp_path):
+@pytest.mark.parametrize("fallback_to_bin", [False, True])
+def test_dense_weights_load_within_model(tmp_path, fallback_to_bin):
     folder = tmp_path / "2_Dense"
     folder.mkdir()
-    weight = torch.ones(2, 4)
-    save_file({"linear.weight": weight}, folder / "model.safetensors")
+    weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    if fallback_to_bin:
+        save_file(
+            {"linear.weight": weight.T.contiguous()}, folder / "model.safetensors"
+        )
+        torch.save({"linear.weight": weight}, folder / "pytorch_model.bin")
+    else:
+        save_file({"linear.weight": weight}, folder / "model.safetensors")
 
     linear = torch.nn.Linear(4, 2)
     config = SimpleNamespace(model=str(tmp_path), revision=None)
-    assert _load_dense_weights(linear, "2_Dense", config)
+    _load_dense_weights(linear, "2_Dense", config)
     assert torch.equal(linear.weight, weight)
+
+
+@pytest.fixture
+def dense_model_config(tmp_path):
+    BertConfig(
+        architectures=["BertModel"],
+        hidden_size=4,
+        num_attention_heads=1,
+        num_hidden_layers=1,
+    ).save_pretrained(tmp_path)
+    return ModelConfig(model=str(tmp_path), runner="pooling", dtype="float32")
+
+
+def _write_dense_modules(
+    model_path,
+    *folders,
+    module_type="sentence_transformers.models.Dense",
+    out_features=3,
+    activation="torch.nn.modules.linear.Identity",
+):
+    (model_path / "modules.json").write_text(
+        json.dumps([{"type": module_type, "path": folder} for folder in folders])
+    )
+    config = {
+        "in_features": 4,
+        "out_features": out_features,
+        "bias": False,
+        "activation_function": activation,
+    }
+    for folder in folders:
+        module_path = model_path / folder
+        module_path.mkdir()
+        (module_path / "config.json").write_text(json.dumps(config))
+
+
+def test_st_projector_is_optional_without_dense(dense_model_config):
+    assert _load_st_projector(dense_model_config) is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("config", r"config\.json.*not found"),
+        ("weights", r"model\.safetensors.*not found.*pytorch_model\.bin.*not found"),
+        ("shape", r"torch\.Size\(\[2, 4\]\).*torch\.Size\(\[3, 4\]\)"),
+        ("activation", r"unsupported_act.*not supported"),
+    ],
+    ids=["missing-config", "missing-weights", "weight-shape", "activation"],
+)
+def test_st_projector_reports_dense_load_failure(
+    tmp_path, dense_model_config, failure, reason
+):
+    _write_dense_modules(
+        tmp_path,
+        "2_Dense",
+        activation="unsupported_act" if failure == "activation" else "relu",
+    )
+    module_path = tmp_path / "2_Dense"
+    if failure != "weights":
+        weight = torch.ones(2 if failure == "shape" else 3, 4)
+        save_file({"linear.weight": weight}, module_path / "model.safetensors")
+    if failure == "config":
+        (module_path / "config.json").unlink()
+
+    with pytest.raises(ValueError, match=rf"2_Dense.*{reason}"):
+        _load_st_projector(dense_model_config)
+
+
+def test_st_projector_rejects_partial_dense_stack(tmp_path, dense_model_config):
+    _write_dense_modules(
+        tmp_path,
+        "2_Dense",
+        "3_Dense",
+        "4_Dense",
+        module_type="pylate.models.Dense.Dense",
+        out_features=4,
+    )
+    for folder in ("2_Dense", "4_Dense"):
+        save_file(
+            {"linear.weight": torch.eye(4)}, tmp_path / folder / "model.safetensors"
+        )
+
+    with pytest.raises(ValueError, match=r"3_Dense.*model\.safetensors.*not found"):
+        _load_st_projector(dense_model_config)
 
 
 def test_st_projector_rejects_outside_weight_file(tmp_path):
