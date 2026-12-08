@@ -467,10 +467,12 @@ class KernelConfig:
       MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
       Blackwell; unquantized bf16/fp16 on Hopper)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
-      mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103,
-      where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
-      where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
-      or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
+      mega-kernel with NVFP4 or MXFP4 weights on Blackwell/Rubin
+      (SM100/SM103/SM107; consumes packed MXFP4 with MXFP8 activations via
+      NVLinkOneSided over PyTorch symmetric memory when available in
+      FlashInfer and geometry is 512/128-aligned with top_k <= 32, otherwise
+      falls back to the NVSHMEM path), or with block-FP8 (128x128) or MXFP4
+      weights on Hopper; requires expert parallelism
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
