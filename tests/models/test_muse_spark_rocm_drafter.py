@@ -259,10 +259,16 @@ class DraftStep:
     """One draft step: real attention metadata of the draft layers' KV cache
     groups (`groups`: the layers split in that many groups, each with its own
     block table and slot mapping, as vLLM's hybrid allocator can place them), KV
-    caches with random context keys, and the query rows of DSpark (7 a request)."""
+    caches of `kv_block`-token blocks with random context keys, and the query
+    rows of DSpark (7 a request)."""
 
     def __init__(
-        self, tiny: TinyDraft, query_lens: list[int], seed: int, groups: int = 1
+        self,
+        tiny: TinyDraft,
+        query_lens: list[int],
+        seed: int,
+        groups: int = 1,
+        kv_block: int = 16,
     ) -> None:
         from tests.v1.attention.utils import (
             BatchSpec,
@@ -289,24 +295,26 @@ class DraftStep:
         )
         self.metadata: dict[str, Any] = {}
         self.slots: dict[str, torch.Tensor] = {}
+        spec = dataclasses.replace(tiny.spec, block_size=kv_block)
         num_blocks = 0
         for gi in range(groups):
             names = tiny.names[gi::groups]
             common = create_common_attn_metadata(
                 BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
-                16,
+                kv_block,
                 device,
                 arange_block_indices=True,
             )
             bt = common.block_table_tensor
             bt.add_(gi * bt.numel())  # the groups' own blocks
-            # the group's slots of the query rows (vLLM: block_table[pos // 16])
+            # the group's slots of the query rows (vLLM: block_table[pos // B])
             common.slot_mapping.copy_(
-                bt[req, self.positions // 16].long() * 16 + self.positions % 16
+                bt[req, self.positions // kv_block].long() * kv_block
+                + self.positions % kv_block
             )
             num_blocks = max(num_blocks, int(bt.max()) + 1)
             builder = AiterFlashAttentionBackend.get_builder_cls()(
-                tiny.spec, names, tiny.vllm_config, device
+                spec, names, tiny.vllm_config, device
             )
             md = builder.build(0, common)
             for name in names:
@@ -316,10 +324,10 @@ class DraftStep:
         self.kv_init: dict[str, torch.Tensor] = {}
         for name in tiny.names:
             raw = torch.zeros(
-                num_blocks * tiny.spec.page_size_bytes, dtype=torch.int8, device=device
+                num_blocks * spec.page_size_bytes, dtype=torch.int8, device=device
             )
             (view,) = dense_kv_cache_views(
-                raw, tiny.spec, num_blocks, 1, KVCacheLayout.LBHNC
+                raw, spec, num_blocks, 1, KVCacheLayout.LBHNC
             )
             self.kv_caches[name] = view
             self.kv_init[name] = torch.randn(view.shape, generator=generator).to(
@@ -378,10 +386,11 @@ class _StockDraftKernel:
     def scratch_layout(self, S, world=8):
         return {}, 4096
 
-    def build_vllm(self, S, W):
-        return S
+    def build_vllm(self, S, W, kv_block=16):
+        return S, kv_block
 
-    def build(self, S):
+    def build(self, key):
+        S, kv_block = key
         signature = inspect.Signature(
             [
                 inspect.Parameter(p, inspect.Parameter.POSITIONAL_ONLY)
@@ -392,12 +401,12 @@ class _StockDraftKernel:
 
         def launch(*args, **kwargs):
             bound = dict(signature.bind(*args, **kwargs).arguments)
-            self.calls.append(bound | {"S": S})
-            self._run(S, bound)
+            self.calls.append(bound | {"S": S, "kv_block": kv_block})
+            self._run(S, kv_block, bound)
 
         return launch
 
-    def _run(self, S: int, a: dict) -> None:
+    def _run(self, S: int, kv_block: int, a: dict) -> None:
         model, names = self.tiny.model, self.tiny.names
         layers = model.layers
         rows = QUERY_ROWS * (S // 8)
@@ -445,6 +454,7 @@ class _StockDraftKernel:
                 f32(tab[i][8]), effective_norm_weight_fp32(layer.pre_ffn_norm)
             )
             md, _, kv_cache, _ = get_attention_context(names[i])
+            assert kv_cache.shape[2] == kv_block, (kv_block, kv_cache.shape)
             assert desc[i][:5] == [
                 q,
                 kv_cache.data_ptr(),
@@ -495,19 +505,30 @@ def _assert_same_step(stock, mono) -> None:
 
 
 @requires_gfx950
+@pytest.mark.parametrize("kv_block", [16, 32])
 @pytest.mark.parametrize("groups", [1, 2])
 @pytest.mark.parametrize("num_reqs", [1, 2])
-def test_draft_step_matches_the_stock_layers(tiny_draft, num_reqs, groups) -> None:
-    """7 / 14 rows: one launch (S = 8 / 16) a step, the same draft hidden states
-    and draft KV caches as the stock draft layers; the KV insert of the 7 query
-    rows lands in each layer's KV cache group's slots."""
+def test_draft_step_matches_the_stock_layers(
+    tiny_draft, num_reqs, groups, kv_block
+) -> None:
+    """7 / 14 rows: one launch (S = 8 / 16) a step, built for the KV block
+    (16 with `--block-size 16`; ROCM_AITER_FA runs vLLM's default 64 as 32),
+    the same draft hidden states and draft KV caches as the stock draft
+    layers; the KV insert of the 7 query rows lands in each layer's KV cache
+    group's slots."""
     pytest.importorskip("flydsl")
-    step = DraftStep(tiny_draft, [QUERY_ROWS] * num_reqs, seed=num_reqs, groups=groups)
+    step = DraftStep(
+        tiny_draft,
+        [QUERY_ROWS] * num_reqs,
+        seed=num_reqs,
+        groups=groups,
+        kv_block=kv_block,
+    )
     stock = step.run(tiny_draft)
     for name in tiny_draft.names:  # the step wrote the query rows' keys
         assert not torch.equal(stock[1][name], step.kv_init[name])
     kernel, mono = _run_drafter(tiny_draft, step)
-    assert [c["S"] for c in kernel.calls] == [8 * num_reqs]
+    assert [(c["S"], c["kv_block"]) for c in kernel.calls] == [(8 * num_reqs, kv_block)]
     _assert_same_step(stock, mono)
 
 

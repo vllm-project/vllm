@@ -148,6 +148,7 @@ def sfresh64(v):
 @dataclass(frozen=True)
 class Build:
     S: int = 8  # rows: 8 (1 request) or 16 (2 requests)
+    kv_block: int = 16  # tokens a draft KV cache block (16 or 32)
 
 
 def scratch_layout(S, world=W):
@@ -205,8 +206,9 @@ def build(key: Build):
         return _BUILDS[key]
     # every knob in the disk cache key (see k3.build)
     _KEYSTR = repr(key)
-    S = key.S
-    assert S in (8, 16), S
+    S, KVB = key.S, key.kv_block
+    assert S in (8, 16) and KVB in attn_frag.KV_BLOCKS, key
+    KVB_SHIFT = KVB.bit_length() - 1
     NR = S // 8  # requests
     R = NQ * NR  # real rows
     SO = S // 8  # tokens a QKV / gate_up owner CTA
@@ -216,10 +218,10 @@ def build(key: Build):
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
     CD = FF // KCH // WAVES  # down_proj chunks a wave
     assert CO >= 1 and CD >= 1 and NQT == 5 and NH <= 32
-    FA = attn_frag.make(NR, True, nq=NQ, qcm=CM_DEV, kvcm=CM_DEV)
+    FA = attn_frag.make(NR, True, nq=NQ, qcm=CM_DEV, kvcm=CM_DEV, kv_block=KVB)
     FaLds = FA.Lds
     _KEYSTR = _KEYSTR + FA.key
-    name = f"muse_dspark_s{S}"
+    name = f"muse_dspark_s{S}" + (f"_b{KVB}" if KVB != 16 else "")
     tag_par = lambda tag: tag & 1
 
     @fx.struct
@@ -562,8 +564,8 @@ def build(key: Build):
             slot = uniform(ld_i32(slots, tr * 2))  # int64 slot_mapping: low word
             slot = (tt < R).select(slot, fx.Int32(-1))
             if slot >= 0:
-                eoff = fx.Int64(slot >> 4) * kvs + fx.Int64(
-                    (kv * 16 + (slot & 15)) * 128
+                eoff = fx.Int64(slot >> KVB_SHIFT) * kvs + fx.Int64(
+                    (kv * KVB + (slot & (KVB - 1))) * 128
                     + isv.select(fx.Int32(HD), fx.Int32(0))
                 )
                 bo.buffer_store(
@@ -1235,7 +1237,9 @@ def build(key: Build):
     return _BUILDS[key]
 
 
-def build_vllm(S=8, W=8):
-    """The draft build vLLM launches for S rows (8 / 16: 1 / 2 requests of 7 rows), TP = 8."""
+def build_vllm(S=8, W=8, kv_block=16):
+    """The draft build vLLM launches for S rows (8 / 16: 1 / 2 requests of 7 rows), TP = 8;
+    kv_block: tokens a draft KV cache block (16 / 32)."""
     assert W == 8 and S in (8, 16), (S, W)
-    return Build(S=S)
+    assert kv_block in attn_frag.KV_BLOCKS, kv_block
+    return Build(S=S, kv_block=kv_block)

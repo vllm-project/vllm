@@ -199,7 +199,9 @@ class _DraftBuild:
         health: torch.Tensor,
     ) -> None:
         self.S = S
-        self.launch = kernel.build(kernel.build_vllm(S=S, W=dims.world_size))
+        self.kernel, self.world = kernel, dims.world_size
+        # KV block -> launch; a 32-token block's build on its first step
+        self.launchers = {16: kernel.build(kernel.build_vllm(S=S, W=dims.world_size))}
         self.peers = PeerBuffer(kernel.peer_layout(S)[1] + 256, group)
         self.scratch = torch.zeros(
             kernel.scratch_layout(S)[1] // 4 + 64, dtype=torch.int32, device=device
@@ -221,6 +223,14 @@ class _DraftBuild:
             self.peers.pointers, dtype=torch.int64
         )
         self.table = host.to(device)
+
+    def launcher(self, kv_block: int):
+        """The launch for draft KV caches of `kv_block`-token blocks."""
+        if kv_block not in self.launchers:
+            self.launchers[kv_block] = self.kernel.build(
+                self.kernel.build_vllm(S=self.S, W=self.world, kv_block=kv_block)
+            )
+        return self.launchers[kv_block]
 
 
 class DSparkDrafter:
@@ -268,6 +278,7 @@ class DSparkDrafter:
         }
         self._fallbacks: set[str] = set()
         self._engaged: set[int] = set()
+        self.kv_block = 16  # tokens a draft KV cache block (of the current step)
         self.device = device
         self._slot_tables: dict[tuple[int, ...], torch.Tensor] = {}
         self._pinned = [
@@ -351,6 +362,7 @@ class DSparkDrafter:
         if not isinstance(metadata, dict) or not metadata:
             return "attn-metadata"
         nreq = rows // QUERY_ROWS
+        blocks = set()
         for name in self.layer_names:
             # the layers' KV cache groups can differ: each its own metadata and slots
             md: Any = metadata.get(name)
@@ -360,6 +372,7 @@ class DSparkDrafter:
             reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads, kv_fp8=False)
             if reason is not None:
                 return reason
+            blocks.add(kv_cache.shape[2])
             # uniform causal decodes of QUERY_ROWS rows (host counts of the metadata)
             decode = getattr(md, "decode_metadata", None)
             if (
@@ -388,6 +401,9 @@ class DSparkDrafter:
                 or slots.stride(-1) != 1
             ):
                 return "slot-mapping"
+        if len(blocks) != 1:
+            return f"kv:blocks{sorted(blocks)}"
+        self.kv_block = blocks.pop()
         return None
 
     def try_forward(
@@ -408,7 +424,12 @@ class DSparkDrafter:
         b = self.builds[DRAFT_BUILDS[rows]]
         if rows not in self._engaged:
             self._engaged.add(rows)
-            logger.info("Muse Spark DSpark drafter engaged: %d rows, S=%d", rows, b.S)
+            logger.info(
+                "Muse Spark DSpark drafter engaged: %d rows, S=%d, KV block %d",
+                rows,
+                b.S,
+                self.kv_block,
+            )
         if inputs_embeds is None:
             inputs_embeds = model.embed_input_ids(input_ids)
         x = inputs_embeds.to(torch.bfloat16).contiguous()
@@ -418,7 +439,7 @@ class DSparkDrafter:
         slots = self._slot_table(
             [get_attention_context(n)[3].data_ptr() for n in self.layer_names]
         )
-        b.launch(
+        b.launcher(self.kv_block)(
             x.data_ptr(),
             out.data_ptr(),
             b.table.data_ptr(),
@@ -481,8 +502,6 @@ def static_refusals(lm: nn.Module, tp_size: int) -> list[str]:
     cache = lm.vllm_config.cache_config
     if cache.cache_dtype not in ("auto", "bfloat16"):
         reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16)")
-    if cache.block_size != 16:
-        reasons.append(f"kv_cache_block_size={cache.block_size} (kernel: 16)")
     reasons += draft_config_refusals(lm.config)
     return reasons or draft_layer_refusals(lm.model, draft_dims(lm.config, tp_size))
 
