@@ -66,6 +66,7 @@ from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_I
 from vllm.model_executor.models.transformers.moe import (
     TransformersRoutedExperts,
     experts_moe_kwargs,
+    moe_hidden_size,
 )
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
@@ -1061,13 +1062,16 @@ MOE_HIDDEN_SIZES = [
 )
 def test_moe_hidden_size_is_the_experts_own(model_type, overrides, expected):
     """The experts' width is read from their weights, in either layout."""
-    from vllm.model_executor.models.transformers.moe import moe_hidden_size
-
     model = build_model(model_type, **overrides)
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
     is_transposed = getattr(experts, "is_transposed", False)
     hidden_size = model.config.get_text_config().hidden_size
     assert moe_hidden_size(experts, is_transposed, hidden_size) == expected
+
+
+def test_moe_hidden_size_of_naive_experts():
+    """`nn.ModuleList` experts are as wide as their `down_proj`."""
+    assert moe_hidden_size(nn.ModuleList([GLUMLP(hidden=16)]), False, 64) == 16
 
 
 MOE_ACTIVATIONS = [
