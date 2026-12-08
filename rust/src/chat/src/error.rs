@@ -276,20 +276,24 @@ impl From<llm_multimodal::MediaConnectorError> for Error {
 
 /// Classify a media tracker error: media the request got wrong and a content
 /// part it may not send are the request's. A media URL that could not be
-/// fetched (malformed, a host that cannot be resolved or reached, that
-/// answered an error status or ran out of the fetch budget, or a download
-/// over the size cap) is unprocessable, as in Python. A decoder that failed
-/// on this side stays a server error; so do a failed tracker task and a
-/// broken tracker invariant.
+/// fetched after URL validation (a host that cannot be resolved or reached,
+/// that answered an error status other than 408/429, that ran out of the
+/// fetch budget, or a download over the size cap) is unprocessable, as in
+/// Python. Local file read failures and HTTP 408/429 remain server errors.
+/// A decoder that failed on this side stays a server error; so do a failed
+/// tracker task and a broken tracker invariant.
 fn media_error_kind(error: &llm_multimodal::MultiModalError) -> ErrorKind {
     use llm_multimodal::{MediaConnectorError, MediaErrorCode, MediaFault, MultiModalError};
     match error {
         MultiModalError::Media(error) => match (error.fault(), error) {
-            (MediaFault::Internal, _) => ErrorKind::Internal,
-            (
-                _,
-                MediaConnectorError::InvalidUrl(_) | MediaConnectorError::PayloadTooLarge { .. },
-            ) => ErrorKind::Unprocessable,
+            (MediaFault::Internal, _) | (_, MediaConnectorError::Io(_)) => ErrorKind::Internal,
+            (_, MediaConnectorError::Http(error))
+                if error.status().is_some_and(|status| matches!(status.as_u16(), 408 | 429)) =>
+            {
+                ErrorKind::Internal
+            }
+            (_, MediaConnectorError::InvalidUrl(_)) => ErrorKind::invalid_request(),
+            (_, MediaConnectorError::PayloadTooLarge { .. }) => ErrorKind::Unprocessable,
             _ if error.code() == MediaErrorCode::FetchFailed => ErrorKind::Unprocessable,
             (MediaFault::Client, _) => ErrorKind::invalid_request(),
             (MediaFault::Transient, _) => ErrorKind::Internal,
