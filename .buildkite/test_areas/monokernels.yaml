@@ -137,6 +137,51 @@ steps:
     tests/models/deepseek_v41/amd/mono/test_primitives.py
     tests/kernels/models/amd/test_dsv41_largestep_moe.py
 
+# The Triton ops of the step above that also run on gfx950: swa_decode_meta
+# builds every DSv41 decode's SWA metadata there, and fused_markov has its own
+# gfx950 row limit. Plus the CDNA4-only fused MXFP8 producers.
+- label: ':amd: (MI355) DeepSeek-V4.1 Decode Kernels'
+  key: dsv41-decode-kernels-mi355-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  optional: true
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - docker/Dockerfile.rocm_base
+  - vllm/_aiter_ops.py
+  - vllm/models/deepseek_v41/amd/ops/__init__.py
+  - vllm/models/deepseek_v41/amd/ops/swa_decode_meta.py
+  - vllm/models/deepseek_v41/amd/ops/topk_pack.py
+  - vllm/models/deepseek_v41/amd/ops/fused_markov.py
+  - vllm/models/deepseek_v41/amd/rocm.py
+  - vllm/models/deepseek_v41/amd/mhc.py
+  - vllm/models/deepseek_v4/amd/silu_and_mul_mxfp8.py
+  - vllm/models/deepseek_v4/amd/model.py
+  - vllm/model_executor/layers/mhc.py
+  - vllm/model_executor/layers/activation.py
+  - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/v1/attention/backends/mla/sparse_swa.py
+  - vllm/v1/attention/backends/mla/compressor_utils.py
+  - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/worker/gpu/spec_decode/dspark/
+  - vllm/v1/worker/gpu/spec_decode/draft_logits.py
+  - tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
+  - tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
+  - tests/kernels/models/amd/test_dsv41_mxfp8_input_fusion.py
+  commands:
+  # topk_pack.pack runs only on gfx942, so its full sweep stays on MI300.
+  - >-
+    pytest -v -s
+    tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
+    tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
+    tests/kernels/models/amd/test_dsv41_mxfp8_input_fusion.py
+    -k "not test_topk_pack_matches_vllm"
+
 - label: ':amd: (MI355) DeepSeek-V4-Pro Mono Decode Numerics'
   key: dsv4-mono-decode-numerics-amd
   automatic_shard: true

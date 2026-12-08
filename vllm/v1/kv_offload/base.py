@@ -205,6 +205,10 @@ class ScheduleEndContext(NamedTuple):
     new_req_ids: Collection[str]
     # Request IDs preempted this step.
     preempted_req_ids: Collection[str]
+    # Requests whose committed plan stays live this step: those scheduled,
+    # and those whose async load was accepted but deferred. A plan whose
+    # request is absent releases its commit pins.
+    live_plan_req_ids: Collection[str]
 
 
 class LoadStoreSpec:
@@ -237,8 +241,10 @@ class OffloadingEvent:
     removal_expected: bool = False
     # Failed allocations release metadata without announcing a public eviction.
     metadata_only: bool = False
-    # Originating request context for a stored event.
-    req_context: ReqContext | None = field(default=None, repr=False, compare=False)
+    # Originating request ID and per-key end-token positions for stored events.
+    # A key without a recorded position has None.
+    req_id: str | None = None
+    positions: list[int | None] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +272,8 @@ class StepResult:
     """What on_step_end() reports to the connector."""
 
     # Whether the engine must keep stepping with no requests scheduled.
+    # Must stay True while any job the manager runs can still emit stored
+    # events: once False, the connector drops the contexts of removed requests.
     pending: bool = False
     # Events collected since the previous StepResult, in emission order.
     events: list[OffloadingEvent] = field(default_factory=list)
@@ -417,10 +425,12 @@ class OffloadingManager(ABC):
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. It records provenance and checks presence but reserves
-        nothing, so a key can still be evicted before `prepare_load`. An
-        empty `keys` releases the plan, so it must be handled as a release,
-        not a no-op.
+        allocated. A manager that pins (the tiering manager does; the CPU
+        manager does not yet) reserves the offloaded side only: an
+        unscheduled request's pins are released at the end of the step, and
+        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
+        be handled as a release, not a no-op. A repeat call re-pins recorded
+        keys that are readable now.
 
         Args:
             keys: Every key the load will read.
@@ -550,6 +560,10 @@ class OffloadingManager(ABC):
 
         Managers may override this to flush deferred work accumulated
         during the step (e.g., batched promotions).
+
+        `ScheduleEndContext.live_plan_req_ids` names the requests whose
+        committed plan is still live, so a manager that pins committed keys can
+        release the rest.
 
         Returns:
             Whether the engine must keep stepping with no requests scheduled,
