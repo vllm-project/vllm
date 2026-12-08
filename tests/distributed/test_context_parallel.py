@@ -535,6 +535,67 @@ def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
     )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Qwen3.5 PCP uses CUDA")
+@multi_gpu_test(num_gpus=2)
+def test_qwen35_hybrid_pcp_prefix_cache(vllm_runner):
+    """A warm shared prefix must resume the same GDN state with and without PCP."""
+    model = HF_EXAMPLE_MODELS.get_hf_info("Qwen3_5ForConditionalGeneration").default
+    block_size = 640
+    prefix = np.random.default_rng(42).integers(100, 25000, 2 * block_size).tolist()
+    seed_prompt = TokensPrompt(prompt_token_ids=[*prefix, 100])
+    # A one-token continuation can leave a PCP rank without local query rows.
+    probe = TokensPrompt(prompt_token_ids=[*prefix, 101])
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    results = []
+    for pcp_size in (1, 2):
+        with vllm_runner(
+            model,
+            language_model_only=True,
+            attention_config={"backend": "FLASH_ATTN"},
+            prefill_context_parallel_size=pcp_size,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            block_size=block_size,
+            max_model_len=2048,
+            max_num_seqs=2,
+            max_num_batched_tokens=block_size,
+            kv_cache_memory_bytes=256 * 1024 * 1024,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            enforce_eager=True,
+        ) as runner:
+            llm = runner.llm
+            cold = llm.generate([probe], params, use_tqdm=False)[0]
+            assert cold.num_cached_tokens == 0
+            assert llm.reset_prefix_cache()
+            llm.generate([seed_prompt], params, use_tqdm=False)
+            warm = llm.generate([probe], params, use_tqdm=False)[0]
+            assert warm.num_cached_tokens == len(prefix)
+
+            completions = []
+            for output in (cold, warm):
+                completion = output.outputs[0]
+                assert len(completion.token_ids) == params.max_tokens
+                assert completion.logprobs is not None
+                completions.append(
+                    (list(completion.token_ids), completion.text, completion.logprobs)
+                )
+            check_logprobs_close(
+                outputs_0_lst=completions[:1],
+                outputs_1_lst=completions[1:],
+                name_0=f"PCP{pcp_size} cold",
+                name_1=f"PCP{pcp_size} warm",
+            )
+            results.append(completions[1])
+
+    check_logprobs_close(
+        outputs_0_lst=results[:1],
+        outputs_1_lst=results[1:],
+        name_0="PCP1 warm",
+        name_1="PCP2 warm",
+    )
+
+
 def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:
     """Return the cold rows after checking prefix-cache and CPU-reload rows."""
     max_tokens = 4
