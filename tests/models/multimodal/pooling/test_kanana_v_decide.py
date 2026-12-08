@@ -12,10 +12,12 @@ import torch.nn.functional as F
 from transformers import AutoModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
+import vllm.envs as envs
 from tests.models.utils import check_embeddings_close
 from tests.utils import ROCM_ENGINE_KWARGS
 from vllm.assets.image import ImageAsset
 from vllm.entrypoints.openai.decisions.strategies import kanana_fit_image
+from vllm.model_executor.offloader import get_offloader, set_offloader
 
 MODEL = "kakaocorp/kanana-2-v-decide-3b-2611"
 REVISION = "12820d654ed9789a0f7f48daeee1703c3483c464"
@@ -140,3 +142,38 @@ def test_kanana_v_decide_matches_the_checkpoint_runtime(hf_runner, vllm_runner):
         torch.testing.assert_close(probs, expected, atol=PROBABILITY_ATOL, rtol=0)
         if answer["type"] == "choice":
             assert keys[int(probs.argmax())] == answer["choice"]
+
+
+def test_cpu_offload_reaches_the_gated_attention(vllm_runner, monkeypatch):
+    # The tower is built with the gated attention, so the offload budget goes
+    # to live weights only, the gated attention included.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    original_offloader = get_offloader()
+    budget = 0.6
+    try:
+        with vllm_runner(
+            MODEL,
+            runner="pooling",
+            dtype="bfloat16",
+            max_model_len=2048,
+            enforce_eager=True,
+            limit_mm_per_prompt={"image": 1},
+            revision=REVISION,
+            trust_remote_code=True,
+            cpu_offload_gb=budget,
+            cpu_offload_params={"visual"},
+            **ROCM_ENGINE_KWARGS,
+        ) as vllm_model:
+            engine_core = vllm_model.llm.llm_engine.engine_core.engine_core
+            worker = engine_core.model_executor.driver_worker.worker
+            offloaded = {
+                name: p.numel() * p.element_size()
+                for name, p in worker.model_runner.get_model().visual.named_parameters()
+                if p.device.type == "cpu" or getattr(p, "_vllm_is_uva_offloaded", False)
+            }
+    finally:
+        set_offloader(original_offloader)
+        envs.disable_envs_cache()
+    assert sum(offloaded.values()) >= (budget - 0.01) * 2**30
+    assert any(".attn." in name for name in offloaded)

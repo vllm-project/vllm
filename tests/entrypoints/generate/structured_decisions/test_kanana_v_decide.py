@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pybase64 as base64
 import pytest
@@ -27,6 +27,7 @@ from vllm.entrypoints.openai.decisions.strategies import (
     ReadContext,
     kanana_fit_image,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -58,7 +59,9 @@ def question(type_name: str, instructions: Any, criteria: Any):
     return build_question("q", type_name, instructions, criteria, 1024, labeled=False)
 
 
-def make_strategy(tokenizer, encode=None, renderer=None) -> KananaVDecideStrategy:
+def make_strategy(
+    tokenizer, encode=None, renderer=None, image_limit=999, multimodal=True
+) -> KananaVDecideStrategy:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(
             decision_temperature=TEMPERATURE,
@@ -67,6 +70,7 @@ def make_strategy(tokenizer, encode=None, renderer=None) -> KananaVDecideStrateg
             show_criteria=True,
         ),
         max_model_len=20480,
+        supports_multimodal_inputs=multimodal,
         get_multimodal_config=lambda: SimpleNamespace(media_io_kwargs={}),
         allowed_local_media_path="",
         allowed_media_domains=None,
@@ -75,10 +79,20 @@ def make_strategy(tokenizer, encode=None, renderer=None) -> KananaVDecideStrateg
     engine.model_config = model_config
     if encode is not None:
         engine.encode.side_effect = encode
-    online = SimpleNamespace(
-        renderer=renderer
-        or SimpleNamespace(get_tokenizer=lambda: tokenizer, _executor=EXECUTOR)
+    renderer = renderer or SimpleNamespace(
+        get_tokenizer=lambda: tokenizer, _executor=EXECUTOR
     )
+
+    def validate_num_items(modality, num_items):
+        if num_items > image_limit:
+            raise VLLMValidationError(
+                f"At most {image_limit} {modality}(s)", parameter=modality
+            )
+
+    renderer.get_mm_processor = lambda: SimpleNamespace(
+        info=SimpleNamespace(validate_num_items=validate_num_items)
+    )
+    online = SimpleNamespace(renderer=renderer)
     return KananaVDecideStrategy(ReadContext(engine, online))
 
 
@@ -368,8 +382,8 @@ async def test_rejects_instructions(tokenizer, embedding):
 async def test_images_are_read_once_and_shared(tokenizer, embedding):
     rendered = []
 
-    async def process_for_engine_async(prompt, arrival_time):
-        rendered.append(prompt)
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
+        rendered.append((prompt, kwargs))
         return {
             "type": "multimodal",
             "prompt_token_ids": list(prompt["prompt_token_ids"]),
@@ -383,7 +397,14 @@ async def test_images_are_read_once_and_shared(tokenizer, embedding):
         process_for_engine_async=process_for_engine_async,
         _executor=EXECUTOR,
     )
-    strategy = make_strategy(tokenizer, embedding, renderer)
+    encoded = []
+
+    async def encode(prompt, params, request_id, **kwargs):
+        encoded.append(prompt)
+        async for output in embedding(prompt, params, request_id, **kwargs):
+            yield output
+
+    strategy = make_strategy(tokenizer, encode, renderer)
     buf = BytesIO()
     Image.new("RGB", (640, 480), "red").save(buf, "PNG")
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
@@ -395,10 +416,17 @@ async def test_images_are_read_once_and_shared(tokenizer, embedding):
     await read(strategy, [noul, tricky], media={"image": [url]})
 
     assert len(rendered) == 1
-    (image,) = rendered[0]["multi_modal_data"]["image"]
+    ((prompt, render_kwargs),) = rendered
+    # Rendered before the fit, so a read can fail before the engine gets the
+    # images: no multimodal cache may count them as sent.
+    queries = [p for p in encoded if p.get("type") == "multimodal"]
+    assert len(queries) == 2
+    assert render_kwargs.get("skip_mm_cache") is True
+    assert all(p.get("skip_mm_cache") is True for p in queries)
+    (image,) = prompt["multi_modal_data"]["image"]
     assert image.size == (640, 480)
     # The images come before the state.
-    assert tokenizer.decode(rendered[0]["prompt_token_ids"]) == (
+    assert tokenizer.decode(prompt["prompt_token_ids"]) == (
         f"{QUERY_HEAD}<|vision_start|><|image_pad|><|vision_end|>"
     )
 
@@ -418,3 +446,71 @@ async def test_images_out_of_bounds_are_rejected(
         await read(
             strategy, [question("noul", "x", None)], media={"image": [url] * count}
         )
+
+
+@pytest.mark.asyncio
+async def test_image_limit_applies_before_fetching(tokenizer, embedding):
+    strategy = make_strategy(tokenizer, embedding, image_limit=2)
+    connector = MagicMock(fetch_image_async=AsyncMock())
+    strategy._connector = connector
+    with pytest.raises(StructuredDecisionError, match="At most 2 image"):
+        await read(strategy, [question("noul", "x", None)], media={"image": ["u"] * 3})
+    connector.fetch_image_async.assert_not_called()
+
+
+def test_takes_no_images_without_multimodal_inputs(tokenizer):
+    # --limit-mm-per-prompt '{"image": 0}' or --language-model-only.
+    assert make_strategy(tokenizer, multimodal=False).modalities == frozenset()
+    assert make_strategy(tokenizer).modalities == frozenset({"image"})
+
+
+@pytest.mark.asyncio
+async def test_images_fit_with_the_processor_token_count(tokenizer, embedding):
+    pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    expansion = 200
+
+    async def process_for_engine_async(prompt, arrival_time, **kwargs):
+        # A processor that gives the image more tokens than its pixels suggest,
+        # as --mm-processor-kwargs can.
+        ids = [
+            t
+            for token in prompt["prompt_token_ids"]
+            for t in [token] * (expansion if token == pad else 1)
+        ]
+        return {
+            "type": "multimodal",
+            "prompt_token_ids": ids,
+            "mm_kwargs": {},
+            "mm_hashes": {},
+            "mm_placeholders": {},
+        }
+
+    lengths = []
+
+    async def encode(prompt, params, request_id, **kwargs):
+        lengths.append(len(prompt["prompt_token_ids"]))
+        async for output in embedding(prompt, params, request_id, **kwargs):
+            yield output
+
+    renderer = SimpleNamespace(
+        get_tokenizer=lambda: tokenizer,
+        process_for_engine_async=process_for_engine_async,
+        _executor=EXECUTOR,
+    )
+    strategy = make_strategy(tokenizer, encode, renderer)
+    strategy.max_length = 300
+    buf = BytesIO()
+    Image.new("RGB", (64, 64), "red").save(buf, "PNG")
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    await strategy.read(
+        [question("noul", "Urgent?", None)],
+        None,
+        "word " * 400,
+        request_id="r",
+        chat_template_kwargs=None,
+        lora_request=None,
+        priority=0,
+        media={"image": [url]},
+    )
+    # The query is the longest input: the state fills what the image leaves.
+    assert 250 < max(lengths) <= strategy.max_length

@@ -26,6 +26,7 @@ from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -1685,7 +1686,6 @@ class KananaVDecideStrategy(ReadStrategy):
     reference implementation."""
 
     task = "embed"
-    modalities = frozenset({"image"})
 
     QUERY_INSTRUCTION = (
         "Represent the state for the specified task, using the question and "
@@ -1700,8 +1700,6 @@ class KananaVDecideStrategy(ReadStrategy):
     MAX_SCORE_LEVELS = 10
     #: Choices with more options than this are not listed in the query.
     MAX_SHOWN_CHOICES = 255
-    #: Pixels per image token: 16x16 patches merged 2x2.
-    PIXELS_PER_TOKEN = 32 * 32
     MAX_ASPECT_RATIO = 200
     CANDIDATES_PER_JOB = 64
 
@@ -1714,6 +1712,8 @@ class KananaVDecideStrategy(ReadStrategy):
         self.truncate = hf_config.truncate_inputs
         self.show_criteria = hf_config.show_criteria
         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+        if model_config.supports_multimodal_inputs:
+            self.modalities = frozenset({"image"})
 
     def _media_io_kwargs(self) -> dict[str, dict[str, Any]]:
         # kanana_fit_image resizes Pillow images.
@@ -1992,6 +1992,13 @@ class KananaVDecideStrategy(ReadStrategy):
             raise StructuredDecisionError(
                 f"images: at most {self.MAX_IMAGES} for this model"
             )
+        if urls:
+            # --limit-mm-per-prompt, before anything is fetched.
+            info = self.context.online_renderer.renderer.get_mm_processor().info
+            try:
+                info.validate_num_items("image", len(urls))
+            except VLLMValidationError as e:
+                raise StructuredDecisionError(f"images: {e.args[0]}") from e
         try:
             loaded = await asyncio.gather(
                 *(self._connector.fetch_image_async(u, image_mode=None) for u in urls)
@@ -2019,6 +2026,15 @@ class KananaVDecideStrategy(ReadStrategy):
                 raise aspect_error
         return list(images)
 
+    def _image_prefix(self, num_images: int) -> list[int]:
+        """A query's ids up to the last image's own end token."""
+        ids = self._chat_ids(
+            self.QUERY_INSTRUCTION, self._query_content("", "", num_images)
+        )
+        vision_end = self.tokenizer.convert_tokens_to_ids(self.VISION_END)
+        ends = [i for i, t in enumerate(ids) if t == vision_end]
+        return ids[: ends[num_images - 1] + 1]
+
     async def _media_input(
         self, prefix_ids: list[int], images: list[Image.Image], cache_salt: str | None
     ) -> MultiModalInput:
@@ -2029,10 +2045,15 @@ class KananaVDecideStrategy(ReadStrategy):
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
-        except ValueError as e:
+            # A read that fails before it reaches the engine must not leave
+            # the multimodal caches believing the engine has the images.
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
+        except (ValueError, VLLMValidationError) as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
+        engine_input["skip_mm_cache"] = True
         return engine_input
 
     async def _prompts(
@@ -2132,25 +2153,29 @@ class KananaVDecideStrategy(ReadStrategy):
                 "this model reads a fixed prompt, so it takes no instructions"
             )
         images = await self._images((media or {}).get("image", ()))
-        image_tokens = sum(i.width * i.height for i in images) // self.PIXELS_PER_TOKEN
+        prefix: list[int] = []
+        media_input: MultiModalInput | None = None
+        image_tokens = 0
+        if images:
+            # The images come first, so the queries share the prefix up to
+            # the last image's end token, fitted with its processed length.
+            prefix = self._image_prefix(len(images))
+            media_input = await self._media_input(prefix, images, cache_salt)
+            image_tokens = (
+                len(media_input["prompt_token_ids"]) - len(prefix) + len(images)
+            )
         candidates, query_ids, unique, doc_ids = await self._prompts(
             questions, state, len(images), image_tokens
         )
 
         engine_inputs: list[EngineInput] = []
         prompt_ids = list(query_ids)
-        if images:
-            # The images come first, so every query shares the prefix up to
-            # the last image's own end token (text may spell the token too).
-            vision_end = self.tokenizer.convert_tokens_to_ids(self.VISION_END)
-            ends = [i for i, t in enumerate(query_ids[0]) if t == vision_end]
-            split = ends[len(images) - 1] + 1
-            prefix = query_ids[0][:split]
+        if media_input is not None:
+            split = len(prefix)
             if any(ids[:split] != prefix for ids in query_ids):
                 raise StructuredDecisionError(
                     "the questions' prompts do not share their images"
                 )
-            media_input = await self._media_input(prefix, images, cache_salt)
             prompt_ids = [
                 media_input["prompt_token_ids"] + ids[split:] for ids in query_ids
             ]

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import einops
 import torch
+import torch.nn as nn
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen3_vl import Qwen3VLProcessor
 from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
@@ -16,10 +17,12 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
 )
 
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.offloader import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -27,12 +30,13 @@ from .adapters import as_embedding_model
 from .qwen2_5_vl import Qwen2_5_VisionAttention
 from .qwen3_vl import (
     Qwen3_VisionTransformer,
+    Qwen3LLMForCausalLM,
     Qwen3VLDummyInputsBuilder,
     Qwen3VLForConditionalGeneration,
     Qwen3VLMultiModalProcessor,
     Qwen3VLProcessingInfo,
 )
-from .utils import WeightsMapper, maybe_prefix
+from .utils import StageMissingLayer, WeightsMapper, maybe_prefix
 from .vision import is_vit_use_data_parallel
 
 
@@ -104,33 +108,32 @@ class KananaVDecideVisionAttention(Qwen2_5_VisionAttention):
         return output
 
 
-def gate_vision_attention(
-    visual: Qwen3_VisionTransformer,
-    vision_config,
-    quant_config: QuantizationConfig | None,
-    prefix: str,
-) -> None:
-    """Swap the gated attention into every block of a Qwen3-VL vision tower."""
-    if not vision_config.gated_attention:
-        raise ValueError("Kanana-2-v-decide checkpoints use gated vision attention")
-    if visual.attn_backend == AttentionBackendEnum.FLASHINFER:
-        # FlashInfer reads q, k and v as views of a three-part qkv; the
-        # gated qkv has four parts.
-        raise ValueError(
-            "Kanana-2-v-decide does not support the FLASHINFER vision attention"
-        )
-    offloader = get_offloader()
-    for i, block in enumerate(visual.blocks):
-        block.attn = KananaVDecideVisionAttention(
-            embed_dim=vision_config.hidden_size,
-            num_heads=vision_config.num_heads,
+class KananaVDecideVisionTransformer(Qwen3_VisionTransformer):
+    """The Qwen3-VL vision tower with the gated attention in every block."""
+
+    def __init__(
+        self,
+        vision_config,
+        norm_eps: float = 1e-6,
+        quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
+        prefix: str = "",
+    ) -> None:
+        if not vision_config.gated_attention:
+            raise ValueError("Kanana-2-v-decide checkpoints use gated vision attention")
+        super().__init__(
+            vision_config,
+            norm_eps=norm_eps,
             quant_config=quant_config,
-            prefix=f"{prefix}.blocks.{i}.attn",
+            input_norm=input_norm,
+            prefix=prefix,
         )
-        if offloader.supports_tower_offload:
-            # The tower went through the offloader when Qwen3-VL built it.
-            offloader.wrap_modules(
-                (m for m in [block.attn]), prefix=f"{prefix}.blocks.{i}.attn"
+        for i, block in enumerate(self.blocks):
+            block.attn = KananaVDecideVisionAttention(
+                embed_dim=self.hidden_size,
+                num_heads=self.num_heads,
+                quant_config=quant_config,
+                prefix=f"{prefix}.blocks.{i}.attn",
             )
 
 
@@ -186,11 +189,91 @@ class KananaVDecideProcessingInfo(Qwen3VLProcessingInfo):
         return super(Qwen3VLProcessingInfo, self).get_supported_mm_processor_kwargs()
 
 
+class _KananaVDecideBackbone(Qwen3VLForConditionalGeneration):
+    """Qwen3-VL with the gated vision tower."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
+        super(Qwen3VLForConditionalGeneration, self).__init__()
+        config = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        multimodal_config = vllm_config.model_config.get_multimodal_config()
+
+        self.config = config
+        self.model_config = vllm_config.model_config
+        self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
+        self.multimodal_config = multimodal_config
+        self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
+        self._init_video_pruning(multimodal_config)
+
+        with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.visual = KananaVDecideVisionTransformer(
+                config.vision_config,
+                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+                quant_config=quant_config,
+                input_norm=build_mm_input_norm(self.model_config),
+                prefix=maybe_prefix(prefix, "visual"),
+            )
+        if (
+            isinstance(self.visual, KananaVDecideVisionTransformer)
+            and self.visual.attn_backend == AttentionBackendEnum.FLASHINFER
+        ):
+            # FlashInfer reads q, k and v as views of a three-part qkv; the
+            # gated qkv has four parts.
+            raise ValueError(
+                "Kanana-2-v-decide does not support the FLASHINFER vision attention"
+            )
+
+        self.use_deepstack = hasattr(
+            config.vision_config, "deepstack_visual_indexes"
+        ) and not isinstance(self.visual, StageMissingLayer)
+        self.deepstack_num_level = (
+            len(config.vision_config.deepstack_visual_indexes)
+            if self.use_deepstack
+            else 0
+        )
+        self.visual_dim = config.vision_config.out_hidden_size
+        self.multiscale_dim = self.visual_dim * self.deepstack_num_level
+
+        if self.use_deepstack:
+            self.deepstack_input_embeds = [
+                torch.zeros(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    config.text_config.hidden_size,
+                )
+                for _ in range(self.deepstack_num_level)
+            ]
+            self.deepstack_input_embeds_num_tokens = 0
+
+        with self._mark_language_model(vllm_config):
+            self.language_model = Qwen3LLMForCausalLM(
+                vllm_config=vllm_config.with_hf_config(
+                    config.text_config,
+                    architectures=["Qwen3ForCausalLM"],
+                ),
+                prefix=maybe_prefix(prefix, "language_model"),
+            )
+        self._init_marker_embed_tokens(vllm_config, prefix)
+
+        if not get_pp_group().is_first_rank and hasattr(
+            config.vision_config, "deepstack_visual_indexes"
+        ):
+            assert self.language_model.model.start_layer >= len(
+                config.vision_config.deepstack_visual_indexes
+            ), (
+                "start_layer should be greater than or equal to "
+                "len(deepstack_visual_indexes)"
+            )
+
+        self.make_empty_intermediate_tensors = (
+            self.language_model.make_empty_intermediate_tensors
+        )
+
+
 if TYPE_CHECKING:
-    _KananaVDecideBase = Qwen3VLForConditionalGeneration
+    _KananaVDecideBase = _KananaVDecideBackbone
 else:
     # An embedding model even when the runner is left to auto.
-    _KananaVDecideBase = as_embedding_model(Qwen3VLForConditionalGeneration)
+    _KananaVDecideBase = as_embedding_model(_KananaVDecideBackbone)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -212,11 +295,4 @@ class KananaVDecideModel(_KananaVDecideBase):
             raise ValueError(
                 "embedding_dimension must equal the text hidden size, "
                 f"got {config.embedding_dimension}"
-            )
-        if isinstance(self.visual, Qwen3_VisionTransformer):
-            gate_vision_attention(
-                self.visual,
-                config.vision_config,
-                vllm_config.quant_config,
-                prefix=maybe_prefix(prefix, "visual"),
             )
