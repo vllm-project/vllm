@@ -415,8 +415,8 @@ class ExtensibleKVCache:
         # torch.accelerator has no per-process memory fraction.
         device = self.buffer.device
         torch.get_device_module(device).set_per_process_memory_fraction(
-                    fraction, device
-                )
+            fraction, device
+        )
         if current_platform.is_rocm():
             self._set_expandable_segments(num_bytes is not None)
 
