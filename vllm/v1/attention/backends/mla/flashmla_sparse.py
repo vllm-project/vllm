@@ -1198,10 +1198,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         num_decodes = fp8_metadata.num_decodes
         num_mqa_tokens = q.shape[0]
-        if (
-            fp8_metadata.num_decode_tokens == 0
-            and fp8_metadata.num_prefill_tokens == 0
-        ):
+        if fp8_metadata.num_decode_tokens == 0 and fp8_metadata.num_prefill_tokens == 0:
             # Padding-only batch: this PCP rank owns no token this step, and
             # the padded row outputs are discarded by the caller. Key this on
             # the token counts (not the row counts) so inconsistent metadata

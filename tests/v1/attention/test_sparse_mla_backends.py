@@ -6633,9 +6633,7 @@ def test_padding_only_pcp_batch_builds_no_decode_metadata(
             require_uniform=True,
             treat_short_extends_as_decodes=False,
         ) == (1, 0, 1, 0)
-        out = builder._build_fp8_separate_prefill_decode(
-            common, _metadata(common, 1)
-        )
+        out = builder._build_fp8_separate_prefill_decode(common, _metadata(common, 1))
         assert out.num_decodes == 0
         assert out.num_decode_tokens == 0
         assert out.decode is None
@@ -6730,9 +6728,7 @@ def test_fp8_separate_prefill_decode_padding_only_returns_zeros(
         num_decodes=0,
         num_prefills=0,
         num_decode_tokens=0,
-        fp8_extra_metadata=(
-            FlashMLASparseMetadata.FP8SeparatePrefillDecode()
-        ),
+        fp8_extra_metadata=(FlashMLASparseMetadata.FP8SeparatePrefillDecode()),
     )
     out, lse = impl._forward_fp8_kv_separate_prefill_decode(
         q,
