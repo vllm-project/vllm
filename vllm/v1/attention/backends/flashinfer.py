@@ -903,9 +903,19 @@ class FlashInferBackend(AttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         capability = current_platform.get_device_capability()
-        if capability is not None and capability.major == 10:
-            # The trtllm-gen kernels consume head-major block interiors; the L/B
-            # nesting outside the block is immaterial to them.
+        vllm_config = get_current_vllm_config_or_none()
+        cache_dtype = (
+            vllm_config.cache_config.cache_dtype
+            if vllm_config is not None and vllm_config.cache_config is not None
+            else None
+        )
+        # trtllm-gen on SM100 and any non-FA2 side-contiguous NVFP4 path require
+        # head-major block interiors; L/B nesting outside the block is immaterial.
+        if (capability is not None and capability.major == 10) or (
+            isinstance(cache_dtype, str)
+            and cache_dtype.startswith("nvfp4")
+            and not _nvfp4_kv_on_fa2()
+        ):
             return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
         # FlashInfer addresses a layer's cache as NHD or HND pages, so it cannot
         # consume LHBNC, which puts the head dim outside the block dim.

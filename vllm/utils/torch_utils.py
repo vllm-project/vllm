@@ -588,27 +588,57 @@ def nvfp4_split_data_scale(
         float8_e4m3fn, both views of the same storage.
 
     """
-    num_pages = kv_side.shape[0]
-    dim_1, dim_2 = kv_side.shape[1], kv_side.shape[2]
-    full_dim = kv_side.shape[3]
+    if kv_side.ndim != 4:
+        raise ValueError(
+            f"NVFP4 KV side tensor must be 4D, got shape {tuple(kv_side.shape)}"
+        )
+    num_pages, dim_1, dim_2, full_dim = kv_side.shape
+    if full_dim <= 0 or full_dim % 9 != 0:
+        raise ValueError(
+            f"NVFP4 KV side last dim must be a positive multiple of 9, got {full_dim}"
+        )
     data_dim = full_dim * 8 // 9
     scale_dim = full_dim - data_dim
 
+    side_bytes = dim_1 * dim_2 * full_dim
+    page_bytes, s1, s2, s3 = kv_side.stride()
+    if s3 != 1:
+        raise ValueError(
+            f"NVFP4 KV side tensor last dim must be contiguous, got strides "
+            f"{kv_side.stride()}"
+        )
+    if num_pages > 1 and page_bytes < side_bytes:
+        raise ValueError(
+            f"NVFP4 KV side block stride ({page_bytes}) must be >= side size "
+            f"({side_bytes})"
+        )
+
+    # Validate side-contiguity (HND or non-interleaved NHD) while handling
+    # singleton dims cleanly; interleaved token-major splits (LBNHC/BLNHC) have
+    # stride 2*H*full_dim and would alias scales onto the other KV side.
+    dim_2_inner = (dim_2 == 1 or s2 == full_dim) and (
+        dim_1 == 1 or s1 == dim_2 * full_dim
+    )
+    dim_1_inner = (dim_1 == 1 or s1 == full_dim) and (
+        dim_2 == 1 or s2 == dim_1 * full_dim
+    )
+    if not (dim_2_inner or dim_1_inner):
+        raise ValueError(
+            "NVFP4 KV side tensor must be side-contiguous (head-major or "
+            "separate-side NHD); interleaved token-major layouts alias scales "
+            f"onto V data. Got shape {tuple(kv_side.shape)}, strides "
+            f"{kv_side.stride()}"
+        )
+
     data_per_kv = dim_1 * dim_2 * data_dim
-    page_bytes = kv_side.stride(0)
-
-    # Derive inner strides from the kv_side strides, scaling by the
-    # ratio of the target dim to full_dim.  This preserves the physical
-    # layout (NHD vs HND) encoded in the input tensor's strides.
-    s1 = kv_side.stride(1) * data_dim // full_dim
-    s2 = kv_side.stride(2) * data_dim // full_dim
     data_shape = (num_pages, dim_1, dim_2, data_dim)
-    data_strides = (page_bytes, s1, s2, 1)
-
-    s1_s = kv_side.stride(1) * scale_dim // full_dim
-    s2_s = kv_side.stride(2) * scale_dim // full_dim
     scale_shape = (num_pages, dim_1, dim_2, scale_dim)
-    scale_strides = (page_bytes, s1_s, s2_s, 1)
+    if dim_2_inner:
+        data_strides = (page_bytes, dim_2 * data_dim, data_dim, 1)
+        scale_strides = (page_bytes, dim_2 * scale_dim, scale_dim, 1)
+    else:
+        data_strides = (page_bytes, data_dim, dim_1 * data_dim, 1)
+        scale_strides = (page_bytes, scale_dim, dim_1 * scale_dim, 1)
 
     base = kv_side.storage_offset()
     data = torch.as_strided(kv_side, data_shape, data_strides, storage_offset=base)
