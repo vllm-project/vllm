@@ -268,7 +268,8 @@ def wire_buckets(raw: Any) -> list[WireBucket]:
     """
     try:
         return [
-            [(name, tuple(map(tuple, box))) for name, box in bucket] for bucket in raw
+            [(name, tuple((a, b) for a, b in box)) for name, box in bucket]
+            for bucket in raw
         ]
     except TypeError as e:
         raise ValueError(f"Sharded NIXL: not a bucket list: {raw!r:.80}") from e
