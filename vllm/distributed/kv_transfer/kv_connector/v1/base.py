@@ -712,6 +712,15 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def on_new_request_rejected(self, request: "Request") -> None:
+        """Undo bookkeeping performed by `on_new_request`.
+
+        Called when another connector rejects the request before it is added
+        to the scheduler. Connectors that retain admission state should
+        override this method.
+        """
+        return
+
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return
         `load_kv_async=True` for this request. With --max-num-inflight-kv-loads,

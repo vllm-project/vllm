@@ -1032,6 +1032,16 @@ class OffloadingConnectorScheduler:
             req_context, request, self.config.kv_group_configs
         )
 
+    def on_new_request_rejected(self, request: Request) -> None:
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            return
+        try:
+            with self._manager_locked():
+                self.manager.on_request_finished(req_status.req_context)
+        finally:
+            self._remove_request(request.request_id)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,

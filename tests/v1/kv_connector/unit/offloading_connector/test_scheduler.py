@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 import weakref
 from collections.abc import Callable, Iterable
 from dataclasses import replace
@@ -35,6 +36,12 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     set_mtp_config,
 )
+from tests.v1.kv_offload.tiering.p2p.test_manager import (
+    _FakeSession,
+    _make_manager,
+    _remote_kv_source_kv_params,
+)
+from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from tests.v1.spec_decode.utils import attach_speculator_config
 from vllm import SamplingParams
 from vllm.config import (
@@ -76,6 +83,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -133,6 +141,10 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
+from vllm.v1.kv_offload.tiering.manager import (
+    CPUPrimaryTierOffloadingManager,
+    TieringOffloadingManager,
+)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -457,6 +469,8 @@ def _make_real_partial_tail_request(
     num_tokens: int = 30,
     *,
     resumable: bool = False,
+    kv_transfer_params: dict[str, Any] | None = None,
+    admit: bool = True,
 ) -> Request:
     init_none_hash(sha256)
     request = Request(
@@ -469,8 +483,52 @@ def _make_real_partial_tail_request(
         ),
         resumable=resumable,
     )
-    scheduler.on_new_request(request)
+    request.kv_transfer_params = kv_transfer_params
+    if admit:
+        scheduler.on_new_request(request)
     return request
+
+
+def test_on_new_request_rejected_rolls_back_manager_admission():
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler)
+    req_context = scheduler._req_status[request.request_id].req_context
+
+    scheduler.on_new_request_rejected(request)
+
+    assert request.request_id not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once_with(req_context)
+
+
+def test_duplicate_p2p_source_rejected_through_offloading_scheduler():
+    lock = threading.Lock()
+    p2p = _make_manager(lock)
+    peer_id = "10.0.0.1:8000"
+    p2p._sessions[peer_id] = _FakeSession(peer_id=peer_id)
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=4, mmap_region=_mock_mmap_region(4)
+    )
+    manager = TieringOffloadingManager(
+        lock=lock,
+        primary_tier=primary,
+        secondary_tiers=[p2p],
+        tier_poll_interval_s=0,
+    )
+    scheduler = _make_partial_tail_scheduler(manager=manager)
+    params = _remote_kv_source_kv_params(kv_request_id="shared")
+    first = _make_real_partial_tail_request(
+        scheduler, "first", kv_transfer_params=params
+    )
+    second = _make_real_partial_tail_request(
+        scheduler, "second", kv_transfer_params=params, admit=False
+    )
+
+    with pytest.raises(VLLMValidationError, match="already in use"):
+        scheduler.on_new_request(second)
+
+    assert first.request_id in scheduler._req_status
+    assert second.request_id not in scheduler._req_status
+    assert p2p._source_owners == {(peer_id, "shared"): first.request_id}
 
 
 FINAL_SWA_TAIL_FULL_BLOCK = 36

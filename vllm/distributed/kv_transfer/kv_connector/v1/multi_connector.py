@@ -570,8 +570,26 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 c.update_state_after_alloc(request, blocks, 0)
 
     def on_new_request(self, request: "Request") -> None:
-        for c in self._connectors:
-            c.on_new_request(request)
+        admitted: list[KVConnectorBase_V1] = []
+        try:
+            for c in self._connectors:
+                c.on_new_request(request)
+                admitted.append(c)
+        except Exception:
+            for c in reversed(admitted):
+                try:
+                    c.on_new_request_rejected(request)
+                except Exception:
+                    logger.exception(
+                        "Failed to roll back request %s in connector %s",
+                        request.request_id,
+                        type(c).__name__,
+                    )
+            raise
+
+    def on_new_request_rejected(self, request: "Request") -> None:
+        for c in reversed(self._connectors):
+            c.on_new_request_rejected(request)
 
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)

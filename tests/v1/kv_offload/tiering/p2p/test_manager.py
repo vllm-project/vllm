@@ -150,6 +150,7 @@ def _job_metadata(
     keys: list[OffloadKey] | None = None,
     chunk_ids: list[int] | None = None,
     kv_params: dict | None = None,
+    req_id: str = "test",
 ) -> TransferJob:
     if keys is None:
         keys = [OffloadKey(b"key1")]
@@ -160,7 +161,7 @@ def _job_metadata(
         keys=keys,
         chunk_ids=np.array(chunk_ids),
         is_promotion=False,
-        req_context=_req_context(kv_params),
+        req_context=_req_context(kv_params, req_id=req_id),
     )
 
 
@@ -490,7 +491,7 @@ class TestSourceOwnership:
             ("peer-b:2", "shared"): "second",
         }
 
-    def test_session_admission_failure_releases_owner(self, monkeypatch):
+    def test_session_admission_failure_preserves_owner(self, monkeypatch):
         monkeypatch.setenv("VLLM_P2P_MAX_PEERS", "1")
         import vllm.envs
 
@@ -501,10 +502,44 @@ class TestSourceOwnership:
             remote_host="other", remote_port=2, kv_request_id="shared"
         )
 
-        mgr.on_new_request(_req_context(params, req_id="rejected"))
+        owner = _req_context(params, req_id="owner")
+        mgr.on_new_request(owner)
 
-        assert mgr._source_owners == {}
+        assert mgr._source_owners == {("other:2", "shared"): "owner"}
         assert "shared" in mgr._failed_req_ids
+
+        conflict = _req_context(params, req_id="conflict")
+        with pytest.raises(VLLMValidationError, match="already in use"):
+            mgr.on_new_request(conflict)
+
+        mgr.on_request_finished(conflict)
+        assert mgr._source_owners == {("other:2", "shared"): "owner"}
+        assert "shared" in mgr._failed_req_ids
+
+        mgr.on_request_finished(owner)
+        assert mgr._source_owners == {}
+        assert "shared" not in mgr._failed_req_ids
+
+    def test_source_operations_require_live_owner(self):
+        mgr, session = self._manager_with_session()
+        params = _remote_kv_source_kv_params(kv_request_id="shared")
+        owner = _req_context(params, req_id="owner")
+        mgr.on_new_request(owner)
+        mgr._source_owners[(session.peer_id, "shared")] = "successor"
+
+        assert mgr.lookup(OffloadKey(b"key"), owner) is LookupResult.MISS
+
+        job = TieringTransferJob(
+            job_id=1,
+            keys=[OffloadKey(b"key")],
+            chunk_ids=np.array([0]),
+            is_promotion=False,
+            req_context=owner,
+        )
+        mgr.submit_load(job)
+
+        assert session.requests == []
+        assert mgr._finished_jobs == [JobResult(job_id=1, success=False)]
 
     @pytest.mark.parametrize(
         ("params_factory", "notifies_peer"),
@@ -785,6 +820,7 @@ class TestSubmitLoad:
         job = _job_metadata(
             job_id=1, keys=[], chunk_ids=[], kv_params=_remote_prefiller_kv_params()
         )
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
         assert mgr._finished_jobs == [JobResult(job_id=1, success=True)]
 
@@ -792,6 +828,7 @@ class TestSubmitLoad:
         """No session for peer fails and marks request failed."""
         mgr = _make_manager()
         job = _job_metadata(job_id=1, kv_params=_remote_prefiller_kv_params())
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
         assert mgr._finished_jobs == [JobResult(job_id=1, success=False)]
         assert "req-1" in mgr._failed_req_ids
@@ -809,6 +846,7 @@ class TestSubmitLoad:
             chunk_ids=[5, 6],
             kv_params=_remote_prefiller_kv_params(kv_request_id="req-42"),
         )
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
 
         assert existing.requests == [(42, "req-42")]
@@ -3813,7 +3851,15 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
     try:
         ctx = _peer_hit(consumer, tiering, key, step_producer=True)
         if fetch:
-            consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
+            consumer.submit_load(
+                _job_metadata(
+                    7,
+                    [key],
+                    [0],
+                    ctx.kv_transfer_params,
+                    req_id=ctx.req_id,
+                )
+            )
         else:
             # The peer releases its lookup pin with an empty fetch.
             consumer.on_request_finished(ctx)

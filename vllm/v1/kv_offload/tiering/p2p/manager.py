@@ -456,6 +456,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if request is None:
             return LookupResult.MISS
         source = request.source
+        owner_key = (source.peer_id, source.kv_request_id)
+        owner = self._source_owners.get(owner_key)
+        if owner is not None and owner != req_context.req_id:
+            return LookupResult.MISS
         if source.kv_request_id in self._failed_req_ids:
             return LookupResult.MISS
 
@@ -526,7 +530,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             session = self._get_or_create_session(source.peer_id)
             if session is None:
                 self._failed_req_ids.add(source.kv_request_id)
-                self._source_owners.pop(owner_key, None)
         dest = _parse_dest(req_context.kv_transfer_params)
         if dest is not None and dest.kv_request_id:
             return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
@@ -576,8 +579,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         dest_id = dest.kv_request_id if dest is not None else None
         if source_id is None and dest_id is None:
             return
-        if source_id is not None:
-            self._failed_req_ids.discard(source_id)
         if dest_id is not None and dest_id != source_id:
             self._failed_req_ids.discard(dest_id)
 
@@ -586,6 +587,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             owner_key = (source.peer_id, source.kv_request_id)
             source_owned = self._source_owners.get(owner_key) == req_context.req_id
             if source_owned:
+                self._failed_req_ids.discard(source.kv_request_id)
                 source_session = self._sessions.get(source.peer_id)
                 if source_session is not None:
                     # A submitted PD fetch closes its own round; symmetric
@@ -726,6 +728,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         kv_request_id = source.kv_request_id
         peer_id = source.peer_id
+
+        owner_key = (peer_id, kv_request_id)
+        owner = self._source_owners.get(owner_key)
+        if owner is not None and owner != job_metadata.req_context.req_id:
+            self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            return
 
         if not keys:
             logger.debug(
