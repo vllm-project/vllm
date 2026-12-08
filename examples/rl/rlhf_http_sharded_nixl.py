@@ -10,8 +10,8 @@ process -> one `vllm serve`.
 Layout:
   Inference — GPU 0, a plain `vllm serve` process this script starts
   Training  — GPU 1, a bf16 Hugging Face model in this process; its trainer
-              engine starts the trainer server, a child process on the same
-              GPU that the inference worker pulls from over NIXL
+              engine starts the trainer server, in this process, that the
+              inference worker pulls from over NIXL
 
 The model's WEIGHTS are never read: the trainer builds the config with a fixed
 seed and the server runs `--load-format dummy`, so the sync is what is under

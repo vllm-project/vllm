@@ -8,6 +8,7 @@ workers pull from it through Ray Direct Transport.
 """
 
 import contextlib
+import gc
 import os
 import uuid
 import warnings
@@ -79,7 +80,7 @@ class _RDTProducerServer(_TrainerServer):
     backend_label = "Sharded RDT"
     backend_tag = "rdt"
 
-    def warmup_nixl(self) -> None:  # unref: ignore[unused-method]
+    def warmup_nixl(self) -> None:
         """Create the NIXL agent and register the arena now, while the rank's
         GPU is idle and before any rank enters a collective: creating the
         agent lazily deadlocks on EFA-class fabrics."""
@@ -87,6 +88,10 @@ class _RDTProducerServer(_TrainerServer):
         arena = torch.empty(self._arena_bytes, dtype=torch.uint8, device=device)
         register_nixl_memory(arena)
         self._arena = arena
+        # A frozen post-init object graph keeps gen-2 GC from stopping the
+        # world mid-serve.
+        gc.collect()
+        gc.freeze()
 
     @ray.method(tensor_transport="nixl")
     def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
@@ -118,9 +123,6 @@ class ShardedRDTTrainerWeightTransferEngine(
     def _remote(self, method: str, *args: Any) -> Any:
         """Call a server method; return its ref. The seam tests replace."""
         return getattr(self._server, method).remote(*args)
-
-    def _rpc(self, method: str, *args: Any) -> Any:
-        return ray.get(self._remote(method, *args))
 
     def _wait(self, handle: Any) -> Any:
         return ray.get(handle)

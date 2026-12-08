@@ -6,7 +6,6 @@ worker's startup on it."""
 
 import ctypes
 import dataclasses
-import gc
 import json
 import multiprocessing
 import queue
@@ -280,7 +279,6 @@ def startup(standin, monkeypatch):
     monkeypatch.setattr(
         torch.accelerator, "current_device_index", lambda *a, **kw: 0, raising=False
     )
-    monkeypatch.setattr(gc, "freeze", lambda: None)
     server, blob = _trainer_server("trainer")
     api = NIXLConsumerAPI()
     yield (

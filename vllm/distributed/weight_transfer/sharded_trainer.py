@@ -11,7 +11,6 @@ the workers. The protocol is in `sharded_common`.
 """
 
 import contextlib
-import gc
 import itertools
 import threading
 import time
@@ -299,11 +298,6 @@ class _TrainerServer(ServerAPI):
         # concurrent packs only convoy on it, which multiplies the cost of
         # every tensor op. The device sync after a pack is outside it.
         self._pack_lock = threading.Lock()
-
-        # A frozen post-init object graph keeps gen-2 GC from stopping the
-        # world mid-serve.
-        gc.collect()
-        gc.freeze()
 
     # ---------------- liveness ----------------
 
@@ -805,7 +799,7 @@ class _TrainerServer(ServerAPI):
         if published is not None and not published.keep.issuperset(published.bases):
             published.tensors = None
             for sid in published.bases.keys() - published.keep:
-                self._base_cache.pop(published.exports[sid], None)
+                self._base_cache.pop(published.exports.get(sid), None)
             published.bases = {
                 k: b for k, b in published.bases.items() if k in published.keep
             }
@@ -875,16 +869,17 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
     # ---------------- the transport, supplied by a subclass ----------------
 
     def _remote(self, method: str, *args: Any) -> Any:
-        """Call a server method; return a handle `_wait` takes."""
-        raise NotImplementedError
+        """Call a server method; return a handle `_wait` takes. By default the
+        server shares this process and the handle is the result."""
+        return getattr(self._server, method)(*args)
 
     def _rpc(self, method: str, *args: Any) -> Any:
         """Call a server method and return its result."""
-        raise NotImplementedError
+        return self._wait(self._remote(method, *args))
 
     def _wait(self, handle: Any) -> Any:
         """Block until the call behind `handle` is done; return its result."""
-        raise NotImplementedError
+        return handle
 
     def _spawn_server(self) -> None:
         """Start this rank's server and set `_server_name`."""
@@ -1276,16 +1271,14 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         # imported; only temporaries are dropped, so the trainer can reuse them.
         # Export slots are reused within a sync, so they are always kept.
         keep = tuple(
-            sid
-            for sid in storages
-            if sid == slot_sid
-            or (
-                (last := self._last_exported.get(sid)) is not None
-                and not last.expired()
-                and last == self._exported[sid]
-            )
+            sid for sid in storages if sid == slot_sid or self._exported_before(sid)
         )
         return (storages, views, handle, keep), refs, ready
+
+    def _exported_before(self, sid: int) -> bool:
+        """Whether storage `sid` of this sync was handed over last sync too."""
+        last = self._last_exported.get(sid)
+        return last is not None and not last.expired() and last == self._exported[sid]
 
     def _pack_for_export(self, held: list, slot_idx: int) -> tuple:
         """Copy `held` into export slot `slot_idx` and describe them as views

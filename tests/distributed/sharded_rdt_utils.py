@@ -2,19 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared CPU stand-ins for the sharded-RDT tests."""
 
-import gc
-
 import torch
 
 from vllm.distributed.weight_transfer.sharded_rdt_trainer import _RDTProducerServer
 
 
 def patch_for_cpu(monkeypatch) -> None:
-    """Let a producer server start without a GPU or a frozen GC."""
+    """Let a producer server start without a GPU."""
     monkeypatch.setattr(
         torch.accelerator, "current_device_index", lambda *a, **kw: 0, raising=False
     )
-    monkeypatch.setattr(gc, "freeze", lambda: None)
 
 
 def make_server(cls=None, **kw) -> _RDTProducerServer:
