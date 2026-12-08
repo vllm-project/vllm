@@ -25,7 +25,6 @@ from vllm.models.muse_spark.common.layers import (
     MuseSparkRMSNormWithInputScale,
     norm_then_gated_residual,
 )
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
 from .peer import PeerBuffer
@@ -83,8 +82,7 @@ class HealthWords:
         """Raise if a launch timed out; `wait`: check the launches so far."""
         if wait:
             self._copy()
-            with gpu_sync_allowed():
-                self._event.synchronize()
+            self._event.synchronize()
         if self._pending and self._event.query():
             self._pending = False
             if self._flags.any():
@@ -1065,7 +1063,8 @@ class MuseSparkMono:
 
         The first poll, and the first after a graph capture, waits for the
         copy, so a timeout in the startup warmups stops the server before a
-        step's output.
+        step's output. Both run before the worker enables the GPU sync check;
+        steps only check copies that have already landed.
         """
         if torch.cuda.is_current_stream_capturing():
             return
