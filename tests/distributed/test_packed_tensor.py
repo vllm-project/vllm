@@ -516,6 +516,70 @@ def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
     consumer.close()
 
 
+@pytest.mark.parametrize(
+    "device,accelerator,expected",
+    [
+        ("cuda:2", "privateuseone", "cuda:2"),
+        ("privateuseone:2", "cuda", "privateuseone:2"),
+        ("cpu", "cuda", "cpu"),
+        (None, "cuda", "cuda:1"),
+        (None, "privateuseone", "privateuseone:1"),
+        (None, None, "cuda:1"),
+    ],
+)
+def test_packed_ipc_resolves_buffer_device(monkeypatch, device, accelerator, expected):
+    """Explicit devices win; both endpoints otherwise use the current accelerator."""
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_accelerator",
+        lambda: torch.device(accelerator) if accelerator else None,
+    )
+    selected = []
+    native_empty = torch.empty
+
+    def empty(*args, device, **kwargs):
+        selected.append(device)
+        return native_empty(*args, device="cpu", **kwargs)
+
+    def current_stream(device):
+        selected.append(device)
+        return torch.Stream(device="cpu")
+
+    monkeypatch.setattr(torch, "empty", empty)
+    monkeypatch.setattr(torch.accelerator, "current_stream", current_stream)
+    selected_device = torch.device(device) if device is not None else None
+    (chunk,) = packed_ipc_producer(
+        iter([("empty", native_empty(0, 3))]),
+        "device-key",
+        1,
+        lambda item: item[1],
+        32,
+        device=selected_device,
+    )
+    consumer = PackedIpcConsumer(1, "device-key", device=selected_device)
+    [(name, tensor)] = consumer.receive(
+        chunk.ipc_handle,
+        chunk.names,
+        chunk.shapes,
+        chunk.dtype_names,
+        chunk.chunk_capacity,
+        chunk.last,
+    )
+    assert name == "empty" and tensor.shape == (0, 3)
+    assert selected[:2] == [torch.device(expected), torch.device(expected)]
+    consumer.close()
+
+
+def test_packed_ipc_non_cuda_import_requires_native_rebuilder():
+    """Reject native handles before attempting CUDA-specific argument remapping."""
+    buffer = torch.arange(16, dtype=torch.uint8)
+    args = torch.multiprocessing.reductions.reduce_tensor(buffer)[1]
+    consumer = PackedIpcConsumer(0, "native", device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="rebuild_tensor.*cpu"):
+        consumer.receive({"native": args}, ["w"], [[4]], ["float32"], 16, True)
+    consumer.close()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 class TestPackedIpcProducer:
     """Test the packed_ipc_producer generator."""
