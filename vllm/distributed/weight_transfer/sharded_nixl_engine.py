@@ -6,11 +6,10 @@ The NIXL transport of `sharded_engine`: a pull is a message to its source
 and a NIXL read into a slot of the worker's receive arena.
 
 This file also holds what both sides of the transport share: the one NIXL
-agent of a process, with the thread that reads its incoming messages.
+agent of a process, which reads its incoming messages.
 """
 
 import json
-import queue
 import threading
 import time
 import uuid
@@ -44,8 +43,8 @@ logger = init_logger(__name__)
 # The agent's `sync_mode` and the calls below were run on this version.
 NIXL_MIN_VERSION = "1.5.0"
 
-# Seconds the reader thread sleeps between polls: during a sync, where every
-# pull waits on it, and between syncs.
+# Seconds between polls for messages: during a sync, where every pull waits
+# on them, and a trainer server's reader thread between syncs.
 _POLL_SYNC_S = 200e-6
 _POLL_IDLE_S = 10e-3
 
@@ -86,18 +85,25 @@ def _memory_kind(device: torch.device) -> str:
 
 
 class _NIXLAgent:
-    """The NIXL agent of this process and the thread that reads its incoming
-    messages. Any thread may call it: the agent is in NIXL's strict mode."""
+    """The NIXL agent of this process, and optionally a thread that reads its
+    incoming messages. Any thread may call it: the agent is in NIXL's strict
+    mode."""
 
     def __init__(
-        self, name: str, on_message: Callable[[str, str, list[int], bytes], None]
+        self,
+        name: str,
+        on_message: Callable[[str, str, list[int], bytes], None],
+        *,
+        reader: bool = True,
     ) -> None:
         """Make the agent and start its reader thread.
 
         Args:
             name: this agent's name; a peer sees it as the sender.
-            on_message: called on the reader thread with the sender, the
-                kind, the fields and the body of each incoming message.
+            on_message: called with the sender, the kind, the fields and the
+                body of each incoming message.
+            reader: whether a thread polls for messages; otherwise the
+                caller does, with `poll`.
 
         Raises:
             RuntimeError: NIXL is not installed, or is older than
@@ -120,22 +126,26 @@ class _NIXLAgent:
         self._closed = False
         self._wake = threading.Event()
         self._error: BaseException | None = None
-        self._reader = threading.Thread(
-            target=self._read, name=f"{name}-reader", daemon=True
-        )
-        self._reader.start()
+        self._reader: threading.Thread | None = None
+        if reader:
+            self._reader = threading.Thread(
+                target=self._read, name=f"{name}-reader", daemon=True
+            )
+            self._reader.start()
+
+    def poll(self) -> None:
+        """Hand every message that arrived to `on_message`, skipping bad ones."""
+        for sender, messages in (self._agent.get_new_notifs() or {}).items():
+            for raw in messages:
+                try:
+                    self._on_message(str(sender), *decode(raw))
+                except Exception:
+                    logger.exception("Sharded NIXL: dropped a message from %s", sender)
 
     def _read(self) -> None:
         while not self._closed:
             try:
-                for sender, messages in (self._agent.get_new_notifs() or {}).items():
-                    for raw in messages:
-                        try:
-                            self._on_message(str(sender), *decode(raw))
-                        except Exception:
-                            logger.exception(
-                                "Sharded NIXL: dropped a message from %s", sender
-                            )
+                self.poll()
             except BaseException as e:
                 logger.exception("Sharded NIXL: the reader thread failed")
                 self._error = e
@@ -241,8 +251,9 @@ class _NIXLAgent:
         """Stop the reader thread."""
         self._closed = True
         self._wake.set()
-        if threading.current_thread() is not self._reader:
-            self._reader.join(timeout=5)
+        reader = self._reader
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=5)
 
 
 @dataclass
@@ -290,18 +301,17 @@ class _Pull:
 
 class NIXLConsumerAPI(ConsumerAPI):
     """The NIXL transport of a worker: its own NIXL agent, which its receive
-    arena is registered with, and messages to the trainer servers."""
+    arena is registered with, and messages to the trainer servers. It polls
+    for answers only while it waits for them, in `register` and `wait`."""
 
     def __init__(self) -> None:
         self._agent: _NIXLAgent | None = None
         self._producers: list[str] = []
         self._consumer_id = -1
         self._pinned: Any = None
-        self._answers: queue.SimpleQueue = queue.SimpleQueue()
-        # pulls in flight by (source, bucket, sync); the reader thread fills
-        # them in and wakes `wait`
+        self._answers: list[tuple[str, str, bytes]] = []
+        # pulls in flight by (source, bucket, sync), filled in by their answers
         self._pulls: dict[tuple[str, int, int], _Pull] = {}
-        self._landed = threading.Condition()
         # seconds a source may stay silent while this worker waits on it,
         # and when each source was last heard
         self._stall_s = DEFAULT_STALL_TIMEOUT_S
@@ -312,18 +322,16 @@ class NIXLConsumerAPI(ConsumerAPI):
     ) -> None:
         self._heard[sender] = time.monotonic()
         if kind in ("registered", "refused"):
-            self._answers.put((sender, kind, body))
+            self._answers.append((sender, kind, body))
         elif kind in ("ready", "failed"):
             seq, sync_idx, *place = fields
-            with self._landed:
-                pull = self._pulls.get((sender, seq, sync_idx))
-                if pull is None:  # of a sync this worker left
-                    return
-                if kind == "ready":
-                    pull.place = place
-                else:
-                    pull.error = body.decode()
-                self._landed.notify_all()
+            pull = self._pulls.get((sender, seq, sync_idx))
+            if pull is None:  # of a sync this worker left
+                return
+            if kind == "ready":
+                pull.place = place
+            else:
+                pull.error = body.decode()
         else:
             raise ValueError(f"Sharded NIXL: unknown message {kind!r} from {sender}")
 
@@ -332,7 +340,7 @@ class NIXLConsumerAPI(ConsumerAPI):
             raise RuntimeError("Sharded NIXL: the init info names no trainer server")
         self.close()
         name = f"vllm_nixl_worker_{uuid.uuid4().hex[:12]}_c{consumer_id}"
-        self._agent = _NIXLAgent(name, self._on_message)
+        self._agent = _NIXLAgent(name, self._on_message, reader=False)
         self._producers = [
             self._agent.add_peer(text_to_blob(text)) for text in init_info.trainer_blobs
         ]
@@ -361,8 +369,7 @@ class NIXLConsumerAPI(ConsumerAPI):
     def register(self, per_producer: list[list[WireBucket]]) -> None:
         agent = self._agent
         assert agent is not None
-        while not self._answers.empty():  # left by a registration that failed
-            self._answers.get()
+        self._answers.clear()  # left by a registration that failed
         # made after `pin`, so it names the receive arena
         blob = blob_to_text(agent.blob)
         for peer, buckets in zip(self._producers, per_producer):
@@ -371,57 +378,53 @@ class NIXLConsumerAPI(ConsumerAPI):
         waiting = set(self._producers)
         deadline = time.monotonic() + self._stall_s
         while waiting:
-            agent.check()
-            try:
-                sender, kind, body = self._answers.get(timeout=0.1)
-            except queue.Empty:
-                if time.monotonic() < deadline:
-                    continue
+            agent.poll()
+            for sender, kind, body in self._answers:
+                if kind == "refused":
+                    raise ValueError(body.decode())
+                waiting.discard(sender)
+            self._answers.clear()
+            if waiting and time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"Sharded NIXL: {len(waiting)} trainer server(s) did not "
                     "answer the registration"
-                ) from None
-            if kind == "refused":
-                raise ValueError(body.decode())
-            waiting.discard(sender)
+                )
+            time.sleep(_POLL_SYNC_S)
 
     def issue(self, bucket: _Bucket, sync_idx: int, target: torch.Tensor) -> Any:
         agent = self._agent
         assert agent is not None
         pull = _Pull(self._producers[bucket.producer], bucket.seq, sync_idx)
-        with self._landed:
-            for key in [k for k in self._pulls if k[2] != sync_idx]:
-                del self._pulls[key]  # left by a sync that failed
-            self._pulls[(pull.peer, pull.seq, sync_idx)] = pull
-        agent.set_in_sync(True)
+        for key in [k for k in self._pulls if k[2] != sync_idx]:
+            del self._pulls[key]  # left by a sync that failed
+        self._pulls[(pull.peer, pull.seq, sync_idx)] = pull
         agent.send(pull.peer, "issue", self._consumer_id, pull.seq, sync_idx)
         return pull
 
     def wait(self, handles: list[Any]) -> list[Any]:
         agent = self._agent
         assert agent is not None
-        with self._landed:
-            while True:
-                failed = next((h for h in handles if h.error is not None), None)
-                if failed is not None:
+        while True:
+            agent.poll()
+            failed = next((h for h in handles if h.error is not None), None)
+            if failed is not None:
+                raise RuntimeError(
+                    f"Sharded NIXL: the pull of bucket {failed.seq} in sync "
+                    f"{failed.sync_idx} failed at its source: {failed.error}"
+                )
+            ready = [h for h in handles if h.place is not None]
+            if ready:
+                return ready
+            now = time.monotonic()
+            for pull in handles:
+                quiet = now - max(pull.issued, self._heard.get(pull.peer, 0.0))
+                if quiet >= self._stall_s:
                     raise RuntimeError(
-                        f"Sharded NIXL: the pull of bucket {failed.seq} in sync "
-                        f"{failed.sync_idx} failed at its source: {failed.error}"
+                        f"Sharded NIXL stall: the pull of bucket {pull.seq} "
+                        f"in sync {pull.sync_idx} is out and its source was "
+                        f"silent for {quiet:.0f}s; it most likely died"
                     )
-                ready = [h for h in handles if h.place is not None]
-                if ready:
-                    return ready
-                agent.check()
-                now = time.monotonic()
-                for pull in handles:
-                    quiet = now - max(pull.issued, self._heard.get(pull.peer, 0.0))
-                    if quiet >= self._stall_s:
-                        raise RuntimeError(
-                            f"Sharded NIXL stall: the pull of bucket {pull.seq} "
-                            f"in sync {pull.sync_idx} is out and its source was "
-                            f"silent for {quiet:.0f}s; it most likely died"
-                        )
-                self._landed.wait(min(1.0, self._stall_s))
+            time.sleep(_POLL_SYNC_S)
 
     def get(self, handles: list[Any], targets: list[torch.Tensor]) -> None:
         agent = self._agent
@@ -448,14 +451,8 @@ class NIXLConsumerAPI(ConsumerAPI):
                 )
             if reads:
                 time.sleep(_POLL_SYNC_S)
-        with self._landed:
-            for pull in handles:
-                self._pulls.pop((pull.peer, pull.seq, pull.sync_idx), None)
-
-    def end_sync(self) -> None:
-        """Poll at the idle pace again; called when a sync ends, failed or not."""
-        if self._agent is not None:
-            self._agent.set_in_sync(False)
+        for pull in handles:
+            self._pulls.pop((pull.peer, pull.seq, pull.sync_idx), None)
 
 
 class ShardedNIXLWeightTransferEngine(
@@ -480,11 +477,4 @@ class ShardedNIXLWeightTransferEngine(
         device: torch.device,
         model: torch.nn.Module,
     ) -> None:
-        self._nixl = NIXLConsumerAPI()
-        super().__init__(config, vllm_config, device, model, api=self._nixl)
-
-    def receive_weights(self, update_info: Any) -> None:
-        try:
-            super().receive_weights(update_info)
-        finally:
-            self._nixl.end_sync()
+        super().__init__(config, vllm_config, device, model, api=NIXLConsumerAPI())
