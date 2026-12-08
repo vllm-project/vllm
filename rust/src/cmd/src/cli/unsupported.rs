@@ -438,16 +438,6 @@ pub struct ServerUnsupportedArgs {
     )]
     pub disable_fastapi_docs: Option<Noop>,
 
-    /// Maximum size (bytes) of an incomplete HTTP event (header or body) for
-    /// h11 parser. Helps mitigate header abuse. Default: 4194304 (4 MB).
-    #[arg(long)]
-    pub h11_max_incomplete_event_size: Option<Unsupported>,
-
-    /// Maximum number of HTTP headers allowed in a request for h11 parser.
-    /// Helps mitigate header abuse. Default: 256.
-    #[arg(long)]
-    pub h11_max_header_count: Option<Unsupported>,
-
     /// Maximum number of tokens allowed in /tokenize, /detokenize, and
     /// /v1/messages/count_tokens requests. Like Python, it can also be set
     /// through `VLLM_MAX_TOKENIZE_TOKENS`.

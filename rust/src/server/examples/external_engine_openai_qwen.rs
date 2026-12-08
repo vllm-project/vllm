@@ -22,7 +22,7 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBacke
 use vllm_server::{
     AccessLogConfig, ApiServerOptions, ChatTemplateContentFormatOption, CoordinatorMode,
     CorsConfig, EngineCoreConfig, HttpListenerMode, LlmSource, ModelRegistry, ParserSelection,
-    RendererSelection, Server, ServerConfig,
+    RendererSelection, RequestHeadLimits, Server, ServerConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -94,6 +94,7 @@ async fn main() -> Result<()> {
         shutdown_timeout: Duration::ZERO,
         keep_alive_on_engine_death: false,
         keep_alive_timeout: Duration::from_secs(5),
+        request_head_limits: RequestHeadLimits::default(),
     };
     let engine_core = EngineCoreConfig {
         transport_mode: TransportMode::HandshakeOwner {

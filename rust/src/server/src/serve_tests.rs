@@ -20,7 +20,8 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBacke
 use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm, LlmFingerprint, LlmInfo};
 
 use crate::config::{
-    AccessLogConfig, ApiServerOptions, CorsConfig, HttpListenerMode, ServerConfig,
+    AccessLogConfig, ApiServerOptions, CorsConfig, HttpListenerMode, RequestHeadLimits,
+    ServerConfig,
 };
 use crate::{LlmSource, Server};
 
@@ -150,6 +151,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         shutdown_timeout: Duration::from_secs(5),
         keep_alive_on_engine_death: false,
         keep_alive_timeout: Duration::from_secs(5),
+        request_head_limits: RequestHeadLimits::default(),
     }
 }
 
@@ -213,4 +215,39 @@ async fn provided_llm_is_served_and_shut_down() {
     shutdown.cancel();
     server.await.expect("join server").expect("serve");
     assert!(shut_down.load(Ordering::SeqCst));
+}
+
+/// The request head limits in the config reach the connections the server
+/// accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_applies_request_head_limits() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let config = ServerConfig {
+        request_head_limits: RequestHeadLimits {
+            max_headers: 3,
+            ..RequestHeadLimits::default()
+        },
+        ..server_config(model_dir.path(), &socket)
+    };
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(
+        Server::new(
+            config,
+            LlmSource::Provided(TestLlm::tracked().0),
+            crate::builtin_registry(),
+        )
+        .serve(shutdown.clone()),
+    );
+
+    // `status_over_unix` sends four headers.
+    assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 431);
+
+    shutdown.cancel();
+    server.await.expect("join server").expect("serve");
 }

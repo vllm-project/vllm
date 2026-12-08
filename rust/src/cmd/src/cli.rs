@@ -46,11 +46,12 @@ use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopolog
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
     AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
+    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_H11_MAX_HEADER_COUNT,
+    DEFAULT_H11_MAX_INCOMPLETE_EVENT_SIZE, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL,
+    DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
+    DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode,
+    LlmSource, LoraModulePath, OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort,
+    RenderConfig, RendererSelection, RequestHeadLimits, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -517,6 +518,17 @@ pub struct SharedRuntimeArgs {
     #[arg(long = "http-timeout-keep-alive", env = "VLLM_HTTP_TIMEOUT_KEEP_ALIVE")]
     #[serde(default)]
     pub http_timeout_keep_alive: Option<u64>,
+    /// Maximum size (bytes) of an incomplete HTTP request head. Helps mitigate
+    /// header abuse. Default: 4194304 (4 MB). The Rust frontend requires at
+    /// least 8192.
+    #[arg(long)]
+    #[serde(default)]
+    pub h11_max_incomplete_event_size: Option<usize>,
+    /// Maximum number of HTTP headers allowed in a request. Helps mitigate
+    /// header abuse. Default: 256.
+    #[arg(long)]
+    #[serde(default)]
+    pub h11_max_header_count: Option<usize>,
 
     /// The file path to the chat template, or the template in single-line form
     /// for the specified model. Only the `hf` renderer supports it.
@@ -1045,6 +1057,16 @@ impl SharedRuntimeArgs {
             .map_or(DEFAULT_KEEP_ALIVE_TIMEOUT, Duration::from_secs)
     }
 
+    /// Limits on an HTTP/1 request head.
+    pub fn request_head_limits(&self) -> RequestHeadLimits {
+        RequestHeadLimits {
+            max_headers: self.h11_max_header_count.unwrap_or(DEFAULT_H11_MAX_HEADER_COUNT),
+            max_size: self
+                .h11_max_incomplete_event_size
+                .unwrap_or(DEFAULT_H11_MAX_INCOMPLETE_EVENT_SIZE),
+        }
+    }
+
     /// Interval between periodic engine statistics logs, or `None` to never
     /// log.
     pub fn log_stats_interval(&self) -> Option<Duration> {
@@ -1215,6 +1237,7 @@ impl SharedRuntimeArgs {
             shutdown_timeout: self.shutdown_timeout(),
             keep_alive_on_engine_death: self.keep_alive_on_engine_death,
             keep_alive_timeout: self.keep_alive_timeout(),
+            request_head_limits: self.request_head_limits(),
         }
     }
 
