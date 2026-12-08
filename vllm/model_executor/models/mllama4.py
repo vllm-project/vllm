@@ -582,9 +582,11 @@ class Mllama4MultiModalDataParser(MultiModalDataParser):
                     raise ValueError(
                         "aspect_ratios must contain positive integer [rows, cols] pairs"
                     )
-                rows = (
-                    int(_get_patches_per_image(ratios).sum()) * self.patches_per_chunk
-                )
+                # Exact sizes, so the int64 tensor arithmetic below cannot overflow.
+                tiles = [r * c for r, c in ratios.tolist()]
+                rows = sum(n + (n > 1) for n in tiles) * self.patches_per_chunk
+                if rows > torch.iinfo(torch.int64).max:
+                    raise ValueError("aspect_ratios tile grid is too large")
                 embeds = data.get("image_embeds")
                 if embeds is not None and embeds.shape != (
                     rows,

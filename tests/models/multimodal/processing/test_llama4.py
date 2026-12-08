@@ -200,6 +200,20 @@ def test_image_metadata_only_rejects_invalid_aspect_ratios(aspect_ratios):
         )
 
 
+def test_image_metadata_only_rejects_overflowing_aspect_ratios():
+    """A tile count that overflows int64 must not pass the tile limit."""
+    ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 1})
+    mm_config = ctx.model_config.multimodal_config
+    mm_config.enable_mm_embeds = True
+    mm_config.allow_missing_mm_embeddings = True
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    prompt = processor.dummy_inputs.get_dummy_text({"image": 1})
+    # The tile count 2**64 wraps to 0 in int64.
+    mm_data = {"image": {"aspect_ratios": torch.tensor([[2**32, 2**32]])}}
+    with pytest.raises(ValueError, match="too large"):
+        processor(prompt, mm_items=processor.info.parse_mm_data(mm_data))
+
+
 @pytest.mark.parametrize("allow_missing_embeds", [False, True])
 @pytest.mark.parametrize(
     "extra",
