@@ -17,7 +17,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Any, Self
 
 import torch
@@ -112,11 +112,11 @@ class _Block:
 
     key: tuple[int, int]  # (share key, seq)
     offset: int
+    nbytes: int
     sync_idx: int
     pending: int  # live sharers yet to pull it
     out: int = 0  # served copies their readers still hold
     flat: torch.Tensor | None = None  # None while its pack is in flight
-    readers: list[int] = field(default_factory=list)  # consumers it was served to
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,8 +279,7 @@ class _TrainerServer(ServerAPI):
         self._freed_pending: list[int] = []  # released, not yet collected
         # the registered arena, and its served, unfreed blocks by offset
         self._arena: torch.Tensor | None = None
-        self._blocks: dict[int, int] = {}
-        self._holds: dict[int, _Block] = {}  # by offset
+        self._holds: dict[int, _Block] = {}
         self._shared: dict[tuple[int, int], _Block] = {}  # this sync's, by key
         self._serve_wait, self._served_count, self._packed_count = 0.0, 0, 0
         self._reused_count = 0  # publishes whose cached sources still fit
@@ -619,7 +618,7 @@ class _TrainerServer(ServerAPI):
                 block = self._shared.get(share)
                 if block is not None:
                     return block.flat is None  # another sharer is packing it
-                return self._carve(spec.nbytes, dry_run=True) < 0
+                return self._carve(spec.nbytes) < 0
 
             self._wait_for(
                 self._room,
@@ -636,12 +635,11 @@ class _TrainerServer(ServerAPI):
             if block is None:
                 offset = self._carve(spec.nbytes)
                 sharers = sum(self._share_key(c) == share[0] for c in self._live)
-                block = _Block(share, offset, sync_idx, pending=sharers)
+                block = _Block(share, offset, spec.nbytes, sync_idx, pending=sharers)
                 self._shared[share] = self._holds[offset] = block
                 self._packed_count += 1
             block.pending -= 1
             block.out += 1
-            block.readers.append(consumer_id)
             flat = block.flat
             self._serve_wait += time.perf_counter() - t0
             self._served_count += 1
@@ -685,7 +683,6 @@ class _TrainerServer(ServerAPI):
         (or its sync is over). Caller holds `_lock`."""
         if block.out > 0 or (block.pending > 0 and block.sync_idx == self._sync_idx):
             return
-        self._blocks.pop(block.offset, None)
         if self._holds.get(block.offset) is block:
             del self._holds[block.offset]
         if self._shared.get(block.key) is block:
@@ -701,19 +698,15 @@ class _TrainerServer(ServerAPI):
                 f"{sync_idx}; is replica_rank unique per deployment?"
             )
 
-    def _carve(self, nbytes: int, *, dry_run: bool = False) -> int:
-        """First fit for `nbytes` in the arena: its offset, or -1 (no room).
-        Caller holds `_lock`."""
+    def _carve(self, nbytes: int) -> int:
+        """First fit for `nbytes` among the held blocks: its offset, or -1 (no
+        room). Caller holds `_lock`."""
         start = 0
-        for offset, size in sorted(self._blocks.items()):
+        for offset, block in sorted(self._holds.items()):
             if offset - start >= nbytes:
                 break
-            start = offset + size
-        if start + nbytes > self._arena_bytes:
-            return -1
-        if not dry_run:
-            self._blocks[start] = nbytes
-        return start
+            start = offset + block.nbytes
+        return start if start + nbytes <= self._arena_bytes else -1
 
     def _pack_bucket(
         self,

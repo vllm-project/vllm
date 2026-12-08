@@ -281,7 +281,7 @@ def test_a_failed_pack_gives_its_block_back(server, monkeypatch):
     monkeypatch.setattr(shared_mod, "_sources", boom)
     with pytest.raises(RuntimeError, match="pack failed"):
         s.bucket(0, 0, 0)
-    assert s._blocks == {}
+    assert s._holds == {}
 
 
 @pytest.mark.parametrize(
@@ -311,7 +311,7 @@ def test_the_arena_admits_a_bucket_only_when_a_block_fits(server):
     (flat,) = future.result(timeout=5)
     assert flat.data_ptr() == s._arena.data_ptr()
     s.free()
-    assert s._blocks == {}
+    assert s._holds == {}
 
 
 def test_replicas_share_blocks_and_a_slow_one_frees_the_arena(server):
@@ -336,7 +336,7 @@ def test_replicas_share_blocks_and_a_slow_one_frees_the_arena(server):
     s.bucket(1, 1, 0)
     s.bucket(1, 2, 0)
     s.free()
-    assert s._packed_count == 3 and s._blocks == {}
+    assert s._packed_count == 3 and s._holds == {}
     assert sorted(s.end_sync()) == [0, 1]
 
 
@@ -413,13 +413,13 @@ def test_a_free_from_the_previous_sync_does_not_count(server):
     _publish(s, _weights(), 0)
     s.bucket(0, 0, 0)
     s.begin_sync([0], 1)
-    assert s._blocks == {}
+    assert s._holds == {}
     _publish(s, _weights(1), 0)
     s.bucket(0, 0, 1)
     s.free(1)  # sync 0's late free
-    assert s._blocks, "a late free freed sync 1's block"
+    assert s._holds, "a late free freed sync 1's block"
     s.free()
-    assert s.end_sync() == [0] and s._blocks == {}
+    assert s.end_sync() == [0] and s._holds == {}
 
 
 def test_a_gather_error_releases_every_wait(server):
@@ -472,10 +472,10 @@ def test_a_bucket_is_freed_when_ray_drops_it(server):
     ray_store = s.bucket(0, 0, 0)
     block = weakref.ref(ray_store[0])
     gc.collect()
-    assert s._blocks
+    assert s._holds
     del ray_store
     assert block() is None, "the producer kept a reference"
-    assert s.wait_freed() == [0] and s._blocks == {}
+    assert s.wait_freed() == [0] and s._holds == {}
 
 
 def test_buckets_freed_as_soon_as_served_all_count(server):
@@ -505,7 +505,7 @@ def test_buckets_freed_as_soon_as_served_all_count(server):
         for f in pulls:
             f.result(timeout=10)
         assert sorted(_call(s.end_sync, timeout=10).result(timeout=10)) == [0, 1]
-        assert s._blocks == {}
+        assert s._holds == {}
 
 
 # ------------------------------------------------------------ packing

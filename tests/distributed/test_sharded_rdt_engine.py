@@ -204,7 +204,7 @@ class _Fleet:
         for server in self.servers:
             server.end_sync()
             assert not server._resident, "a unit outlived the sync"
-            assert not server._blocks
+            assert not server._holds
         self.engine.finish_weight_update()
 
 
