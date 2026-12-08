@@ -43,6 +43,10 @@ service Control {
 
   // Engine profiling. Returns FAILED_PRECONDITION unless the server was started
   // with a profiler configured.
+  //
+  // A session lasts from StartProfile to StopProfile, also when the engine
+  // stops collecting at `max_iterations`: until StopProfile, StartProfile
+  // returns FAILED_PRECONDITION.
   rpc StartProfile (StartProfileRequest) returns (StartProfileResponse) {}
   rpc StopProfile (StopProfileRequest) returns (StopProfileResponse) {}
 }
@@ -193,9 +197,12 @@ message GetWeightVersionResponse { string weight_version = 1; }
 
 message ResetPrefixCacheRequest {
   // Preempt running requests first. Without it, the reset does not happen while
-  // running requests hold KV blocks, and `success` is false.
+  // any KV blocks are in use, by running requests or by KV transfers in flight,
+  // and `success` is false; retry once they are released. With it, an engine
+  // that still cannot reset fails the call with INTERNAL.
   bool reset_running_requests = 1;
-  // Also reset the KV connector's external cache.
+  // Also reset the KV connector's external cache; `success` is false if the
+  // connector does not reset it.
   bool reset_external = 2;
 }
 // `success` is true only when every engine reset its cache.
@@ -205,7 +212,10 @@ message StartProfileRequest {
   // Trace file name prefix: 1-128 ASCII letters, digits, '.', '_' or '-',
   // starting with a letter or digit.
   optional string profile_prefix = 1;
+  // Engine iterations to skip before collecting. Unset: from `--profiler-config`.
   optional uint64 delay_iterations = 2;
+  // Engine iterations to collect; 0 means no limit. Unset: from
+  // `--profiler-config`.
   optional uint64 max_iterations = 3;
   // Profiler-specific options as a JSON object; empty for none.
   bytes profiler_kwargs_json = 4;
