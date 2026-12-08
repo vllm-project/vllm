@@ -901,6 +901,8 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         if st_config is None:
             return config
 
+        # A per-call template override replaces the template text and inherits
+        # these merged default kwargs.
         return replace(
             config,
             chat_template=st_config.chat_template,

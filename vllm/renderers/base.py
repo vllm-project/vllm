@@ -417,7 +417,7 @@ class BaseRenderer(ABC, Generic[_T]):
         from vllm.exceptions import ChatTemplateResolutionError
 
         if chat_params is None:
-            chat_params = self.chat_template_config.to_chat_params()
+            chat_params = self.resolve_chat_params(ChatParams())
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):
