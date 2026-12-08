@@ -87,11 +87,11 @@ from .vision import is_vit_use_data_parallel
 def _minicpmv4_6_field_config(hf_inputs: Mapping[str, torch.Tensor]):
     fields = dict(
         pixel_values=MultiModalFieldConfig.batched("image"),
-        tgt_sizes=MultiModalFieldConfig.batched("image"),
+        tgt_sizes=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
         image_embeds=MultiModalFieldConfig.batched("image"),
         video_pixel_values=MultiModalFieldConfig.batched("video"),
         video_image_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
-        video_tgt_sizes=MultiModalFieldConfig.batched("video"),
+        video_tgt_sizes=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
         video_embeds=MultiModalFieldConfig.batched("video"),
     )
     if "use_vit_merger" in hf_inputs:
@@ -1654,10 +1654,15 @@ class MiniCPMV4_6ForConditionalGeneration(
     ) -> list[torch.Tensor]:
         B = len(pixel_values)
         P = pixel_values[0].shape[-2]
-        L = max(item.shape[-1] for item in pixel_values)
         device = pixel_values[0].device
         target_dtype = self.vpm.embeddings.patch_embedding.weight.dtype
 
+        slice_patches = [int(h) * int(w) for h, w in tgt_sizes.tolist()]
+        max_patches = max(slice_patches)
+        L = max_patches * P
+
+        # Trim any inherited padding from larger slices in the original item so
+        # `all_pixel_values` width always matches `patch_attn_mask` / `max_patches`.
         all_pixel_values = torch.zeros(
             B,
             3,
@@ -1666,19 +1671,14 @@ class MiniCPMV4_6ForConditionalGeneration(
             dtype=target_dtype,
             device=device,
         )
-        for i, pv in enumerate(pixel_values):
-            all_pixel_values[i, ..., : pv.shape[-1]] = pv.to(target_dtype)
+        for i, (pv, n_patches) in enumerate(zip(pixel_values, slice_patches)):
+            valid_w = min(pv.shape[-1], n_patches * P)
+            all_pixel_values[i, ..., :valid_w] = pv[..., :valid_w].to(target_dtype)
 
-        num_patches = tgt_sizes.prod(-1)
-        max_patches = int(num_patches.max().item())
-        patch_attn_mask = torch.zeros(
-            B,
-            max_patches,
-            dtype=torch.bool,
-            device=device,
-        )
-        for i in range(B):
-            patch_attn_mask[i, : num_patches[i]] = True
+        patch_lens = torch.tensor(slice_patches, dtype=torch.long)
+        if device.type != "cpu":
+            patch_lens = async_tensor_h2d(patch_lens, device)
+        patch_attn_mask = torch.arange(max_patches, device=device) < patch_lens[:, None]
 
         hidden_states = self.vpm.embeddings(
             all_pixel_values,
@@ -1690,7 +1690,7 @@ class MiniCPMV4_6ForConditionalGeneration(
         attention_mask = None
         if self.vpm.prefer_varlen_attention:
             varlen = self.vpm.get_varlen_metadata(patch_attn_mask)
-        elif torch.any(~patch_attn_mask):
+        elif any(n < max_patches for n in slice_patches):
             mask_dtype = hidden_states.dtype
             min_val = torch.finfo(mask_dtype).min
             attention_mask = (~patch_attn_mask).to(dtype=mask_dtype) * min_val
