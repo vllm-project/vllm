@@ -525,6 +525,8 @@ class CompilationConfig:
         - [`compile_mm_encoder`][vllm.config.CompilationConfig.compile_mm_encoder]
     - CudaGraph capture:
         - [`cudagraph_mode`][vllm.config.CompilationConfig.cudagraph_mode]
+        - [`cudagraph_exec_reuse`]
+        [vllm.config.CompilationConfig.cudagraph_exec_reuse]
         - [`cudagraph_capture_sizes`]
         [vllm.config.CompilationConfig.cudagraph_capture_sizes]
         - [`max_cudagraph_capture_size`]
@@ -783,6 +785,12 @@ class CompilationConfig:
     Warning: This flag is new and subject to change in addition
     more modes may be added.
     """
+    cudagraph_exec_reuse: bool = False
+    """Reuse executables among update-compatible FULL CUDA graphs.
+
+    Experimental, CUDA-only and disabled by default. Descriptor-specific raw
+    graph templates remain retained for executable updates.
+    """
     use_breakable_cudagraph: bool | None = None
     """Whether to use breakable CUDA graphs (runtime stream-capture breaks
     instead of torch.compile FX graph splitting).
@@ -1016,6 +1024,7 @@ class CompilationConfig:
             "disabled_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
+            "cudagraph_exec_reuse",
         }
 
         if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:

@@ -49,6 +49,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_exec_pool import FullCUDAGraphExecPool
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -193,6 +194,13 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self._exec_pool = None
+        if self.compilation_config.cudagraph_exec_reuse:
+            if not current_platform.is_cuda():
+                raise ValueError("CUDA graph executable reuse requires CUDA")
+            if not cudagraph_mode.has_full_cudagraphs():
+                raise ValueError("CUDA graph executable reuse requires FULL mode")
+            self._exec_pool = FullCUDAGraphExecPool()
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -432,6 +440,8 @@ class CudaGraphManager:
         every captured graph holding a stale data pointer. `_capture_descs` is
         kept, so `needs_capture()` still reports the work to redo.
         """
+        if self._exec_pool is not None:
+            self._exec_pool.clear()
         self.graphs.clear()
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
@@ -517,7 +527,11 @@ class CudaGraphManager:
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
-                        graph = torch.cuda.CUDAGraph()
+                        graph = (
+                            torch.cuda.CUDAGraph(keep_graph=True)
+                            if self._exec_pool is not None
+                            else torch.cuda.CUDAGraph()
+                        )
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
@@ -536,6 +550,8 @@ class CudaGraphManager:
                             # forks copy_stream, but wait_prefetch only happens in
                             # the next forward pass.
                             get_offloader().join_after_forward()
+                        if self._exec_pool is not None:
+                            self._exec_pool.register(desc, graph)
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
@@ -610,7 +626,10 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
-        self.graphs[desc].replay()
+        if self._exec_pool is None:
+            self.graphs[desc].replay()
+        else:
+            self._exec_pool.replay(desc)
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
