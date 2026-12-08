@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from collections.abc import Sequence
+
 import torch
 
 from vllm import _custom_ops as ops
@@ -26,6 +28,7 @@ from .BlockScaledMMLinearKernel import (
     Fp8BlockScaledMMLinearKernel,
 )
 from .cutlass import CutlassInt8ScaledMMLinearKernel
+from .rocm import ROCmFP8ScaledMMLinearKernel
 from .ScaledMMLinearKernel import (
     FP8ScaledMMLinearKernel,
     FP8ScaledMMLinearLayerConfig,
@@ -54,9 +57,11 @@ class AiterInt8ScaledMMLinearKernel(CutlassInt8ScaledMMLinearKernel):
         if not rocm_aiter_ops.is_linear_enabled():
             return (
                 False,
-                "requires setting `VLLM_ROCM_USE_AITER=1` "
-                "and `VLLM_ROCM_USE_AITER_LINEAR=1`. "
-                "`VLLM_ROCM_USE_AITER_LINEAR` default is True.",
+                (
+                    "requires setting `VLLM_ROCM_USE_AITER=1` "
+                    "and `VLLM_ROCM_USE_AITER_LINEAR=1`. "
+                    "`VLLM_ROCM_USE_AITER_LINEAR` default is True."
+                ),
             )
         return True, None
 
@@ -136,9 +141,11 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         if not rocm_aiter_ops.is_linear_fp8_enabled():
             return (
                 False,
-                "requires setting `VLLM_ROCM_USE_AITER=1` "
-                "and `VLLM_ROCM_USE_AITER_LINEAR=1`. "
-                "`VLLM_ROCM_USE_AITER_LINEAR` default is True.",
+                (
+                    "requires setting `VLLM_ROCM_USE_AITER=1` "
+                    "and `VLLM_ROCM_USE_AITER_LINEAR=1`. "
+                    "`VLLM_ROCM_USE_AITER_LINEAR` default is True."
+                ),
             )
         try:
             import aiter  # noqa: F401
@@ -175,8 +182,10 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         if not (N % 16 == 0 and K % 16 == 0):
             return (
                 False,
-                f"requires N and K dimensions divisible by 16, received "
-                f"N={N} and K={K}.",
+                (
+                    f"requires N and K dimensions divisible by 16, received "
+                    f"N={N} and K={K}."
+                ),
             )
 
         # Aiter's shuffled per-token Gemm performs better than torch only when its
@@ -184,15 +193,17 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         if not rocm_aiter_ops.is_shuffled_per_token_w8a8_gemm_tuned(N, K, fp8_dtype):
             return (
                 False,
-                f"requires a tuned configuration for N: {N} and K: {K} "
-                f"and fp8 dtype {fp8_dtype}.",
+                (
+                    f"requires a tuned configuration for N: {N} and K: {K} "
+                    f"and fp8 dtype {fp8_dtype}."
+                ),
             )
 
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        w_name, *_ = self.layer_param_names
-        w, *_ = self._get_layer_params(layer)
+        w_name, w_s_name, *_ = self.layer_param_names
+        w, w_s, *_ = self._get_layer_params(layer)
 
         replace_parameter(
             layer,
@@ -202,6 +213,14 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
                 requires_grad=False,
             ),
         )
+        if w_s.ndim == 1:
+            replace_parameter(
+                layer,
+                w_s_name,
+                torch.nn.Parameter(
+                    w_s.reshape(-1, 1).contiguous(), requires_grad=False
+                ),
+            )
 
     def apply_scaled_mm(
         self,
@@ -214,9 +233,10 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
+        output_shape[-1] = B.shape[0]
         return rocm_aiter_ops.preshuffled_per_token_w8a8_gemm(
             A, B, As, Bs, bias, out_dtype
-        )
+        ).view(*output_shape)
 
 
 class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
@@ -230,9 +250,11 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         if not rocm_aiter_ops.is_linear_hipbmm_enabled():
             return (
                 False,
-                "requires setting `VLLM_ROCM_USE_AITER=1`, "
-                "`VLLM_ROCM_USE_AITER_LINEAR=1`, "
-                "and `VLLM_ROCM_USE_AITER_LINEAR_HIPBMM=1`.",
+                (
+                    "requires setting `VLLM_ROCM_USE_AITER=1`, "
+                    "`VLLM_ROCM_USE_AITER_LINEAR=1`, "
+                    "and `VLLM_ROCM_USE_AITER_LINEAR_HIPBMM=1`."
+                ),
             )
         try:
             import aiter  # noqa: F401
@@ -271,8 +293,10 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         if not (N >= 16 and N % 16 == 0 and K % 16 == 0):
             return (
                 False,
-                "requires N >= 16 and both N and K divisible by 16, "
-                f"received N={N} and K={K}.",
+                (
+                    "requires N >= 16 and both N and K divisible by 16, "
+                    f"received N={N} and K={K}."
+                ),
             )
 
         return True, None
@@ -293,12 +317,11 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
             torch.nn.Parameter(shuffled_w.t(), requires_grad=False),
         )
 
-        if w_s.ndim > 1:
-            replace_parameter(
-                layer,
-                w_s_name,
-                torch.nn.Parameter(w_s.t().contiguous(), requires_grad=False),
-            )
+        replace_parameter(
+            layer,
+            w_s_name,
+            torch.nn.Parameter(w_s.reshape(1, -1).contiguous(), requires_grad=False),
+        )
 
     def apply_scaled_mm(
         self,
@@ -318,6 +341,29 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
 
 class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+    """Per-token FP8 activations x per-channel FP8 weights on AITER: the CK
+    `gemm_a8w8` for (N, K) with tuned CSV rows, else the Triton
+    `gemm_a8w8_per_token_scale` for (N, K) with tuned configs up to TRITON_MAX_M
+    (`torch._scaled_mm` above). Both take the weight as `[N, K]`."""
+
+    # Largest batch sent to the Triton GEMM; larger batches run on row-wise
+    # torch._scaled_mm.
+    TRITON_MAX_M = 256
+
+    def __init__(
+        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        super().__init__(c, layer_param_names)
+        assert c.weight_shape is not None
+        n, k = c.weight_shape
+        self.use_triton = not self._ck_tuned(n, k)
+        logger.info_once(
+            "AITER per-token FP8 GEMM for N=%d K=%d: %s",
+            n,
+            k,
+            "Triton gemm_a8w8_per_token_scale" if self.use_triton else "CK gemm_a8w8",
+        )
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -328,6 +374,23 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
     def input_quant_key(self) -> QuantKey | None:
         return kFp8DynamicTokenSym
+
+    @staticmethod
+    def _ck_tuned(n: int, k: int) -> bool:
+        return rocm_aiter_ops.is_per_token_w8a8_gemm_tuned(
+            n, k, current_platform.fp8_dtype()
+        )
+
+    @classmethod
+    def _triton_tuned(cls, c: FP8ScaledMMLinearLayerConfig, n: int, k: int) -> bool:
+        return (
+            not current_platform.is_fp8_fnuz()
+            and c.out_dtype is torch.bfloat16
+            and not c.activation_quant_key.scale.static
+            and rocm_aiter_ops.is_triton_gemm_a8w8_per_token_tuned(
+                n, k, cls.TRITON_MAX_M
+            )
+        )
 
     @classmethod
     def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
@@ -346,25 +409,36 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
                 "requires per token activation scales and per channel weight scales.",
             )
 
-        # Aiter's per-token Gemm performs better than torch oonly when its
-        # tuned.
-        if not rocm_aiter_ops.is_per_token_w8a8_gemm_tuned(N, K, fp8_dtype):
+        # Aiter's per-token Gemms perform better than torch only when tuned: CK
+        # for (N, K), or Triton (OCP FP8, dynamic activation scales, bfloat16
+        # output) for (N, K) at every M up to TRITON_MAX_M.
+        if not (cls._ck_tuned(N, K) or cls._triton_tuned(c, N, K)):
             return (
                 False,
-                f"requires a tuned configuration for N: {N} and K: {K} "
-                f"and fp8 dtype {fp8_dtype}.",
+                (
+                    f"requires a tuned configuration for N: {N} and K: {K} "
+                    f"and fp8 dtype {fp8_dtype}."
+                ),
             )
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        w_name, *_ = self.layer_param_names
-        w, *_ = self._get_layer_params(layer)
+        w_name, w_s_name, *_ = self.layer_param_names
+        w, w_s, *_ = self._get_layer_params(layer)
 
         replace_parameter(
             layer,
             w_name,
             torch.nn.Parameter(w.t(), requires_grad=False),
         )
+        if w_s.ndim == 1:
+            replace_parameter(
+                layer,
+                w_s_name,
+                torch.nn.Parameter(
+                    w_s.reshape(-1, 1).contiguous(), requires_grad=False
+                ),
+            )
 
     def apply_scaled_mm(
         self,
@@ -377,7 +451,111 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
-        return rocm_aiter_ops.w8a8_gemm(A, B, As, Bs, bias, out_dtype)
+        output_shape[-1] = B.shape[0]
+        if self.use_triton:
+            return rocm_aiter_ops.triton_per_token_fp8_gemm(
+                A, B, out_dtype, As, Bs, bias, self.TRITON_MAX_M
+            ).view(*output_shape)
+        return rocm_aiter_ops.w8a8_gemm(A, B, As, Bs, bias, out_dtype).view(
+            *output_shape
+        )
+
+
+class AiterTritonPerTensorFp8ScaledMMLinearKernel(ROCmFP8ScaledMMLinearKernel):
+    # Largest batch sent to Triton; larger batches run on hipBLASLt.
+    MAX_M = 256
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not current_platform.is_rocm():
+            return False, "requires ROCm."
+        if current_platform.is_fp8_fnuz():
+            return False, "requires OCP FP8, FNUZ is not supported."
+        if not rocm_aiter_ops.is_linear_fp8_enabled():
+            return (
+                False,
+                (
+                    "requires setting `VLLM_ROCM_USE_AITER=1` "
+                    "and `VLLM_ROCM_USE_AITER_LINEAR=1`. "
+                    "`VLLM_ROCM_USE_AITER_LINEAR` default is True."
+                ),
+            )
+        try:
+            import aiter  # noqa: F401
+        except Exception:
+            return False, "requires aiter library to be installed."
+        # Batches outside the Triton range run on ROCmFP8ScaledMMLinearKernel.
+        return ROCmFP8ScaledMMLinearKernel.is_supported(compute_capability)
+
+    @classmethod
+    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+        if c.weight_shape is None:
+            return False, "weight_shape is required for Aiter kernels"
+        N, K = c.weight_shape
+
+        if c.out_dtype is not torch.bfloat16:
+            return False, "requires bfloat16 output dtype."
+
+        can_implement, reason = ROCmFP8ScaledMMLinearKernel.can_implement(c)
+        if not can_implement:
+            return can_implement, reason
+
+        if not c.activation_quant_key.scale.static:
+            return False, "requires static activation scales."
+
+        # Aiter's Triton Gemm performs better than torch only when it's tuned.
+        if not rocm_aiter_ops.is_triton_gemm_a8w8_tuned(N, K, cls.MAX_M):
+            return (
+                False,
+                (
+                    f"requires a tuned configuration for N: {N} and K: {K} "
+                    f"up to M: {cls.MAX_M}."
+                ),
+            )
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        w, w_s, x_s, _ = self._get_layer_params(layer)
+        assert x_s is not None
+
+        # gemm_a8w8 reads one scale per row of x and per column of w, so the
+        # static per-tensor scales are expanded once here.
+        layer.register_buffer(
+            "aiter_x_scale_vec",
+            x_s.reshape(1).float().expand(self.MAX_M).contiguous(),
+            persistent=False,
+        )
+        layer.register_buffer(
+            "aiter_w_scale_vec",
+            w_s.reshape(1).float().expand(w.shape[1]).contiguous(),
+            persistent=False,
+        )
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        w, w_s, x_s, x_s_ub = self._get_layer_params(layer)
+
+        x_2d = x.view(-1, x.shape[-1])
+        x_2d_q, x_s = self.quant_fp8(x_2d, x_s, x_s_ub)
+        output = rocm_aiter_ops.triton_per_tensor_fp8_gemm(
+            x_2d_q,
+            w,
+            self.config.out_dtype,
+            x_s,
+            w_s,
+            bias,
+            layer.aiter_x_scale_vec,
+            layer.aiter_w_scale_vec,
+            self.MAX_M,
+        )
+        return output.view(*x.shape[:-1], w.shape[1])
 
 
 class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
@@ -460,8 +638,10 @@ class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         if act_quant_desc.group_shape != GroupShape(1, 128):
             return (
                 False,
-                "Supports only dynamic per token group activation "
-                "quantization with group_shape=(1,128).",
+                (
+                    "Supports only dynamic per token group activation "
+                    "quantization with group_shape=(1,128)."
+                ),
             )
 
         # RDNA only has the aiter Triton blockscale backend, which needs a

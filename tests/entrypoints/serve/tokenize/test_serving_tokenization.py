@@ -32,16 +32,17 @@ BASE_MODEL_PATHS = [
 ]
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "any"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockModelConfig:
     task = "generate"
     runner_type = "generate"
     model = MODEL_NAME
+    served_model_name = MODEL_NAME
     tokenizer = MODEL_NAME
     trust_remote_code = False
     tokenizer_mode = "auto"
@@ -76,14 +77,10 @@ def _build_serving_tokenization(engine: AsyncLLM) -> ServingTokenization:
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     return ServingTokenization(
         models,
         online_renderer=online_renderer,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
 
@@ -136,10 +133,7 @@ def test_tokenize_chat_forwards_response_format_to_renderer():
         }
     )
 
-    params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    params = request.build_chat_params()
 
     assert params.response_format is not None
     assert (
@@ -178,8 +172,8 @@ async def test_tokenize_completion_skips_mm_cache_for_renderer_only_path():
 class TestDetokenizeClientErrorResponses:
     """Client-caused errors from /detokenize are 4xx, not 500.
 
-    /detokenize used to wrap ``create_detokenize`` in a blanket
-    ``except Exception`` that reported every failure as 500, while its
+    /detokenize used to wrap `create_detokenize` in a blanket
+    `except Exception` that reported every failure as 500, while its
     sibling /tokenize let exceptions propagate to the global exception
     handlers, which map client-caused errors to 4xx and keep genuine
     server errors at 500. These tests pin the shared contract for both

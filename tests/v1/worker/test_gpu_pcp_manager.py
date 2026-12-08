@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
@@ -18,6 +19,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 
 def _copy_to_cpu(value, device=None, dtype=None, out=None):
@@ -80,6 +82,13 @@ def test_validate_config_rejects_full_graph_for_prefills():
         )
 
 
+def test_validate_config_defers_sparse_mla_cudagraph_check_to_layers():
+    config = _make_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    config.model_config.hf_text_config.index_topk = 2048
+    config.model_config.hf_text_config.model_type = "custom_sparse_mla"
+    PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
 @pytest.mark.parametrize("draft_uses_mla", [False, True])
 @pytest.mark.parametrize("dcp_size", [1, 2, 4])
 def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
@@ -87,9 +96,9 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
     config.parallel_config.prefill_context_parallel_size = 4
     config.parallel_config.decode_context_parallel_size = dcp_size
     config.model_config.hf_text_config.index_topk = 1
-    config.speculative_config = SimpleNamespace(
-        use_dspark=lambda: True,
-        draft_model_config=SimpleNamespace(use_mla=draft_uses_mla),
+    config.speculative_config = fake_speculative_config(
+        DSparkSpeculatorConfig,
+        draft_decode_context_parallel_size=dcp_size if draft_uses_mla else 1,
     )
     if draft_uses_mla and dcp_size == 2:
         with pytest.raises(NotImplementedError, match="requires DCP=1 or DCP=PCP"):
@@ -327,7 +336,7 @@ def test_dummy_context_updates_pcp_local_block_tables():
         input_batch,
         block_tables,
         context_len=3,
-        num_kv_blocks=16,
+        num_kv_blocks_per_group=[16] * len(local_block_tables),
         max_model_len=16,
         input_block_tables=local_block_tables,
     )
