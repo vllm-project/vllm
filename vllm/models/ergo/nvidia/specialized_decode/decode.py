@@ -55,6 +55,7 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.gemm.unpooler impo
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import aux_stream
+from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
 from ..moe import ErgoMLP, ErgoMoE
 from . import MAX_TOKENS, DecodeConfig
@@ -88,22 +89,6 @@ def layer_metadata(layer: nn.Module, context):
     if not isinstance(md, dict):
         return None
     return md.get(layer.attention.attn.layer_name)
-
-
-def _decode_tables(md) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if md is None:
-        return None
-    decode = getattr(md, "decode", None)
-    if decode is not None:
-        bt = getattr(decode, "block_tables", None)
-        sl = getattr(decode, "seq_lens", None)
-        if bt is not None and sl is not None:
-            return bt, sl
-    bt = getattr(md, "block_table", None)
-    sl = getattr(md, "seq_lens", None)
-    if bt is not None and sl is not None:
-        return bt, sl
-    return None
 
 
 def one_request(md, q: int, b: int) -> bool:
@@ -222,7 +207,8 @@ class SpecializedDecode:
         self.query = buffer("query", layers[0].attention.q_size, torch.bfloat16)
         self.attn_out = buffer("attn_out", layers[0].attention.q_size, torch.bfloat16)
         self.global_ncl = ga.default_ncl(current_platform.num_compute_units())
-        self.max_model_len: int | None = None
+        # Per attention layer: why it runs the stock attention (None: ours).
+        self.attn_fallback: dict[str, str | None] = {}
         self.global_ws = torch.zeros(
             ga.workspace_bytes(self.global_ncl), dtype=torch.uint8, device=self.device
         )
@@ -282,26 +268,24 @@ class SpecializedDecode:
             self.q,
         )
 
-    def prepare_kv(self, max_model_len: int | None = None) -> None:
-        self.max_model_len = max_model_len
-        global_len_ok = (
-            max_model_len is None
-            or max_model_len <= ga.max_supported_seq_len(self.global_ncl)
-        )
+    def prepare_kv(self, max_model_len: int) -> None:
+        """Compiles the attention kernels the KV caches allow and records why
+        any other layer keeps the stock attention."""
+        max_global = ga.max_supported_seq_len(self.global_ncl)
         for layer in self.layers:
             attn = layer.attention.attn
-            kv_cache = attn.kv_cache
-            if isinstance(kv_cache, list):
-                kv_cache = kv_cache[0] if kv_cache else None
-            if not isinstance(kv_cache, torch.Tensor) or kv_cache.numel() == 0:
-                continue
-            window = attn.sliding_window
+            kv_cache, window = attn.kv_cache, attn.sliding_window
             if window is not None:
-                if swa.unsupported(kv_cache, window, self.q) is None:
+                reason = swa.unsupported(kv_cache, window, self.q)
+                if reason is None:
                     swa.prepare(window, kv_cache.shape[2], self.q)
+            elif max_model_len > max_global:
+                reason = f"max_model_len {max_model_len} > {max_global}"
             else:
-                if global_len_ok and ga.unsupported(kv_cache, self.q) is None:
+                reason = ga.unsupported(kv_cache, self.q)
+                if reason is None:
                     ga.prepare(self.global_ncl, kv_cache.shape[2])
+            self.attn_fallback[attn.layer_name] = reason
 
     def plan(self, positions: torch.Tensor) -> bool:
         """Whether this step runs the specialized decode: inside a CUDA graph
@@ -344,14 +328,10 @@ class SpecializedDecode:
     def captured(self, b: int, fallback: str | None) -> bool:
         outcome = f"stock forward ({fallback})" if fallback else "specialized decode"
         message = f"Ergo decode graph for {b} tokens: {outcome}"
-        if message not in self.logged:
-            self.logged.add(message)
-            logger.info(message)
+        self.log_once(message)
         return fallback is None
 
-    def _log_attn_path(self, kind: str, b: int, fallback: str | None) -> None:
-        outcome = f"stock ({fallback})" if fallback else "specialized"
-        message = f"Ergo decode graph {kind} attention for {b} tokens: {outcome}"
+    def log_once(self, message: str) -> None:
         if message not in self.logged:
             self.logged.add(message)
             logger.info(message)
@@ -373,59 +353,45 @@ class SpecializedDecode:
             attention.eps,
             inverse_scales(attn) if qf.kv_kind(kv_cache) == "fp8" else (1.0, 1.0),
         )
-        # The front inserted K/V: run specialized SWA/Global decode attention
-        # when eligible, falling back to stock attention otherwise.
-        tables = _decode_tables(md)
+        # The front inserted K/V: the attention reads the cache only.
         window = attn.sliding_window
-        kind = "SWA" if window is not None else "global"
-        attn_out = None
-        fallback: str | None = None
-        if (
-            tables is None
-            or tables[0].dtype != torch.int32
-            or tables[1].dtype != torch.int32
-            or not tables[0].is_contiguous()
-            or not tables[1].is_contiguous()
-        ):
-            fallback = "unsupported decode metadata"
-        else:
-            bt, seq_lens = tables
-            if window is not None:
-                fallback = swa.unsupported(kv_cache, window, b)
-                if fallback is None:
-                    b_pad = swa.padded_tokens(b)
-                    attn_out = swa.ergo_swa(
-                        self.query[:b_pad],
-                        kv_cache,
-                        bt,
-                        seq_lens,
-                        self.attn_out[:b_pad],
-                        float(attn.impl.scale),
-                        window,
-                        b,
-                    )
-            else:
-                max_len = ga.max_supported_seq_len(self.global_ncl)
-                if self.max_model_len is not None and self.max_model_len > max_len:
-                    fallback = f"max_model_len {self.max_model_len} > {max_len}"
-                else:
-                    fallback = ga.unsupported(kv_cache, b)
-                if fallback is None:
-                    attn_out = ga.ergo_global_attn(
-                        q,
-                        kv_cache,
-                        bt[0],
-                        seq_lens,
-                        self.attn_out[:b],
-                        self.global_ws,
-                        float(attn.impl.scale),
-                        attn._k_scale_float,
-                        attn._v_scale_float,
-                        ncl=self.global_ncl,
-                    )
-        self._log_attn_path(kind, b, fallback)
-        if attn_out is None:
+        fallback = self.attn_fallback.get(attn.layer_name, "KV cache not prepared")
+        decode = getattr(md, "decode", None)
+        if fallback is None and not isinstance(decode, FlashInferTrtllmAPIDecode):
+            fallback = "no trtllm decode metadata"
+        kind = "global" if window is None else "SWA"
+        outcome = f"stock ({fallback})" if fallback else "specialized"
+        self.log_once(f"Ergo decode graph {kind} attention for {b} tokens: {outcome}")
+        if fallback is not None:
             attn_out = attn(q, None, None)
+        else:
+            assert isinstance(decode, FlashInferTrtllmAPIDecode)
+            bt, seq_lens = decode.block_tables, decode.seq_lens
+            if window is not None:
+                b_pad = swa.padded_tokens(b)
+                attn_out = swa.ergo_swa(
+                    self.query[:b_pad],
+                    kv_cache,
+                    bt,
+                    seq_lens,
+                    self.attn_out[:b_pad],
+                    float(attn.impl.scale),
+                    window,
+                    b,
+                )
+            else:
+                attn_out = ga.ergo_global_attn(
+                    q,
+                    kv_cache,
+                    bt,
+                    seq_lens,
+                    self.attn_out[:b],
+                    self.global_ws,
+                    float(attn.impl.scale),
+                    attn._k_scale_float,
+                    attn._v_scale_float,
+                    ncl=self.global_ncl,
+                )
         layer.wo.run(attn_out, self.partial[:b])
 
     def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> tuple:
