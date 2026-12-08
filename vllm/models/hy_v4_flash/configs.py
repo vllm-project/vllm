@@ -6,7 +6,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from huggingface_hub.dataclasses import strict
-from transformers.configuration_utils import ALLOWED_LAYER_TYPES, PreTrainedConfig
+from transformers.configuration_utils import PreTrainedConfig
 
 from vllm.transformers_utils.configs.hy_v4 import (
     HYV4Config,
@@ -17,11 +17,7 @@ from vllm.transformers_utils.configs.hy_v4 import (
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig
 
-SPARSE_ATTENTION = (
-    "indexed_attention"
-    if "indexed_attention" in ALLOWED_LAYER_TYPES
-    else "deepseek_sparse_attention"
-)
+SPARSE_ATTENTION = "indexed_attention"
 SLIDING_ATTENTION = "sliding_attention"
 _SPARSE_ALIASES = {
     "sparse",
