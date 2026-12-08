@@ -3592,6 +3592,55 @@ def free_shared_buffer(ptr: int) -> None:
     torch.ops._C_custom_ar.free_shared_buffer(ptr)
 
 
+# UMA zero-copy RDMA collectives (2-node integrated-GPU CUDA)
+def uma_rdma_ibverbs_available() -> bool:
+    return torch.ops._C_custom_ar.uma_rdma_ibverbs_available()
+
+
+def init_uma_rdma(
+    rank: int,
+    hca_csv: str,
+    gid_index: int,
+    max_bytes: int,
+    multi_channel_threshold: int,
+    cpu_core: int,
+    qps_per_rail: int,
+) -> int:
+    return torch.ops._C_custom_ar.init_uma_rdma(
+        rank,
+        hca_csv,
+        gid_index,
+        max_bytes,
+        multi_channel_threshold,
+        cpu_core,
+        qps_per_rail,
+    )
+
+
+def uma_rdma_local_handshake(fa: int) -> torch.Tensor:
+    return torch.ops._C_custom_ar.uma_rdma_local_handshake(fa)
+
+
+def uma_rdma_connect(fa: int, peer_handshake: torch.Tensor) -> None:
+    torch.ops._C_custom_ar.uma_rdma_connect(fa, peer_handshake)
+
+
+def uma_rdma_dispose(fa: int) -> None:
+    torch.ops._C_custom_ar.uma_rdma_dispose(fa)
+
+
+def uma_rdma_all_reduce(fa: int, inp: torch.Tensor, out: torch.Tensor) -> None:
+    torch.ops._C_custom_ar.uma_rdma_all_reduce(fa, inp, out)
+
+
+def uma_rdma_all_gather(fa: int, inp: torch.Tensor, out: torch.Tensor) -> None:
+    torch.ops._C_custom_ar.uma_rdma_all_gather(fa, inp, out)
+
+
+def uma_rdma_reduce_scatter(fa: int, inp: torch.Tensor, out: torch.Tensor) -> None:
+    torch.ops._C_custom_ar.uma_rdma_reduce_scatter(fa, inp, out)
+
+
 # quick all reduce
 def init_custom_qr(rank: int, world_size: int, qr_max_size: int | None = None) -> int:
     return torch.ops._C_custom_ar.init_custom_qr(rank, world_size, qr_max_size)

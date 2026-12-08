@@ -305,6 +305,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_USE_UMA_RDMA: bool = True
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2169,6 +2170,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # Whether to use zero-copy multi-rail RDMA collectives on 2-node
+    # integrated-GPU (UMA) CUDA clusters (e.g. GB10 / DGX Spark) where
+    # GPUDirect RDMA is unavailable. Auto-activates only on cross-node
+    # world_size=2 integrated GPUs with active libibverbs HCAs.
+    "VLLM_ALLREDUCE_USE_UMA_RDMA": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_UMA_RDMA", "1"))
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

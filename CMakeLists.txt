@@ -516,6 +516,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/fused_qknorm_rope_cache_kernel.cu")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/uma_rdma_all_reduce.cu")
+    endif()
     # CUDA-only: the tanh.approx inline PTX does not hipify.
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/mamba/gdn_prefill_conv.cu")
@@ -937,6 +941,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # which is currently set to 2.11.
   target_compile_definitions(_C_stable_libtorch PRIVATE
     TORCH_TARGET_VERSION=0x020B000000000000ULL ${VLLM_STABLE_EXT_DEFINES})
+  if(VLLM_GPU_LANG STREQUAL "CUDA" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(_C_stable_libtorch PRIVATE ${CMAKE_DL_LIBS})
+  endif()
 
   # Needed to use cuda/hip APIs from C-shim
   if(VLLM_GPU_LANG STREQUAL "CUDA")
