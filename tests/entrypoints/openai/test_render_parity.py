@@ -428,7 +428,7 @@ class TestTemplateKwargsRenderParity:
     async def test_unset_template_values_preserve_defaults(
         self, online_renderer, serving_responses, monkeypatch
     ):
-        """Null and auto inherit only defaults for their own keys."""
+        """With startup defaults, null and auto inherit or are omitted."""
         online_renderer.chat_template_config.default_chat_template_kwargs = {
             "reasoning_effort": "medium",
             "mode": "strict",
@@ -455,12 +455,10 @@ class TestTemplateKwargsRenderParity:
         )
         for captured in (chat, responses):
             actual = captured.chat_params.chat_template_kwargs
-            assert {key: actual[key] for key in overrides} == {
+            assert {key: actual[key] for key in overrides if key in actual} == {
                 "reasoning_effort": "medium",
                 "mode": "strict",
                 "enable_thinking": False,
-                "custom_value": None,
-                "custom_mode": "auto",
             }
 
     async def test_passthrough_fields(

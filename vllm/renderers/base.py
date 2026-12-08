@@ -425,7 +425,13 @@ class BaseRenderer(ABC, Generic[_T]):
                 logger.debug("Warming up chat template processing...")
                 start_time = time.perf_counter()
 
-                self.render_chat([[{"role": "user", "content": "warmup"}]], chat_params)
+                messages: list["ChatCompletionMessageParam"] = [
+                    {"role": "user", "content": "warmup"}
+                ]
+                # Assistant prefills require a final assistant message.
+                if chat_params.chat_template_kwargs.get("continue_final_message"):
+                    messages.append({"role": "assistant", "content": "warmup"})
+                self.render_chat([messages], chat_params)
 
                 elapsed = time.perf_counter() - start_time
                 logger.debug("Chat template warmup completed in %.3fs", elapsed)
@@ -606,6 +612,7 @@ class BaseRenderer(ABC, Generic[_T]):
         effort = chat_params.reasoning_effort
         if config is not None:
             effort = config.resolve_reasoning_effort(effort)
+        # Infer thinking from the mapped effort if the request omits enable_thinking.
         if effort is not None:
             kwargs = merge_kwargs(
                 chat_params.chat_template_kwargs, {"reasoning_effort": effort}
@@ -614,6 +621,7 @@ class BaseRenderer(ABC, Generic[_T]):
             chat_params = replace(
                 chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
             )
+        # Task configs supply their own defaults, including for non-generation tasks.
         defaults = (
             {"add_generation_prompt": True, "continue_final_message": False}
             if template_config is None
@@ -632,6 +640,8 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         if template_kwargs:
             defaults = merge_kwargs(defaults, template_kwargs)
+        # Request kwargs take precedence over caller-supplied and configured defaults.
+        # None and "auto" inherit defaults and can be preserved when no default exists.
         return chat_params.with_defaults(
             defaults,
             default_mm_processor_kwargs=mm_processor_kwargs,
