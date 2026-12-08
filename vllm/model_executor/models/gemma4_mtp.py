@@ -508,20 +508,32 @@ class Gemma4MTP(nn.Module):
             )
         else:
             logits = self.logits_processor(self.lm_head, hidden_states)
-        if logits is not None and self._suppress_idx is not None:
-            logits.index_fill_(1, self._suppress_idx, -float("inf"))
+        suppress_idx = getattr(self, "_suppress_idx", None)
+        if logits is not None and suppress_idx is not None:
+            logits.index_fill_(1, suppress_idx, -float("inf"))
         return logits
 
     def get_top_tokens(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        """Sparse argmax via centroids masking. Returns token IDs directly."""
-        assert self.masked_embedding is not None
-        return self.masked_embedding.get_top_tokens(
-            hidden_states,
-            self._get_full_lm_head_weight(),
-        )
+        """Return greedy top token IDs directly without materializing full-vocab
+        softcapped logits.
+        """
+        if self.masked_embedding is not None:
+            return self.masked_embedding.get_top_tokens(
+                hidden_states,
+                self._get_full_lm_head_weight(),
+            )
+        if self.lm_head.tp_size == 1 and self.logits_processor.scale > 0.0:
+            logits = self.logits_processor._apply_head(
+                self.lm_head, hidden_states, None
+            )
+            suppress_idx = getattr(self, "_suppress_idx", None)
+            if suppress_idx is not None:
+                logits.index_fill_(1, suppress_idx, -float("inf"))
+            return logits[:, : self.logits_processor.org_vocab_size].argmax(dim=-1)
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
