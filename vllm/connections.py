@@ -47,6 +47,19 @@ class HTTPResponseSizeExceededError(VLLMValidationError):
         )
 
 
+class HTTPRedirectNotAllowedError(ValueError):
+    """Raised when a media fetch ends on a 3xx instead of the media body."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"HTTP {status} redirect; media URL redirects are not allowed")
+
+
+def _check_not_redirect(status: int) -> None:
+    if 300 <= status < 400:
+        raise HTTPRedirectNotAllowedError(status)
+
+
 class MediaDownloadSizeExceededError(ValueError):
     """Raised when a remote media download exceeds the configured byte limit."""
 
@@ -628,6 +641,7 @@ class HTTPConnection:
             response_hook=handle_redirect,
         ) as r:
             r.raise_for_status()
+            _check_not_redirect(r.status_code)
 
             if redirect_body is not None:
                 return redirect_body
@@ -650,6 +664,7 @@ class HTTPConnection:
             allow_redirects=allow_redirects,
         ) as r:
             r.raise_for_status()
+            _check_not_redirect(r.status)
 
             return await _async_read_response_bytes(r, max_bytes, request_budget)
 
