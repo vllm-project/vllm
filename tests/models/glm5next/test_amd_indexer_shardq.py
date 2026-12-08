@@ -298,7 +298,11 @@ def _shared_split_round_trip(rank, world, port, num_spec):
                 ).clone()
                 for op in ops
             ]
-            # The Indexer projects only this rank's rows in a ShardQ step.
+            # The Indexer projects only this rank's rows in a ShardQ step and
+            # says so; the op scores them without slicing again.
+            assert ops[0].k_cache.shardq_split_scores
+            assert not getattr(ops[1].k_cache, "shardq_split_scores", False)
+            ops[0].k_cache.shardq_q_compact = True
             compact = ops[0](
                 hidden,
                 q[rows],
@@ -307,6 +311,7 @@ def _shared_split_round_trip(rank, world, port, num_spec):
                 index_kpool=KPOOL,
                 positions=positions,
             )
+            ops[0].k_cache.shardq_q_compact = False
         expected = outs[2].sort(dim=-1).values
         assert (expected[:, -1] >= 0).all()
         differing = [
@@ -318,6 +323,16 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         )
         destroy_model_parallel()
         destroy_distributed_environment()
+
+
+def test_layer_projects_full_q_without_the_rocm_kpool_split():
+    """A layer that only set `use_shardq` keeps projecting every row."""
+    from types import SimpleNamespace
+
+    from vllm.models.glm5next.common.attention import Indexer
+
+    k_cache = SimpleNamespace(use_shardq=True, prefix=PREFIX)
+    assert Indexer._shardq_rows(SimpleNamespace(k_cache=k_cache)) is None
 
 
 @pytest.mark.distributed(num_gpus=2)
