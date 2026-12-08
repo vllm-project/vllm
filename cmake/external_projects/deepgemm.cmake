@@ -43,9 +43,20 @@ else()
   # plus the SM90 paged-MQA metadata kernel compiled once for every batch size
   # (vllm-project/DeepGEMM#63), the SM90 mHC prenorm GEMM WGMMA register
   # reuse fix (vllm-project/DeepGEMM#64), and the SM90 FP8 Mega MoE kernel
-  # with 128x128 block scales (vllm-project/DeepGEMM#57).
+  # with 128x128 block scales (vllm-project/DeepGEMM#57), plus the SM90 Mega
+  # MoE task-group L1 warmup deadlock fix (vllm-project/DeepGEMM#66),
+  # upstream's 26/11/26 release (2.9.4, vllm-project/DeepGEMM#71), the SM90
+  # `__fmul2_rn` and SM120 epilogue `apply_values` build fixes
+  # (vllm-project/DeepGEMM#72, #73), the fork code moved into
+  # `deep_gemm/mega_moe/` (vllm-project/DeepGEMM#78), SM100 Mega MoE relu2,
+  # per-expert post-expert RMSNorm and BF16 shared experts
+  # (vllm-project/DeepGEMM#79), 2 KiB dispatch pulls for SM90 FP8 Mega MoE
+  # (vllm-project/DeepGEMM#70), the device-only `fast_exp_ftz` fix for
+  # the nvcc AOT host pass (vllm-project/DeepGEMM#82), and TRT-LLM MXFP4
+  # ReLU² weights for the SM100 FP8/FP4 Mega MoE extension
+  # (vllm-project/DeepGEMM#84).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "44cba7d28066182852005c59052f035ebc18e211")
+  set(_DEEPGEMM_UPSTREAM_TAG "11deefd99297c2a9ec4a85d209c50efcc0425cee")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
@@ -163,6 +174,11 @@ if(DEEPGEMM_ARCHS)
 
   install(DIRECTORY "${deepgemm_SOURCE_DIR}/deep_gemm/mega/"
     DESTINATION vllm/third_party/deep_gemm/mega
+    COMPONENT _deep_gemm_C
+    FILES_MATCHING PATTERN "*.py")
+
+  install(DIRECTORY "${deepgemm_SOURCE_DIR}/deep_gemm/mega_moe/"
+    DESTINATION vllm/third_party/deep_gemm/mega_moe
     COMPONENT _deep_gemm_C
     FILES_MATCHING PATTERN "*.py")
 

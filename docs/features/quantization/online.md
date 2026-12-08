@@ -66,6 +66,7 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
 | `mxfp4` | fp4_e2m1 data, e8m0 per-1x32-block scale ([OCP MX specs](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)) | - linear: fp4_e2m1 data, e8m0 per-1x32-block scale in some backends, or BF16. <br> - MOE: fp4_e2m1 data, e8m0 per-1x32-block scale. | Linear MXFP4 backend is auto-selected per platform, not enforcing activation dtype. Some use BF16 activation. Use `--linear-backend` to pin one (e.g. `--linear-backend flashinfer`). |
 | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
 | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
+| `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
 | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
 
 ## RL Weight Updates with Direct Reload
@@ -279,6 +280,8 @@ example:
 | ------------ | ------ | ----- |
 | `{"weight": "fp8_per_channel_static", "activation": null}` | fp8_e4m3 data, per-output-channel scale, BF16 activations | `"fp8_per_channel"` (W8A8) is also accepted; other FP8 schemes are not. CUDA and XPU only, use `"fp8_per_channel"` on ROCm. |
 | `{"weight": "int4_per_group_32_asym"}` | uint4 data, one scale and zero point per 32 input channels, BF16 activations | lm_head only. Weight-only: `"activation"` may be omitted or `null`. Runs on the platform's mixed-precision (W4A16) linear kernel, e.g. `RDNAHybridW4A16LinearKernel` on gfx11/gfx12. |
+| `{"weight": "int8_per_channel_static"}` | int8 data, per-output-channel scale, BF16 activations | lm_head only, weight-only like `int4_per_group_32_asym`. Twice its bytes, with logits much closer to the BF16 lm_head. Runs on the platform's mixed-precision (W8A16) linear kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
+| `{"weight": "int8_per_group_32"}` | int8 data, one scale per 32 input channels, BF16 activations | lm_head only, weight-only. Closer to the BF16 lm_head than `int8_per_channel_static`, for 1/16 more bytes. Same kernels. |
 
 ```bash
 # Quark int4 checkpoint whose lm_head (language_model.lm_head) is left in bf16
@@ -300,7 +303,8 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
 
 !!! warning
     A lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
-    keeps the embeddings' fp16/bf16 weight and adds the `int4_per_group_32_asym`
+    keeps the embeddings' fp16/bf16 weight and adds the lm_head-only
+    (`int4_per_group_32_asym`, `int8_per_channel_static` or `int8_per_group_32`)
     copy next to it. It reduces the weight bytes read per decode step, but
     increases memory instead of saving it; the extra size is logged at load.
     The other online methods reject a tied lm_head.
@@ -415,12 +419,13 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
       weight-only FP8:
       `"re:.*lm_head$": {"weight": "fp8_per_channel_static", "activation": None}`.
       See [Quantizing the lm_head](#quantizing-the-lm_head).
-    - The lm_head supports per-channel FP8 and `int4_per_group_32_asym` only:
-      `fp8_per_channel` (W8A8), `fp8_per_channel_static` with
+    - The lm_head supports per-channel FP8 and the lm_head-only weight-only
+      formats only: `fp8_per_channel` (W8A8), `fp8_per_channel_static` with
       `"activation": None` (weight-only; CUDA and XPU only, use
-      `fp8_per_channel` on ROCm), or `int4_per_group_32_asym` (weight-only).
+      `fp8_per_channel` on ROCm), `int4_per_group_32_asym`,
+      `int8_per_channel_static` or `int8_per_group_32`.
       Other schemes, and a lm_head the checkpoint already quantizes, raise an
-      error; so does a tied lm_head, except with `int4_per_group_32_asym`. It
+      error; so does a tied lm_head, except with the lm_head-only formats. It
       cannot be combined with `draft_lm_head_quantization` or with models that
       read `lm_head.weight` directly (Gemma4 MTP, DiffusionGemma, K2Horizon).
       Models converted to sequence classification raise an error.

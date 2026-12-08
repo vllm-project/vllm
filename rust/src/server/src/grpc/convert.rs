@@ -13,10 +13,9 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputConstraint, StructuredOutputsParams,
-};
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
@@ -193,9 +192,12 @@ fn build_sampling_params(
     if let Some(d) = decoding {
         params.presence_penalty = d.presence_penalty;
         params.frequency_penalty = d.frequency_penalty;
-        if d.repetition_penalty != 0.0 {
-            params.repetition_penalty = Some(d.repetition_penalty);
-        }
+        params.repetition_penalty = d.repetition_penalty;
+        params.repetition_detection = d.repetition_detection.map(|r| RepetitionDetectionParams {
+            max_pattern_size: r.max_pattern_size,
+            min_pattern_size: r.min_pattern_size,
+            min_count: r.min_count,
+        });
         if !d.logit_bias.is_empty() {
             params.logit_bias = Some(d.logit_bias.clone());
         }
@@ -326,37 +328,18 @@ fn legacy_structured_output(
     pb::StructuredOutput { kind: Some(kind) }
 }
 
-/// The inverse of [`structured_output_from_proto`]. Constraint options are
-/// not carried: the engine reads them from its own config.
-pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb::StructuredOutput {
-    use pb::structured_output::{Kind, StringChoices};
-
-    let kind = match &params.constraint {
-        StructuredOutputConstraint::Json(serde_json::Value::String(schema)) => {
-            Kind::Json(schema.clone())
-        }
-        StructuredOutputConstraint::Json(schema) => Kind::Json(schema.to_string()),
-        StructuredOutputConstraint::Regex(regex) => Kind::Regex(regex.clone()),
-        StructuredOutputConstraint::Choice(choices) => Kind::Choice(StringChoices {
-            choices: choices.clone(),
-        }),
-        StructuredOutputConstraint::Grammar(grammar) => Kind::Grammar(grammar.clone()),
-        StructuredOutputConstraint::JsonObject => Kind::JsonObject(true),
-        StructuredOutputConstraint::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
-    };
-    pb::StructuredOutput { kind: Some(kind) }
-}
-
 // ========================================================================================
 // Response conversion
 // ========================================================================================
 
 /// Convert a `DecodedTextEvent::Start` into the prompt info portion of a gRPC
-/// response.
+/// response. `media` holds the prompt's media with only the CPU kwargs, built
+/// when `opts.prompt_media` is set.
 pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     cache_usage: PromptCacheUsage,
+    media: Vec<pb::MediaItem>,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -378,6 +361,7 @@ pub fn to_prompt_info(
         candidate_tokens,
         num_cached_tokens: Some(cache_usage.cached_token_count as u32),
         num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
+        media,
     }
 }
 
@@ -425,26 +409,12 @@ pub fn to_sequence_output(
 }
 
 fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishInfo, Status> {
-    use pb::finish_info::FinishReason as PbFinishReason;
+    use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
 
-    let (finish_reason, stop_reason) = match &finished.finish_reason {
-        FinishReason::Stop(reason) => {
-            let sr = match reason {
-                Some(StopReason::TokenId(id)) => {
-                    Some(pb::finish_info::StopReason::StopTokenId(*id))
-                }
-                Some(StopReason::Text(s)) => {
-                    Some(pb::finish_info::StopReason::StopString(s.clone()))
-                }
-                // EOS-driven stop: engine-core matched the primary EOS token id but did not
-                // echo it back as a `stop_reason`. The matched token is, by construction, the
-                // last token of the terminal output batch (see vllm's `check_stop` in
-                // vllm/v1/core/sched/utils.py), so we recover it from there.
-                None => token_ids.last().copied().map(pb::finish_info::StopReason::EosTokenId),
-            };
-            (PbFinishReason::Stop as i32, sr)
-        }
-        FinishReason::Length => (PbFinishReason::Length as i32, None),
+    let finish_reason = match &finished.finish_reason {
+        FinishReason::Stop(_) => PbFinishReason::Stop,
+        FinishReason::Repetition(_) => PbFinishReason::Repetition,
+        FinishReason::Length => PbFinishReason::Length,
         FinishReason::Error(Some(error)) if error.is_validation_error() => {
             return Err(Status::invalid_argument(error.message.clone()));
         }
@@ -452,12 +422,24 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
             return Err(Status::unavailable(error.message.clone()));
         }
         FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
-        FinishReason::Abort | FinishReason::Repetition(_) => (PbFinishReason::Aborted as i32, None),
+        FinishReason::Abort => PbFinishReason::Aborted,
+    };
+    let stop_reason = match finished.finish_reason.as_stop_reason() {
+        Some(StopReason::TokenId(id)) => Some(PbStopReason::StopTokenId(*id)),
+        Some(StopReason::Text(s)) => Some(PbStopReason::StopString(s.clone())),
+        // EOS-driven stop: engine-core matched the primary EOS token id but did not
+        // echo it back as a `stop_reason`. The matched token is, by construction, the
+        // last token of the terminal output batch (see vllm's `check_stop` in
+        // vllm/v1/core/sched/utils.py), so we recover it from there.
+        None if finish_reason == PbFinishReason::Stop => {
+            token_ids.last().copied().map(PbStopReason::EosTokenId)
+        }
+        None => None,
     };
 
     Ok(pb::FinishInfo {
         num_output_tokens: finished.usage.output_token_count as u32,
-        finish_reason,
+        finish_reason: finish_reason as i32,
         stop_reason,
         kv_transfer_params: finished.kv_transfer_params.as_deref().and_then(json_to_proto_struct),
         ec_transfer_params: finished.ec_transfer_params.as_deref().and_then(json_to_proto_struct),
@@ -643,6 +625,7 @@ fn json_to_proto_value(v: &serde_json::Value) -> prost_types::Value {
 pub struct ResponseOpts {
     pub prompt_token_ids: bool,
     pub prompt_logprobs: bool,
+    pub prompt_media: bool,
     pub output_text: bool,
     pub output_token_ids: bool,
     pub output_logprobs: bool,
@@ -654,6 +637,7 @@ impl ResponseOpts {
             Some(r) => Self {
                 prompt_token_ids: r.prompt_token_ids,
                 prompt_logprobs: r.prompt_logprobs,
+                prompt_media: r.prompt_media,
                 output_text: r.output_text.unwrap_or(true),
                 output_token_ids: r.output_token_ids,
                 output_logprobs: r.output_logprobs,
@@ -818,6 +802,42 @@ mod tests {
         assert_eq!(
             (params.presence_penalty, params.frequency_penalty),
             (0.0, 0.5)
+        );
+    }
+
+    /// An explicit zero is not "no penalty": the HTTP path lowers it as an
+    /// explicit value and rejects it as out of range, so gRPC must too instead
+    /// of inheriting the model default.
+    #[test]
+    fn grpc_zero_repetition_penalty_is_rejected_like_http() {
+        let request = pb::GenerateRequest {
+            decoding: Some(pb::DecodingParameters {
+                repetition_penalty: Some(0.0),
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let decoded = pb::GenerateRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        let text = to_text_request(decoded, false, &served()).unwrap();
+        let result = vllm_text::lower_text_request(
+            text,
+            vec![1],
+            SamplingHints {
+                default_repetition_penalty: Some(1.5),
+                ..Default::default()
+            },
+            SamplingLimits {
+                max_model_len: 256,
+                max_logprobs: 20,
+                model_vocab_size: 512,
+                tokenizer_vocab_size: 512,
+            },
+            StructuredOutputBackend::Xgrammar,
+            &TestTokenizer::new(),
+        );
+        assert!(
+            result.is_err(),
+            "an explicit zero repetition_penalty must be rejected, not replaced by the default"
         );
     }
 
