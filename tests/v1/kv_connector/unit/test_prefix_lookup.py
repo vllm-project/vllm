@@ -118,3 +118,11 @@ def test_external_hit_matches_core_at_sparse_replay_boundaries(flash, lookahead)
             num_request_tokens=request.num_tokens,
         )
         assert result == (expected_length, expected)
+        verified = external.find_longest_cache_hit(
+            request.block_hashes,
+            limit,
+            lambda h, g: (h, g) in present and g != full_group,
+            num_request_tokens=request.num_tokens,
+            verified_full_groups=(full_group,),
+        )
+        assert verified == result

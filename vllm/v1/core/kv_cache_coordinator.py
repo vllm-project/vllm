@@ -664,6 +664,12 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
         )
 
+        self._non_full_attention_groups = [
+            g
+            for g in self.attention_groups
+            if not issubclass(g.manager_cls, FullAttentionManager)
+        ]
+
         # Dense reference group for per-group lookups (None when the model
         # has no full-attention layers): full attention is downward-closed,
         # so any group reporting a longer per-group hit implies the union of
@@ -688,6 +694,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        *,
+        full_prefix_verified: bool = False,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Find the longest cache hit using an iterative fixed-point algorithm.
 
@@ -700,6 +708,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             block_hashes: The block hashes of the request.
             max_cache_hit_length: The maximum length of the cache hit.
             num_request_tokens: The request length; see the base class.
+            full_prefix_verified: The caller already has all full-attention
+                rows through the aligned bound. Omit their block tables.
 
         Returns:
             A tuple containing:
@@ -713,7 +723,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
         hit_length = max_cache_hit_length
-        longest_hit_length = 0
+        longest_hit_length = hit_length if full_prefix_verified else 0
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
 
         # Simple hybrid (1 full attn + 1 other): one iteration suffices.
@@ -722,10 +732,15 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             self.attention_groups[0].manager_cls, FullAttentionManager
         )
 
+        lookup_groups = (
+            self._non_full_attention_groups
+            if full_prefix_verified
+            else self.attention_groups
+        )
         while True:
             curr_hit_length = hit_length
 
-            for manager_config, block_size, group_ids in self.attention_groups:
+            for manager_config, block_size, group_ids in lookup_groups:
                 manager_cls = manager_config.manager_cls
                 first_group_id = group_ids[0]
                 cached_blocks = hit_blocks_by_group[first_group_id]
@@ -765,7 +780,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
         # Truncate every full-attention group (target and draft) blocks
         # to final hit_length.
-        for group in self.attention_groups:
+        for group in lookup_groups:
             if not issubclass(group.manager_cls, FullAttentionManager):
                 continue
             manager = self.single_type_managers[group.group_ids[0]]

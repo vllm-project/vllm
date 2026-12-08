@@ -762,12 +762,14 @@ def test_default_decode_capacity_covers_a_long_multigroup_prefix(scheduler_resou
         peer.close()
 
 
-@pytest.mark.parametrize("partial_local", [False, True])
+@pytest.mark.parametrize(
+    "partial_local,missing_full", [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize(
     "scheduler_resources", [{"max_model_len": 33024}], indirect=True
 )
 def test_decode_window_tail_budget_bounds_coordinator_calls(
-    scheduler_resources, monkeypatch, partial_local
+    scheduler_resources, monkeypatch, partial_local, missing_full
 ):
     import torch
 
@@ -780,6 +782,8 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
     base, _, _ = scheduler_resources
     size = 16
     cap, window, limit = (4, 64, 160) if partial_local else (128, 4096, 32768)
+    if missing_full:
+        cap = 8
     spec = AttentionSpec(
         block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float16
     )
@@ -835,7 +839,9 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
         local_tokens = 0
         if partial_local:
             pool = manager.block_pool
-            for group, mask in enumerate(([False, False, True, False], [True] * 4)):
+            for group, mask in enumerate(
+                ([False, False, True, False], [True, not missing_full, True, True])
+            ):
                 blocks = pool.get_new_blocks(4)
                 pool.cache_full_blocks(
                     request, blocks, 0, 4, size, group, block_mask=mask
@@ -875,7 +881,13 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
                 if needed <= cap and hit == boundary:
                     expected = hit
                     break
-            assert expected == 80
+            assert expected == (112 if missing_full else 80)
+            positions = tuple(
+                (g, i)
+                for g, group in enumerate(hashes)
+                for i, h in enumerate(group)
+                if h is not None and not reader._local(h, g, local_tokens)
+            )
 
         lookups = []
         lookup = ExternalKVCacheLookup.find_longest_cache_hit
@@ -892,7 +904,14 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
                 reader.match(request, local_tokens) == (expected - local_tokens, False)
             )
         )
-        assert lookups == [expected]
+        assert lookups == ([expected + size, expected] if missing_full else [expected])
+        if partial_local:
+            read = reader._reads[request.request_id]
+            assert read.positions == positions
+            assert read.grant.rows == tuple(
+                keys.index(peer_key(make_block_hash_with_group_id(hashes[g][i], g))) + 1
+                for g, i in positions
+            )
         assert source.refs == cap
 
 

@@ -882,6 +882,7 @@ class PeerScheduler:
             )
         )
         full_checked: dict[tuple[BlockHash, int], int] = {}
+        num_checked = 0
         bounds = dict.fromkeys(eligible, limit)
         alive = eligible
         while alive:
@@ -896,6 +897,7 @@ class PeerScheduler:
                 keys.append(identity(h, group))
                 block_starts.append(start)
                 full_checked[h, group] = start
+            num_checked += len(keys)
             misses = replica.first_misses(
                 keys, np.asarray(block_starts, dtype=np.int64), alive
             )
@@ -918,6 +920,11 @@ class PeerScheduler:
         best = local_tokens
         windows = None
         expired = False
+        full_prefix_verified = (
+            bool(full_sizes)
+            and num_checked == len(full_checked)
+            and local_tokens % self.alignment == 0
+        )
         for peer in order:
             if rpc_deadline is not None and monotonic() >= rpc_deadline:
                 fallback_reason = "rpc_deadline"
@@ -949,6 +956,13 @@ class PeerScheduler:
                 capacity_limited = capacity < row_limit
                 row_limit = min(row_limit, capacity)
             if windows is None:
+                if full_prefix_verified and local_tokens:
+                    # first_misses only checked rows beyond the local prefix.
+                    full_prefix_verified = all(
+                        is_local(request.block_hashes[end // self.hash_size - 1], g)
+                        for g, size in full_sizes
+                        for end in range(size, local_tokens + 1, size)
+                    )
                 windows = self._local_window_counts(request, local_tokens, is_local)
             length = self._full_budget(bounds[peer], local_tokens, row_limit, windows)
             requested_positions = None
@@ -959,6 +973,9 @@ class PeerScheduler:
                     length,
                     presence,
                     num_request_tokens=request.num_tokens,
+                    verified_full_groups=self._full_groups
+                    if full_prefix_verified
+                    else (),
                 )
                 positions = tuple(
                     (g, index)

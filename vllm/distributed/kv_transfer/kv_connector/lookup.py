@@ -6,13 +6,17 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
+from vllm.v1.core.kv_cache_coordinator import (
+    HybridKVCacheCoordinator,
+    get_kv_cache_coordinator,
+)
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     get_block_hash,
     make_block_hash_with_group_id,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 BlockPresence = Callable[[BlockHash, int], bool]
@@ -81,6 +85,30 @@ class ExternalKVCacheLookup:
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
             allow_partial_hash_hits=False,
         )
+        self._hash_size = hash_block_size
+        self._alignment = scheduler_block_size
+        groups = kv_cache_config.kv_cache_groups
+        full = tuple(
+            i
+            for i, g in enumerate(groups)
+            if g.prefix_cacheable and issubclass(g.manager_cls, FullAttentionManager)
+        )
+        # Only ordinary whole-block lookups can be reconstructed by slicing.
+        self._full_groups = (
+            full
+            if dcp_world_size == 1
+            and all(
+                groups[i].manager_cls is FullAttentionManager
+                and scheduler_block_size % groups[i].block_size == 0
+                and groups[i].block_size % hash_block_size == 0
+                for i in full
+            )
+            else ()
+        )
+        self._full_strides = tuple(
+            g.block_size // hash_block_size if i in self._full_groups else 0
+            for i, g in enumerate(groups)
+        )
         self._coordinator.block_pool = self._pool
         for manager in self._coordinator.single_type_managers:
             manager.block_pool = self._pool
@@ -93,21 +121,46 @@ class ExternalKVCacheLookup:
         presence: BlockPresence,
         *,
         num_request_tokens: int | None = None,
+        verified_full_groups: tuple[int, ...] = (),
     ) -> tuple[int, tuple[tuple[BlockHash | None, ...], ...]]:
-        """Return the absolute hit length and required hashes in table order."""
+        """Return the absolute hit length and required hashes in table order.
+
+        `verified_full_groups` have every whole block through `max_length`.
+        Other layouts still run the coordinator's normal presence checks.
+        """
+        full_prefix_verified = (
+            bool(verified_full_groups)
+            and verified_full_groups == self._full_groups
+            and max_length % self._alignment == 0
+            and max_length <= len(block_hashes) * self._hash_size
+        )
         self._pool.presence = presence
         try:
-            blocks, length, _ = self._coordinator.find_longest_cache_hit(
-                block_hashes, max_length, num_request_tokens
-            )
+            if full_prefix_verified:
+                # The caller proved the dense groups at full-block granularity.
+                if isinstance(self._coordinator, HybridKVCacheCoordinator):
+                    blocks, length, _ = self._coordinator.find_longest_cache_hit(
+                        block_hashes,
+                        max_length,
+                        num_request_tokens,
+                        full_prefix_verified=True,
+                    )
+                else:
+                    blocks, length = ([],), max_length
+            else:
+                blocks, length, _ = self._coordinator.find_longest_cache_hit(
+                    block_hashes, max_length, num_request_tokens
+                )
             return length, tuple(
-                tuple(
+                tuple(block_hashes[stride - 1 : length // self._hash_size : stride])
+                if full_prefix_verified and stride
+                else tuple(
                     None
                     if b.is_null or b.block_hash is None
                     else get_block_hash(b.block_hash)
                     for b in group
                 )
-                for group in blocks
+                for group, stride in zip(blocks, self._full_strides, strict=True)
             )
         finally:
             self._pool.presence = None
