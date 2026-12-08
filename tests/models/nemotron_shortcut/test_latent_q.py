@@ -333,3 +333,73 @@ def test_fc2_q8_follows_kernel_format_reload(dist_init, tmp_path):
     assert torch.equal(model[0](x), expected)
     graph.replay()
     assert torch.equal(captured, expected)
+
+
+def _scale_without_exact_kernel_scale(n=400, seed=11) -> float:
+    """The first of check_scales' random input scales whose compiled reciprocal
+    no float32 kernel scale reproduces exactly."""
+    from vllm.models.nemotron_shortcut.nvidia import resid_quant as rq
+
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    ss = torch.exp(torch.empty(n).uniform_(-9.2, 0.7, generator=g))
+    inv = rq.inductor_reciprocal(ss.cuda()).tolist()
+    found = [s for s, i in zip(ss.tolist(), inv) if rq.c_scale_for(i) is None]
+    assert found, f"each of {n} input scales has an exact kernel scale"
+    return found[0]
+
+
+@cuda
+def test_fc2_q8_reload_without_exact_scale(
+    dist_init, tmp_path, caplog_vllm, disable_log_dedup
+):
+    """A reloaded input scale whose compiled reciprocal no float32 kernel scale
+    reproduces exactly keeps the fused norm + quant with the nearest kernel
+    scale, written in place, and warns once. That scale's reciprocal is one float32
+    ulp off the compiled one, so each FP8 input of the projection is at most
+    one E4M3 step from the unfused quant's at the reloaded scale."""
+    import numpy as np
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+    from vllm.models.nemotron_shortcut.nvidia import resid_quant as rq
+
+    from .utils import make_config, save_checkpoint_config
+
+    save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
+    vllm_config = EngineArgs(
+        str(tmp_path),
+        trust_remote_code=True,  # the checkpoint's config is remote code
+        skip_tokenizer_init=True,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+    ).create_engine_config()
+    model = _transform(vllm_config, 0.5)
+    transform = model[0]
+    held = transform.fused_quant_scale
+    warning = "has no exact fused scale; using the nearest one"
+    assert held is not None and warning not in caplog_vllm.text
+
+    new = {n: p.detach().clone() for n, p in model.named_parameters()}
+    new["0.projection.input_scale"].fill_(_scale_without_exact_kernel_scale())
+    with torch.no_grad():
+        reload_weights(
+            vllm_config, model, new.items(), None, is_checkpoint_format=False
+        )
+    assert warning in caplog_vllm.text
+    scale, s = transform.fused_quant_scale, transform.projection.input_scale
+    assert scale is not None and scale.data_ptr() == held.data_ptr()
+    kernel = np.float32(1.0) / np.float32(scale.item())  # the C op's IEEE 1.0f / s'
+    compiled = np.float32(rq.inductor_reciprocal(s).item())
+    assert abs(int(kernel.view(np.int32)) - int(compiled.view(np.int32))) == 1
+
+    x = _inputs(240, seed=2)[0]
+    w = transform.norm.weight.data
+    q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+    torch.ops._C.rms_norm_static_fp8_quant(q, x, w, scale, EPS)
+    steps = q.view(torch.uint8).int() - ref(x, w, s).view(torch.uint8).int()
+    assert steps.abs().max() <= 1
+    fused = rq.fc2_norm_quant_project(transform.norm, transform.projection, scale, x)
+    for _ in range(2):
+        assert torch.equal(transform(x), fused)
+    # The reload warns; the fused norm + quant after it does not, even with
+    # log deduplication off.
+    assert caplog_vllm.text.count(warning) == 1
