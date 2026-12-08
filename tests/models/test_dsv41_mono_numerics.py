@@ -351,7 +351,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.models.common.ops import fused_q_kv_rmsnorm
     from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
-    from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
+    from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, scratch_layout
     from vllm.models.deepseek_v41.amd.mono.runner import (
         AttnWeights,
         DSV41MonoLayer,
@@ -439,9 +439,10 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     u8 = lambda t: t.view(torch.uint8)  # noqa: E731
     group = get_tp_group().cpu_group
     runner = DSV41MonoLayer(tp, rank, group, device, plain_fp8_kv=plain_fp8_kv)
-    # the tuned builds' reference (``MonoBuild.generic``): at TP2 the ratio-2
-    # steps take the tuned paths, 12 rows the small-width ones, 36 a partial
-    # last token tile; their outputs must match the generic builds' bit for bit.
+    # the tuned builds' reference (``MonoBuild.generic``): at TP2 the steps of
+    # every compress ratio take the tuned paths, 12 rows the small-width ones,
+    # 36 a partial last token tile; their outputs must match the generic
+    # builds' bit for bit.
     generic = (
         DSV41MonoLayer(tp, rank, group, device, generic=True, plain_fp8_kv=plain_fp8_kv)
         if runner.build(1, 2).tuned_front
@@ -471,7 +472,10 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
     # a down round's rows then overflow its LDS block (``fits`` false in
     # ``moe.down_round_pipe``, which the random routing never reaches)
     for ratio, R, T, hot in (
+        (0, 2, 6, False),
+        (0, 6, 6, False),
         (1, 1, 6, False),
+        (1, 6, 6, False),
         (2, 2, 6, False),
         (2, 6, 6, False),
         (2, 8, 6, False),
@@ -632,9 +636,16 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 got[:M].view_as(want), want, rtol=1e-4, atol=1e-5
             )
         same_in = moe_out(normed)
-        # relative errors about 3x what the kernels show (0.3-0.5%)
-        assert _cos(o[1], res2) > 0.9999 and _rel(o[1], res2) < 0.01, tag
-        assert _cos(normed, xf) > 0.999 and _rel(normed, xf) < 0.012, tag
+        # relative errors about 3x what the kernels show (0.3-0.5%). Over plain
+        # rows the kernels and vLLM's fp8 dots each round q and P to e4m3 and
+        # are 0.6-0.7% apart. A window-only layer (ratio 0) attends 128 keys
+        # where the others attend 640, so its attention is twice the share of
+        # the residual: the two are 1.2-1.3% apart there, in the layer's output
+        # and in the FFN's input, as far as each is from vLLM's bf16 dots.
+        wide = 2 if plain_fp8_kv and not ratio else 1
+        assert _cos(o[1], res2) > 1 - wide * 1e-4, tag
+        assert _rel(o[1], res2) < wide * 0.01, tag
+        assert _cos(normed, xf) > 0.999 and _rel(normed, xf) < wide * 0.012, tag
         # TODO: back to cos > 0.9999, rel < 0.015 once
         # https://github.com/ROCm/aiter/issues/6548 is fixed: aiter's fused-FP8
         # stage-1 MoE kernels use another MXFP8 scale rule (1.53% at TP4)
@@ -652,7 +663,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         ffn_of = {}
         runs = (
             (generic, runner)
-            if generic is not None and runner.build(M, 0).tuned_seam  # ratio 0
+            if generic is not None and MonoBuild(M, tp, 0, ffn=True).tuned_seam
             else (runner,)
         )
         for r in runs:

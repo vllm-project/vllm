@@ -91,6 +91,7 @@ pub(crate) fn to_grpc_request(
             output_candidates: candidates_to_proto(sampling_params.logprobs, logprob_token_ids),
             prompt_logprobs: sampling_params.prompt_logprobs.is_some(),
             prompt_candidates: candidates_to_proto(sampling_params.prompt_logprobs, None),
+            prompt_media: false,
         }),
         priority: request.priority,
         session_id: request.session_id,
