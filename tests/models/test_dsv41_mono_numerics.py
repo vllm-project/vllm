@@ -43,7 +43,9 @@ PLAIN_ROW = 512  # a plain fp8 KV row (--kv-cache-dtype fp8_e4m3)
 # the plain cache's per-tensor scales: not 1, so a scale applied twice, or not at
 # all, shows (vLLM's default scales are 1)
 KV_SCALE, Q_SCALE = 0.5, 0.25
-REPLAYS = 300
+REPLAYS = int(os.environ.get("DSV41_MONO_REPLAYS", "300"))
+# The largest delay of a rank, in torch.cuda._sleep cycles.
+MAX_SKEW_CYCLES = 200_000
 HC = 4
 
 
@@ -61,6 +63,31 @@ def _on_gfx942() -> bool:
     from vllm.platforms.rocm import on_gfx942
 
     return on_gfx942()
+
+
+def _replay_skewed(steps, rank: int, tp: int) -> None:
+    """Replays `steps` in one CUDA graph, every replay bit for bit the first
+    run. The ranks reach the hand-offs out of step: inside the graph each rank
+    is late into each step by its own amount, in another rank order each step,
+    and before each replay every rank sleeps a random time."""
+    outs = [t for step in steps for t in step()]
+    torch.accelerator.synchronize()
+    ref = [t.clone() for t in outs]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for j, step in enumerate(steps):
+            torch.cuda._sleep((rank + j) % tp * MAX_SKEW_CYCLES // tp)
+            step()
+    gen = torch.Generator().manual_seed(rank)
+    for i in range(REPLAYS):
+        torch.cuda._sleep(int(torch.randint(MAX_SKEW_CYCLES, (), generator=gen)))
+        graph.replay()
+        if i % 50 == 49 or i == REPLAYS - 1:
+            torch.accelerator.synchronize()
+            bad = [
+                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
+            ]
+            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
 
 
 def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -699,23 +726,8 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         steps.append(step)
         gate_bias.data.copy_(saved_bias)
 
-    # ---- the hand-off protocol under back-to-back launches: both step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # ---- the hand-off protocol: both step widths alternating in one graph
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
@@ -952,27 +964,15 @@ def _replay_942(rank: int, tp: int, device) -> None:
             )
         )
 
-    # the hand-off protocol under back-to-back launches: the three step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # the hand-off protocol: the three step widths alternating in one graph
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_gfx942(), reason="the gfx942 mono kernels")
 @pytest.mark.parametrize("tp", [4, 8])
+# A hand-off that misses a wait hangs. The thread method ends the run with the
+# test named; the signal method cannot interrupt the Ray ranks.
+@pytest.mark.timeout(600, method="thread")
 def test_mono_decode_942_replays(monkeypatch: pytest.MonkeyPatch, tp: int):
     # The gfx942 kernels build for TP4 and TP8. At TP8 a rank has 8 heads,
     # one padded 16-wide head tile, and a 288-wide routed intermediate, whose
