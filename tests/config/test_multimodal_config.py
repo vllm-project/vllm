@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from pydantic import ValidationError
 from transformers import PreTrainedConfig
 
 from tests.models.utils import build_model_context
@@ -784,3 +785,28 @@ def test_auto_video_decode_skipped_without_torchcodec():
         )
         == {}
     )
+
+
+def test_image_side_limits_accept_positive_values():
+    config = MultiModalConfig(
+        limit_per_prompt={
+            "image": {
+                "count": 600,
+                "max_side": 8000,
+                "many_threshold": 20,
+                "many_max_side": 3000,
+            }
+        }
+    )
+    limits = config.get_image_side_limits()
+    assert limits is not None
+    assert limits.max_side == 8000
+    assert limits.many_threshold == 20
+    assert limits.many_max_side == 3000
+
+
+def test_image_many_side_limits_must_be_set_together():
+    with pytest.raises(ValidationError, match="many_threshold"):
+        MultiModalConfig(limit_per_prompt={"image": {"many_threshold": 20}})
+    with pytest.raises(ValidationError, match="many_max_side"):
+        MultiModalConfig(limit_per_prompt={"image": {"many_max_side": 3000}})

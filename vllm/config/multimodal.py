@@ -256,6 +256,9 @@ class ImageDummyOptions(BaseDummyOptions):
 
     width: int | None = Field(default=None, gt=0)
     height: int | None = Field(default=None, gt=0)
+    max_side: int | None = Field(default=None, gt=0)
+    many_threshold: int | None = Field(default=None, gt=0)
+    many_max_side: int | None = Field(default=None, gt=0)
 
 
 @dataclass(config=ConfigDict(extra="forbid"))
@@ -353,6 +356,17 @@ class MultiModalConfig:
     Set `"allow_embeds": false` to reject pre-computed embeddings of a modality
     even when `enable_mm_embeds` is on:
         {"image": 0, "video": {"count": 0, "allow_embeds": false}}
+
+    Per-image side limits are checked from the image header before decoding.
+    `max_side` is the longer side in pixels. When a request has more than
+    `many_threshold` images, the longer side must also be at most
+    `many_max_side`. Both default to unset, and they must be set together.
+    `VLLM_MAX_IMAGE_PIXELS` is still the area limit.
+    `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` is independent of this count: each
+    image is charged `width * height * 4` bytes before the processor resizes
+    it, so a prompt under the count can still be rejected.
+        {"image": {"count": 600, "max_side": 8000, "many_threshold": 20,
+        "many_max_side": 3000}}
     """
     enable_mm_embeds: bool = False
     """If `True`, enables passing multimodal embeddings:
@@ -524,7 +538,15 @@ class MultiModalConfig:
             if k == "video":
                 out[k] = VideoDummyOptions(**v)
             elif k == "image":
-                out[k] = ImageDummyOptions(**v)
+                image_options = ImageDummyOptions(**v)
+                if (image_options.many_threshold is None) != (
+                    image_options.many_max_side is None
+                ):
+                    raise ValueError(
+                        "image many_threshold and many_max_side in "
+                        "--limit-mm-per-prompt must be set together."
+                    )
+                out[k] = image_options
             elif k == "audio":
                 out[k] = AudioDummyOptions(**v)
             else:
@@ -753,6 +775,17 @@ class MultiModalConfig:
             return 999
 
         return limit_data.count
+
+    def get_image_side_limits(self) -> ImageDummyOptions | None:
+        """Image side-limit options, or None when none of them are set."""
+        options = self.limit_per_prompt.get("image")
+        if options is None or (
+            options.max_side is None
+            and options.many_threshold is None
+            and options.many_max_side is None
+        ):
+            return None
+        return options
 
     def is_mm_embeds_enabled(self, modality: str) -> bool:
         """Whether pre-computed embeddings are accepted for the given modality."""
