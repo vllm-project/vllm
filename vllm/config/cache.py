@@ -310,11 +310,9 @@ class CacheConfig:
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
     for the ssm state will be determined by mamba_cache_dtype."""
     slab_sharing: SlabSharing = "exclusive"
-    """Which free blocks a KV cache group with several blocks per slab hands out:
-    - "exclusive": those of the slab of the requester's last block, then new
-    slabs.
-    - "shared": those of the slab of the requester's last block, then of any
-    held slab, fullest first, then new slabs."""
+    """Prefer the next contiguous free block. On a miss, "exclusive" prefers a
+    new slab and "shared" prefers an open slab. Exclusive admission budgets
+    whole slabs per growing group; shared admission credits open capacity."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the

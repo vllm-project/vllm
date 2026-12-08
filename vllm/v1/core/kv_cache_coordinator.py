@@ -197,9 +197,8 @@ class KVCacheCoordinator(ABC):
             The number of free slabs to take.
 
         """
-        # Each group's new blocks with its last block, and the prefix hits to
-        # touch, by block pool.
-        demand: dict[BlockPool, list[tuple[int, KVCacheBlock | None]]] = {}
+        # Group demand and prefix hits to touch, by block pool.
+        demand: dict[BlockPool, list[int]] = {}
         hit_blocks: dict[BlockPool, list[KVCacheBlock]] = {}
         for i, manager in enumerate(self.single_type_managers):
             pool = manager.block_pool
@@ -252,8 +251,7 @@ class KVCacheCoordinator(ABC):
                 hits = manager.blocks_to_touch(
                     new_computed_blocks[i], total_computed_tokens
                 )
-            req_last_block = manager.last_block(request_id)
-            demand.setdefault(pool, []).append((num_blocks, req_last_block))
+            demand.setdefault(pool, []).append(num_blocks)
             hit_blocks.setdefault(pool, []).extend(hits)
         return sum(
             pool.get_num_slabs_to_allocate(pool_demand, hit_blocks[pool])

@@ -1024,7 +1024,7 @@ def test_hisparse_reusing_half_a_slab_keeps_its_sibling_resident(sharing):
     pool = coordinator.gpu_pool
     free = pool.slab_pool.get_num_free_slabs()
     assert (old.ref_cnt, sibling.ref_cnt) == (0, 1)
-    assert pool.get_new_blocks(1, sibling) == [old]
+    assert pool.get_new_blocks(1, pool.blocks[old.block_id - 1]) == [old]
     assert pool.slab_pool.get_num_free_slabs() == free
     assert _resident_block_ids(manager, "packed")[2:4] == [0, sibling.block_id]
 
@@ -7760,6 +7760,43 @@ def test_slab_admission_rejects_more_slabs_than_are_free():
     assert manager.block_pool.get_num_free_blocks() == 2
     assert manager.allocate_slots(req, 8 * 16) is not None
     assert manager.block_pool.get_num_free_blocks() == 0
+
+
+@pytest.mark.parametrize("sharing", ["shared", "exclusive"])
+def test_slab_chunked_prefill_completes_at_capacity(tmp_path, sharing):
+    from .utils import create_scheduler
+
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    template = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=128,
+        max_num_batched_tokens=80,
+        max_num_seqs=1,
+        num_blocks=3,
+    )
+    config = make_kv_cache_config(16, 3)
+    config.slab_sharing = sharing
+    config.kv_cache_groups = [
+        replace(g, blocks_per_slab=4) for g in config.kv_cache_groups
+    ]
+    scheduler = Scheduler(
+        vllm_config=template.vllm_config,
+        kv_cache_config=config,
+        block_size=16,
+        collect_stats=True,
+        structured_output_manager=template.structured_output_manager,
+    )
+    request = make_request("a", list(range(112)), 16, sha256)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"a": 80}
+    scheduler.update_from_output(
+        first, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[]])
+    )
+    assert scheduler.schedule().num_scheduled_tokens == {"a": 32}
 
 
 def test_slab_admission_admits_blocks_the_request_already_holds():

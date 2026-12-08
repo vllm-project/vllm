@@ -780,7 +780,7 @@ class HiSparseCoordinator:
         pages = pages[: max(spare_slabs, 0) * k // num_managers]
         if not pages:
             return []
-        blocks = pool._allocate_blocks(len(pages) * num_managers, open_slabs=[])
+        blocks = pool._take_fresh_blocks(len(pages) * num_managers)
         for slot, manager in enumerate(self.resident_managers):
             adopted = manager.adopt_resident_pages(
                 request_id, pages, blocks[slot::num_managers]
