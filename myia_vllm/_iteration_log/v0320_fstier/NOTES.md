@@ -8157,7 +8157,8 @@ Deux limites de cet environnement :
 |---|---|---|
 | octets écrits par token de prompt ÷ ≥ 5 (référence 1,7 Ko) | 311,4 Go / 652,26 M tokens = **477 o/token = ÷3,6** ; 10,2 Go/h | **non atteint** |
 | part servie depuis le disque ≥ 80 % de 2,2 % | 492 704 / 652 256 538 = **0,076 %** | **non atteint** (cause : plafond 0) |
-| aucune assertion, aucune sortie changée | 0 `not found in cache`, 0 `AssertionError`, 0 OOM sur 5 000 lignes | atteint |
+| aucune assertion (crash du moteur) | moteur continu sur toute la fenêtre : `StartedAt` 2026-12-07T05:58:52Z et `RestartCount` 0, relevés le 08/12 15:42Z, soit 33,7 h sans redémarrage — un `Chunk … not found in cache` tue le moteur (5 crashs le 24/10), donc c'est cette continuité qui fait preuve, pas 2 h de log ; plus 0 `not found in cache`, 0 `AssertionError`, 0 OOM sur 5 000 lignes | atteint |
+| aucune sortie changée | aucune comparaison de sortie n'a été menée sur cette fenêtre | **non mesuré** |
 
 Débit selon l'heure : 6 à 23 Go/h dans les 3 h après le redémarrage ; 0,3 à 7,3 Go/h le 08/12 entre 11:24Z et 12:50Z. Supprimés par jour : 470,5 Go (04/12), 231,5 (05/12), 373,6 (06/12), 280,1 (07/12), 169,8 (08/12 jusqu'à 12:50Z). En absolu : ÷4,7 à ÷5,3 contre 47,7 Go/h (référence de l'issue) et 54 Go/h (21/11), à charge non comparable. Incertitude ±4 %. Part de prompt recalculée depuis le boot : 5,8 % (6,0 % le 26/10 en croisière, charge non comparable).
 

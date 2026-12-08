@@ -133,11 +133,13 @@ bas (57 % mesuré sur la fenêtre des deux spawns de calibration, trafic ambiant
 
 | bras | jetons servis par le cache au premier appel | délai |
 |---|---|---|
-| sans amorçage (2 témoins) | 0 pour la toute première conversation ; **10 304** pour la suivante | 6,3 à 10,5 s à froid ; 0,6 s |
+| sans amorçage (2 conversations) | 0 pour la toute première ; **10 304** pour la suivante (**1 témoin sur 2**, le premier valant 0) | 6,3 à 10,5 s à froid ; 0,6 s |
 | amorçage par requête nue (`/v1/completions`) s'arrêtant à la frontière du socle | **10 864** (3 fois sur 3) | 0,6 à 0,9 s |
 | amorçage par requête de chat (socle + « Amorce. ») | **10 864** (2 fois sur 2) | 0,5 s |
 
-**Lecture.** Une requête qui s'arrête à la frontière du socle rend les 10 864 premiers jetons (socle arrondi à 16) réutilisables par toute nouvelle conversation. Le gain sur le hit naturel est de **+560 jetons par premier appel** : l'échantillon du 21/11 (0 jeton servi dans 3 cas sur 6) ne s'est pas reproduit, et la position 10 304 n'est pas expliquée. Socle synthétique : la transposition aux presets réels de sk-agent est supposée.
+**Lecture.** Une requête qui s'arrête à la frontière du socle rend les 10 864 premiers jetons (socle arrondi à 16) réutilisables par toute nouvelle conversation. Le gain sur le hit naturel est de **+560 jetons par premier appel** : l'échantillon du 21/11 (0 jeton servi dans 3 cas sur 6) ne s'est pas reproduit.
+
+**La position 10 304 est expliquée (mesuré le 08/12 15:47Z).** `block_size` vaut **1 472** sur cette prod (`vllm:cache_config_info{block_size="1472", cache_dtype="nvfp4"}`) et **10 304 = 7 × 1 472 exactement**. Un préfixe n'est réutilisable qu'à une frontière de bloc complète : le hit naturel s'arrête donc au plus grand multiple de 1 472 sous le socle. Le 10 864 du bras amorcé n'est pas un multiple de 1 472 : il vaut 16 × 679, soit le socle de 10 867 arrondi à 16, et vient de l'état final de la requête d'amorçage elle-même. Conséquence pratique : le gain de l'amorçage n'est pas un « +560 » fixe mais **le reste du dernier bloc** (de 0 à 1 456 jetons selon où le socle tombe) ; un socle calé sur un multiple de 1 472 devrait être repris sans requête d'amorçage — c'est un réglage de preset, pas un mécanisme. Socle synthétique : la transposition aux presets réels de sk-agent est supposée.
 
 **Décision.** V3 fermée par la mesure ; aucun changement demandé à roo-extensions ; réouverture sur un relevé trafic réel montrant des premiers appels servis à 0. Prochaine cible : V4 (sous-agents, ~78 K jetons de harnais par spawn), session dédiée avant le 15/12.
 
