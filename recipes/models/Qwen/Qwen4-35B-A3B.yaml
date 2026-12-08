@@ -13,6 +13,7 @@ meta:
   default_hardware: b300
   default_variant:
     mi300x: default
+    mi325x: default
     mi350x: bf16
     mi355x: bf16
     m890: bf16
@@ -26,6 +27,7 @@ meta:
     rtx_pro_6000: verified
     dgx_spark_gb10: verified
     mi300x: verified
+    mi325x: supported
     mi350x: verified
     mi355x: verified
     m890: verified
@@ -102,9 +104,9 @@ variants:
     model_id: "Qwen/Qwen4-35B-A3B-FP8"
     precision: fp8
     vram_minimum_gb: 48
-    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, dgx_spark_gb10, mi300x, mi350x, mi355x, m890]
+    supported_hardware: [h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, dgx_spark_gb10, mi300x, mi325x, mi350x, mi355x, m890]
     precision_hardware: {}
-    description: "Official FP8 checkpoint: 39.7 GB model and 20.5 GB N-gram table; the MI350X / MI355X command adds --quantization-config '{\"moe\":\"mxfp4\"}' to re-quantize the routed experts to MXFP4 at load; MI300X serves the FP8 experts as shipped"
+    description: "Official FP8 checkpoint: 39.7 GB model and 20.5 GB N-gram table; the MI350X / MI355X command adds --quantization-config '{\"moe\":\"mxfp4\"}' to re-quantize the routed experts to MXFP4 at load; MI300X and MI325X serve the FP8 experts as shipped"
     hardware_overrides:
       mi350x:
         extra_args:
@@ -121,6 +123,10 @@ variants:
         install:
           pip: false
       mi300x:
+        docker_image: "vllm/vllm-openai-rocm:nightly"
+        install:
+          pip: false
+      mi325x:
         docker_image: "vllm/vllm-openai-rocm:nightly"
         install:
           pip: false
@@ -275,7 +281,7 @@ guide: |
   ## Prerequisites
 
   - **Hardware:** one NVIDIA GPU, such as H200 or datacenter Blackwell (B200,
-    B300, GB200, GB300), one AMD MI300X, MI350X or MI355X, one Zhenwu M890 PPU, or two Zhenwu
+    B300, GB200, GB300), one AMD MI300X, MI325X, MI350X or MI355X, one Zhenwu M890 PPU, or two Zhenwu
     810E PPUs (TP2 with expert parallelism); H100 and DGX Spark (GB10) fit
     the FP8 checkpoint.
     GPU-resident weights take 39.7 GB (FP8) or 72.7 GB (BF16).
@@ -283,7 +289,7 @@ guide: |
     is offloaded to host RAM by default, plus runtime headroom.
   - **vLLM:** the `vllm/vllm-openai:qwen4` Docker image or a nightly wheel
     on NVIDIA, `vllm/vllm-openai-rocm:qwen4` on AMD MI350X and MI355X, the
-    `vllm/vllm-openai-rocm:nightly` image on AMD MI300X, and the Zhenwu PPU
+    `vllm/vllm-openai-rocm:nightly` image on AMD MI300X and MI325X, and the Zhenwu PPU
     image on M890 and 810E.
 
   ## Serving notes
@@ -312,11 +318,13 @@ guide: |
     16 rows (4 requests with MTP) as persistent kernel launches, -22% per
     decode step at concurrency 1; larger steps and prefill take the standard
     path, so it stays on for every workload.
-  - **MI300X:** serves the official FP8 checkpoint as shipped, with the same
+  - **MI300X and MI325X (gfx942):** serve the official FP8 checkpoint as shipped, with the same
     AITER kernels (`VLLM_ROCM_USE_AITER=1`) and the FP8 MTP draft `lm_head`.
     Two parts of the MI350X / MI355X command do not apply and are left out:
     `--monokernel` (gfx950 only; on MI300X the engine stops at startup with an
-    error naming gfx942) and MXFP4 re-quantization of the experts. Use the
+    error naming gfx942) and MXFP4 re-quantization of the experts. MI300X is
+    verified; MI325X has the same 304 CUs and the same command and is listed as
+    supported until it is verified. Use the
     `vllm/vllm-openai-rocm:qwen4` image only on MI350X / MI355X: its native
     extensions carry gfx950 code only.
   - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
