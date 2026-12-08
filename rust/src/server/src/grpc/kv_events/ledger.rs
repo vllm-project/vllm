@@ -1,163 +1,112 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! The block ledger: which blocks are held, and how they chain.
+//! Deterministic parent-first chain decomposition over `(key, parent)` graphs.
 
 use std::collections::VecDeque;
-use std::collections::hash_map::Entry;
 
-use rustc_hash::FxHashMap;
-
-/// What the ledger keeps for one held block.
-#[derive(Debug, Clone)]
-struct Block<T> {
-    /// The block that precedes it, or `None` for the first block of a sequence.
-    parent: Option<u64>,
-    content: T,
-}
-
-/// Blocks in sequence order: `parent` precedes the first, and each block precedes the next.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Chain<T> {
-    pub parent: Option<u64>,
-    /// `(hash, content)` of each block.
-    pub blocks: Vec<(u64, T)>,
-}
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Not a slot: the end of a list of children.
 const NONE: u32 = u32::MAX;
 
-/// The blocks held in one place, keyed by the engine's block hash.
-///
-/// A block is held or it is not: a second store changes nothing, and one remove drops it.
-/// `T` is the caller's value for a block, fixed by the block's first store.
-///
-/// Blocks sit in the order they were stored, except those a remove has moved. The blocks of
-/// a sequence are therefore usually next to each other, which is what makes
-/// [`chains`](Self::chains) a mostly sequential read.
-#[derive(Debug, Clone)]
-pub(super) struct Ledger<T> {
-    /// Every held block with its hash. A remove fills its slot with the last block.
-    slots: Vec<(u64, Block<T>)>,
-    /// Block hash to slot.
-    index: FxHashMap<u64, u32>,
+/// Block hashes in sequence order: `parent` precedes the first, and each block precedes the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Chain {
+    pub parent: Option<u64>,
+    pub keys: Vec<u64>,
 }
 
-impl<T> Default for Ledger<T> {
-    fn default() -> Self {
-        Self {
-            slots: Vec::new(),
-            index: FxHashMap::default(),
-        }
-    }
-}
-
-impl<T: Clone> Ledger<T> {
-    pub fn get(&self, hash: u64) -> Option<&T> {
-        let at = *self.index.get(&hash)?;
-        Some(&self.slots[at as usize].1.content)
-    }
-
-    pub fn get_mut(&mut self, hash: u64) -> Option<&mut T> {
-        let at = *self.index.get(&hash)?;
-        Some(&mut self.slots[at as usize].1.content)
+/// Returns the keys in `nodes` (`(key, parent)`) reachable from a root (`parent == None`),
+/// ordered into maximal unbranched chains so that every chain comes after the chain holding
+/// its parent. Deterministic: ordered by key, independent of input order.
+pub(super) fn chains(nodes: &[(u64, Option<u64>)]) -> Vec<Chain> {
+    let mut slot_of: FxHashMap<u64, u32> =
+        FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+    for (at, &(key, _)) in nodes.iter().enumerate() {
+        let slot = u32::try_from(at)
+            .ok()
+            .filter(|&slot| slot != NONE)
+            .expect("snapshot graph holds fewer than 2^32 - 1 blocks");
+        slot_of.insert(key, slot);
     }
 
-    /// Records `hash` as held. The first store of a block fixes its `content` and `parent`.
-    pub fn store(&mut self, hash: u64, content: T, parent: Option<u64>) {
-        if let Entry::Vacant(slot) = self.index.entry(hash) {
-            let at = u32::try_from(self.slots.len())
-                .ok()
-                .filter(|&at| at != NONE)
-                .expect("a ledger holds fewer than 2^32 - 1 blocks");
-            slot.insert(at);
-            self.slots.push((hash, Block { parent, content }));
-        }
-    }
-
-    /// Drops `hash`. Returns whether it was held.
-    pub fn remove(&mut self, hash: u64) -> bool {
-        let Some(at) = self.index.remove(&hash) else {
-            return false;
+    let mut first_child = vec![NONE; nodes.len()];
+    let mut next_sibling = vec![NONE; nodes.len()];
+    let mut roots = Vec::new();
+    for (at, &(_, parent)) in nodes.iter().enumerate() {
+        let Some(parent) = parent else {
+            roots.push(at as u32);
+            continue;
         };
-        self.slots.swap_remove(at as usize);
-        // The last block now sits in the freed slot, unless the freed slot was the last.
-        if let Some(&(moved, _)) = self.slots.get(at as usize) {
-            self.index.insert(moved, at);
+        if let Some(&parent_at) = slot_of.get(&parent) {
+            next_sibling[at] = first_child[parent_at as usize];
+            first_child[parent_at as usize] = at as u32;
         }
-        true
     }
 
-    /// The blocks that chain back to the start of a sequence, as chains ordered so that each
-    /// comes after the chain that holds its parent.
-    ///
-    /// A block whose parent is not held is left out, with everything after it: a prefix index
-    /// cannot hold a block it cannot reach. The same blocks always give the same chains in
-    /// the same order, wherever they sit. Walks every block, so call it on a copy, off the
-    /// thread that applies events.
-    pub fn chains(&self) -> Vec<Chain<T>> {
-        // Each block's children as a list of slots: `first_child` starts the list of the
-        // block in that slot, and `next_sibling` continues it.
-        let mut first_child = vec![NONE; self.slots.len()];
-        let mut next_sibling = vec![NONE; self.slots.len()];
-        let mut roots = Vec::new();
-        for (at, (_, block)) in self.slots.iter().enumerate() {
-            let Some(parent) = block.parent else {
-                roots.push(at as u32);
+    let key_at = |slot: u32| nodes[slot as usize].0;
+    roots.sort_unstable_by_key(|&slot| key_at(slot));
+
+    let mut result = Vec::new();
+    let mut queue = VecDeque::from(roots);
+    while let Some(start) = queue.pop_front() {
+        let (first, parent) = nodes[start as usize];
+        let mut keys = vec![first];
+        let mut tail = start;
+        let branches = loop {
+            let child = first_child[tail as usize];
+            if child != NONE && next_sibling[child as usize] == NONE {
+                keys.push(nodes[child as usize].0);
+                tail = child;
                 continue;
-            };
-            // Blocks stored together sit together, so the parent is usually in a neighbouring
-            // slot and needs no lookup. A hash is held once, so a neighbour with the parent's
-            // hash is the parent.
-            let holds_parent =
-                |slot: usize| matches!(self.slots.get(slot), Some(&(hash, _)) if hash == parent);
-            let parent_at = if at > 0 && holds_parent(at - 1) {
-                Some(at - 1)
-            } else if holds_parent(at + 1) {
-                Some(at + 1)
-            } else {
-                self.index.get(&parent).map(|&slot| slot as usize)
-            };
-            if let Some(parent_at) = parent_at {
-                next_sibling[at] = first_child[parent_at];
-                first_child[parent_at] = at as u32;
             }
-        }
-        // Order by hash, never by slot: the result must not depend on where blocks sit.
-        let hash = |slot: u32| self.slots[slot as usize].0;
-        roots.sort_unstable_by_key(|&slot| hash(slot));
-
-        // A block is queued only through its parent's list, and only from a parent that was
-        // itself reached, so each block is visited once and a parent cycle is never entered.
-        let mut chains = Vec::new();
-        let mut queue = VecDeque::from(roots);
-        while let Some(start) = queue.pop_front() {
-            let (first, block) = &self.slots[start as usize];
-            let mut blocks = vec![(*first, block.content.clone())];
-            let mut tail = start;
-            let branches = loop {
-                let child = first_child[tail as usize];
-                if child != NONE && next_sibling[child as usize] == NONE {
-                    let (hash, block) = &self.slots[child as usize];
-                    blocks.push((*hash, block.content.clone()));
-                    tail = child;
-                    continue;
-                }
-                let mut children = Vec::new();
-                let mut next = child;
-                while next != NONE {
-                    children.push(next);
-                    next = next_sibling[next as usize];
-                }
-                children.sort_unstable_by_key(|&slot| hash(slot));
-                break children;
-            };
-            chains.push(Chain {
-                parent: block.parent,
-                blocks,
-            });
-            queue.extend(branches);
-        }
-        chains
+            let mut children = Vec::new();
+            let mut next = child;
+            while next != NONE {
+                children.push(next);
+                next = next_sibling[next as usize];
+            }
+            children.sort_unstable_by_key(|&slot| key_at(slot));
+            break children;
+        };
+        result.push(Chain { parent, keys });
+        queue.extend(branches);
     }
+    result
+}
+
+/// Returns the subset of `keys` whose ancestor chain stays within `keys` all the way to a root.
+pub(super) fn rooted_subset(
+    keys: &FxHashSet<u64>,
+    parent_of: impl Fn(u64) -> Option<Option<u64>>,
+) -> FxHashSet<u64> {
+    let mut state: FxHashMap<u64, bool> =
+        FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+    let mut path = Vec::new();
+    for &key in keys {
+        if state.contains_key(&key) {
+            continue;
+        }
+        path.clear();
+        let mut cur = key;
+        let reachable = loop {
+            if let Some(&known) = state.get(&cur) {
+                break known;
+            }
+            if !keys.contains(&cur) || path.contains(&cur) {
+                break false;
+            }
+            path.push(cur);
+            match parent_of(cur) {
+                Some(None) => break true,
+                Some(Some(parent)) => cur = parent,
+                None => break false,
+            }
+        };
+        for node in &path {
+            state.insert(*node, reachable);
+        }
+    }
+    state.into_iter().filter_map(|(key, ok)| ok.then_some(key)).collect()
 }

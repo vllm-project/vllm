@@ -4683,8 +4683,10 @@ fn kv_snapshot_store(hashes: &[u64], token_ids: &[u32]) -> pb::BlockStored {
 }
 
 /// The snapshot of rank 0, once the service has connected to the publisher:
-/// its stores and its end.
-async fn kv_snapshot(service: &KvEventsServiceImpl) -> (Vec<pb::BlockStored>, pb::KvSnapshotEnd) {
+/// its events and its end.
+async fn kv_snapshot_events(
+    service: &KvEventsServiceImpl,
+) -> (Vec<pb::KvCacheEvent>, pb::KvSnapshotEnd) {
     use pb::get_kv_snapshot_response::Item;
     use pb::kv_events_server::KvEvents as _;
 
@@ -4699,24 +4701,30 @@ async fn kv_snapshot(service: &KvEventsServiceImpl) -> (Vec<pb::BlockStored>, pb
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    let mut stores = Vec::new();
+    let mut events = Vec::new();
     loop {
         match responses.next().await.expect("a snapshot ends with `end`").unwrap().item {
-            Some(Item::Blocks(blocks)) => {
-                for event in blocks.events {
-                    match event.event {
-                        Some(pb::kv_cache_event::Event::BlockStored(store)) => stores.push(store),
-                        other => panic!("expected BlockStored in GPU-only snapshot, got {other:?}"),
-                    }
-                }
-            }
+            Some(Item::Blocks(blocks)) => events.extend(blocks.events),
             Some(Item::End(end)) => {
                 assert!(responses.next().await.is_none());
-                return (stores, end);
+                return (events, end);
             }
             None => panic!("an empty snapshot response"),
         }
     }
+}
+
+/// The `BlockStored` events of rank 0's snapshot, asserting no `BlockRemoved` was emitted.
+async fn kv_snapshot(service: &KvEventsServiceImpl) -> (Vec<pb::BlockStored>, pb::KvSnapshotEnd) {
+    let (events, end) = kv_snapshot_events(service).await;
+    let stores = events
+        .into_iter()
+        .map(|event| match event.event {
+            Some(pb::kv_cache_event::Event::BlockStored(store)) => store,
+            other => panic!("expected BlockStored in GPU-only snapshot, got {other:?}"),
+        })
+        .collect();
+    (stores, end)
 }
 
 /// Reads `stream` up to its batch numbered `sequence_number`.
@@ -4858,4 +4866,89 @@ async fn kv_snapshot_can_be_opted_out_and_the_stream_still_works() {
     assert_eq!(status.code(), Code::FailedPrecondition);
     let mut live = subscribe_kv_events(&service).await.unwrap();
     publish_kv_events_until_received(&mut publisher, 0, &mut live).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_snapshot_tracks_offload_tiers_and_teaches_evicted_ancestors() {
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut publisher = MockKvEventPublisher::bind(&ipc).await;
+    let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
+    assert!(kv_snapshot(&service).await.1.complete);
+    let mut live = subscribe_kv_events(&service).await.unwrap();
+    publish_kv_events_until_received(&mut publisher, 0, &mut live).await;
+
+    // Store [1 -> 2 -> 3] on GPU, offload 2 to CPU via placeholder and 3 to local STORAGE,
+    // then evict 1, 2, 3 from GPU.
+    publisher
+        .publish(
+            1,
+            &kv_event_batch(vec![KvCacheEvent::BlockStored(kv_blocks_stored(
+                &[1, 2, 3],
+                None,
+                &[11, 12, 13],
+            ))]),
+        )
+        .await;
+    publisher
+        .publish(
+            2,
+            &kv_event_batch(vec![
+                KvCacheEvent::BlockRemoved(BlockRemoved {
+                    block_hashes: vec![
+                        ExternalBlockHash::Unsigned(3),
+                        ExternalBlockHash::Unsigned(2),
+                        ExternalBlockHash::Unsigned(1),
+                    ],
+                    medium: Some("GPU".to_string()),
+                    ..Default::default()
+                }),
+                KvCacheEvent::BlockStored(BlockStored {
+                    block_hashes: vec![ExternalBlockHash::Unsigned(2)],
+                    parent_block_hash: None,
+                    token_ids: vec![],
+                    block_size: 0,
+                    medium: Some("CPU".to_string()),
+                    locality: Some("LOCAL".to_string()),
+                    ..Default::default()
+                }),
+                KvCacheEvent::BlockStored(BlockStored {
+                    block_hashes: vec![ExternalBlockHash::Unsigned(3)],
+                    parent_block_hash: Some(ExternalBlockHash::Unsigned(2)),
+                    token_ids: vec![13],
+                    block_size: 1,
+                    medium: Some("STORAGE".to_string()),
+                    locality: Some("LOCAL".to_string()),
+                    ..Default::default()
+                }),
+            ]),
+        )
+        .await;
+    read_kv_events_up_to(&mut live, 2).await;
+
+    let (events, end) = kv_snapshot_events(&service).await;
+    assert_eq!((end.next_sequence_number, end.complete), (3, true));
+    // Pass 1: GPU teaching store for 1, CPU full store for 2, STORAGE full store for 3.
+    // Pass 2: GPU remove for 1.
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        &events[0].event,
+        Some(pb::kv_cache_event::Event::BlockStored(s))
+            if s.medium.as_deref() == Some("GPU") && s.token_ids == vec![11]
+    ));
+    assert!(matches!(
+        &events[1].event,
+        Some(pb::kv_cache_event::Event::BlockStored(s))
+            if s.medium.as_deref() == Some("CPU") && s.block_size == 1 && s.token_ids == vec![12]
+    ));
+    assert!(matches!(
+        &events[2].event,
+        Some(pb::kv_cache_event::Event::BlockStored(s))
+            if s.medium.as_deref() == Some("STORAGE") && s.token_ids == vec![13]
+    ));
+    assert!(matches!(
+        &events[3].event,
+        Some(pb::kv_cache_event::Event::BlockRemoved(r))
+            if r.medium.as_deref() == Some("GPU")
+                && r.block_hashes.len() == 1
+    ));
 }

@@ -24,18 +24,20 @@ service KvEvents {
   //   shutting down.
   rpc SubscribeKvEvents (SubscribeKvEventsRequest) returns (stream KvEventBatch) {}
 
-  // Streams the blocks that one data-parallel rank's full-attention device
-  // cache (medium `GPU`, `kv_cache_spec_kind` unset or `full_attention`,
-  // `mla_attention`, or `sink_full_attention`) holds, as the stores that
-  // recreate them: applied in order to an empty state, they give the state
-  // after every batch numbered below `end.next_sequence_number`. A block
-  // follows its parent, and a block held more than once is stored once per
-  // copy. Left out: non-full-attention groups (such as `mamba` and
-  // `sliding_window`), other media, a block whose parent is not held (with its
-  // copies), and the blocks of a store whose tokens do not divide evenly among
-  // its blocks. A client that loaded the snapshot can therefore drop such a
-  // block while the cache still holds a copy. The last response is `end`; a
-  // stream that ends without it is not a snapshot.
+  // Streams the blocks that one data-parallel rank's full-attention cache
+  // groups (`kv_cache_spec_kind` unset or `full_attention`, `mla_attention`,
+  // or `sink_full_attention`) hold across GPU and offloaded tiers (such as
+  // `CPU` and `STORAGE`), as the events that recreate them: applied in order
+  // to an empty state, they give the state after every batch numbered below
+  // `end.next_sequence_number`. Every `BlockStored` carries `token_ids` and
+  // follows its parent; a block held more than once in a scope is stored once
+  // per copy. When an offloaded block's ancestor was evicted from all tiers,
+  // the snapshot emits a `GPU` `BlockStored` for that ancestor before its
+  // descendants and a matching `BlockRemoved` afterward. Left out:
+  // non-full-attention groups (such as `mamba` and `sliding_window`), a GPU
+  // block whose GPU parent is no longer held, and a token-less offload store
+  // whose tokens were not learned before eviction. The last response is `end`;
+  // a stream that ends without it is not a snapshot.
   //
   // To follow the cache from a snapshot: subscribe, wait for the response
   // headers, take the snapshot, discard batches numbered below
@@ -69,9 +71,9 @@ message GetKvSnapshotResponse {
 }
 
 message KvSnapshotBlocks {
-  // Events that recreate the cached blocks in order (`BlockStored`, without
-  // `session_id`; future offload-tier snapshots may also include
-  // `BlockRemoved` for evicted ancestors).
+  // `BlockStored` events (parents first, always with `token_ids` and without
+  // `session_id`) followed by `BlockRemoved` events for any evicted ancestors
+  // temporarily taught so offloaded descendants can chain back to a root.
   repeated KvCacheEvent events = 1;
 }
 
@@ -79,9 +81,8 @@ message KvSnapshotEnd {
   // The first batch the snapshot does not include.
   uint64 next_sequence_number = 1;
   // False when the server missed batches (pre-gap blocks are cleared), hit a
-  // digest suffix collision, or exceeded its ledger block cap, so the
-  // snapshot may lack blocks the cache holds. True again once the engine
-  // clears its GPU cache.
+  // digest suffix collision, or shed lower-tier entries at the ledger cap.
+  // True again once every affected medium clears its cache.
   bool complete = 2;
 }
 
