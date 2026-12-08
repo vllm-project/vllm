@@ -1015,6 +1015,7 @@ steps:
   - tests/entrypoints/common
   - vllm/platforms/rocm.py
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - pytest -v -s tests/entrypoints/unit_tests
   - pytest -v -s tests/entrypoints/rl/weight_transfer
   - pytest -v -s tests/entrypoints/launchers
@@ -1032,6 +1033,7 @@ steps:
   - vllm/
   - tests/entrypoints/openai/responses
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - pytest -v -s tests/entrypoints/openai/responses
 
 - label: ":amd: (MI300 DPX) Entrypoints Integration (Multimodal)"
@@ -1046,6 +1048,7 @@ steps:
   - vllm/
   - tests/entrypoints/multimodal
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/multimodal
 
@@ -3384,6 +3387,7 @@ steps:
   - vllm/
   - tests/entrypoints/llm
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
@@ -3409,6 +3413,7 @@ steps:
   - tests/entrypoints/scale_out
   - tests/entrypoints/rl
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
@@ -3435,6 +3440,7 @@ steps:
   - vllm/
   - tests/entrypoints/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
@@ -3460,6 +3466,7 @@ steps:
   - vllm/
   - tests/entrypoints/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/openai/chat_completion
 
@@ -3479,6 +3486,7 @@ steps:
   - tests/entrypoints/cohere
   - tests/entrypoints/generate
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - pytest -v -s tests/tool_use
   - pytest -v -s tests/entrypoints/tool_parsers
   - pytest -v -s tests/entrypoints/generate
@@ -3502,6 +3510,7 @@ steps:
   - vllm/platforms/rocm.py
   - vllm/model_executor/model_loader/
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - bash tools/install_torchcodec_rocm.sh || exit 1
   - pytest -s tests/entrypoints/openai/correctness/
 
@@ -3517,6 +3526,7 @@ steps:
   - tests/entrypoints/speech_to_text
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/speech_to_text
 
@@ -3532,6 +3542,7 @@ steps:
   - tests/entrypoints/multimodal
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/multimodal
 
@@ -3548,6 +3559,7 @@ steps:
   - tests/entrypoints/pooling
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/pooling --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
 
