@@ -12,16 +12,14 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Uint32
+from cutlass import BFloat16, Float32, Int32
 from cutlass.cute.nvgpu import CacheEvictionPriority, CopyG2ROp
 from cutlass.cute.nvgpu.warp import LdMatrix8x8x16bOp, StMatrix8x8x16bOp
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
+from vllm.cute_utils import mma_sync
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import (
     assert_not_capturing,
-)
-from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (
-    mma_m16n8k16_bf16,
 )
 
 SUBPAGE = 16  # MMA N-tile sub-page size
@@ -275,33 +273,31 @@ class ErgoSwaKernel:
         row_sum = [Float32(0.0), Float32(0.0)]
 
         if has_page:
-            qw = cute.recast_tensor(q_frag, Uint32)  # [word, half, row]
-            kvw = cute.recast_tensor(kv_frag, Uint32)  # [word, half, K/V, token row]
+            # The m16n8k16 A fragment of Q for k-step k of half h:
+            # [element, row, word pair] = dims 4 k + 2 pair + element.
+            q_a = cute.make_tensor(
+                q_frag.iterator,
+                cute.make_layout(
+                    ((2, 2, 2), 4, halves), stride=((1, CHUNK * halves, 2), 4, CHUNK)
+                ),
+            )
 
             # S = Q K^T: thread holds keys 2 t, 2 t + 1 (+ 8 j) of rows g, g + 8.
             s = [[], []]
+            qk = cute.make_rmem_tensor(cute.make_layout((4, 2)), Float32)
             for j in cutlass.range_constexpr(2):
-                qk = [(Float32(0.0),) * 4, (Float32(0.0),) * 4]
+                qk.fill(0.0)
                 for h in cutlass.range_constexpr(halves):
                     for k in cutlass.range_constexpr(4):
-                        a = (
-                            qw[2 * k, h, 0],
-                            qw[2 * k, h, 1],
-                            qw[2 * k + 1, h, 0],
-                            qw[2 * k + 1, h, 1],
-                        )
-                        qk[k // 2] = mma_m16n8k16_bf16(
-                            a,
-                            kvw[2 * k, h, 0, j],
-                            kvw[2 * k + 1, h, 0, j],
-                            qk[k // 2],
-                            ordered=True,
+                        k_b = cute.local_tile(kv_frag[None, h, 0, j], (4,), (k,))
+                        qk[None, k // 2].store(
+                            mma_sync(q_a[None, k, h], k_b, qk[None, k // 2])
                         )
                 for e in cutlass.range_constexpr(2):
                     key = pg * SUBPAGE + 2 * t + 8 * j + e
                     for i in cutlass.range_constexpr(2):
                         ok = (key <= lims[i]) & (key >= lows[i])
-                        sc = qk[0][2 * i + e] + qk[1][2 * i + e]
+                        sc = qk[2 * i + e, 0] + qk[2 * i + e, 1]
                         s[i].append(cutlass.select_(ok, sc * scale_log2, NEG_INF))
 
             # Softmax over this sub-page. A warp sees one sub-page, so there is
@@ -323,9 +319,6 @@ class ErgoSwaKernel:
                         s[i][idx] - row_max[i], fastmath=True
                     )
                     row_sum[i] = row_sum[i] + p[idx % 2, i, idx // 2]
-            p_bf16 = cute.make_rmem_tensor(cute.make_layout(8), BFloat16)
-            p_bf16.store(p.load().to(BFloat16))
-            pw = cute.recast_tensor(p_bf16, Uint32)
 
             # V is token-major in registers; the B fragment of P V wants it
             # dim-major. Transpose its 8x8 matrices through smem: stmatrix x4
@@ -354,21 +347,19 @@ class ErgoSwaKernel:
             cute.arch.sync_warp()
             for grp, (k, h, r) in enumerate(groups):
                 cute.copy(ldsm, lane_rows[None, grp], vt_flat[None, k, h, r])
-            vtw = cute.recast_tensor(vt_frag, Uint32)  # [word, half, token row]
+            # The B fragment for n-tile (word w, half h): [element, token row].
+            vt_b = cute.make_tensor(
+                vt_frag.iterator,
+                cute.make_layout(
+                    ((2, 2), 8, halves), stride=((1, CHUNK * halves), 2, CHUNK)
+                ),
+            )
 
             # O += P V, one n8 tile (8 dims) at a time.
-            a = (pw[0], pw[1], pw[2], pw[3])
+            p_a = p.load().to(BFloat16)
             for n in cutlass.range_constexpr(d // 8):
-                w, h = n % 8, n // 8
-                pv = mma_m16n8k16_bf16(
-                    a,
-                    vtw[w, h, 0],
-                    vtw[w, h, 1],
-                    tuple(o[i] for i in range(4 * n, 4 * n + 4)),
-                    ordered=True,
-                )
-                for i in cutlass.range_constexpr(4):
-                    o[4 * n + i] = pv[i]
+                o_n = o[None, None, n]
+                o_n.store(mma_sync(p_a, vt_b[None, n % 8, n // 8], o_n))
 
         if rank < n_active:
             # Stash this warp's partial (O, m, l) for rows g and g + 8.
