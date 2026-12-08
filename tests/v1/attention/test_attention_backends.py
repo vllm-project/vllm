@@ -1666,8 +1666,15 @@ def test_flashinfer_varlen_cudagraph_capability(
     if bound is not None:
         # A wrapper forcing NEVER inherits the override but not the bound.
         chunked_local = create_chunked_local_attention_backend(fi.FlashInferBackend, 16)
-        wrapped_cls = chunked_local.get_builder_cls()
-        assert wrapped_cls.get_varlen_cudagraph_max_query_len(config, spec) is None
+        for backend_cls, backend_bound in (
+            (fi.FlashInferBackend, bound),
+            (chunked_local, None),
+        ):
+            instance = object.__new__(backend_cls)
+            vars(instance).update(
+                vllm_config=config, kv_cache_spec=spec, metadata_builder=builder_cls
+            )
+            assert instance.get_varlen_cudagraph_max_query_len() == backend_bound
 
 
 @pytest.mark.parametrize(

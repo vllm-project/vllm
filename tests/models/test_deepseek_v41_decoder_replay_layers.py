@@ -8,7 +8,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed.parallel_state import GraphCaptureContext
@@ -37,21 +36,21 @@ WINDOW = 128
 REPLAY_ROWS = [0, *range(301 - WINDOW, 301), *range(301, 401)]
 
 
-def _context(metadata):
+def _context(attn_backends):
     return ForwardContext(
         no_compile_layers={},
-        attn_backends=legacy_attn_backends(metadata),
+        attn_backends=attn_backends,
         slot_mapping={},
         is_padding=torch.zeros(NUM_TOKENS, dtype=torch.bool, device=DEVICE),
     )
 
 
-def _set_replay_batch(layers, rows, metadata):
+def _set_replay_batch(layers, rows, attn_backends):
     layers.replay_batch = ReplayBatch(
         torch.tensor(rows, device=DEVICE),
         ForwardContext(
             no_compile_layers={},
-            attn_backends=legacy_attn_backends(metadata),
+            attn_backends=attn_backends,
             slot_mapping={},
         ),
     )
@@ -82,7 +81,7 @@ def test_run_gathers_states():
     def run_layers(hidden_states, positions, input_ids, pre_mix, post, res, residual):
         seen["hidden_states"] = hidden_states.clone()
         replay_context = get_forward_context()
-        seen["attn_metadata"] = replay_context.attn_metadata
+        seen["attn_backends"] = replay_context.attn_backends
         seen["is_padding"] = replay_context.is_padding
         return residual, pre_mix
 
@@ -100,7 +99,7 @@ def test_run_gathers_states():
     write_batch_kv.assert_called_once_with(*states)
     rows = torch.tensor(REPLAY_ROWS, device=DEVICE)
     assert torch.equal(seen["hidden_states"], hidden[rows])
-    assert seen["attn_metadata"] is sub and seen["is_padding"] is None
+    assert seen["attn_backends"] is sub and seen["is_padding"] is None
     assert len(outputs) == 2 and outputs[0].shape == residual.shape
     assert torch.equal(outputs[0][rows], residual[rows])
     assert outputs[0][1:173].abs().sum() == 0
@@ -110,7 +109,7 @@ def test_no_replay_batch_runs_the_whole_batch():
     seen = {}
 
     def run_layers(hidden_states, *rest):
-        seen["attn_metadata"] = get_forward_context().attn_metadata
+        seen["attn_backends"] = get_forward_context().attn_backends
         return (hidden_states,)
 
     write_batch_kv = MagicMock()
@@ -119,7 +118,7 @@ def test_no_replay_batch_runs_the_whole_batch():
     full = object()
     with override_forward_context(_context(full)):
         (output,) = layers(*states)
-    assert output is states[0] and seen["attn_metadata"] is full
+    assert output is states[0] and seen["attn_backends"] is full
     write_batch_kv.assert_not_called()
 
 
