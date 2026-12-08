@@ -99,7 +99,8 @@ if TYPE_CHECKING:
 
 
 def _uses_solospec(vllm_config: VllmConfig) -> bool:
-    """Whether the SoloSpec speculator drafts with this model."""
+    """Whether the SoloSpec speculator drafts with this model. Its attention
+    layers are then built for the draft pass too."""
     speculative_config = vllm_config.speculative_config
     return speculative_config is not None and speculative_config.method == "solospec"
 
@@ -515,7 +516,16 @@ class NemotronHAttention(nn.Module):
         sliding_window = getattr(config, "sliding_window", None)
 
         attn_backend: type[AttentionBackend] | None = None
-        if _uses_tree_verification():
+        uses_solospec = _uses_solospec(get_current_vllm_config())
+        if uses_solospec and _uses_tree_verification():
+            from ..nvidia.solospec_tree import SoloSpecTreeFlashInferBackend
+
+            attn_backend = SoloSpecTreeFlashInferBackend
+        elif uses_solospec:
+            from ..nvidia.solospec_attention import SoloSpecFlashInferBackend
+
+            attn_backend = SoloSpecFlashInferBackend
+        elif _uses_tree_verification():
             from ..nvidia.tree_attention import TreeVerifyFlashInferBackend
 
             attn_backend = TreeVerifyFlashInferBackend

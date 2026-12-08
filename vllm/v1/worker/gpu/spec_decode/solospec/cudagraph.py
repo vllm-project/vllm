@@ -42,12 +42,6 @@ class SoloSpecCudaGraphManager(CudaGraphManager):
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
             num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
-            if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                # Attention and Mamba run eagerly between the pieces, so the
-                # capture needs no metadata, and a size need not hold blocks.
-                return lambda cg_mode: forward_fn(
-                    num_reqs, num_tokens, None, None, cg_mode
-                )
 
             input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
             # Dummy slots are padding, so the capture writes no KV.
