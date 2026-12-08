@@ -357,6 +357,16 @@ pub struct ServerUnsupportedArgs {
     )]
     pub trust_request_mm_kwargs: Option<Unsupported>,
 
+    /// Reuse caller-supplied prompt token ids without a KV transfer connector.
+    /// The Python frontend owns this opt-in; the Rust frontend does not implement it.
+    #[arg(
+        long,
+        visible_alias = "no-enable-prompt-token-ids",
+        default_missing_value = "true",
+        num_args = 0..=1
+    )]
+    pub enable_prompt_token_ids: Option<Unsupported>,
+
     /// The role name to return if `request.add_generation_prompt=true`.
     #[arg(long)]
     pub response_role: Option<Unsupported>,
@@ -493,4 +503,11 @@ pub struct ServerUnsupportedArgs {
     /// only through `VLLM_LORA_RESOLVER_HF_REPO_LIST`.
     #[arg(long, hide = true, env = "VLLM_LORA_RESOLVER_HF_REPO_LIST")]
     pub lora_resolver_hf_repo_list: Option<Unsupported>,
+
+    /// Total seconds the API server waits for all endpoint plugin `stop` hooks
+    /// during shutdown.
+    ///
+    /// Accepted as a no-op: the Rust frontend does not load endpoint plugins.
+    #[arg(long)]
+    pub endpoint_plugin_stop_timeout: Option<Noop>,
 }
