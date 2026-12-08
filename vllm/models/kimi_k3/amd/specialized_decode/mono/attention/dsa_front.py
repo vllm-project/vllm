@@ -29,8 +29,8 @@ inputs land, not at a grid-wide barrier:
     score (a CTA a (request, 64-token index page) task)
                         FP4 MFMAs of the request's long rows' queries (with
                         `dcp` every row's: the rank's key shard) against the
-                        page, ReLU^2, the weighted sum over heads -> fp32
-                        `scores`
+                        page, ReLU (x + |x|, the head weights halved), the
+                        weighted sum over heads -> fp32 `scores`
     select (the last S CTAs, a row each; the split pass first, on S x `slices`
             CTAs)
                         rows of at most TOPK tokens take every position (-1
@@ -947,12 +947,11 @@ def hadd(c, b):
 
 
 def put_topk(c, v, i):
-    """`topk_out` word i := v; with `sg` past the per-XCD caches, where the
-    select CTA reads its row back (`push_scores`)."""
-    if const_expr(c["SG"]):
-        bo.buffer_store(v, rsrc(c["args"]["topk_out"]), i, cache_modifier=CM_DEV)
-    if const_expr(not c["SG"]):
-        bo.buffer_store(v, rsrc(c["args"]["topk_out"]), i)
+    """`topk_out` word i := v, past the per-XCD caches: with `sg` the select
+    CTA reads its row back (`push_scores`), and without it a row's split pass
+    and its `select_slow` fallback (another CTA, maybe another XCD) both write
+    the row's first positions; plain stores could leave a stale line."""
+    bo.buffer_store(v, rsrc(c["args"]["topk_out"]), i, cache_modifier=CM_DEV)
 
 
 @traced

@@ -224,8 +224,13 @@ def wide_dsa_modes(widths, default: str = WIDE_DSA_DEFAULT) -> dict[int, str]:
         modes = {} if spec in ("", "0") else dict.fromkeys(widths, spec)
     else:
         modes = {}
-        for part in spec.split(","):
-            w, _, mode = part.strip().partition(":")
+        for part in filter(None, (x.strip() for x in spec.split(","))):
+            w, _, mode = part.partition(":")
+            if not w.strip().isdigit() or not mode.strip():
+                raise ValueError(
+                    f"VLLM_KIMI_SD_WIDE_DSA={spec!r}: {part!r} is not <width>:<mode>"
+                )
+            mode = mode.strip()
             if mode != "0":
                 modes[int(w)] = mode
     bad = sorted(set(modes.values()) - set(WIDE_DSA_MODES))
@@ -699,6 +704,11 @@ def front_reasons(layer, runner: MonoRunner) -> list[str]:
             ),
             "weights other than bf16 at K3.1's shapes",
         ),
+        (
+            # the kernel reads the projection weights by row pitch = K
+            any(t is not None and not t.is_contiguous() for t, _ in shapes[:6]),
+            "non-contiguous projection weights",
+        ),
         (not getattr(ix, "use_fp4", False), "an FP8 indexer cache (MXFP4 only)"),
         (
             not isinstance(ix.k_index_norm, KimiK3DSAIndexerKNorm),
@@ -1032,7 +1042,7 @@ class DsaM1Layer(MlaOpsLayer):
                 "(VLLM_KIMI_SD_DSA_FRONT: dsa_front past them)",
                 rows,
             )
-        elif front_on():
+        elif front_on() and self.front_allowed():
             why = front_reasons(layer, runner)
             if not front_fits(width, self.q):
                 why.append(f"{width} rows a step")
@@ -1069,6 +1079,11 @@ class DsaM1Layer(MlaOpsLayer):
                         runner.dcp,
                         width,
                     )
+
+    def front_allowed(self) -> bool:
+        """Whether this layer may build ``dsa_front`` (decided before its
+        buffers are grown)."""
+        return True
 
     def pre_chunked(self) -> bool:
         """D1a a chunk of rows a launch past its rows."""
@@ -1205,6 +1220,10 @@ class DsaM1Layer(MlaOpsLayer):
         out = self.post(core, prefix_sum, block_residual, m1b_in, dsa_in)
         if (
             verify_on()
+            # at DCP8 vLLM's DSA layer leaves q_concat_buffer unwritten (its
+            # query goes through the DCP all-gather): the check would compare
+            # against a stale buffer
+            and self.runner.dcp == 1
             and hidden_states is not None
             and not torch.cuda.is_current_stream_capturing()
         ):
@@ -1365,12 +1384,8 @@ class WideDsaLayer(DsaM1Layer):
     rows on MI355X `aiter` does."""
 
     def __init__(self, layer, runner: MonoRunner, width: int, mode: str = "k2"):
-        import os
-
         assert mode in WIDE_DSA_MODES, mode
         super().__init__(layer, runner, width)
-        if os.environ.get("VLLM_KIMI_SD_WIDE_DSA_FRONT", "1") == "0":
-            self.front = None
         self.experts = mode != "aiter"
         if not self.experts:
             from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import moe
@@ -1389,6 +1404,12 @@ class WideDsaLayer(DsaM1Layer):
                 "run as vLLM's at width %d (K2 up to the MoE front)",
                 width,
             )
+
+    def front_allowed(self) -> bool:
+        import os
+
+        # read in DsaM1Layer.__init__: =0 builds no DsaFront (no buffers grown)
+        return os.environ.get("VLLM_KIMI_SD_WIDE_DSA_FRONT", "1") != "0"
 
     def pre_chunked(self) -> bool:
         return self.width <= wide_pre_rows()

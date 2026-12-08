@@ -135,7 +135,16 @@ def _wrap_load_model(stock):
 
         on = runtime.enabled()
         if on:
-            runtime.keep_backbone_uncompiled()
+            why = runtime.platform_reason(getattr(self, "device", None))
+            if why is None:
+                runtime.keep_backbone_uncompiled()
+            else:
+                # setup refuses too (its warning): keep the compiled backbone
+                logger.info_once(
+                    "DSpark draft monokernels: the draft backbone compiles as "
+                    "stock (%s)",
+                    why,
+                )
         stock(self, target_model)
         if on:
             runtime.setup(self)

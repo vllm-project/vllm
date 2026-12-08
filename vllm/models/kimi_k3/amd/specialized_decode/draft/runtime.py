@@ -67,10 +67,33 @@ def keep_backbone_uncompiled() -> bool:
     return True
 
 
+def platform_reason(device=None) -> str | None:
+    """The checks of ``unsupported_reason`` that need no drafter (None: they
+    pass): made before the backbone is kept out of torch.compile, so a
+    platform the launches refuse anyway keeps the compiled backbone."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return "not ROCm"
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return "not gfx950"
+    if device is None:
+        device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    if props.multi_processor_count != dk.BLOCKS:
+        return f"{props.multi_processor_count} CUs (the launches need {dk.BLOCKS})"
+    if get_tp_group().world_size != dk.TP:
+        return f"TP {get_tp_group().world_size} (the launches take TP {dk.TP})"
+    return None
+
+
 def unsupported_reason(spec, model) -> str | None:
     """Why the draft cannot run on the launches (None: it can). Local checks;
     the TP ranks agree on the verdict before anything collective."""
-    from vllm.distributed import get_tp_group
     from vllm.model_executor.layers.activation import SiluAndMul
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.model_executor.layers.linear import (
@@ -83,19 +106,10 @@ def unsupported_reason(spec, model) -> str | None:
         DFlashQwen3Model,
     )
     from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
-    from vllm.platforms import current_platform
 
-    if not current_platform.is_rocm():
-        return "not ROCm"
-    from vllm.platforms.rocm import on_gfx950
-
-    if not on_gfx950():
-        return "not gfx950"
-    props = torch.cuda.get_device_properties(spec.device)
-    if props.multi_processor_count != dk.BLOCKS:
-        return f"{props.multi_processor_count} CUs (the launches need {dk.BLOCKS})"
-    if get_tp_group().world_size != dk.TP:
-        return f"TP {get_tp_group().world_size} (the launches take TP {dk.TP})"
+    why = platform_reason(getattr(spec, "device", None))
+    if why is not None:
+        return why
     m = getattr(model, "model", None)
     if not isinstance(m, DFlashQwen3Model) or type(m).forward is not (
         DFlashQwen3Model.forward
@@ -685,7 +699,19 @@ def setup(spec) -> None:
     why_heads = head_reason(model)
     heads = tp_agree(why_heads is None, group)
     mono = DraftMono(model, spec.device, heads)
-    mono.compile(widths(spec))
+    err = None
+    try:
+        mono.compile(widths(spec))
+    except Exception as e:  # a build this rank cannot make: the stock forward
+        err = e
+    if not tp_agree(err is None, group):
+        logger.warning(
+            "DSpark draft monokernels off: %s",
+            f"build failed: {type(err).__name__}: {err}"
+            if err is not None
+            else "another TP rank's build failed",
+        )
+        return
     why_markov = mono.setup_markov(spec)
     if not tp_agree(why_markov is None, group):
         mono.markov = None

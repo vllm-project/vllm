@@ -52,11 +52,20 @@ def run_limit() -> int:
     return n if n >= 2 else 0
 
 
+_NOT_OVERRIDABLE = frozenset(
+    ("tokens", "qlen", "nblocks", "state_len", "bw", "dbg", "timeline")
+)
+
+
 def build_overrides(names) -> dict[str, int]:
     """``VLLM_KIMI_SD_RUN_BUILD`` ("late=2,tail=1"): fields of the served
     ``RunBuild`` (``names``: the fields it has)."""
     import vllm.envs as envs
 
+    # the served step's shape (the layers' rows, blocks, conv state, which
+    # layer writes a block) and the checks-only stores / timeline are not
+    # build knobs: their buffers are sized and laid out by the runner
+    names = set(names) - _NOT_OVERRIDABLE
     out: dict[str, int] = {}
     for item in filter(None, envs.VLLM_KIMI_SD_RUN_BUILD.replace(" ", "").split(",")):
         name, _, value = item.partition("=")
@@ -465,7 +474,7 @@ def run_key(run, kernel: "WholeLayer", width: int, over: dict, bw: bool = False)
 
     layer, runner = kernel.layer, kernel.runner
     attn = layer.self_attn
-    key = run.RunBuild(
+    base = dict(
         tokens=width,
         qlen=runner.num_spec + 1,
         nblocks=layer.prev_valid_blocks + (1 if bw else 0),
@@ -482,7 +491,10 @@ def run_key(run, kernel: "WholeLayer", width: int, over: dict, bw: bool = False)
         opt=k2_opt(),
         **({"bw": 1} if bw else {}),
     )
-    return replace(key, **over) if over else key
+    # built with the overrides (not ``replace``d after): the fields derived in
+    # ``__post_init__`` (lean, dbt, waits, xpad, xbn, inproj) follow an
+    # overridden ``opt`` / ``tokens``-dependent knob as the served build does
+    return run.RunBuild(**{**base, **over})
 
 
 def compile_run(run, key) -> None:

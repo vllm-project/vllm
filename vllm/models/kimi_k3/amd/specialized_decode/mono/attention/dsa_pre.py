@@ -170,7 +170,9 @@ TL_POINTS = 10
 #      previous stage's weights, not after that stage; q_b's wq on q_b's
 #      LDS q_c rows
 #   16 W_UK: a lane's two columns as one packed FMA
-# (all bit-equal to 0; 1 x 128K, 1 GPU, 8 weight sets: 8 rows 30.7 -> 29.7 us,
+# (1, 4, 8 bit-equal to 0; 16 is bit-equal only where the compiler contracts
+# the unpacked a + q * w into an FMA too (default fp-contract), so compare it
+# against 0 by tolerance; 1 x 128K, 1 GPU, 8 weight sets: 8 rows 30.7 -> 29.7 us,
 # 12 rows 35.3 -> 33.2, 16 rows 37.7 -> 34.1)
 OPT_SLICE = 1
 OPT_UKV = 4

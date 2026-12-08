@@ -113,6 +113,11 @@ def test_build_overrides(monkeypatch):
         monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", bad)
         with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
             build_overrides(names)
+    # the step's shape and the checks-only fields are not build knobs
+    for shape in ("tokens=8", "nblocks=3", "dbg=1", "timeline=1", "bw=1"):
+        monkeypatch.setenv("VLLM_KIMI_SD_RUN_BUILD", shape)
+        with pytest.raises(ValueError, match="VLLM_KIMI_SD_RUN_BUILD"):
+            build_overrides(names | {"tokens", "nblocks", "dbg", "timeline", "bw"})
 
 
 @pytest.fixture

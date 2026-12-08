@@ -66,6 +66,8 @@ class _Prep:
             ptrs[gid] = self.staging[i].data_ptr()
         self.gather_ptrs = torch.tensor(ptrs, dtype=torch.uint64, device=dev)
         self.staged = False
+        # the last side step's execute_model_state (``_wrap_execute_model``)
+        self.kept = None
 
 
 def _get(runner):
@@ -75,6 +77,19 @@ def _get(runner):
         if spec is None or not hasattr(spec, "draft_kv_cache_group_ids"):
             return None
         if getattr(runner, "pcp_manager", None) is not None or runner.dcp_size != 1:
+            runner._sd_prep = False
+            return None
+        if (
+            getattr(runner, "uses_inputs_embeds", False)
+            or getattr(runner, "fast_prefill", None) is not None
+        ):
+            # execute_model reads input_ids (embedding lookup / fast-prefill
+            # copies) before the target replay, but the deferred combine only
+            # writes them right before it: the stale ids would be embedded.
+            logger.info(
+                "Side-stream prep off: inputs_embeds / fast prefill read input "
+                "ids before the target replay (use --language-model-only)"
+            )
             runner._sd_prep = False
             return None
         p = _Prep(runner)
@@ -163,6 +178,14 @@ def _wrap_execute_model(stock):
         finally:
             p.active = False
         main.wait_stream(p.stream)
+        # The step's tensors were allocated on the side stream and main reads
+        # them after this returns (sample_tokens, the drafter's scatter), but
+        # the next side prep waits only for the drafter's inputs: freed when
+        # the runner drops them, the caching allocator could hand their blocks
+        # to that prep while main still reads them. Held here until the next
+        # side step ends, they are freed only behind a prep that waited for a
+        # drafter queued after all of this step's main work.
+        p.kept = getattr(self, "execute_model_state", None)
         if p.staged:
             # The drafter has finished (main waited): its rows of this step.
             for i, gid in enumerate(p.draft):
