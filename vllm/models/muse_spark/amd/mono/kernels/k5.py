@@ -167,7 +167,7 @@ class Build:
     # this layer's verify attention fused at the HA head ("swa" / "full")
     attn: str = ""
     kv_fp8: bool = False  # e4m3 KV cache (HB insert, HA fused attention); else bf16
-    kv_block: int = 16  # tokens a KV cache block (16 or 32; fused attention: 16)
+    kv_block: int = 16  # tokens a KV cache block (16 or 32)
 
     @property
     def bnd(self):
@@ -306,7 +306,9 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        FA = attn_frag.make(S // 8, key.attn == "swa", kv_fp8=key.kv_fp8)
+        FA = attn_frag.make(
+            S // 8, key.attn == "swa", kv_fp8=key.kv_fp8, kv_block=key.kv_block
+        )
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
         _KEYSTR = _KEYSTR + FA.key
@@ -341,7 +343,9 @@ def build(key: Build):
         pr: fx.Array[fx.Float32, 512 + 64 if BND else 8, 16]
         red4: fx.Array[fx.Float32, 32, 16]
 
-    name_a = f"muse_k5a_s{S}" + (f"_fa{key.attn}" if key.attn else "")
+    name_a = f"muse_k5a_s{S}" + (
+        f"_fa{key.attn}" + (f"_b{KVB}" if KVB != 16 else "") if key.attn else ""
+    )
     name_b = f"muse_k5b_s{S}_r{int(key.next_rope)}" + (f"_b{KVB}" if KVB != 16 else "")
 
     # ------------------------------------------------------------ shared helpers
@@ -2412,10 +2416,9 @@ def build(key: Build):
 def build_vllm(S=32, W=8, next_rope=True, attn="", kv_fp8=False, kv_block=16):
     """The HA / HB build vLLM launches for S rows (32 / 64 / 96 / 128) of a TP = EP = 8 group;
     next_rope: the next layer has RoPE (HB); attn = "swa" / "full": this layer's verify attention
-    fused at the HA head; kv_fp8: e4m3 KV cache; kv_block: tokens a KV cache block (16 / 32;
-    the fused attention reads 16)."""
+    fused at the HA head; kv_fp8: e4m3 KV cache; kv_block: tokens a KV cache block (16 / 32)."""
     assert W == 8 and S in (32, 64, 96, 128), (S, W)
-    assert kv_block in KV_BLOCKS and (not attn or kv_block == 16), (kv_block, attn)
+    assert kv_block in KV_BLOCKS, kv_block
     return Build(
         S=S,
         next_rope=bool(next_rope),

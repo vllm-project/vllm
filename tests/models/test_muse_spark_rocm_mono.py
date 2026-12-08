@@ -702,6 +702,8 @@ class _Kernel:
         hb = _params(_HB_HEAD, w, "layer rank so_stride so_off gather nrows")
 
         def run_ha(a):
+            if key.attn:
+                _assert_kv_block(o, key, a["layer"])
             o.pending[a["layer"]] = a | {"fused": bool(key.attn)}
 
         return (
@@ -740,9 +742,11 @@ class _AttnFrag:
 
 
 def _assert_kv_block(o: StockLaunches, key: _Key, layer: int) -> None:
-    """The build inserts into the next layer's KV cache: its block size."""
-    _, _, kv_cache, _ = _attention_context(o.model.layers[layer + 1])
-    assert key.kv_block == kv_cache.shape[2], (key.kv_block, kv_cache.shape)
+    """The build inserts into the next layer's KV cache and, with fused
+    attention, reads the layer's: their block size."""
+    for i in (layer, layer + 1) if key.attn else (layer + 1,):
+        _, _, kv_cache, _ = _attention_context(o.model.layers[i])
+        assert key.kv_block == kv_cache.shape[2], (i, key.kv_block, kv_cache.shape)
 
 
 def _run_k3(o: StockLaunches, key: _Key, a: dict) -> None:
@@ -987,6 +991,7 @@ def test_fp8_cache_selects_the_fp8_builds(tiny_model) -> None:
 
 
 @requires_gfx950
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
 @pytest.mark.parametrize(
     ("num_reqs", "bnd", "aux_layers"),
     # aux ids of Muse-Spark-Open-DFlash2 (target_layer_ids 1, 16, 30, 44, 59)
@@ -996,16 +1001,20 @@ def test_fp8_cache_selects_the_fp8_builds(tiny_model) -> None:
         (4, 3, (2, 17, 31, 45, 60)),
     ],
 )
-def test_mono_step_on_32_token_kv_blocks(tiny_model, num_reqs, bnd, aux_layers) -> None:
-    """A bf16 draft KV cache next to an fp8 target one gives the target
-    32-token blocks: K3 and HB are built for them on the first such step
-    (each launch's build matches the next layer's KV block) and the step is
+def test_mono_step_on_32_token_kv_blocks(
+    tiny_model, num_reqs, bnd, aux_layers, fused
+) -> None:
+    """The default block size (64) gives ROCM_AITER_FA 32-token kernel
+    blocks, as does a bf16 draft KV cache next to an fp8 target one. K3, HB
+    and the fused attention are built for them on the first such step (each
+    launch's build matches the KV blocks it reads and writes) and the step is
     the stock one."""
     tiny_model.lm.set_aux_hidden_state_layers(aux_layers)
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs, kv_block=32)
     stock = step.run(tiny_model)
-    launches, mono = _run_mono(tiny_model, step, bnd, [8, 16, 32], fused=False)
+    launches, mono = _run_mono(tiny_model, step, bnd, [8, 16, 32], fused=fused)
     assert any(key.kv_block == 32 for _, key in launches.keys)
+    assert any(key.attn and key.kv_block == 32 for _, key in launches.keys) == fused
     assert {name for name, _ in launches.calls} == (
         {"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"}
     )

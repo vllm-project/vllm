@@ -413,7 +413,7 @@ class Build:
     next_rope: bool = True  # the next layer has RoPE (SWA) or not (full, NoPE)
     attn: str = ""  # this layer's verify attention fused at the head ("swa" / "full"); "" = run before the launch
     kv_fp8: bool = False  # e4m3 KV cache (insert and fused attention); else bf16
-    kv_block: int = 16  # tokens a KV cache block (16 or 32; fused attention: 16)
+    kv_block: int = 16  # tokens a KV cache block (16 or 32)
 
 
 def _lay(items):
@@ -597,7 +597,9 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        FA = attn_frag.make(S // 8, key.attn == "swa", kv_fp8=key.kv_fp8)
+        FA = attn_frag.make(
+            S // 8, key.attn == "swa", kv_fp8=key.kv_fp8, kv_block=key.kv_block
+        )
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
         _KEYSTR = _KEYSTR + FA.key
@@ -2561,10 +2563,9 @@ def build(key: Build):
 def build_vllm(S=8, W=8, next_rope=True, attn="", kv_fp8=False, kv_block=16):
     """The K3 build vLLM launches for S rows (8 / 16) of a TP = EP = 8 group; next_rope: the next
     layer has RoPE; attn = "swa" / "full": this layer's verify attention fused at the head;
-    kv_fp8: e4m3 KV cache; kv_block: tokens a KV cache block (16 / 32; the fused attention
-    reads 16)."""
+    kv_fp8: e4m3 KV cache; kv_block: tokens a KV cache block (16 / 32)."""
     assert W == 8 and S in (8, 16), (S, W)
-    assert kv_block in KV_BLOCKS and (not attn or kv_block == 16), (kv_block, attn)
+    assert kv_block in KV_BLOCKS, kv_block
     return Build(
         S=S,
         next_rope=bool(next_rope),

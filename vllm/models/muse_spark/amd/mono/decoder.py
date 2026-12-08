@@ -436,9 +436,10 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
 
 def kv_cache_refusal(kv_cache: torch.Tensor, kv_heads: int, kv_fp8: bool) -> str | None:
     """K3 / HB write LBHNC pages `[block][kv head][16 or 32 tokens][K | V]`:
-    bf16, or e4m3 (uint8 storage) with `kv_fp8`. 32-token blocks come from
-    a draft KV cache of another dtype (vLLM gives every KV cache group the
-    same page size: a bf16 draft doubles an fp8 target's block)."""
+    bf16, or e4m3 (uint8 storage) with `kv_fp8`. ROCM_AITER_FA splits a
+    larger block (vLLM's default is 64 tokens) into 32-token kernel blocks; a
+    draft KV cache of another dtype can also double the target's block (vLLM
+    gives every KV cache group the same page size)."""
     if kv_cache.numel() == 0:
         return "kv:unbound"
     dtypes = (torch.uint8, torch.float8_e4m3fn) if kv_fp8 else (torch.bfloat16,)
@@ -720,14 +721,13 @@ class _K3Bucket(_Bucket):
             )
 
         self._build = build
-        # (next_rope, KV block) -> launch; a 32-token block's builds on first use
+        # (next_rope, fused attention type ("": none), KV block) -> launch; the
+        # launches for a 32-token block are built on its first step
         self.launchers = {
-            (next_rope, 16): build(next_rope) for next_rope in (True, False)
+            (next_rope, kind, 16): build(next_rope, kind)
+            for next_rope, kind in [(True, ""), (False, ""), *fused_kinds]
         }
         self.fa = fa
-        self.fused_launchers = {
-            (next_rope, kind): build(next_rope, kind) for next_rope, kind in fused_kinds
-        }
         self.scratch = torch.zeros(
             k3.scratch_layout(rows, w)[1] // 4 + 64, dtype=torch.int32, device=device
         )
@@ -748,13 +748,10 @@ class _K3Bucket(_Bucket):
 
     def layer(self, mono, i, kind, attn_o, g, stream, kv, aux_layers):
         a, out = mono.weights[i], self.outs[i % 2]
-        if kind is None:
-            lk = (a.next_rope, mono.kv_block)
-            if lk not in self.launchers:
-                self.launchers[lk] = self._build(a.next_rope, kv_block=mono.kv_block)
-            launch = self.launchers[lk]
-        else:
-            launch = self.fused_launchers[(a.next_rope, kind)]
+        lk = (a.next_rope, kind or "", mono.kv_block)
+        if lk not in self.launchers:
+            self.launchers[lk] = self._build(*lk)
+        launch = self.launchers[lk]
         launch(
             attn_o,
             g.data_ptr(),
@@ -812,8 +809,9 @@ class _K5Bucket(_Bucket):
         }
         self.launch_m = k5m.build(k5m.build_vllm(S=rows, W=w))
         self.fa = fa
+        # (attention type, KV block) -> HA; 32-token builds on first use
         self.fused_launch_a = {
-            kind: k5.build(dataclasses.replace(key, attn=kind))[0]
+            (kind, 16): k5.build(dataclasses.replace(key, attn=kind))[0]
             for kind in fused_kinds
         }
         i32, f32, bf16 = torch.int32, torch.float32, torch.bfloat16
@@ -846,7 +844,15 @@ class _K5Bucket(_Bucket):
     def layer(self, mono, i, kind, attn_o, g, stream, kv, aux_layers):
         nrows, a, cur = stream.shape[0], mono.weights[i], torch.cuda.current_stream()
         s_in, s_full = (stream, 1) if i == FIRST_LAYER else self.next_in
-        launch_a = self.launch_a if kind is None else self.fused_launch_a[kind]
+        if kind is None:
+            launch_a = self.launch_a
+        else:
+            ak = (kind, mono.kv_block)
+            if ak not in self.fused_launch_a:
+                self.fused_launch_a[ak] = self.k5.build(
+                    dataclasses.replace(self.key, attn=kind, kv_block=mono.kv_block)
+                )[0]
+            launch_a = self.fused_launch_a[ak]
         launch_a(
             attn_o,
             g.data_ptr(),
@@ -1037,10 +1043,7 @@ class MuseSparkMono:
                 return "slot-mapping"
         if len(blocks) != 1:
             return f"kv:blocks{sorted(blocks)}"
-        block = blocks.pop()
-        if block != 16 and self.buckets[bucket_of(rows)].fa is not None:
-            return f"kv:block{block}-fused"  # the fused attention reads 16-token blocks
-        self.kv_block = block
+        self.kv_block = blocks.pop()
         return None
 
     def try_forward(

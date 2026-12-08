@@ -30,8 +30,9 @@ work are one launch.
 
 Shapes (a TP8 rank): 16 q heads, 2 kv heads (QPK = 8), head dim 64, 8 query tokens a request,
 NR requests (K3 S8: 1, S16: 2; HA S32: 4). K / V bf16 (or e4m3, below) in the layer's vLLM LBHNC cache
-`[block][2][16][K 64 | V 64]` (block 16); the page table is the layer group's block_table
-(int32 `[NR][stride]`); seq_used = vLLM's seq_lens (int32 [NR], keys incl. the 8 new ones).
+`[block][2][B][K 64 | V 64]` (B = kv_block: 16 or 32 tokens a block); the page table is the layer
+group's block_table (int32 `[NR][stride]`); seq_used = vLLM's seq_lens (int32 [NR], keys incl. the 8
+new ones).
 q [8 NR, 16, 64] bf16 (row stride 1024, without the QK scale); out attn_o [8 NR, 1024] bf16.
 SWA: vLLM's window (2047, 0), keys qpos - key < 2048, and only keys in the window are read
 (vLLM frees the blocks before it: their block-table entries are stale).
@@ -39,8 +40,8 @@ SWA: vLLM's window (2047, 0), keys qpos - key < 2048, and only keys in the windo
 Split (every CTA): group = (request, kv head), CPG CTAs a group; CTA j of a group takes tiles
 [lo_t + j tps, +tps) of 64 keys (tps = ceil(n_t / CPG) at run time) for all 64 rows (8 tokens x 8
 heads) of the kv head. 8 waves = 4 row quarters (16 rows) x 2 tile lanes; a step = 2 tiles.
-K / V tiles: global -> VGPR (PD steps ahead; one 64-bit block base a wave, a wave loads the 16
-keys of one block) -> LDS. S^T = K Q^T (16x16x32 bf16 MFMA, a lane holds one q row), online
+K / V tiles: global -> VGPR (PD steps ahead; one 64-bit block base a wave, a wave loads 16 keys of
+one block) -> LDS. S^T = K Q^T (16x16x32 bf16 MFMA, a lane holds one q row), online
 softmax (exp2 domain, the -inf -> 0 rule), O^T = V^T P^T (P^T lane-local by a key permutation
 inside the 32-key k block; V^T from LDS with ds_read_b64_tr_b16). The 2 tile lanes merge in LDS;
 the CTA writes (m, l, unnormalized o) for 64 rows (fp32, device scope) + one tagged flag.
@@ -58,7 +59,7 @@ padding: no split, zero output rows, their flags still set), 9 the softmax scale
 fp32 bits, 10 / 11 the layer's K / V scale (fp32 [1]). A fragment's descriptor is row `layer` of a
 table of TABLE_ROWS rows.
 
-kv_fp8: the cache holds e4m3 (`[block][2][16][K 64 | V 64]` bytes). A lane loads its 16 K and 16 V
+kv_fp8: the cache holds e4m3 (`[block][2][B][K 64 | V 64]` bytes). A lane loads its 16 K and 16 V
 channels as 2 dwordx4 and widens them to bf16 (exact) when it stores the step to LDS; the K scale
 multiplies the softmax scale and the V scale the merged output, so the MFMAs are the bf16 ones.
 """
@@ -96,12 +97,13 @@ from .dev import (
 )
 
 HKV, QPK, HD, BS, TILE, NQ = 2, 8, 64, 16, 64, 8
+KV_BLOCKS = (16, 32)  # tokens a KV cache block (a wave's 16 keys are in one block)
 NH = HKV * QPK
 WIN_SWA = 2048  # vLLM's window (2047, 0) -> keys qpos - key < 2048
 KP = 72  # LDS row stride of a K / V tile (bf16)
 KPW = KP // 2
 NEG = float("-inf")
-PGMAX = 512  # page ids a CTA staged in one round (128 tiles)
+PGMAX = 512  # page ids a CTA staged in one round (128 tiles of 16-token blocks)
 # keys a request the page staging covers (max_position_embeddings)
 VLLM_MAX_KEYS = 1 << 20
 REGION_IDS = {"aseg": 40}
@@ -129,12 +131,16 @@ def default_cpg(NR, swa):
     return BLOCKS // g
 
 
-def make(NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None, kv_fp8=False):
+def make(
+    NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None, kv_fp8=False, kv_block=BS
+):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention; kv_fp8 = an e4m3
-    cache. It stages enough page ids a CTA for maxk keys a request (PGN). nq < NQ: nq query rows
-    a request (q / out row nq req + tok; query slots tok >= nq are padding, not stored); qcm /
-    kvcm: the q / K / V load cache policies (a launch that wrote q and the KV itself reads them at
-    device scope)."""
+    cache; kv_block = tokens a KV cache block (16 / 32). It stages enough page ids a CTA for maxk
+    keys a request (PGN). nq < NQ: nq query rows a request (q / out row nq req + tok; query slots
+    tok >= nq are padding, not stored); qcm / kvcm: the q / K / V load cache policies (a launch
+    that wrote q and the KV itself reads them at device scope)."""
+    BS = kv_block
+    assert BS in KV_BLOCKS, BS
     # K / V load cache policy: cached for SWA, nontemporal for full
     KCM = (0 if swa else CM_NT) if kvcm is None else kvcm
 
@@ -653,6 +659,7 @@ def make(NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None, kv_fp8=False):
         key=f"attnfrag_nr{NR}_{'swa' if swa else 'full'}_c{CPG}_p{PD}_k{KCM}"
         + (f"_q{nq}_qc{qcm}" if (nq, qcm) != (NQ, 0) else "")
         + ("_kv8" if kv_fp8 else "")
+        + (f"_b{BS}" if BS != 16 else "")
         + f"_{_SRC_HASH}",
     )
 
@@ -674,7 +681,7 @@ def vllm_desc(
     q, kv_cache, block_table, seq_lens, out, part, nreq, scale, k_scale, v_scale
 ):
     """The DESC_WORDS descriptor words of one layer: q [8 nreq.., 16 x 64] bf16 rows,
-    kv_cache the layer's `[block][2][16][128]` bf16 or e4m3 (uint8) view (block stride = kv_cache.stride(0)), block_table int32
+    kv_cache the layer's `[block][2][16 or 32][128]` bf16 or e4m3 (uint8) view (block stride = kv_cache.stride(0)), block_table int32
     `[>= nreq][stride]` of the layer's group, seq_lens int32 [>= nreq], out attn_o [rows, 1024] bf16, part the scratch
     (int32, part_bytes()), nreq the requests of the step (graph padding included: seq_len 0 = no keys, zero rows),
     k_scale / v_scale the layer's fp32 [1] scales (read by kv_fp8 builds)."""
@@ -685,16 +692,18 @@ def vllm_desc(
         and q.stride(-1) == 1
         and q.shape[-1] * (q.shape[-2] if q.dim() == 3 else 1) % (NH * HD) == 0
     )
-    assert kv_cache.dtype in (
-        torch.bfloat16,
-        torch.uint8,
-        torch.float8_e4m3fn,
-    ) and tuple(kv_cache.shape[1:]) == (
-        HKV,
-        BS,
-        2 * HD,
+    bs = kv_cache.shape[2] if kv_cache.dim() == 4 else 0
+    assert (
+        kv_cache.dtype
+        in (
+            torch.bfloat16,
+            torch.uint8,
+            torch.float8_e4m3fn,
+        )
+        and tuple(kv_cache.shape[1:]) == (HKV, bs, 2 * HD)
+        and bs in KV_BLOCKS
     ), kv_cache.shape
-    assert tuple(kv_cache.stride()[1:]) == (BS * 2 * HD, 2 * HD, 1), kv_cache.stride()
+    assert tuple(kv_cache.stride()[1:]) == (bs * 2 * HD, 2 * HD, 1), kv_cache.stride()
     assert (
         block_table.dtype == torch.int32
         and block_table.stride(1) == 1
