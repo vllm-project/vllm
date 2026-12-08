@@ -237,7 +237,20 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.args = args
         self.ignored_layers: list[str] = args.ignore
         self.quantized_layers: dict[str, tuple[str, str, str | None]] = {}
+        # `targets` patterns that selected at least one layer.
+        self.matched_target_patterns: set[str] = set()
         self.online_quantization_time = 0.0
+
+    @property
+    def unmatched_target_patterns(self) -> list[str]:
+        """`quantization_config.targets` patterns that selected no layer, in
+        config order. Only meaningful once every layer of the model is built."""
+        if self.args.targets is None:
+            return []
+        matched = self.matched_target_patterns | {
+            pattern for _, _, pattern in self.quantized_layers.values() if pattern
+        }
+        return [pattern for pattern in self.args.targets if pattern not in matched]
 
     @property
     def quantized_layer_summaries(self) -> list[str]:
@@ -467,6 +480,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 f"one target."
             )
         target_pattern = matches[0]
+        self.matched_target_patterns.add(target_pattern)
         target = self.args.targets[target_pattern]
         if isinstance(target, str):
             shorthand = _ONLINE_SHORTHANDS[target]

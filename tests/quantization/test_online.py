@@ -1989,6 +1989,73 @@ def test_log_online_quantization_for_composable_config(monkeypatch) -> None:
     ]
 
 
+def test_online_quantization_unmatched_target_patterns() -> None:
+    """Patterns that select no layer are reported in config order."""
+    config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                r"re:.*self_atn\.o_proj": "fp8_per_tensor",
+                r"re:.*self_attn\.o_proj": "fp8_per_tensor",
+                "lm_head": "fp8_per_channel",
+                "*experts*": "mxfp4",
+            }
+        )
+    )
+    config.resolve_quant_method_cls(LinearBase, "model.layers.0.self_attn.o_proj")
+    # Layers recorded by model-specific paths count as matched.
+    config.quantized_layers["model.layers.0.mlp.experts"] = (
+        "targets",
+        "mxfp4",
+        "*experts*",
+    )
+
+    assert config.unmatched_target_patterns == [
+        r"re:.*self_atn\.o_proj",
+        "lm_head",
+    ]
+    assert (
+        OnlineQuantizationConfig(
+            quant_config_args(linear="fp8_per_tensor")
+        ).unmatched_target_patterns
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("pipeline_parallel_size", "speculative", "warns"),
+    [(1, False, True), (2, False, False), (1, True, False)],
+    ids=["single_stage", "pipeline_parallel", "speculative"],
+)
+def test_log_online_quantization_warns_on_unmatched_targets(
+    monkeypatch, pipeline_parallel_size: int, speculative: bool, warns: bool
+) -> None:
+    """An unmatched target is reported unless another stage or a drafter may
+    use it."""
+    config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*o_proj": "fp8_per_tensor", "*typo_proj": "fp8_per_tensor"}
+        )
+    )
+    config.resolve_quant_method_cls(LinearBase, "model.layers.0.self_attn.o_proj")
+    vllm_config = VllmConfig(quant_config=config)
+    vllm_config.parallel_config.pipeline_parallel_size = pipeline_parallel_size
+    if speculative:
+        vllm_config.speculative_config = SimpleNamespace()
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.base_loader.logger.warning",
+        lambda message, *args: warnings.append(message % args),
+    )
+
+    log_online_quantization(vllm_config)
+
+    if warns:
+        assert len(warnings) == 1
+        assert "no effect: *typo_proj." in warnings[0]
+    else:
+        assert warnings == []
+
+
 def test_checkpoint_quantization_rejects_online_shorthand(tmp_path) -> None:
     """A checkpoint quant method cannot be replaced by an online shorthand."""
     _write_minimal_llama_config(tmp_path, {"quant_method": "mxfp4"})
