@@ -90,9 +90,9 @@ weight_loader(param, loaded_weight)
 A load plan "compiles" the weight loaders. At the first update the engine
 traces `load_weights` once on the real tensors, between `start_reload` and
 `finish_reload`, and reduces each traced `copy_` to a box of the checkpoint
-tensor and a region of live memory. Later updates replay those copies in
-batched `_foreach_copy_` calls without running the Python loaders, and
-engines can send each rank only the slices it needs. The
+tensor and a region of live memory. Later updates replay those copies
+without running the Python loaders, and engines can send each rank only the
+slices it needs. The
 [NCCL](../../training/weight_updates/engines/nccl.md) engine with
 `use_load_plan`, [sharded RDT](../../training/weight_updates/engines/sharded_rdt.md),
 [NCCL M2N](../../training/weight_updates/engines/m2n.md) and
@@ -114,17 +114,19 @@ What the tracer accepts, and what makes a name fall back:
 
 | Loader does | Planned? | Instead |
 | - | - | - |
-| `narrow`, `view`, `reshape`, basic indexing, `unsqueeze`/`squeeze`, `transpose`/`t`/`permute`, `flatten`/`unflatten`, `contiguous`, `chunk`/`split`/`unbind`, then `param.copy_(w)` | Yes | |
+| Tensor methods `narrow`, `view`, `reshape`, `unsqueeze`/`squeeze`, `transpose`/`t`/`permute`, `flatten`/`unflatten`, `contiguous`, `chunk`/`split`/`unbind`, and indexing with ints and unit-step slices, then `param.copy_(w)` or `param[...] = w` | Yes | |
+| Function or property forms (`torch.narrow(w, ...)`, `w.T`, `w.detach()`, `w.data`), step slices (`w[::2]`), or a `reshape`/`flatten`/`view` that is not a view of the checkpoint tensor | Falls back | Use the tensor method on a unit-step slice; transpose after reshaping, not before |
 | `copy_` that casts from the checkpoint dtype, or reinterprets an integer type of the same width | Yes | |
 | Any other op on the incoming tensor (`-w`, `w.exp()`, `w.to(dtype)`, indexing with a tensor) | Falls back | Copy the bytes; derive in post-load processing |
-| Reads the destination after writing it, e.g. `composed_weight_loader` (Mamba's `A = -exp(A_log)`) | Falls back | Load `A_log` as is; compute `A` in post-load processing |
+| Reads the destination, e.g. `composed_weight_loader` (Mamba's `A = -exp(A_log)`) | Falls back | To be planned: load `A_log` as is and compute `A` in post-load processing |
+| Combines several incoming tensors (`torch.cat`, `a + b`, a scale from another tensor) | Planning raises | Load each as is; combine in `process_weights_after_loading` |
 | Reads tensor values (`.item()`, `bool()`) | Falls back | Decide from names, shapes and config |
 | Writes without `copy_` (an in-place op, `out=`) | Falls back | Use `param.copy_(w)` through the weight loader |
 | Copies into a temporary that is not a checkpoint tensor | Falls back | Copy straight into the parameter |
 | Broadcasting `copy_`, or a reshape at `copy_` that is not a view | Falls back | Shape the source as a view of the destination's shape |
 | Copies into a destination viewed with another element size | Falls back | Copy in the parameter's dtype |
-| Writes bytes another name also writes | Both fall back | Give each name its own region |
-| Keeps an incoming tensor across `load_weights` calls | Planning raises | Write each tensor as it arrives |
+| Writes the same bytes twice, from one name or two | Those names fall back | Give each name its own region, written once |
+| Keeps an incoming tensor across `load_weights` calls | The next `load_weights` raises | Write each tensor as it arrives |
 
 A fallback is not an error: that name is sent in full through
 `load_weights` on every update, which is correct but slower and never
@@ -138,7 +140,8 @@ update: a rank that reloads layerwise (see
 [Refused Configurations](../../training/weight_updates/direct_reload.md#refused-configurations)),
 EPLB, and online quantization (layers that quantize on load). The engine
 raises at init. Instead, use the NCCL engine without `use_load_plan`, which
-sends every tensor through `load_weights`.
+sends every tensor through `load_weights` (with EPLB, see the
+[known issue](../../training/weight_updates/direct_reload.md#known-issues)).
 
 ## Layers and Quant Methods: Post-Load Processing
 
