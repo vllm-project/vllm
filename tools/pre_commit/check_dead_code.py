@@ -123,6 +123,13 @@ base-classes = [
 used-names = ["*"]
 
 [[overrides]]
+base-classes = [
+    "transformers.models.qwen2_vl.Qwen2VLProcessor",
+    "transformers.models.qwen2_vl.processing_qwen2_vl.Qwen2VLProcessor",
+]
+used-names = ["get_attributes", "check_argument_for_proper_class"]
+
+[[overrides]]
 base-classes = ["pydantic.BaseModel"]
 used-names = ["model_post_init"]
 
