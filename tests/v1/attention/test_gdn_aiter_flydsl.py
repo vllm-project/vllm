@@ -152,13 +152,17 @@ def _flydsl_prefill_unavailable() -> bool:
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"]
 )
-def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype):
+@pytest.mark.parametrize("in_place", [False, True], ids=["alloc", "in_place"])
+def test_aiter_flydsl_prefill_matches_triton_reference(
+    state_dtype: torch.dtype, in_place: bool
+):
     """Run both prefill paths on device and compare.
 
     The reference is the same AITER entry point with the FlyDSL prepare and K5
     kernels switched off, so the only thing that differs between the two calls
     is the kernels this backend exists to select. The state dtype follows
-    --mamba-ssm-cache-dtype, which may be float32 or bfloat16.
+    --mamba-ssm-cache-dtype, which may be float32 or bfloat16. With
+    `in_place`, the output is written into the caller's `core_attn_out`.
     """
     from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
@@ -211,15 +215,30 @@ def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype)
         use_prepare_flydsl=False,
         **shared,
     )
+    core_attn_out = torch.empty_like(v) if in_place else None
     flydsl_out, flydsl_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
         None,
         initial_state=initial_state.clone(),
         aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
             seq_lens, cu_seqlens=cu_seqlens
         ),
+        core_attn_out=core_attn_out,
         **shared,
     )
 
+    if core_attn_out is not None:
+        assert flydsl_out.data_ptr() == core_attn_out.data_ptr()
+        alloc_out, alloc_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
+            None,
+            initial_state=initial_state.clone(),
+            aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+                seq_lens, cu_seqlens=cu_seqlens
+            ),
+            **shared,
+        )
+        # Writing in place changes where the output goes, not a single bit.
+        torch.testing.assert_close(flydsl_out, alloc_out, rtol=0, atol=0)
+        torch.testing.assert_close(flydsl_state, alloc_state, rtol=0, atol=0)
     assert flydsl_state.dtype == state_dtype
     torch.testing.assert_close(
         flydsl_out.float(), reference_out.float(), rtol=2e-2, atol=2e-2
@@ -227,3 +246,86 @@ def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype)
     torch.testing.assert_close(
         flydsl_state.float(), reference_state.float(), rtol=2e-2, atol=2e-2
     )
+
+
+def _fused_prefill_unavailable() -> bool:
+    if not current_platform.is_rocm():
+        return True
+    from vllm.platforms.rocm import get_cdna_version
+
+    return (
+        get_cdna_version() != 4
+        or qwen_gdn_linear_attn._aiter_gdn_fused_prefill_fn() is None
+    )
+
+
+@pytest.mark.skipif(
+    _fused_prefill_unavailable(),
+    reason="needs gfx950 with AITER's fused FlyDSL GDN prefill",
+)
+def test_fused_prefill_tracks_checkpoint_states():
+    """Tracking checkpoints leaves the output and final states bit for bit,
+    and stores each tracked row's state at its chunk start, i.e. the final
+    state of a prefill cut there."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_k_heads, num_v_heads, head_dim = 16, 32, 128
+    query_lens = [1300, 70, 1152, 200]
+    chunk_indices = [18, -1, 17, 2]
+    starts = [0, 1300, 1370, 2522, 2722]
+
+    def randn(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, device=device, dtype=torch.bfloat16)
+
+    def ints(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device=device)
+
+    q = randn(1, starts[-1], num_k_heads, head_dim)
+    k = randn(1, starts[-1], num_k_heads, head_dim)
+    v = randn(1, starts[-1], num_v_heads, head_dim)
+    g = -torch.rand(1, starts[-1], num_v_heads, device=device)
+    beta = torch.rand(1, starts[-1], num_v_heads, device=device)
+    initial = 0.1 * randn(len(query_lens), num_v_heads, head_dim, head_dim)
+    fused_prefill = qwen_gdn_linear_attn._aiter_gdn_fused_prefill(
+        q, k, v, g, beta, initial
+    )
+    assert fused_prefill is not None
+
+    def run(pool, cu_seqlens, end=starts[-1], start=0, **track):
+        def cut(t):
+            return t[:, start:end].contiguous()
+
+        return qwen_gdn_linear_attn._run_gdn_fused_prefill(
+            fused_prefill,
+            cut(q),
+            cut(k),
+            cut(v),
+            cut(g),
+            cut(beta),
+            pool,
+            ints(cu_seqlens),
+            **track,
+        )
+
+    reference_state = initial.clone()
+    reference_out = run(reference_state, starts)
+    sentinel = 7.0
+    track_state = torch.full(
+        (len(query_lens), num_v_heads, head_dim, head_dim), sentinel, device=device
+    )
+    state = initial.clone()
+    out = run(
+        state, starts, track_state=track_state, track_chunk_idx=ints(chunk_indices)
+    )
+    torch.testing.assert_close(out, reference_out, rtol=0, atol=0)
+    torch.testing.assert_close(state, reference_state, rtol=0, atol=0)
+
+    for i, chunk in enumerate(chunk_indices):
+        if chunk < 0:
+            assert torch.all(track_state[i] == sentinel)
+            continue
+        head_state = initial[i : i + 1].clone()
+        run(head_state, [0, 64 * chunk], starts[i] + 64 * chunk, starts[i])
+        torch.testing.assert_close(
+            track_state[i].to(torch.bfloat16), head_state[0], rtol=0, atol=0
+        )
