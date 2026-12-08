@@ -34,9 +34,9 @@ if not current_platform.is_device_capability_family(100):
     )
 
 from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
+    FlashInferBackend,
     FlashInferDecodeKernel,
     FlashInferImpl,
-    FlashInferMetadataBuilder,
     FlashInferTrtllmAPIDecode,
     TRTLLMPrefill,
     trtllm_prefill_attn_kvfp8_dequant,
@@ -45,6 +45,8 @@ from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
 
 class MockAttentionLayer:
     """Minimal mock of an attention layer for testing."""
+
+    kv_cache: torch.Tensor
 
     def __init__(self, device: torch.device):
         self._q_scale = torch.tensor(2.0, device=device)
@@ -132,22 +134,22 @@ def test_prefill_dequant_scratch_ignores_unused_capacity(
         common.seq_lens_cpu_upper_bound = None
     live_pages = ((65 if has_host_lengths else 1024) + block_size - 1) // block_size
     with set_current_vllm_config(config):
-        builder = FlashInferMetadataBuilder(spec, ["layer.0"], config, device)
+        backend = FlashInferBackend(spec, ["layer.0"], config, device)
         for capacity in (64, 256):
             # Unused columns can contain nonzero page IDs.
             common.block_table_tensor = torch.randint(
                 1, 32, (batch.batch_size, capacity), dtype=torch.int32, device=device
             )
-            metadata = builder.build(0, common)
-            assert isinstance(metadata.prefill, TRTLLMPrefill)
-            table = metadata.prefill.block_tables
+            backend.prepare(common)
+            assert isinstance(backend.prefill, TRTLLMPrefill)
+            table = backend.prefill.block_tables
             assert is_strictly_contiguous(table)
-            assert (metadata.q_data_type_prefill == current_platform.fp8_dtype()) == (
+            assert (backend.q_data_type_prefill == current_platform.fp8_dtype()) == (
                 quantize_query
             )
             if not quantize_query:
                 converted, _ = trtllm_prefill_attn_kvfp8_dequant(
-                    kv_cache, table, scale, scale, metadata.q_data_type_prefill
+                    kv_cache, table, scale, scale, backend.q_data_type_prefill
                 )
                 assert converted.shape[0] == num_prefills * live_pages + 1
             width = capacity if quantize_query else live_pages
@@ -405,27 +407,22 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
             _mock_get_per_layer_parameters,
         ),
     ):
-        builder = FlashInferMetadataBuilder(
-            kv_cache_spec, layer_names, vllm_config, device
-        )
-        attn_metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common_attn_metadata,
-        )
+        backend = FlashInferBackend(kv_cache_spec, layer_names, vllm_config, device)
+        backend.prepare(common_attn_metadata)
 
-        # Verify the correct TRTLLM metadata types were produced.
+        # Verify the correct TRTLLM state types were produced.
         has_prefills = any(ql > 1 for ql in batch_spec.query_lens)
         has_decodes = any(ql == 1 for ql in batch_spec.query_lens)
 
         if has_prefills:
-            assert isinstance(attn_metadata.prefill, TRTLLMPrefill), (
-                f"Expected TRTLLMPrefill, got {type(attn_metadata.prefill)}"
+            assert isinstance(backend.prefill, TRTLLMPrefill), (
+                f"Expected TRTLLMPrefill, got {type(backend.prefill)}"
             )
         if has_decodes:
-            assert isinstance(attn_metadata.decode, FlashInferTrtllmAPIDecode), (
-                f"Expected FlashInferTrtllmAPIDecode, got {type(attn_metadata.decode)}"
+            assert isinstance(backend.decode, FlashInferTrtllmAPIDecode), (
+                f"Expected FlashInferTrtllmAPIDecode, got {type(backend.decode)}"
             )
-            assert attn_metadata.decode.kernel == FlashInferDecodeKernel.TRTLLM_GEN
+            assert backend.decode.kernel == FlashInferDecodeKernel.TRTLLM_GEN
 
         impl = FlashInferImpl(
             num_heads=num_q_heads,
@@ -471,15 +468,8 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
             )
             mock_layer._q_scale_float = 1.0 / q_s
 
-        output = impl.forward(
-            mock_layer,
-            query_vllm,
-            key_vllm,
-            value_vllm,
-            kv_cache,
-            attn_metadata,
-            output=output,
-        )
+        mock_layer.kv_cache = kv_cache
+        backend.forward(mock_layer, impl, query_vllm, key_vllm, value_vllm, output)
 
     # 4. Compare against SDPA reference
     if is_nvfp4:
@@ -496,7 +486,7 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
 @torch.inference_mode()
 def test_trtllm_gen_full_attention_integration(batch_spec_name: str):
     """Test TRTLLM gen-full attention through the full FlashInfer
-    MetadataBuilder.build() -> FlashInferImpl.forward() pipeline,
+    FlashInferBackend.prepare() -> forward() pipeline,
     with real TRTLLM kernels on Blackwell."""
     _run_trtllm_integration(BATCH_SPECS[batch_spec_name])
 
@@ -508,7 +498,7 @@ def test_trtllm_gen_full_attention_integration(batch_spec_name: str):
 @torch.inference_mode()
 def test_trtllm_gen_nvfp4_kv_integration(batch_spec_name: str):
     """Test TRTLLM attention with nvfp4 KV cache through the full
-    FlashInfer MetadataBuilder.build() -> FlashInferImpl.forward() pipeline."""
+    FlashInferBackend.prepare() -> forward() pipeline."""
     _run_trtllm_integration(
         BATCH_SPECS[batch_spec_name],
         kv_cache_dtype="nvfp4",
@@ -520,8 +510,8 @@ def test_trtllm_gen_nvfp4_kv_integration(batch_spec_name: str):
 def test_trtllm_gen_draft_decode_metadata_tracks_in_place_seq_lens(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Fused draft steps reuse the step-1 build after advancing seq_lens in
-    place, so its decode metadata must match the split path's step-2 rebuild."""
+    """Fused draft steps reuse the step-1 state after advancing seq_lens in
+    place, so its decode state must match the split path's step-2 prepare."""
     monkeypatch.setattr(
         "vllm.utils.flashinfer.supports_trtllm_attention",
         unittest.mock.Mock(return_value=True),
@@ -542,21 +532,22 @@ def test_trtllm_gen_draft_decode_metadata_tracks_in_place_seq_lens(
     )
     device = torch.device(f"{DEVICE_TYPE}:0")
     with set_current_vllm_config(vllm_config):
-        builder = FlashInferMetadataBuilder(
+        backend = FlashInferBackend(
             kv_cache_spec, ["test_layer_0"], vllm_config, device
         )
-    assert builder.supports_draft_decode_metadata_update
+    assert backend.supports_draft_decode_update
 
     step1 = create_common_attn_metadata(BATCH_SPECS["decode_only"], BLOCK_SIZE, device)
-    reused = builder.build(common_prefix_len=0, common_attn_metadata=step1)
+    backend.prepare(step1)
+    reused = backend.decode
     step1.seq_lens.add_(1)
     step2 = dataclasses.replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
-    rebuilt = builder.build(common_prefix_len=0, common_attn_metadata=step2)
+    backend.prepare(step2)
 
-    assert isinstance(reused.decode, FlashInferTrtllmAPIDecode)
-    for field in dataclasses.fields(reused.decode):
-        value = getattr(reused.decode, field.name)
-        expected = getattr(rebuilt.decode, field.name)
+    assert isinstance(reused, FlashInferTrtllmAPIDecode)
+    for field in dataclasses.fields(reused):
+        value = getattr(reused, field.name)
+        expected = getattr(backend.decode, field.name)
         if isinstance(value, torch.Tensor):
             assert torch.equal(value, expected), field.name
         else:
