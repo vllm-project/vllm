@@ -97,6 +97,7 @@ class Qwen35PCPGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         qkvz_input: QuantizedActivation | None = None,
     ) -> torch.Tensor:
+        group = get_pcp_group()
         metadata = get_forward_context().attn_metadata
         recurrent = (
             metadata.get(PCP_RECURRENT_METADATA_KEY)
@@ -104,11 +105,12 @@ class Qwen35PCPGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             else None
         )
         if not isinstance(recurrent, PCPRecurrentBatch):
-            return super().forward_cuda(hidden_states, qkvz_input)
+            return group.all_reduce(super().forward_cuda(hidden_states, qkvz_input))
 
         # GDN convolution and recurrence require contiguous per-request rows,
         # including for prefill continuations and decode-state updates.
         assert qkvz_input is None
-        globally_ordered = get_pcp_group().all_gather(hidden_states.contiguous(), dim=0)
+        globally_ordered = group.all_gather(hidden_states.contiguous(), dim=0)
         output = super().forward_cuda(globally_ordered[recurrent.restore_indices])
+        output = group.all_reduce(output)
         return output[recurrent.local_indices]
