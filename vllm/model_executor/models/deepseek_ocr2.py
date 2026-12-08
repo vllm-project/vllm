@@ -14,6 +14,10 @@ from transformers import BatchFeature
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsEncoderCudaGraph,
@@ -241,6 +245,8 @@ class DeepseekOCR2MultiModalProcessor(
 class DeepseekOCR2ForCausalLM(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsEncoderCudaGraph
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             # map prefix for language backbone
@@ -265,6 +271,7 @@ class DeepseekOCR2ForCausalLM(
 
         config: DeepseekVLV2Config = vllm_config.model_config.hf_config
         multimodal_config = vllm_config.model_config.multimodal_config
+        assert multimodal_config is not None
 
         self.config = config
         self.model_config = vllm_config.model_config
@@ -278,6 +285,16 @@ class DeepseekOCR2ForCausalLM(
         self.image_token_id = tokenizer.vocab[_IMAGE_TOKEN]
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = (
+                FusedMMInputNorm(
+                    image_mean=[0.5] * 3,
+                    image_std=[0.5] * 3,
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if multimodal_config.mm_device_do_normalize
+                else IdentityInputNorm()
+            )
             self.sam_model = ImageEncoderViT(
                 depth=12,
                 embed_dim=768,
@@ -343,6 +360,7 @@ class DeepseekOCR2ForCausalLM(
         )
 
     def _encode_global_features(self, image_tensor: torch.Tensor) -> torch.Tensor:
+        image_tensor = self.input_norm(image_tensor, self.model_config.dtype)
         global_features_1 = self.sam_model(image_tensor)
         global_features_2 = self.qwen2_model(global_features_1)
 
@@ -356,6 +374,7 @@ class DeepseekOCR2ForCausalLM(
         if patches.numel() == 0:
             return None
 
+        patches = self.input_norm(patches, self.model_config.dtype)
         local_features = self.sam_model(patches)
         local_features = self.qwen2_model(local_features)
 
@@ -557,7 +576,16 @@ class DeepseekOCR2ForCausalLM(
         else:
             raise ValueError(f"Unknown encoder CUDA graph path: {path}")
         return EncoderCudaGraphCaptureInputs(
-            values={key: torch.zeros(count, 3, side, side, device=device, dtype=dtype)}
+            values={
+                key: torch.zeros(
+                    count,
+                    3,
+                    side,
+                    side,
+                    device=device,
+                    dtype=self.input_norm.input_dtype or dtype,
+                )
+            }
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
@@ -578,6 +606,7 @@ class DeepseekOCR2ForCausalLM(
         raise ValueError(f"Unknown encoder CUDA graph path: {path}")
 
     def _batched_encoder_forward(self, images: torch.Tensor) -> torch.Tensor:
+        images = self.input_norm(images, self.model_config.dtype)
         features = self.projector(self.qwen2_model(self.sam_model(images)))
         return features.reshape(-1, features.shape[-1])
 

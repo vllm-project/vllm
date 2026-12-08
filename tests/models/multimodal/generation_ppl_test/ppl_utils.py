@@ -26,6 +26,7 @@ def vqa_ppl_test(
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
     answer_as_string=False,
+    chat_template=None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -46,6 +47,9 @@ def vqa_ppl_test(
     image_token_id = model_info.image_token_id or processor.image_token_id
     ignore_token_ids = [image_token_id, *(model_info.ignore_token_ids or [])]
 
+    template_kwargs = (
+        {"chat_template": chat_template} if chat_template is not None else {}
+    )
     images = []
     prompts = []
     for row in dataset:
@@ -76,7 +80,10 @@ def vqa_ppl_test(
         ]
 
         prompt = processor.apply_chat_template(
-            conversation, add_generation_prompt=True, tokenize=False
+            conversation,
+            add_generation_prompt=True,
+            tokenize=False,
+            **template_kwargs,
         )
         prompts.append(prompt)
 
