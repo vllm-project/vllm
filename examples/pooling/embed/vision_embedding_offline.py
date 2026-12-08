@@ -104,12 +104,6 @@ def run_qwen3_vl(seed: int):
 
         multi_modal_data["image"] = post_process_image(multi_modal_data["image"])
 
-    default_instruction = "Represent the user's input."
-    image_placeholder = "<|vision_start|><|image_pad|><|vision_end|>"
-    prompt_text = f"<|im_start|>system\n{default_instruction}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
-    prompt_image = f"<|im_start|>system\n{default_instruction}<|im_end|>\n<|im_start|>user\n{image_placeholder}<|im_end|>\n<|im_start|>assistant\n"
-    prompt_image_text = f"<|im_start|>system\n{default_instruction}<|im_end|>\n<|im_start|>user\n{image_placeholder}{text}<|im_end|>\n<|im_start|>assistant\n"
-
     llm = LLM(
         model="Qwen/Qwen3-VL-Embedding-2B",
         runner="pooling",
@@ -117,6 +111,26 @@ def run_qwen3_vl(seed: int):
         limit_mm_per_prompt={"image": 1},
         mm_processor_kwargs={"do_resize": False} if smart_resize is not None else None,
         seed=seed,
+    )
+
+    # Render the messages that vision_embedding_online.py sends, as Sentence
+    # Transformers does: with the model's chat template and the setting saved in
+    # its Sentence Transformers config (`add_generation_prompt=True`). Without a
+    # system message, the chat template adds the instruction "Represent the
+    # user's input."
+    tokenizer = llm.get_tokenizer()
+
+    def build_prompt(content: list[dict]) -> str:
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": content}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+
+    prompt_text = build_prompt([{"type": "text", "text": text}])
+    prompt_image = build_prompt([{"type": "image"}])
+    prompt_image_text = build_prompt(
+        [{"type": "image"}, {"type": "text", "text": text}]
     )
 
     print("Text embedding output:")
