@@ -209,6 +209,7 @@ class SpecializedDecode:
             (t.w13_ld, t.w2_ld, t.shuffled) == (ld13, ld2, shuffled)
             for t in self.tables.values()
         )
+        self.experts_shuffled = shuffled
         self.bufs = Buffers(device, group, TP)
         self.widths = {
             rows: wide.build(

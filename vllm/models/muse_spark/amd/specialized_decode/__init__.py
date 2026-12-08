@@ -61,6 +61,7 @@ def attach(lm: nn.Module) -> None:
     )
     logger.info(
         "Muse Spark gfx942 decode attached: layers 1-60 of decode steps of %s "
-        "rows run as FlyDSL launches",
+        "rows run as FlyDSL launches (experts %s)",
         ",".join(map(str, widths)),
+        "AITER (16, 16) shuffle" if model.mono.experts_shuffled else "row-major",
     )
