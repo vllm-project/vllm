@@ -249,7 +249,7 @@ def bmm_a16(
     assert not nvfp4 or expert_scale is not None
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile
-    gemv = max_rows is not None and max_rows <= min(GEMV_MAX_ROWS, tile)
+    gemv = max_rows is not None and max_rows <= min(2 if nvfp4 else GEMV_MAX_ROWS, tile)
     if gemv:
         rows = triton.next_power_of_2(max_rows)
         block_k = 256 if k % 256 == 0 else 128
