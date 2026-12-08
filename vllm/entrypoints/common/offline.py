@@ -399,6 +399,7 @@ class OfflineInferenceMixin:
                     ),
                 ),
             ),
+            keep_unset_without_default=True,
         )
         # The renderer chooses whether the chat template tokenizes the prompt.
         template_kwargs = dict(chat_params.chat_template_kwargs)

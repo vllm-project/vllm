@@ -135,6 +135,8 @@ class ChatParams:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         default_mm_processor_kwargs: dict[str, Any] | None = None,
+        *,
+        keep_unset_without_default: bool = False,
     ):
         if (
             not default_chat_template_kwargs
@@ -148,7 +150,7 @@ class ChatParams:
             chat_template_kwargs=merge_kwargs(
                 default_chat_template_kwargs,
                 self.chat_template_kwargs,
-                keep_unset_without_default=True,
+                keep_unset_without_default=keep_unset_without_default,
             ),
             media_io_kwargs=merge_media_io_kwargs(
                 default_media_io_kwargs,

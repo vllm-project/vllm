@@ -599,6 +599,7 @@ class BaseRenderer(ABC, Generic[_T]):
         template_config: "ChatTemplateConfig | None" = None,
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
+        keep_unset_without_default: bool = False,
     ) -> ChatParams:
         """Resolve chat params, using generation defaults without a task config."""
         config = template_config or self.chat_template_config
@@ -632,7 +633,9 @@ class BaseRenderer(ABC, Generic[_T]):
         if template_kwargs:
             defaults = merge_kwargs(defaults, template_kwargs)
         return chat_params.with_defaults(
-            defaults, default_mm_processor_kwargs=mm_processor_kwargs
+            defaults,
+            default_mm_processor_kwargs=mm_processor_kwargs,
+            keep_unset_without_default=keep_unset_without_default,
         )
 
     def resolve_responses_chat_params(

@@ -150,6 +150,24 @@ def test_responses_render_preserves_explicit_custom_values(
     assert response.json()["token_ids"] == [3]
 
 
+def test_chat_render_deepseek_v4_treats_null_as_omitted(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
+    ) as server:
+        url = server.url_for("v1/chat/completions/render")
+        for kwargs in ({}, {"enable_thinking": None}):
+            response = httpx.post(
+                url,
+                json={
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "chat_template_kwargs": kwargs,
+                },
+                timeout=10,
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["token_ids"][-1] == THINK_START_ID
+
+
 def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat_model):
     with RemoteLaunchRenderServer(
         local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
