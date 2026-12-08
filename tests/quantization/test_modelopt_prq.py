@@ -458,8 +458,8 @@ def test_prq2_graph_modes_split_piecewise_graphs_around_prq2_ops():
     with pytest.raises(ValueError, match="cudagraph_mode=FULL"):
         prq._graph_sizes(_engine_config("FULL", []))
     breakable = _engine_config("FULL_AND_PIECEWISE", None, breakable=True)
-    with pytest.raises(ValueError, match="breakable CUDA graphs"):
-        prq._graph_sizes(breakable)
+    assert prq._graph_sizes(breakable) == (1, 2, 4, 512)
+    assert prq._breakable(breakable)
     # Speculative sizes round to whole 1 + K requests, not to drafting slots.
     speculative = _engine_config("FULL_DECODE_ONLY", [])
     speculative.speculative_config = SimpleNamespace(
@@ -1188,6 +1188,60 @@ def test_prq_dense_call_above_the_a4_capacity_matches_the_reference():
     _assert_rel_close(runtime(x).float(), reference)
 
 
+def test_prq_breakable_graphs_run_prq_calls_as_eager_breaks(monkeypatch):
+    """Under a breakable capture the PRQ call is recorded as an eager break that
+    writes into the caller's output, so the decode/prefill choice reruns at
+    every replay."""
+    from vllm.compilation import breakable_cudagraph
+
+    recorded = []
+    capture = SimpleNamespace(_capturing=True, add_eager=recorded.append)
+    monkeypatch.setattr(breakable_cudagraph, "_weak_ref_capture_arg", lambda a: a)
+    monkeypatch.setattr(
+        breakable_cudagraph.BreakableCUDAGraphCapture, "current", lambda: capture
+    )
+
+    def run(x, bias=None, out=None):
+        result = torch.ones(2, 4)
+        return result if out is None else out.copy_(result)
+
+    runtime = MagicMock(side_effect=run)
+    method = object.__new__(prq.ModelOptPrqLinearMethod)
+    method.runtime, method.breakable = runtime, True
+    runtime.outputs, runtime.static_input = 4, False
+    out = method.apply(None, torch.zeros(2, 8))
+    assert out.shape == (2, 4) and len(recorded) == 1 and not runtime.called
+    recorded[0]()  # replay: the runtime runs and fills the same output
+    assert runtime.call_count == 1 and torch.equal(out, torch.ones(2, 4))
+    # A producer-quantized input is an eager break too (no capture of the
+    # NVFP4-input GEMM inside a breakable piecewise graph).
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    runtime.call_nvfp4_input = MagicMock(
+        side_effect=lambda x, bias, out: out.fill_(3.0)
+    )
+    qa = QuantizedActivation(
+        torch.zeros(2, 4, dtype=torch.uint8),
+        torch.zeros(128, 4),
+        torch.bfloat16,
+        torch.Size((2, 8)),
+        kNvfp4Dynamic,
+        unquantized=torch.zeros(2, 8),
+    )
+    out = method.apply(None, qa)
+    assert len(recorded) == 2 and not runtime.call_nvfp4_input.called
+    recorded[1]()
+    assert torch.equal(out, torch.full((2, 4), 3.0).bfloat16())
+    # Outside a capture (eager steps) the runtime runs directly: no output copy.
+    capture._capturing = False
+    direct = method.apply(None, torch.zeros(2, 8))
+    assert len(recorded) == 2 and runtime.call_count == 2
+    assert torch.equal(direct, torch.ones(2, 4))
+
+
 def test_prq_decode_capacity_stays_within_the_graph_sizes():
     def config(max_num_seqs, sizes, k=0):
         return SimpleNamespace(
@@ -1239,7 +1293,7 @@ def test_prq_dense_takes_a_producer_quantized_nvfp4_input(monkeypatch):
 
     runtime._run = run
     method = object.__new__(prq.ModelOptPrqLinearMethod)
-    method.runtime = runtime
+    method.runtime, method.breakable = runtime, False
     decode_rows = []
     monkeypatch.setattr(
         prq, "_decode_rows", lambda rows, cap, q, single=False: decode_rows[0]
@@ -1346,7 +1400,7 @@ def test_prq_dense_dual_input_under_compile_is_a_splitting_op(monkeypatch):
 
     runtime = SimpleNamespace(outputs=4, call_nvfp4_input=call, static_input=False)
     method = object.__new__(prq.ModelOptPrqLinearMethod)
-    method.runtime, method.prefix = runtime, "layer.0"
+    method.runtime, method.breakable, method.prefix = runtime, False, "layer.0"
     layer = SimpleNamespace(quant_method=method)
     context = SimpleNamespace(no_compile_layers={"layer.0": layer})
     monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
@@ -1390,7 +1444,7 @@ def test_prq_dense_dual_input_traces_to_the_splitting_op(monkeypatch):
 
     runtime = SimpleNamespace(outputs=4, call_nvfp4_input=call, static_input=False)
     method = object.__new__(prq.ModelOptPrqLinearMethod)
-    method.runtime, method.prefix = runtime, "layer.0"
+    method.runtime, method.breakable, method.prefix = runtime, False, "layer.0"
     context = SimpleNamespace(
         no_compile_layers={"layer.0": SimpleNamespace(quant_method=method)}
     )
@@ -1837,23 +1891,6 @@ def test_prq_shared_expert_recipe_does_not_quantize_routed_experts(b12x_stub):
     assert config._has_own_recipe(SHARED) and not config._has_own_recipe(EXPERTS)
     per_expert = _mixed_precision_config({f"{EXPERTS}.0.up_proj": _recipe()})
     assert per_expert._has_own_recipe(EXPERTS)
-
-
-def test_qwen3_5_norms_decline_consumers_that_need_unquantized_rows():
-    """The Qwen 3.5 fused norms do not hand over the unquantized rows, so they
-    do not quantize for a PRQ consumer."""
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kNvfp4Dynamic,
-    )
-    from vllm.models.qwen3_5.nvidia import model as qwen
-
-    linear = torch.nn.Module()
-    linear._input_quant_key = kNvfp4Dynamic
-    linear.input_size_per_partition = 256
-    linear.weight = torch.nn.Parameter(torch.zeros(8, 128, dtype=torch.uint8), False)
-    assert qwen._norm_quant_key(linear) == kNvfp4Dynamic
-    linear.needs_unquantized_rows = True
-    assert qwen._norm_quant_key(linear) is None
 
 
 def test_prq_routed_experts_check_every_expert_entry(b12x_stub):

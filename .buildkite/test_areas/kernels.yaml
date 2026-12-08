@@ -1216,6 +1216,7 @@ steps:
 #   - vllm/model_executor/layers/quantization/utils/phase_split.py
 #   - tests/quantization/test_nvfp4_hybrid.py
 #   - tests/quantization/test_nvfp4_moe_hybrid.py
+#   - tests/quantization/test_modelopt_prq_gated.py
 #   commands:
 #   - pytest -v -s model_executor/kernels/test_b12x_linear.py
 #       model_executor/test_b12x_warmup.py
@@ -1233,6 +1234,7 @@ steps:
 #     quantization/test_modelopt_prq_weight_scale_2.py
 #     quantization/test_modelopt_prq_padding.py
 #     quantization/test_modelopt_prq_llm.py
+#     quantization/test_modelopt_prq_gated.py
 
 # Disabled until helion transitive dependencies are locked.
 # - label: ":nvidia: (H100) Helion Kernels Shard %N"

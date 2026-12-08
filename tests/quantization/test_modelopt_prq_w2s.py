@@ -261,6 +261,33 @@ def test_prefill_globals_reject_nan_and_keep_w1_for_dummy_loads(b12x_stub):
     assert method._prefill_globals(layer) is None
 
 
+def test_gated_fc1_globals_need_gate_and_up(b12x_stub):
+    """Gated experts (real constructor): a gate global alone does not cover the
+    up projection; FC1 coverage never asks for the down projection."""
+    method = _moe_method(MoEActivation.SILU)
+    layer = _moe_layer(method, gate="gate_proj")
+    assert set(layer.w13_prefill_global.w2s_shards) == {"w1", "w3"}
+    assert layer.w2_prefill_global.w2s_shards == ("w2",)
+
+    def load(proj):  # checkpoint names, through the real expert mapping
+        for expert in range(2):
+            list(
+                RoutedExperts.load_weights(
+                    layer,
+                    [(f"{expert}.{proj}_proj.prefill_global", torch.tensor(1e-4))],
+                )
+            )
+
+    load("gate")
+    with pytest.raises(ValueError, match="every projection"):
+        prq._loaded_prefill_global(layer.w13_prefill_global, EXPERTS)
+    load("up")
+    assert torch.equal(
+        prq._loaded_prefill_global(layer.w13_prefill_global, EXPERTS),
+        torch.full((2,), 1e-4),
+    )
+
+
 def test_dense_global_of_a_fused_tensor_and_direct_copies(b12x_stub):
     """A checkpoint global of an already-fused GEMM (shard None) covers every shard;
     a global written without the PRQ loader (pre-sharded state) is refused."""
@@ -344,6 +371,8 @@ def test_padded_merged_layer_globals_and_scale_padding(b12x_stub, monkeypatch):
 @pytest.mark.parametrize(
     "layout,codec,shape,rows,ok",
     [
+        # Gemma 4 gated PRQ1 (B12X gated staged shape): accepted.
+        (MoEActivation.SILU, "PRQ1", (128, 2816, 704, 8), 131073, True),
         # ReLU2 PRQ1: staged shape, accepted (W2-s adds no check of its own).
         (MoEActivation.RELU2_NO_MUL, "PRQ1", (240, 1024, 1536, 9), 131072, True),
         # PRQ1 outside any staged shape: rejected (W1 and W2-s alike).
@@ -384,6 +413,9 @@ def test_w2s_long_prefill_check_is_activation_specific(
 
     # The B12X staged shape tables as data (the pinned FlashInfer may predate them).
     tuning = types.ModuleType("b12x.moe.fused_moe._tuning")
+    tuning._PRQ2_GATED_STAGED_SHAPES = frozenset(  # ty: ignore[missing-attribute]
+        {(128, 2816, 704, 8)}
+    )
     tuning._prq2_staged_prefill_geometry = (  # ty: ignore[missing-attribute]
         lambda e, h, i, k: (e, h, i, k) == (240, 1024, 1536, 9)
     )

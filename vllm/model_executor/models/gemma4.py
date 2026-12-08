@@ -51,6 +51,9 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fusion.rms_nvfp4_quant import (
+    maybe_rms_norm_nvfp4_dual,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -855,7 +858,12 @@ class Gemma4DecoderLayer(nn.Module):
         # 2. pre_ff_norm → mlp → post_ff_norm → ADD residual
         residual = hidden_states
 
-        hidden_states = self.input_layernorm(residual)
+        # A dual norm hands a PRQ consumer the NVFP4 and the 16-bit rows.
+        attn = self.self_attn
+        qkv = attn.q_proj if attn.is_kv_shared_layer else attn.qkv_proj
+        hidden_states, _ = maybe_rms_norm_nvfp4_dual(
+            self.input_layernorm, residual, None, [qkv]
+        )
 
         hidden_states = self.self_attn(
             positions=positions,
@@ -866,8 +874,11 @@ class Gemma4DecoderLayer(nn.Module):
         hidden_states = self.post_attention_layernorm(hidden_states)
 
         # MLP runs unconditionally (same inputs for MoE and non-MoE).
-        hidden_states, residual = self.pre_feedforward_layernorm(
-            hidden_states, residual
+        hidden_states, residual = maybe_rms_norm_nvfp4_dual(
+            self.pre_feedforward_layernorm,
+            hidden_states,
+            residual,
+            [self.mlp.gate_up_proj],
         )
         hidden_states = self.mlp(hidden_states)
 

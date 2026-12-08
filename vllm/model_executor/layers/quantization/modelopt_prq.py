@@ -25,7 +25,9 @@ The phase comes from host data only, so it is safe under CUDA graphs:
 
 A piecewise graph would freeze one choice for every mix of decode and prefill
 rows, so the PRQ ops are splitting ops: piecewise graphs never capture them.
-Breakable CUDA graphs (VLLM_USE_BREAKABLE_CUDAGRAPH=1) are rejected.
+Breakable CUDA graphs (no torch.compile) ignore splitting ops; there the PRQ
+calls are eager breaks (`eager_break_during_capture`) that write into a
+caller-provided output, so the choice is made again at every replay.
 
 Checkpoint tensors use the ModelOpt names: `weight` holds the seeds as raw
 little-endian bytes (uint8 `[N, seed_bytes(K)]`: PRQ1 `[N, K/8]`, PRQ2
@@ -70,6 +72,10 @@ from typing import Any
 import torch
 
 import vllm.envs as envs
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -149,7 +155,7 @@ class PrqCodec:
     seed_cols: int = 1  # seed columns per seed_weights weights
     group_sizes: tuple[int, ...] = (128,)  # routed scale groups
     dense_group_sizes: tuple[int, ...] = (128,)  # dense scale groups
-    w2_group_sizes: tuple[int, ...] = ()  # extra routed FC2 groups (FC1 128)
+    w2_group_sizes: tuple[int, ...] = (64,)  # extra routed FC2 groups (FC1 128)
     staged_prefill_required: bool = False  # no fused A4 kernel above 128 tokens
 
     def seed_columns(self, k: int) -> int:
@@ -400,6 +406,10 @@ class PrqMoELayout:
 # MoEActivation -> layout of the routed experts PRQ supports.
 PRQ_MOE_LAYOUTS = {
     MoEActivation.RELU2_NO_MUL: PrqMoELayout("relu2", 1, ("w1", "w2")),
+    # Gated experts: B12X FC1 holds the up (w3) rows, then the gate (w1) rows, and
+    # applies the activation to the second block.
+    MoEActivation.SILU: PrqMoELayout("silu", 2, ("w3", "w1", "w2")),
+    MoEActivation.GELU_TANH: PrqMoELayout("gelu_tanh", 2, ("w3", "w1", "w2")),
 }
 
 
@@ -434,11 +444,6 @@ def _graph_sizes(config) -> tuple[int, ...]:
     mode = getattr(compilation.cudagraph_mode, "name", "NONE")
     if config.model_config.enforce_eager or mode == "NONE":
         return ()
-    if getattr(compilation, "use_breakable_cudagraph", False):
-        raise ValueError(
-            "PRQ does not support breakable CUDA graphs; set "
-            "VLLM_USE_BREAKABLE_CUDAGRAPH=0"
-        )
     if mode == "FULL":
         raise ValueError(
             "PRQ runs decode in A16 and prefill in A4; cudagraph_mode=FULL "
@@ -463,6 +468,35 @@ def _graph_sizes(config) -> tuple[int, ...]:
     if sizes and largest:
         sizes.add(largest)
     return tuple(sorted(sizes))
+
+
+def _breakable(config) -> bool:
+    """Whether CUDA graphs are breakable graphs (resolved by VllmConfig)."""
+    return bool(getattr(config.compilation_config, "use_breakable_cudagraph", False))
+
+
+def _breakable_capturing() -> bool:
+    """Whether a breakable CUDA graph is being captured now. Only then a PRQ
+    call becomes an eager break (with an output copy at replay); eager steps
+    call the runtime directly."""
+    capture = BreakableCUDAGraphCapture.current()
+    return capture is not None and capture._capturing
+
+
+@eager_break_during_capture
+def _prq_dense_into(out, x, bias, runtime) -> None:
+    """A dense PRQ call as a breakable-graph eager break (in-place output); x is
+    a BF16 tensor or a producer-quantized QuantizedActivation."""
+    if isinstance(x, QuantizedActivation):
+        runtime.call_nvfp4_input(x, bias, out=out)
+    else:
+        runtime(x, bias, out=out)
+
+
+@eager_break_during_capture
+def _prq_moe_into(out, x, topk_weights, topk_ids, runtime) -> None:
+    """A routed PRQ call as a breakable-graph eager break (in-place output)."""
+    out.copy_(runtime(x, topk_weights, topk_ids))
 
 
 def _token_capacity(config, graph_sizes) -> int:
@@ -1102,6 +1136,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
     # (vLLM's workspace is keyed by ubatch, not by CUDA stream; see MoERunner).
     shared_experts_on_main_stream = True
     in_features: int | None = None  # logical K (None: the stored width)
+    breakable = False  # breakable CUDA graphs (set in create_weights)
 
     def moe_forward_entry(self, has_shared_experts: bool):
         """For a PRQ shared-expert linear inside a non-PRQ MoE layer: the MoE
@@ -1202,6 +1237,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         self.decode_query = _decode_query(config)
         self.decode_bound = _decode_bound(config)
         _enable_device_split(layer)
+        self.breakable = _breakable(config)
         # prq_linear_out finds the layer through the forward context, or without
         # one (a compiled multimodal encoder) by its prefix in this process.
         config.compilation_config.static_forward_context[self.prefix] = layer
@@ -1332,6 +1368,12 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         if isinstance(x, QuantizedActivation):
             if x.quant_key != kNvfp4Dynamic:
                 raise ValueError(f"PRQ cannot consume a {x.quant_key} activation")
+            if self.breakable and _breakable_capturing():
+                out = x.data.new_empty(
+                    (*x.orig_shape[:-1], runtime.outputs), dtype=x.orig_dtype
+                )
+                _prq_dense_into(out, x, bias, runtime)
+                return out
             if torch.compiler.is_compiling():
                 if x.unquantized is None:
                     raise ValueError("PRQ needs the unquantized rows under compile")
@@ -1349,6 +1391,14 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 )
                 return out
             return runtime.call_nvfp4_input(x, bias)
+        if (
+            self.breakable
+            and not torch.compiler.is_compiling()
+            and _breakable_capturing()
+        ):
+            out = x.new_empty((*x.shape[:-1], runtime.outputs))
+            _prq_dense_into(out, x, bias, runtime)
+            return out
         if not torch.compiler.is_compiling():
             return runtime(x, bias)
         # The runtime picks its plans per step; keep that out of the traced graph
@@ -1503,6 +1553,21 @@ class PrqMoERuntime:
             geometry.num_experts, self.hidden, geometry.intermediate_size, top_k
         )
 
+    def _staged_supported(self, top_k: int) -> bool:
+        """Whether B12X runs staged prefill above 128 tokens for these experts:
+        the ReLU2 staged override (_staged_prefill_config), or B12X's own staged
+        default for gated shapes (activation-specific geometry)."""
+        if self.layout.nonlinearity == "relu2":
+            return self._staged_geometry(top_k)
+        from b12x.moe.fused_moe._tuning import _PRQ2_GATED_STAGED_SHAPES
+
+        geometry = self.experts.plan.geometry
+        shape = (geometry.num_experts, self.hidden, geometry.intermediate_size, top_k)
+        return (
+            torch.cuda.get_device_capability(self.device) == (12, 1)
+            and shape in _PRQ2_GATED_STAGED_SHAPES
+        )
+
     def check_long_prefill(self, top_k: int, max_rows: int) -> None:
         """Fail at load, not at the first long prefill, when calls of up to
         `max_rows` rows can exceed 128 and B12X has no A4 kernel above 128
@@ -1525,7 +1590,7 @@ class PrqMoERuntime:
                 f"{max_rows}: lower "
                 "--max-num-batched-tokens (or max_num_seqs x max_model_len)"
             )
-        if not self._staged_geometry(top_k):
+        if not self._staged_supported(top_k):
             raise ValueError(
                 f"{self.codec.quant_algo} with group_size {group}: prefill above "
                 "128 tokens needs a B12X staged geometry "
@@ -2085,6 +2150,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         self.decode_query = _decode_query(config)
         self.decode_bound = _decode_bound(config)
         _enable_device_split(layer)
+        self.breakable = _breakable(config)
 
     def weight_loader(
         self,
@@ -2278,6 +2344,10 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
     def apply(
         self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
     ):
+        if self.breakable and _breakable_capturing():
+            out = torch.empty_like(x)
+            _prq_moe_into(out, x, topk_weights, topk_ids, self.runtime)
+            return out
         return self.runtime(x, topk_weights, topk_ids)
 
 

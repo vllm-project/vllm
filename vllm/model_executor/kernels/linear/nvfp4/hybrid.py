@@ -174,6 +174,9 @@ class NvFp4HybridLinearKernel(FlashInferCutlassNvFp4LinearKernel):
     decode_bound: int | None = None
     # Why this layer runs every row W4A4 (moe_forward_entry), or None.
     w4a4_reason: str | None = None
+    # Its calls are eager breaks under breakable CUDA graphs (they end the
+    # current capture segment).
+    breaks_breakable_capture = True
     # The weight cache IPC loader skips process_weights_after_loading, which
     # packs the A16 view (check_ipc_quant_support refuses such layers).
     supports_pre_processed_weights = False

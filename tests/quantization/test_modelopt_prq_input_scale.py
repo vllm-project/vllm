@@ -503,7 +503,7 @@ def test_static_scale_layer_uses_the_unquantized_rows(b12x_stub, monkeypatch):
             return x
 
     method = prq.ModelOptPrqLinearMethod(G128, SHARED)
-    method.runtime = Runtime()
+    method.runtime, method.breakable = Runtime(), False
     rows = torch.ones(3, 256, dtype=torch.bfloat16)
     x = QuantizedActivation(
         data=torch.zeros(3, 128, dtype=torch.uint8),

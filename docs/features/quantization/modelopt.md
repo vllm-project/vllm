@@ -58,7 +58,8 @@ missing API. A checkpoint with one recipe for all its quantized layers sets
 `quant_algo` (`PRQ1`, `PRQ2` or `PRQ3`) and `group_size` at the top level of
 its quantization config; every linear and routed-experts layer that
 `exclude_modules` does not name uses it. A `MIXED_PRECISION`
-layer entry looks like `{"quant_algo": "PRQ2", "group_size": 128}`. PRQ1
+layer entry looks like `{"quant_algo": "PRQ2", "group_size": 128}`; routed
+experts may add `"moe_w2_group_size": 64` for their down projection. PRQ1
 seeds decode with the `dual32` seed codebook; a `"seed_decode_codebook"` field,
 if present, must name it.
 
@@ -79,8 +80,8 @@ python -m vllm.model_executor.layers.quantization.utils.prq_repack SRC DST
 
 Only direct group scales load: a layer whose
 `"scale_kind"` is not `direct` (for example a ModelOpt AutoQuant export with
-reciprocal scales and `weight_scale_2`) is rejected. Dense linear layers, shared experts and routed ReLU2 experts
-are supported. PRQ1, PRQ2 and PRQ3 take group sizes 128,
+reciprocal scales and `weight_scale_2`) is rejected. Dense linear layers, shared experts and routed experts (ReLU2,
+SiLU and GELU-tanh) are supported. PRQ1, PRQ2 and PRQ3 take group sizes 128,
 32 and 16 on dense layers and routed experts; routed experts at 32 or 16, and
 routed PRQ1/PRQ3 at any group, run prefill calls above 128 tokens only in the
 B12X staged kernels (SM121, listed expert shapes), and a model without them
@@ -117,8 +118,9 @@ or from the longest query length with `--max-num-seqs 1`; other steps run with
 drafts in the same step as a prompt chunk of 1 or exactly 1 + K tokens can run
 with NVFP4 activations when no attention backend counts it as decode. This
 works with `FULL_AND_PIECEWISE` and `FULL_DECODE_ONLY` CUDA graphs (PRQ layers
-are piecewise splitting ops that write into preallocated outputs);
-`cudagraph_mode=FULL`, breakable CUDA graphs and `VLLM_BATCH_INVARIANT=1` are
+are piecewise splitting ops that write into preallocated outputs) and with
+breakable CUDA graphs (PRQ calls are eager breaks there); `cudagraph_mode=FULL`
+and `VLLM_BATCH_INVARIANT=1` are
 rejected. MoE layers with PRQ routed or shared experts run their shared
 experts on the main CUDA stream. Nemotron-H's fused RMSNorm, gated
 RMSNorm and ReLU2 producers hand a PRQ layer its NVFP4 prefill input together
