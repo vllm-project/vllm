@@ -19,6 +19,8 @@ from tests.utils import VLLM_PATH, RemoteOpenAIServer
 from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
 
+pytestmark = pytest.mark.skip_rust_frontend("does not support --enable-prompt-embeds")
+
 MODEL_NAME = "facebook/opt-125m"
 CHAT_TEMPLATE = VLLM_PATH / "examples/template_chatml.jinja"
 REASONING_CHAT_TEMPLATE = (

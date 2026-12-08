@@ -61,6 +61,7 @@ def url_encoded_image(local_asset_server) -> dict[str, str]:
     }
 
 
+@pytest.mark.skip_rust_frontend("refuses to fetch media from a loopback host")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 @pytest.mark.parametrize("image_url", TEST_IMAGE_ASSETS, indirect=True)
@@ -121,6 +122,7 @@ async def test_single_chat_session_image_base64encoded(
     assert len(response.output_text) > 0
 
 
+@pytest.mark.skip_rust_frontend("refuses to fetch media from a loopback host")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 @pytest.mark.parametrize(
@@ -173,6 +175,7 @@ async def test_multi_image_input(
         assert len(response.output_text) > 0
 
 
+@pytest.mark.skip_rust_frontend("the test matches the Python HF processor's error text")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_hf_processor_error_reason(client: openai.AsyncOpenAI, model_name: str):

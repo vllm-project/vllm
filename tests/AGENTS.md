@@ -44,6 +44,13 @@
 - **No personal-account checkpoints.** Tests must not load models from
   personal Hugging Face accounts; see `docs/contributing/model/tests.md`
   (Model loading) for moving them into the `vllm` org.
+- **Server tests go in `tests/entrypoints/e2e/`.** A test that launches an
+  API server (`RemoteOpenAIServer`) lives there, in the directory that mirrors
+  its `tests/entrypoints/` counterpart; unit tests stay outside. CI runs the
+  area against both the Python and the Rust frontend. When the Rust frontend
+  does not support what a test exercises, mark the module, test, or parameter
+  `@pytest.mark.skip_rust_frontend("<what is missing>")` instead of excluding
+  it in YAML. This states a feature gap; it is not a way to skip a failure.
 - **Make sure CI runs it.** A test no step in `.buildkite/test_areas/*.yaml`
   selects never runs, which looks like passing. Check that the step's
   `commands` and pytest markers (`core_model`, `slow_test`, `distributed`)

@@ -12,6 +12,8 @@ from PIL import Image
 from tests.utils import RemoteOpenAIServer
 from vllm.multimodal.utils import encode_image_url
 
+pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+
 MODEL_NAME = "Qwen/Qwen3-VL-2B-Instruct"
 GEN_ENDPOINT = "/inference/v1/generate"
 RENDER_ENDPOINT = "/v1/chat/completions/render"

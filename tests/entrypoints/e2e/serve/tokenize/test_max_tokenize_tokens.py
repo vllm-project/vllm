@@ -7,6 +7,8 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+
 MODEL_NAME = "HuggingFaceTB/SmolLM2-135M-Instruct"
 
 

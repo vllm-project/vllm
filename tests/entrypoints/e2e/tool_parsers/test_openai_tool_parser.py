@@ -11,6 +11,8 @@ from rapidfuzz import fuzz
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+
 MODEL_NAME = "openai/gpt-oss-20b"
 
 

@@ -803,6 +803,7 @@ async def test_long_seed(client: openai.AsyncOpenAI):
         )
 
 
+@pytest.mark.skip_rust_frontend("does not serve the SageMaker /invocations route")
 @pytest.mark.asyncio
 async def test_invocations(server: RemoteOpenAIServer, client: openai.AsyncOpenAI):
     messages = [

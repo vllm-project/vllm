@@ -41,6 +41,8 @@ from tests.entrypoints.scale_out.derender.utils import (
 )
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+
 MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 ARGS = [
     "--enable-auto-tool-choice",

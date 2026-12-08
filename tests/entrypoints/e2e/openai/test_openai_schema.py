@@ -24,6 +24,8 @@ from vllm.platforms import current_platform
 
 from ....utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("serves no /openapi.json")
+
 MODEL_NAME = "HuggingFaceTB/SmolVLM-256M-Instruct"
 MAXIMUM_IMAGES = 2
 MAX_NUM_SEQS = 5

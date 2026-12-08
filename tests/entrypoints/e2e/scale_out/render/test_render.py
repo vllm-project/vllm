@@ -18,6 +18,10 @@ from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_image_url, encode_video_url
 from vllm.tokenizers import get_tokenizer
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "`vllm launch render` does not start the Rust frontend yet"
+)
+
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
 DEEPSEEK_V41_MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash"
 

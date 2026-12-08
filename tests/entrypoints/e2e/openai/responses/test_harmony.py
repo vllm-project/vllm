@@ -27,6 +27,10 @@ from .conftest import (
     validate_streaming_event_stack,
 )
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "does not support --tool-server or gpt-oss Harmony"
+)
+
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "openai/gpt-oss-20b"

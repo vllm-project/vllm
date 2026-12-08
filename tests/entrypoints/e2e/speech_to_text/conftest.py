@@ -37,3 +37,7 @@ def foscolo():
     path = AudioAsset("azacinto_foscolo").get_local_path()
     with open(str(path), "rb") as f:
         yield f
+
+
+def pytest_itemcollected(item):
+    item.add_marker(pytest.mark.skip_rust_frontend("serves no speech-to-text routes"))

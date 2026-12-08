@@ -171,6 +171,9 @@ async def _wait_for_running_request(
     raise AssertionError(f"No request reached the running state within {timeout}s")
 
 
+@pytest.mark.skip_rust_frontend(
+    "the test launches the Python API server entry directly"
+)
 @pytest.mark.asyncio
 async def test_shutdown_on_engine_failure(tmp_path: Path):
     """Verify that API returns connection error when server process is killed.

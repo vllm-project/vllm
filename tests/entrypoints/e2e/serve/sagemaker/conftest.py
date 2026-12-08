@@ -58,3 +58,9 @@ async def async_client(basic_server_with_lora: RemoteOpenAIServer):
     """Async OpenAI client fixture for use with basic_server."""
     async with basic_server_with_lora.get_async_client() as async_client:
         yield async_client
+
+
+def pytest_itemcollected(item):
+    item.add_marker(
+        pytest.mark.skip_rust_frontend("does not support SageMaker hosting")
+    )

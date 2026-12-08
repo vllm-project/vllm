@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Weight-transfer metrics scraped from a real two-API-server deployment."""
 
+import pytest
 import requests
 import torch
 from prometheus_client.parser import text_string_to_metric_families
@@ -15,6 +16,10 @@ from vllm.distributed.weight_transfer import (
     WeightTransferTrainerFactory,
 )
 from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
+pytestmark = pytest.mark.skip_rust_frontend(
+    "runs one API server whatever --api-server-count says"
+)
 
 DURATION = "vllm:rl_weight_update_operation_duration_seconds"
 IN_FLIGHT = "vllm:rl_weight_update_operations_in_flight"

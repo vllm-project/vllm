@@ -15,9 +15,12 @@ from tests.models.language.generation.test_block_bidirectional import (
 from tests.utils import RemoteOpenAIServer
 from vllm.platforms import current_platform
 
-pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="block attention needs a CUDA GPU"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not current_platform.is_cuda(), reason="block attention needs a CUDA GPU"
+    ),
+    pytest.mark.skip_rust_frontend("not triaged yet"),
+]
 
 MODEL_NAME = "tiny-slot-decision"
 # Long enough for the strategy to prefill the shared state once before the reads.

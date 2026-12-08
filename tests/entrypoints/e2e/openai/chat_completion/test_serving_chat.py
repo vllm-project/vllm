@@ -8,6 +8,8 @@ from openai import OpenAI
 from tests.utils import RemoteOpenAIServer
 from vllm._aiter_ops import is_aiter_found_and_supported
 
+pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
 GPT_OSS_SPECULATOR_NAME = "RedHatAI/gpt-oss-20b-speculator.eagle3"
 

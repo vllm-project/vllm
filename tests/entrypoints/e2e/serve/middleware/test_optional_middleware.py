@@ -114,6 +114,7 @@ async def test_v2_endpoint_rejects_missing_api_token(server: RemoteOpenAIServer)
     assert response.status_code == HTTPStatus.UNAUTHORIZED
 
 
+@pytest.mark.skip_rust_frontend("serves no pooling routes such as /v2/embed")
 @pytest.mark.parametrize(
     "server",
     [["--api-key", "test"]],

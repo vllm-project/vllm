@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import deepcopy
-from typing import Any
+from typing import Any, Literal
 
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 from typing_extensions import TypedDict
@@ -17,6 +17,8 @@ class ServerConfig(TypedDict, total=False):
     supports_parallel: bool | None
     supports_rocm: bool | None
     extended: bool | None  # tests do not run in CI automatically
+    # Tests that run against the Rust frontend: all of them, or the listed ones.
+    rust_frontend_tests: Literal["all"] | list[str]
 
 
 def patch_system_prompt(
@@ -68,6 +70,10 @@ CONFIGS: dict[str, ServerConfig] = {
         "call the tool. Otherwise, answer the user's query directly "
         "without calling a tool. DO NOT CALL A TOOL THAT IS IRRELEVANT "
         "to the user's question - just respond to it normally.",
+        "rust_frontend_tests": [
+            "test_chat_completion_without_tools",
+            "test_chat_completion_with_empty_tools",
+        ],
     },
     "llama": {
         "model": "meta-llama/Meta-Llama-3.1-8B-Instruct",
@@ -92,6 +98,7 @@ CONFIGS: dict[str, ServerConfig] = {
             str(VLLM_PATH / "examples/tool_chat_template_llama3.2_json.jinja"),
         ],
         "supports_parallel": False,
+        "rust_frontend_tests": "all",
     },
     "llama4": {
         "model": "meta-llama/Llama-4-Scout-17B-16E-Instruct",
