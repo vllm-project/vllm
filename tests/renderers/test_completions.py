@@ -21,13 +21,13 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import SingletonPrompt, TokensPrompt
 from vllm.multimodal.processing import BaseProcessingInfo, InputProcessingContext
 from vllm.renderers import TokenizeParams
-from vllm.renderers.cohere import CohereRenderer
-from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
-from vllm.renderers.deepseek_v32 import DeepseekV32Renderer
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
 )
+from vllm.renderers.cohere import CohereRenderer
+from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
+from vllm.renderers.deepseek_v32 import DeepseekV32Renderer
 from vllm.renderers.hf import HfRenderer, tokenize_prompt
 from vllm.renderers.inkling import InklingRenderer
 from vllm.renderers.inkling_encoding import (
@@ -1031,9 +1031,8 @@ class TestRenderEmbedPrompt:
         payload = self._create_test_embed_bytes(tensor)
         archive_bytes = len(pybase64.b64decode(payload))
         tensor_bytes = tensor.numel() * tensor.element_size()
-        monkeypatch.setattr(
-            "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
-            archive_bytes + tensor_bytes,
+        monkeypatch.setenv(
+            "VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes)
         )
 
         with pytest.raises(VLLMValidationError, match="request limit"):
@@ -1052,23 +1051,25 @@ class TestRenderEmbedPrompt:
         payload = self._create_test_embed_bytes(tensor)
         archive_bytes = len(pybase64.b64decode(payload))
         tensor_bytes = tensor.numel() * tensor.element_size()
-        monkeypatch.setattr(
-            "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
-            archive_bytes + tensor_bytes,
+        monkeypatch.setenv(
+            "VLLM_MAX_EMBED_DECODE_BYTES", str(archive_bytes + tensor_bytes)
         )
 
         with use_media_request_budgets(MediaRequestBudgets()):
-            renderer.render_prompts(
-                _preprocess_prompt(renderer.model_config, payload)
-            )
+            renderer.render_prompts(_preprocess_prompt(renderer.model_config, payload))
             with pytest.raises(VLLMValidationError, match="request limit"):
                 renderer.render_prompts(
                     _preprocess_prompt(renderer.model_config, payload)
                 )
 
-        assert len(
-            renderer.render_prompts(_preprocess_prompt(renderer.model_config, payload))
-        ) == 1
+        assert (
+            len(
+                renderer.render_prompts(
+                    _preprocess_prompt(renderer.model_config, payload)
+                )
+            )
+            == 1
+        )
 
     def test_prompt_embed_truncation(self):
         renderer = _build_renderer(MockModelConfig())

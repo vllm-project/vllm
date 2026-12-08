@@ -803,9 +803,7 @@ class BaseRenderer(ABC, Generic[_T]):
         rendered_prompts = []
         for prompt in prompts:
             rendered_prompts.append(
-                await self._render_prompt_async(
-                    prompt, prompt_embeds_budget=budget
-                )
+                await self._render_prompt_async(prompt, prompt_embeds_budget=budget)
             )
         return rendered_prompts
 
@@ -1793,16 +1791,12 @@ class BaseRenderer(ABC, Generic[_T]):
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
         prompt_embeds_budget = get_prompt_embeds_budget() or TensorDecodeBudget()
-        rendered = [
-            self._render_messages_async_with_budget(
-                conversation, chat_params, prompt_embeds_budget, tok_params
-            )
-            for conversation in conversations
-        ]
-
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
-        for conv, prompt in await asyncio.gather(*rendered):
+        for conversation in conversations:
+            conv, prompt = await self._render_messages_async_with_budget(
+                conversation, chat_params, prompt_embeds_budget, tok_params
+            )
             out_conversations.append(conv)
             dict_prompts.append(prompt)
 
