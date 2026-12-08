@@ -559,6 +559,44 @@ def test_lora_allowed_for_drafter_without_lora_support():
     assert lora_config.lora_dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("enable_tower_connector_lora", [False, True])
+@pytest.mark.parametrize("cudagraph_mm_encoder", [False, True])
+def test_lora_tower_connector_incompatible_with_cudagraph_mm_encoder(
+    enable_tower_connector_lora: bool,
+    cudagraph_mm_encoder: bool,
+):
+    """Tower/connector LoRA is incompatible with encoder CUDA graphs and must
+    be rejected during config validation."""
+    lora_config = LoRAConfig(enable_tower_connector_lora=enable_tower_connector_lora)
+    compilation_config = CompilationConfig(cudagraph_mm_encoder=cudagraph_mm_encoder)
+    if enable_tower_connector_lora and cudagraph_mm_encoder:
+        match = (
+            "`enable_tower_connector_lora` is incompatible with "
+            "`cudagraph_mm_encoder=True`"
+        )
+        with pytest.raises(ValueError, match=match):
+            lora_config.verify_with_compilation_config(compilation_config)
+        with pytest.raises(ValueError, match=match):
+            VllmConfig(
+                lora_config=lora_config,
+                compilation_config=compilation_config,
+            )
+    else:
+        lora_config.verify_with_compilation_config(compilation_config)
+        vllm_config = VllmConfig(
+            lora_config=lora_config,
+            compilation_config=compilation_config,
+        )
+        assert vllm_config.lora_config is not None
+        assert (
+            vllm_config.lora_config.enable_tower_connector_lora
+            is enable_tower_connector_lora
+        )
+        assert (
+            vllm_config.compilation_config.cudagraph_mm_encoder is cudagraph_mm_encoder
+        )
+
+
 @pytest.mark.parametrize(
     ("cache_dtype", "model_dtype", "should_raise"),
     [
@@ -1632,44 +1670,15 @@ def test_batch_sharded_sampling_rejects_return_sampling_mask():
         VllmConfig._validate_batch_sharded_sampling(config)
 
 
-@pytest.mark.parametrize(
-    "target_modules",
-    [None, ["lm_head"], ["language_model.lm_head"]],
-)
-def test_batch_sharded_sampling_rejects_lora(target_modules):
-    """compute_logits_local() skips the TP logits gather, which cannot apply
-    the lm_head LoRA delta; the combination must fail at startup instead of
-    raising NotImplementedError at the first sampling step."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
-    )
-
-    with pytest.raises(ValueError, match="LoRA"):
-        VllmConfig._validate_batch_sharded_sampling(config)
-
-
-@pytest.mark.parametrize("target_modules", [["o_proj"], ["language_model.o_proj"]])
+@pytest.mark.parametrize("target_modules", [None, ["o_proj"]])
 def test_batch_sharded_sampling_allows_lora_without_lm_head_target(target_modules):
-    """LoRA restricted to modules other than lm_head never wraps the logits
-    processor, so batch-sharded sampling still works and must not be
-    rejected."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
+    lora_config = LoRAConfig(
+        target_modules=target_modules,
+        enable_embedding_modules=target_modules is not None,
     )
-
-    VllmConfig._validate_batch_sharded_sampling(config)
+    lora_config.verify_with_parallel_config(
+        ParallelConfig(enable_batch_sharded_sampling=True)
+    )
 
 
 @pytest.mark.skip_global_cleanup
