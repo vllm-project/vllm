@@ -501,7 +501,7 @@ class TestSourceOwnership:
             ("peer-b:2", "shared"): "second",
         }
 
-    def test_session_admission_failure_releases_owner(self, monkeypatch):
+    def test_session_admission_failure_preserves_owner(self, monkeypatch):
         monkeypatch.setenv("VLLM_P2P_MAX_PEERS", "1")
         import vllm.envs
 
@@ -512,10 +512,44 @@ class TestSourceOwnership:
             remote_host="other", remote_port=2, kv_request_id="shared"
         )
 
-        mgr.on_new_request(_req_context(params, req_id="rejected"))
+        owner = _req_context(params, req_id="owner")
+        mgr.on_new_request(owner)
 
+        assert mgr._source_owners == {("other:2", "shared"): "owner"}
+        assert mgr._failed_req_ids == {owner.req_id}
+
+        conflict = _req_context(params, req_id="conflict")
+        with pytest.raises(VLLMValidationError, match="already in use"):
+            mgr.on_new_request(conflict)
+
+        mgr.on_request_finished(conflict)
+        assert mgr._source_owners == {("other:2", "shared"): "owner"}
+        assert mgr._failed_req_ids == {owner.req_id}
+
+        mgr.on_request_finished(owner)
         assert mgr._source_owners == {}
-        assert "shared" in mgr._failed_req_ids
+        assert not mgr._failed_req_ids
+
+    def test_source_operations_require_live_owner(self):
+        mgr, session = self._manager_with_session()
+        params = _remote_kv_source_kv_params(kv_request_id="shared")
+        owner = _req_context(params, req_id="owner")
+        mgr.on_new_request(owner)
+        mgr._source_owners[(session.peer_id, "shared")] = "successor"
+
+        assert mgr.lookup(OffloadKey(b"key"), owner) is LookupResult.MISS
+
+        job = TieringTransferJob(
+            job_id=1,
+            keys=[OffloadKey(b"key")],
+            chunk_ids=np.array([0]),
+            is_promotion=False,
+            req_context=owner,
+        )
+        mgr.submit_load(job)
+
+        assert session.requests == []
+        assert mgr._finished_jobs == [JobResult(job_id=1, success=False)]
 
     @pytest.mark.parametrize(
         ("params_factory", "notifies_peer"),
@@ -799,6 +833,7 @@ class TestSubmitLoad:
         job = _job_metadata(
             job_id=1, keys=[], chunk_ids=[], kv_params=_remote_prefiller_kv_params()
         )
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
         assert mgr._finished_jobs == [JobResult(job_id=1, success=True)]
 
@@ -808,6 +843,7 @@ class TestSubmitLoad:
         job = _job_metadata(
             job_id=1, kv_params=_remote_prefiller_kv_params(), req_id="req-1"
         )
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
         assert mgr._finished_jobs == [JobResult(job_id=1, success=False)]
         assert "req-1" in mgr._failed_req_ids
@@ -825,6 +861,7 @@ class TestSubmitLoad:
             chunk_ids=[5, 6],
             kv_params=_remote_prefiller_kv_params(kv_request_id="req-42"),
         )
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
 
         assert existing.requests == [(42, "req-42")]
@@ -3926,7 +3963,15 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
     try:
         ctx = _peer_hit(consumer, tiering, key, step_producer=True)
         if fetch:
-            consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
+            consumer.submit_load(
+                _job_metadata(
+                    7,
+                    [key],
+                    [0],
+                    ctx.kv_transfer_params,
+                    req_id=ctx.req_id,
+                )
+            )
         else:
             # The peer releases its lookup pin with an empty fetch.
             consumer.on_request_finished(ctx)
@@ -4569,13 +4614,7 @@ class TestFailedRequestIsolation:
     def test_admission_failure_does_not_revive_or_collide_after_peer_recovery(
         self, monkeypatch
     ):
-        """5-step repro from #72478:
-        1. Request A fails session admission while peer P is unreachable.
-        2. Peer P recovers; Request B with the same kv_request_id is admitted.
-        3. Request B finishes.
-        4. Live Request A must still MISS and fail submit_load without touching P.
-        5. Request C with the same kv_request_id probes and fetches cleanly,
-           unaffected when A later finishes."""
+        """Peer recovery cannot revive A or allow reuse until A finishes."""
         from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
             FetchMsg,
             LookupRespMsg,
@@ -4589,33 +4628,31 @@ class TestFailedRequestIsolation:
         )
         key = OffloadKey(b"k1")
 
-        # Step 1: Peer P unreachable when A is admitted.
+        # Peer P is unreachable when A is admitted.
         monkeypatch.setattr(mgr, "_get_or_create_session", lambda pid: None)
         ctx_a = _req_context(params, req_id="req-A")
         mgr.on_new_request(ctx_a)
         assert mgr.lookup(key, ctx_a) is LookupResult.MISS
 
-        # Step 2: Peer P recovers; Request B with same kv_request_id is admitted.
+        # Peer P recovers, but A still owns the transfer ID.
         session, conn = self._ready_session(mgr, peer)
         mgr._sessions[peer] = session
         monkeypatch.setattr(
             mgr, "_get_or_create_session", lambda pid: mgr._sessions.get(pid)
         )
         ctx_b = _req_context(params, req_id="req-B")
-        mgr.on_new_request(ctx_b)
-        assert mgr.lookup(key, ctx_b) is LookupResult.RETRY
-
-        # Step 3: Request B finishes.
+        with pytest.raises(VLLMValidationError, match="already in use"):
+            mgr.on_new_request(ctx_b)
         mgr.on_request_finished(ctx_b)
 
-        # Step 4: Request A is still live — must NOT revive or touch session.
+        # The failed request cannot use the recovered session.
         assert mgr.lookup(key, ctx_a) is LookupResult.MISS
         assert "shared" not in session._client._requests
         job_a = _job_metadata(job_id=10, keys=[key], kv_params=params, req_id="req-A")
         mgr.submit_load(job_a)
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=10, success=False)]
 
-        # Step 5: Request C is admitted, probes -> HIT, A finishes, C fetches cleanly.
+        mgr.on_request_finished(ctx_a)
         ctx_c = _req_context(params, req_id="req-C")
         mgr.on_new_request(ctx_c)
         assert mgr.lookup(key, ctx_c) is LookupResult.RETRY
@@ -4635,7 +4672,7 @@ class TestFailedRequestIsolation:
         list(mgr.get_finished_jobs())
         assert mgr.lookup(key, ctx_c) is LookupResult.HIT
 
-        # A finishing must not wipe C's probes on peer P's session.
+        # A late finish for A must not wipe C's probes.
         mgr.on_request_finished(ctx_a)
         assert mgr.lookup(key, ctx_c) is LookupResult.HIT
 
@@ -4685,9 +4722,7 @@ class TestFailedRequestIsolation:
     def test_reaped_session_request_does_not_revive_on_replacement_session(
         self, monkeypatch
     ):
-        """After a request's session dies and is reaped, a later request
-        finishing the same kv_request_id on a replacement session must not
-        revive the stale request or let it cancel a third request."""
+        """A stale request cannot use or cancel a replacement session."""
         mgr = _make_manager()
         _attach_fake_transports(mgr)
         peer = "10.0.0.1:8000"
@@ -4710,12 +4745,12 @@ class TestFailedRequestIsolation:
         list(mgr.get_finished_jobs())
         assert peer not in mgr._sessions
 
-        # Replacement session comes up; Request B opens and finishes.
+        # The replacement session cannot take over A's live transfer ID.
         s2, _ = self._ready_session(mgr, peer)
         mgr._sessions[peer] = s2
         ctx_b = _req_context(params, req_id="req-B")
-        mgr.on_new_request(ctx_b)
-        assert mgr.lookup(key, ctx_b) is LookupResult.RETRY
+        with pytest.raises(VLLMValidationError, match="already in use"):
+            mgr.on_new_request(ctx_b)
         mgr.on_request_finished(ctx_b)
 
         # Stale Request A must stay MISS and not touch replacement session s2.
@@ -4724,7 +4759,7 @@ class TestFailedRequestIsolation:
         mgr.submit_load(job_a)
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=11, success=False)]
 
-        # Request C probes s2; A finishing must not wipe C's probes on s2.
+        mgr.on_request_finished(ctx_a)
         ctx_c = _req_context(params, req_id="req-C")
         mgr.on_new_request(ctx_c)
         assert mgr.lookup(key, ctx_c) is LookupResult.RETRY
@@ -4734,9 +4769,7 @@ class TestFailedRequestIsolation:
     def test_shared_kv_request_id_double_fetch_fails_gracefully_through_manager(
         self, caplog
     ):
-        """Even if two fetches collide on shared ClientRole state for the same
-        kv_request_id, the second load fails via JobResult(success=False)
-        instead of crashing EngineCore with AssertionError."""
+        """A second fetch by the same owner without new probes fails gracefully."""
         from vllm.v1.kv_offload.tiering.p2p.session.protocol import LookupRespMsg
 
         mgr = _make_manager()
@@ -4750,9 +4783,7 @@ class TestFailedRequestIsolation:
         key = OffloadKey(b"k1")
 
         ctx_a = _req_context(params, req_id="req-A")
-        ctx_b = _req_context(params, req_id="req-B")
         mgr.on_new_request(ctx_a)
-        mgr.on_new_request(ctx_b)
         assert mgr.lookup(key, ctx_a) is LookupResult.RETRY
         mgr.on_schedule_end(
             ScheduleEndContext(
@@ -4769,14 +4800,13 @@ class TestFailedRequestIsolation:
         )
         list(mgr.get_finished_jobs())
         assert mgr.lookup(key, ctx_a) is LookupResult.HIT
-        assert mgr.lookup(key, ctx_b) is LookupResult.HIT
 
         mgr.submit_load(
             _job_metadata(job_id=1, keys=[key], kv_params=params, req_id="req-A")
         )
         with caplog.at_level(logging.ERROR):
             mgr.submit_load(
-                _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-B")
+                _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-A")
             )
 
         assert "no active probes" in caplog.text
@@ -4784,9 +4814,7 @@ class TestFailedRequestIsolation:
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=2, success=False)]
 
     def _shared_kv_id_double_fetch(self, caplog):
-        """Drive two live requests sharing (session, kv_request_id='shared')
-        through double fetch, stopping after B's job 2 fails while A's job 1
-        remains in flight."""
+        """Reject B's admission and load while A's job remains in flight."""
         from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
             FetchMsg,
             LookupRespMsg,
@@ -4805,7 +4833,6 @@ class TestFailedRequestIsolation:
         ctx_a = _req_context(params, req_id="req-A")
         ctx_b = _req_context(params, req_id="req-B")
         mgr.on_new_request(ctx_a)
-        mgr.on_new_request(ctx_b)
         assert mgr.lookup(key, ctx_a) is LookupResult.RETRY
         mgr.on_schedule_end(
             ScheduleEndContext(
@@ -4822,16 +4849,18 @@ class TestFailedRequestIsolation:
         )
         list(mgr.get_finished_jobs())
         assert mgr.lookup(key, ctx_a) is LookupResult.HIT
-        assert mgr.lookup(key, ctx_b) is LookupResult.HIT
 
         mgr.submit_load(
             _job_metadata(job_id=1, keys=[key], kv_params=params, req_id="req-A")
         )
+        with pytest.raises(VLLMValidationError, match="already in use"):
+            mgr.on_new_request(ctx_b)
+        assert mgr.lookup(key, ctx_b) is LookupResult.MISS
         with caplog.at_level(logging.ERROR):
             mgr.submit_load(
                 _job_metadata(job_id=2, keys=[key], kv_params=params, req_id="req-B")
             )
-        assert "no active probes" in caplog.text
+        assert "no active probes" not in caplog.text
         assert list(mgr.get_finished_jobs()) == [JobResult(job_id=2, success=False)]
 
         assert any(
@@ -4847,10 +4876,9 @@ class TestFailedRequestIsolation:
         return mgr, session, conn, ctx_a, ctx_b, load_a
 
     def test_failed_duplicate_fetch_does_not_poison_original_request(self, caplog):
-        """Failing req-B's job 2 must only mark req-B failed, never req-A."""
+        """Rejecting B must leave A healthy and no stale failure for B."""
         mgr, *_ = self._shared_kv_id_double_fetch(caplog)
-        assert "req-B" in mgr._failed_req_ids
-        assert "req-A" not in mgr._failed_req_ids
+        assert not mgr._failed_req_ids
 
     def test_finishing_failed_duplicate_request_does_not_abort_original_load(
         self, caplog

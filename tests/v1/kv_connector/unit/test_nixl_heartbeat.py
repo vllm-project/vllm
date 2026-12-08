@@ -172,6 +172,19 @@ def test_request_finished_stops_heartbeat():
     assert len(s._heartbeat_req_engine) == 0
 
 
+def test_on_new_request_rejected_stops_heartbeat_and_releases_remote_blocks():
+    s = _sched()
+    r = _req(1)
+    s.on_new_request(r)
+
+    s.on_new_request_rejected(r)
+
+    assert len(s._heartbeat_by_engine) == 0
+    assert len(s._heartbeat_req_engine) == 0
+    assert s._reqs_need_recv["id-1"][1] == []
+    assert not r.kv_transfer_params["do_remote_prefill"]
+
+
 # ===================================================================
 # Worker: _handle_heartbeat
 # ===================================================================
