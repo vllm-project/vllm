@@ -87,12 +87,24 @@ weight_loader(param, loaded_weight)
 
 ## Load Plans
 
-A load plan "compiles" the weight loaders. At the first update the engine
-traces `load_weights` once on the real tensors, between `start_reload` and
-`finish_reload`, and reduces each traced `copy_` to a box of the checkpoint
-tensor and a region of live memory. Later updates replay those copies
-without running the Python loaders, and engines can send each rank only the
-slices it needs. The
+A load plan is a second way to deliver weights, beside the weight loaders.
+Instead of passing every checkpoint tensor through `load_weights` on every
+update, the engine asks the plan where each tensor's bytes go: which slice of
+the checkpoint tensor this rank needs, and which region of live memory it
+lands in. The engine then copies those bytes itself. This is faster in two
+ways:
+
+- **No per-tensor Python.** An update is a batch of plain copies; no loader
+  runs.
+- **Shards are exposed.** The engine knows which slices each rank needs, so
+  it can send or read only those instead of every full tensor.
+
+The plan is derived from your loaders. At the first update the engine runs
+`load_weights` once on the real tensors, between `start_reload` and
+`finish_reload`, and records each `copy_` as a box of the checkpoint tensor
+and a region of live memory; that record serves every later update. Only
+what a loader does as copies can be recorded: a name whose loader does
+anything else stays on the loader path (a *fallback*). The
 [NCCL](../../training/weight_updates/engines/nccl.md) engine with
 `use_load_plan`, [sharded RDT](../../training/weight_updates/engines/sharded_rdt.md),
 [NCCL M2N](../../training/weight_updates/engines/m2n.md) and
