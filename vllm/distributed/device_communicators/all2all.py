@@ -1111,13 +1111,9 @@ def _mori_epv2_arena_bytes(cfg) -> int:
 
 
 def _mori_epv2_internode_arena_bytes(cfg) -> int:
-    """Exact symmetric arena of a MORI EPv2 internode (hip backend) op.
-
-    MORI sizes the internode arena region by region and carves it out of the
-    window with SymmArena, which aligns every region to 256 B. Like the hip
-    backend, take the AsyncLL table for an AsyncLL op: its send buffers are
-    per rank rather than per node, so `internode_regions` would undersize it.
-    """
+    """Symmetric arena of a MORI EPv2 internode (hip backend) op: MORI's
+    region table, each region aligned to 256 B. AsyncLL ops have their own
+    table (per-rank send buffers), as in the hip backend."""
     if getattr(cfg, "async_ll", False):
         from mori.ops.dispatch_combine_v2.internode_regions import asyncll_regions
 
@@ -1162,10 +1158,8 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
             lsa_size = device_comm.lsa_size
             device_comm.close()
             if lsa_size != self.world_size:
-                # EP spans hosts: MORI's internode path reaches ranks in the
-                # same LSA team over LSA and the others over GDA RDMA. It is
-                # opt-in in every launch mode, whatever the guess before
-                # startup said, and needs equal LSA teams that tile the EP group.
+                # EP spans hosts: MORI's internode path, opt-in whatever the
+                # guess before startup said, over equal LSA teams.
                 if not envs.VLLM_MORI_EP_V2:
                     raise ValueError(
                         f"MORI EPv2 got LSA size {lsa_size} for {self.world_size} "
@@ -1202,10 +1196,8 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
         uid = Communicator.get_unique_id() if self.rank == 0 else None
         values = [uid]
         dist.broadcast_object_list(values, group_src=0, group=self.cpu_group)
-        # Line the ranks up first: cco's init exchanges P2P handles with the
-        # node's other ranks, and a window opened late (after weight loading,
-        # where hosts finish tens of seconds apart) failed across hosts with
-        # "failed to connect to peer 0".
+        # cco's init exchanges P2P handles with the node's other ranks; a
+        # window opened after weight loading failed across hosts without this.
         dist.barrier(group=self.cpu_group)
         comm = Communicator.init(
             self.world_size, self.rank, values[0], per_rank_vmm=nbytes
@@ -1227,8 +1219,7 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
 
         internode = {}
         if self._gpu_per_node is not None:
-            # Only MORI's hip backend has the internode path; it combines by
-            # gather and dispatches unquantized, as this prepare/finalize does.
+            # Only MORI's hip backend has the internode path.
             internode = dict(gpu_per_node=self._gpu_per_node, kernel_backend="hip")
         config = EpDispatchCombineConfig(
             rank=self.rank,
@@ -1239,13 +1230,12 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
             **(internode | kwargs),
         )
         # Each op carves its arena out of a cco window, so open a big enough
-        # one instead of failing. The window is backed by memory across hosts,
-        # so it is sized to what the ops need rather than generously. Whole GiB
-        # per op keeps MORI's allocation granularity inside the window.
+        # one instead of failing. Across hosts the window is backed by memory,
+        # so it is sized to what the ops need. Whole GiB per op keeps MORI's
+        # allocation granularity inside the window.
         if config.is_internode:
             arena_bytes = _mori_epv2_internode_arena_bytes(config)
-            # The window is registered with the NIC as one memory region, so
-            # its size matters on NICs that limit a region's page entries.
+            # The NIC registers the window as one memory region.
             logger.info_once(
                 "MORI EPv2 internode op arena: %.2f GiB per rank",
                 arena_bytes / (1 << 30),
