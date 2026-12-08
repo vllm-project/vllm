@@ -13,7 +13,10 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfi
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
 
-DMTP_ARCHITECTURE = "DFlash2T1ResidualDraftModel"
+DMTP_ARCHITECTURES = (
+    "DFlash2T1ResidualDraftModel",
+    "DFlash2T1LowRankResidualDraftModel",
+)
 # One native MTP proposal plus six DFlash2 proposals, drafted as [A, T1, MASK x 6].
 DMTP_NUM_SPECULATIVE_TOKENS = 7
 DMTP_BLOCK_SIZE = DMTP_NUM_SPECULATIVE_TOKENS + 1
@@ -26,9 +29,13 @@ _REQUIRED_LAYOUT = {
     "mtp_t1_input_slot": 1,
     "mtp_proposal_token_count": 1,
     "dflash_proposal_token_count": 6,
-    "block_attention": "bidirectional",
     "context_kv_boundary": "strictly_before_anchor",
     "mtp_prefix_injection": "add_to_t1_input_embedding",
+}
+# Only checked when the export sets them: the Qwen3.6 export states the block
+# attention explicitly, the Qwen3.8 one leaves it to the draft's layer types.
+_OPTIONAL_LAYOUT = {
+    "block_attention": ("bidirectional",),
 }
 
 
@@ -57,8 +64,12 @@ class DMTPSpeculatorConfig(DFlash2SpeculatorConfig):
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
         super().apply_options(spec)
         draft = spec.draft_model_config
-        if draft is None or DMTP_ARCHITECTURE not in draft.architectures:
-            raise ValueError(f"method='dmtp' requires a {DMTP_ARCHITECTURE} draft.")
+        if draft is None or not any(
+            arch in draft.architectures for arch in DMTP_ARCHITECTURES
+        ):
+            raise ValueError(
+                f"method='dmtp' requires a {' or '.join(DMTP_ARCHITECTURES)} draft."
+            )
         if spec.num_speculative_tokens != DMTP_NUM_SPECULATIVE_TOKENS:
             raise ValueError(
                 "DMTP requires num_speculative_tokens=7 (one native MTP proposal "
@@ -74,6 +85,12 @@ class DMTPSpeculatorConfig(DFlash2SpeculatorConfig):
                 raise ValueError(
                     f"Unsupported DMTP checkpoint: expected dflash_config.{name}="
                     f"{expected!r}, got {layout.get(name)!r}."
+                )
+        for name, allowed in _OPTIONAL_LAYOUT.items():
+            if layout.get(name) is not None and layout[name] not in allowed:
+                raise ValueError(
+                    f"Unsupported DMTP checkpoint: expected dflash_config.{name} "
+                    f"in {allowed!r}, got {layout[name]!r}."
                 )
         target = spec.target_model_config.hf_text_config
         if (

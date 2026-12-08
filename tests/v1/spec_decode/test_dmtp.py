@@ -24,9 +24,9 @@ VOCAB = 1000
 
 
 def test_t1_residual_matches_checkpoint_reference():
-    """Matches `mtp_t1_residual.py` shipped with the DMTP checkpoint."""
+    """Matches `mtp_t1_residual.py`, the SiLU residual of Qwen3.6-27B-DMTP."""
     torch.manual_seed(0)
-    residual = MTPT1Residual(HIDDEN, 16, 1e-6, torch.float32)
+    residual = MTPT1Residual(HIDDEN, 16, 1e-6, torch.float32, activation="silu")
     torch.nn.init.normal_(residual.down.weight, std=0.1)
     torch.nn.init.normal_(residual.up.weight, std=0.1)
     hidden = torch.randn(3, HIDDEN)
@@ -37,6 +37,26 @@ def test_t1_residual_matches_checkpoint_reference():
     )
     with torch.no_grad():
         torch.testing.assert_close(residual(hidden), expected)
+
+
+def test_low_rank_linear_residual_matches_checkpoint_reference():
+    """Matches `mtp_t1_lowrank_linear_residual.py` of Qwen3.8-27B-DMTP, whose
+    residual has no activation between the two projections."""
+    torch.manual_seed(0)
+    residual = MTPT1Residual(HIDDEN, 16, 1e-6, torch.float32, activation="none")
+    torch.nn.init.normal_(residual.down.weight, std=0.1)
+    torch.nn.init.normal_(residual.up.weight, std=0.1)
+    hidden = torch.randn(3, HIDDEN)
+
+    normalized = hidden * hidden.square().mean(-1, keepdim=True).add(1e-6).rsqrt()
+    expected = F.linear(F.linear(normalized, residual.down.weight), residual.up.weight)
+    with torch.no_grad():
+        torch.testing.assert_close(residual(hidden), expected)
+
+
+def test_t1_residual_rejects_unknown_activation():
+    with pytest.raises(ValueError, match="activation"):
+        MTPT1Residual(HIDDEN, 16, 1e-6, torch.float32, activation="gelu")
 
 
 def test_greedy_selector_walk_follows_winning_edges():

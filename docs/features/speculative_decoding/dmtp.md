@@ -13,7 +13,8 @@ See the [DMTP paper](https://arxiv.org/abs/2611.37561) and
 ## Usage
 
 DMTP needs a target with a native MTP layer that shares its embeddings
-(Qwen3.5/3.6) and a DMTP draft checkpoint (`DFlash2T1ResidualDraftModel`), such
+(Qwen3.5/3.6/3.8) and a DMTP draft checkpoint (`DFlash2T1ResidualDraftModel`
+or `DFlash2T1LowRankResidualDraftModel`), such
 as [`Piggy12/Qwen3.6-27B-DMTP`](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP)
 for `Qwen/Qwen3.6-27B`:
 
