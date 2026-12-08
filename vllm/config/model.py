@@ -921,7 +921,7 @@ class ModelConfig:
                 mm_processor_kwargs, mm_processor_device
             )
 
-            mm_config_kwargs = dict(
+            mm_config_kwargs: dict[str, Any] = dict(
                 language_model_only=language_model_only,
                 limit_per_prompt=limit_mm_per_prompt,
                 enable_mm_embeds=enable_mm_embeds,
