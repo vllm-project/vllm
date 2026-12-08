@@ -60,6 +60,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.parser import Parser
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import (
     OnlineDerenderer,
     _decode_params,
@@ -272,7 +273,8 @@ def tokenizer():
 @pytest.fixture(scope="module")
 def derenderer(tokenizer, request):
     """Construct a minimal OnlineDerenderer backed by a stub renderer."""
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
 
     executor = ThreadPoolExecutor(max_workers=1)
@@ -287,9 +289,6 @@ def derenderer(tokenizer, request):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
-        trust_request_chat_template=False,
         enable_auto_tools=False,
         tool_parser=None,
         reasoning_parser=None,
@@ -305,7 +304,8 @@ def parsed_derenderer(tokenizer):
     `renderer._executor` must be a real `ThreadPoolExecutor`.
     `loop.run_in_executor` cannot submit work to a `MagicMock`.
     """
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
 
@@ -317,8 +317,6 @@ def parsed_derenderer(tokenizer):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
         enable_auto_tools=True,
     )
     dr.parser = _FakeParser
@@ -396,7 +394,10 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
     request = _chat_request(include_stop_str_in_output=include_stop_str_in_output)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        renderer = MagicMock()
+        renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
         renderer.get_tokenizer.return_value = tokenizer
         renderer.get_eos_token_id.return_value = eos
         renderer._executor = executor
@@ -408,8 +409,6 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
             model_config=model_config,
             renderer=renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="string",
         )
         derenderer.parser = MagicMock(return_value=parser)
 
@@ -685,7 +684,7 @@ class TestDetokenizeDelta:
             model=MODEL_NAME, prompt="x", skip_special_tokens=skip
         )
         skip_special, _ = _decode_params(
-            tekken_tokenizer, request, preserve_special=True
+            tekken_tokenizer, request, preserve_special=True, is_mistral=True
         )
         assert skip_special is expected
 
@@ -1892,7 +1891,8 @@ def harmony_derenderer(harmony_tokenizer):
     """
     from vllm.parser.harmony import HarmonyParser
 
-    renderer = MagicMock()
+    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = harmony_tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
 
@@ -1906,8 +1906,6 @@ def harmony_derenderer(harmony_tokenizer):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
         enable_auto_tools=True,
         tool_parser="openai",
         reasoning_parser="openai_gptoss",
