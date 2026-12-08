@@ -98,12 +98,7 @@ pub async fn chat_completions(
     );
 
     let created = unix_timestamp();
-    let api_server_options = ApiServerOptions {
-        // A search spans many engine requests; Python reports no metrics either.
-        enable_per_request_metrics: state.api_server_options.enable_per_request_metrics
-            && prepared.beam_search.is_none(),
-        ..state.api_server_options
-    };
+    let api_server_options = state.api_server_options;
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
