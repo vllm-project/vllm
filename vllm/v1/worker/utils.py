@@ -166,6 +166,13 @@ class KVBlockZeroer:
                     continue
                 if kv.device.type != self.device.type:
                     continue
+                if group.rows_per_block is not None:
+                    # Back from kernel blocks to blocks.
+                    kv = kv.as_strided(
+                        (num_blocks[group.kv_cache_group_id], kv.shape[1])
+                        + (spec.block_size, kv.shape[3]),
+                        (group.rows_per_block * kv.stride(2), *kv.stride()[1:]),
+                    )
                 dp = kv.data_ptr()
                 assert kv.shape[0] == num_blocks[group.kv_cache_group_id], layer_name
 
@@ -255,6 +262,14 @@ class AttentionGroup:
     metadata_builders: list[AttentionMetadataBuilder] = field(
         default_factory=lambda: []
     )
+    # Set when the backend's kernels read each block as several kernel blocks.
+    # Only its layers' bound KV cache views and block tables address them.
+    kernel_block_size: int | None = None
+    # Token rows a block spans in those views, which slots index.
+    rows_per_block: int | None = None
+    # Persistent per ubatch: CUDA graphs capture the mapped block table.
+    kernel_block_table: torch.Tensor | None = None
+    kernel_block_offsets: torch.Tensor | None = None
 
     def create_metadata_builders(
         self,
@@ -264,25 +279,51 @@ class AttentionGroup:
         kv_cache_group: KVCacheGroup | None = None,
     ):
         spec = self.kv_cache_spec
+        builder_spec = spec
         if isinstance(spec, AttentionSpec):
             sizes = self.backend.get_supported_kernel_block_sizes_for_layers(
                 spec, self.layer_names
             )
             if not _block_size_is_supported([sizes], spec.block_size):
-                raise ValueError(
-                    f"{self.backend.get_name()} does not support KV cache blocks "
-                    f"of {spec.block_size} tokens (supported: {sizes})."
+                if not self.backend.supports_kernel_block_split():
+                    raise ValueError(
+                        f"{self.backend.get_name()} does not support KV cache "
+                        f"blocks of {spec.block_size} tokens (supported: {sizes})."
+                    )
+                self.kernel_block_size = select_common_block_size(
+                    spec.block_size, [self.backend], [spec], [self.layer_names]
                 )
+                builder_spec = spec.copy_with_new_block_size(self.kernel_block_size)
+        kernel_blocks_per_block = spec.block_size // builder_spec.block_size
+        if self.kernel_block_size is not None:
+            assert kv_cache_group is not None
+            self.kernel_block_table = torch.zeros(
+                num_metadata_builders,
+                vllm_config.scheduler_config.max_num_seqs,
+                kv_cache_group.block_table_width(
+                    vllm_config, vllm_config.model_config.max_model_len
+                )
+                * kernel_blocks_per_block,
+                dtype=torch.int32,
+                device=device,
+            )
+            self.kernel_block_offsets = torch.arange(
+                kernel_blocks_per_block, dtype=torch.int32, device=device
+            )
         builder_cls = self.backend.get_builder_cls()
         builder_kwargs = {}
         if builder_cls.requires_block_table_width:
             assert kv_cache_group is not None
-            builder_kwargs["block_table_width"] = get_block_table_width(
-                kv_cache_group.max_num_blocks_per_req(vllm_config), spec.block_size
+            builder_kwargs["block_table_width"] = (
+                get_block_table_width(
+                    kv_cache_group.max_num_blocks_per_req(vllm_config),
+                    spec.block_size,
+                )
+                * kernel_blocks_per_block
             )
         self.metadata_builders = [
             builder_cls(
-                spec,
+                builder_spec,
                 self.layer_names,
                 vllm_config,
                 device,
@@ -299,14 +340,63 @@ class AttentionGroup:
         **kwargs,
     ) -> Any:
         return self.get_metadata_builder(ubatch_idx).build(
-            common_prefix_len, common_attn_metadata, **kwargs
+            common_prefix_len,
+            self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
+            **kwargs,
         )
 
     def build_metadata_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
     ) -> Any:
         return self.get_metadata_builder(ubatch_idx).build_for_cudagraph_capture(
-            common_attn_metadata
+            self._with_kernel_block_table(common_attn_metadata, ubatch_idx)
+        )
+
+    def _with_kernel_block_table(
+        self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int
+    ) -> CommonAttentionMetadata:
+        """Expand each block of the block table to its kernel blocks."""
+        if self.kernel_block_size is None:
+            return common_attn_metadata
+        assert self.kernel_block_table is not None
+        assert self.kernel_block_offsets is not None
+        assert self.rows_per_block is not None
+        block_table = common_attn_metadata.block_table_tensor
+        per_block = self.kernel_block_offsets.numel()
+        reqs, cols = block_table.shape
+        out = self.kernel_block_table[ubatch_idx, :reqs, : cols * per_block]
+        assert out.shape == (reqs, cols * per_block)
+        torch.add(
+            self.kernel_block_offsets,
+            block_table.unsqueeze(-1),
+            alpha=self.rows_per_block // self.kernel_block_size,
+            out=out.unflatten(1, (cols, -1)),
+        )
+        return replace(common_attn_metadata, block_table_tensor=out)
+
+    def map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
+        """View a layer's `[blocks, H, block_size, C]` KV cache as kernel blocks of
+        `size` token rows, so that a block's bytes do not depend on the kernel block
+        size. A block spans `rows_per_block` rows of the view, more than its tokens
+        when they run per head or per layer: its kernel blocks are
+        `b * rows_per_block // size + j`, and slot `b * rows_per_block + i` is its
+        token `i`."""
+        size = self.kernel_block_size
+        assert size is not None
+        num_blocks, num_heads, block_size, content = kv_cache.shape
+        block_stride, head_stride, token_stride, content_stride = kv_cache.stride()
+        rows, rem = divmod(block_stride, token_stride)
+        if rem or rows % size or self.rows_per_block not in (None, rows):
+            raise ValueError(
+                f"{self.backend.get_name()} reads {size}-token kernel blocks, which "
+                f"the KV cache layout cannot address in {block_size}-token blocks. "
+                f"Set --block-size {size}."
+            )
+        self.rows_per_block = rows
+        return kv_cache.as_strided(
+            ((num_blocks - 1) * rows // size + block_size // size, num_heads)
+            + (size, content),
+            (size * token_stride, head_stride, token_stride, content_stride),
         )
 
     def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:

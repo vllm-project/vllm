@@ -526,3 +526,32 @@ def test_larger_draft_batch_uses_null_kpool_slots(
     else:
         slots = compute_slots()
     assert slots.tolist() == [24, 9, 42, 19, 36, -1, -1, -1]
+
+
+def test_slot_mapping_indexes_rows_per_block():
+    """Slots index the rows of a group's KV cache views: a block may span more
+    rows than tokens when kernels read it as strided kernel blocks."""
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[8, 8],
+        max_num_reqs=1,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[2, 2],
+        device=device,
+    )
+    block_tables.set_rows_per_block([8, 32])
+    block_tables.append_block_ids(
+        req_index=0, new_block_ids=([3, 1], [3, 1]), overwrite=True
+    )
+    block_tables.apply_staged_writes()
+
+    positions = torch.arange(16, dtype=torch.int64, device=device)
+    slot_mappings = block_tables.compute_slot_mappings(
+        torch.zeros(1, dtype=torch.int32, device=device),
+        torch.tensor([0, 16], dtype=torch.int32, device=device),
+        positions,
+        num_tokens_padded=16,
+    )
+    blocks = torch.tensor([3] * 8 + [1] * 8, device=device)
+    assert torch.equal(slot_mappings[0], blocks * 8 + positions % 8)
+    assert torch.equal(slot_mappings[1], blocks * 32 + positions % 8)

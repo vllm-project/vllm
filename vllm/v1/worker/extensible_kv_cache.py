@@ -578,6 +578,7 @@ def extend_kv_cache(
             layers_to_rebind,
             runner.kv_cache_config,
             runner.vllm_config,
+            runner.attn_groups,
         )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer

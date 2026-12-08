@@ -8,6 +8,7 @@ never addressed by the logical view.
 """
 
 import importlib
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -1139,12 +1140,14 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 
 
-def _attention_group(supported_sizes):
+def _attention_group(supported_sizes, block_size=1024, split=False):
     spec = AttentionSpec(
-        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.bfloat16
     )
     backend = SimpleNamespace(
+        get_supported_kernel_block_sizes=lambda *_: supported_sizes,
         get_supported_kernel_block_sizes_for_layers=lambda *_: supported_sizes,
+        supports_kernel_block_split=lambda: split,
         get_name=lambda: "FAKE",
         customize_spec=lambda spec: spec,
     )
@@ -1155,6 +1158,89 @@ def test_metadata_builders_reject_unsupported_block_size():
     group = _attention_group([128, 256])
     with pytest.raises(ValueError, match="does not support KV cache blocks"):
         group.create_metadata_builders(None, "cpu")
+
+
+@pytest.mark.parametrize(
+    "cache",
+    [
+        # One head: a block is contiguous token rows.
+        torch.arange(4 * 8 * 2).view(4, 1, 8, 2),
+        # Head-major: a block is a run of token rows per head.
+        torch.arange(4 * 2 * 8 * 2).view(4, 2, 8, 2),
+        # Block-major: a block holds two layers' token rows.
+        torch.arange(4 * 2 * 8 * 2).view(4, 2, 8, 2)[:, :1],
+    ],
+    ids=["one_head", "head_major", "two_layers"],
+)
+def test_kernel_blocks_keep_block_bytes_and_slots(cache):
+    group = _attention_group([2, 4], block_size=8, split=True)
+    specs = []
+
+    class Builder:
+        requires_block_table_width = False
+
+        def __init__(self, spec, *_, **__):
+            specs.append(spec)
+
+        def build(self, common_prefix_len, common_attn_metadata):
+            return common_attn_metadata
+
+    group.backend.get_builder_cls = lambda: Builder
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+        model_config=SimpleNamespace(max_model_len=24),
+    )
+    group.create_metadata_builders(
+        config, "cpu", kv_cache_group=SimpleNamespace(block_table_width=lambda *_: 3)
+    )
+    assert group.kernel_block_size == 4
+    assert [spec.block_size for spec in specs] == [4]
+    kernel_view = group.map_kv_cache_to_kernel_blocks(cache)
+    assert kernel_view.data_ptr() == cache.data_ptr()
+
+    @dataclass
+    class Metadata:
+        block_table_tensor: torch.Tensor
+
+    block_table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32)
+    kernel_table = group.build_metadata(Metadata(block_table)).block_table_tensor
+    # Each block reads as its two kernel blocks, and slot
+    # `block * rows_per_block + i` is its token i in the kernel view.
+    for block, kernel_blocks in zip(block_table.flatten(), kernel_table.reshape(-1, 2)):
+        torch.testing.assert_close(
+            kernel_view[kernel_blocks].transpose(0, 1).flatten(1, 2), cache[block]
+        )
+        for i in range(8):
+            slot = block * group.rows_per_block + i
+            torch.testing.assert_close(
+                kernel_view[slot // 4, :, slot % 4], cache[block, :, i]
+            )
+
+
+def test_kernel_blocks_need_whole_token_rows():
+    # Two layers with 2- and 3-element rows packed per block: a block of the
+    # second spans no whole number of its rows.
+    cache = torch.zeros(4 * 40).as_strided((4, 1, 8, 3), (40, 40, 3, 1), 16)
+    group = _attention_group([4], block_size=8, split=True)
+    group.kernel_block_size = 4
+    with pytest.raises(ValueError, match="cannot address"):
+        group.map_kv_cache_to_kernel_blocks(cache)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_supports_block_size_splits_only_when_declared(split):
+    class Backend(AttentionBackend):
+        @staticmethod
+        def get_supported_kernel_block_sizes(kv_cache_spec=None):
+            return [64]
+
+        @classmethod
+        def supports_kernel_block_split(cls) -> bool:
+            return split
+
+    assert Backend.supports_block_size(64)
+    assert Backend.supports_block_size(128) == split
+    assert not Backend.supports_block_size(96)
 
 
 @pytest.mark.parametrize("device", _DEVICES)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -390,6 +391,7 @@ def init_kv_cache(
     *,
     block_tables: "BlockTables | None" = None,
     allocate: Callable[[int], torch.Tensor] | None = None,
+    attn_groups: Sequence[Sequence[AttentionGroup]] = (),
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
@@ -410,7 +412,28 @@ def init_kv_cache(
                 vllm_config.cache_config.get_resolved_kv_cache_layout(),
                 allocate=allocate,
             )
-    return bind_kv_caches(kv_caches, forward_context, kv_cache_config, vllm_config)
+    kv_caches = bind_kv_caches(
+        kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
+    )
+    if block_tables is not None and attn_groups:
+        block_tables.set_rows_per_block(
+            [
+                _rows_per_block(groups, group.block_size)
+                for groups, group in zip(attn_groups, kv_cache_config.kv_cache_groups)
+            ]
+        )
+    return kv_caches
+
+
+def _rows_per_block(attn_groups: Sequence[AttentionGroup], block_size: int) -> int:
+    rows = {group.rows_per_block or block_size for group in attn_groups}
+    if len(rows) > 1:
+        raise ValueError(
+            "Attention backends sharing a KV cache group address its "
+            f"{block_size}-token blocks as different token rows ({sorted(rows)}). "
+            "Set --block-size to one they all support."
+        )
+    return rows.pop() if rows else block_size
 
 
 def bind_kv_caches(
@@ -418,14 +441,21 @@ def bind_kv_caches(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
+    attn_groups: Sequence[Sequence[AttentionGroup]] = (),
 ) -> dict[str, Any]:
-    """Bind per-layer KV cache views to the attention layers."""
+    """Bind per-layer KV cache views to the attention layers. A layer whose
+    backend reads blocks as several kernel blocks is bound to a view in kernel
+    blocks; the returned caches, which KV connectors take, stay in blocks."""
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
         kv_caches[layer_name] = kv_caches[target]
-    bind_kv_cache_to_layers(
-        {name: cache for name, cache in kv_caches.items() if name in forward_context},
-        forward_context,
-    )
+    bindable = {
+        name: cache for name, cache in kv_caches.items() if name in forward_context
+    }
+    for group in itertools.chain.from_iterable(attn_groups):
+        if group.kernel_block_size is not None:
+            for name in bindable.keys() & group.layer_names:
+                bindable[name] = group.map_kv_cache_to_kernel_blocks(kv_caches[name])
+    bind_kv_cache_to_layers(bindable, forward_context)
     return kv_caches
 
 

@@ -204,6 +204,10 @@ class FlashInferMLABackend(MLACommonBackend):
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [32, 64]
 
+    @classmethod
+    def supports_kernel_block_split(cls) -> bool:
+        return True
+
     @staticmethod
     def get_name() -> str:
         return "FLASHINFER_MLA"

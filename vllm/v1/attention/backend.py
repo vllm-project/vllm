@@ -140,12 +140,21 @@ class AttentionBackend(ABC):
         if not supported_kernel_block_sizes:
             return True
 
+        split = cls.supports_kernel_block_split()
         return any(
             block_size % size.base == 0
             if isinstance(size, MultipleOf)
-            else block_size == size
+            else block_size == size or (split and block_size % size == 0)
             for size in supported_kernel_block_sizes
         )
+
+    @classmethod
+    def supports_kernel_block_split(cls) -> bool:
+        """Whether the kernels may read a block as several kernel blocks of a
+        supported size, through a strided view of its token rows. Only for caches
+        of self-contained token rows, so that a block's bytes do not depend on the
+        kernel block size."""
+        return False
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":

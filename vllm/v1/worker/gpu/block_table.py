@@ -127,6 +127,7 @@ class BlockTables:
         self.block_sizes_tensor = torch.tensor(
             self.block_sizes, dtype=torch.int32, device=self.device
         )
+        self.rows_per_block = self.block_sizes_tensor
         self.slot_mapping_enabled = torch.tensor(
             self._slot_mapping_enabled, dtype=torch.bool, device=self.device
         )
@@ -223,6 +224,13 @@ class BlockTables:
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
 
+    def set_rows_per_block(self, rows_per_block: list[int]) -> None:
+        """Slots index token rows of the layers' KV cache views, in which a
+        block may span more rows than tokens, e.g. one run of rows per head."""
+        self.rows_per_block = torch.tensor(
+            rows_per_block, dtype=torch.int64, device=self.device
+        )
+
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         # NOTE(woosuk): The output may be used for CUDA graph capture.
         # Therefore, this method must return the persistent tensor
@@ -265,6 +273,7 @@ class BlockTables:
             self.block_table_ptrs,
             self.block_table_strides,
             self.block_sizes_tensor,
+            self.rows_per_block,
             self.slot_mapping_enabled,
             self.dcp_sharded,
             slot_mappings,
@@ -357,6 +366,7 @@ def _compute_slot_mappings_kernel(
     block_table_ptrs,  # [num_kv_cache_groups]
     block_table_strides,  # [num_kv_cache_groups]
     block_sizes,  # [num_kv_cache_groups]
+    rows_per_block,  # [num_kv_cache_groups]
     slot_mapping_enabled,  # [num_kv_cache_groups]
     dcp_sharded,  # [num_kv_cache_groups]
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
@@ -386,6 +396,7 @@ def _compute_slot_mappings_kernel(
     block_table_ptr = _load_ptr(block_table_ptrs + group_id, tl.int32)
     block_table_stride = tl.load(block_table_strides + group_id)
     kv_block_size = tl.load(block_sizes + group_id)
+    block_rows = tl.load(rows_per_block + group_id)
     mapping_enabled = tl.load(slot_mapping_enabled + group_id)
     if CP_SIZE != 1:
         sharded = tl.load(dcp_sharded + group_id)
@@ -424,7 +435,7 @@ def _compute_slot_mappings_kernel(
             mask=is_local & is_real_req,
             other=0,
         )
-        slot_ids = block_numbers * kv_block_size + block_offsets
+        slot_ids = block_numbers * block_rows + block_offsets
         if CP_SIZE != 1:
             slot_ids = tl.where(is_local, slot_ids, PAD_ID)
 

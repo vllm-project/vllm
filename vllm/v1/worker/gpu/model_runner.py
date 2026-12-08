@@ -859,6 +859,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 kv_cache_allocation_context=kv_cache_allocation_context,
                 block_tables=self.block_tables,
                 allocate=allocate_fn,
+                attn_groups=self.attn_groups,
             )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 

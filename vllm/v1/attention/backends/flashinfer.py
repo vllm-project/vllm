@@ -749,6 +749,15 @@ class FlashInferBackend(AttentionBackend):
         )
 
     @classmethod
+    def supports_kernel_block_split(cls) -> bool:
+        # NVFP4 data and block scales would need one kernel block id per page
+        # at different strides.
+        vllm_config = get_current_vllm_config_or_none()
+        return not (
+            vllm_config and vllm_config.cache_config.cache_dtype.startswith("nvfp4")
+        )
+
+    @classmethod
     def get_supported_kernel_block_sizes_for_layers(
         cls, kv_cache_spec, layer_names: list[str]
     ) -> list[int | MultipleOf]:

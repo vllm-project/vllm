@@ -49,6 +49,10 @@ class CutlassMLABackend(MLACommonBackend):
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [128]
 
+    @classmethod
+    def supports_kernel_block_split(cls) -> bool:
+        return True
+
     @staticmethod
     def get_name() -> str:
         return "CUTLASS_MLA"
