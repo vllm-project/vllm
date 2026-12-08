@@ -54,7 +54,6 @@ from cutlass.experimental.cuda import (
 )
 
 from vllm.cute_utils import _tcgen05 as tcgen05
-from vllm.cute_utils import recast_val
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives import (  # noqa: E501
     _asm,
     _ir,
@@ -868,11 +867,11 @@ class ErgoAttnTcKernel:
         gm = Float32(0.0)
         for k in cutlass.range_constexpr(SOFT // 2):
             gm = max3(gm, am[2 * k], am[2 * k + 1])
-        e = (recast_val(Float32(gm), Int32) >> 23) & 0xFF  # biased exponent of the max
+        e = (Float32(gm).bitcast(Int32) >> 23) & 0xFF  # biased exponent of the max
         sig_e = Int32(127 + 127 + 7) - e
         if sig_e > Int32(254):
             sig_e = Int32(254)
-        sigma = recast_val(Int32(sig_e << 23), Float32)
+        sigma = Int32(sig_e << 23).bitcast(Float32)
         if item < Int32(4 * ROWS):
             his = []
             los = []
@@ -995,7 +994,7 @@ class ErgoAttnTcKernel:
                 j = 2 * jp
                 if const_expr(EX2_F16):
                     w, l0, l1 = p_ex2_hilo(s[j], s[j + 1], lsum[j], lsum[j + 1], k16)
-                    word = Uint32(recast_val(Float32(w), Int32))
+                    word = Float32(w).bitcast(Uint32)
                 else:
                     p0 = ex2_approx_ftz(s[j])
                     p1 = ex2_approx_ftz(s[j + 1])
@@ -1085,7 +1084,7 @@ class ErgoAttnTcKernel:
             slot = stage_a + ((r % 8) * QT + r // 8) * SLOT_BYTES
             cute.arch.store(
                 cute.make_ptr(Uint16, slot + 2 * t, cute.AddressSpace.smem),
-                recast_val(Float16(val), Uint16),
+                Float16(val).bitcast(Uint16),
             )
         if t == Int32(0):
             for j in cutlass.range_constexpr(RH):
