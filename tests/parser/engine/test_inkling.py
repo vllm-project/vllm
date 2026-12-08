@@ -1307,3 +1307,29 @@ def test_inkling_json_response_format_is_unframed(parser):
     request = TestInkling2._json_request()
     response_format = request.response_format
     assert parser.adjust_request(request).response_format == response_format
+
+
+def test_inkling_malformed_tool_json_falls_back_to_content(parser, mock_request):
+    """Malformed closed `args` JSON must not emit invalid ToolCall.arguments."""
+    bad_body = '{"name":"bash","args":{"command":"cat << EOF\\nunterminated'
+    output = (
+        f"{MSG_MODEL}{TEXT_START}Trying command.{END_MESSAGE}"
+        f"{MSG_MODEL}{TOOL_JSON}{bad_body}{END_MESSAGE}"
+    )
+    _, content, calls = parser.parse(output, mock_request, enable_auto_tools=True)
+    assert not calls
+    assert content is not None
+    assert "Trying command." in content
+    assert bad_body in content
+
+    good_block = _tool_block("get_weather", '{"city":"SF"}')
+    valid_and_bad = (
+        f"{MSG_MODEL}{good_block}{MSG_MODEL}{TOOL_JSON}{bad_body}{END_MESSAGE}"
+    )
+    _, content2, calls2 = parser.parse(
+        valid_and_bad, mock_request, enable_auto_tools=True
+    )
+    assert calls2 is not None and len(calls2) == 1
+    assert calls2[0].name == "get_weather"
+    assert json.loads(calls2[0].arguments) == {"city": "SF"}
+    assert content2 == bad_body

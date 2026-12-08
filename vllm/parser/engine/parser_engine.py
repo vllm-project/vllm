@@ -856,17 +856,13 @@ class ParserEngine(Parser):
             delta = self._events_to_delta(events, finished=True)
         finally:
             self._emit_arg_deltas = True
-        tool_call_info = self._build_extracted_result()
+        tool_call_info = self._build_extracted_result(delta)
 
         reasoning = delta.reasoning if delta else None
         if reasoning and self._strip_trailing_reasoning_ws:
             reasoning = reasoning.rstrip() or None
 
-        content = delta.content if delta else None
-        if content:
-            content = self._strip_content_whitespace(
-                content, tool_call_info.tools_called
-            )
+        content = tool_call_info.content
 
         return reasoning, content, tool_call_info
 
@@ -1228,6 +1224,13 @@ class ParserEngine(Parser):
 
     # ── Build ExtractedToolCallInformation ─────────────────────────────
 
+    @staticmethod
+    def _is_valid_json_args_object(args_json: str) -> bool:
+        try:
+            return isinstance(json.loads(args_json), dict)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return False
+
     def _build_extracted_result(
         self,
         *deltas: DeltaMessage | None,
@@ -1238,7 +1241,10 @@ class ParserEngine(Parser):
                 content_parts.append(delta.content)
 
         tool_calls: list[ToolCall] = []
-        for slot in self._tool_slots:
+        malformed_parts: list[str] = []
+        require_json_obj = self.parser_engine_config.tool_args_json
+        truncated_indices = self._engine.truncated_tool_indices
+        for idx, slot in enumerate(self._tool_slots):
             if not slot.name and not slot.args:
                 continue
 
@@ -1263,6 +1269,18 @@ class ParserEngine(Parser):
                 args_json = "{}"
 
             if self._accept_tool_name(name):
+                if (
+                    require_json_obj
+                    and idx not in truncated_indices
+                    and not self._is_valid_json_args_object(args_json)
+                ):
+                    logger.warning(
+                        "Dropping closed tool call %r with malformed JSON args: %s",
+                        name,
+                        args_json[:120],
+                    )
+                    malformed_parts.append(raw_body.strip() or f"{name}({args_json})")
+                    continue
                 self._ensure_tool_id(slot, name)
                 args_json = self._fix_arg_types(args_json, name)
                 tool_calls.append(
@@ -1273,6 +1291,9 @@ class ParserEngine(Parser):
                 )
 
         content_str = "".join(content_parts)
+        if malformed_parts:
+            fallback = "\n".join(malformed_parts)
+            content_str = f"{content_str}\n{fallback}" if content_str else fallback
         content = self._strip_content_whitespace(content_str, len(tool_calls) > 0)
 
         return ExtractedToolCallInformation(

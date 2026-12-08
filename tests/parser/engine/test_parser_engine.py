@@ -2376,3 +2376,81 @@ class TestThinkMarkupWithoutReasoningParser:
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].name == "get_weather"
         assert content == think
+
+
+class TestMalformedJsonToolCallFallback:
+    """When `tool_args_json=True`, malformed or non-object JSON arguments must
+    not be emitted as broken `ToolCall` objects; they fall back to content while
+    preserving valid sibling tool calls."""
+
+    def _make_json_engine(self) -> ParserEngine:
+        cfg = ParserEngineConfig(
+            name="test_json_tool",
+            terminals={
+                "TOOL_START": "<tool_call>",
+                "TOOL_END": "</tool_call>",
+            },
+            transitions={
+                (ParserState.CONTENT, "TOOL_START"): Transition(
+                    ParserState.TOOL_ARGS, (EventType.TOOL_CALL_START,)
+                ),
+                (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                    ParserState.CONTENT, (EventType.TOOL_CALL_END,)
+                ),
+            },
+            tool_args_json=True,
+        )
+        return ParserEngine(make_mock_tokenizer({}), parser_engine_config=cfg)
+
+    def test_malformed_json_tool_call_falls_back_to_content(self, mock_request):
+        engine = self._make_json_engine()
+        bad_body = '{"name": "bash", "arguments": {"cmd": "unterminated'
+        text = f"Running command.\n<tool_call>{bad_body}</tool_call>"
+
+        _, content, tool_calls = engine.parse(
+            text, mock_request, enable_auto_tools=True
+        )
+        assert not tool_calls
+        assert content is not None
+        assert "Running command." in content
+        assert bad_body in content
+
+        extracted = engine.extract_tool_calls(text, mock_request)
+        assert not extracted.tools_called
+        assert extracted.tool_calls == []
+        assert extracted.content is not None
+        assert bad_body in extracted.content
+
+    def test_non_object_json_arguments_falls_back_to_content(self, mock_request):
+        engine = self._make_json_engine()
+        bad_body = '{"name": "bash", "arguments": [1, 2, 3]}'
+        text = f"<tool_call>{bad_body}</tool_call>"
+
+        _, content, tool_calls = engine.parse(
+            text, mock_request, enable_auto_tools=True
+        )
+        assert not tool_calls
+        assert content == bad_body
+
+    def test_valid_sibling_preserved_when_other_call_is_malformed(self, mock_request):
+        engine = self._make_json_engine()
+        good = '{"name": "get_weather", "arguments": {"city": "SF"}}'
+        bad = '{"name": "bash", "arguments": {"cmd": "unterminated'
+        text = f"<tool_call>{good}</tool_call><tool_call>{bad}</tool_call>"
+
+        _, content, tool_calls = engine.parse(
+            text, mock_request, enable_auto_tools=True
+        )
+        assert tool_calls is not None and len(tool_calls) == 1
+        assert tool_calls[0].name == "get_weather"
+        assert json.loads(tool_calls[0].arguments) == {"city": "SF"}
+        assert content == bad
+
+    def test_unclosed_eos_truncated_call_keeps_best_effort_behavior(self, mock_request):
+        engine = self._make_json_engine()
+        truncated = '{"name": "bash", "arguments": {"cmd": "unterminated'
+        text = f"<tool_call>{truncated}"
+
+        _, _, tool_calls = engine.parse(text, mock_request, enable_auto_tools=True)
+        assert tool_calls is not None and len(tool_calls) == 1
+        assert tool_calls[0].name == "bash"

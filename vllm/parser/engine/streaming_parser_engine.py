@@ -209,6 +209,7 @@ class StreamingParserEngine:
             initial_state if initial_state is not None else self.config.initial_state
         )
         self.tool_index = -1
+        self.truncated_tool_indices: set[int] = set()
         self._ever_had_token_ids = False
         self._reasoning_token_count = 0
         # DO NOT reset skip_tool_parsing here — callers set it before
@@ -323,6 +324,7 @@ class StreamingParserEngine:
                 else True
             )
             if end_open_call and self.tool_index >= 0:
+                self.truncated_tool_indices.add(self.tool_index)
                 events.append(
                     SemanticEvent(
                         EventType.TOOL_CALL_END,
