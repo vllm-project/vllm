@@ -225,7 +225,7 @@ def _split_at_indexer(vllm_config) -> None:
 @dataclasses.dataclass(frozen=True)
 class SdsaBuffers:
     """The selection buffer that the SDSA layers of a model share: each query
-    row's Top-K slots (`topk_indices`). It is zeroed: trtllm-gen loads the
+    row's Top-K slots (`topk_indices`). They are zeroed: trtllm-gen loads the
     slots past a prefill union's size in its last key tile (masked), so they
     must never point outside the KV cache."""
 

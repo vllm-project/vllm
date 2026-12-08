@@ -201,10 +201,8 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
-        # Each prefill token's mask row for the union core: the keys of its
-        # group's union that it attends to. Each step's plan holds this one
-        # buffer, so every layer on the plan, an MTP head's too, writes its
-        # rows where its core reads them.
+        # The union core's mask rows, in one buffer that each step's plan holds:
+        # every layer on the plan, an MTP head's too, writes its rows there.
         group = union_group(self.heads)
         max_model_len = config.model_config.max_model_len
         columns = union_columns(group, self.sdsa_config.top_k, max_model_len)

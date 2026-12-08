@@ -729,10 +729,9 @@ class SdsaPrefillPlan:
     """Tile layout for one scheduler step; `run` is called once per layer.
     `block_table` holds the planned requests' pages of PAGE tokens in order,
     which locate both the indexer's keys and the core's K/V. `core` is the
-    step's core attention for layers of `heads` heads. Each layer writes its
-    queries' mask rows for the union core to `mask`, where its core reads
-    them. The step's query rows are its `first_row` decode rows, then the
-    tiles' rows; `query_slots` maps the step's query tokens to them."""
+    step's core attention for layers of `heads` heads. The step's query rows
+    are its `first_row` decode rows, then the tiles' rows; `query_slots` maps
+    the step's query tokens to them."""
 
     def __init__(
         self,
@@ -889,6 +888,7 @@ class SdsaPrefillPlan:
         from flashinfer.token_sparse import group_union_masks
 
         tiles = self.tiles
+        mask = self.mask
         num_tiles = len(tiles.tile_requests)
         if self.arena is None:  # every layer of the step reuses the views
             layout = _arena_layout(
@@ -907,7 +907,7 @@ class SdsaPrefillPlan:
             self.group_batches = async_tensor_h2d(batches, device, torch.int32)
             first_queries = np.r_[0, np.cumsum(sizes[used])]
             self.batch_starts = async_tensor_h2d(first_queries, device, torch.int32)
-            columns = min(32 * self.mask.shape[1], group * self.config.top_k)
+            columns = min(32 * mask.shape[1], group * self.config.top_k)
             if self.core != "union":  # each token's slots fill its row of `out`
                 columns = self.config.top_k
             self.unions = out.flatten()[: used.sum() * columns].view(-1, columns)
@@ -992,13 +992,13 @@ class SdsaPrefillPlan:
                 self.block_table,
                 union=self.unions,
                 union_sizes=valid_counts,
-                mask=self.mask,
+                mask=mask,
                 num_keys=tiles.max_context,
             )
         tp = get_tp_group()
         if tp.world_size > 1:  # every rank's unions, their sizes and mask rows
             width = min(self.unions.shape[1], 128 * tiles.key_tiles)
-            words = min(self.mask.shape[1], 4 * tiles.key_tiles)
+            words = min(mask.shape[1], 4 * tiles.key_tiles)
             rank = tp.rank_in_group
             unions, queries = (
                 slice(sum(sizes[:rank]), sum(sizes[: rank + 1]))
@@ -1009,9 +1009,9 @@ class SdsaPrefillPlan:
             self.unions[: len(gathered[1]), :width] = gathered[0]
             valid_counts[: len(gathered[1])] = gathered[1]
             if self.core == "union":
-                mine = self.mask[queries, :words].contiguous()
+                mine = mask[queries, :words].contiguous()
                 gathered = tp.all_gatherv(mine, sizes=self.rank_queries)
-                self.mask[: len(gathered), :words] = gathered
+                mask[: len(gathered), :words] = gathered
             if logical_topk is not None:
                 gathered = tp.all_gatherv(
                     logical_topk[queries].contiguous(), sizes=self.rank_queries
