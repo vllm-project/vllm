@@ -96,13 +96,15 @@ def transfer_run_periodically(
     rank = get_eplb_group().device_group.rank()
     while not state.async_worker_stop.is_set():
         try:
-            reset_epoch, eplb_cpu_group, event = state.rearrange_queue.get(timeout=0.1)
+            rearrangement = state.rearrange_queue.get(timeout=0.1)
         except Empty:
             continue
+        reset_epoch = rearrangement.reset_epoch
         try:
-            event.wait(stream)
+            rearrangement.device_event.wait(stream)
             if state.async_worker_stop.is_set():
                 return
+            eplb_cpu_group = rearrangement.cpu_group
             if eplb_cpu_group is None:
                 eplb_cpu_group = get_eplb_group().cpu_group
             _transfer_cycle(state, stream, is_profile, reset_epoch, eplb_cpu_group)

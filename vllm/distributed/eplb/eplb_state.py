@@ -354,6 +354,13 @@ class EplbModelState:
         result.consumed_event.record()
 
 
+@dataclass(frozen=True, slots=True)
+class _AsyncRearrangement:
+    reset_epoch: int
+    cpu_group: ProcessGroup | None
+    device_event: torch.Event
+
+
 class EplbState:
     """EplbState of each expert parallel model. Key is the model config hash."""
 
@@ -414,9 +421,7 @@ class EplbState:
         """
         The flag indicates whether the EPLB is running in async mode.
         """
-        self.rearrange_queue = SimpleQueue[
-            tuple[int, ProcessGroup | None, torch.Event]
-        ]()
+        self.rearrange_queue = SimpleQueue[_AsyncRearrangement]()
         self.ft_reset_epoch: int = 0
         """
         Incremented by FT recovery (reset_eplb_async_state). The async worker
@@ -1173,7 +1178,11 @@ class EplbState:
             )
             event = torch.Event()
             event.record()
-            self.rearrange_queue.put((self.ft_reset_epoch, group, event))
+            self.rearrange_queue.put(
+                _AsyncRearrangement(
+                    reset_epoch=self.ft_reset_epoch, cpu_group=group, device_event=event
+                )
+            )
         return None
 
     def start_async_loop(
