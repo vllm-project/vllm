@@ -257,6 +257,26 @@ def bind_passthrough_all2all_backend(
         )
 
 
+def validate_deepep_v2_cpu_sync(
+    *,
+    do_cpu_sync: bool,
+    use_all2all: bool,
+    all2all_backend: str,
+    enforce_eager: bool,
+) -> None:
+    if (
+        do_cpu_sync
+        and use_all2all
+        and all2all_backend == "deepep_v2"
+        and not enforce_eager
+    ):
+        raise ValueError(
+            "KernelConfig.deepep_v2_do_cpu_sync requires eager execution because "
+            "DeepEP v2 CPU count synchronization cannot be CUDA graph captured. "
+            "Pass --enforce-eager."
+        )
+
+
 def validate_flashinfer_moe_ep_model(
     moe_backend: str, architectures: Iterable[str]
 ) -> None:
@@ -300,6 +320,63 @@ RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
 
 
 @config
+class AmdKernelsConfig:
+    """Routes that run `amd_kernels` (FlyDSL kernels for ROCm gfx950,
+    https://github.com/Inferact/amd-kernels) in place of the stock kernels.
+    Each model that uses the package declares its own routes; see
+    `vllm.model_executor.amd_kernels_routes`."""
+
+    enabled: bool = True
+    """Use `amd_kernels` where the package is installed, the platform is
+    gfx950 and the model has routes for the call's shapes."""
+
+    disabled_routes: list[str] = Field(default_factory=list)
+    """Routes that keep the stock kernels, by name. A route whose prerequisite
+    is disabled is off too. Names of routes no loaded model declares are
+    ignored with a warning."""
+
+    indexer_max_ctx: int = 0
+    """DeepSeek-V4.1 `indexer` route: the longest row (compressed entries) the
+    kernel is sized for. 0 derives it from `max_model_len` and each layer's
+    compress ratio; a layer whose bound exceeds the kernel's limit stays on the
+    stock indexer."""
+
+    prefill_warmup: bool = True
+    """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
+    AITER tuned-GEMM token bucket above the captured sizes plus a few
+    prefill-sized dummy steps, so that the kernel variants only prefill steps
+    select are built at startup instead of stalling every DP rank while
+    serving."""
+
+    @field_validator("disabled_routes", mode="before")
+    @classmethod
+    def _split_disabled_routes(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [r.strip() for r in value.split(",") if r.strip()]
+        return value
+
+    def compile_factors(self) -> CompileFactors:
+        """The routes decide which kernels the compiled graphs call, and so does
+        the installed `amd_kernels` revision."""
+        factors = get_compile_factors(self, {"disabled_routes", "prefill_warmup"})
+        factors["disabled_routes"] = sorted(set(self.disabled_routes))
+        factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
+        return factors
+
+
+def _amd_kernels_version() -> str | None:
+    import importlib.metadata
+    import importlib.util
+
+    if importlib.util.find_spec("amd_kernels") is None:
+        return None
+    try:
+        return importlib.metadata.version("amd-kernels")
+    except importlib.metadata.PackageNotFoundError:
+        return "unversioned"
+
+
+@config
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
 
@@ -340,12 +417,25 @@ class KernelConfig:
     enable_jit_warmup: bool = True
     """If True, run JIT compile warmup during kernel warmup."""
 
+    deepep_v2_do_expand: bool = False
+    """Expand DeepEP v2 dispatch into one row per token/expert pair."""
+
+    deepep_v2_do_cpu_sync: bool = False
+    """Wait for DeepEP v2 receive counts to reduce unused capacity.
+
+    Requires eager execution; CPU count polling cannot be CUDA graph captured.
+    """
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
     to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
+
+    amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
+    """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
+    `AmdKernelsConfig`."""
 
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
@@ -540,7 +630,7 @@ class KernelConfig:
             return value.lower().replace("-", "_")
         return value
 
-    def compile_factors(self) -> CompileFactors:
+    def compile_factors(self, *, include_ir_impls: bool = True) -> CompileFactors:
         """Produces a hash unique to the pass configuration.
         Any new fields that affect compilation should be added to the hash.
         Any future fields that don't affect compilation should be excluded.
@@ -555,7 +645,13 @@ class KernelConfig:
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
-        return get_compile_factors(self, ignored_factors)
+        if include_ir_impls:
+            return get_compile_factors(self, ignored_factors)
+        # Eager dispatch depends on provider priority, but has no compiled
+        # artifact to invalidate when the provider source changes.
+        factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
+        factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
+        return factors
 
     @field_validator(
         "enable_flashinfer_autotune",
@@ -579,6 +675,12 @@ class KernelConfig:
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(
                 self.moe_backend, vllm_config.model_config.architectures
+            )
+            validate_deepep_v2_cpu_sync(
+                do_cpu_sync=self.deepep_v2_do_cpu_sync,
+                use_all2all=vllm_config.parallel_config.use_all2all,
+                all2all_backend=vllm_config.parallel_config.all2all_backend,
+                enforce_eager=vllm_config.model_config.enforce_eager,
             )
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)
 
