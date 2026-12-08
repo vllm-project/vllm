@@ -4,7 +4,7 @@
 from collections.abc import Sequence
 from concurrent.futures import Executor
 from dataclasses import replace
-from typing import Any, cast
+from typing import cast
 
 from vllm import PoolingParams, PoolingRequestOutput
 from vllm.config import VllmConfig
@@ -17,19 +17,12 @@ from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
 )
-from vllm.renderers.hf import (
-    HfRenderer,
-    resolve_chat_template,
-    safe_apply_chat_template,
-)
+from vllm.renderers.hf import resolve_chat_template
 from vllm.renderers.inputs.preprocess import (
     DictPrompt,
     EncoderDecoderDictPrompt,
     parse_model_prompt,
     prompt_to_seq,
-)
-from vllm.transformers_utils.config import (
-    get_sentence_transformers_chat_template_kwargs,
 )
 from vllm.utils.async_utils import make_async
 
@@ -61,10 +54,6 @@ class PoolingIOProcessor:
 
     name: str
 
-    st_chat_template_kwargs: dict[str, Any] | None = None
-    """Chat template kwargs saved in the Sentence Transformers config of an
-    embedding model with message inputs, or `None` for other models."""
-
     st_add_special_tokens: bool = False
     """Whether chat requests that use the model's chat template add the
     tokenizer's special tokens by default, as Sentence Transformers does."""
@@ -79,8 +68,6 @@ class PoolingIOProcessor:
         self.model_config = vllm_config.model_config
         self.renderer = renderer
         self._chat_template_config_override = chat_template_config
-        self.st_chat_template_kwargs = self._load_st_chat_template_kwargs()
-        self.st_add_special_tokens = self._probe_st_add_special_tokens()
 
         # Shared thread pool executor for preprocessing
         self._executor: Executor = self.renderer._executor
@@ -319,6 +306,10 @@ class PoolingIOProcessor:
             is not None
         )
 
+    def _resolve_template_config(self) -> ChatTemplateConfig:
+        """The config of chat requests that use the model's chat template."""
+        return self.chat_template_config
+
     def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
         renderer = self.renderer
         config = self.chat_template_config
@@ -328,23 +319,29 @@ class PoolingIOProcessor:
             template_config=config,
         )
         renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
+        requested_kwargs = chat_params.chat_template_kwargs
         chat_params = renderer.resolve_chat_params(
             chat_params,
-            template_config=config,
+            template_config=(
+                self._resolve_template_config()
+                if _uses_model_chat_template(chat_params)
+                else config
+            ),
             template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
         )
-        defaults: dict[str, Any] = {
-            "add_generation_prompt": False,
-            "continue_final_message": False,
-        }
-        if self.st_chat_template_kwargs and _uses_model_chat_template(chat_params):
-            # The Sentence Transformers settings of the model's own chat
-            # template give way to the request and server settings.
-            defaults |= self.st_chat_template_kwargs
-            if chat_params.chat_template_kwargs.get("continue_final_message"):
-                # Only one of the two flags can be on.
-                defaults["add_generation_prompt"] = False
-        return chat_params.with_defaults(defaults)
+        kwargs = chat_params.chat_template_kwargs
+        if (
+            kwargs.get("continue_final_message")
+            and "add_generation_prompt" not in requested_kwargs
+        ):
+            # Only one of the two flags can be on.
+            chat_params = replace(
+                chat_params,
+                chat_template_kwargs=kwargs | {"add_generation_prompt": False},
+            )
+        return chat_params.with_defaults(
+            {"add_generation_prompt": False, "continue_final_message": False}
+        )
 
     def _default_chat_tok_params(self, chat_params: ChatParams) -> TokenizeParams:
         # Chat templates usually add the special tokens themselves.
@@ -354,49 +351,6 @@ class PoolingIOProcessor:
                 self.st_add_special_tokens and _uses_model_chat_template(chat_params)
             ),
         )
-
-    def _load_st_chat_template_kwargs(self) -> dict[str, Any] | None:
-        if self.chat_template_config.chat_template is not None:
-            # The settings belong to the model's own chat template.
-            return None
-        kwargs = get_sentence_transformers_chat_template_kwargs(
-            self.model_config.model,
-            self.model_config.revision,
-            model_type="SentenceTransformer",
-        )
-        if kwargs is None or kwargs.get("chat_template", "default") != "default":
-            return None
-        kwargs = {k: v for k, v in kwargs.items() if k != "chat_template"}
-        if kwargs:
-            logger.info_once(
-                "Chat requests that use the model's chat template follow the "
-                "Sentence Transformers config: chat_template_kwargs=%s",
-                str(kwargs),
-            )
-        return kwargs
-
-    def _probe_st_add_special_tokens(self) -> bool:
-        """Sentence Transformers tokenizes the message inputs of a multimodal
-        model with its processor, which keeps its default for the tokenizer's
-        special tokens unless the rendered prompt already starts with BOS."""
-        renderer = self.renderer
-        if (
-            self.st_chat_template_kwargs is None
-            or not self.model_config.is_multimodal_model
-            or not isinstance(renderer, HfRenderer)
-            or (tokenizer := renderer.tokenizer) is None
-            or not renderer.default_chat_tok_params.add_special_tokens
-        ):
-            return False
-        prompt = safe_apply_chat_template(
-            self.model_config,
-            tokenizer,
-            [{"role": "user", "content": [{"type": "text", "text": "x"}]}],
-            tokenize=False,
-            **self.st_chat_template_kwargs,
-        )
-        bos_token = tokenizer.bos_token
-        return bos_token is None or not prompt.startswith(bos_token)
 
     @staticmethod
     def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:

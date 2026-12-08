@@ -132,7 +132,7 @@ def test_image_chat_matches_sentence_transformers(server, processor):
     [
         # Explicit options still win.
         ({"add_generation_prompt": False, "add_special_tokens": False}, 28),
-        # The workaround in examples/pooling/embed/vision_embedding_online.py.
+        # The workaround from #33167 still works.
         (
             {
                 "messages": [*MESSAGES, {"role": "assistant", "content": ""}],

@@ -33,8 +33,6 @@ def create_chat_embeddings(
     messages: list[ChatCompletionMessageParam],
     model: str,
     encoding_format: Literal["base64", "float"] | NotGiven = NOT_GIVEN,
-    continue_final_message: bool = False,
-    add_special_tokens: bool = False,
     padding: str | NotGiven = NOT_GIVEN,
 ) -> CreateEmbeddingResponse:
     """Convenience function for accessing vLLM's Chat Embeddings API,
@@ -47,8 +45,6 @@ def create_chat_embeddings(
             "messages": messages,
             "model": model,
             "encoding_format": encoding_format,
-            "continue_final_message": continue_final_message,
-            "add_special_tokens": add_special_tokens,
             "padding": padding,
         },
     )
@@ -160,36 +156,25 @@ def run_qwen3_vl(client: OpenAI, model: str):
     vllm serve Qwen/Qwen3-VL-Embedding-2B \
         --runner pooling \
         --max-model-len 8192
-    """
-    default_instruction = "Represent the user's input."
 
+    vLLM renders the messages with the chat template settings saved in the
+    model's Sentence Transformers config, as Sentence Transformers does.
+    Without a system message, the chat template adds the instruction
+    "Represent the user's input." Add a system message to use another one.
+    """
     print("Text embedding output:")
     response = create_chat_embeddings(
         client,
         messages=[
-            {
-                "role": "system",
-                "content": [
-                    {"type": "text", "text": default_instruction},
-                ],
-            },
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": text},
                 ],
             },
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": ""},
-                ],
-            },
         ],
         model=model,
         encoding_format="float",
-        continue_final_message=True,
-        add_special_tokens=True,
     )
     print_embeddings(response.data[0].embedding)
 
@@ -198,29 +183,14 @@ def run_qwen3_vl(client: OpenAI, model: str):
         client,
         messages=[
             {
-                "role": "system",
-                "content": [
-                    {"type": "text", "text": default_instruction},
-                ],
-            },
-            {
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": image_url}},
-                    {"type": "text", "text": ""},
-                ],
-            },
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": ""},
                 ],
             },
         ],
         model=model,
         encoding_format="float",
-        continue_final_message=True,
-        add_special_tokens=True,
     )
     print_embeddings(response.data[0].embedding)
 
@@ -229,32 +199,15 @@ def run_qwen3_vl(client: OpenAI, model: str):
         client,
         messages=[
             {
-                "role": "system",
-                "content": [
-                    {"type": "text", "text": default_instruction},
-                ],
-            },
-            {
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": image_url}},
-                    {
-                        "type": "text",
-                        "text": f"{text}",
-                    },
-                ],
-            },
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": ""},
+                    {"type": "text", "text": text},
                 ],
             },
         ],
         model=model,
         encoding_format="float",
-        continue_final_message=True,
-        add_special_tokens=True,
     )
     print_embeddings(response.data[0].embedding)
 

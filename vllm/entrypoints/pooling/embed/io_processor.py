@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any, Literal, cast
 
 import torch
@@ -18,8 +19,13 @@ from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartParam,
     ChatCompletionMessageParam,
+    ChatTemplateConfig,
     CustomChatCompletionMessageParam,
     ImageURL,
+)
+from vllm.renderers.hf import HfRenderer, safe_apply_chat_template
+from vllm.transformers_utils.config import (
+    get_sentence_transformers_chat_template_kwargs,
 )
 from vllm.utils.collection_utils import chunk_list
 
@@ -86,6 +92,8 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 "Loaded prompt prefixes for input_type: %s",
                 list(self.task_instructions.keys()),
             )
+
+        self.st_add_special_tokens = self._probe_st_add_special_tokens()
 
     def get_request_factory_online(
         self, ctx: PoolingServeContext
@@ -355,6 +363,70 @@ class EmbedIOProcessor(PoolingIOProcessor):
         ]
 
         return requests
+
+    def _resolve_template_config(self) -> ChatTemplateConfig:
+        return self._resolve_embed_template_config()
+
+    def _resolve_embed_template_config(self) -> ChatTemplateConfig:
+        config = self.chat_template_config
+        if config.chat_template is not None:
+            return config
+
+        checkpoint = self.load_sentence_transformers_config
+        if checkpoint is None:
+            return config
+
+        return replace(
+            config,
+            default_chat_template_kwargs=(
+                (checkpoint.default_chat_template_kwargs or {})
+                | (config.default_chat_template_kwargs or {})
+            ),
+        )
+
+    @cached_property
+    def load_sentence_transformers_config(self) -> ChatTemplateConfig | None:
+        saved_kwargs = get_sentence_transformers_chat_template_kwargs(
+            self.model_config.model,
+            self.model_config.revision,
+            model_type="SentenceTransformer",
+        )
+        if saved_kwargs is None or (
+            saved_kwargs.get("chat_template", "default") != "default"
+        ):
+            return None
+        saved_kwargs = {k: v for k, v in saved_kwargs.items() if k != "chat_template"}
+        if saved_kwargs:
+            logger.info_once(
+                "Chat requests that use the model's chat template follow the "
+                "Sentence Transformers config: chat_template_kwargs=%s",
+                str(saved_kwargs),
+            )
+        return ChatTemplateConfig(default_chat_template_kwargs=saved_kwargs)
+
+    def _probe_st_add_special_tokens(self) -> bool:
+        """Sentence Transformers tokenizes the message inputs of a multimodal
+        model with its processor, which keeps its default for the tokenizer's
+        special tokens unless the rendered prompt already starts with BOS."""
+        renderer = self.renderer
+        if (
+            self.chat_template_config.chat_template is not None
+            or (checkpoint := self.load_sentence_transformers_config) is None
+            or not self.model_config.is_multimodal_model
+            or not isinstance(renderer, HfRenderer)
+            or (tokenizer := renderer.tokenizer) is None
+            or not renderer.default_chat_tok_params.add_special_tokens
+        ):
+            return False
+        prompt = safe_apply_chat_template(
+            self.model_config,
+            tokenizer,
+            [{"role": "user", "content": [{"type": "text", "text": "x"}]}],
+            tokenize=False,
+            **(checkpoint.default_chat_template_kwargs or {}),
+        )
+        bos_token = tokenizer.bos_token
+        return bos_token is None or not prompt.startswith(bos_token)
 
     #################################################################
     # Cohere Request Preprocessing & Postprocessing

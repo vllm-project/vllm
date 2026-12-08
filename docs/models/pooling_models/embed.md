@@ -290,8 +290,49 @@ which will be treated as a single prompt to the model. Here is a convenience fun
 
 ##### Multi-modal inputs
 
-You can pass multi-modal inputs to embedding models by defining a custom chat template for the server
-and passing a list of `messages` in the request. Refer to the examples below for illustration.
+You can pass multi-modal inputs to embedding models as a list of `messages` in the request. Qwen3-VL-Embedding
+works with its own chat template. VLM2Vec and DSE-Qwen2-MRL need a custom chat template for the server.
+Refer to the examples below for illustration.
+
+=== "Qwen3-VL-Embedding"
+
+    To serve the model:
+
+    ```bash
+    vllm serve Qwen/Qwen3-VL-Embedding-2B --runner pooling --max-model-len 8192
+    ```
+
+    The model's chat template and the [settings in its Sentence Transformers config](#chat-settings-declared-by-sentence-transformers-checkpoints)
+    build the same prompt as Sentence Transformers, so the request only needs the user message. Without a system message,
+    the chat template adds the instruction "Represent the user's input." Add a system message to use another one.
+
+    ??? code
+
+        ```python
+        from openai import OpenAI
+        client = OpenAI(
+            base_url="http://localhost:8000/v1",
+            api_key="EMPTY",
+        )
+        image_url = "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/cat_snow.jpg"
+
+        response = create_chat_embeddings(
+            client,
+            model="Qwen/Qwen3-VL-Embedding-2B",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "text", "text": "A cat standing in the snow."},
+                    ],
+                }
+            ],
+            encoding_format="float",
+        )
+
+        print("Image+Text embedding output:", response.data[0].embedding)
+        ```
 
 === "VLM2Vec"
 
