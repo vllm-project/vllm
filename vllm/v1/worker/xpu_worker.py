@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -18,6 +19,12 @@ from vllm.v1.worker.xpu_model_runner import (
 )
 
 from .utils import request_memory
+
+if TYPE_CHECKING:
+    from vllm.models.qwen4_exp.xpu.specialized_decode import SpecializedDecode
+    from vllm.v1.core.sched.output import GrammarOutput
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+    from vllm.v1.worker.worker_base import CompilationTimes
 
 logger = init_logger(__name__)
 
@@ -39,6 +46,7 @@ class XPUWorker(Worker):
         device_config = self.device_config
         assert device_config.device_type == "xpu"
         assert current_platform.is_xpu()
+        self._qwen4_specialized_decode: SpecializedDecode | None = None
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         # XPU FlashAttention's supported kernel block sizes depend on the current
@@ -226,6 +234,40 @@ class XPUWorker(Worker):
         if self.vllm_config.is_mm_encoder_only:
             return XPUMMEncoderModelRunner(self.vllm_config, self.device)
         return XPUModelRunner(self.vllm_config, self.device)
+
+    @torch.inference_mode()
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        super().load_model(load_dummy_weights=load_dummy_weights)
+        if (
+            not self.vllm_config.kernel_config.monokernel
+            or self.model_config.hf_text_config.model_type != "qwen4_exp_text"
+        ):
+            return
+
+        from vllm.models.qwen4_exp.xpu.specialized_decode import SpecializedDecode
+
+        target = self.model_runner.get_model()
+        target = getattr(target, "language_model", target).model
+        draft = self.get_draft_model()
+        if draft is None and self.vllm_config.speculative_config is not None:
+            raise RuntimeError("Qwen4 XPU mono requires the loaded MTP draft")
+        self._qwen4_specialized_decode = SpecializedDecode(
+            self.vllm_config, target, draft.model if draft is not None else None
+        )
+
+    def sample_tokens(
+        self, grammar_output: "GrammarOutput | None"
+    ) -> "ModelRunnerOutput | AsyncModelRunnerOutput":
+        output = super().sample_tokens(grammar_output)
+        if self._qwen4_specialized_decode is not None:
+            self._qwen4_specialized_decode.fail_stop.after_step()
+        return output
+
+    def _compile_or_warm_up_model(self) -> "CompilationTimes":
+        times = super()._compile_or_warm_up_model()
+        if self._qwen4_specialized_decode is not None:
+            self._qwen4_specialized_decode.fail_stop.check_startup()
+        return times
 
     def shutdown(self) -> None:
         logger.info(

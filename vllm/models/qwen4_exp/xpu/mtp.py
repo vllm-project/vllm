@@ -14,6 +14,7 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
 """
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import regex as re
 import torch
@@ -60,6 +61,9 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
 )
+
+if TYPE_CHECKING:
+    from .specialized_decode import SpecializedDecode
 
 
 def _remap_ignored_layers(
@@ -181,6 +185,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        self.specialized_decode: SpecializedDecode | None = None
 
         model_config = vllm_config.model_config
         config: Qwen4ExpTextConfig = model_config.hf_text_config
@@ -368,6 +373,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
+        decode = self.specialized_decode
+        step = (
+            decode.plan_draft(positions, current_step_idx)
+            if decode is not None
+            else None
+        )
         if self.use_hc_sequence_parallel:
             if (
                 self.use_sequence_parallel
@@ -390,6 +401,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             input_ids=None,
             query_start_loc=None,
             ngram_context=None,
+            mono=(decode.draft_layers[current_step_idx], step)
+            if decode is not None and step is not None
+            else None,
         )
 
         # Finalize. Keep both:
@@ -498,6 +512,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():

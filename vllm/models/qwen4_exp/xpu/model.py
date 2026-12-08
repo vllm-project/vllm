@@ -4,6 +4,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -94,6 +95,9 @@ from .hyperconnection import (
 )
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+
+if TYPE_CHECKING:
+    from .specialized_decode import MonoLayer, SpecializedDecode, Step
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
@@ -355,6 +359,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        mono: tuple["MonoLayer", "Step"] | None = None,
     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
@@ -375,6 +380,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 input_ids,
                 query_start_loc,
                 ngram_context,
+            )
+
+        if mono is not None:
+            kernel, step = mono
+            assert prev_block_output is None or isinstance(
+                prev_block_output, torch.Tensor
+            )
+            return kernel.launch(
+                step, hidden_states, prev_block_output, prev_injection, positions
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
@@ -476,6 +490,11 @@ class Qwen4ExpModel(nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        self.specialized_decode: SpecializedDecode | None = None
+        if vllm_config.kernel_config.monokernel:
+            from .specialized_decode import validate_config
+
+            validate_config(vllm_config)
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
         self.config = config
         self.num_redundant_experts = (
@@ -641,6 +660,8 @@ class Qwen4ExpModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        decode = self.specialized_decode
+        step = decode.plan(positions) if decode is not None else None
         block_output = None
         injection = None
         last_layer = None
@@ -670,6 +691,9 @@ class Qwen4ExpModel(nn.Module):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                mono=(decode.layers[layer_idx], step)
+                if decode is not None and step is not None
+                else None,
             )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
