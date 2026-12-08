@@ -6,6 +6,11 @@ import numpy as np
 import pytest
 import torch
 
+from tests.utils import create_new_process_for_each_test
+from vllm._aiter_ops import (
+    _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS,
+    _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -667,6 +672,42 @@ def test_top_k_per_row_decode_gfx950_k512_masked_graph_replay() -> None:
     _assert_exact_topk(logits, indices, lengths)
 
 
+@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
+)
+@torch.inference_mode()
+def test_top_k_per_row_decode_split_work_short_rows(top_k: int) -> None:
+    """In a graph, rows no longer than k skip the split as lengths change."""
+    set_random_seed(0)
+    # Wider than kSplitWorkThreshold. With 8 rows, gfx950 sends k = 1024 to its
+    # own split launch, which takes at most 64 rows.
+    next_n, width = 2, 262_144
+    steps = [[0, top_k, 3 * top_k, width], [top_k + 1, 1, width - 1, top_k - 1]]
+    lengths = torch.tensor(steps[0], dtype=torch.int32, device="cuda")
+    rows = lengths.numel() * next_n
+    logits = torch.randn(rows, width, device="cuda").bfloat16().float()
+    indices = torch.empty((rows, top_k), dtype=torch.int32, device="cuda")
+    offsets = torch.arange(next_n, dtype=torch.int32, device="cuda")
+
+    def run() -> None:
+        _run_topk_backend(
+            "top_k_per_row_decode", logits, lengths, indices, top_k, width, next_n
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for step in steps:
+        lengths.copy_(torch.tensor(step, dtype=torch.int32))
+        indices.fill_(-777)
+        graph.replay()
+        row_ends = (lengths[:, None] - next_n + offsets + 1).clamp_min(0)
+        _assert_exact_topk(logits, indices, row_ends)
+        _assert_leading_topk(indices, row_ends)
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
 @torch.inference_mode()
 def test_aiter_c4a_prefill_topk_returns_sequence_local_indices() -> None:
@@ -763,6 +804,7 @@ def test_aiter_decode_topk_matches_per_row_under_mtp() -> None:
     launching, so next_n > 1 must agree with the in-tree kernel, including
     the rows that clamp to a zero-length prefix.
     """
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 
     next_n = 4
@@ -770,6 +812,11 @@ def test_aiter_decode_topk_matches_per_row_under_mtp() -> None:
     num_columns = 1024
     seq_lens = torch.tensor([[2], [513], [700]], dtype=torch.int32, device="cuda")
     num_rows = seq_lens.shape[0] * next_n
+
+    # An explicit backend request raises instead of falling back, so the guard
+    # has to be resolve_backend's, not the is_indexer_top_k_supported heuristic.
+    if not (rocm_aiter_ops.is_enabled() and rocm_aiter_ops.is_indexer_top_k_enabled()):
+        pytest.skip("AITER top-k is unavailable")
 
     torch.manual_seed(0)
     logits = torch.randn(num_rows, num_columns, dtype=torch.float32, device="cuda")
@@ -814,17 +861,62 @@ def _distinct_logits(rows: int, num_columns: int) -> torch.Tensor:
     return torch.rand(rows, num_columns, device="cuda").argsort(dim=1).float()
 
 
-@pytest.mark.parametrize("num_columns", [16_384, 133_120, 1_048_576])
+def _force_aiter_dsa_decode_topk(monkeypatch) -> bool:
+    """Turn AITER on, which CI leaves off, and report whether this device runs
+    AITER's DSA decode top-k. On MI300X/MI325X, a call that reaches AITER's own
+    routing rather than FlyDSL fails."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
+        return bool(rocm_aiter_ops.is_indexer_top_k_enabled())
+    import aiter.ops.topk
+
+    def dispatcher(*args, **kwargs):
+        raise AssertionError("the call went through AITER's own routing")
+
+    monkeypatch.setattr(aiter.ops.topk, "top_k_per_row_decode", dispatcher)
+    return True
+
+
+def _assert_matches_in_tree(
+    logits: torch.Tensor,
+    next_n: int,
+    seq_lens: torch.Tensor,
+    row_ends: torch.Tensor,
+    indices: torch.Tensor,
+) -> None:
+    native = torch.full_like(indices, -777)
+    torch.ops._C.top_k_per_row_decode(
+        logits,
+        next_n,
+        seq_lens,
+        native,
+        logits.shape[0],
+        logits.stride(0),
+        logits.stride(1),
+        indices.shape[1],
+    )
+    for out in (native, indices):
+        _assert_leading_topk(out, row_ends)
+    assert torch.equal(native.sort(1).values, indices.sort(1).values)
+
+
+@pytest.mark.parametrize("num_columns", [16_384, 40_960, 133_120, 1_048_576])
 @pytest.mark.parametrize("next_n", [1, 2])
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
 @torch.inference_mode()
-def test_aiter_dsa_decode_topk_matches_per_row(num_columns: int, next_n: int) -> None:
+def test_aiter_dsa_decode_topk_matches_per_row(
+    monkeypatch, num_columns: int, next_n: int
+) -> None:
     """DeepSeek-V3.2 / GLM-5 decode (uncompressed, k=2048): AITER must select
-    the in-tree kernel's indices, in the leading slots of each row."""
+    the in-tree kernel's indices, in the leading slots of each row. MI300X and
+    MI325X run FlyDSL: its one-workgroup kernel at 16,384 columns, one
+    workgroup per row at 40,960, and its split kernel on the wider ones."""
     from vllm._aiter_ops import rocm_aiter_ops
 
     top_k = 2048
-    if not rocm_aiter_ops.is_indexer_top_k_enabled():
+    if not _force_aiter_dsa_decode_topk(monkeypatch):
         pytest.skip("AITER top-k is unavailable")
 
     lengths = torch.tensor(
@@ -842,23 +934,9 @@ def test_aiter_dsa_decode_topk_matches_per_row(num_columns: int, next_n: int) ->
     columns = torch.arange(num_columns, device="cuda")
     logits.masked_fill_(columns[None, :] >= row_ends.reshape(-1, 1), 1e20)
 
-    native = torch.full((rows, top_k), -777, dtype=torch.int32, device="cuda")
-    torch.ops._C.top_k_per_row_decode(
-        logits,
-        next_n,
-        seq_lens,
-        native,
-        rows,
-        logits.stride(0),
-        logits.stride(1),
-        top_k,
-    )
-    aiter = torch.full_like(native, -777)
+    aiter = torch.full((rows, top_k), -777, dtype=torch.int32, device="cuda")
     rocm_aiter_ops.indexer_top_k_decode(logits, 1, seq_lens.reshape(-1), aiter, top_k)
-
-    for indices in (native, aiter):
-        _assert_leading_topk(indices, row_ends)
-    assert torch.equal(native.sort(1).values, aiter.sort(1).values)
+    _assert_matches_in_tree(logits, next_n, seq_lens, row_ends, aiter)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
@@ -912,6 +990,173 @@ def _enable_aiter_topk(monkeypatch, enabled: bool = True) -> None:
     monkeypatch.setattr(
         rocm_aiter_ops, "is_indexer_top_k_enabled", lambda: enabled, raising=True
     )
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "is_gfx942_dsa_decode_top_k_enabled",
+        lambda: False,
+        raising=True,
+    )
+
+
+def _enable_gfx942_dsa_topk(monkeypatch, enabled: bool = True) -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_indexer_top_k_enabled", lambda: False, raising=True
+    )
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "is_gfx942_dsa_decode_top_k_enabled",
+        lambda: enabled,
+        raising=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "gfx942_enabled, overrides, expected",
+    [
+        pytest.param(
+            True,
+            {"max_valid_seq_len": _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN},
+            True,
+            id="min-length",
+        ),
+        pytest.param(
+            True, {"num_rows": _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS}, True, id="max-rows"
+        ),
+        pytest.param(
+            True, {"num_rows": 8, "max_valid_seq_len": 1 << 20}, True, id="1m-columns"
+        ),
+        pytest.param(
+            True,
+            {"max_valid_seq_len": _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN - 1},
+            False,
+            id="below-min-length",
+        ),
+        pytest.param(True, {"max_valid_seq_len": None}, False, id="no-length-bound"),
+        pytest.param(
+            True,
+            {"num_rows": _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS + 1},
+            False,
+            id="too-many-rows",
+        ),
+        pytest.param(True, {"topk_tokens": 1024}, False, id="k1024"),
+        pytest.param(True, {"topk_tokens": None}, False, id="no-k"),
+        pytest.param(True, {"is_prefill": True}, False, id="prefill"),
+        pytest.param(True, {"compress_ratio": 4}, False, id="compressed"),
+        pytest.param(False, {}, False, id="gfx942-off"),
+    ],
+)
+def test_gfx942_dsa_topk_kernel_selection(
+    monkeypatch, gfx942_enabled: bool, overrides: dict, expected: bool
+) -> None:
+    """MI300X/MI325X take AITER only for DSA decode at k=2048, within the
+    measured length bound and row count; everything else stays in-tree."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    _enable_gfx942_dsa_topk(monkeypatch, enabled=gfx942_enabled)
+    long_decode_row = dict(
+        is_prefill=False,
+        compress_ratio=1,
+        num_rows=1,
+        max_valid_seq_len=262_144,
+        topk_tokens=2048,
+    )
+    kwargs = long_decode_row | overrides
+    assert rocm_aiter_ops.is_indexer_top_k_supported(**kwargs) is expected
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+@pytest.mark.parametrize(
+    "gate, overrides, expected_rows",
+    [
+        pytest.param("gfx942", {}, [1, 256], id="decode"),
+        pytest.param("gfx942", {"max_rows": 1}, [1], id="one-row"),
+        pytest.param(
+            "gfx942",
+            {"max_rows": 4 * _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS},
+            [1, _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS],
+            id="rows-clamped",
+        ),
+        pytest.param(
+            "gfx942",
+            {"width": _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN - 1},
+            [],
+            id="below-min-length",
+        ),
+        pytest.param("gfx942", {"compress_ratio": 4}, [], id="compressed"),
+        pytest.param("gfx942", {"topk_tokens": 512}, [], id="k512"),
+        pytest.param("off", {}, [], id="gfx942-off"),
+        pytest.param("aiter-topk", {}, [], id="aiter-topk"),
+    ],
+)
+def test_gfx942_flydsl_decode_topk_warmup_keys(
+    monkeypatch, gate: str, overrides: dict, expected_rows: list[int]
+) -> None:
+    """The FlyDSL decode top-k warmup takes one row and the most decode rows
+    the gate admits, only where the gate can pick FlyDSL."""
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        _GFX942_FLYDSL_DECODE_TOP_K_KERNEL as kernel,
+    )
+
+    if gate == "aiter-topk":
+        _enable_aiter_topk(monkeypatch)
+    else:
+        _enable_gfx942_dsa_topk(monkeypatch, enabled=gate == "gfx942")
+    decode = dict(topk_tokens=2048, compress_ratio=1, width=262_144, max_rows=256)
+    keys = kernel.get_warmup_keys(**(decode | overrides))
+    assert [key.num_rows for key in keys] == expected_rows
+
+
+@create_new_process_for_each_test("spawn")
+def _run_gfx942_flydsl_decode_topk_warmup() -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.utils import jit_monitor
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    flydsl_builds: list[str] = []
+
+    def record(*, backend: str, fn_name: str, **_) -> None:
+        if backend == "FlyDSL":
+            flydsl_builds.append(fn_name)
+
+    jit_monitor._handle_jit_event = record
+    jit_monitor.activate()
+    init_workspace_manager(torch.device("cuda"))
+
+    top_k, width, max_rows = 2048, 262_144, 256
+    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.warmup(
+        topk_tokens=top_k, compress_ratio=1, width=width, max_rows=max_rows
+    )
+    assert flydsl_builds, "the JIT monitor saw no FlyDSL build during warmup"
+    flydsl_builds.clear()
+
+    with torch.inference_mode():
+        for rows in (1, 2, 152, 153, max_rows):
+            logits = torch.randn(rows, width, device="cuda")
+            seq_lens = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+            indices = torch.empty(rows, top_k, dtype=torch.int32, device="cuda")
+            rocm_aiter_ops.indexer_top_k_decode(logits, 1, seq_lens, indices, top_k)
+        torch.accelerator.synchronize()
+    assert not flydsl_builds, flydsl_builds
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+def test_gfx942_flydsl_decode_topk_warmup_covers_decode(monkeypatch, tmp_path) -> None:
+    """After warmup, no decode batch builds a FlyDSL module, from an empty
+    FlyDSL cache. On 304 CUs AITER moves from its split kernel to its one-block
+    body above 152 rows."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
+        pytest.skip("Requires gfx942 at 304 CUs and AITER's FlyDSL top-k")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "flydsl"))
+    _run_gfx942_flydsl_decode_topk_warmup()
 
 
 def test_aiter_c4a_topk_kernel_selection(monkeypatch) -> None:
@@ -1984,9 +2229,26 @@ NAN_ORDERING_CASES = [
 @pytest.mark.parametrize("backend,num_rows,dtype", NAN_ORDERING_CASES)
 @pytest.mark.parametrize("seq_len", [65536, 262144])
 @pytest.mark.parametrize("top_k", [512, 2048])
+@pytest.mark.parametrize(
+    "nan_sign",
+    [
+        1,
+        pytest.param(
+            -1,
+            marks=pytest.mark.skipif(
+                current_platform.is_rocm(), reason="ROCm keys a sign-set NaN below -inf"
+            ),
+        ),
+    ],
+)
 @torch.inference_mode()
 def test_topk_nan_ordering_matches_torch(
-    backend: str, num_rows: int, seq_len: int, top_k: int, dtype: torch.dtype
+    backend: str,
+    num_rows: int,
+    seq_len: int,
+    top_k: int,
+    dtype: torch.dtype,
+    nan_sign: int,
 ) -> None:
     # Fewer NaNs than top_k, mixed with +inf and the largest finite values:
     # every kernel's ordered key must rank NaN above +inf, as torch.topk does.
@@ -2001,6 +2263,10 @@ def test_topk_nan_ordering_matches_torch(
     logits.scatter_(1, pos[:, n_nan + n_big : n_nan + 2 * n_big], fmax)
     logits.scatter_(1, pos[:, n_nan + 2 * n_big :], 1e30)
     logits = logits.to(dtype)
+    if nan_sign < 0:
+        # The bf16 cast drops a NaN's sign: set the bits after it.
+        bits = logits.view(torch.int16 if dtype == torch.bfloat16 else torch.int32)
+        bits.scatter_(1, pos[:, :n_nan], -1)
     lengths = torch.full((num_rows,), seq_len, dtype=torch.int32, device="cuda")
     indices = torch.empty((num_rows, top_k), dtype=torch.int32, device="cuda")
 
@@ -2569,6 +2835,29 @@ def _has_flashinfer_topk() -> bool:
     return importlib.util.find_spec("flashinfer") is not None
 
 
+def _has_flashinfer_gvr2() -> bool:
+    """FlashInfer with the gvr_2 top_k_varlen backend (SM100 family only).
+    Probes the package tree so collection does not import flashinfer."""
+    if not _has_flashinfer_topk() or not current_platform.is_device_capability_family(
+        100
+    ):
+        return False
+    import importlib.util
+    import os
+
+    spec = importlib.util.find_spec("flashinfer")
+    assert spec is not None and spec.submodule_search_locations
+    return any(
+        os.path.exists(os.path.join(p, "topk_varlen", "kernels", "gvr2_topk_host.py"))
+        for p in spec.submodule_search_locations
+    )
+
+
+requires_flashinfer_gvr2 = pytest.mark.skipif(
+    not _has_flashinfer_gvr2(), reason="requires flashinfer gvr_2 top-k on SM100"
+)
+
+
 SPARSE_INDEXER_EXPLICIT_BACKENDS = [
     pytest.param(
         "per_row",
@@ -2596,6 +2885,7 @@ SPARSE_INDEXER_EXPLICIT_BACKENDS = [
             not _has_flashinfer_topk(), reason="requires flashinfer top-k"
         ),
     ),
+    pytest.param("flashinfer_gvr2", marks=requires_flashinfer_gvr2),
     pytest.param("deep_select", marks=requires_sm100),
 ]
 
@@ -2654,10 +2944,11 @@ def test_sparse_indexer_decode_topk_explicit_backends(
     ), f"{backend} results don't match torch.topk"
 
 
+@pytest.mark.parametrize("seq_lens_rank", [1, 2])
 @pytest.mark.parametrize("backend", SPARSE_INDEXER_EXPLICIT_BACKENDS)
 @torch.inference_mode()
 def test_sparse_indexer_decode_topk_short_seq_lens(
-    backend: str, workspace_init
+    backend: str, seq_lens_rank: int, workspace_init
 ) -> None:
     """seq_len < next_n: derived per-row ends must clamp at 0 (the reference
     kernels do max(0, ...)); negative ends are OOB for the ragged kernels."""
@@ -2668,9 +2959,11 @@ def test_sparse_indexer_decode_topk_short_seq_lens(
     next_n = 4
     top_k = 512
     vocab = 8192  # 1024B-aligned rows for DeepSelect
-    # 1D (B,) seq_lens: rows of a request share its len and each kernel
-    # derives per-row ends (with clamping) itself.
+    # Per-request seq_lens, in both ranks it comes in: rows of a request share
+    # its len and each kernel derives per-row ends (with clamping) itself.
     seq_lens = torch.tensor([2, 6], dtype=torch.int32, device="cuda")
+    if seq_lens_rank == 2:
+        seq_lens = seq_lens.reshape(-1, 1)
     num_rows = 2 * next_n
     logits = torch.randn(num_rows, vocab, dtype=torch.float32, device="cuda")
     indices = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
@@ -2747,21 +3040,58 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
 
     def resolve(
         backend: str,
-        t: torch.Tensor = logits,
+        t: torch.Tensor | None = None,
         k: int = 2048,
         num_rows: int = 64,
     ) -> str:
         cfg = VllmConfig(kernel_config={"sparse_indexer_topk_backend": backend})
         with set_current_vllm_config(cfg):
-            return SparseIndexerTopk().resolve_backend(t, k, num_rows)
+            return SparseIndexerTopk().resolve_backend(
+                logits if t is None else t, k, num_rows
+            )
 
     is_sm100 = current_platform.is_device_capability_family(100)
     has_coop = _has_cooperative_topk()
     has_fi = _has_flashinfer_topk()
+    has_gvr2 = _has_flashinfer_gvr2()
+
+    if has_gvr2:
+        assert resolve("flashinfer_gvr2", num_rows=1) == "flashinfer_gvr2"
+        with pytest.raises(RuntimeError, match="topk_tokens must be in"):
+            resolve("flashinfer_gvr2", k=3000)
+        with pytest.raises(RuntimeError, match="fp32"):
+            resolve("flashinfer_gvr2", logits.to(torch.bfloat16))
+        # Row pitch not a multiple of 4 (float4 loads).
+        odd_pitch = torch.randn(64, 131074, dtype=torch.float32, device="cuda")[
+            :, :131072
+        ]
+        with pytest.raises(RuntimeError, match="multiple of 4"):
+            resolve("flashinfer_gvr2", odd_pitch)
+        # A strided view whose last row ends at its width cannot be read as
+        # [rows, stride]; as_fp32_logits output always can.
+        from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
+
+        def short_tail(dtype):
+            return torch.empty_strided(
+                (64, 131072), (131328, 1), dtype=dtype, device="cuda"
+            )
+
+        with pytest.raises(RuntimeError, match="full stride"):
+            resolve("flashinfer_gvr2", short_tail(torch.float32))
+        upcast = as_fp32_logits(
+            short_tail(torch.bfloat16),
+            torch.full((64,), 131072, dtype=torch.int32, device="cuda"),
+        )
+        assert upcast.stride(0) == 131328
+        assert resolve("flashinfer_gvr2", upcast) == "flashinfer_gvr2"
+    else:
+        with pytest.raises(RuntimeError, match="gvr_2|SM100|CUDA"):
+            resolve("flashinfer_gvr2")
 
     # "auto" is the chain cooperative -> persistent -> per_row, with the
     # cooperative/persistent switch at cooperative_topk's cluster-wave row
-    # limit. It must never select the opt-in backends by itself.
+    # limit. It must never select the opt-in backends (gvr_2 included, whose
+    # latency is data-dependent) by itself, even on wide rows.
     if has_coop:
         from vllm.model_executor.layers.indexer_topk import (
             AUTO_COOPERATIVE_MAX_ROWS,
@@ -2967,6 +3297,68 @@ def test_sparse_indexer_topk_aiter_expands_mtp_row_ends(monkeypatch) -> None:
 
     assert recorded["next_n"] == 1
     assert recorded["row_ends"] == [99, 100, 199, 200]
+
+
+@requires_flashinfer_gvr2
+@pytest.mark.parametrize("top_k", [512, 2048])
+@pytest.mark.parametrize(
+    "q_lens,ctx_lens,row_relative,backend",
+    [
+        ([2048], [0], True, "flashinfer_gvr2"),
+        ([1536], [40000], True, "flashinfer_gvr2"),
+        ([1024, 700, 300], [0, 33000, 1500], True, "flashinfer_gvr2"),
+        ([96], [40000], True, "per_row"),
+        ([1024, 700, 300], [0, 33000, 1500], False, "per_row"),
+    ],
+)
+@torch.inference_mode()
+def test_sparse_indexer_prefill_topk_gvr2(
+    top_k: int,
+    q_lens: list[int],
+    ctx_lens: list[int],
+    row_relative: bool,
+    backend: str,
+) -> None:
+    """Explicit flashinfer_gvr2 runs prefill top-k on gvr_2 only for chunks
+    of >= GVR2_PREFILL_MIN_ROWS row-relative rows (row_starts None); small
+    chunks and logits with per-row starts fall back. Row r selects over
+    logits[r, ks[r]:ke[r]] (uncleaned outside) with indices relative to ks[r],
+    matching torch.topk."""
+    set_random_seed(0)
+    ks, ke, k_off = [], [], 0
+    for q, c in zip(q_lens, ctx_lens):
+        for i in range(q):
+            ks.append(k_off)
+            ke.append(k_off + c + i + 1)
+        k_off += c + q
+    row_starts = torch.tensor(ks, dtype=torch.int32, device="cuda")
+    row_ends = torch.tensor(ke, dtype=torch.int32, device="cuda")
+    if row_relative:
+        row_ends -= row_starts
+        row_starts.zero_()
+    num_rows, width = len(ks), int(row_ends.max())
+    pitch = (width + 255) // 256 * 256
+    logits = torch.randn(num_rows, pitch, device="cuda")[:, :width]
+    cols = torch.arange(width, device="cuda")
+    outside = (cols < row_starts[:, None]) | (cols >= row_ends[:, None])
+    logits[outside] = 1e30
+    reference = logits.masked_fill(outside, float("-inf"))
+
+    topk = _make_topk("flashinfer_gvr2")
+    starts = None if row_relative else row_starts
+    assert topk.resolve_prefill_backend(logits, top_k, starts) == backend
+    indices = torch.full((num_rows, top_k), 7, dtype=torch.int32, device="cuda")
+    topk.forward_prefill(logits, starts, row_ends, indices, top_k)
+
+    lens = (row_ends - row_starts)[:, None]
+    valid = torch.arange(top_k, device="cuda")[None, :] < lens
+    assert ((indices == -1) | ((indices >= 0) & (indices < lens))).all()
+    assert torch.equal((indices >= 0).sum(1), valid.sum(1))
+    picked = reference.gather(
+        1, (indices.long() + row_starts[:, None]).clamp(0, width - 1)
+    ).masked_fill(indices < 0, 0)
+    expected = reference.topk(top_k, dim=1).values.masked_fill(~valid, 0)
+    torch.testing.assert_close(picked.sort(1).values, expected.sort(1).values)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
