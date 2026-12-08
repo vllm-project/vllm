@@ -189,7 +189,7 @@ mod tests {
     use crate::config::HttpListenerMode;
     use crate::listener::{Listener, MaybeTlsListener};
     use crate::serve_connections;
-    use crate::tls::tests::{TEST_TIMEOUTS, TestCerts, connect_tls, server_tls};
+    use crate::tls::tests::{TEST_SETTINGS, TestCerts, connect_tls, server_tls};
 
     /// Poll interval for the watcher tests, so a rotation is seen quickly.
     const TEST_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -213,7 +213,7 @@ mod tests {
                 listener,
                 app,
                 server_shutdown.cancelled_owned(),
-                TEST_TIMEOUTS,
+                TEST_SETTINGS,
             )
             .await;
         });

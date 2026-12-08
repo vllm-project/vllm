@@ -559,7 +559,7 @@ async fn serve(
     // 0 disables keep-alive but still bounds the head read (default), so a
     // silent client cannot hold the connection open.
     let keep_alive_timeout = config.keep_alive_timeout;
-    let timeouts = ConnectionTimeouts {
+    let settings = ConnectionSettings {
         header_read: if keep_alive_timeout.is_zero() {
             DEFAULT_KEEP_ALIVE_TIMEOUT
         } else {
@@ -577,7 +577,7 @@ async fn serve(
                 Some(context) => MaybeTlsListener::tls(listener, context),
                 None => MaybeTlsListener::plain(listener),
             };
-            let server = serve_connections(listener, app, shutdown.cancelled_owned(), timeouts);
+            let server = serve_connections(listener, app, shutdown.cancelled_owned(), settings);
 
             info!(
                 bind_address,
@@ -645,9 +645,9 @@ async fn serve(
     shutdown_result
 }
 
-/// Per-connection timeouts applied while serving HTTP/HTTPS.
+/// Per-connection settings applied while serving HTTP/HTTPS.
 #[derive(Clone, Copy)]
-pub(crate) struct ConnectionTimeouts {
+pub(crate) struct ConnectionSettings {
     /// HTTP/1 header-read timeout (bounds idle keep-alive and the head read).
     pub(crate) header_read: Duration,
     /// Whether HTTP/1 keep-alive is enabled; `false` closes after each response.
@@ -660,7 +660,7 @@ async fn serve_connections<L>(
     mut listener: L,
     app: Router,
     shutdown: impl Future<Output = ()> + Send,
-    timeouts: ConnectionTimeouts,
+    settings: ConnectionSettings,
 ) -> Result<()>
 where
     L: axum::serve::Listener<Addr = ListenerAddr>,
@@ -687,8 +687,8 @@ where
                 req
             }));
         let mut builder = http1::Builder::new();
-        builder.timer(TokioTimer::new()).header_read_timeout(timeouts.header_read);
-        if !timeouts.keep_alive_enabled {
+        builder.timer(TokioTimer::new()).header_read_timeout(settings.header_read);
+        if !settings.keep_alive_enabled {
             builder.keep_alive(false);
         }
         let connection = builder.serve_connection(TokioIo::new(io), service);
