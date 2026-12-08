@@ -2,11 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import pytest
 
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RepetitionDetectionParams, SamplingParams
 from vllm.v1.core.sched.utils import check_sequence_repetition, check_stop
 from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_pattern_size": 2**64, "min_count": 2},
+        {"max_pattern_size": 4, "min_count": 2**64},
+        {"min_count": -(2**64)},
+    ],
+)
+def test_params_reject_ints_beyond_int64(kwargs):
+    """The engine's MessagePack transport cannot carry these values."""
+    with pytest.raises(VLLMValidationError, match="64-bit"):
+        RepetitionDetectionParams(**kwargs)
+
 
 # ============================================================================
 # UNIT TESTS - check_sequence_repetition function
