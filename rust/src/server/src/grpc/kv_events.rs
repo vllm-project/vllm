@@ -382,7 +382,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(2);
             tx.send(pb::GetKvSnapshotResponse {
                 item: Some(pb::get_kv_snapshot_response::Item::Blocks(
-                    pb::KvSnapshotBlocks { stored: Vec::new() },
+                    pb::KvSnapshotBlocks { events: Vec::new() },
                 )),
             })
             .await

@@ -49,8 +49,9 @@ service KvEvents {
   // FAILED_PRECONDITION: the engine does not publish KV cache events, or
   //   `grpc_snapshot` is false in its KV events config.
   // UNAVAILABLE: the server has not connected to the engine's publisher yet,
-  //   or is shutting down.
-  // DEADLINE_EXCEEDED: the client stopped reading responses for too long.
+  //   another snapshot for this rank held the slot past its wait timeout,
+  //   or the server is shutting down.
+  // DEADLINE_EXCEEDED: the snapshot exceeded its total 30-second deadline.
   // INTERNAL: the snapshot producer ended before sending `end`.
   rpc GetKvSnapshot (GetKvSnapshotRequest) returns (stream GetKvSnapshotResponse) {}
 }
@@ -68,17 +69,19 @@ message GetKvSnapshotResponse {
 }
 
 message KvSnapshotBlocks {
-  // `session_id` is never set: it describes a store event, not a block.
-  repeated BlockStored stored = 1;
+  // Events that recreate the cached blocks in order (`BlockStored`, without
+  // `session_id`; future offload-tier snapshots may also include
+  // `BlockRemoved` for evicted ancestors).
+  repeated KvCacheEvent events = 1;
 }
 
 message KvSnapshotEnd {
   // The first batch the snapshot does not include.
   uint64 next_sequence_number = 1;
-  // False when the server missed batches, among them any the engine published
-  // before the server connected, so the snapshot may lack blocks the cache
-  // holds or hold blocks the cache dropped. True again once the engine clears
-  // its cache.
+  // False when the server missed batches (pre-gap blocks are cleared), hit a
+  // digest suffix collision, or exceeded its ledger block cap, so the
+  // snapshot may lack blocks the cache holds. True again once the engine
+  // clears its GPU cache.
   bool complete = 2;
 }
 

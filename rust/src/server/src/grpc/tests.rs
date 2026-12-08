@@ -4702,7 +4702,14 @@ async fn kv_snapshot(service: &KvEventsServiceImpl) -> (Vec<pb::BlockStored>, pb
     let mut stores = Vec::new();
     loop {
         match responses.next().await.expect("a snapshot ends with `end`").unwrap().item {
-            Some(Item::Blocks(blocks)) => stores.extend(blocks.stored),
+            Some(Item::Blocks(blocks)) => {
+                for event in blocks.events {
+                    match event.event {
+                        Some(pb::kv_cache_event::Event::BlockStored(store)) => stores.push(store),
+                        other => panic!("expected BlockStored in GPU-only snapshot, got {other:?}"),
+                    }
+                }
+            }
             Some(Item::End(end)) => {
                 assert!(responses.next().await.is_none());
                 return (stores, end);

@@ -26,6 +26,8 @@ const RESPONSE_BYTES: usize = 1 << 20;
 /// `RESPONSE_BYTES`. Arbitrary.
 const STORE_BLOCKS: usize = 1024;
 const STORE_TOKEN_IDS: usize = 1 << 16;
+/// Default cap on tracked unique blocks per rank so frontend memory stays bounded.
+const DEFAULT_MAX_BLOCKS: usize = 1_000_000;
 
 /// Where blocks are held, as a remove names it besides its medium:
 /// `(group_idx, locality, ownership)`.
@@ -129,22 +131,42 @@ struct Held {
 }
 
 /// The blocks one rank's device cache holds, as of the batch before `next`.
-#[derive(Default)]
 pub(super) struct Blocks {
     places: BTreeMap<Place, Ledger<Held>>,
     metas: Metas,
+    held_blocks: usize,
+    max_blocks: usize,
     next: u64,
-    /// Batches were lost or a digest key collided since the cache was last cleared: the
-    /// ledger may lack blocks that the cache holds.
+    /// Batches were lost, a digest key collided, or the block cap was exceeded since the
+    /// cache was last cleared: the ledger may lack blocks that the cache holds.
     incomplete: bool,
 }
 
+impl Default for Blocks {
+    fn default() -> Self {
+        Self::with_max_blocks(DEFAULT_MAX_BLOCKS)
+    }
+}
+
 impl Blocks {
+    fn with_max_blocks(max_blocks: usize) -> Self {
+        Self {
+            places: BTreeMap::new(),
+            metas: Metas::default(),
+            held_blocks: 0,
+            max_blocks,
+            next: 0,
+            incomplete: false,
+        }
+    }
+
     /// Applies the next batch of the stream. One not numbered `next` follows lost batches;
     /// the first follows any the engine published before the server connected.
     pub fn apply(&mut self, sequenced: &SequencedKvEventBatch) {
         if sequenced.sequence_number != self.next {
             self.places.clear();
+            self.metas = Metas::default();
+            self.held_blocks = 0;
             self.incomplete = true;
         }
         for event in &sequenced.batch.events {
@@ -156,6 +178,8 @@ impl Blocks {
                         || cleared.medium.as_deref() == Some(DEVICE_MEDIUM) =>
                 {
                     self.places.clear();
+                    self.metas = Metas::default();
+                    self.held_blocks = 0;
                     self.incomplete = false;
                 }
                 KvCacheEvent::AllBlocksCleared(_) => {}
@@ -171,24 +195,26 @@ impl Blocks {
         use pb::get_kv_snapshot_response::Item;
 
         let ledgers: Vec<_> = self.places.values().cloned().collect();
-        let mut left = ledgers.into_iter().flat_map(stores);
+        let mut left = ledgers.into_iter().flat_map(stores).map(|store| pb::KvCacheEvent {
+            event: Some(pb::kv_cache_event::Event::BlockStored(store)),
+        });
         let mut end = Some(pb::KvSnapshotEnd {
             next_sequence_number: self.next,
             complete: !self.incomplete,
         });
         std::iter::from_fn(move || {
-            let mut stored = Vec::new();
+            let mut events = Vec::new();
             let mut bytes = 0;
             while bytes < RESPONSE_BYTES
-                && let Some(store) = left.next()
+                && let Some(event) = left.next()
             {
-                bytes += store.encoded_len();
-                stored.push(store);
+                bytes += event.encoded_len();
+                events.push(event);
             }
-            let item = if stored.is_empty() {
+            let item = if events.is_empty() {
                 Item::End(end.take()?)
             } else {
-                Item::Blocks(pb::KvSnapshotBlocks { stored })
+                Item::Blocks(pb::KvSnapshotBlocks { events })
             };
             Some(pb::GetKvSnapshotResponse { item: Some(item) })
         })
@@ -210,28 +236,37 @@ impl Blocks {
 
         let place = place(stored.group_idx, &stored.locality, &stored.ownership);
         let ledger = self.places.entry(place).or_default();
-        // The same for every block of the store, unless any block has keys of its own.
-        let per_block = stored.extra_keys.as_deref().is_some_and(|entries| {
-            entries.len() != stored.block_hashes.len()
-                || entries.iter().any(|entry| entry.as_ref().is_some_and(|keys| !keys.is_empty()))
-        });
+        if let Some(parent_hash) = &stored.parent_block_hash {
+            let parent_key = hash_key(parent_hash);
+            if ledger.get(parent_key).is_some_and(|held| held.block.hash != *parent_hash) {
+                self.incomplete = true;
+                return;
+            }
+        }
         let mut of_store: Option<Arc<BlockMeta>> = None;
+        let mut prev_extra: Option<&Option<Vec<ExtraKeyValue>>> = None;
         let mut parent = stored.parent_block_hash.as_ref().map(hash_key);
-        let mut collision = false;
+        let mut incomplete = false;
         for (at, hash) in stored.block_hashes.iter().enumerate() {
             let key = hash_key(hash);
             match ledger.get_mut(key) {
                 Some(held) if held.block.hash == *hash => held.copies += 1,
                 Some(_) => {
-                    collision = true;
+                    incomplete = true;
                     break;
                 }
                 None => {
-                    let meta = match &of_store {
-                        Some(meta) if !per_block => meta.clone(),
+                    if self.held_blocks >= self.max_blocks {
+                        incomplete = true;
+                        break;
+                    }
+                    let cur_extra = stored.extra_keys.as_deref().and_then(|e| e.get(at));
+                    let meta = match (&of_store, prev_extra) {
+                        (Some(meta), prev) if prev == cur_extra => meta.clone(),
                         _ => self.metas.shared(BlockMeta::from_store(stored, at)),
                     };
                     of_store = Some(meta.clone());
+                    prev_extra = cur_extra;
                     let lookahead =
                         stored.lookahead_token_ids.as_deref().and_then(|ids| ids.get(at));
                     let block = StoredBlock {
@@ -245,11 +280,12 @@ impl Blocks {
                         copies: 1,
                     };
                     ledger.store(key, held, parent);
+                    self.held_blocks += 1;
                 }
             }
             parent = Some(key);
         }
-        self.incomplete |= collision;
+        self.incomplete |= incomplete;
     }
 
     fn remove(&mut self, removed: &BlockRemoved) {
@@ -267,7 +303,9 @@ impl Blocks {
                 Some(held) if held.block.hash != *hash => collision = true,
                 Some(held) if held.copies > 1 => held.copies -= 1,
                 _ => {
-                    ledger.remove(key);
+                    if ledger.remove(key) {
+                        self.held_blocks -= 1;
+                    }
                 }
             }
         }
@@ -545,7 +583,12 @@ mod tests {
         let stores = blocks.snapshot().filter_map(|response| {
             assert!(response.encoded_len() < 2 * RESPONSE_BYTES);
             match response.item {
-                Some(Item::Blocks(blocks)) => Some(blocks.stored),
+                Some(Item::Blocks(blocks)) => {
+                    Some(blocks.events.into_iter().map(|e| match e.event {
+                        Some(pb::kv_cache_event::Event::BlockStored(store)) => store,
+                        other => panic!("expected BlockStored in GPU-only snapshot, got {other:?}"),
+                    }))
+                }
                 _ => None,
             }
         });
@@ -730,6 +773,17 @@ mod tests {
         let mut blocks = Blocks::default();
         blocks.apply(&batch(0, [store(1, 100)]));
         blocks.apply(&batch(1, [store(2, 200)]));
+        blocks.apply(&batch(
+            2,
+            [KvCacheEvent::BlockStored(BlockStored {
+                block_hashes: vec![hash(99)],
+                parent_block_hash: Some(digest(2)),
+                token_ids: vec![300],
+                block_size: 1,
+                medium: Some(DEVICE_MEDIUM.to_string()),
+                ..Default::default()
+            })],
+        ));
         let stored = snapshot(&blocks);
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].token_ids, vec![100]);
@@ -738,5 +792,38 @@ mod tests {
             other => panic!("expected snapshot end, got {other:?}"),
         };
         assert!(!end.complete);
+    }
+
+    #[test]
+    fn ledger_cap_bounds_blocks_and_marks_incomplete_until_clear() {
+        let mut blocks = Blocks::with_max_blocks(2);
+        blocks.apply(&batch(
+            0,
+            [KvCacheEvent::BlockStored(BlockStored {
+                block_hashes: vec![hash(1), hash(2), hash(3)],
+                token_ids: vec![10, 20, 30],
+                block_size: 1,
+                medium: Some(DEVICE_MEDIUM.to_string()),
+                ..Default::default()
+            })],
+        ));
+        assert_eq!(snapshot(&blocks).len(), 2);
+        let end = match blocks.snapshot().last().and_then(|r| r.item) {
+            Some(pb::get_kv_snapshot_response::Item::End(end)) => end,
+            other => panic!("expected snapshot end, got {other:?}"),
+        };
+        assert!(!end.complete);
+
+        blocks.apply(&batch(
+            1,
+            [KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
+                medium: Some(DEVICE_MEDIUM.to_string()),
+            })],
+        ));
+        let end = match blocks.snapshot().last().and_then(|r| r.item) {
+            Some(pb::get_kv_snapshot_response::Item::End(end)) => end,
+            other => panic!("expected snapshot end, got {other:?}"),
+        };
+        assert!(end.complete);
     }
 }
