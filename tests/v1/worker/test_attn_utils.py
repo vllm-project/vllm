@@ -1140,24 +1140,18 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 
 
-def _attention_group(supported_sizes, block_size=1024, split=False):
+def _attention_group(supported_sizes, block_size=1024, strided=False):
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.bfloat16
     )
     backend = SimpleNamespace(
         get_supported_kernel_block_sizes=lambda *_: supported_sizes,
         get_supported_kernel_block_sizes_for_layers=lambda *_: supported_sizes,
-        supports_kernel_block_split=lambda: split,
+        supports_strided_kernel_blocks=lambda: strided,
         get_name=lambda: "FAKE",
         customize_spec=lambda spec: spec,
     )
     return AttentionGroup(backend, ["layer.0"], spec, 0)
-
-
-def test_metadata_builders_reject_unsupported_block_size():
-    group = _attention_group([128, 256])
-    with pytest.raises(ValueError, match="does not support KV cache blocks"):
-        group.create_metadata_builders(None, "cpu")
 
 
 @pytest.mark.parametrize(
@@ -1172,8 +1166,9 @@ def test_metadata_builders_reject_unsupported_block_size():
     ],
     ids=["one_head", "head_major", "two_layers"],
 )
-def test_kernel_blocks_keep_block_bytes_and_slots(cache):
-    group = _attention_group([2, 4], block_size=8, split=True)
+@pytest.mark.parametrize("strided", [True, False], ids=["strided", "pages"])
+def test_kernel_blocks_address_blocks_by_table_and_slot(cache, strided):
+    group = _attention_group([2, 4], block_size=8, strided=strided)
     specs = []
 
     class Builder:
@@ -1204,43 +1199,52 @@ def test_kernel_blocks_keep_block_bytes_and_slots(cache):
 
     block_table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32)
     kernel_table = group.build_metadata(Metadata(block_table)).block_table_tensor
-    # Each block reads as its two kernel blocks, and slot
-    # `block * rows_per_block + i` is its token i in the kernel view.
+    # The cache holds its offsets. Strided kernel blocks read a block's bytes in
+    # place; dense pages tile them. Slot `block * rows_per_block + i` is token i
+    # of the block's kernel blocks.
     for block, kernel_blocks in zip(block_table.flatten(), kernel_table.reshape(-1, 2)):
-        torch.testing.assert_close(
-            kernel_view[kernel_blocks].transpose(0, 1).flatten(1, 2), cache[block]
-        )
+        pages = kernel_view[kernel_blocks]
+        if strided:
+            torch.testing.assert_close(
+                pages.transpose(0, 1).flatten(1, 2), cache[block]
+            )
+        else:
+            start = cache[block].min()
+            torch.testing.assert_close(
+                pages.flatten(), torch.arange(start, start + cache[block].numel())
+            )
         for i in range(8):
             slot = block * group.rows_per_block + i
             torch.testing.assert_close(
-                kernel_view[slot // 4, :, slot % 4], cache[block, :, i]
+                kernel_view[slot // 4, :, slot % 4], pages[i // 4, :, i % 4]
             )
 
 
-def test_kernel_blocks_need_whole_token_rows():
-    # Two layers with 2- and 3-element rows packed per block: a block of the
-    # second spans no whole number of its rows.
-    cache = torch.zeros(4 * 40).as_strided((4, 1, 8, 3), (40, 40, 3, 1), 16)
-    group = _attention_group([4], block_size=8, split=True)
+@pytest.mark.parametrize(
+    "cache, strided",
+    [
+        # Two layers with 2- and 3-element rows packed per block: a block of
+        # the second spans no whole number of its rows.
+        (torch.zeros(4 * 40).as_strided((4, 1, 8, 3), (40, 40, 3, 1), 16), True),
+        # Heads outside the blocks leave no room for dense pages.
+        (torch.zeros(2, 4, 8, 2).transpose(0, 1), False),
+    ],
+    ids=["mixed_rows", "heads_outside_blocks"],
+)
+def test_kernel_blocks_need_addressable_blocks(cache, strided):
+    group = _attention_group([4], block_size=8, strided=strided)
     group.kernel_block_size = 4
     with pytest.raises(ValueError, match="cannot address"):
         group.map_kv_cache_to_kernel_blocks(cache)
 
 
-@pytest.mark.parametrize("split", [False, True])
-def test_supports_block_size_splits_only_when_declared(split):
-    class Backend(AttentionBackend):
-        @staticmethod
-        def get_supported_kernel_block_sizes(kv_cache_spec=None):
-            return [64]
-
-        @classmethod
-        def supports_kernel_block_split(cls) -> bool:
-            return split
-
-    assert Backend.supports_block_size(64)
-    assert Backend.supports_block_size(128) == split
-    assert not Backend.supports_block_size(96)
+def test_kernel_pages_that_move_heads_refuse_kv_transfer():
+    group = _attention_group([4], block_size=8)
+    group.kernel_block_size = 4
+    cache = torch.zeros(4, 2, 8, 2)
+    group.map_kv_cache_to_kernel_blocks(cache)
+    with pytest.raises(ValueError, match="KV connectors"):
+        group.map_kv_cache_to_kernel_blocks(cache, kv_transfer=True)
 
 
 @pytest.mark.parametrize("device", _DEVICES)

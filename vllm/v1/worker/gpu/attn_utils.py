@@ -454,7 +454,9 @@ def bind_kv_caches(
     for group in itertools.chain.from_iterable(attn_groups):
         if group.kernel_block_size is not None:
             for name in bindable.keys() & group.layer_names:
-                bindable[name] = group.map_kv_cache_to_kernel_blocks(kv_caches[name])
+                bindable[name] = group.map_kv_cache_to_kernel_blocks(
+                    kv_caches[name], vllm_config.kv_transfer_config is not None
+                )
     bind_kv_cache_to_layers(bindable, forward_context)
     return kv_caches
 

@@ -140,20 +140,22 @@ class AttentionBackend(ABC):
         if not supported_kernel_block_sizes:
             return True
 
-        split = cls.supports_kernel_block_split()
-        return any(
-            block_size % size.base == 0
-            if isinstance(size, MultipleOf)
-            else block_size == size or (split and block_size % size == 0)
-            for size in supported_kernel_block_sizes
-        )
+        for supported_size in supported_kernel_block_sizes:
+            if isinstance(supported_size, MultipleOf):
+                supported_size = supported_size.base
+            # With hybrid_blocks feature, the framework-level block size
+            # only needs to be a multiple of the kernel's requirement,
+            # even if the kernel requires a fixed block_size.
+            if block_size % supported_size == 0:
+                return True
+        return False
 
     @classmethod
-    def supports_kernel_block_split(cls) -> bool:
-        """Whether the kernels may read a block as several kernel blocks of a
-        supported size, through a strided view of its token rows. Only for caches
-        of self-contained token rows, so that a block's bytes do not depend on the
-        kernel block size."""
+    def supports_strided_kernel_blocks(cls) -> bool:
+        """Whether the kernels may read a block's kernel blocks in place, through
+        a strided view of its token rows, so that a block's bytes do not depend
+        on the kernel block size. Only for caches of self-contained token rows;
+        otherwise a block holds its kernel blocks as dense pages."""
         return False
 
     @classmethod

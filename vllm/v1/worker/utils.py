@@ -37,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     KVCacheSpec,
     KVCacheTensor,
+    MultiComponentSpec,
     create_kv_cache_views,
     get_block_table_width,
 )
@@ -166,12 +167,13 @@ class KVBlockZeroer:
                     continue
                 if kv.device.type != self.device.type:
                     continue
-                if group.rows_per_block is not None:
-                    # Back from kernel blocks to blocks.
+                if (size := group.kernel_block_size) is not None:
+                    # Back from kernel blocks to blocks of them.
+                    assert group.rows_per_block is not None
                     kv = kv.as_strided(
-                        (num_blocks[group.kv_cache_group_id], kv.shape[1])
-                        + (spec.block_size, kv.shape[3]),
-                        (group.rows_per_block * kv.stride(2), *kv.stride()[1:]),
+                        (num_blocks[group.kv_cache_group_id], spec.block_size // size)
+                        + kv.shape[1:],
+                        (group.rows_per_block // size * kv.stride(0), *kv.stride()),
                     )
                 dp = kv.data_ptr()
                 assert kv.shape[0] == num_blocks[group.kv_cache_group_id], layer_name
@@ -285,11 +287,6 @@ class AttentionGroup:
                 spec, self.layer_names
             )
             if not _block_size_is_supported([sizes], spec.block_size):
-                if not self.backend.supports_kernel_block_split():
-                    raise ValueError(
-                        f"{self.backend.get_name()} does not support KV cache "
-                        f"blocks of {spec.block_size} tokens (supported: {sizes})."
-                    )
                 self.kernel_block_size = select_common_block_size(
                     spec.block_size, [self.backend], [spec], [self.layer_names]
                 )
@@ -374,29 +371,48 @@ class AttentionGroup:
         )
         return replace(common_attn_metadata, block_table_tensor=out)
 
-    def map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
+    def map_kv_cache_to_kernel_blocks(
+        self, kv_cache: torch.Tensor, kv_transfer: bool = False
+    ) -> torch.Tensor:
         """View a layer's `[blocks, H, block_size, C]` KV cache as kernel blocks of
-        `size` token rows, so that a block's bytes do not depend on the kernel block
-        size. A block spans `rows_per_block` rows of the view, more than its tokens
-        when they run per head or per layer: its kernel blocks are
+        `size` tokens. With strided kernel blocks, kernels read a block's token
+        rows in place, so its bytes do not depend on the kernel block size;
+        otherwise a block holds its kernel blocks as dense pages. A block spans
+        `rows_per_block` rows of the view: its kernel blocks are
         `b * rows_per_block // size + j`, and slot `b * rows_per_block + i` is its
         token `i`."""
         size = self.kernel_block_size
         assert size is not None
+        spec = self.kv_cache_spec
+        name = self.backend.get_name()
         num_blocks, num_heads, block_size, content = kv_cache.shape
         block_stride, head_stride, token_stride, content_stride = kv_cache.stride()
-        rows, rem = divmod(block_stride, token_stride)
-        if rem or rows % size or self.rows_per_block not in (None, rows):
+        pages = not self.backend.supports_strided_kernel_blocks()
+        head_major = num_heads > 1 and head_stride > token_stride
+        row, fits = token_stride, block_size == spec.block_size
+        if pages and head_major:
+            # A dense page holds each head as a run of its tokens.
+            fits &= head_stride == block_size * token_stride
+            head_stride, row = size * token_stride, num_heads * token_stride
+        rows, rem = divmod(block_stride, row)
+        if not fits or rem or rows % size or self.rows_per_block not in (None, rows):
             raise ValueError(
-                f"{self.backend.get_name()} reads {size}-token kernel blocks, which "
-                f"the KV cache layout cannot address in {block_size}-token blocks. "
+                f"{name} reads {size}-token kernel blocks, which the KV cache "
+                f"layout cannot address in {block_size}-token blocks. "
+                f"Set --block-size {size}."
+            )
+        moves_heads = pages and (head_major or isinstance(spec, MultiComponentSpec))
+        if kv_transfer and moves_heads:
+            raise ValueError(
+                f"{name}'s {size}-token kernel pages lay out a block's heads unlike "
+                f"its KV cache spec, by which KV connectors shard it. "
                 f"Set --block-size {size}."
             )
         self.rows_per_block = rows
         return kv_cache.as_strided(
             ((num_blocks - 1) * rows // size + block_size // size, num_heads)
             + (size, content),
-            (size * token_stride, head_stride, token_stride, content_stride),
+            (size * row, head_stride, token_stride, content_stride),
         )
 
     def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:
@@ -427,7 +443,8 @@ def customize_attention_spec(
     backend: type[AttentionBackend], spec: AttentionSpec, layer_name: str
 ) -> AttentionSpec:
     """The backend's spec. Every layer keeps the global block size, which
-    `AttentionGroup.create_metadata_builders` checks the backend supports."""
+    `AttentionGroup.create_metadata_builders` splits into kernel blocks the
+    backend supports."""
     return backend.customize_spec(spec)
 
 

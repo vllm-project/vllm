@@ -50,7 +50,7 @@ class CutlassMLABackend(MLACommonBackend):
         return [128]
 
     @classmethod
-    def supports_kernel_block_split(cls) -> bool:
+    def supports_strided_kernel_blocks(cls) -> bool:
         return True
 
     @staticmethod

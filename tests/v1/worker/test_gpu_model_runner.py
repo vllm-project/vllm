@@ -108,21 +108,30 @@ def test_select_common_block_size_no_valid_option():
         select_common_block_size(48, [backend_a, backend_b])
 
 
-def _mock_backend(supported: list, *, preferred: int | None = None):
-    """Backend accepting `supported` kernel block sizes. `preferred` overrides
-    the size the backend asks for."""
+def _mock_backend(
+    supported: list, *, exact: bool = False, preferred: int | None = None
+):
+    """Backend accepting multiples of `supported`, or only those exact sizes
+    when `exact` (as CPU_MLA does). `preferred` overrides the size the
+    backend asks for."""
     from vllm.v1.attention.backend import AttentionBackend
 
     class _MockBackendCls(AttentionBackend):
         @staticmethod
         def get_name() -> str:
-            return "MOCK"
+            return "MOCK_EXACT" if exact else "MOCK"
 
         @staticmethod
         def get_supported_kernel_block_sizes(
             kv_cache_spec: KVCacheSpec | None = None,
         ) -> list[int | MultipleOf]:
             return list(supported)
+
+        if exact:
+
+            @classmethod
+            def supports_block_size(cls, block_size: int | None) -> bool:
+                return block_size is None or block_size in supported
 
         if preferred is not None:
 
@@ -145,7 +154,7 @@ def _mock_backend(supported: list, *, preferred: int | None = None):
         ([[32, 64], [64]], 64),
         ([[32, 64]], 32),
         # Neither divides the other, so only the LCM satisfies both.
-        ([[MultipleOf(32)], [MultipleOf(48)]], 96),
+        ([[32], [48]], 96),
         # Both accept the default 16 and prefer 64, so the shared preference
         # wins over 16.
         ([([MultipleOf(16)], 64), ([MultipleOf(16)], 64)], 64),
@@ -188,12 +197,12 @@ def test_preferred_block_size_requires_a_unanimous_preference(backends, expected
 def test_preferred_block_size_searches_past_an_exact_size_backend():
     # Extending greedily picks lcm(16, 32) = 32, which the exact backend
     # rejects; 96 is accepted by both.
-    classes = [_mock_backend([16, 96]), _mock_backend([MultipleOf(32)])]
+    classes = [_mock_backend([16, 96], exact=True), _mock_backend([MultipleOf(32)])]
     assert Platform._preferred_block_size_for_backends(classes, 16, None) == 96
 
 
 def test_preferred_block_size_rejects_backends_with_no_common_size():
-    classes = [_mock_backend([16]), _mock_backend([MultipleOf(64)])]
+    classes = [_mock_backend([16], exact=True), _mock_backend([MultipleOf(64)])]
     with pytest.raises(ValueError, match="share no supported KV cache block size"):
         Platform._preferred_block_size_for_backends(classes, 16, None)
 

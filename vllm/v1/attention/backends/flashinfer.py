@@ -749,7 +749,7 @@ class FlashInferBackend(AttentionBackend):
         )
 
     @classmethod
-    def supports_kernel_block_split(cls) -> bool:
+    def supports_strided_kernel_blocks(cls) -> bool:
         # NVFP4 data and block scales would need one kernel block id per page
         # at different strides.
         vllm_config = get_current_vllm_config_or_none()

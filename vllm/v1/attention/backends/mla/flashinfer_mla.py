@@ -205,7 +205,7 @@ class FlashInferMLABackend(MLACommonBackend):
         return [32, 64]
 
     @classmethod
-    def supports_kernel_block_split(cls) -> bool:
+    def supports_strided_kernel_blocks(cls) -> bool:
         return True
 
     @staticmethod

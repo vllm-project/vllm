@@ -737,14 +737,15 @@ class Platform:
     ) -> int:
         """Block size every backend accepts.
 
-        One backend keeps its preferred size. Several backends keep a
-        preference only when they all ask for the same size and all accept it.
-        Differing preferences keep the default if every backend accepts it, and
-        otherwise take the LCM search.
+        One backend keeps its preferred size. When every backend accepts the
+        default, several backends keep that preference only when they all ask
+        for the same size and all accept it. Differing preferences keep the
+        default. If any backend rejects the default, the LCM search is
+        unchanged.
 
-        A fixed kernel block size accepts only that exact size, so candidates
-        are the LCMs of one supported size per backend, each checked against
-        every backend.
+        `supports_block_size` may be overridden to accept exact sizes only
+        (CPU_MLA takes 16 and no multiple of it), so candidates are the LCMs of
+        one supported size per backend, each checked against every backend.
 
         Raises:
             ValueError: If the backends share no supported block size.
@@ -757,18 +758,19 @@ class Platform:
         with set_current_vllm_config(vllm_config):
             if len(backend_classes) == 1:
                 return backend_classes[0].get_preferred_block_size(default_block_size)
-            # Take a preference only when every backend asks for that same
-            # size. The max of disagreeing preferences would move
-            # DeepSeek-V4.1 from 64 to the SWA preference of 256.
-            preferences = [
-                b.get_preferred_block_size(default_block_size) for b in backend_classes
-            ]
-            chosen = preferences[0]
-            if all(p == chosen for p in preferences) and all(
-                b.supports_block_size(chosen) for b in backend_classes
-            ):
-                return chosen
             if all(b.supports_block_size(default_block_size) for b in backend_classes):
+                # Take a preference only when every backend asks for that same
+                # size. The max of disagreeing preferences would move
+                # DeepSeek-V4.1 from 64 to the SWA preference of 256.
+                preferences = [
+                    b.get_preferred_block_size(default_block_size)
+                    for b in backend_classes
+                ]
+                chosen = preferences[0]
+                if all(p == chosen for p in preferences) and all(
+                    b.supports_block_size(chosen) for b in backend_classes
+                ):
+                    return chosen
                 return default_block_size
             # A backend declaring no sizes accepts any, so it contributes 1.
             per_backend_sizes = [
