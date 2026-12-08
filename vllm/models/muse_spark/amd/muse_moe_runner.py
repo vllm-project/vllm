@@ -682,6 +682,33 @@ class MuseSparkAiterRouteExperts(_MuseSparkRouteExpertsMixin, AiterExperts):
         self._park_route_output(route_output.view_as(output))
 
 
+def _one_hot_routes(
+    hidden_states: torch.Tensor, topk_ids: torch.Tensor, num_experts: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand tokens to one row per route, with top-1 one-hot router logits.
+
+    The kernel's softmax gate is then 1.0 and its scatter is a permutation, so
+    GEMM2 returns one unweighted output per route.
+    """
+    num_tokens, top_k = topk_ids.shape
+    hidden_dim = hidden_states.shape[-1]
+    expanded = take_expanded(hidden_states, top_k)
+    if expanded is None:
+        expanded = (
+            hidden_states[:, None, :]
+            .expand(num_tokens, top_k, hidden_dim)
+            .reshape(num_tokens * top_k, hidden_dim)
+            .contiguous()
+        )
+    logits = torch.zeros(
+        (num_tokens * top_k, num_experts),
+        dtype=torch.bfloat16,
+        device=topk_ids.device,
+    )
+    logits.scatter_(1, topk_ids.reshape(-1, 1).long(), 1.0)
+    return expanded, logits
+
+
 def _use_w4a16_mxfp4_experts() -> bool:
     from vllm.platforms.rocm import get_cdna_version
 
@@ -791,19 +818,9 @@ class MuseSparkAiterW4A16Experts(_MuseSparkRouteExpertsMixin):
 
         num_tokens, top_k = topk_ids.shape
         hidden_dim = hidden_states.shape[-1]
-        num_routes = num_tokens * top_k
-        expanded_hidden_states = take_expanded(hidden_states, top_k)
-        if expanded_hidden_states is None:
-            expanded_hidden_states = hidden_states.repeat_interleave(top_k, dim=0)
-
-        # One-hot top-1 logits give a unit softmax gate, keeping GEMM2 unweighted.
-        route_logits = torch.zeros(
-            (num_routes, global_num_experts),
-            dtype=expanded_hidden_states.dtype,
-            device=expanded_hidden_states.device,
+        expanded_hidden_states, route_logits = _one_hot_routes(
+            hidden_states, topk_ids, global_num_experts
         )
-        route_logits.scatter_(1, topk_ids.reshape(num_routes, 1).long(), 1.0)
-
         route_output = aiter_triton_kernel_w4a16_moe_forward(
             hidden_states=expanded_hidden_states,
             w1=w1,
@@ -908,22 +925,9 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
                 f"{tuple(output.shape)}, expected {expected_output_shape}."
             )
 
-        expanded_hidden_states = take_expanded(hidden_states, top_k)
-        if expanded_hidden_states is None:
-            expanded_hidden_states = (
-                hidden_states[:, None, :]
-                .expand(num_tokens, top_k, hidden_dim)
-                .reshape(num_tokens * top_k, hidden_dim)
-                .contiguous()
-            )
-        num_routes = num_tokens * top_k
-        one_hot_logits = torch.zeros(
-            (num_routes, global_num_experts),
-            dtype=torch.bfloat16,
-            device=topk_ids.device,
+        expanded_hidden_states, one_hot_logits = _one_hot_routes(
+            hidden_states, topk_ids, global_num_experts
         )
-        one_hot_logits.scatter_(1, topk_ids.reshape(num_routes, 1).long(), 1.0)
-
         moe_config = self.moe_config
         assert moe_config.intermediate_size_per_partition_unpadded is not None
         assert moe_config.hidden_dim_unpadded is not None

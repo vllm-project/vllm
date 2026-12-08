@@ -322,14 +322,10 @@ def test_muse_mxfp4_method_requires_w4a4_aiter(monkeypatch) -> None:
         self.weight_quant_key = weight_quant_key
         self.activation_quant_key = activation_quant_key
         self.ocp_mx_scheme = state["scheme"]
-        self.mxfp4_backend, self.experts_cls = self._select_mxfp4_backend()
+        self.mxfp4_backend = state["backend"]
+        self.experts_cls = None
 
     monkeypatch.setattr(QuarkOCP_MX_MoEMethod, "__init__", _fake_quark_init)
-    monkeypatch.setattr(
-        QuarkOCP_MX_MoEMethod,
-        "_select_mxfp4_backend",
-        lambda self: (state["backend"], None),
-    )
     config = _moe_config(parallel_config=_parallel_config(tp_size=8))
     method = MuseSparkQuarkOCPMXFusedMoE(config, kMxfp4Static, kMxfp4Dynamic)
     assert method.experts_cls is MuseSparkAiterMxfp4Experts
@@ -340,49 +336,6 @@ def test_muse_mxfp4_method_requires_w4a4_aiter(monkeypatch) -> None:
 
     state["scheme"] = "w_mxfp4_a_mxfp4"
     state["backend"] = Mxfp4MoeBackend.EMULATION
-    auto_config = _moe_config(
-        parallel_config=_parallel_config(tp_size=8), moe_backend="auto"
-    )
-    monkeypatch.setattr(amd_muse_moe_runner, "_use_w4a16_mxfp4_experts", lambda: False)
-    with pytest.raises(NotImplementedError, match="AITER_MXFP4_MXFP4"):
-        MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
-
-    monkeypatch.setattr(amd_muse_moe_runner, "_use_w4a16_mxfp4_experts", lambda: True)
-    with pytest.raises(NotImplementedError, match="moe.activation null"):
-        MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
-
-    bf16_backend_config = _moe_config(
-        parallel_config=_parallel_config(tp_size=8),
-        moe_backend="aiter_triton_mxfp4_bf16",
-    )
-    method = MuseSparkQuarkOCPMXFusedMoE(
-        bf16_backend_config, kMxfp4Static, kMxfp4Dynamic
-    )
-    assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
-    assert method.experts_cls is MuseSparkAiterW4A16Experts
-
-    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
-    with pytest.raises(NotImplementedError, match="VLLM_STRICT_QUANT_SCHEME=1"):
-        MuseSparkQuarkOCPMXFusedMoE(bf16_backend_config, kMxfp4Static, kMxfp4Dynamic)
-
-    null_act_vllm_config = VllmConfig(
-        model_config=ModelConfig(
-            quantization_config=QuantizationConfigArgs(moe={"activation": None})
-        )
-    )
-    with set_current_vllm_config(null_act_vllm_config):
-        method = MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
-        assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
-        assert method.experts_cls is MuseSparkAiterW4A16Experts
-    monkeypatch.delenv("VLLM_STRICT_QUANT_SCHEME")
-
-    ep_config = _moe_config(
-        parallel_config=_parallel_config(tp_size=8, ep_size=8),
-        moe_backend="aiter_triton_mxfp4_bf16",
-    )
-    with pytest.raises(NotImplementedError, match="parallel config"):
-        MuseSparkQuarkOCPMXFusedMoE(ep_config, kMxfp4Static, kMxfp4Dynamic)
-
     with pytest.raises(NotImplementedError, match="AITER_MXFP4_MXFP4"):
         MuseSparkQuarkOCPMXFusedMoE(config, kMxfp4Static, kMxfp4Dynamic)
 
@@ -793,23 +746,85 @@ def test_rocm_aiter_w4a16_mxfp4_moe_matches_dequantized_reference(
     torch.testing.assert_close(captured, expected_replay)
 
 
-@pytest.mark.skipif(not ROCM_GFX942, reason="requires a GFX942 GPU")
-@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="requires supported AITER")
-@pytest.mark.parametrize("moe_backend", ["auto", "aiter", "aiter_triton_mxfp4_bf16"])
-def test_rocm_aiter_w4a16_mxfp4_accepts_minimax2_routing(
-    enable_rocm_aiter, default_vllm_config, moe_backend: MoEBackend
-) -> None:
-    default_vllm_config.model_config = ModelConfig(
-        quantization_config=QuantizationConfigArgs(moe={"activation": None})
+def _gfx942_mxfp4_method(
+    vllm_config: VllmConfig,
+    moe_backend: MoEBackend,
+    null_activation: bool,
+    ep_size: int = 1,
+) -> MuseSparkQuarkOCPMXFusedMoE:
+    """Build the Quark W4A4 method for a MiniMax2-routed Muse Spark layer."""
+    vllm_config.model_config = ModelConfig(
+        quantization_config=(
+            QuantizationConfigArgs(moe={"activation": None})
+            if null_activation
+            else None
+        )
     )
     config = _moe_config(
+        parallel_config=_parallel_config(tp_size=ep_size, ep_size=ep_size),
         moe_backend=moe_backend,
         device="cuda",
         routing_method=RoutingMethodType.MiniMax2,
     )
-    method = MuseSparkQuarkOCPMXFusedMoE(config, kMxfp4Static, kMxfp4Dynamic)
+    return MuseSparkQuarkOCPMXFusedMoE(config, kMxfp4Static, kMxfp4Dynamic)
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="requires a GFX942 GPU")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="requires supported AITER")
+@pytest.mark.parametrize(
+    "moe_backend,null_activation,strict",
+    [
+        ("auto", True, False),
+        ("aiter", True, False),
+        ("aiter_triton_mxfp4_bf16", False, False),
+        # An explicit BF16 request is not a fallback, so strict mode allows it.
+        ("auto", True, True),
+    ],
+)
+def test_rocm_aiter_w4a16_mxfp4_selected_on_opt_in(
+    enable_rocm_aiter,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+    moe_backend: MoEBackend,
+    null_activation: bool,
+    strict: bool,
+) -> None:
+    """gfx942 runs the W4A4 checkpoint as W4A16 once BF16 activations are
+    requested, despite the generic oracle rejecting MiniMax2 routing."""
+    if strict:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    method = _gfx942_mxfp4_method(default_vllm_config, moe_backend, null_activation)
     assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
     assert method.experts_cls is MuseSparkAiterW4A16Experts
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="requires a GFX942 GPU")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="requires supported AITER")
+@pytest.mark.parametrize(
+    "moe_backend,null_activation,strict,ep_size,match",
+    [
+        ("auto", False, False, 1, "moe.activation null"),
+        ("aiter", False, False, 1, "moe.activation null"),
+        ("aiter_triton_mxfp4_bf16", False, True, 1, "VLLM_STRICT_QUANT_SCHEME=1"),
+        ("auto", True, False, 2, "parallel config"),
+    ],
+)
+def test_rocm_aiter_w4a16_mxfp4_rejected_without_opt_in_or_with_ep(
+    enable_rocm_aiter,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+    moe_backend: MoEBackend,
+    null_activation: bool,
+    strict: bool,
+    ep_size: int,
+    match: str,
+) -> None:
+    """The checkpoint's MXFP4 activations are never dropped implicitly, and
+    the W4A16 experts reject expert parallelism."""
+    if strict:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    with pytest.raises(NotImplementedError, match=match):
+        _gfx942_mxfp4_method(default_vllm_config, moe_backend, null_activation, ep_size)
 
 
 def _fp8_weights(
