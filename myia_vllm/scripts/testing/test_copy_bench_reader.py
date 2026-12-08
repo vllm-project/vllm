@@ -71,6 +71,15 @@ def test_reverse_lists_the_window_newest_first():
     assert reader.build_prompt(ROW) == reader.build_prompt(ROW, reverse=False)
 
 
+def test_the_request_carries_the_thinking_switch_and_the_budget():
+    off = json.loads(reader.build_body("m", "p", 0.0, False, 600))
+    assert off["chat_template_kwargs"] == {"enable_thinking": False}
+    assert off["max_tokens"] == 600 and off["temperature"] == 0.0
+    on = json.loads(reader.build_body("m", "p", 0.0, True, 4096))
+    assert on["chat_template_kwargs"] == {"enable_thinking": True}
+    assert on["max_tokens"] == 4096
+
+
 def test_a_first_broken_object_does_not_hide_the_answer():
     content = '{"broken": \n{"passage_id": "C2"}'
     assert reader.parse_answer(content, "u#1")["passage_id"] == "C2"
