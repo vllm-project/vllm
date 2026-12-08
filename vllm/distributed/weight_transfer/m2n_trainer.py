@@ -17,7 +17,7 @@ import socket
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import torch
 
@@ -93,7 +93,7 @@ class M2NTrainerInitInfo(TrainerInitInfo):
     def destination_mesh_dims(self) -> tuple[int, int]:
         """`dst_mesh_dims`, or a flat mesh over every inference worker."""
         if self.dst_mesh_dims is not None:
-            return cast(tuple[int, int], tuple(self.dst_mesh_dims))
+            return tuple(self.dst_mesh_dims)
         return (self.world_size - self.num_trainer_ranks, 1)
 
     def __post_init__(self) -> None:
@@ -115,7 +115,7 @@ class M2NTrainerInitInfo(TrainerInitInfo):
         if self.dst_mesh_dims is not None:
             dims = tuple(self.dst_mesh_dims)
             try:
-                mesh = M2NMesh(cast(tuple[int, int], dims), self.num_trainer_ranks)
+                mesh = M2NMesh(dims, self.num_trainer_ranks)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"invalid `dst_mesh_dims` {dims}: {exc}") from exc
             if mesh.size != num_workers:
