@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
-from vllm.parser.engine.adapters import make_adapters
+from vllm.parser.engine.adapters import (
+    ParserEngineReasoningAdapter,
+    ParserEngineToolAdapter,
+)
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.glm47_moe import (
     THINK_END,
@@ -74,7 +77,13 @@ class Ling3Parser(Glm47MoeParser):
         return super().extract_reasoning(model_output, request)
 
 
-(
-    Ling3ParserReasoningAdapter,
-    Ling3ParserToolAdapter,
-) = make_adapters(Ling3Parser)
+class Ling3ParserReasoningAdapter(ParserEngineReasoningAdapter):
+    _parser_engine_cls = Ling3Parser
+
+
+class Ling3ParserToolAdapter(ParserEngineToolAdapter):
+    _parser_engine_cls = Ling3Parser
+
+
+Ling3Parser.reasoning_parser_cls = Ling3ParserReasoningAdapter
+Ling3Parser.tool_parser_cls = Ling3ParserToolAdapter

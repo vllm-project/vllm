@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
 import multiprocessing
+import multiprocessing.shared_memory
 import os
 import threading
 from functools import cache, wraps

@@ -265,7 +265,7 @@ def create_whisper_attention_backend_with_block_pooling(
     # computed by `WhisperCausalAttentionWithBlockPoolingBuilder` instead of
     # the one from `forward_context.slot_mapping` (model runner).
     # This follows the same pattern as CrossAttentionImpl.
-    class WhisperCausalAttentionWithBlockPoolingImpl(underlying_impl):  # type: ignore[valid-type,misc]
+    class WhisperCausalAttentionWithBlockPoolingImpl(underlying_impl):  # type: ignore[valid-type,misc]  # ty: ignore[unsupported-base]
         def forward(
             self,
             layer: torch.nn.Module,
