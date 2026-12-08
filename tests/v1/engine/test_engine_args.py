@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from pydantic import ValidationError
 
 from tests.v1.kv_connector.unit import utils as connector_utils
 from vllm.config import ModelConfig
@@ -302,6 +303,19 @@ def test_extensible_kv_cache_defaults():
         model="facebook/opt-125m", num_gpu_blocks_override=64
     ).create_engine_config(UsageContext.OPENAI_API_SERVER)
     assert not config.cache_config.enable_extensible_kv_cache
+
+
+@pytest.mark.parametrize("kv_cache_memory_bytes", [0, -1])
+def test_non_positive_kv_cache_memory_bytes_fails_at_config_time(
+    kv_cache_memory_bytes,
+):
+    """A non-positive --kv-cache-memory-bytes must be rejected when the engine
+    config is created, not after weights load."""
+    engine_args = EngineArgs(
+        model="facebook/opt-125m", kv_cache_memory_bytes=kv_cache_memory_bytes
+    )
+    with pytest.raises(ValidationError, match="kv_cache_memory_bytes"):
+        engine_args.create_engine_config(UsageContext.OPENAI_API_SERVER)
 
 
 @pytest.mark.parametrize(

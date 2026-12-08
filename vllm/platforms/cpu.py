@@ -353,7 +353,8 @@ class CpuPlatform(Platform):
         env_key = "VLLM_CPU_KVCACHE_SPACE"
         if env_key in os.environ and os.environ[env_key] != "":
             kv_cache_space = int(os.environ[env_key])
-            cache_config.kv_cache_memory_bytes = kv_cache_space * GiB_bytes
+            if kv_cache_space > 0:
+                cache_config.kv_cache_memory_bytes = kv_cache_space * GiB_bytes
 
         scheduler_config = vllm_config.scheduler_config
         # async scheduling is not required on CPU

@@ -380,7 +380,7 @@ class CacheConfig:
     eager prefill steps on each request's trailing window only. Requires model
     runner V2."""
 
-    kv_cache_memory_bytes: int | None = None
+    kv_cache_memory_bytes: int | None = Field(default=None, gt=0)
     """Size of KV Cache per GPU in bytes. By default, this is set to None
     and vllm can automatically infer the kv cache size based on
     gpu_memory_utilization. However, users may want to manually specify

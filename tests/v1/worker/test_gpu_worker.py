@@ -334,6 +334,31 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
     assert get_current_vllm_config_or_none() is None
 
 
+def test_zero_kv_cache_memory_bytes_is_an_explicit_budget(monkeypatch):
+    """kv_cache_memory_bytes=0 is an explicit (empty) budget, not unset: the
+    explicit-size path must run and memory profiling must be skipped."""
+
+    def fail_profiling(*args, **kwargs):
+        raise AssertionError("memory profiling ran for an explicit budget")
+
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(),
+        randomize_dummy_inputs=False,
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=0),
+        model_config=SimpleNamespace(multimodal_config=None),
+        parallel_config=SimpleNamespace(_api_process_count=1),
+        model_runner=SimpleNamespace(
+            profile_run=lambda **kwargs: None, model_memory_usage=0
+        ),
+        init_snapshot=SimpleNamespace(free_memory=0),
+        _reserve_dbo_workspaces=lambda: None,
+    )
+    monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
+    monkeypatch.setattr(gpu_worker, "memory_profiling", fail_profiling)
+
+    assert gpu_worker.Worker.determine_available_memory(worker) == 0
+
+
 @pytest.mark.parametrize(
     "extensible,cudagraphs,estimate_enabled,estimate,warns",
     [
