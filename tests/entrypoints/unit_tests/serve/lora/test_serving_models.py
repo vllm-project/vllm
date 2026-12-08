@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from http import HTTPStatus
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from vllm import PoolingParams
-from vllm.config import ModelConfig
+from vllm.config import LoRAConfig, ModelConfig
 from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.base.serving import PoolingBaseServing
@@ -220,19 +220,28 @@ def test_pooling_maybe_get_adapters_unknown_model_raises():
         _make_pooling_ctx("unknown-model", serving)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("content_type", "part"),
+    ("content_type", "part", "expected"),
     [
-        ("audio_url", {"audio_url": {"url": "http://example.com/a.wav"}}),
-        ("input_audio", {"input_audio": {"data": "abc", "format": "wav"}}),
+        ("audio_url", {"audio_url": {"url": "http://example.com/a.wav"}}, "audio"),
+        ("input_audio", {"input_audio": {"data": "abc", "format": "wav"}}, "audio"),
+        ("image_url", {"image_url": {"url": "http://example.com/a.png"}}, None),
     ],
 )
-def test_get_message_types_maps_audio_parts_to_audio(content_type, part):
-    """Both "audio_url" and OpenAI-style "input_audio" parts must resolve to the
-    "audio" modality so a default multimodal LoRA keyed on "audio" can match."""
-    serving = object.__new__(BaseServing)
-    request = SimpleNamespace(
-        messages=[{"role": "user", "content": [{"type": content_type, **part}]}]
+async def test_only_configured_mm_loras_apply_by_default(content_type, part, expected):
+    models, engine = await _async_serving_models_init_with_mock()
+    engine.vllm_config = MagicMock(
+        lora_config=LoRAConfig(default_mm_loras={"audio": "/audio"})
     )
-
-    assert serving._get_message_types(request) == {"audio"}
+    for name in ("audio", "image"):
+        await models.load_lora_adapter(
+            LoadLoRAAdapterRequest(lora_name=name, lora_path=f"/{name}")
+        )
+    serving = BaseServing(models, models.model_config, request_logger=None)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": [{"type": content_type, **part}]}],
+    )
+    adapter = serving._maybe_get_adapters(request, supports_default_mm_loras=True)
+    assert (adapter.lora_name if adapter else None) == expected
