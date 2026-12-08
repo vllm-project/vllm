@@ -65,7 +65,7 @@ def gather_initial_states(
     The rows are cast to `dtype` when given (default: the state dtype).
     """
     assert state.ndim >= 2
-    assert state.is_cuda or state.is_xpu
+    assert state.is_cuda or state.is_xpu or state.is_cpu
     assert indices.ndim == 1 and has_initial_state.ndim == 1
     assert indices.shape == has_initial_state.shape
     assert indices.device == state.device
