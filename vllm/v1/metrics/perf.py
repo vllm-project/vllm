@@ -1753,6 +1753,7 @@ class PerfMetricsProm:
        rate(vllm:estimated_write_bytes_per_gpu_total[1m])) / 1e9
     """
 
+    _gauge_cls = prometheus_client.Gauge
     _counter_cls = prometheus_client.Counter
 
     def __init__(
@@ -1797,12 +1798,50 @@ class PerfMetricsProm:
             counter_write_bytes, per_engine_labelvalues
         )
 
+        # Per-interval rates stay small, so they avoid the float64 precision
+        # loss of the unbounded cumulative counters above.
+        gauge_tflops = self._gauge_cls(
+            name="vllm:estimated_tflops_per_gpu",
+            documentation=(
+                "Estimated floating point operations per second per GPU, "
+                "measured over the interval between metric recordings."
+            ),
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_tflops = create_metric_per_engine(
+            gauge_tflops, per_engine_labelvalues
+        )
+
+        gauge_gbps = self._gauge_cls(
+            name="vllm:estimated_gbps_per_gpu",
+            documentation=(
+                "Estimated memory bandwidth per GPU in GB/s (read + write), "
+                "measured over the interval between metric recordings."
+            ),
+            multiprocess_mode="mostrecent",
+            labelnames=labelnames,
+        )
+        self.gauge_gbps = create_metric_per_engine(gauge_gbps, per_engine_labelvalues)
+
+        self.last_observe_time: dict[int, float] = {}
+
     def observe(self, perf_stats: PerfStats, engine_idx: int = 0):
-        if not (
-            perf_stats.num_flops_per_gpu
-            or perf_stats.num_read_bytes_per_gpu
-            or perf_stats.num_write_bytes_per_gpu
-        ):
+        now = time.monotonic()
+        last = self.last_observe_time.get(engine_idx)
+        self.last_observe_time[engine_idx] = now
+
+        num_bytes = (
+            perf_stats.num_read_bytes_per_gpu + perf_stats.num_write_bytes_per_gpu
+        )
+        if last is not None and now > last:
+            delta = now - last
+            self.gauge_tflops[engine_idx].set(
+                perf_stats.num_flops_per_gpu / delta / 1e12
+            )
+            self.gauge_gbps[engine_idx].set(num_bytes / delta / 1e9)
+
+        if not (perf_stats.num_flops_per_gpu or num_bytes):
             return
         self.counter_flops[engine_idx].inc(perf_stats.num_flops_per_gpu)
         self.counter_read_bytes[engine_idx].inc(perf_stats.num_read_bytes_per_gpu)

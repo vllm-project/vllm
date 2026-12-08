@@ -5,6 +5,7 @@
 import types
 from types import SimpleNamespace
 
+import prometheus_client
 import pytest
 from transformers import Gemma2Config, MistralConfig
 from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
@@ -30,9 +31,12 @@ from vllm.v1.metrics.perf import (
     MLAAttentionMetrics,
     ModelMetrics,
     ParsedArgs,
+    PerfMetricsProm,
+    PerfStats,
     SlidingWindowAttentionParser,
     UnembedMetrics,
 )
+from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 
 
 class MockModelConfig:
@@ -1748,3 +1752,38 @@ def test_attention_metrics_per_gpu_layers_sum_to_whole_model():
 
     for key, value in whole.items():
         assert per_gpu[key] * pp_size == pytest.approx(value, rel=1e-9)
+
+
+def test_perf_metrics_prom_reports_interval_rates(monkeypatch):
+    """Rate gauges report the last interval; counters keep accumulating.
+
+    The cumulative counters exceed 2**53 during long runs, so the gauges must
+    not be derived from the truncated counter values.
+    """
+    clock = [1000.0]
+    monkeypatch.setattr("vllm.v1.metrics.perf.time.monotonic", lambda: clock[0])
+    vllm_config = create_mock_vllm_config(Qwen3Config())
+
+    labels = {"model_name": "test-model", "engine": "0"}
+    stats = PerfStats(
+        num_flops_per_gpu=2_000_000_000_000,
+        num_read_bytes_per_gpu=400_000_000_000,
+        num_write_bytes_per_gpu=100_000_000_000,
+    )
+    try:
+        prom = PerfMetricsProm(vllm_config, list(labels), {0: list(labels.values())})
+        prom.observe(stats, 0)
+        clock[0] += 2.0
+        prom.observe(stats, 0)
+
+        sample = prometheus_client.REGISTRY.get_sample_value
+        assert sample("vllm:estimated_tflops_per_gpu", labels) == pytest.approx(1.0)
+        assert sample("vllm:estimated_gbps_per_gpu", labels) == pytest.approx(250.0)
+        assert sample("vllm:estimated_flops_per_gpu_total", labels) == pytest.approx(
+            4_000_000_000_000
+        )
+        assert sample(
+            "vllm:estimated_read_bytes_per_gpu_total", labels
+        ) == pytest.approx(800_000_000_000)
+    finally:
+        unregister_vllm_metrics()

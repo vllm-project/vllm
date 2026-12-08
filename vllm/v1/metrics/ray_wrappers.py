@@ -196,6 +196,7 @@ class RayPerfMetricsProm(PerfMetricsProm):
     uses Ray's util.metrics library.
     """
 
+    _gauge_cls = RayGaugeWrapper
     _counter_cls = RayCounterWrapper
 
 
