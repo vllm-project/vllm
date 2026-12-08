@@ -146,7 +146,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         aux_stream: torch.cuda.Stream | None = None,
         use_rope: bool = False,
         non_causal_multi_token_decode: bool = False,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
         fused_gemm_comms: bool = False,
     ) -> None:
         super().__init__()
@@ -309,19 +309,19 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.o_proj",
         )
-        self.gemm_rs_ar = None
+        self.gemm_ar = None
         # The replicated-token GEMM-AR stays model-side; the sequence
         # parallel reduce-scatter is covered by the MMRS kernel above.
-        if run_gemm_rs_ar and not fused_gemm_comms:
+        if run_gemm_ar and not fused_gemm_comms:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
                 get_gemm_rs_ar,
             )
 
-            gemm_rs_ar = get_gemm_rs_ar()
-            if gemm_rs_ar.can_run(self.o_proj):
-                self.gemm_rs_ar = gemm_rs_ar
+            gemm_ar = get_gemm_rs_ar()
+            if gemm_ar.can_run(self.o_proj):
+                self.gemm_ar = gemm_ar
             else:
-                gemm_rs_ar.warn_incompatible_projection()
+                gemm_ar.warn_incompatible_projection()
 
         # ---- Attention backend / impl / KV cache ----
         self.quant_config = quant_config
@@ -640,8 +640,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         if gate is not None:
             attn_out = _gate_sigmoid_mul(attn_out, gate)
 
-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(attn_out):
-            return self.gemm_rs_ar.apply(attn_out, self.o_proj)
+        if self.gemm_ar is not None and self.gemm_ar.should_run(attn_out):
+            return self.gemm_ar.apply(attn_out, self.o_proj)
 
         return self.o_proj(attn_out)[0]
 

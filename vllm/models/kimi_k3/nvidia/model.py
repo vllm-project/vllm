@@ -200,7 +200,7 @@ def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
     )
 
 
-def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
+def maybe_init_gemm_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
     """Initialize the process-wide GEMM-AR workspace for the non-SP mode.
 
     Sequence parallel binds the reduce-scatter workspace through the MMRS
@@ -252,7 +252,7 @@ class KimiMLP(nn.Module):
         reduce_results: bool = True,
         use_sequence_parallel: bool = False,
         can_shard_sequence_parallel: bool = False,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
         prefix: str = "",
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
@@ -290,19 +290,19 @@ class KimiMLP(nn.Module):
             disable_tp=replicate,
             prefix=f"{prefix}.down_proj",
         )
-        self.gemm_rs_ar = None
+        self.gemm_ar = None
         # The non-SP GEMM-AR operates on replicated tokens and stays
         # model-side; the MMRS framework covers the SP reduce-scatter only.
-        if not use_sequence_parallel and reduce_results and run_gemm_rs_ar:
+        if not use_sequence_parallel and reduce_results and run_gemm_ar:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
                 get_gemm_rs_ar,
             )
 
-            gemm_rs_ar = get_gemm_rs_ar()
-            if gemm_rs_ar.can_run(self.down_proj):
-                self.gemm_rs_ar = gemm_rs_ar
+            gemm_ar = get_gemm_rs_ar()
+            if gemm_ar.can_run(self.down_proj):
+                self.gemm_ar = gemm_ar
             else:
-                gemm_rs_ar.warn_incompatible_projection()
+                gemm_ar.warn_incompatible_projection()
         if hidden_act == "silu":
             self.act_fn = SiluAndMul()
         elif hidden_act == "situ":
@@ -326,8 +326,8 @@ class KimiMLP(nn.Module):
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
 
-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
-            return self.gemm_rs_ar.apply(x, self.down_proj)
+        if self.gemm_ar is not None and self.gemm_ar.should_run(x):
+            return self.gemm_ar.apply(x, self.down_proj)
 
         # Sharded sequence parallel: the down_proj layer owns the output
         # reduce-scatter (fused through its MMRS kernel when it accepts the
@@ -401,7 +401,7 @@ class KimiMoE(nn.Module):
         prefix: str = "",
         layer_idx: int = 0,
         use_sequence_parallel: bool = False,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
     ):
         super().__init__()
         hidden_size = config.hidden_size
@@ -495,7 +495,7 @@ class KimiMoE(nn.Module):
                 can_shard_sequence_parallel=can_shard_sequence_parallel_shared_expert(
                     vllm_config
                 ),
-                run_gemm_rs_ar=run_gemm_rs_ar,
+                run_gemm_ar=run_gemm_ar,
                 prefix=f"{prefix}.shared_experts",
                 activation_situ_beta=activation_situ_beta,
                 activation_situ_linear_beta=activation_situ_linear_beta,
@@ -696,7 +696,7 @@ class KimiMoE(nn.Module):
             and self.tp_size > 1
             and dep_moe_supported(self)
             and not se.shard_sequence_parallel
-            and se.gemm_rs_ar is None
+            and se.gemm_ar is None
             and se.down_proj._mmrs_kernel is None
             and self.routed_expert_down_proj is not None
             # Every weight DepMoe reads directly must be unquantized BF16.
@@ -771,7 +771,7 @@ class KimiDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         aux_stream: torch.cuda.Stream | None = None,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
         topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
@@ -805,7 +805,7 @@ class KimiDecoderLayer(nn.Module):
                     vllm_config,
                     prefix=f"{prefix}.self_attn",
                     aux_stream=aux_stream,
-                    run_gemm_rs_ar=run_gemm_rs_ar,
+                    run_gemm_ar=run_gemm_ar,
                     fused_gemm_comms=fused_gemm_comms,
                 )
             else:
@@ -861,7 +861,7 @@ class KimiDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                     aux_stream=aux_stream,
-                    run_gemm_rs_ar=run_gemm_rs_ar,
+                    run_gemm_ar=run_gemm_ar,
                     fused_gemm_comms=fused_gemm_comms,
                 )
 
@@ -873,7 +873,7 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.block_sparse_moe",
                 layer_idx=layer_idx,
                 use_sequence_parallel=self.use_sequence_parallel,
-                run_gemm_rs_ar=run_gemm_rs_ar,
+                run_gemm_ar=run_gemm_ar,
             )
             self.mlp = self.block_sparse_moe
         else:
@@ -885,7 +885,7 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 use_sequence_parallel=self.use_sequence_parallel,
                 can_shard_sequence_parallel=True,
-                run_gemm_rs_ar=run_gemm_rs_ar,
+                run_gemm_ar=run_gemm_ar,
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
             )
@@ -1071,9 +1071,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
         self.vocab_size = config.vocab_size
 
-        # GEMM-RS/AR uses NCCL symmetric-memory multicast, which requires all
+        # GEMM-AR uses NCCL symmetric-memory multicast, which requires all
         # TP ranks to belong to one NVLink domain.
-        self.run_gemm_rs_ar = maybe_init_gemm_rs_ar(
+        self.run_gemm_ar = maybe_init_gemm_ar(
             vllm_config, self.use_sequence_parallel
         )
 
@@ -1122,7 +1122,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 vllm_config,
                 prefix,
                 aux_stream=aux_stream,
-                run_gemm_rs_ar=self.run_gemm_rs_ar,
+                run_gemm_ar=self.run_gemm_ar,
                 topk_indices_buffer=self.topk_indices_buffer,
             )
 
