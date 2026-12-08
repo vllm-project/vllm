@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import time
+from uuid import uuid4
+
+from tests.distributed.conftest import MockSubscriber
 from vllm import EngineArgs, LLMEngine, SamplingParams
+from vllm.config import KVEventsConfig
+from vllm.distributed.kv_events import AllBlocksCleared, BlockStored, KVEventBatch
 
 PROMPTS = [
     "A robot may not injure a human being ",
@@ -68,3 +74,41 @@ def test_reset_prefix_cache_e2e(monkeypatch):
             f"preempted_results['preempted_{i}'].outputs[0].text="
             f"{preempted_outputs[0].text}"
         )
+
+
+def test_idle_prefix_cache_reset_publishes_clear_event(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    endpoint = f"inproc://reset-prefix-cache-{uuid4()}"
+    subscriber = MockSubscriber(endpoint, decode_type=KVEventBatch)
+
+    def receive_event(event_type):
+        deadline = time.monotonic() + 5
+        while (remaining := deadline - time.monotonic()) > 0:
+            message = subscriber.receive_one(timeout=max(1, int(remaining * 1000)))
+            if message is not None and any(
+                isinstance(event, event_type) for event in message[1].events
+            ):
+                return
+        raise AssertionError(f"did not receive {event_type.__name__}")
+
+    try:
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            enforce_eager=True,
+            max_model_len=256,
+            block_size=32,
+            enable_chunked_prefill=True,
+            kv_cache_memory_bytes=64 * 1024**2,
+            enable_prefix_caching=True,
+            kv_events_config=KVEventsConfig(
+                enable_kv_cache_events=True, endpoint=endpoint
+            ),
+        ) as runner:
+            llm = runner.llm
+            llm.generate(PROMPTS[-1], SamplingParams(temperature=0, max_tokens=1))
+            receive_event(BlockStored)
+
+            assert llm.reset_prefix_cache()
+            receive_event(AllBlocksCleared)
+    finally:
+        subscriber.close()
