@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import contextlib
 import logging
 import random
 import time
@@ -146,15 +145,14 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
 
 
 @pytest.mark.parametrize("confidential", [False, True])
-def test_cuda_runtime_times_with_globaltimer_only_under_cc(
+def test_cuda_runtime_disables_transfer_timing_under_cc(
     monkeypatch: pytest.MonkeyPatch, confidential: bool
 ) -> None:
-    """CUDA event timing is unreliable under NVIDIA Confidential Computing, so
-    only there are transfers timed with %globaltimer."""
+    """Event timing fails under NVIDIA Confidential Computing, so transfers are
+    not timed there."""
     platform = MagicMock()
     platform.is_confidential_compute.return_value = confidential
     monkeypatch.setattr(cuda_module, "current_platform", platform)
-    monkeypatch.setattr(cuda_module, "HAS_TRITON", True)
 
     engine = CudaRuntime().create_copy_engine(
         device_to_cpu=True,
@@ -163,116 +161,37 @@ def test_cuda_runtime_times_with_globaltimer_only_under_cc(
     )
 
     assert isinstance(engine, TorchCopyEngine)
-    expected = cuda_module.record_globaltimer if confidential else None
-    assert engine.config.timestamp_fn is expected
-    assert engine.timestamp_fn is expected
+    assert engine.config.enable_timing is not confidential
 
 
-def _stamping_engine(
-    monkeypatch: pytest.MonkeyPatch, calls: list[str], timestamp_fn
-) -> TorchCopyEngine:
-    """Torch engine on a fake device module that logs events, copy and stamps."""
+@pytest.mark.parametrize("enable_timing", [False, True])
+def test_torch_stream_times_transfers_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enable_timing: bool
+) -> None:
+    """With timing disabled, the stream's events are created without timing and
+    elapsed_seconds() returns None without touching them."""
+    created: list[dict] = []
 
-    class LoggingEvent:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        def record(self, stream) -> None:
-            calls.append(self.name)
+    class FakeEvent:
+        def __init__(self, **kwargs) -> None:
+            created.append(kwargs)
 
         def elapsed_time(self, other) -> float:
+            if not enable_timing:
+                raise AssertionError("elapsed_time called with timing disabled")
             return 4.0
 
-    names = iter(["start_event", "end_event"] * 4)
-    monkeypatch.setattr(torch, "Event", lambda **kwargs: LoggingEvent(next(names)))
-    # Keep the stamp buffer on the host so the test needs no device.
-    monkeypatch.setattr(
-        torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
-    )
-    device_module = MagicMock()
-    device_module.stream.return_value = contextlib.nullcontext()
+    monkeypatch.setattr(torch, "Event", FakeEvent)
     config = TorchEngineConfig(
-        device_module=device_module,
-        copy_fn=lambda *args, **kwargs: calls.append("copy"),
-        timestamp_fn=timestamp_fn,
+        device_module=MagicMock(),
+        copy_fn=MagicMock(),
+        enable_timing=enable_timing,
     )
-    return TorchCopyEngine(config, device_to_cpu=True)
+    stream = TorchCopyEngine(config, device_to_cpu=True).new_stream()
 
-
-def _host_batch() -> CopyBatch:
-    src, dst, sizes = (torch.zeros(1, dtype=torch.int64) for _ in range(3))
-    return CopyBatch(
-        src_ptrs=src.numpy().view(np.uint64),
-        dst_ptrs=dst.numpy().view(np.uint64),
-        sizes=sizes.numpy(),
-        payload=(src, dst, sizes),
-    )
-
-
-def test_torch_stream_stamps_device_clock_around_the_copy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A stamped transfer is bracketed by device clock stamps on its stream, the
-    end stamp before the end event so a completed transfer covers it, and its
-    time comes from the stamps (ns)."""
-    calls: list[str] = []
-    stamps: list[torch.Tensor] = []
-
-    def stamp(out: torch.Tensor) -> None:
-        stamps.append(out)
-        calls.append(f"stamp[{len(stamps) - 1}]")
-
-    engine = _stamping_engine(monkeypatch, calls, stamp)
-    stream = engine.new_stream()
-
-    stream.submit(_host_batch(), 1)
-
-    assert calls == ["start_event", "stamp[0]", "copy", "stamp[1]", "end_event"]
-    stamps[0].fill_(1_000)
-    stamps[1].fill_(2_501_000)
-    assert stream.elapsed_seconds() == pytest.approx(0.0025)
-
-
-def test_torch_stream_falls_back_to_events_when_stamping_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A stamping failure never fails the copy: the engine stops stamping and
-    the transfer is timed with events."""
-    calls: list[str] = []
-
-    def broken_stamp(out: torch.Tensor) -> None:
-        raise RuntimeError("no Triton")
-
-    engine = _stamping_engine(monkeypatch, calls, broken_stamp)
-    stream = engine.new_stream()
-
-    stream.submit(_host_batch(), 1)
-
-    assert calls == ["start_event", "copy", "end_event"]
-    assert engine.timestamp_fn is None
-    assert stream.elapsed_seconds() == pytest.approx(0.004)
-
-
-@pytest.mark.skipif(
-    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
-    reason="%globaltimer is an NVIDIA GPU register",
-)
-def test_record_globaltimer_measures_gpu_time() -> None:
-    """Stamps around a fixed GPU sleep increase by about the sleep time."""
-    stamps = torch.zeros(2, dtype=torch.int64, device="cuda")
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    cuda_module.record_globaltimer(stamps[0:1])
-    start.record()
-    torch.cuda._sleep(10_000_000)
-    end.record()
-    cuda_module.record_globaltimer(stamps[1:2])
-    torch.accelerator.synchronize()
-
-    start_ns, end_ns = stamps.tolist()
-    globaltimer_ms = (end_ns - start_ns) / 1e6
-    assert globaltimer_ms > 0
-    assert globaltimer_ms >= 0.9 * start.elapsed_time(end)
+    assert created == [{"enable_timing": enable_timing}] * 2
+    expected = pytest.approx(0.004) if enable_timing else None
+    assert stream.elapsed_seconds() == expected
 
 
 def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:

@@ -100,8 +100,8 @@ class CopyStream(ABC):
         """
 
     @abstractmethod
-    def elapsed_seconds(self) -> float:
-        """Duration of a completed transfer.
+    def elapsed_seconds(self) -> float | None:
+        """Duration of a completed transfer, or None if it is not timed.
 
         Raises:
             RuntimeError: The transfer failed.
