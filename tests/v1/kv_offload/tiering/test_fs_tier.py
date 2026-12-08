@@ -174,7 +174,9 @@ def lookup_and_wait(
     """Perform a full async lookup cycle and return resolved results."""
     for k in keys:
         tier.lookup(k, ctx)
-    tier.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not tier._lookup_manager._pending_results.empty():
@@ -956,7 +958,9 @@ def test_failed_load_after_abort_does_not_break_newer_probe(fs_tier):
     tier.on_request_finished(ctx_a)
 
     assert tier.lookup(k, ctx_b) == LookupResult.RETRY
-    tier.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
     deadline = time.monotonic() + 1.0
     while tier._lookup_manager._pending_results.empty():
         assert time.monotonic() < deadline
@@ -1280,7 +1284,9 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
         )  # cascades to the fs tier
 
         events: list[OffloadingEvent] = []
-        ctx = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+        ctx = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not events:
             manager.on_schedule_end(ctx)
