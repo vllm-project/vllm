@@ -93,15 +93,17 @@ class TritonFp8PerTokenScaledMMKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(
+        cls, config: FP8ScaledMMLinearLayerConfig
+    ) -> tuple[bool, str | None]:
         if not (
-            c.activation_quant_key == kFp8DynamicTokenSym
-            and c.weight_quant_key.scale.group_shape.is_per_channel()
+            config.activation_quant_key == kFp8DynamicTokenSym
+            and config.weight_quant_key.scale.group_shape.is_per_channel()
         ):
             return False, "requires per-token activations and per-channel weights."
-        if c.out_dtype not in (torch.bfloat16, torch.float16):
+        if config.out_dtype not in (torch.bfloat16, torch.float16):
             return False, "requires BF16 or FP16 output."
-        if not cls._has_rdna4_config_selector() and not cls._has_tuned_configs(c):
+        if not cls._has_rdna4_config_selector() and not cls._has_tuned_configs(config):
             return False, "requires a tuned config for this layer outside RDNA4."
         return True, None
 

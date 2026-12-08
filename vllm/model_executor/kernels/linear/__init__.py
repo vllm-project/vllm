@@ -82,6 +82,9 @@ from vllm.model_executor.kernels.linear.mxfp4.aiter import (
 from vllm.model_executor.kernels.linear.mxfp4.b12x import (
     B12xMxFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.cpu import (
+    CPUMxFp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp4.emulation import (
     EmulationMxfp4LinearKernel,
 )
@@ -213,6 +216,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.b12x import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.cpu import (
     CPUFp8BlockScaledMMKernel,
+    CPUFp8BlockScaledMMLinearKernel,
     CPUFp8ChannelWiseScaledMMLinearKernel,
     CPUFp8PerTensorScaledMMLinearKernel,
     CPUFp8W8A8BlockScaledMMKernel,
@@ -425,10 +429,13 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
 }
 
 
+_KernelClassT = TypeVar("_KernelClassT", bound=type)
+
+
 def _filter_kernels_by_backend(
     backend: str,
-    kernels: list[type],
-) -> list[type]:
+    kernels: list[_KernelClassT],
+) -> list[_KernelClassT]:
     """Prefer matching kernels, falling back to auto by layer type."""
     backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
     filtered = [kernel for kernel in kernels if kernel in backend_kernels]
@@ -443,12 +450,12 @@ def _filter_kernels_by_backend(
 
 
 def _resolve_backend_kernels(
-    kernels: list[type],
+    kernels: list[_KernelClassT],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[type]:
+) -> list[_KernelClassT]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -566,7 +573,8 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]
         # To be added
     ],
     PlatformEnum.CPU: [
-        # To be added
+        CPUFp8BlockScaledMMLinearKernel,
+        CPUFp8ChannelWiseScaledMMLinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW8A16FP8LinearKernel,
@@ -676,6 +684,9 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
         EmulationMxfp4LinearKernel,
+    ],
+    PlatformEnum.CPU: [
+        CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUMxFp4LinearKernel,
