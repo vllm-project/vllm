@@ -149,8 +149,9 @@ class RankGeometry:
 # --------------------------------------------------------------------------------------
 MOE_VALID_N_SHARED = (24, 48)  # what the shared tiling admits at I = 768 per rank
 # by per-rank intermediate: at I = 384 (TP8) 48 CTAs would own 8 positions (8 K
-# slices, not built)
-MOE_VALID_N_SHARED_BY_INTER = {768: (24, 48), 384: (24,)}
+# slices, not built); at I = 1536 (TP2) 24 CTAs own 64 positions (one K slice), 48
+# own 32 (two, the TP4 layout)
+MOE_VALID_N_SHARED_BY_INTER = {768: (24, 48), 384: (24,), 1536: (24, 48)}
 MOE_MIN_ROUTED_CTAS = 64  # the fused router takes at most 2 experts per routed CTA
 MOE_MAX_ROWS = 8
 

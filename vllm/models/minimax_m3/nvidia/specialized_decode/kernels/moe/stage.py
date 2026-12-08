@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The `moe` stage: the fused MoE engine (TP4 / TP8, 1..8 rows, mode Q) on the post's
-hand-off.
+"""The `moe` stage: the fused MoE engine (TP2 / TP4 / TP8, 1..8 rows, mode Q) on the
+post's hand-off.
 
-The per-rank intermediate (routed = shared: 768 at TP4, 384 at TP8) comes from the
-weights (`MoeWeights.inter`); at 384 the FC2 K is one full 256-K tile plus a half one
-(the engine issues only its K-64 MMAs inside I).
+The per-rank intermediate (routed = shared: 768 at TP4, 384 at TP8, 1536 at TP2) comes
+from the weights (`MoeWeights.inter`); at 384 the FC2 K is one full 256-K tile plus a
+half one (the engine issues only its K-64 MMAs inside I), at 1536 six full tiles.
 
 - one explicit `FusedMoeConfig`;
 - CTA roles are blockIdx; the engine reads the full expert buffers vLLM holds;
@@ -54,7 +54,8 @@ VALID_N_SHARED = (
 def default_n_shared(rows: int, sm_count: int, inter: int = H.INTER) -> int:
     """Shared-expert CTAs for `rows` tokens on the live `sm_count`
     (`geometry.moe_n_shared`: a bytes-per-CTA
-    model, or a measured override). TP8 (`inter` 384): 24."""
+    model, or a measured override). TP8 (`inter` 384): 24; TP2 (1536): the
+    model over 24 and 48."""
     return geometry.moe_n_shared(rows, sm_count, inter)
 
 
@@ -167,7 +168,8 @@ class FusedMoeStage:
             if transport is None:
                 raise ValueError("moe: push=True needs a PeerTransport")
             self.push_ws = push_workspace(transport, bucket(cfg.rows), "g3")
-        self.inter = weights.inter  # 768 (TP4) or 384 (TP8) per rank, routed and shared
+        # 768 (TP4), 384 (TP8) or 1536 (TP2) per rank, routed and shared
+        self.inter = weights.inter
         self.state = H.M3MoeState(
             dev,
             cfg.rows,

@@ -364,6 +364,246 @@ def test_sparse_decode_tp2_stage_one_wave():
 
 
 # ======================================================================================
+# MoE engine at I = 1536 per rank (one GPU)
+# ======================================================================================
+# The engine's I = 1536 build (FC1 96 units per slot, FC2 K six full 256-K tiles; 24
+# shared CTAs of 64 positions in one K slice, or 48 of 32 in two) is checked, with a
+# static route table (ext_route=2), against its TP4 (I = 768) build on the same experts
+# zero-padded to 1536: the padded FC1 rows give h = 0 and the padded FC2 columns add
+# exact zeros, so the routed partial must be the same bit for bit. The shared expert's
+# GEMVs split K differently at the two widths (another fp32 order): within
+# `T8.MOE_SHARED_TOL`. Then the engine on vLLM's own TP2-sized MoE layer against the
+# stock router + TRT-LLM-gen experts + shared expert (`TK.MOE_ROW_RTOL`).
+
+MOE_INTER = 1536
+
+
+def _t8():
+    from tests.models.minimax_m3.nvidia.specialized_decode import test_tp8
+
+    return test_tp8
+
+
+def _moe_run(weights, rows: int, inputs, n_shared: int):
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import moe as M
+
+    x4, x4sf, rt, hidden = inputs
+    st = M.FusedMoeStage(
+        M.FusedMoeConfig(rows=rows, ext_route=2, push=False, n_shared=n_shared),
+        weights,
+        rt_tab=rt,
+        x4=x4,
+        x4sf=x4sf,
+    )
+    st.warmup()
+    outs = []
+    for _ in range(2):
+        out = torch.empty(rows, 6144, dtype=torch.bfloat16, device="cuda")
+        st(hidden=hidden, out=out, rt_tab=rt)
+        torch.accelerator.synchronize()
+        outs.append(out)
+    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+    return st, outs[0]
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_moe_engine_configs_tp2(rows):
+    """Every TP2 engine configuration (I = 1536, 24 or 48 shared CTAs, push to
+    2 ranks) passes the kernel's trace-time asserts and leaves room for a
+    co-resident post CTA; the model picks one of the two shared counts."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _arch
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import moe as M
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.moe import (
+        host as MH,
+    )
+
+    sms = _arch.device_spec().sm_count
+    assert M.default_n_shared(rows, sms, MOE_INTER) in (24, 48)
+    for nsh in (24, 48):
+        cfg = MH.build_config(
+            rows, sms - nsh, MH.nb2_cap(sms - nsh), True, nsh,
+            M.engine_config(M.FusedMoeConfig(rows=rows, ext_route=1)),
+            push_world=WORLD, inter=MOE_INTER,
+        )  # fmt: skip
+        mod = MH._kernel_module(
+            {k: v for k, v in cfg.items() if k != "maxnreg"}, MH._ENGINE_PATH
+        )
+        assert mod.I_TP == MOE_INTER and mod.KT2 == 6 and mod.KB2_LAST == 4
+        split = 1 if nsh == 24 else 2
+        assert not mod.FC2_PARTIAL and split == mod.SH_SPLIT
+        smem = mod.STAGES * mod._STAGE_SMEM + mod._FIXED_SMEM + 128
+        assert smem + 2 * _arch.RESERVED_SMEM_PER_CTA + 4096 <= 228 * 1024, smem
+
+
+@pytest.mark.parametrize("n_shared", [24, 48])
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_moe_engine_1536_routed_matches_768_padded(rows, n_shared):
+    """The routed partial (shared expert zero) of the I = 1536 build equals
+    the I = 768 build on the same experts zero-padded to 1536, bit for bit."""
+    T8 = _t8()
+    logical = T8._moe_logical(768, seed=41 + rows)
+    inputs = T8._moe_inputs(rows, seed=600 + rows)
+    st2, out2 = _moe_run(
+        T8._moe_weights(
+            T8._pad_moe(*logical, 768, MOE_INTER),
+            MOE_INTER,
+            T8._moe_shared(MOE_INTER, None),
+        ),
+        rows,
+        inputs,
+        n_shared,
+    )
+    assert st2.inter == MOE_INTER and st2.n_shared == n_shared
+    st4, out4 = _moe_run(
+        T8._moe_weights(logical, 768, T8._moe_shared(768, None)),
+        rows,
+        inputs,
+        n_shared,
+    )
+    assert st4.inter == 768
+    assert torch.isfinite(out2.float()).all() and out2.float().abs().amax() > 0
+    assert torch.equal(out2.view(torch.int16), out4.view(torch.int16))
+
+
+@pytest.mark.parametrize("n_shared", [24, 48])
+@pytest.mark.parametrize("rows", [1, 8])
+def test_moe_engine_1536_shared_matches_768_padded(rows, n_shared):
+    """The shared expert (routed experts zero) of the I = 1536 build against
+    the I = 768 build on the zero-padded shared weights."""
+    T8 = _t8()
+    logical = T8._moe_logical(768, seed=9, routed=False)
+    inputs = T8._moe_inputs(rows, seed=950 + rows)
+    sh = T8._moe_shared(768, seed=13)
+    _, out2 = _moe_run(
+        T8._moe_weights(
+            T8._pad_moe(*logical, 768, MOE_INTER),
+            MOE_INTER,
+            T8._pad_shared(sh, 768, MOE_INTER),
+        ),
+        rows,
+        inputs,
+        n_shared,
+    )
+    _, out4 = _moe_run(
+        T8._moe_weights(logical, 768, T8._swizzled_shared(sh)), rows, inputs, 24
+    )
+    g, w = out2.float(), out4.float()
+    assert torch.isfinite(g).all() and w.abs().amax() > 0
+    rel = (g - w).norm(dim=-1) / w.norm(dim=-1)
+    assert float(rel.max()) <= T8.MOE_SHARED_TOL, rel.tolist()
+    print(f"moe shared rows {rows} n_shared {n_shared}: rel. L2 per row {rel.tolist()}")
+
+
+@pytest.fixture(scope="module")
+def moe_rank_tp2():
+    """One TP2 rank's stock MoE (1536 intermediate columns) in a one-GPU vLLM
+    world."""
+    import os
+    import tempfile
+    from contextlib import suppress
+
+    from tests.models.minimax_m3.nvidia.specialized_decode import test_kernels as TK
+    from vllm.config import (
+        KernelConfig,
+        ParallelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    config = VllmConfig(parallel_config=ParallelConfig(), kernel_config=KernelConfig())
+    fd, path = tempfile.mkstemp()
+    os.close(fd)
+    try:
+        with set_current_vllm_config(config):
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                distributed_init_method=f"file://{path}",
+                local_rank=0,
+                backend="nccl",
+            )
+            initialize_model_parallel(1, 1)
+            init_workspace_manager(torch.device("cuda"))
+            yield TK._build_moe(MOE_INTER, seed=5), config
+    finally:
+        cleanup_dist_env_and_memory()
+        with suppress(FileNotFoundError):
+            os.remove(path)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_moe_engine_tp2_matches_stock(moe_rank_tp2, rows):
+    """The fused MoE engine on one TP2 rank's experts (I = 1536), fed what the
+    post hands it (the stock per-token NVFP4 quantize of the normed rows; the
+    MiniMax2 top-4 of the stock router's logits as a static route table),
+    against the stock router + TRT-LLM-gen experts + shared expert, per row
+    within the TP4 test's tolerance."""
+    from tests.models.minimax_m3.nvidia.specialized_decode import test_kernels as TK
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+        quantize_nvfp4_per_token_input,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.moe import (
+        FusedMoeConfig,
+        FusedMoeStage,
+        from_vllm_moe,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    moe, config = moe_rank_tp2
+    h = 6144
+    x = (torch.randn(rows, h, generator=TK._gen(rows + 50), device="cuda") * 2).to(
+        torch.bfloat16
+    )
+    with (
+        set_current_vllm_config(config),
+        set_forward_context(None, config),
+        torch.inference_mode(),
+    ):
+        want, want_w = TK._stock_moe(moe, x)
+        logits, _ = moe.gate(x)
+        ids, w, _ = hw.route_minimax2(logits, moe.e_score_correction_bias)
+        torch.testing.assert_close(
+            w.sort(-1).values, want_w.sort(-1).values, rtol=0, atol=2.0**-7
+        )
+        wbits = w.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+        rt_tab = ((ids.to(torch.int32) << 16) | wbits).contiguous()
+        values, scales, per_token = quantize_nvfp4_per_token_input(x)
+        x4 = torch.zeros(16, h // 2, dtype=torch.uint8, device="cuda")
+        x4[:rows] = values.view(torch.uint8).reshape(rows, -1)
+        x4sf = torch.zeros(17, h // 16, dtype=torch.uint8, device="cuda")
+        x4sf[:rows] = scales.view(torch.uint8).reshape(rows, -1)
+        x4sf[16].view(torch.float32)[:rows] = per_token.float()
+        weights = from_vllm_moe(moe)
+        assert weights.inter == MOE_INTER
+        stage = FusedMoeStage(
+            FusedMoeConfig(rows=rows, ext_route=2, push=False),
+            weights,
+            rt_tab=rt_tab,
+            x4=x4,
+            x4sf=x4sf,
+        )
+        stage.warmup()
+        out = torch.empty(rows, h, dtype=torch.bfloat16, device="cuda")
+        stage(hidden=x, out=out)
+        torch.accelerator.synchronize()
+    TK._assert_moe_close(out, want, "moe tp2")
+    errs = [
+        float((out[r].float() - want[r]).norm() / want[r].norm()) for r in range(rows)
+    ]
+    print(f"moe tp2 rows {rows} (n_shared {stage.n_shared}): rel. L2 per row {errs}")
+
+
+# ======================================================================================
 # two ranks (two processes on one node, one GPU each)
 # ======================================================================================
 

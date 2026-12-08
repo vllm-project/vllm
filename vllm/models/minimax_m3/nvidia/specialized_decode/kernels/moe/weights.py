@@ -116,15 +116,15 @@ class MoeWeights:
 
     @property
     def inter(self) -> int:
-        """The per-rank intermediate (routed = shared): 768 at TP4, 384 at TP8 (from
-        the FC2 weight's K)."""
+        """The per-rank intermediate (routed = shared): 768 at TP4, 384 at TP8,
+        1536 at TP2 (from the FC2 weight's K)."""
         return int(self.w2.shape[-1]) * 2
 
     def validate(self) -> None:
         e, i, h = NUM_EXPERTS, self.inter, HIDDEN
         if i not in INTERS:
             raise MoeWeightError(
-                f"MoE per-rank intermediate {i} not in {INTERS} (TP4 / TP8)"
+                f"MoE per-rank intermediate {i} not in {INTERS} (TP4 / TP8 / TP2)"
             )
         want = {
             "w13": (self.w13, (e, 2 * i, h // 2)),
@@ -263,7 +263,7 @@ def from_vllm_moe(moe) -> MoeWeights:
         raise MoeWeightError(
             "SwiGLU-OAI alpha / clamp limit missing (not a swigluoai MoE?)"
         )
-    # the per-rank intermediate (TP4 768, TP8 384); validate() checks the rest
+    # the per-rank intermediate (TP4 768, TP8 384, TP2 1536); validate() checks the rest
     inter = int(w2.shape[-1]) * 2
     if inter not in INTERS:
         raise MoeWeightError(f"routed per-rank intermediate {inter} not in {INTERS}")

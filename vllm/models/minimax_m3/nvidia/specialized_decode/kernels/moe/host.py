@@ -16,8 +16,8 @@ import torch
 
 HIDDEN = 6144
 INTER = 768  # routed intermediate per TP rank at TP4 (MiniMax-M3: 3072 / 4)
-# The per-rank intermediates the engine builds: TP4, TP8 (routed = shared).
-INTERS = (768, 384)
+# The per-rank intermediates the engine builds: TP4, TP8, TP2 (routed = shared).
+INTERS = (768, 384, 1536)
 NUM_EXPERTS = 128
 SHARED_INTER = INTER  # the shared expert's intermediate per TP rank
 SHARED_CTAS = 24  # the kernel's default shared-expert CTA count
@@ -37,7 +37,7 @@ def _row2_bytes(inter: int) -> int:
 def check_inter(inter: int) -> int:
     if inter not in INTERS:
         raise ValueError(
-            f"m3_moe: per-rank intermediate {inter} not in {INTERS} (TP4 / TP8)"
+            f"m3_moe: per-rank intermediate {inter} not in {INTERS} (TP4 / TP8 / TP2)"
         )
     return int(inter)
 
@@ -479,10 +479,10 @@ def build_config(
         config["silu_vllm"] = 1
         if n_shared != SHARED_CTAS:
             config["nsh"] = n_shared
-    if inter != INTER:
+    if inter < INTER:
         # TP8: the FC2 B image is a third smaller, so one more 18 KB ring stage would
         # fit at <= 4 rows and leave no room for a co-resident post CTA: cap the ring
-        # so that 6 KB stay free
+        # so that 6 KB stay free (TP2's larger image already leaves the room)
         config["smem_budget"] = 221 * 1024
     config["sfa_cp"] = SFA_CP_BY_M[num_tokens - 1]
     config["b2img"] = B2IMG_BY_M[num_tokens - 1]
