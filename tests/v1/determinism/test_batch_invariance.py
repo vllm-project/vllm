@@ -1069,6 +1069,60 @@ def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
         )
 
 
+@skip_unsupported
+@pytest.mark.timeout(600)
+def test_processed_logprobs_bitwise_alone_vs_batched_unaligned_vocab():
+    """A request sampled alone must return the processed logprobs it gets in a
+    batch. GPT-2's vocab (50257) is not a multiple of 16, so the sampler gets a
+    view of the padded lm_head output whose rows are wider than the vocab."""
+    max_tokens = 32
+    rng = random.Random(int(os.getenv("VLLM_TEST_SEED", "12345")))
+
+    def prompt() -> TokensPrompt:
+        ids = [rng.randint(1000, 30000) for _ in range(rng.randint(16, 64))]
+        return TokensPrompt(prompt_token_ids=ids)
+
+    targets = [prompt() for _ in range(4)]
+    fillers = [prompt() for _ in range(4)]
+    llm = LLM(
+        model="openai-community/gpt2",
+        logprobs_mode="processed_logprobs",
+        attention_config={"backend": "TRITON_ATTN"},
+        max_model_len=1024,
+        max_num_seqs=len(targets) + len(fillers),
+        gpu_memory_utilization=0.3,
+        enable_prefix_caching=False,
+    )
+    mismatches = []
+    try:
+        # Untruncated sampling at T != 1, and the truncated sampling RL uses.
+        for sampling in ({"temperature": 0.7}, {"top_k": 32, "top_p": 0.99}):
+            sp = SamplingParams(
+                **sampling,
+                seed=1234,
+                max_tokens=max_tokens,
+                logprobs=5,
+                ignore_eos=True,
+            )
+            alone = [
+                _extract_step_logprobs(llm.generate([p], sp, use_tqdm=False)[0])
+                for p in targets
+            ]
+            outputs = llm.generate(targets + fillers, sp, use_tqdm=False)
+            batched = [_extract_step_logprobs(o) for o in outputs[: len(targets)]]
+            for i, ((lp1, tok1), (lpN, tokN)) in enumerate(zip(alone, batched)):
+                assert len(tok1) == max_tokens and len(tokN) == max_tokens
+                if tok1 != tokN:
+                    mismatches.append(f"{sampling} prompt {i}: tokens differ")
+                elif not torch.equal(lp1, lpN):
+                    steps = int((lp1 != lpN).sum())
+                    mismatches.append(f"{sampling} prompt {i}: {steps} steps differ")
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+    assert not mismatches, f"alone vs batched: {mismatches}"
+
+
 def LLM_with_max_seqs(
     model: str,
     max_num_seqs: int,
