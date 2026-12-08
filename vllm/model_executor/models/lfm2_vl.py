@@ -133,41 +133,6 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
             * max_pixels_tolerance
         )
 
-    def smart_resize(
-        self,
-        height: int,
-        width: int,
-        downsample_factor: int,
-        min_image_tokens: int,
-        max_image_tokens: int,
-        encoder_patch_size: int,
-    ) -> tuple[int, int]:
-        total_factor = encoder_patch_size * downsample_factor
-        smart_resize_min_pixels = (
-            min_image_tokens * encoder_patch_size**2 * downsample_factor**2
-        )
-        smart_resize_max_pixels = (
-            max_image_tokens * encoder_patch_size**2 * downsample_factor**2
-        )
-
-        h_bar = max(total_factor, round_by_factor(height, total_factor))
-        w_bar = max(total_factor, round_by_factor(width, total_factor))
-
-        if h_bar * w_bar > smart_resize_max_pixels:
-            beta = math.sqrt((height * width) / smart_resize_max_pixels)
-            h_bar = max(
-                total_factor, math.floor(height / beta / total_factor) * total_factor
-            )
-            w_bar = max(
-                total_factor, math.floor(width / beta / total_factor) * total_factor
-            )
-        elif h_bar * w_bar < smart_resize_min_pixels:
-            beta = math.sqrt(smart_resize_min_pixels / (height * width))
-            h_bar = math.ceil(height * beta / total_factor) * total_factor
-            w_bar = math.ceil(width * beta / total_factor) * total_factor
-
-        return w_bar, h_bar
-
     def _target_ratios(self, min_tiles: int, max_tiles: int) -> list[tuple[int, int]]:
         ratios = [
             (w, h)
@@ -614,7 +579,6 @@ class Lfm2VLForConditionalGeneration(
     IsHybrid,
 ):
     supports_tower_connector_lora = True
-    merge_by_field_config = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={

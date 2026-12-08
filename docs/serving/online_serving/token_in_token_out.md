@@ -129,7 +129,8 @@ The server returns a 400 for:
 - An unsupported `output_mode` value.
 - A multimodal feature with neither payload data nor metadata. Render with
   `mm_payload: "tensors"` to include the payload. Metadata-only inputs require
-  `ec_transfer_params` and the model's position metadata.
+  the model's item metadata and either `ec_transfer_params` or a remote prefill
+  handoff to a multimodal KV consumer.
 
 For using `output_mode` with separate prefill and decode pools, see [Disaggregated Prefilling](../../features/disagg_prefill.md#generate-api-output-modes).
 
@@ -153,7 +154,7 @@ The final output of every choice carries `weight_versions`, the label of the wei
 A request can carry media in two ways, and can use both at once:
 
 - `content_parts`: raw media (`image_url`, `audio_url` or `video_url`, each with an optional `uuid`). `token_ids` holds one placeholder token per item, and the server expands it.
-- `features`: items whose placeholders are already expanded in `token_ids`, at the ranges given in `mm_placeholders`. Include the processed tensors in `kwargs_data`, or provide `mm_metadata` with `ec_transfer_params` for a supported prefill flow. Hashes alone do not provide a payload for `/inference/v1/generate`.
+- `features`: items whose placeholders are already expanded in `token_ids`, at the ranges given in `mm_placeholders`. Send processed tensors in `kwargs_data` or by reference in `kwargs_refs`. A supported EC or KV transfer can use `mm_metadata`. Hashes alone do not provide a payload for `/inference/v1/generate`.
 
 When both are set, every `content_parts` placeholder must come after the last `features` range. Only the tokens after that range are processed, so the expanded runs before it are left as they are. Models that insert media at the start of the prompt (such as PaliGemma, BLIP-2 and Molmo) would place a new item right after that range without an error, so don't combine the two fields for them.
 
@@ -195,7 +196,76 @@ turn2 = httpx.post(url, json={
 }).json()
 ```
 
-With `return_token_ids`, the response carries `mm_hashes` next to `mm_placeholders`: the processor cache key of each item, in the same order. Keep these values unchanged alongside the payload. They cannot replace `kwargs_data` in a generate request, even if an earlier request filled the processor cache.
+With `return_token_ids`, the response carries `mm_hashes` next to `mm_placeholders`: the processor cache key of each item, in the same order. Keep these values unchanged alongside the payload. Hashes alone are insufficient even if an earlier request filled the processor cache.
+
+### Processed tensors in object storage
+
+A client that already has an item's processed tensors, such as an RL trainer on another node, can upload them to an S3-compatible store and send a reference in `features.kwargs_refs` instead of inlining them in `kwargs_data`. The tensors then skip the request body and any gateway in front of vLLM. The server downloads each object, checks its size and SHA-256 digest, and rebuilds the model's field metadata before it submits the request to the engine.
+
+Each object holds one item, saved with `safetensors.torch.save`. Its tensors are the ones this server's multimodal processor produces for that item, under the same names and dtypes and with their batch dimension, so the same tensors that `/render` returns in `kwargs_data`. The client doesn't need vLLM, but the tensors can differ from what the model's Hugging Face processor returns. For example, Qwen3-VL with the default `mm_device_do_normalize` normalizes on the GPU, so its object holds a `uint8` `pixel_values` and an `image_grid_thw` of shape `[1, 3]`:
+
+```python
+import hashlib
+
+import boto3
+from safetensors.torch import save
+
+payload = save({"pixel_values": pixel_values, "image_grid_thw": image_grid_thw})
+key = f"rollouts/{request_id}/image-0"
+boto3.client("s3").put_object(Bucket="mm-tensors", Key=key, Body=payload)
+
+features = {
+    "mm_hashes": {"image": [image_hash]},
+    "mm_placeholders": {"image": [{"offset": 15, "length": 64}]},
+    "kwargs_refs": {
+        "image": [{
+            "uri": f"s3://mm-tensors/{key}",
+            "format": "safetensors-v1",
+            "nbytes": len(payload),
+            "digest": hashlib.sha256(payload).hexdigest(),
+        }]
+    },
+}
+```
+
+Like `kwargs_data`, each `kwargs_refs` list is parallel to `mm_hashes`, and a `null` entry falls back to inline data or metadata. An item can't set both `kwargs_refs` and `kwargs_data`. `mm_metadata` for a referenced item may only repeat fields of its object with the same values. The `mm_hashes` entry stays the cache key, so give different content different hashes.
+
+`kwargs_refs` are off by default. Enable them at startup with `--mm-tensor-refs-config`; a server started without it rejects them with a 400:
+
+```bash
+vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
+    --mm-tensor-refs-config '{"s3_allowed_uri_prefix": "s3://mm-tensors/rollouts"}'
+```
+
+To load referenced tensors from Azure Blob Storage instead (or alongside S3), set `azure_allowed_uri_prefix` and pass `az://container/blob` URIs in `kwargs_refs`:
+
+```bash
+AZURE_STORAGE_ACCOUNT_NAME=myaccount \
+vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
+    --mm-tensor-refs-config '{"azure_allowed_uri_prefix": "az://mm-tensors/rollouts"}'
+```
+
+The config's fields are:
+
+- `s3_allowed_uri_prefix`: the `s3://bucket/prefix` that every S3 reference must be under.
+- `azure_allowed_uri_prefix`: the `az://container/prefix` that every Azure Blob reference must be under. At least one of `s3_allowed_uri_prefix` or `azure_allowed_uri_prefix` is required.
+- `max_object_bytes`: the largest object the server downloads. Default: 1 GiB.
+- `max_request_bytes`: the largest total size of the objects one request references. A request over it fails with a 400 before anything is downloaded. Default: 1 GiB.
+- `max_reserved_bytes`: the memory one API server reserves for referenced tensors. Each request reserves twice the declared size of its objects, for the downloaded bytes and the decoded tensors, and keeps the reservation until it finishes, even if the client disconnects. Requests wait in arrival order until their reservation fits. It must be at least twice `max_request_bytes`. Default: 8 GiB.
+- `max_concurrent_reads`: how many requests per API server can download references at once. Default: 32.
+
+The endpoint and credentials come from the server's environment, never from the request:
+
+- **S3**: `S3_ENDPOINT_URL` if set, otherwise the standard boto3 configuration (for example `AWS_ENDPOINT_URL_S3`, or `addressing_style` in the AWS config file). Needs `boto3` installed.
+- **Azure Blob Storage**: `AZURE_STORAGE_CONNECTION_STRING`, or `AZURE_STORAGE_ACCOUNT_NAME` (with optional `AZURE_STORAGE_ENDPOINT_SUFFIX`) paired with `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_ACCOUNT_KEY`, or `DefaultAzureCredential` (managed identity, workload identity, `az login`, or service principal env vars). Needs `azure-storage-blob` and `azure-identity` installed.
+
+The server creates its object-storage client(s) at startup and never deletes objects, so expire them on the client side, for example with a bucket/container lifecycle rule. Only the Python frontend accepts `kwargs_refs`.
+
+Like `kwargs_data`, `kwargs_refs` is meant for clients in one trust domain:
+
+- The server reads objects with its own credentials, so every caller of the endpoint can reference every object the server can read under the allowed prefix. Don't share a prefix between callers that shouldn't see each other's objects.
+- A missing, inaccessible or mismatched object (wrong size or digest) returns the same 422, so a caller can't probe objects it doesn't know. The details are in the server log.
+- The server checks each object's size, digest and fields, but tensors with a shape the model doesn't expect, such as `pixel_values` rows of the wrong width, can still fail inside the engine.
 
 ## Aborting requests
 
@@ -211,3 +281,13 @@ curl -X POST http://localhost:8000/inference/v1/abort_requests \
 The request ID is the `request_id` the server returned: the `X-Request-Id` header or body `request_id` you sent, prefixed with `generate-tokens-`. A missing `request_ids` returns a 400. The response is empty and the abort finishes in the background.
 
 With `--tokens-only`, the same handler is also served at `POST /abort_requests` for existing deployments. That path doesn't require the API key, even when `--api-key` is set. See [Security](../../usage/security.md#unprotected-endpoints-no-api-key-required).
+
+## Rust frontend with a remote generation worker
+
+Set `--remote-generation-url` to the worker’s gRPC address. This requires `--max-model-len` to be the worker’s effective context limit in tokens. Use the same model on both sides. The frontend and worker can use different `--served-model-name` aliases for that model.
+
+```bash
+vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
+```
+
+The frontend sends stop strings to a worker that has a tokenizer, and the worker ends the request on a match. The worker matches stop strings with its own tokenizer and checks them against its own `VLLM_MAX_STOP_STRINGS`, so use the same tokenizer and the same `VLLM_MAX_STOP_STRINGS` on both sides. With a different tokenizer, the frontend may not find a match the worker stopped on, and the stop string stays in the text. With `--skip-tokenizer-init` or `--tokens-only` on the worker, the frontend matches stop strings itself and cancels the request. The frontend reads this from the worker's `vllm.Control` service whenever the worker turns serving, and matches stop strings itself if that read fails. Where that service is not reachable, for example behind a gateway that routes only `vllm.Inference`, the frontend assumes a tokenizer, so a worker without one returns an error for stop strings; route `vllm.Control` to such workers.
