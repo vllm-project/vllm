@@ -16,10 +16,13 @@ import time
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
+import torch
 
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -646,3 +649,73 @@ def test_abort_deferred_async_load_frees_after_inflight_step():
         scheduler.update_from_output(output, _make_model_runner_output(output))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() > num_free_held
+
+
+def test_abort_keeps_retained_detached_checkpoint_until_fence():
+    """A detached prefill checkpoint holds its step-retained reference and the
+    running request's retained-checkpoint reference. Aborting the request
+    while its steps are in flight must not return the checkpoint to the pool
+    before the fence; afterwards each reference is released exactly once."""
+    scheduler = create_scheduler(
+        model=MODEL,
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=16,
+        ),
+        prefix_cache_retention_interval=0,
+    )
+    scheduler.defer_block_free = True
+    pool = scheduler.kv_cache_manager.block_pool
+    mamba = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
+    num_free_initially = pool.get_num_free_blocks()
+
+    request, out0, out1 = _setup_request_with_inflight_step(scheduler)
+    req_id = request.request_id
+    # Step 1 exports the prompt checkpoint at 32 into a detached block.
+    offset, block_id = out0.mamba_prefill_checkpoints[1][req_id]
+    assert offset == 32
+    checkpoint = pool.blocks[block_id]
+    assert checkpoint.block_hash_num_tokens == 32
+    assert mamba._retained_checkpoints[req_id] == (32, checkpoint)
+    # One step-retained reference (fenced on step 1) plus the retained one.
+    assert checkpoint.ref_cnt == 2
+    assert sum(blocks.count(checkpoint) for _, blocks in scheduler.deferred_frees) == 1
+
+    def assert_not_reusable():
+        assert checkpoint.ref_cnt > 0
+        free = pool.free_block_queue.get_all_free_blocks()
+        assert checkpoint not in free
+        # Taking every free block cannot hand out the checkpoint either.
+        taken = pool.get_new_blocks(len(free))
+        assert checkpoint not in taken
+        pool.free_blocks(taken)
+
+    # External abort while steps 1 and 2 are both in flight.
+    scheduler.finish_requests(req_id, RequestStatus.FINISHED_ABORTED)
+    assert req_id not in mamba._retained_checkpoints
+    assert checkpoint.ref_cnt == 2
+    assert sum(blocks.count(checkpoint) for _, blocks in scheduler.deferred_frees) == 2
+    assert_not_reusable()
+
+    # Step 1 is processed: the step-retained reference is released; step 2
+    # may still write the request's blocks, so the retained one is kept.
+    scheduler.update_from_output(out0, _make_model_runner_output(out0))
+    assert checkpoint.ref_cnt == 1
+    assert sum(blocks.count(checkpoint) for _, blocks in scheduler.deferred_frees) == 1
+    assert_not_reusable()
+
+    # Step 2 is processed: everything is released exactly once.
+    scheduler.update_from_output(out1, _make_model_runner_output(out1))
+    assert not scheduler.deferred_frees
+    assert checkpoint.ref_cnt == 0
+    free = pool.free_block_queue.get_all_free_blocks()
+    assert len(free) == len({block.block_id for block in free})
+    assert free.count(checkpoint) == 1
+    assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
+    assert pool.get_num_free_blocks() == num_free_initially
+    # Released still cached, so a later request can hit it.
+    assert pool.get_cached_block(request.block_hashes[1], [1]) == [checkpoint]
