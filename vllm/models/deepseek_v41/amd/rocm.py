@@ -1156,24 +1156,30 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        if (
-            self.akr is not None
-            and index_q is not None
-            and not akr_indexer.dispatch(self, index_q, index_q_scale, index_weights)
-        ):
-            # amd_kernels route `indexer` (indexer.mxfp4_indexer_topk) did
-            # every row of this step's indexer
-            index_q = None
-        super()._sparse_indexer_and_attn(
-            hidden_states,
-            index_q,
-            index_q_scale,
-            index_weights,
-            q,
-            kv,
-            positions,
-            out,
-        )
+        try:
+            if (
+                self.akr is not None
+                and index_q is not None
+                and not akr_indexer.dispatch(
+                    self, index_q, index_q_scale, index_weights
+                )
+            ):
+                # amd_kernels route `indexer` (indexer.mxfp4_indexer_topk) did
+                # every row of this step's indexer
+                index_q = None
+            super()._sparse_indexer_and_attn(
+                hidden_states,
+                index_q,
+                index_q_scale,
+                index_weights,
+                q,
+                kv,
+                positions,
+                out,
+            )
+        finally:
+            if self.akr is not None and self.indexer is not None:
+                self.indexer.indexer_op.skip_decode = False
 
     def _split_qkv_and_norm(
         self, qr_kv: torch.Tensor

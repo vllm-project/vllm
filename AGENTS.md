@@ -49,7 +49,7 @@ PR description, commit, and documentation requirements are in the [agent workflo
 
 ## Commands
 
-Use `uv` and `.venv/bin/python`; never system `python3` or bare `pip`. Run `pre-commit run` before committing. Environment setup, tests, linting, docstring format, and commit conventions are in the [agent workflow guide](docs/contributing/agent-workflow.md).
+Use `uv` and `.venv/bin/python`; never system `python3` or bare `pip`. For performance work, use Python 3.14.4+ or 3.13.13+, never 3.12 or older ([why](docs/contributing/agent-workflow.md#environment-setup)). Run `pre-commit run` before committing. Environment setup, tests, linting, docstring format, and commit conventions are in the [agent workflow guide](docs/contributing/agent-workflow.md).
 
 ## Domain-Specific Guides
 
