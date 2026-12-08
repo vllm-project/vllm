@@ -496,6 +496,8 @@ Note: Default multimodal LoRAs are currently only available for `.generate` and 
 
 vLLM supports PEFT sequence-classification adapters that save a complete, single-layer linear classification head through `modules_to_save`. The saved module must be named `score` or `classifier`.
 
+For `SEQ_CLS` and `TOKEN_CLS` adapters, PEFT can list `pre_classifier` even when the base model has no such layer. vLLM accepts these adapters when the checkpoint contains no `pre_classifier` weights.
+
 See [classification_with_lora_offline.py](../../examples/pooling/classify/classification_with_lora_offline.py) for an offline classification example using a LoRA adapter.
 
 To batch adapters with different `num_labels`, set the maximum number of labels:
