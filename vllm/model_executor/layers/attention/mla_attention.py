@@ -260,6 +260,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     get_and_maybe_dequant_weights,
+    get_fp8_min_max,
     kFp8Dynamic64Sym,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
@@ -1360,15 +1361,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     "Group FP8 output quant requested but "
                     "quant_group_size not passed through custom op"
                 )
-                finfo = torch.finfo(_FP8_DTYPE)
+                fp8_min, fp8_max = get_fp8_min_max()
                 torch.ops._C.per_token_group_fp8_quant(
                     actual,
                     quant_output[:quant_idx],
                     output_block_scale[:quant_idx],
                     quant_group_size,
                     1e-10,  # eps
-                    finfo.min,
-                    finfo.max,
+                    fp8_min,
+                    fp8_max,
                     quant_scale_ue8m0,
                     quant_col_major,
                     quant_tma_aligned,

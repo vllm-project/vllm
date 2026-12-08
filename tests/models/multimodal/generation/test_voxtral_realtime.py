@@ -185,6 +185,9 @@ def _assert_expected_text(outputs) -> None:
 
 
 @pytest.mark.parametrize(
+    "attention_backend", [None, "TRITON_ATTN"], ids=["auto", "triton"]
+)
+@pytest.mark.parametrize(
     "kv_cache_dtype",
     [
         "auto",
@@ -197,12 +200,13 @@ def _assert_expected_text(outputs) -> None:
     ],
 )
 def test_voxtral_realtime_forward(
-    audio_assets, tokenizer, vllm_runner, monkeypatch, kv_cache_dtype
+    audio_assets, tokenizer, vllm_runner, monkeypatch, kv_cache_dtype, attention_backend
 ):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
     vllm_kwargs = {**ENGINE_CONFIG, "kv_cache_dtype": kv_cache_dtype}
     vllm_kwargs["model_name"] = vllm_kwargs.pop("model")
+    vllm_kwargs["attention_config"] = {"backend": attention_backend}
 
     with vllm_runner(**vllm_kwargs) as vllm_model:
         assert_encoder_kv_cache_spec(vllm_model.llm, kv_cache_dtype)
