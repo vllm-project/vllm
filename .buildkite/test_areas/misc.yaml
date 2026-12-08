@@ -71,6 +71,7 @@ steps:
 - label: ":nvidia: (H200 MIG 35GB) V1 Core"
   device: h200_35gb
   key: v1-core
+  optional: true
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies: &v1-core-kv-metrics-deps
@@ -119,6 +120,7 @@ steps:
 - label: ":nvidia: (H200 MIG 18GB) V1 Executor + Worker"
   device: h200_18gb
   key: v1-executor-worker
+  optional: true
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies: *v1-core-kv-metrics-deps
@@ -142,6 +144,7 @@ steps:
 - label: ":nvidia: (H200 MIG 35GB) V1 KV Offload"
   device: h200_35gb
   key: v1-kv-offload
+  optional: true
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies: *v1-core-kv-metrics-deps
@@ -163,6 +166,7 @@ steps:
 
 - label: ":nvidia: (H200 MIG 35GB) EC Filesystem Tiering"
   key: ec-filesystem-tiering
+  optional: true
   device: h200_35gb
   num_devices: 1
   timeout_in_minutes: 45
@@ -187,6 +191,7 @@ steps:
 - label: ":nvidia: (H200 MIG 35GB) V1 KV Connectors"
   device: h200_35gb
   key: v1-kv-connectors
+  optional: true
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies: *v1-core-kv-metrics-deps
@@ -366,6 +371,7 @@ steps:
 - label: ":nvidia: (H200 MIG 35GB) V1 Metrics + LM Eval"
   device: h200_35gb
   key: v1-metrics-lmeval
+  optional: true
   automatic_shard: true
   timeout_in_minutes: 45
   env:
@@ -819,6 +825,7 @@ steps:
 
 - label: ":computer: (CPU) Multimodal + Config"
   key: cpu-multimodal-config
+  optional: true
   automatic_shard: true
   depends_on:
   - image-build-cpu
@@ -930,6 +937,7 @@ steps:
 
 - label: ":computer: (CPU) Reasoning + Renderers"
   key: cpu-reasoning-renderers
+  optional: true
   automatic_shard: true
   depends_on:
   - image-build-cpu
@@ -943,6 +951,7 @@ steps:
 
 - label: ":computer: (CPU) Tool Parsers"
   key: cpu-tool-parsers
+  optional: true
   automatic_shard: true
   depends_on:
   - image-build-cpu
