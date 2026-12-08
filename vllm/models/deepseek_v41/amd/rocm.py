@@ -149,7 +149,7 @@ def apply_pre_quantized_block_scaled_mm(
     the wq_b-style column/replicated linears: their output is the local
     TP shard, so no all-reduce is needed.
     """
-    from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
+    from vllm.model_executor.kernels.linear.fp8.block_base import (
         FP8BlockParams,
     )
 
@@ -1110,8 +1110,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         shared path.
         """
         from vllm._aiter_ops import rocm_aiter_ops
-        from vllm.model_executor.kernels.linear.scaled_mm import (
-            Fp8BlockScaledMMLinearKernel,
+        from vllm.model_executor.kernels.linear.fp8 import (
+            Fp8BlockLinearKernel,
         )
 
         if not rocm_aiter_ops.is_linear_fp8_enabled():
@@ -1122,7 +1122,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             linears.append(self.indexer.wq_b)
         for linear in linears:
             kernel = getattr(getattr(linear, "quant_method", None), "fp8_linear", None)
-            if not isinstance(kernel, Fp8BlockScaledMMLinearKernel):
+            if not isinstance(kernel, Fp8BlockLinearKernel):
                 return False
         return True
 
@@ -1154,24 +1154,30 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        if (
-            self.akr is not None
-            and index_q is not None
-            and not akr_indexer.dispatch(self, index_q, index_q_scale, index_weights)
-        ):
-            # amd_kernels route `indexer` (indexer.mxfp4_indexer_topk) did
-            # every row of this step's indexer
-            index_q = None
-        super()._sparse_indexer_and_attn(
-            hidden_states,
-            index_q,
-            index_q_scale,
-            index_weights,
-            q,
-            kv,
-            positions,
-            out,
-        )
+        try:
+            if (
+                self.akr is not None
+                and index_q is not None
+                and not akr_indexer.dispatch(
+                    self, index_q, index_q_scale, index_weights
+                )
+            ):
+                # amd_kernels route `indexer` (indexer.mxfp4_indexer_topk) did
+                # every row of this step's indexer
+                index_q = None
+            super()._sparse_indexer_and_attn(
+                hidden_states,
+                index_q,
+                index_q_scale,
+                index_weights,
+                q,
+                kv,
+                positions,
+                out,
+            )
+        finally:
+            if self.akr is not None and self.indexer is not None:
+                self.indexer.indexer_op.skip_decode = False
 
     def _split_qkv_and_norm(
         self, qr_kv: torch.Tensor
