@@ -84,6 +84,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory impo
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
     DEFAULT_TRANSFER_TIMEOUT_S,
 )
+from vllm.utils import network_utils
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import (
@@ -2287,59 +2288,54 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
 
 
 @pytest.mark.asyncio
-async def test_sender_listener_drops_malformed_frames(monkeypatch):
-    """The sender listener must survive ZMQ envelopes with unexpected
-    frame counts (e.g. from a malicious peer) without terminating."""
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector", kv_role="kv_producer"
+async def test_sender_listener_recovers_after_dropped_frames():
+    vllm_config = _make_worker_vllm_config(
+        "kv_producer", kv_connector_extra_config={"kv_lease_duration": 30}
     )
 
     with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        prefill_connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            _make_test_kv_cache_config(),
-        )
-        prefill_worker = prefill_connector.connector_worker
-        prefill_worker.kv_caches_base_addr = [0x1000]
-        prefill_worker.block_len_per_layer = [4096]
-        prefill_worker.kv_block_len_per_layer = [4096]
-        prefill_worker.registered_layer_names = ["model.layers.0.self_attn"]
-        prefill_worker.registered_layer_indices = [0]
+        worker = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert worker is not None
+        try:
+            heartbeat = msgspec.msgpack.encode(
+                MooncakeLeaseHeartbeat(lease_transfer_ids=["xfer-1"])
+            )
+            mock_sock = AsyncMock(spec=zmq.asyncio.Socket)
+            mock_sock.bind_to_random_port.return_value = 9999
+            mock_sock.recv_multipart = AsyncMock(
+                side_effect=[
+                    [b"id", b"frame1", b"frame2"],
+                    [b"single-frame"],
+                    [b"lease-peer", heartbeat],
+                    zmq.ContextTerminated(),
+                ]
+            )
+            mock_sock.send_multipart = AsyncMock()
 
-        origin_sender_loop = prefill_worker.sender_loop
-        prefill_worker.sender_loop = asyncio.get_event_loop()
+            with (
+                patch.object(worker, "register_worker_with_bootstrap"),
+                patch.object(
+                    type(worker.async_zmq_ctx), "socket", return_value=mock_sock
+                ),
+                patch.object(network_utils, "time", create=True) as clock,
+                patch.object(mooncake_connector.logger, "warning") as warn,
+            ):
+                clock.monotonic.return_value = 1.0
+                await worker._mooncake_sender_listener(threading.Event())
 
-        mock_sock = AsyncMock(spec=zmq.asyncio.Socket)
-        # Simulate: 3-frame malformed message, then a ContextTerminated to
-        # cleanly exit the listener loop.
-        mock_sock.recv_multipart = AsyncMock(
-            side_effect=[
-                [b"id", b"frame1", b"frame2"],  # malformed (3 frames)
-                [b"single-frame"],  # malformed (1 frame)
-                zmq.ContextTerminated(),
-            ]
-        )
-        mock_sock.bind_to_random_port = MagicMock(return_value=9999)
-        mock_sock.close = MagicMock()
-
-        ready_event = MagicMock()
-        ready_event.set = MagicMock()
-
-        with (
-            patch.object(prefill_worker, "register_worker_with_bootstrap"),
-            patch.object(
-                type(prefill_worker.async_zmq_ctx), "socket", return_value=mock_sock
-            ),
-        ):
-            await prefill_worker._mooncake_sender_listener(ready_event)
-        assert mock_sock.recv_multipart.await_count == 3
-
-        assert not prefill_worker.reqs_need_send
-
-        prefill_worker.sender_loop = origin_sender_loop
-        prefill_worker.shutdown()
+            assert not worker.reqs_need_send
+            assert mock_sock.send_multipart.await_count == 1
+            warn.assert_called_once()
+            peer, response = mock_sock.send_multipart.await_args.args[0]
+            assert peer == b"lease-peer"
+            assert msgspec.msgpack.decode(
+                response, type=MooncakeXferResponse
+            ) == MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+        finally:
+            worker.shutdown()
+            _stub_worker_shutdown(worker, lambda: None)
 
 
 @pytest.mark.asyncio

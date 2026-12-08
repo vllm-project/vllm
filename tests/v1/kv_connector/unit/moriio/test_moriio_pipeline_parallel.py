@@ -5,8 +5,9 @@
 import itertools
 import socket
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
 import pytest
@@ -439,6 +440,35 @@ def _write_done(transfer_id, pp_rank, tp_rank=0, num_writers=4):
         "num_writers": num_writers,
         "sender": [pp_rank, tp_rank],
     }
+
+
+@pytest.mark.usefixtures("consumer_role")
+def test_notify_listener_dispatches_after_empty_receive(monkeypatch):
+    payload = msgspec.msgpack.encode(_write_done("t", 0, num_writers=1))
+    sock = Mock()
+    sock.recv_multipart.side_effect = [[], [b"prefill", payload], GeneratorExit]
+    errors = []
+
+    @contextmanager
+    def notify_socket(*_):
+        try:
+            yield sock
+        except GeneratorExit:
+            pass
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(moriio_engine, "zmq_ctx", notify_socket)
+    wrapper = MoRIIOWrapper()
+    wrapper.notify_port = NOTIFY_PORT
+
+    wrapper.async_wait_reqid()
+
+    assert wrapper.notify_thread is not None
+    wrapper.notify_thread.join(timeout=5)
+    assert not wrapper.notify_thread.is_alive()
+    assert not errors
+    assert wrapper.pop_finished_write_req_ids() == {"t"}
 
 
 @pytest.mark.usefixtures("consumer_role")

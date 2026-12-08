@@ -108,7 +108,12 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
+from vllm.utils.network_utils import (
+    ZmqRouterFrameValidator,
+    get_ip,
+    make_zmq_path,
+    make_zmq_socket,
+)
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -2664,6 +2669,7 @@ class MooncakeConnectorWorker:
             sock.setsockopt(zmq.LINGER, 0)
         # Per-request tasks avoid readiness HoL; transfer concurrency stays bounded.
         sender_tasks: set[asyncio.Task[None]] = set()
+        frame_validator = ZmqRouterFrameValidator(logger)
         try:
             self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
             logger.debug(
@@ -2677,12 +2683,7 @@ class MooncakeConnectorWorker:
             ready_event.set()
             while True:
                 frames = await sock.recv_multipart()
-                if len(frames) != 2:
-                    logger.warning(
-                        "Dropped malformed ZMQ envelope with %d frame(s) "
-                        "(expected 2). Possible malicious peer.",
-                        len(frames),
-                    )
+                if not frame_validator.is_valid(frames):
                     continue
                 identity, metadata_bytes = frames
                 # Handle lease control inline so it never queues behind transfers.
@@ -3850,6 +3851,7 @@ class MooncakeConnectorWorker:
                         zmq.RCVTIMEO,
                         (self.worker_config.abort_request_timeout + 60) * 1000,
                     )
+                    # Send one payload frame. The ROUTER adds the identity.
                     await sock.send(encoded_data)
                     while True:
                         ret_msg = await _recv_unless_lost(sock, monitor)
@@ -4149,6 +4151,7 @@ class MooncakeConnectorWorker:
             ) as sock:
                 # Wait for the reply: linger=0 drops a message still unsent.
                 sock.setsockopt(zmq.RCVTIMEO, int(self._kv_lease_duration / 6 * 1000))
+                # The heartbeat uses the same single-frame payload as a pull.
                 await sock.send(payload)
                 response = self._xfer_resp_decoder.decode(await sock.recv())
         except zmq.ContextTerminated:
