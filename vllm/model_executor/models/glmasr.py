@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAlias
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers import BatchFeature
 from transformers.models.glmasr import GlmAsrConfig, GlmAsrProcessor
 from transformers.models.whisper import WhisperFeatureExtractor
@@ -17,7 +15,6 @@ from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
 from vllm.inputs import ModalityData, MultiModalDataDict, PromptType, TokensPrompt
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import (
@@ -27,6 +24,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -54,6 +52,12 @@ from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .glmasr_utils import (
     DEFAULT_CONV_PARAMS,
@@ -75,8 +79,6 @@ from .utils import (
     maybe_prefix,
 )
 from .whisper import ISO639_1_SUPPORTED_LANGS, _create_fake_bias_for_k_proj
-
-logger = init_logger(__name__)
 
 
 class GlmAsrEncoderRotaryEmbedding(nn.Module):
@@ -380,18 +382,6 @@ class GlmAsrEncoderLayer(nn.Module):
         return hidden_states
 
 
-_MAX_GRAPH_TOKENS = 4096
-_MAX_GRAPH_SEGS = 64
-
-
-def _graph_tok_ladder(max_tokens: int = _MAX_GRAPH_TOKENS) -> list[int]:
-    ladder = list(range(128, min(2048, max_tokens) + 1, 256))
-    ladder += list(range(2304, min(4096, max_tokens) + 1, 512))
-    if ladder[-1] < max_tokens:
-        ladder.append(max_tokens)
-    return ladder
-
-
 class GlmAsrEncoder(nn.Module):
     """Optimized GLM-ASR Audio Encoder with vLLM native implementation.
 
@@ -459,19 +449,6 @@ class GlmAsrEncoder(nn.Module):
 
         # Rotary position embeddings
         self.rotary_emb = GlmAsrEncoderRotaryEmbedding(config)
-        self._graph_tok_ladder = _graph_tok_ladder()
-        self._graphs: dict[tuple[int, int], tuple[Any, ...]] = {}
-        self._full_graphs: dict[int, tuple[Any, ...]] = {}
-        self._graph_pool = None
-        self._graphs_ready = False
-        self._use_graph = os.environ.get(
-            "GLMASR_PACKED_GRAPH", "1"
-        ).strip().lower() not in ("0", "false", "off", "no")
-        if self.layers[0].self_attn.attn.attn_backend not in (
-            AttentionBackendEnum.FLASH_ATTN,
-            AttentionBackendEnum.TORCH_SDPA,
-        ):
-            self._use_graph = False
 
     def _get_feat_extract_output_lengths(
         self, input_lengths: torch.Tensor
@@ -493,268 +470,7 @@ class GlmAsrEncoder(nn.Module):
 
         return output_lengths_conv1, output_lengths_conv2
 
-    # ---------- CUDA graphs ----------
-    def _tok_bucket(self, n: int) -> int | None:
-        for bucket in self._graph_tok_ladder:
-            if bucket >= n:
-                return bucket
-        return None
-
-    def _graph_maxlen(self, n: int) -> torch.Tensor:
-        return torch.tensor(n, dtype=torch.int32)
-
-    def _layers_forward(self, x, cos, sin, cu_seqlens, max_seqlen):
-        for layer in self.layers:
-            x = layer(x, cos, sin, cu_seqlens, max_seqlen)
-        return self.norm(x)
-
-    def _full_forward(self, feats, cos, sin, cu_seqlens, max_seqlen, tokens):
-        hidden_states = F.gelu(self.conv1(feats))
-        hidden_states = F.gelu(self.conv2(hidden_states)).transpose(1, 2)
-        packed = hidden_states[0, :tokens]
-        return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
-
-    @torch.inference_mode()
-    def _capture_full_graphs(self) -> None:
-        mel_bins = self.conv1.in_channels
-        device = self.conv1.weight.device
-        dtype = self.conv1.weight.dtype
-        for tokens in reversed(self._graph_tok_ladder):
-            if tokens > 2048:
-                continue
-            feats = torch.zeros(1, mel_bins, 2 * tokens + 2, dtype=dtype, device=device)
-            rotary = self.rotary_emb(tokens)
-            cos = rotary.cos().to(dtype=dtype)
-            sin = rotary.sin().to(dtype=dtype)
-            cu_seqlens = torch.tensor(
-                [0, tokens, tokens], dtype=torch.int32, device=device
-            )
-            max_seqlen = self._graph_maxlen(tokens)
-            for _ in range(2):
-                self._full_forward(feats, cos, sin, cu_seqlens, max_seqlen, tokens)
-            torch.accelerator.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._graph_pool):
-                out = self._full_forward(
-                    feats, cos, sin, cu_seqlens, max_seqlen, tokens
-                )
-            if self._graph_pool is None:
-                self._graph_pool = graph.pool()
-            self._full_graphs[tokens] = (
-                graph,
-                feats,
-                cos,
-                sin,
-                cu_seqlens,
-                max_seqlen,
-                out,
-            )
-        torch.accelerator.synchronize()
-        torch.accelerator.empty_cache()
-
-    @torch.inference_mode()
-    def _capture_transformer_graphs(self) -> None:
-        device = self.conv1.weight.device
-        dtype = self.conv1.weight.dtype
-        hidden = self.config.hidden_size
-        rotary_half = self.rotary_emb(1).size(-1)
-        for tokens in self._graph_tok_ladder:
-            x = torch.zeros(tokens, hidden, dtype=dtype, device=device)
-            cos = torch.zeros(tokens, rotary_half, dtype=dtype, device=device)
-            sin = torch.zeros_like(cos)
-            cu_seqlens = torch.zeros(
-                _MAX_GRAPH_SEGS + 2, dtype=torch.int32, device=device
-            )
-            cu_seqlens[1:] = tokens
-            max_seqlen = self._graph_maxlen(tokens)
-            for _ in range(2):
-                self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
-            torch.accelerator.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._graph_pool):
-                out = self._layers_forward(x, cos, sin, cu_seqlens, max_seqlen)
-            if self._graph_pool is None:
-                self._graph_pool = graph.pool()
-            self._graphs[tokens] = (graph, x, cos, sin, cu_seqlens, out)
-        torch.accelerator.synchronize()
-        torch.accelerator.empty_cache()
-
-    def _ensure_graphs(self) -> None:
-        if self._graphs_ready or not self._use_graph:
-            return
-        self._graphs_ready = True
-        if torch.cuda.is_current_stream_capturing():
-            self._use_graph = False
-            return
-        try:
-            self._capture_full_graphs()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("GLM-ASR full graph capture failed: %s", exc)
-            self._full_graphs = {}
-            torch.accelerator.empty_cache()
-        try:
-            self._capture_transformer_graphs()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("GLM-ASR packed graph capture failed: %s", exc)
-            self._graphs = {}
-            self._use_graph = False
-            torch.accelerator.empty_cache()
-        for item in self._full_graphs.values():
-            item[0].replay()
-        for item in self._graphs.values():
-            item[0].replay()
-        torch.accelerator.synchronize()
-        try:
-            warm_items = 32
-            warm_frames = 400
-            feats = torch.zeros(
-                warm_items,
-                self.conv1.in_channels,
-                warm_frames + 2,
-                dtype=self.conv1.weight.dtype,
-                device=self.conv1.weight.device,
-            )
-            lens = torch.full((warm_items,), warm_frames, dtype=torch.long)
-            self.forward(feats, lens)
-            torch.accelerator.synchronize()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("GLM-ASR graph warmup failed: %s", exc)
-        logger.info(
-            "GLM-ASR packed graphs: full=%d transformer=%d",
-            len(self._full_graphs),
-            len(self._graphs),
-        )
-
-    def _run_full_graph(self, input_features: torch.Tensor, n: int):
-        tokens = self._tok_bucket(n)
-        item = self._full_graphs.get(tokens) if tokens is not None else None
-        if item is None:
-            return None
-        graph, feats, cos, sin, cu_seqlens, _, out = item
-        if input_features.size(2) > feats.size(2):
-            return None
-        feats.zero_()
-        feats[:, :, : input_features.size(2)].copy_(input_features)
-        cu_seqlens[1] = n
-        cu_seqlens[2] = tokens
-        graph.replay()
-        return out[:n].clone()
-
-    def _run_transformer(self, packed, cos, sin, cu_seqlens, max_seqlen):
-        if not self._use_graph or not self._graphs:
-            return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
-        num_tokens = packed.size(0)
-        tokens = self._tok_bucket(num_tokens)
-        item = self._graphs.get(tokens) if tokens is not None else None
-        if item is None:
-            return self._layers_forward(packed, cos, sin, cu_seqlens, max_seqlen)
-        graph, x_buf, cos_buf, sin_buf, cu_buf, out = item
-        x_buf.zero_()
-        x_buf[:num_tokens].copy_(packed)
-        cos_buf.zero_()
-        sin_buf.zero_()
-        cos_buf[:num_tokens].copy_(cos)
-        sin_buf[:num_tokens].copy_(sin)
-        cu_buf.zero_()
-        cu_buf[: cu_seqlens.numel()].copy_(cu_seqlens)
-        cu_buf[cu_seqlens.numel() :].fill_(num_tokens)
-        graph.replay()
-        return out[:num_tokens].clone()
-
     def forward(
-        self,
-        input_features: torch.Tensor,
-        input_lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[int]]:
-        _, output_lengths = self._get_feat_extract_output_lengths(input_lengths)
-        lengths: list[int] = output_lengths.tolist()
-        if not lengths or max(lengths) <= 0:
-            return input_features.new_empty((0, self.config.hidden_size)), lengths
-        if self._use_graph and not self._graphs_ready:
-            self._ensure_graphs()
-        if not self._use_graph:
-            return self._forward_eager(input_features, input_lengths)
-        if len(lengths) == 1 and self._full_graphs:
-            out = self._run_full_graph(input_features, lengths[0])
-            if out is not None:
-                return out, lengths
-        if sum(lengths) > 2 * _MAX_GRAPH_TOKENS or len(lengths) > 2 * _MAX_GRAPH_SEGS:
-            # Large batches lose more to chunking than the graphs save.
-            return self._forward_eager(input_features, input_lengths)
-
-        raw_input_lengths = (
-            input_lengths.tolist()
-            if isinstance(input_lengths, torch.Tensor)
-            else [int(n) for n in input_lengths]
-        )
-        chunks: list[list[int]] = []
-        current: list[int] = []
-        total = 0
-        for index, n in enumerate(lengths):
-            if current and (
-                total + n > _MAX_GRAPH_TOKENS or len(current) >= _MAX_GRAPH_SEGS
-            ):
-                chunks.append(current)
-                current = []
-                total = 0
-            current.append(index)
-            total += n
-        if current:
-            chunks.append(current)
-
-        outputs: list[torch.Tensor] = []
-        for chunk in chunks:
-            chunk_lengths = [lengths[i] for i in chunk]
-            chunk_input_lengths = [raw_input_lengths[i] for i in chunk]
-            max_input_len = max(chunk_input_lengths)
-            hidden_states = F.gelu(
-                self.conv1(input_features[chunk][:, :, : max_input_len + 2])
-            )
-            hidden_states = F.gelu(self.conv2(hidden_states)).transpose(1, 2)
-            time_extent = hidden_states.size(1)
-            if len(chunk) == 1:
-                packed = hidden_states[0, : chunk_lengths[0]]
-            elif all(n == time_extent for n in chunk_lengths):
-                packed = hidden_states.reshape(-1, hidden_states.size(-1))
-            else:
-                valid = torch.arange(time_extent, device="cpu") < torch.tensor(
-                    chunk_lengths
-                ).unsqueeze(1)
-                keep = async_tensor_h2d(
-                    valid.flatten().nonzero().squeeze(1),
-                    device=hidden_states.device,
-                )
-                packed = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(
-                    0, keep
-                )
-
-            non_empty = [n for n in chunk_lengths if n > 0]
-            rotary = self.rotary_emb(max(non_empty))
-            positions_cpu = torch.cat(
-                [torch.arange(n, dtype=torch.long) for n in non_empty]
-            )
-            positions = async_tensor_h2d(positions_cpu, device=hidden_states.device)
-            rotary_cos = rotary.cos().to(dtype=packed.dtype)[positions]
-            rotary_sin = rotary.sin().to(dtype=packed.dtype)[positions]
-            cu_seqlens = async_tensor_h2d(
-                torch.tensor([0, *non_empty], dtype=torch.int32, device="cpu").cumsum(
-                    0, dtype=torch.int32
-                ),
-                device=hidden_states.device,
-            )
-            max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32)
-            outputs.append(
-                self._run_transformer(
-                    packed,
-                    rotary_cos,
-                    rotary_sin,
-                    cu_seqlens,
-                    max_seqlen,
-                )
-            )
-        return torch.cat(outputs, dim=0), lengths
-
-    def _forward_eager(
         self,
         input_features: torch.Tensor,
         input_lengths: torch.Tensor,
@@ -827,6 +543,334 @@ class GlmAsrEncoder(nn.Module):
         weights = _create_fake_bias_for_k_proj(weights, ".k_proj.weight")
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+
+_GLM_AUDIO_CUDAGRAPH_BACKENDS = {
+    AttentionBackendEnum.FLASH_ATTN,
+    AttentionBackendEnum.TRITON_ATTN,
+}
+_GLM_CHUNK_LENGTHS_KEY = "_glm_chunk_lengths"
+_GLM_CHUNK_COUNTS_KEY = "_glm_chunk_counts"
+
+
+class GlmAsrEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
+    """Encoder CUDA graph support for the GLM-ASR audio tower.
+
+    The graph covers the transformer layers and the final norm; the conv
+    stem, packing and RoPE stay eager while replay buffers are prepared.
+    Item specs count merged (post-4:1) tokens per audio, so the manager's
+    budgets stay in LLM placeholder units. Capture buffers are sized for the
+    raw encoder tokens (4x the merged count plus one partial group per chunk)
+    and the per-chunk merge/projector runs in postprocess.
+    """
+
+    audio_tower: "GlmAsrEncoder"
+    config: Any
+    multi_modal_projector: nn.Module
+
+    @staticmethod
+    def _chunk_lengths(mm_kwargs: dict[str, Any]) -> torch.Tensor:
+        lengths = mm_kwargs.get(_GLM_CHUNK_LENGTHS_KEY)
+        if lengths is not None:
+            return torch.as_tensor(lengths, dtype=torch.long).reshape(-1)
+        mask = mm_kwargs.get("feature_attention_mask")
+        if mask is not None:
+            if isinstance(mask, torch.Tensor):
+                return mask.sum(-1, dtype=torch.long).reshape(-1)
+            return torch.cat(
+                [item.sum(-1, dtype=torch.long).reshape(-1) for item in mask]
+            )
+        features = mm_kwargs["input_features"]
+        if isinstance(features, torch.Tensor):
+            return torch.full(
+                (features.shape[0],), features.shape[-1], dtype=torch.long
+            )
+        return torch.cat(
+            [
+                torch.full((feat.shape[0],), feat.shape[-1], dtype=torch.long)
+                for feat in features
+            ]
+        )
+
+    @classmethod
+    def _chunk_counts(cls, mm_kwargs: dict[str, Any]) -> list[int]:
+        num_chunks = int(cls._chunk_lengths(mm_kwargs).numel())
+        return _normalize_chunk_counts(
+            mm_kwargs.get("chunk_counts"), num_chunks=num_chunks
+        )
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        backend = self.audio_tower.layers[0].self_attn.attn.attn_backend
+        supported = backend in _GLM_AUDIO_CUDAGRAPH_BACKENDS
+        return EncoderCudaGraphConfig(
+            modalities=["audio"] if supported else [],
+            buffer_keys=[
+                "hidden_states",
+                "cu_seqlens",
+                "max_seqlen",
+                "rotary_cos",
+                "rotary_sin",
+            ],
+            out_hidden_size=self.config.audio_config.hidden_size,
+            eager_fallback_fast_path=True,
+        )
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        return "audio"
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        return 16, min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        lengths = self._chunk_lengths(mm_kwargs).tolist()
+        counts = self._chunk_counts(mm_kwargs)
+        merge_ratio = (
+            self.config.audio_config.intermediate_size
+            // self.config.audio_config.hidden_size
+        )
+        specs: list[EncoderItemSpec] = []
+        offset = 0
+        for count in counts:
+            merged = 0
+            total_length = 0
+            for length in lengths[offset : offset + count]:
+                raw = (int(length) - 1) // 2 + 1 if length > 0 else 0
+                merged += raw // merge_ratio
+                total_length += int(length)
+            specs.append(EncoderItemSpec(input_size=total_length, output_tokens=merged))
+            offset += count
+        return specs
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        features = mm_kwargs["input_features"]
+        if isinstance(features, list):
+            features = torch.cat(features, dim=0)
+        lengths = self._chunk_lengths(mm_kwargs)
+        counts = self._chunk_counts(mm_kwargs)
+        offsets = [0]
+        for count in counts:
+            offsets.append(offsets[-1] + count)
+        rows: list[int] = []
+        selected_counts: list[int] = []
+        for index in indices:
+            rows.extend(range(offsets[index], offsets[index + 1]))
+            selected_counts.append(counts[index])
+        selected: dict[str, Any] = {
+            "input_features": features[rows],
+            _GLM_CHUNK_LENGTHS_KEY: lengths[rows],
+            _GLM_CHUNK_COUNTS_KEY: selected_counts,
+        }
+        mask = mm_kwargs.get("feature_attention_mask")
+        if mask is not None:
+            if isinstance(mask, torch.Tensor):
+                selected["feature_attention_mask"] = mask[rows]
+            else:
+                flat_mask = [m for item in mask for m in item]
+                selected["feature_attention_mask"] = [flat_mask[i] for i in rows]
+        return selected
+
+    def _encode_raw(
+        self, mm_kwargs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        audio_tower = self.audio_tower
+        features = mm_kwargs["input_features"]
+        if isinstance(features, list):
+            features = torch.cat(features, dim=0)
+        input_lengths = self._chunk_lengths(mm_kwargs)
+        _, output_lengths = audio_tower._get_feat_extract_output_lengths(input_lengths)
+        lengths = output_lengths.tolist()
+        if not lengths or max(lengths) <= 0:
+            hidden = features.new_empty((0, self.config.audio_config.hidden_size))
+            empty = features.new_empty((0, 1))
+            return hidden, empty, empty, empty, empty
+
+        max_input_len = int(input_lengths.max().item())
+        hidden_states = torch.nn.functional.gelu(
+            audio_tower.conv1(features[:, :, : max_input_len + 2])
+        )
+        hidden_states = torch.nn.functional.gelu(audio_tower.conv2(hidden_states))
+        hidden_states = hidden_states.transpose(1, 2)
+        time_extent = hidden_states.size(1)
+        device = hidden_states.device
+        valid: torch.Tensor | None = None
+        if hidden_states.size(0) == 1:
+            packed = hidden_states[0, : lengths[0]]
+        elif all(length == time_extent for length in lengths):
+            packed = hidden_states.reshape(-1, hidden_states.size(-1))
+        else:
+            valid = torch.arange(time_extent, device="cpu") < output_lengths.unsqueeze(
+                1
+            )
+            keep = async_tensor_h2d(valid.flatten().nonzero().squeeze(1), device=device)
+            packed = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(
+                0, keep
+            )
+
+        non_empty = [length for length in lengths if length > 0]
+        rotary = audio_tower.rotary_emb(max(non_empty))
+        positions_cpu = torch.cat(
+            [torch.arange(length, dtype=torch.long) for length in non_empty]
+        )
+        positions = async_tensor_h2d(positions_cpu, device=device)
+        cos = rotary.cos().to(dtype=packed.dtype)[positions]
+        sin = rotary.sin().to(dtype=packed.dtype)[positions]
+        cu_seqlens = async_tensor_h2d(
+            torch.tensor([0, *non_empty], dtype=torch.int32, device="cpu").cumsum(
+                0, dtype=torch.int32
+            ),
+            device=device,
+        )
+        max_seqlen = torch.tensor(max(non_empty), dtype=torch.int32)
+        return packed, cos, sin, cu_seqlens, max_seqlen
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Any, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        del max_frames_per_batch, path, axis_keys
+        hidden_size = self.config.audio_config.hidden_size
+        merge_ratio = self.config.audio_config.intermediate_size // hidden_size
+        # token_budget counts merged tokens; allow one partial group per chunk
+        # and up to four chunks per audio.
+        max_chunks = max(1, max_batch_size) * merge_ratio
+        raw_capacity = token_budget * merge_ratio + merge_ratio * max_chunks
+        rotary_half = self.audio_tower.rotary_emb(1).size(-1)
+        hidden_states = torch.zeros(
+            raw_capacity, hidden_size, device=device, dtype=dtype
+        )
+        rotary_cos = torch.zeros(raw_capacity, rotary_half, device=device, dtype=dtype)
+        rotary_sin = torch.zeros_like(rotary_cos)
+        cu_len = max_chunks + 2
+        segment = min(raw_capacity, 2048)
+        boundaries = list(range(0, raw_capacity, segment)) + [raw_capacity]
+        if len(boundaries) > cu_len:
+            boundaries = [0, raw_capacity]
+            segment = raw_capacity
+        cu_np = torch.full((cu_len,), raw_capacity, dtype=torch.int32)
+        cu_np[: len(boundaries)] = torch.tensor(boundaries, dtype=torch.int32)
+        cu_np[0] = 0
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "hidden_states": hidden_states,
+                "rotary_cos": rotary_cos,
+                "rotary_sin": rotary_sin,
+                "cu_seqlens": cu_np.to(device),
+                "max_seqlen": torch.tensor(segment, dtype=torch.int32),
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        del max_batch_size, max_frames_per_batch, path
+        packed, cos, sin, cu_seqlens, max_seqlen = self._encode_raw(mm_kwargs)
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "hidden_states": packed,
+                "rotary_cos": cos,
+                "rotary_sin": sin,
+                "cu_seqlens": cu_seqlens,
+                "max_seqlen": max_seqlen,
+            }
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        del path
+        hidden_states = values["hidden_states"]
+        cos = values["rotary_cos"]
+        sin = values["rotary_sin"]
+        cu_seqlens = values["cu_seqlens"]
+        max_seqlen = values["max_seqlen"]
+        for layer in self.audio_tower.layers:
+            hidden_states = layer(hidden_states, cos, sin, cu_seqlens, max_seqlen)
+        return self.audio_tower.norm(hidden_states)
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        del path
+        packed, cos, sin, cu_seqlens, max_seqlen = self._encode_raw(mm_kwargs)
+        values = {
+            "hidden_states": packed,
+            "rotary_cos": cos,
+            "rotary_sin": sin,
+            "cu_seqlens": cu_seqlens,
+            "max_seqlen": max_seqlen,
+        }
+        return self.encoder_cudagraph_forward(values)
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        del clone
+        raw = outputs["default"]
+        if batch_mm_kwargs is None:
+            return
+        lengths = self._chunk_lengths(batch_mm_kwargs).tolist()
+        counts = batch_mm_kwargs.get(_GLM_CHUNK_COUNTS_KEY)
+        if counts is None:
+            counts = self._chunk_counts(batch_mm_kwargs)
+        counts = [int(count) for count in counts]
+        merge_ratio = (
+            self.config.audio_config.intermediate_size
+            // self.config.audio_config.hidden_size
+        )
+        intermediate_size = self.config.audio_config.intermediate_size
+        offset = 0
+        chunk_offset = 0
+        for position, index in enumerate(indices):
+            parts: list[torch.Tensor] = []
+            for _ in range(counts[position]):
+                length = int(lengths[chunk_offset])
+                raw_count = (length - 1) // 2 + 1 if length > 0 else 0
+                merged = raw_count // merge_ratio
+                take = merged * merge_ratio
+                segment = raw[offset : offset + raw_count][:take]
+                offset += raw_count
+                chunk_offset += 1
+                if merged > 0:
+                    parts.append(
+                        self.multi_modal_projector(
+                            segment.reshape(-1, intermediate_size)
+                        )
+                    )
+            dest[index] = (
+                torch.cat(parts, dim=0)
+                if parts
+                else raw.new_empty((0, self.config.text_config.hidden_size))
+            )
 
 
 class GlmAsrFeatureInputs(TensorSchema):
@@ -1218,7 +1262,12 @@ class GlmAsrMultiModalProcessor(BaseMultiModalProcessor["GlmAsrProcessingInfo"])
     dummy_inputs=GlmAsrDummyInputsBuilder,
 )
 class GlmAsrForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA, SupportsTranscription
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsLoRA,
+    SupportsTranscription,
+    GlmAsrEncoderCudaGraphMixin,
 ):
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
