@@ -182,6 +182,29 @@ def _setup_on_all_ranks(
 class MoriIOTransport(PPTransport):
     name = "mori_io"
 
+    # Set by `_setup`: the receiving side on non-first ranks, the sending side
+    # on non-last ones. `close` drops the MoRI objects and buffers.
+    engine: Any
+    session: Any
+    persistent: dict[str, torch.Tensor]
+    recv_buf: torch.Tensor | None
+    recv_slot_bytes: int
+    recv_row_bytes: dict[str, int]
+    meta_pull: Any
+    ack_push: Any
+    ack_thread: _DeviceJobThread
+    acks: list[Future]
+    send_buf: torch.Tensor | None
+    send_slot_bytes: int
+    send_specs: dict[str, IntermediateTensorSpec]
+    send_row_limits: dict[str, int]
+    send_row_bytes: dict[str, int]
+    meta_push: Any
+    ack_pull: Any
+    send_thread: _DeviceJobThread
+    writes: list[Future | None]
+    credits: int
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -359,10 +382,12 @@ class MoriIOTransport(PPTransport):
         if (previous := self.writes[slot]) is not None:
             previous.result()
         base = slot * self.send_slot_bytes
+        send_buf = self.send_buf
+        assert send_buf is not None, "the MoRI-IO PP transport is closed"
         for key, t in tensors.items():
             if nbytes := t.numel() * t.element_size():
                 start = base + offsets[key]
-                dst = self.send_buf[start : start + nbytes].view(t.dtype).view(t.shape)
+                dst = send_buf[start : start + nbytes].view(t.dtype).view(t.shape)
                 dst.copy_(t)
         packed = torch.cuda.Event()
         packed.record()
@@ -415,11 +440,13 @@ class MoriIOTransport(PPTransport):
         offsets, _ = pack_offsets(self.recv_row_bytes, rows)
         base = slot * self.recv_slot_bytes
         out = {k: self.persistent[k][:n] for k, n in rows.items()}
+        recv_buf = self.recv_buf
+        assert recv_buf is not None, "the MoRI-IO PP transport is closed"
 
         def copy_in() -> None:
             for key, dst in out.items():
                 start = base + offsets[key]
-                src = self.recv_buf[start : start + dst.numel() * dst.element_size()]
+                src = recv_buf[start : start + dst.numel() * dst.element_size()]
                 dst.copy_(src.view(dst.dtype).view(dst.shape))
             copied = torch.cuda.Event()
             copied.record()
