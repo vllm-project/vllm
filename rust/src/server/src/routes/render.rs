@@ -26,7 +26,9 @@ use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
 };
-use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject, StreamOptions};
+use crate::routes::openai::utils::types::{
+    ListModelsResponse, ModelObject, StreamOptions, StringOrArray,
+};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
     ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
@@ -124,10 +126,17 @@ fn lower_render_request(
         token_ids,
         sampling_params: GenerateSamplingParams {
             n,
-            stop: None,
-            include_stop_str_in_output: None,
+            stop: text_request
+                .decode_options
+                .stop_strings
+                .filter(|stops| !stops.is_empty())
+                .map(StringOrArray::Array),
+            include_stop_str_in_output: text_request
+                .decode_options
+                .include_stop_str_in_output
+                .then_some(true),
             detokenize: None,
-            skip_special_tokens: None,
+            skip_special_tokens: text_request.decode_options.skip_special_tokens,
             trace_decode_token_ids: None,
             inner: text_request.sampling_params,
         },
