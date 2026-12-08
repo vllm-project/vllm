@@ -581,13 +581,18 @@ def lightning_attention(
         kv_history = kv_history.clone().contiguous()
 
     # Process each chunk and accumulate results
+    kv_chunks = []
     for i in range(n - 1):
-        s = arr[i]
-        e = arr[i + 1]
-        q1 = q[..., s:e]
-        k1 = k[..., s:e]
-        o, kv = lightning_attention_(q1, k1, v, ed, kv_history)
+        start = arr[i]
+        end = arr[i + 1]
+        q1 = q[..., start:end]
+        k1 = k[..., start:end]
+        kv_history1 = kv_history[:, :, start:end, :].contiguous()
+        o, kv = lightning_attention_(q1, k1, v, ed, kv_history1)
         output = output + o
+        kv_chunks.append(kv)
+    if len(kv_chunks) > 1:
+        kv = torch.cat(kv_chunks, dim=3)
     return output, kv
 
 
