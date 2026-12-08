@@ -642,6 +642,59 @@ def test_recovery_uses_full_target_vocabulary(use_block_verification: bool):
 
 
 @pytest.mark.parametrize(
+    ("target_overrides", "draft_overrides", "draft_token"),
+    [
+        pytest.param({}, {}, 42, id="equal"),
+        # Keep positive residual mass on token 2 near the acceptance boundary.
+        pytest.param(
+            {1: -math.inf, 42: -(2.0**-20)}, {2: -math.inf}, 42, id="below-threshold"
+        ),
+        pytest.param({42: -math.inf}, {}, 42, id="zero-target"),
+        pytest.param({}, {42: -math.inf}, 42, id="zero-draft"),
+        # Force a zero-probability proposal with positive residual mass on token 42.
+        pytest.param({42: 1.0}, {}, 0, id="both-zero"),
+    ],
+)
+def test_stochastic_acceptance_near_one(
+    target_overrides: dict[int, float],
+    draft_overrides: dict[int, float],
+    draft_token: int,
+):
+    target_logits = torch.zeros(VOCAB_SIZE, dtype=torch.float32, device=DEVICE)
+    target_logits[0] = -math.inf
+    draft_logits = target_logits.clone()
+    for token, logit in target_overrides.items():
+        target_logits[token] = logit
+    for token, logit in draft_overrides.items():
+        draft_logits[token] = logit
+    inputs = _build_rejection_sample_inputs(
+        target_logits,
+        draft_logits,
+        num_speculative_steps=1,
+        temperature=1.0,
+        num_trials=1,
+    )
+    inputs["draft_sampled"][1] = draft_token
+    inputs["seed"].fill_(1514131)
+    inputs["pos"].add_(17)
+
+    # tl_rand32(1514131, 17, includes_zero=False).
+    u = 0.9999996423721313
+    target_probs = target_logits.cpu().double().softmax(dim=0)
+    draft_prob = draft_logits.cpu().double().softmax(dim=0)[draft_token]
+    expected_accept = bool(target_probs[draft_token] > u * draft_prob)
+
+    sampled, num_sampled = _rejection_sample(**inputs, num_speculative_steps=1)
+
+    count = num_sampled.item()
+    assert count - 1 == expected_accept
+    tokens = sampled[0, :count].cpu()
+    if expected_accept:
+        assert tokens[0].item() == draft_token
+    assert torch.isin(tokens, target_probs.nonzero().flatten()).all()
+
+
+@pytest.mark.parametrize(
     "num_speculative_steps,temperature",
     [
         (1, 0.6),
