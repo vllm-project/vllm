@@ -223,6 +223,100 @@ class TestCoerceToSchemaType:
         def test_falls_through_to_string(self):
             assert coerce_to_schema_type("hello", ["integer", "string"]) == "hello"
 
+    class TestNumericCoercion:
+        @pytest.mark.parametrize(
+            "schema_type",
+            [
+                ["string", "integer"],
+                ["integer", "string"],
+                ["string", "number"],
+                ["string", "integer", "number"],
+                ["str", "int"],
+                ["null", "integer", "string"],
+            ],
+        )
+        @pytest.mark.parametrize(
+            "value",
+            [
+                "0017",
+                "000823",
+                "00",
+                "-0017",
+                "-0",
+                "+17",
+                "1_000",
+                " 17 ",
+                " 0017 ",
+            ],
+        )
+        def test_noncanonical_integer_preserved(self, value, schema_type):
+            assert coerce_to_schema_type(value, schema_type) == value
+
+        @pytest.mark.parametrize(
+            "schema_type",
+            [
+                ["string", "number"],
+                ["string", "integer", "number"],
+            ],
+        )
+        @pytest.mark.parametrize(
+            "value",
+            [
+                "3.50",
+                "0.00",
+                "00.5",
+                "01.5",
+                "5.0",
+                "1e5",
+                "1.0e2",
+                "1E-3",
+                "+3.5",
+                "1_000.5",
+                " 3.5 ",
+            ],
+        )
+        def test_noncanonical_float_preserved(self, value, schema_type):
+            assert coerce_to_schema_type(value, schema_type) == value
+
+        @pytest.mark.parametrize(
+            "schema_type", [["string", "integer"], ["string", "number"]]
+        )
+        @pytest.mark.parametrize("expected", [0, 17, -5, -42, 9007199254740993])
+        def test_canonical_integer(self, expected, schema_type):
+            result = coerce_to_schema_type(str(expected), schema_type)
+            assert type(result) is int
+            assert result == expected
+
+        @pytest.mark.parametrize("expected", [3.5, -0.25])
+        def test_canonical_float(self, expected):
+            result = coerce_to_schema_type(str(expected), ["string", "number"])
+            assert type(result) is float
+            assert result == expected
+
+        @pytest.mark.parametrize(
+            "schema_type",
+            [
+                "integer",
+                ["integer", "null"],
+                "number",
+                ["number", "null"],
+            ],
+        )
+        @pytest.mark.parametrize(
+            ("value", "expected"), [("0017", 17), ("1_000", 1000), ("+17", 17)]
+        )
+        def test_integer_without_string(self, value, expected, schema_type):
+            result = coerce_to_schema_type(value, schema_type)
+            assert type(result) is int
+            assert result == expected
+
+        @pytest.mark.parametrize("schema_type", ["number", ["number", "null"]])
+        def test_float_without_string(self, schema_type):
+            assert coerce_to_schema_type("3.50", schema_type) == 3.5
+
+        def test_nullable_integer_or_string(self):
+            assert coerce_to_schema_type("null", ["null", "integer", "string"]) is None
+
     class TestFallback:
         def test_unknown_type_returns_string(self):
             assert coerce_to_schema_type("hello", "unknown_type") == "hello"

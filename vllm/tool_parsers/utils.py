@@ -1186,7 +1186,9 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
 
     Tries each type in priority order (null > integer > number > boolean >
     object > array > string) and returns the first successful coercion.
-    Falls back to the original string when no coercion succeeds.
+    When string is allowed, a numeric coercion succeeds only if converting
+    the result back to a string reproduces the input exactly.
+    If no listed type matches, try decoding JSON before returning the input.
 
     Args:
         value: The raw string value from the model output.
@@ -1200,6 +1202,8 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
     normalized_types = {
         _TYPE_ALIASES.get(key, key) for t in schema_type for key in [t.strip().lower()]
     }
+
+    string_allowed = "string" in normalized_types
 
     # Priority: null > integer > number > boolean > object > array > string
     type_priority = [
@@ -1224,12 +1228,18 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
             return value
         if candidate_type == "integer":
             try:
-                return int(value)
+                coerced = int(value)
+                if string_allowed and str(coerced) != value:
+                    continue
+                return coerced
             except (ValueError, TypeError):
                 continue
         if candidate_type == "number":
             try:
-                return int(value)
+                coerced = int(value)
+                if string_allowed and str(coerced) != value:
+                    continue
+                return coerced
             except (ValueError, TypeError):
                 pass
             try:
@@ -1242,7 +1252,10 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
                 # (int(float("inf")) raises OverflowError) or emitting
                 # invalid JSON (json.dumps(inf) -> "Infinity").
                 continue
-            return val if val != int(val) else int(val)
+            normalized = val if val != int(val) else int(val)
+            if string_allowed and str(normalized) != value:
+                continue
+            return normalized
         if candidate_type == "boolean":
             lower_val = value.lower().strip()
             if lower_val in ("true", "1"):
