@@ -304,7 +304,9 @@ def test_prepare_dflash_inputs_seq_lens_cover_context_and_queries():
 
 
 def test_prepare_dflash_inputs_prefix_only_reads_one_query_key():
-    # DNeo's prefix-only attention: the queries see the context and the anchor.
+    # DNeo's prefix-only attention without rejection memory: the queries see the
+    # context and the anchor. With rejection memory they also see the memory keys
+    # stored after the anchor (next test).
     out = _run_prepare(
         target_positions=[10, 11, 12, 13],
         block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],

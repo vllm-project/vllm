@@ -90,10 +90,6 @@ size minus one. The checkpoint's `prefix_only_attention` and `rejection_memory`
 fields select those behaviors; serve a drafter with `rejection_memory` only if it
 was trained with it.
 
-On ROCm, a drafter with prefix-only attention runs on `TRITON_ATTN`:
-`ROCM_ATTN` reads the last keys from the in-flight queries instead of the KV
-cache. Setting a different draft `attention_backend` raises a `ValueError`.
-
 ## DFlash query layouts
 
 DFlash and DFlash2 drafts default to the fill-in layout: the anchor is the

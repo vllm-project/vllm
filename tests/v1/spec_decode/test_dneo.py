@@ -9,6 +9,7 @@ import torch
 
 from tests.v1.spec_decode.utils import mock_draft_configs
 from vllm.model_executor.models.qwen3_dneo import DNeoFeatureEncoder
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.speculators.algos import update_dneo
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.dneo import config as dneo_config_module
@@ -37,16 +38,18 @@ def _speculators_config(**overrides) -> dict:
 def test_feature_encoder_normalizes_each_layer_then_mixes():
     torch.manual_seed(0)
     layers, hidden, eps = 3, 8, 1e-6
-    encoder = DNeoFeatureEncoder(layers, hidden, eps, params_dtype=torch.float32)
+    device = current_platform.device_type  # where the encoder runs
+    encoder = DNeoFeatureEncoder(layers, hidden, eps, dtype=torch.float32).to(device)
     with torch.no_grad():
         encoder.layer_logits.normal_()
         encoder.input_norm_weight.normal_()
-    x = torch.randn(5, layers, hidden) * 40.0  # residual-stream scale
+    x = torch.randn(5, layers, hidden, device=device) * 40.0  # residual-stream scale
     normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
     normed = normed * encoder.input_norm_weight
     want = (encoder.layer_logits.softmax(-1)[None, :, None] * normed).sum(1)
     torch.testing.assert_close(encoder(x.view(5, layers * hidden)), want)
-    assert encoder.input_size == layers * hidden
+    # a single token's features keep their rank
+    torch.testing.assert_close(encoder(x[0].reshape(-1)), want[0])
 
 
 def test_update_dneo_translates_a_speculators_config():

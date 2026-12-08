@@ -518,21 +518,8 @@ class DFlashQwen3Model(nn.Module):
             ]
         )
         if self.use_aux_hidden_state:
-            self.fc = ReplicatedLinear(
-                input_size=_get_dflash_fc_input_size(
-                    vllm_config,
-                ),
-                output_size=self.config.hidden_size,
-                bias=False,
-                params_dtype=vllm_config.model_config.dtype,
-                quant_config=self.quant_config,
-                prefix=maybe_prefix(prefix, "fc"),
-                return_bias=False,
-            )
-        self.hidden_norm = RMSNorm(
-            self.config.hidden_size,
-            eps=self.config.rms_norm_eps,
-        )
+            self.fc = self._make_fc(vllm_config, prefix)
+        self.hidden_norm = self._make_hidden_norm()
         self.norm = RMSNorm(
             self.config.hidden_size,
             eps=self.config.rms_norm_eps,
@@ -541,6 +528,23 @@ class DFlashQwen3Model(nn.Module):
         self._context_kv_proj: ReplicatedLinear | None = None
         if all(_is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn):
             self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
+
+    def _make_fc(self, vllm_config: VllmConfig, prefix: str) -> nn.Module:
+        """The encoder of the concatenated target features."""
+        return ReplicatedLinear(
+            input_size=_get_dflash_fc_input_size(vllm_config),
+            output_size=self.config.hidden_size,
+            bias=False,
+            params_dtype=vllm_config.model_config.dtype,
+            quant_config=self.quant_config,
+            prefix=maybe_prefix(prefix, "fc"),
+            return_bias=False,
+        )
+
+    def _make_hidden_norm(self) -> nn.Module | None:
+        """The norm of the encoded context before its K/V projection; None
+        skips it."""
+        return RMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         # A shared target embedding may be wider (Ergo embeds in fp32).
@@ -556,7 +560,9 @@ class DFlashQwen3Model(nn.Module):
         layers_attn: list[nn.Module],
         has_bias: bool,
     ) -> None:
-        self._hidden_norm_weight = self.hidden_norm.weight.data
+        self._hidden_norm_weight = (
+            None if self.hidden_norm is None else self.hidden_norm.weight.data
+        )
         self._context_qkv_projs = [a.qkv_proj for a in layers_attn]
         self._context_q_sizes = [a.q_size for a in layers_attn]
 
@@ -672,7 +678,9 @@ class DFlashQwen3Model(nn.Module):
         """The modules whose weights the context K/V path (`combine_hidden_states`
         and `precompute_and_store_context_kv`) reads once loaded. A subclass that
         changes that path must override this."""
-        modules: list[nn.Module] = [self.hidden_norm, *self._attn_layers]
+        modules: list[nn.Module] = list(self._attn_layers)
+        if self.hidden_norm is not None:
+            modules.insert(0, self.hidden_norm)
         if self.use_aux_hidden_state:
             modules.append(self.fc)
         if self._fused_kv_weight is None:  # e.g. quantized: no fused K/V copy
@@ -683,6 +691,8 @@ class DFlashQwen3Model(nn.Module):
         return modules
 
     def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
+        if self.hidden_norm is None:
+            return context_states
         normed_context_states = torch.empty_like(context_states)
         ops.rms_norm(
             normed_context_states,

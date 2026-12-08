@@ -6,6 +6,7 @@ encoder, DFlash-2 convolutions, prefix-only attention and a causal head."""
 import torch
 import torch.nn as nn
 
+from vllm import ir
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -28,35 +29,32 @@ class DNeoFeatureEncoder(nn.Module):
         num_layers: int,
         hidden_size: int,
         eps: float,
-        params_dtype: torch.dtype,
+        dtype: torch.dtype,
     ) -> None:
         super().__init__()
         self.num_layers, self.hidden_size, self.eps = num_layers, hidden_size, eps
-        # read by DFlashQwen3ForCausalLM.combine_hidden_states
-        self.input_size = num_layers * hidden_size
-        self.params_dtype = params_dtype
         self.layer_logits = nn.Parameter(
             torch.zeros(num_layers, dtype=torch.float32), requires_grad=False
         )
         self.input_norm_weight = nn.Parameter(
-            torch.ones(num_layers, hidden_size, dtype=params_dtype),
+            torch.ones(num_layers, hidden_size, dtype=dtype),
             requires_grad=False,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        x = hidden_states.view(-1, self.num_layers, self.hidden_size)
-        weights = self.layer_logits.float().softmax(-1).to(self.params_dtype)
-        # One layer at a time: this runs eagerly over whole prefill chunks, so
-        # the fp32 temporaries stay [N, H] instead of [N, num_layers, H].
-        out = x.new_zeros((x.shape[0], self.hidden_size), dtype=torch.float32)
-        for i in range(self.num_layers):
-            xf = x[:, i].float()
-            # the layer's own RMSNorm, rounded to the model dtype as the target does
-            normed = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(
-                self.params_dtype
-            ) * self.input_norm_weight[i]
-            out.addcmul_(weights[i], normed)
-        return out.to(self.params_dtype)
+        """`[..., num_layers * hidden]` target features -> `[..., hidden]`."""
+        gain = self.input_norm_weight
+        x = hidden_states.reshape(-1, self.hidden_size).to(gain.dtype)
+        # Each layer's own RMSNorm, rounded to the model dtype before its gain,
+        # as the target does: one kernel over all layers. This runs eagerly over
+        # whole prefill chunks, where the native op would keep fp32 copies of
+        # every layer, so prefer the vLLM kernel.
+        with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
+            normed = ir.ops.rms_norm(x, None, self.eps)
+        normed = normed.view(-1, self.num_layers, self.hidden_size).mul_(gain)
+        weights = self.layer_logits.float().softmax(-1).to(normed.dtype)
+        out = torch.matmul(weights, normed)  # fp32 accumulation
+        return out.view(*hidden_states.shape[:-1], self.hidden_size)
 
 
 class DNeoCausalHead(nn.Module):
@@ -127,17 +125,6 @@ class DNeoCausalHead(nn.Module):
         return ((a + b) * base_logits + correction).to(base_logits.dtype)
 
 
-class _NoHiddenNorm(nn.Module):
-    """Identity; `weight` is a plain attribute for DFlash code that aliases it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.weight = torch.empty(0)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x
-
-
 class DNeoQwen3Model(DFlashQwen3Model):
     decoder_layer_cls = DFlash2Qwen3DecoderLayer
 
@@ -154,13 +141,6 @@ class DNeoQwen3Model(DFlashQwen3Model):
         config = self.config
         dneo = config.dneo_config
         dtype = vllm_config.model_config.dtype
-        self.fc = DNeoFeatureEncoder(
-            len(config.eagle_aux_hidden_state_layer_ids),
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            params_dtype=dtype,
-        )
-        self.hidden_norm = _NoHiddenNorm()
         self.causal_head = DNeoCausalHead(
             vocab_size=config.vocab_size,
             draft_vocab_size=getattr(config, "draft_vocab_size", None)
@@ -174,13 +154,33 @@ class DNeoQwen3Model(DFlashQwen3Model):
         # DSparkSpeculator reads it; DNeo has none
         self.confidence_head = None
 
-    def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
-        return context_states
+    def _make_fc(self, vllm_config: VllmConfig, prefix: str) -> nn.Module:
+        return DNeoFeatureEncoder(
+            len(self.config.eagle_aux_hidden_state_layer_ids),
+            self.config.hidden_size,
+            eps=self.config.rms_norm_eps,
+            dtype=vllm_config.model_config.dtype,
+        )
+
+    def _make_hidden_norm(self) -> None:
+        # the encoder output feeds the context K/V projection as is
+        return None
 
 
 class DNeoQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     speculator_config_class = DNeoSpeculatorConfig
     model_cls = DNeoQwen3Model
+
+    def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        encoder: DNeoFeatureEncoder = self.model.fc
+        expected = encoder.num_layers * encoder.hidden_size
+        if hidden_states.shape[-1] != expected:
+            raise ValueError(
+                f"DNeo drafter expects {expected} concatenated target features "
+                f"but received {hidden_states.shape[-1]}; check that its "
+                "aux_hidden_state_layer_ids exist in the target model."
+            )
+        return encoder(hidden_states)
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Draft-vocab logits of the backbone, before the causal head."""
