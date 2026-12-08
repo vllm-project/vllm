@@ -192,6 +192,7 @@ class ModelConfig:
       encoder; selected automatically for `ErgoForCausalLM`.
     - "kimi_k3" requires a tokenizer with native Kimi K3 XTML chat encoding.
       It rejects the generic Hugging Face Jinja fallback.
+    - "qwen4" uses the checkpoint's native Qwen4 segment-based chat encoder.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
       the Rust frontend renders GLM-5.3 and GLM-5.3-Flash prompts natively,
       and selects this under "auto" for the `glm5_next` model type
@@ -400,8 +401,7 @@ class ModelConfig:
     with prior releases. Additional backends (CUDA checkpoint, CRIU, durable
     snapshot) may be registered in-tree or by plugins (RFC #34303)."""
     sleep_mode_offload_cudagraph: bool = False
-    """Back up CUDA graph memory to CPU during sleep, restored in place on wake.
-    Takes effect with enable_sleep_mode, the cumem backend and CUDA graphs."""
+    """Release the CUDA graph memory pool on sleep; graph executables stay resident."""
     enable_nccl_comm_suspend: bool = False
     """Enable releasing NCCL communicator memory during sleep mode
     (`ncclCommSuspend`/`ncclCommResume`). Experimental; when disabled
@@ -409,7 +409,7 @@ class ModelConfig:
     checkpoint_prepare_on_startup: bool = False
     """Prepare each engine for a process checkpoint once it starts, as
     `/checkpoint/prepare` does. It serves only after `/checkpoint/restore`.
-    Requires sleep mode."""
+    Requires sleep mode and an engine core in its own process."""
     enable_cumem_allocator: bool = False
     """Enable the custom cumem allocator to leverage advanced GPU memory
     allocation features such as multi-node NVLink support.
@@ -815,6 +815,8 @@ class ModelConfig:
                 "KimiK31ForConditionalGeneration",
             ):
                 self.tokenizer_mode = "kimi_k3"
+            elif arch == "Qwen4MoeForConditionalGeneration":
+                self.tokenizer_mode = "qwen4"
             elif arch == "HYV4VLForConditionalGeneration":
                 self.tokenizer_mode = "hy_v4"
             elif arch == "DeepseekV32ForCausalLM":
@@ -1720,7 +1722,25 @@ class ModelConfig:
                 dcp_over_tp = (
                     decode_context_parallel_size // prefill_context_parallel_size
                 )
-                if tensor_parallel_size <= total_num_kv_heads:
+                replicas_per_head = tensor_parallel_size // total_num_kv_heads
+                spans_kv_heads = (
+                    replicas_per_head >= 1
+                    and dcp_over_tp > replicas_per_head
+                    and self._model_info.supports_multi_kv_head_dcp
+                )
+                if spans_kv_heads:
+                    if (
+                        tensor_parallel_size % total_num_kv_heads
+                        or dcp_over_tp % replicas_per_head
+                    ):
+                        raise ValueError(
+                            "DCP groups spanning KV heads require equal TP replication "
+                            "per KV head, with dcp_size // pcp_size a multiple of "
+                            f"the replicas per KV head ({replicas_per_head})."
+                        )
+                    # Each KV head partitions its queries among its own replicas.
+                    dcp_over_tp = replicas_per_head
+                elif tensor_parallel_size <= total_num_kv_heads:
                     raise ValueError(
                         "Decode context parallelism for GQA/MQA requires "
                         f"`--tensor-parallel-size` ({tensor_parallel_size}) to be "
@@ -1734,10 +1754,8 @@ class ModelConfig:
                         "`--decode-context-parallel-size`."
                     )
 
-                max_dcp_size = (
-                    tensor_parallel_size // total_num_kv_heads
-                ) * prefill_context_parallel_size
-                if decode_context_parallel_size > max_dcp_size:
+                max_dcp_size = replicas_per_head * prefill_context_parallel_size
+                if dcp_over_tp > replicas_per_head:
                     raise ValueError(
                         "`--decode-context-parallel-size` "
                         f"({decode_context_parallel_size}) exceeds the maximum "
@@ -2815,6 +2833,9 @@ def _get_and_verify_max_len(
     encoder_config: dict[str, Any] | None = None,
 ) -> int:
     """Get and verify the model's maximum length."""
+    if max_model_len == -1:
+        max_model_len = None
+
     (derived_max_model_len, max_len_key) = (
         model_arch_config.derived_max_model_len_and_key
     )
@@ -2901,7 +2922,7 @@ def _get_and_verify_max_len(
     # If the user didn't specify `max_model_len` or specified -1 (auto-fit),
     # then use that derived from the model config as a default value.
     # When -1 is specified, the engine will later auto-fit to available memory.
-    if max_model_len is None or max_model_len == -1:
+    if max_model_len is None:
         # For LongRoPE, default to original_max_position_embeddings to avoid
         # performance degradation for shorter sequences
         if any(rp["rope_type"] == "longrope" for rp in rope_parameters):
