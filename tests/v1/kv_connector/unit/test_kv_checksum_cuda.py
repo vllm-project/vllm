@@ -16,6 +16,8 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumBlocks,
     KVChecksumScheduled,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import (
     AsyncKVChecksumOutput,
@@ -25,10 +27,13 @@ from vllm.v1.worker.gpu.async_utils import (
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from .test_kv_checksum import (
+    BLOCK_SIZE,
     BLOCKS,
+    HEAD_SIZE,
     NUM_BLOCKS,
     _cache,
     _config,
+    _cp_token_indices,
     _group,
     _logical_kv,
     _name,
@@ -202,3 +207,60 @@ def test_sampled_output_carries_kv_checksums():
         np.testing.assert_array_equal(
             record.checksums[req_id][0].values[:, 0], expected
         )
+
+
+@pytest.mark.parametrize("interleave", [1, 4])
+def test_pcp_dcp_records_survive_async_worker_aggregation(interleave):
+    """Four TP=1 PCP=4 DCP=4 workers compute exact CP-sharded checksums and
+    all four distinct pcp_rank records survive KVOutputAggregator."""
+    cp_size = 4
+    spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=2 * HEAD_SIZE,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        max_tp_shards=1,
+        dcp_sharded=True,
+    )
+    virtual_bs = BLOCK_SIZE * cp_size
+    logical = _logical_kv(heads=1, tokens=virtual_bs, seed=53)
+    blocks = KVChecksumBlocks(num_tokens=150, groups=BLOCKS.groups)
+    outputs = []
+    for pcp_rank in range(cp_size):
+        indices = _cp_token_indices(BLOCK_SIZE, pcp_rank, cp_size, interleave)
+        worker = _worker(
+            _config(_group(spec)),
+            {_name(0): _cache(logical[:, :, indices, :])},
+            tp_rank=0,
+            tp_size=1,
+            pcp_rank=pcp_rank,
+            pcp_size=cp_size,
+            dcp_rank=pcp_rank,
+            dcp_size=cp_size,
+            cp_interleave=interleave,
+        )
+        worker.bind(KVChecksumScheduled(reqs_to_send={"req": blocks}))
+        pending = worker.post_forward(_results(), set())
+        assert pending is not None
+        kv_copy = KVChecksumCopy(
+            pending, torch.cuda.current_stream(), torch.cuda.current_stream()
+        )
+        wrapped = AsyncKVChecksumOutput(
+            ModelRunnerOutput.with_kv_conn_output_only(
+                KVConnectorOutput(kv_checksums=[kv_copy.record])
+            ),
+            kv_copy,
+        )
+        outputs.append(wrapped.get_output())
+
+    aggregated = KVOutputAggregator(expected_finished_count=cp_size).aggregate(
+        outputs, output_rank=0
+    )
+    assert aggregated is not None and aggregated.kv_connector_output is not None
+    records = aggregated.kv_connector_output.kv_checksums
+    assert records is not None and len(records) == cp_size
+    assert {r.pcp_rank for r in records} == set(range(cp_size))
+    with np.errstate(over="ignore"):
+        total = sum(r.checksums["req"][0].values[:, 0] for r in records)
+    np.testing.assert_array_equal(total, _reference({0: logical}, blocks))

@@ -36,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.engine import FinishReason
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -147,9 +148,10 @@ class _Pending:
     expected: KVChecksumPayload | None = None
     # Why ``expected`` is None.
     missing_reason: str = "the producer sent no checksums"
-    # Per (pp_rank, tp_rank): its checksums of the request per group, and its record.
+    # Per (pp_rank, pcp_rank, tp_rank): its checksums of the request per group,
+    # and its record.
     reports: dict[
-        tuple[int, int], tuple[dict[int, KVChecksumGroup], KVChecksumRecord]
+        tuple[int, int, int], tuple[dict[int, KVChecksumGroup], KVChecksumRecord]
     ] = field(default_factory=dict)
 
     def set_expected(self, req_id: str, data: bytes) -> None:
@@ -176,9 +178,11 @@ class _Pending:
         return frozenset().union(*(r.skipped_groups for _, r in self.reports.values()))
 
     def fingerprint(self, group_id: int) -> int:
-        """The group's fingerprint for the whole model: one TP rank's per PP
+        """The group's fingerprint for the whole model: one worker's per PP
         stage, summed."""
-        stages = {pp_rank: record for (pp_rank, _), (_, record) in self.reports.items()}
+        stages = {
+            pp_rank: record for (pp_rank, _, _), (_, record) in self.reports.items()
+        }
         total = sum(record.fingerprints.get(group_id, 0) for record in stages.values())
         return total % 2**64
 
@@ -221,7 +225,12 @@ class KVChecksumScheduler:
         self._kv_cache_manager = kv_cache_manager
         kv_cache_config = kv_cache_manager.kv_cache_config
         self._tp_size = parallel_config.tensor_parallel_size
-        self._num_workers = self._tp_size * parallel_config.pipeline_parallel_size
+        self._dcp_size = parallel_config.decode_context_parallel_size
+        self._num_workers = (
+            self._tp_size
+            * parallel_config.prefill_context_parallel_size
+            * parallel_config.pipeline_parallel_size
+        )
         self._groups = {
             group_id: kv_cache_config.kv_cache_groups[group_id]
             for group_id in kv_cache_config.transfer_group_ids
@@ -327,7 +336,7 @@ class KVChecksumScheduler:
         """Collect the workers' checksums and verify the finished loads, adding
         those that fail to `kv_connector_output.failed_recving`."""
         for record in kv_connector_output.kv_checksums or ():
-            worker = (record.pp_rank, record.tp_rank)
+            worker = (record.pp_rank, record.pcp_rank, record.tp_rank)
             for req_id, groups in record.checksums.items():
                 pending = self._sends.get(req_id) or self._recvs.get(req_id)
                 if pending is not None:
@@ -380,6 +389,9 @@ class KVChecksumScheduler:
             encoded = base64.b64encode_as_string(data)
             kv_transfer_params[KV_TRANSFER_PARAMS_KEY] = encoded
 
+    def _group_block_size(self, group_id: int) -> int:
+        return resolve_dcp_kv_block_size(self._groups[group_id], self._dcp_size)
+
     def _blocks(
         self, blocks: "KVCacheBlocks", start_token: int, end_token: int
     ) -> KVChecksumBlocks:
@@ -395,7 +407,7 @@ class KVChecksumScheduler:
         for group_id, group in self._groups.items():
             if any(isinstance(spec, MambaSpec) for spec in group.distinct_specs):
                 continue
-            block_size = group.block_size
+            block_size = self._group_block_size(group_id)
             first = start_token // block_size
             run = _non_null_run(
                 blocks.blocks[group_id], first, cdiv(end_token, block_size)
@@ -427,7 +439,7 @@ class KVChecksumScheduler:
                     values += group.values.sum(axis=1, dtype=np.uint64)
                 groups[group_id] = (
                     pending.fingerprint(group_id),
-                    self._groups[group_id].block_size,
+                    self._group_block_size(group_id),
                     start,
                     values,
                 )
@@ -529,7 +541,7 @@ class KVChecksumScheduler:
                 f"group {group_id}",
             )
         start, block_ids = pending.blocks.groups[group_id]
-        block_size = self._groups[group_id].block_size
+        block_size = self._group_block_size(group_id)
         chunk_size = max(block_size, sent_block_size)
         if chunk_size % min(block_size, sent_block_size):
             raise _Unverified(

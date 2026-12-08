@@ -42,6 +42,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -403,11 +404,21 @@ def _error_ids(engine_outputs) -> set[str]:
     }
 
 
-def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
+def _cpu_scheduler(
+    kv_cache_config: KVCacheConfig,
+    *,
+    tp_size: int = 1,
+    pp_size: int = 1,
+    pcp_size: int = 1,
+    dcp_size: int = 1,
+) -> KVChecksumScheduler:
     vllm_cfg = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(enable_kv_checksum=True),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1, pipeline_parallel_size=1
+            tensor_parallel_size=tp_size,
+            pipeline_parallel_size=pp_size,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
         ),
     )
     return KVChecksumScheduler(
@@ -453,7 +464,7 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
     pending = _Pending(
         blocks=KVChecksumBlocks(num_tokens=NUM_TOKENS, groups={0: (0, [1, 2, 3])}),
         expected=expected,
-        reports={(0, 0): ({0: group_checksum}, record)},
+        reports={(0, 0, 0): ({0: group_checksum}, record)},
     )
     with pytest.raises(
         _Unverified, match="producer checksums do not cover all loaded blocks"
@@ -497,7 +508,7 @@ def test_mamba_group_skipped_and_mamba_only_unverified_unit():
     pending = _Pending(
         blocks=mamba_blocks,
         expected=KVChecksumPayload(tp_size=1, num_tokens=BLOCK_SIZE, groups={}),
-        reports={(0, 0): ({}, record)},
+        reports={(0, 0, 0): ({}, record)},
     )
     mismatches, unverified = mamba_only_sched._compare(pending)
     assert not mismatches
@@ -863,3 +874,186 @@ def test_requests_without_pd_params_are_not_checksummed():
         producer.finish_step(output)
     else:
         raise AssertionError("the prefill never finished")
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize(
+    "producer_cfg, consumer_cfg",
+    [
+        # TP=2 DCP=2 producer -> TP=1 DCP=1 consumer (different virtual block sizes)
+        ((1, 2, 2, 1), (1, 1, 1, 1)),
+        # TP=1 PCP=2 DCP=2 producer -> TP=2 DCP=2 consumer (interleave=4)
+        ((2, 1, 2, 4), (1, 2, 2, 4)),
+        # Replicated PCP=2 TP=2 DCP=1 producer -> TP=1 DCP=1 consumer
+        ((2, 2, 1, 1), (1, 1, 1, 1)),
+        # TP=1 DCP=1 producer -> TP=2 DCP=2 consumer (smaller producer block size)
+        ((1, 1, 1, 1), (1, 2, 2, 2)),
+    ],
+    ids=["dcp-to-plain", "pcp-dcp-to-dcp", "replicated-pcp-to-plain", "plain-to-dcp"],
+)
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_pcp_and_dcp_schedulers_verify_across_topologies(
+    producer_cfg, consumer_cfg, corrupt
+):
+    """Producers and consumers running different PCP/DCP/TP topologies agree
+    on logical block checksums and fail on a single-bit tamper."""
+    p_pcp, p_tp, p_dcp, p_interleave = producer_cfg
+    c_pcp, c_tp, c_dcp, c_interleave = consumer_cfg
+    mla_spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=16,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        max_tp_shards=1,
+        dcp_sharded=True,
+    )
+    num_tokens = 80  # Spans multiple virtual blocks for both dcp=1 and dcp=2.
+    gen = torch.Generator().manual_seed(71)
+    # Full logical KV per layer: [num_tokens, 1, 32 bytes]
+    full_kv = {
+        layer: torch.randint(
+            0, 256, (num_tokens, 1, CELL_BYTES), generator=gen, dtype=torch.uint8
+        )
+        for layer in LAYERS
+    }
+
+    def run_side(
+        role: str,
+        pcp_size: int,
+        tp_size: int,
+        dcp_size: int,
+        interleave: int,
+        expected_bytes: bytes | None = None,
+        tamper: bool = False,
+    ):
+        kv_cfg = KVCacheConfig(
+            num_blocks=NUM_BLOCKS,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(LAYERS, mla_spec)],
+            hash_block_size=BLOCK_SIZE,
+        )
+        sched = _cpu_scheduler(
+            kv_cfg, tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size
+        )
+        virtual_bs = BLOCK_SIZE * dcp_size
+        n_blocks = (num_tokens + virtual_bs - 1) // virtual_bs
+        block_ids = list(range(1, n_blocks + 1))
+        kv_blocks = KVCacheBlocks(([KVCacheBlock(bid) for bid in block_ids],))
+        sched._kv_cache_manager = SimpleNamespace(
+            kv_cache_config=kv_cfg, get_blocks=lambda _: kv_blocks
+        )  # type: ignore[assignment]
+        req = create_request(1, num_tokens)
+        if role == "producer":
+            req.kv_transfer_params = {"do_remote_decode": True}
+            sched_out = SimpleNamespace(
+                num_scheduled_tokens={req.request_id: num_tokens},
+                kv_checksum_scheduled=None,
+                kv_checksums_to_send={},
+            )
+            sched.on_scheduled(sched_out, {req.request_id: req})  # type: ignore[arg-type]
+        else:
+            req.num_computed_tokens = num_tokens
+            req.kv_transfer_params = {"do_remote_prefill": True}
+            sched._connector = SimpleNamespace(
+                get_external_cache_hit_sources=lambda r, n: {CacheHitSource.P2P: n}
+            )  # type: ignore[assignment]
+            sched.add_recv(req, num_tokens, num_tokens)
+            sched_out = SimpleNamespace(
+                num_scheduled_tokens={},
+                kv_checksum_scheduled=None,
+                kv_checksums_to_send={},
+            )
+            sched.on_scheduled(sched_out, {})  # type: ignore[arg-type]
+
+        scheduled = sched_out.kv_checksum_scheduled
+        assert scheduled is not None
+        records = []
+        # Match parallel_state._DCP ordering: TP outer, PCP inner.
+        rank_grid = [(pcp, tp) for tp in range(tp_size) for pcp in range(pcp_size)]
+        for idx, (pcp_rank, tp_rank) in enumerate(rank_grid):
+            dcp_rank = idx % dcp_size if dcp_size > 1 else 0
+            caches = {}
+            for layer in LAYERS:
+                buf = torch.zeros(
+                    NUM_BLOCKS,
+                    1,
+                    BLOCK_SIZE,
+                    CELL_BYTES,
+                    dtype=torch.uint8,
+                    device=DEVICE,
+                )
+                for b_pos, bid in enumerate(block_ids):
+                    for local_t in range(BLOCK_SIZE):
+                        if dcp_size == 1:
+                            t_off = local_t
+                        else:
+                            t_off = (
+                                (local_t // interleave) * (dcp_size * interleave)
+                                + dcp_rank * interleave
+                                + (local_t % interleave)
+                            )
+                        global_t = b_pos * virtual_bs + t_off
+                        if global_t < num_tokens:
+                            buf[bid, 0, local_t] = full_kv[layer][global_t, 0].to(
+                                DEVICE
+                            )
+                if tamper and idx == len(rank_grid) - 1 and layer == LAYERS[-1]:
+                    buf[block_ids[0], 0, 0, 0] ^= 1
+                caches[layer] = buf.view(torch.bfloat16)
+            worker = KVChecksumWorker(
+                kv_cfg,
+                caches,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                pp_rank=0,
+                uniform_kv_heads=1,
+                pcp_rank=pcp_rank,
+                pcp_size=pcp_size,
+                dcp_rank=dcp_rank,
+                dcp_size=dcp_size,
+                cp_interleave=interleave,
+            )
+            worker.bind(scheduled)
+            res = KVConnectorTransferResults(
+                finished_recving={req.request_id} if role == "consumer" else set(),
+                kv_checksums={req.request_id: expected_bytes}
+                if expected_bytes is not None
+                else {},
+            )
+            pending = worker.post_forward(res, set())
+            assert pending is not None
+            record = pending.enqueue_async_cpu_copy()
+            if torch.accelerator.is_available():
+                torch.accelerator.synchronize()
+            records.append(record)
+
+        kv_out = KVConnectorOutput(
+            finished_recving={req.request_id} if role == "consumer" else None,
+            kv_checksums=records,
+        )
+        sched.update_from_output(kv_out)
+        if role == "producer":
+            req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+            params: dict[str, Any] = {}
+            sched.request_finished(req, params)
+            next_out = SimpleNamespace(
+                num_scheduled_tokens={},
+                kv_checksum_scheduled=None,
+                kv_checksums_to_send={},
+            )
+            sched.on_scheduled(next_out, {})  # type: ignore[arg-type]
+            return next_out.kv_checksums_to_send[req.request_id], req.request_id
+        return kv_out.failed_recving, req.request_id
+
+    payload_bytes, _ = run_side("producer", p_pcp, p_tp, p_dcp, p_interleave)
+    failed, req_id = run_side(
+        "consumer",
+        c_pcp,
+        c_tp,
+        c_dcp,
+        c_interleave,
+        expected_bytes=payload_bytes,
+        tamper=corrupt,
+    )
+    assert failed == ({req_id} if corrupt else set())
