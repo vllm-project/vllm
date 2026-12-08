@@ -56,7 +56,10 @@ use winnow::error::{ContextError, ErrMode, ModalResult, StrContext};
 use winnow::prelude::*;
 use winnow::token::{literal, rest, take_till, take_while};
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, marker_token};
+use super::{
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput,
+    marker_token,
+};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::tool::{JsonStyle, OpenToolCall, Tool};
 use crate::unified::parsing_failed;
@@ -432,16 +435,13 @@ impl KimiK3UnifiedParser {
         self.emitted_call_count = 0;
         self.buffer.take().text
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for KimiK3UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer.clear();
         self.emitted_call_count = 0;
