@@ -24,7 +24,8 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm, vector
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -151,19 +152,17 @@ def _read_qf(frag: cute.Tensor) -> list:
 @dsl_user_op
 def _load_global_u32x4_address(address: Int64, *, loc=None, ip=None) -> tuple:
     """Coherent 128-bit global load for producer-written Q and tail KV."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [Int64(address).ir_value(loc=loc, ip=ip)],
-        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
+    ptr = llvm.inttoptr(
+        llvm.PointerType.get(1), Int64(address).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
     )
+    vec = cute.arch.load(ptr, ir.VectorType.get([4], T.i32()), loc=loc, ip=ip)
     return tuple(
-        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+        Uint32(
+            vector.extract(
+                vec, dynamic_position=[], static_position=[i], loc=loc, ip=ip
+            )
+        )
+        for i in range(4)
     )
 
 

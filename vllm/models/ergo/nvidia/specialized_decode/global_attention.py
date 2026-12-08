@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo global-layer verify-decode attention with a tcgen05 main loop.
 
-Same problem, API, workspace and merge tail as ergo_attn.py (9 query tokens x
+Verify-decode FP8 global attention (9 query tokens x
 8 heads of one KV head = 72 rows, head_dim 128, FP8 E4M3 paged cache, BF16 q
 and output, causal over the 9 new tokens, NCL clusters of 8 CTAs).
 
@@ -30,8 +30,9 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Int32, Int64, Uint8, Uint32, const_expr
-from cutlass._mlir.dialects import llvm
+from cutlass import Boolean, Float16, Float32, Int32, Int64, Uint8, Uint32, const_expr
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import arith, llvm, vector
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental.cuda import (
@@ -75,188 +76,141 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
     tma_load_2d,
 )
 
-# --- Shared PTX & merge helpers (inlined for self-containment) ---
 SLOT_BYTES = 272
 LSE = 256
 
 
 @dsl_user_op
-def prmt(a: Uint32, b: Uint32, selector: int, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        _asm(
-            T.i32(),
-            _ir((Uint32(a), Uint32(b)), loc=loc, ip=ip),
-            f"prmt.b32 $0, $1, $2, {selector};",
-            "=r,r,r",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+def _gptr(address: Int64, *, loc=None, ip=None):
+    return llvm.inttoptr(
+        llvm.PointerType.get(1), Int64(address).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
     )
+
+
+@dsl_user_op
+def _sptr(address: Int32, *, loc=None, ip=None):
+    return llvm.inttoptr(
+        llvm.PointerType.get(3), Int32(address).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+
+
+def _unpack_u32x4(vec, *, loc=None, ip=None) -> tuple:
+    return tuple(
+        Uint32(
+            vector.extract(
+                vec, dynamic_position=[], static_position=[i], loc=loc, ip=ip
+            )
+        )
+        for i in range(4)
+    )
+
+
+@dsl_user_op
+def prmt(a: Uint32, b: Uint32, selector: int, *, loc=None, ip=None) -> Uint32:
+    return Uint32(cute.arch.prmt(Uint32(a), Uint32(b), selector, loc=loc, ip=ip))
 
 
 @dsl_user_op
 def pack_f16x2_rn(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        _asm(
-            T.i32(),
-            _ir((Float32(hi), Float32(lo)), loc=loc, ip=ip),
-            "cvt.rn.f16x2.f32 $0, $1, $2;",
-            "=r,f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+    v = vector.from_elements(
+        ir.VectorType.get([2], T.f16()),
+        [Float16(lo).ir_value(loc=loc, ip=ip), Float16(hi).ir_value(loc=loc, ip=ip)],
+        loc=loc,
+        ip=ip,
     )
-
-
-@dsl_user_op
-def load_global_u32x4(address: Int64, *, loc=None, ip=None) -> tuple:
-    """A coherent 16-byte load in program order (after griddepcontrol.wait)."""
-    struct = _ordered(
-        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        (Int64(address),),
-        loc,
-        ip,
-        llvm.StructType.get_literal([T.i32()] * 4),
-    )
-    return _unpack(struct, Uint32, 4, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def store_global_u32x4_words(address: Int64, words, *, loc=None, ip=None):
-    _ordered(
-        "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
-        (Int64(address), *(Uint32(w) for w in words)),
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def fence_proxy_async_shared(*, loc=None, ip=None) -> None:
-    """Make this thread's shared-memory writes visible to the async proxy."""
-    _ordered("fence.proxy.async.shared::cta;", "~{memory}", (), loc, ip)
-
-
-@dsl_user_op
-def bulk_copy_to_peer(
-    dst: Int32, src: Int32, size: Int32, bar: Int32, *, loc=None, ip=None
-):
-    """Bulk-copy `size` bytes of this CTA's shared `src` to cluster address
-    `dst`, completing on the cluster mbarrier `bar`."""
-    _ordered(
-        "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes "
-        "[$0], [$1], $2, [$3];",
-        "r,r,r,r,~{memory}",
-        (Int32(dst), Int32(src), Int32(size), Int32(bar)),
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def mask_score(x: Float32, key: Int32, last: Int32, *, loc=None, ip=None) -> Float32:
-    """X for key <= last, else -inf."""
-    return Float32(
-        _asm(
-            T.f32(),
-            _ir((Float32(x), Int32(key), Int32(last)), loc=loc, ip=ip),
-            "{\n\t.reg .pred p;\n\tsetp.le.s32 p, $2, $3;\n\t"
-            "selp.f32 $0, $1, 0fFF800000, p;\n\t}",
-            "=f,f,r,r",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def warp_any(pred: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        _asm(
-            T.i32(),
-            _ir((Int32(pred),), loc=loc, ip=ip),
-            "{\n\t.reg .pred p, q;\n\tsetp.ne.s32 p, $1, 0;\n\t"
-            "vote.sync.any.pred q, p, 0xffffffff;\n\tselp.u32 $0, 1, 0, q;\n\t}",
-            "=r,r",
-            side_effects=True,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def lg2_approx_ftz(x: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _asm(
-            T.f32(),
-            _ir((Float32(x),), loc=loc, ip=ip),
-            "lg2.approx.ftz.f32 $0, $1;",
-            "=f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def positive_or_zero(x: Float32, y: Float32, *, loc=None, ip=None) -> Float32:
-    """Y where x > 0, else 0."""
-    return Float32(
-        _asm(
-            T.f32(),
-            _ir((Float32(x), Float32(y)), loc=loc, ip=ip),
-            "{\n\t.reg .pred p;\n\tsetp.gt.f32 p, $1, 0f00000000;\n\t"
-            "selp.f32 $0, $2, 0f00000000, p;\n\t}",
-            "=f,f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
+    return Uint32(llvm.bitcast(T.i32(), v, loc=loc, ip=ip))
 
 
 @dsl_user_op
 def f16x2_to_f32x2(word: Uint32, *, loc=None, ip=None) -> tuple:
-    pair = _asm(
-        llvm.StructType.get_literal([T.f32()] * 2),
-        [Uint32(word).ir_value(loc=loc, ip=ip)],
-        "{\n\t.reg .b16 lo, hi;\n\tmov.b32 {lo, hi}, $2;\n\t"
-        "cvt.f32.f16 $0, lo;\n\tcvt.f32.f16 $1, hi;\n\t}",
-        "=f,=f,r",
-        side_effects=False,
+    v = llvm.bitcast(
+        ir.VectorType.get([2], T.f16()),
+        Uint32(word).ir_value(loc=loc, ip=ip),
         loc=loc,
         ip=ip,
     )
-    return _unpack(pair, Float32, 2, loc=loc, ip=ip)
+    lo = Float16(
+        vector.extract(v, dynamic_position=[], static_position=[0], loc=loc, ip=ip)
+    )
+    hi = Float16(
+        vector.extract(v, dynamic_position=[], static_position=[1], loc=loc, ip=ip)
+    )
+    return Float32(lo), Float32(hi)
+
+
+@dsl_user_op
+def load_global_u32x4(address: Int64, *, loc=None, ip=None) -> tuple:
+    v = cute.arch.load(
+        _gptr(address, loc=loc, ip=ip), ir.VectorType.get([4], T.i32()), loc=loc, ip=ip
+    )
+    return _unpack_u32x4(v, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def load_global_cg_u32x4(address: Int64, *, loc=None, ip=None) -> tuple:
-    struct = _ordered(
-        "ld.global.cg.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        (Int64(address),),
-        loc,
-        ip,
-        llvm.StructType.get_literal([T.i32()] * 4),
+    v = cute.arch.load(
+        _gptr(address, loc=loc, ip=ip),
+        ir.VectorType.get([4], T.i32()),
+        cop="cg",
+        loc=loc,
+        ip=ip,
     )
-    return _unpack(struct, Uint32, 4, loc=loc, ip=ip)
+    return _unpack_u32x4(v, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def load_global_cg_f32(address: Int64, *, loc=None, ip=None) -> Float32:
     return Float32(
-        _ordered(
-            "ld.global.cg.f32 $0, [$1];", "=f,l", (Int64(address),), loc, ip, T.f32()
+        cute.arch.load(
+            _gptr(address, loc=loc, ip=ip), Float32, cop="cg", loc=loc, ip=ip
         )
     )
+
+
+@dsl_user_op
+def store_global_u32x4_words(address: Int64, words, *, loc=None, ip=None) -> None:
+    v = vector.from_elements(
+        ir.VectorType.get([4], T.i32()),
+        [Uint32(w).ir_value(loc=loc, ip=ip) for w in words],
+        loc=loc,
+        ip=ip,
+    )
+    cute.arch.store(_gptr(address, loc=loc, ip=ip), v, loc=loc, ip=ip)
+
+
+def fence_proxy_async_shared() -> None:
+    cute.arch.fence_view_async_shared()
+
+
+@dsl_user_op
+def bulk_copy_to_peer(
+    dst: Int32, src: Int32, size: Int32, mbar: Int32, *, loc=None, ip=None
+) -> None:
+    """Block-to-peer shared copy via TMA bulk."""
+    _ordered(
+        "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes"
+        " [$0], [$1], $2, [$3];",
+        "r,r,r,r",
+        (Int32(dst), Int32(src), Int32(size), Int32(mbar)),
+        loc,
+        ip,
+    )
+
+
+def mask_score(x: Float32, key: Int32, last: Int32) -> Float32:
+    return cutlass.select_(key <= last, x, Float32(NEG_INF))
+
+
+def warp_any(pred: Int32) -> Int32:
+    return Int32(cute.arch.vote_any_sync(Boolean(pred != Int32(0))))
+
+
+def lg2_approx_ftz(x: Float32) -> Float32:
+    return cute.math.log2(x, fastmath=True)
+
+
+def positive_or_zero(x: Float32, y: Float32) -> Float32:
+    return cutlass.select_(x > Float32(0.0), y, Float32(0.0))
 
 
 @cute.jit
@@ -344,9 +298,8 @@ DESC_P = _desc(
 # --- PTX wrappers ------------------------------------------------------------
 
 
-@dsl_user_op
-def bar_sync(bar_id: Int32, count: int, *, loc=None, ip=None) -> None:
-    _ordered(f"bar.sync $0, {count};", "r", (Int32(bar_id),), loc, ip)
+def bar_sync(bar_id: Int32, count: int) -> None:
+    cute.arch.barrier(barrier_id=bar_id, number_of_threads=count)
 
 
 @dsl_user_op
@@ -360,11 +313,8 @@ def tmem_alloc(dst: Int32, *, loc=None, ip=None) -> None:
     )
 
 
-@dsl_user_op
-def tmem_relinquish(*, loc=None, ip=None) -> None:
-    _ordered(
-        "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;", "", (), loc, ip
-    )
+def tmem_relinquish() -> None:
+    cute.arch.relinquish_tmem_alloc_permit()
 
 
 @dsl_user_op
@@ -388,14 +338,12 @@ def tc_fence_after(*, loc=None, ip=None) -> None:
     _ordered("tcgen05.fence::after_thread_sync;", "~{memory}", (), loc, ip)
 
 
-@dsl_user_op
-def tmem_wait_ld(*, loc=None, ip=None) -> None:
-    _ordered("tcgen05.wait::ld.sync.aligned;", "~{memory}", (), loc, ip)
+def tmem_wait_ld() -> None:
+    cute.arch.fence_view_async_tmem_load()
 
 
-@dsl_user_op
-def tmem_wait_st(*, loc=None, ip=None) -> None:
-    _ordered("tcgen05.wait::st.sync.aligned;", "~{memory}", (), loc, ip)
+def tmem_wait_st() -> None:
+    cute.arch.fence_view_async_tmem_store()
 
 
 @dsl_user_op
@@ -502,85 +450,21 @@ def quant_hilo_f32(x0: Float32, x1: Float32, *, loc=None, ip=None) -> tuple:
 
 
 @dsl_user_op
-def p_hilo_word(p0: Float32, p1: Float32, *, loc=None, ip=None) -> Uint32:
-    """Bytes (hi(p0), lo(p0), hi(p1), lo(p1)); the residual is exact in F16."""
-    return Uint32(
-        _asm(
-            T.i32(),
-            _ir((Float32(p0), Float32(p1)), loc=loc, ip=ip),
-            "{\n\t.reg .b16 h, l;\n\t.reg .b32 hf, pf, d, w;\n\t"
-            "cvt.rn.satfinite.e4m3x2.f32 h, $2, $1;\n\t"
-            "cvt.rn.f16x2.e4m3x2 hf, h;\n\t"
-            "cvt.rn.f16x2.f32 pf, $2, $1;\n\t"
-            "sub.rn.f16x2 d, pf, hf;\n\t"
-            "mov.b32 w, 0x4C004C00;\n\tmul.rn.f16x2 d, d, w;\n\t"
-            "cvt.rn.satfinite.e4m3x2.f16x2 l, d;\n\t"
-            "mov.b32 w, {h, l};\n\t"
-            "prmt.b32 $0, w, 0, 0x3120;\n\t}",
-            "=r,f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def f32_from_bits(bits: Int32, *, loc=None, ip=None) -> Float32:
     return Float32(
-        _asm(
-            T.f32(),
-            _ir((Int32(bits),), loc=loc, ip=ip),
-            "mov.b32 $0, $1;",
-            "=f,r",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+        arith.bitcast(T.f32(), Int32(bits).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
     )
 
 
 @dsl_user_op
 def f32_to_bits(x: Float32, *, loc=None, ip=None) -> Int32:
     return Int32(
-        _asm(
-            T.i32(),
-            _ir((Float32(x),), loc=loc, ip=ip),
-            "mov.b32 $0, $1;",
-            "=r,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+        arith.bitcast(T.i32(), Float32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
     )
 
 
-@dsl_user_op
-def max_abs(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _asm(
-            T.f32(),
-            _ir((Float32(a), Float32(b)), loc=loc, ip=ip),
-            "{\n\t.reg .f32 t;\n\tabs.f32 t, $2;\n\tmax.f32 $0, $1, t;\n\t}",
-            "=f,f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def store_shared_u32x2(
-    address: Int32, w0: Uint32, w1: Uint32, *, loc=None, ip=None
-) -> None:
-    _ordered(
-        "st.shared.v2.u32 [$0], {$1, $2};",
-        "r,r,r",
-        (Int32(address), Uint32(w0), Uint32(w1)),
-        loc,
-        ip,
-    )
+def max_abs(a: Float32, b: Float32) -> Float32:
+    return cute.arch.fmax(a, b, abs=True, ftz=True)
 
 
 @dsl_user_op
@@ -617,76 +501,29 @@ def load_shared_u32_address(address: Int32, *, loc=None, ip=None) -> Uint32:
     )
 
 
-@dsl_user_op
-def store_global_f32x4(address: Int64, values, *, loc=None, ip=None) -> None:
-    _ordered(
-        "st.global.v4.f32 [$0], {$1, $2, $3, $4};",
-        "l,f,f,f,f",
-        (Int64(address), *(Float32(v) for v in values)),
-        loc,
-        ip,
+def fma2(a0, a1, b0, b1, c0, c1) -> tuple:
+    return cute.arch.fma_packed_f32x2(
+        (Float32(a0), Float32(a1)),
+        (Float32(b0), Float32(b1)),
+        (Float32(c0), Float32(c1)),
+        ftz=True,
     )
 
 
-@dsl_user_op
-def fma2(a0, a1, b0, b1, c0, c1, *, loc=None, ip=None) -> tuple:
-    """(a0 b0 + c0, a1 b1 + c1) as one fma.f32x2."""
-    pair = _asm(
-        llvm.StructType.get_literal([T.f32()] * 2),
-        _ir(tuple(Float32(x) for x in (a0, a1, b0, b1, c0, c1)), loc=loc, ip=ip),
-        "{\n\t.reg .b64 a, b, c, d;\n\tmov.b64 a, {$2, $3};\n\tmov.b64 b, {$4, $5};\n\t"
-        "mov.b64 c, {$6, $7};\n\tfma.rn.ftz.f32x2 d, a, b, c;\n\t"
-        "mov.b64 {$0, $1}, d;\n\t}",
-        "=f,=f,f,f,f,f,f,f",
-        side_effects=False,
-        loc=loc,
-        ip=ip,
-    )
-    return _unpack(pair, Float32, 2, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def add2(a0, a1, b0, b1, *, loc=None, ip=None) -> tuple:
-    pair = _asm(
-        llvm.StructType.get_literal([T.f32()] * 2),
-        _ir(tuple(Float32(x) for x in (a0, a1, b0, b1)), loc=loc, ip=ip),
-        "{\n\t.reg .b64 a, b, d;\n\tmov.b64 a, {$2, $3};\n\tmov.b64 b, {$4, $5};\n\t"
-        "add.rn.ftz.f32x2 d, a, b;\n\tmov.b64 {$0, $1}, d;\n\t}",
-        "=f,=f,f,f,f,f",
-        side_effects=False,
-        loc=loc,
-        ip=ip,
-    )
-    return _unpack(pair, Float32, 2, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def max3(a, b, c, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _asm(
-            T.f32(),
-            _ir((Float32(a), Float32(b), Float32(c)), loc=loc, ip=ip),
-            "max.ftz.f32 $0, $1, $2, $3;",
-            "=f,f,f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
+def add2(a0, a1, b0, b1) -> tuple:
+    return cute.arch.add_packed_f32x2(
+        (Float32(a0), Float32(a1)), (Float32(b0), Float32(b1)), ftz=True
     )
 
 
-@dsl_user_op
-def redux_max(x, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _ordered(
-            "redux.sync.max.f32 $0, $1, 0xffffffff;",
-            "=f,f",
-            (Float32(x),),
-            loc,
-            ip,
-            T.f32(),
-        )
+def max3(a, b, c) -> Float32:
+    return cute.arch.fmax(
+        cute.arch.fmax(Float32(a), Float32(b), ftz=True), Float32(c), ftz=True
     )
+
+
+def redux_max(x) -> Float32:
+    return Float32(cute.arch.warp_redux_sync(Float32(x), "fmax"))
 
 
 @dsl_user_op
