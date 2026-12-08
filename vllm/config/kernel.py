@@ -394,7 +394,11 @@ class KernelConfig:
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
 
     enable_triton_autotune: bool = None  # type: ignore[assignment]
-    """If True, run Triton autotuning during kernel warmup."""
+    """Tune Triton launch configs that have no table yet during kernel warmup,
+    and use the tables tuned by earlier runs. When off, tuned tables are not
+    read: kernels use the bundled tables, or your own in
+    `VLLM_TUNED_CONFIG_FOLDER`."""
+
     enable_flashinfer_mm_encoder_autotune: bool = False
     """Include multimodal encoders and projectors in FlashInfer autotuning.
     Disabled by default because profiling can increase startup time. Requires

@@ -13,12 +13,14 @@ import torch
 from packaging import version
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.ops.triton_helpers import fast_exp
 from vllm.model_executor.warmup.triton_autotune import (
     atomic_write_json,
     get_autotune_cache_dir,
     read_config_json,
+    tuned_configs_enabled,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -65,11 +67,12 @@ def _canonical_cache_dtype(cache_dtype: str) -> str:
 
 @functools.cache
 def get_ssm_configs(
-    headdim: int, dstate: int, cache_dtype: str
+    headdim: int, dstate: int, cache_dtype: str, read_tuned: bool = True
 ) -> dict[int, Any] | None:
     """Return tuned (BLOCK_SIZE_M, num_warps) configs for *selective_state_update*
     keyed by `effective_batch = batch * nheads`, or `None` if no config
     file is found for the (headdim, dstate, cache_dtype, device) combination.
+    Tables tuned at startup are only read if `read_tuned`.
 
     They can be generated with:
         benchmarks/kernels/benchmark_selective_state_update.py --save-configs
@@ -88,9 +91,10 @@ def get_ssm_configs(
         )
 
     # Configs tuned at startup by --kernel-config.enable_triton_autotune
-    config_file_paths.append(
-        get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
-    )
+    if read_tuned:
+        config_file_paths.append(
+            get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
+        )
     # Bundled default
     config_file_paths.append(os.path.join(_CONFIGS_DIR, json_file_name))
 
@@ -106,7 +110,16 @@ def get_ssm_configs(
             raw.pop("triton_version", None)
             return {int(k): v for k, v in raw.items() if k.isdigit()}
 
-    logger.warning_once(
+    # Memory profiling looks configs up before kernel warmup enables the tuned
+    # tables, so the default is expected there.
+    config = get_current_vllm_config_or_none()
+    tables_pending = (
+        not read_tuned
+        and config is not None
+        and bool(config.kernel_config.enable_triton_autotune)
+    )
+    log = logger.info_once if tables_pending else logger.warning_once
+    log(
         "Using default Mamba SSU config. Performance might be sub-optimal! "
         "Config file not found at %s",
         ", ".join(config_file_paths),
@@ -142,10 +155,11 @@ def _try_get_optimal_ssm_config_cached(
     nheads: int,
     cache_dtype: str,
     is_blackwell: bool,
+    read_tuned: bool,
 ) -> tuple[int, int]:
     """Cached resolution. See `try_get_optimal_ssm_config`."""
     effective_batch = batch * nheads
-    configs = get_ssm_configs(headdim, dstate, cache_dtype)
+    configs = get_ssm_configs(headdim, dstate, cache_dtype, read_tuned)
     if configs:
         # Pick the closest effective_batch in the tuned grid (MoE strategy).
         closest = min(configs.keys(), key=lambda x: abs(x - effective_batch))
@@ -188,8 +202,16 @@ def try_get_optimal_ssm_config(
     """
     if _ssm_config_override is not None:
         return _ssm_config_override
+    # Part of the cache key, so lookups made before kernel warmup enables the
+    # tuned tables do not hide them afterwards.
     return _try_get_optimal_ssm_config_cached(
-        headdim, dstate, batch, nheads, cache_dtype, is_blackwell
+        headdim,
+        dstate,
+        batch,
+        nheads,
+        cache_dtype,
+        is_blackwell,
+        tuned_configs_enabled(),
     )
 
 

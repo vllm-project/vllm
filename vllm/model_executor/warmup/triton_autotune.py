@@ -33,6 +33,16 @@ logger = init_logger(__name__)
 
 Config = dict[str, int]
 
+# Set on each rank when kernel warmup runs with enable_triton_autotune, before
+# CUDA graph capture. Until then kernels ignore the tuned tables, so a run with
+# the flag off never reads them.
+_tuned_configs_enabled = False
+
+
+def tuned_configs_enabled() -> bool:
+    """Whether kernels read the tables tuned at startup."""
+    return _tuned_configs_enabled
+
 
 def get_autotune_cache_dir(table_name: str) -> str:
     from vllm.triton_utils import triton
@@ -193,6 +203,8 @@ def triton_autotune(worker: Worker) -> None:
     graph capture. Must be called on every rank."""
     if not worker.vllm_config.kernel_config.enable_triton_autotune:
         return
+    global _tuned_configs_enabled
+    _tuned_configs_enabled = True
     from vllm.distributed.parallel_state import get_world_group
 
     start = time.perf_counter()

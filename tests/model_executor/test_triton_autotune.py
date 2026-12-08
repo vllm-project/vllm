@@ -101,7 +101,7 @@ def test_unwritable_cache_dir_does_not_fail_startup(tmp_path, monkeypatch):
     assert {item.table for item in results} == {"fake"}
 
 
-def test_flag_off_does_nothing(monkeypatch):
+def test_flag_off_skips_tuning(monkeypatch):
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             kernel_config=SimpleNamespace(enable_triton_autotune=False)
@@ -111,6 +111,7 @@ def test_flag_off_does_nothing(monkeypatch):
         triton_autotune, "_tables", lambda: pytest.fail("tables were built")
     )
     triton_autotune.triton_autotune(worker)
+    assert not triton_autotune.tuned_configs_enabled()
 
 
 def test_saved_configs_get_the_umask_mode(tmp_path):
