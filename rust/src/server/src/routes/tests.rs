@@ -1031,6 +1031,58 @@ async fn chat_and_responses_reject_non_object_tool_parameters() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn openai_routes_strip_billing_headers_only_from_system_messages() {
+    let header = "x-anthropic-billing-header: cch=123";
+    let system_text = format!("{header}\nInstructions");
+    let system_parts = json!([
+        {"type": "text", "text": system_text},
+        {"type": "text", "text": header},
+    ]);
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_text},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_parts},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "instructions": system_text, "input": header}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "input": [
+                {"type": "message", "role": "system", "content": system_text},
+                {"type": "message", "role": "user", "content": header},
+            ]}),
+        ),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| {
+                let prompt =
+                    token_ids(&format!("system: Instructions\nuser: {header}\nassistant:"));
+                assert_eq!(decode_prompt_token_ids(request).unwrap(), prompt, "{route}");
+            },
+        )
+        .await;
+        let (status, response) = post_json(&mut app, route, body).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {response}");
+        engine_task.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn scale_out_generate_route_follows_api_server_options() {
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-api-server-options",
