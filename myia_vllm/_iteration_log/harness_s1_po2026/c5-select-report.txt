@@ -1,0 +1,4 @@
+pool=33 | non-relancer in the pool=6 (18.2 %) | kept=6 | relancer kept=18 of 27
+C5=24 units | non-relancer=6 (25.0 %) | constant-relancer baseline=75.0 %
+C4 decisions={'pause': 4, 'registre': 2, 'relancer': 18} | who={'us': 22, 'user': 2} | confidence={'high': 16, 'medium': 7, 'low': 1} | flagged=0
+C4 comments: total=35 | >=10 comments=0 | largest=5

@@ -1,0 +1,9 @@
+units=24 proof_ok=18 first_pass_ok=13 repairs=11 (decision changed on 0, another decision dropped on 0) decisions={'relancer': 20, 'pause': 2, 'registre': 2} failed_checks={'ask_closed_form': 6} errors=0 prompt_tokens=76895 completion_tokens=134070 max_latency_s=165.05 gate={}
+gold outside the admissible answers: 1 ['jsboige/livresagites#145']
+gold: units=24 agreement=19 | rule-decided units=0, gold other than RAS on 0 | model-read units=23 agreement=19/23 = 82.6% | ball agreement=22/23
+delivered (proof held): 17/23, agreement on delivered 13/17 = 76.5% | evidence on the gold passage 9/17
+reading list (the draft's form aside): 23/23, agreement 19/23 = 82.6% | evidence on the gold passage 14/23
+confusions (gold -> answered): [(('pause', 'relancer'), 2), (('relancer', 'pause'), 1), (('pause', 'registre'), 1)]
+accepted drift (delivered triage, gold relancer or registre answered otherwise): 1 ['jsboige/livresagites#117']
+relance delivered where the gold says RAS or pause: 3 ['jsboige/livresagites#114', 'jsboige/livresagites#118', 'jsboige/livresagites#137']
+score exit=1

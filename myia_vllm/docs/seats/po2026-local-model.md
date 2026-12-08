@@ -323,7 +323,16 @@ one only with `-EnvFile` carrying `VLLM_API_KEY`.
   (re-pass ≥ 84.2 with tools ≥ 13/15) is still unmet at 83.5 and 11.5/15.
 - **sk-agent.** The fleet template lives in jsboige/jsboige-mcp-servers
   (`sk_agent_config.template.json`; po-2028's jsboige-mcp-servers#2067 is the pattern for
-  a direct model entry). No agent points at Mellum yet.
+  a direct model entry). The two entries (`mellum-2.1-12b`, `mellum-2.1-12b-no-thinking`)
+  and the toolless `mellum-reader` agent were merged on 2026-12-07 (#2107). **The hub
+  syntax is `fournisseur@modèle`, and the entry first carried it backwards**: the merged
+  version said `po2026-mellum-awq@mellum` and the hub answered 400 "no API key for
+  provider po2026-mellum-awq" (a misleading label — the credential was in place). Measured
+  at the hub by po-2025:claudish on 2026-12-07: `mellum@po2026-mellum-awq` → 200 in 2 657 ms,
+  the inverted order → 400 in 18 ms. Corrected in jsboige-mcp-servers#2117 and in the
+  seat's local config; **verified end to end**: a fresh sk-agent process, agent
+  `mellum-reader`, 200, `served_model po2026-mellum-awq`, 114 prompt / 1 060 completion
+  tokens. A running MCP keeps the config it read at startup.
 
 ## Evidence
 
