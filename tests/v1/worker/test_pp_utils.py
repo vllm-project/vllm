@@ -187,6 +187,7 @@ def _handler(posted, pp_size=2):
     handler = Mock(
         is_last_rank=False,
         _broadcast_ready=True,
+        _defer_recvs=pp_size == 2,
         broadcasts={"sampled": Mock(spec=NcclBroadcast)},
         queue=deque([None] * pp_size),
         req_idx_gen_np=np.zeros(16, dtype=np.int32),
@@ -286,6 +287,17 @@ def test_receive_is_posted_when_consumed():
     assert posted == [3]
     assert outputs is not None
     handler.main_stream.wait_event.assert_called_once()
+
+
+def test_pp4_nccl_receive_is_posted_immediately():
+    """Only the validated PP2 cadence defers sampled-token receives."""
+    posted: list[int] = []
+    handler = _handler(posted, pp_size=4)
+
+    _step(handler, _decode_batch(3))
+
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
 
 
 def test_last_rank_waits_for_pipeline_oldest_broadcast():

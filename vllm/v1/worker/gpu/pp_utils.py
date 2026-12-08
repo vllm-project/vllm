@@ -80,18 +80,18 @@ class PPHandler:
     `device_group`), so they do not serialize on the wire with the
     inter-stage hidden-state p2p ops.
 
-    With NCCL broadcasts, non-last ranks post step T's receive only when step
-    T+pp_size consumes it, after the previous step's main-stream work. Waiting
-    for the current main stream would include its activation receive, while
-    upstream stages need every non-last rank to join this broadcast before they
-    can send that activation. The last rank orders step N's forward after its
-    step N-pp_size broadcast, matching the receivers' pipeline window. Posted
-    right after step T's forward, the receive
-    kernel would occupy a CU until the last rank has sampled step T, i.e.
-    through the whole forward of the next step,
-    and GEMMs sized to fill the GPU would lose a wave to it. Every recorded
-    receive is posted, in step order, so the collectives keep matching the last
-    rank's. Copy-engine receives are posted
+    With NCCL broadcasts, PP2 non-last ranks post step T's receive only when
+    step T+pp_size consumes it, after the previous step's main-stream work.
+    Other pipeline sizes post immediately; deferral is validated only for two
+    stages. Waiting for the current main stream would include its activation
+    receive, while upstream stages need every non-last rank to join this
+    broadcast before they can send that activation. The last rank orders step
+    N's forward after its step N-pp_size broadcast when receives are deferred.
+    Posted right after step T's forward, the receive kernel would occupy a CU
+    until the last rank has sampled step T, i.e. through the whole forward of
+    the next step, and GEMMs sized to fill the GPU would lose a wave to it.
+    Every recorded receive is posted, in step order, so the collectives keep
+    matching the last rank's. Copy-engine receives are posted
     at once: their wait holds no SMs, and the last rank's next send waits for
     them, so deferring them deadlocks a device sync on the last rank.
     """
@@ -108,6 +108,7 @@ class PPHandler:
         self.broadcast_stream = torch.cuda.Stream(device)
         self._main_stream_event = torch.cuda.Event()
         self._broadcast_ready = False
+        self._defer_recvs = get_pp_group().world_size == 2
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -406,7 +407,9 @@ class PPHandler:
                 self.broadcast_stream.wait_stream(self.main_stream)
                 self.broadcasts["drafts"].send({"drafts": draft_tokens})
                 draft_tokens.record_stream(self.broadcast_stream)
-                if isinstance(self.broadcasts["sampled"], NcclBroadcast):
+                if self._defer_recvs and isinstance(
+                    self.broadcasts["sampled"], NcclBroadcast
+                ):
                     self._broadcast_events[-1] = self.broadcast_stream.record_event()
 
     def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
@@ -436,11 +439,13 @@ class PPHandler:
             need_sampled_mask,
             gen_at_receive_np,
         )
-        if not self._broadcast_ready or not isinstance(
-            self.broadcasts["sampled"], NcclBroadcast
+        if (
+            not self._broadcast_ready
+            or not self._defer_recvs
+            or not isinstance(self.broadcasts["sampled"], NcclBroadcast)
         ):
-            # Initialize pp_broadcast now; a deferred first receive can block
-            # an activation send behind a peer that has not joined it.
+            # Post immediately until pp_broadcast is initialized, and whenever
+            # this transport or pipeline size uses the immediate cadence.
             self._broadcast_ready = True
             self.queue[-1] = self._post_recv(recv)
         else:
@@ -514,5 +519,7 @@ class PPHandler:
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
-            if isinstance(self.broadcasts["sampled"], NcclBroadcast):
+            if self._defer_recvs and isinstance(
+                self.broadcasts["sampled"], NcclBroadcast
+            ):
                 self._broadcast_events[-1] = self.broadcast_stream.record_event()
