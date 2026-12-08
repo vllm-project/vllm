@@ -17,4 +17,4 @@ class ErgoModelState(DefaultModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         decode = self.model.specialized_decode
         if decode is not None:
-            decode.prepare_kv(max_model_len=self.vllm_config.model_config.max_model_len)
+            decode.prepare_kv()

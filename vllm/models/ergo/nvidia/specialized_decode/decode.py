@@ -59,7 +59,6 @@ from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
 from ..moe import ErgoMLP, ErgoMoE
 from . import MAX_TOKENS, DecodeConfig
-from . import global_attention as ga
 from . import qkv_front as qf
 from . import swa_attention as swa
 from .boundary import BoundBoundary, FusedBoundary, H
@@ -208,9 +207,6 @@ class SpecializedDecode:
         self.attn_out = buffer("attn_out", layers[0].attention.q_size, torch.bfloat16)
         # Per attention layer: why it runs the stock attention (None: ours).
         self.attn_fallback: dict[str, str | None] = {}
-        # Global attention clusters and workspace, set by prepare_kv.
-        self.global_ncl = 0
-        self.global_ws = torch.empty(0, dtype=torch.uint8, device=self.device)
         qf.prepare(rows=(self.q,))
         shared = layers[-1].feed_forward.shared_up_proj.weight.shape[0]
         self.shared_up = buffer("shared_up", shared, torch.bfloat16)
@@ -267,33 +263,19 @@ class SpecializedDecode:
             self.q,
         )
 
-    def prepare_kv(self, max_model_len: int) -> None:
-        """Compiles the attention kernels the KV caches allow and records why
-        any other layer keeps the stock attention."""
+    def prepare_kv(self) -> None:
+        """Compiles the SWA kernel for the sliding layers whose KV cache it
+        supports and records why any other layer keeps the stock attention."""
         for layer in self.layers:
             attn = layer.attention.attn
             kv_cache, window = attn.kv_cache, attn.sliding_window
+            if window is None:  # global layers keep the stock attention
+                continue
             head_dim = kv_cache.shape[-1] // 2
             heads = layer.attention.q_size // head_dim
-            if window is not None:
-                reason = swa.unsupported(kv_cache, window, self.q)
-                if reason is None:
-                    swa.prepare(window, kv_cache.shape[2], self.q, head_dim, heads)
-                self.attn_fallback[attn.layer_name] = reason
-                continue
-            ncl = ga.default_ncl(current_platform.num_compute_units(), heads)
-            max_len = ga.max_supported_seq_len(ncl, heads)
-            reason = ga.unsupported(kv_cache, self.q, heads)
-            if reason is None and max_model_len > max_len:
-                reason = f"max_model_len {max_model_len} > {max_len}"
+            reason = swa.unsupported(kv_cache, window, self.q)
             if reason is None:
-                ga.prepare(ncl, kv_cache.shape[2], self.q, heads, head_dim)
-                size = ga.workspace_bytes(ncl, self.q, heads, head_dim)
-                if self.global_ws.numel() < size:
-                    self.global_ws = torch.zeros(
-                        size, dtype=torch.uint8, device=self.device
-                    )
-                self.global_ncl = ncl
+                swa.prepare(window, kv_cache.shape[2], self.q, head_dim, heads)
             self.attn_fallback[attn.layer_name] = reason
 
     def plan(self, positions: torch.Tensor) -> bool:
@@ -363,44 +345,30 @@ class SpecializedDecode:
             inverse_scales(attn) if qf.kv_kind(kv_cache) == "fp8" else (1.0, 1.0),
         )
         # The front inserted K/V: the attention reads the cache only.
-        window = attn.sliding_window
+        if attn.sliding_window is None:  # global layers keep the stock attention
+            layer.wo.run(attn(q, None, None), self.partial[:b])
+            return
         fallback = self.attn_fallback.get(attn.layer_name, "KV cache not prepared")
         decode = getattr(md, "decode", None)
         if fallback is None and not isinstance(decode, FlashInferTrtllmAPIDecode):
             fallback = "no trtllm decode metadata"
-        kind = "global" if window is None else "SWA"
         outcome = f"stock ({fallback})" if fallback else "specialized"
-        self.log_once(f"Ergo decode graph {kind} attention for {b} tokens: {outcome}")
+        self.log_once(f"Ergo decode graph SWA attention for {b} tokens: {outcome}")
         if fallback is not None:
             attn_out = attn(q, None, None)
         else:
             assert isinstance(decode, FlashInferTrtllmAPIDecode)
-            bt, seq_lens = decode.block_tables, decode.seq_lens
-            if window is not None:
-                b_pad = swa.padded_tokens(b)
-                attn_out = swa.ergo_swa(
-                    self.query[:b_pad],
-                    kv_cache,
-                    bt,
-                    seq_lens,
-                    self.attn_out[:b_pad],
-                    float(attn.impl.scale),
-                    window,
-                    b,
-                )
-            else:
-                attn_out = ga.ergo_global_attn(
-                    q,
-                    kv_cache,
-                    bt,
-                    seq_lens,
-                    self.attn_out[:b],
-                    self.global_ws,
-                    float(attn.impl.scale),
-                    attn._k_scale_float,
-                    attn._v_scale_float,
-                    ncl=self.global_ncl,
-                )
+            b_pad = swa.padded_tokens(b)
+            attn_out = swa.ergo_swa(
+                self.query[:b_pad],
+                kv_cache,
+                decode.block_tables,
+                decode.seq_lens,
+                self.attn_out[:b_pad],
+                float(attn.impl.scale),
+                attn.sliding_window,
+                b,
+            )
         layer.wo.run(attn_out, self.partial[:b])
 
     def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> tuple:
