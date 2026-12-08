@@ -1,29 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo global-layer verify-decode attention with a tcgen05 main loop.
+"""Ergo FP8 global verify-decode attention (SM100/103 tcgen05 kind::f8f6f4).
 
-Verify-decode FP8 global attention (9 query tokens x
-8 heads of one KV head = 72 rows, head_dim 128, FP8 E4M3 paged cache, BF16 q
-and output, causal over the 9 new tokens, NCL clusters of 8 CTAs).
-
-Main loop, A and B swapped (tokens are M), 128-token tiles (one page):
-  S^T [128 tokens, 144] = K [128, 128 dims] . Qhl^T       (kind::f8f6f4)
-  O^T [128 dims, 144]  += V^T [128 dims, 128] . Phl^T     (A, B MN-major)
-K and V go straight from the TMA ring (no conversion). The 144 columns are
-the 72 rows as (hi, lo) FP8 pairs, ordered (hi r, hi r+1, lo r, lo r+1)
-for even r so packed f32x2 math reads aligned register pairs: x ~ hi + lo / 16 with
-hi = e4m3(x), lo = e4m3(16 (x - hi)), which keeps Q (scaled per row by a
-power of two) nearly exact and P at ~8 significant bits.
-
-Softmax: warp w < 8 owns tensor-memory lanes 32 (w % 4) + [0, 32) (one token
-a thread) and rows 36 (w // 4) + [0, 36). The running max per row is lazy:
-it moves only when a tile's score exceeds it by more than RESCALE (log2)
-anywhere in the 128 tokens (votes over the 4 warps of a row half); then the
-exact tile max is reduced, l and O rescaled. l is summed per thread and
-reduced once at the end.
+128-token TMA ring with hi/lo FP8 split for Q and P (x ~ hi + lo / 16),
+lazy online softmax rescaling, and single-kernel DSMEM + atomic cluster merge.
 """
 
-import os
 from functools import cache
 
 import cuda.bindings.driver as cuda
@@ -216,7 +198,6 @@ WARPS = SOFT + 3
 THREADS = 32 * WARPS
 NEG_BIG = -1e30
 NEG_INF = float("-inf")
-EX2_F16 = os.environ.get("EX2_F16", "1") == "1"  # A/B switch
 RESCALE = 8.0  # P <= 256 < 448 (E4M3 max)
 LOG2E = 1.4426950408889634
 
@@ -408,30 +389,6 @@ def max3(a, b, c, *, loc=None, ip=None) -> Float32:
             _ir((Float32(a), Float32(b), Float32(c)), loc=loc, ip=ip),
             "max.ftz.f32 $0, $1, $2, $3;",
             "=f,f,f,f",
-            side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def p_hilo_word2(p0: Float32, p1: Float32, k16: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Bytes (hi(p0), hi(p1), lo(p0), lo(p1)) through F16: hi = e4m3(p),
-    lo = e4m3(16 (p - hi)), the residual exact in F16."""
-    return Uint32(
-        _asm(
-            T.i32(),
-            _ir((Float32(p0), Float32(p1), Uint32(k16)), loc=loc, ip=ip),
-            "{\n\t.reg .b16 h, l;\n\t.reg .b32 hf, pf, d;\n\t"
-            "cvt.rn.f16x2.f32 pf, $2, $1;\n\t"
-            "cvt.rn.satfinite.e4m3x2.f16x2 h, pf;\n\t"
-            "cvt.rn.f16x2.e4m3x2 hf, h;\n\t"
-            "sub.rn.f16x2 d, pf, hf;\n\t"
-            "mul.rn.f16x2 d, d, $3;\n\t"
-            "cvt.rn.satfinite.e4m3x2.f16x2 l, d;\n\t"
-            "mov.b32 $0, {h, l};\n\t}",
-            "=r,f,f,r",
             side_effects=False,
             loc=loc,
             ip=ip,
@@ -992,16 +949,8 @@ class ErgoAttnTcKernel:
             pbase = smem + S_P + pb * P_BYTES
             for jp in cutlass.range_constexpr(RH // 2):
                 j = 2 * jp
-                if const_expr(EX2_F16):
-                    w, l0, l1 = p_ex2_hilo(s[j], s[j + 1], lsum[j], lsum[j + 1], k16)
-                    word = Float32(w).bitcast(Uint32)
-                else:
-                    p0 = ex2_approx_ftz(s[j])
-                    p1 = ex2_approx_ftz(s[j + 1])
-                    l0, l1 = cute.arch.add_packed_f32x2(
-                        (lsum[j], lsum[j + 1]), (p0, p1), ftz=True
-                    )
-                    word = p_hilo_word2(p0, p1, k16)
+                w, l0, l1 = p_ex2_hilo(s[j], s[j + 1], lsum[j], lsum[j + 1], k16)
+                word = Float32(w).bitcast(Uint32)
                 lsum[j] = l0
                 lsum[j + 1] = l1
                 cute.arch.store(
