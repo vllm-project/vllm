@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from typing import cast
 
 import numpy as np
@@ -32,6 +33,7 @@ def processor(
     image_edge=56,
     video_target_num_patches=16,
     video_maintain_aspect_ratio=False,
+    video_sizing_in_image_processor=False,
     mm_processor_kwargs=None,
     **video_options,
 ):
@@ -63,6 +65,15 @@ def processor(
         image_break_token="<image_break>",
         image_end_token="</img>",
     ).save_pretrained(tmp_path)
+    video_sizing = {"video_maintain_aspect_ratio": video_maintain_aspect_ratio}
+    if video_target_num_patches is not None:
+        video_sizing["video_target_num_patches"] = video_target_num_patches
+    if video_sizing_in_image_processor:
+        path = tmp_path / "processor_config.json"
+        config = json.loads(path.read_text())
+        config["image_processor"] |= video_sizing
+        path.write_text(json.dumps(config))
+        video_sizing = {}
     Nemotron4Config.register_for_auto_class()
     Nemotron4Config(
         text_config=dict(
@@ -84,12 +95,7 @@ def processor(
         image_token_id=1,
         spatial_merge_size=2,
         video_temporal_patch_size=model_patch_size,
-        video_maintain_aspect_ratio=video_maintain_aspect_ratio,
-        **(
-            {"video_target_num_patches": video_target_num_patches}
-            if video_target_num_patches is not None
-            else {}
-        ),
+        **video_sizing,
     ).save_pretrained(tmp_path)
     return MULTIMODAL_REGISTRY.create_processor(
         ModelConfig(
@@ -245,9 +251,15 @@ def test_image_size_uses_checkpoint_and_explicit_override(
     assert result["prompt_token_ids"].count(1) == expected // 28 * (expected // 56)
 
 
-def test_video_aspect_ratio_cannot_exceed_profiled_patch_budget(tmp_path):
+@pytest.mark.parametrize("in_image_processor", [False, True])
+def test_video_aspect_ratio_cannot_exceed_profiled_patch_budget(
+    tmp_path, in_image_processor
+):
     mm_processor = processor(
-        tmp_path, video_target_num_patches=1024, video_maintain_aspect_ratio=True
+        tmp_path,
+        video_target_num_patches=1024,
+        video_maintain_aspect_ratio=True,
+        video_sizing_in_image_processor=in_image_processor,
     )
     assert mm_processor.info.get_video_frame_size(1280, 720) == (588, 336)
     with pytest.raises(ValueError, match="profiled frame patch budget"):
