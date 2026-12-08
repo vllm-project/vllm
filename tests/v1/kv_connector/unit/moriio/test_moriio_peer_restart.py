@@ -40,8 +40,14 @@ PEER = "10.0.0.1:2"  # host:handshake port, what the producer keys a consumer by
 NOTIFY_PORT = 20000
 
 
-def _wrapper() -> MoRIIOWrapper:
-    wrapper = MoRIIOWrapper.__new__(MoRIIOWrapper)
+class _RecordingWrapper(MoRIIOWrapper):
+    """A MoRIIOWrapper that records the notifications it sends."""
+
+    sent: list[tuple[str, str, int, str]]
+
+
+def _wrapper() -> _RecordingWrapper:
+    wrapper = _RecordingWrapper.__new__(_RecordingWrapper)
     wrapper.lock = threading.Lock()
     wrapper.done_req_ids = []
     wrapper.done_remote_allocate_req_dict = {}
