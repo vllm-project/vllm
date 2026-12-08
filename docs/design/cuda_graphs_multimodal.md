@@ -49,11 +49,12 @@ Audio encoders use the same manager and protocol:
 
 | Architecture | Models | Graph scope | Attention backends |
 | ------------ | ------ | ----------- | ------------------ |
+| `GlmAsrForConditionalGeneration` | `GLM-ASR` | Packed transformer layers, per-chunk 4:1 merge, and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen2AudioForConditionalGeneration` | `Qwen2-Audio` | Transformer layers | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3ASRForConditionalGeneration` | `Qwen3-ASR` | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | `Qwen3-Omni` (audio tower) | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 
-For these audio towers, the convolutional frontend runs eagerly before each replay. Token budgets count encoder output tokens. By default, Qwen2-Audio starts at 64 tokens (about 2.56 s), while Qwen3-ASR and Qwen3-Omni start at one attention window (104 tokens, 8 s). Other attention backends keep the audio tower eager.
+For these audio towers, the convolutional frontend runs eagerly before each replay. Token budgets count encoder output tokens. By default, GLM-ASR starts at 64 post-merge tokens (about 5.1 s, with pre-merge buffers sized for per-chunk 4:1 remainders), Qwen2-Audio starts at 64 tokens (about 2.56 s), and Qwen3-ASR and Qwen3-Omni start at one attention window (104 tokens, 8 s). Other attention backends keep the audio tower eager. `encoder_cudagraph_max_vision_items_per_batch` also caps the number of audio clips per graph.
 
 Qwen2-Audio showed the most consistent gains in time to first token (TTFT) on long clips (30 s in testing). Short clips and batches with multiple clips can be slower with graphs. A smaller clip limit (`encoder_cudagraph_max_vision_items_per_batch`) can reduce padding without improving TTFT. Batches above the limit run eagerly.
 
