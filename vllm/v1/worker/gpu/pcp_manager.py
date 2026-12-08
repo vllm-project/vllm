@@ -39,7 +39,7 @@ def uses_qwen35_hybrid_pcp(vllm_config: VllmConfig) -> bool:
 
 @dataclass(slots=True)
 class PCPRecurrentBatch(AttentionMetadata):
-    """Global request order and cache metadata for replicated recurrent layers."""
+    """Global request order and cache metadata used by recurrent layers."""
 
     batch: InputBatch
     restore_indices: torch.Tensor
@@ -96,7 +96,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
-        replicate_recurrent_layers: bool = False,
+        use_global_recurrent_batch: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -105,7 +105,7 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
-        self.replicate_recurrent_layers = replicate_recurrent_layers
+        self.use_global_recurrent_batch = use_global_recurrent_batch
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -622,7 +622,7 @@ class PCPManager:
         ]
         self._local_gather_idx = local_gather_idx
         recurrent_batch = None
-        if self.replicate_recurrent_layers:
+        if self.use_global_recurrent_batch:
             assert self._hidden_restore_idx is not None
             recurrent_batch = PCPRecurrentBatch(
                 batch=global_batch,
@@ -1006,5 +1006,5 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
-        replicate_recurrent_layers=uses_qwen35_hybrid_pcp(vllm_config),
+        use_global_recurrent_batch=uses_qwen35_hybrid_pcp(vllm_config),
     )

@@ -457,10 +457,25 @@ def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
     )
 
 
+def _qwen35_gdn_shard(model: torch.nn.Module) -> tuple[int, int, int, int]:
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
+    gdn = next(m for m in model.modules() if isinstance(m, QwenGatedDeltaNetAttention))
+    return (
+        gdn.tp_rank,
+        gdn.conv1d.weight.shape[0],
+        gdn.A_log.numel(),
+        gdn.kv_cache[1].shape[1],
+    )
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Qwen3.5 PCP uses CUDA")
+@pytest.mark.usefixtures("enable_pickle")
 @multi_gpu_test(num_gpus=2)
 def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
-    """Compare recurrent-state carry and causal attention across PCP chunks."""
+    """Check rank-local GDN shards and generation across PCP chunks."""
     model = HF_EXAMPLE_MODELS.get_hf_info("Qwen3_5ForConditionalGeneration").default
     rng = np.random.default_rng(42)
     batches = [
@@ -472,6 +487,7 @@ def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
     ]
     params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
     results = []
+    layouts = []
     for pcp_size in (1, 2):
         with vllm_runner(
             model,
@@ -488,6 +504,7 @@ def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
             enable_prefix_caching=False,
             enforce_eager=True,
         ) as runner:
+            layouts.append(runner.llm.apply_model(_qwen35_gdn_shard))
             completions = []
             for prompts in batches:
                 for output in runner.llm.generate(prompts, params, use_tqdm=False):
@@ -503,6 +520,13 @@ def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
                     )
             results.append(completions)
 
+    [(rank, conv_channels, value_heads, state_heads)] = layouts[0]
+    assert rank == 0
+    assert state_heads == value_heads
+    assert sorted(layouts[1]) == [
+        (rank, conv_channels // 2, value_heads // 2, state_heads // 2)
+        for rank in range(2)
+    ]
     check_logprobs_close(
         outputs_0_lst=results[0],
         outputs_1_lst=results[1],

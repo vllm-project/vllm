@@ -39,6 +39,7 @@ from transformers import (
 
 from vllm.config import MultiModalConfig, VllmConfig
 from vllm.distributed import (
+    get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
@@ -326,7 +327,8 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
 
         gdn_cls = QwenGatedDeltaNetAttention
         attn_backend = None
-        if uses_qwen35_hybrid_pcp(vllm_config):
+        pcp_group = get_pcp_group() if uses_qwen35_hybrid_pcp(vllm_config) else None
+        if pcp_group is not None:
             from .pcp import (
                 Qwen35PCPFlashAttentionBackend,
                 Qwen35PCPGatedDeltaNetAttention,
@@ -341,12 +343,14 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
-                reduce_results=reduce_results,
+                reduce_results=pcp_group is None and reduce_results,
                 # This path runs outside torch.compile, as the overlap requires.
                 overlap_ba_proj=True,
                 # Recover the inductor gated-norm fusion (z read strided
                 # from packed qkvz), with out_proj's input quant fused in.
                 fused_gdn_gated_rms_norm=_fused_gdn_gated_rms_norm_quant,
+                tp_rank=pcp_group.rank_in_group if pcp_group is not None else None,
+                tp_size=pcp_group.world_size if pcp_group is not None else None,
             )
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
@@ -772,7 +776,16 @@ class Qwen3_5ForCausalLMBase(
     ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
+        num_key_heads = hf_config.linear_num_key_heads
+        num_value_heads = hf_config.linear_num_value_heads
         tp_size = parallel_config.tensor_parallel_size
+        if uses_qwen35_hybrid_pcp(vllm_config):
+            tp_size = parallel_config.prefill_context_parallel_size
+            if num_key_heads % tp_size or num_value_heads % tp_size:
+                raise ValueError(
+                    "Qwen3.5 GDN key and value head counts must both be divisible "
+                    f"by the PCP size ({tp_size})."
+                )
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config
@@ -781,8 +794,8 @@ class Qwen3_5ForCausalLMBase(
         cache_config = vllm_config.cache_config
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
-            hf_config.linear_num_key_heads,
-            hf_config.linear_num_value_heads,
+            num_key_heads,
+            num_value_heads,
             hf_config.linear_key_head_dim,
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
@@ -976,25 +989,7 @@ class Qwen3_5ForConditionalGeneration(
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
     ) -> MambaStateShapes:
-        parallel_config = vllm_config.parallel_config
-        hf_config = vllm_config.model_config.hf_text_config
-        tp_size = parallel_config.tensor_parallel_size
-        num_spec = (
-            vllm_config.speculative_config.num_speculative_tokens
-            if vllm_config.speculative_config
-            else 0
-        )
-        cache_config = vllm_config.cache_config
-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
-            tp_size,
-            hf_config.linear_num_key_heads,
-            hf_config.linear_num_value_heads,
-            hf_config.linear_key_head_dim,
-            hf_config.linear_value_head_dim,
-            hf_config.linear_conv_kernel_dim,
-            num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
-        )
+        return Qwen3_5ForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
