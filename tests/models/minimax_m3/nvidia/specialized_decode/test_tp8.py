@@ -31,6 +31,7 @@ from vllm.models.minimax_m3.nvidia.specialized_decode import (
     SUPPORTED_TP_SIZES,
 )
 from vllm.models.minimax_m3.nvidia.specialized_decode import kernels as K
+from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _comm
 from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.geometry import (
     RankGeometry,
 )
@@ -66,7 +67,9 @@ TP8_KERNELS: dict[tuple[str, str], int] = {
     ("index_score", ""): 64,
     ("page_topk", ""): 64,
     ("sparse_decode", ""): 64,
-    ("allreduce_norm", ""): 8,  # behind the o_proj pair only (still TP4 there)
+    ("o_proj", ""): 8,
+    ("allreduce_norm", ""): 8,
+    ("moe", ""): 8,
 }
 ARCH = "sm_103a"
 
@@ -994,6 +997,243 @@ def test_moe_engine_384_shared_matches_768_padded(rows):
 
 
 # ======================================================================================
+# o_proj (GEMV + router CTAs at K 1024) + post at world 8
+# ======================================================================================
+# One GPU stands in for the 8 ranks (`_FakeRank`: rank r's peer buffers are 8 arenas
+# on the device), so every o_proj push lands before any post polls. Checked: each
+# rank's GEMV partial against a float64 MXFP8 product (BF16 rounding class), its router
+# partials against the float64 fold of the folded weights (`weights.emulate`), and
+# every post against the rank-order reference (residual bit for bit; normed within one
+# BF16 step; the MiniMax2 top-4 of the hoisted logits); all ranks' posts bit for bit
+# equal. The 8-rank test then runs the same pair across the trays and must give the
+# same bytes as this one-GPU run.
+
+OPROJ_GEMV_TOL = (
+    2.0**-8
+)  # BF16 output rounding + fp32 accumulation, relative to |ref|max
+
+
+class _FakeRank(_comm.PeerTransport):
+    """Rank `rank` of a group whose ranks all live on this GPU (peer r's buffer
+    is arenas[r])."""
+
+    kind = "fake"
+
+    def __init__(self, arenas, rank):
+        super().__init__(rank, len(arenas), arenas[0].numel())
+        self._arenas = arenas
+
+    def _base_ptrs(self):
+        return tuple(int(a.data_ptr()) for a in self._arenas)
+
+    def _local_tensor(self):
+        return self._arenas[self.rank]
+
+
+def _mx_operand(g, rows: int, k: int, scale: float):
+    """MXFP8 rows (e4m3 [rows, k], UE8M0 codes [rows, k / 32]) of random values
+    spread over 2^-4 .. 2^4 block magnitudes."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    x = torch.randn(rows, k, generator=g) * scale
+    e = torch.randint(-4, 5, (rows, k // 32), generator=g).double()
+    x = (x * torch.exp2(e).repeat_interleave(32, -1)).float()
+    return hw.mxfp8_quant_rows(x)
+
+
+def _pair_case(rows: int, seed: int, world: int = WORLD):
+    """Every rank's o_proj inputs (same on every rank of a real run) and the
+    layer's router / norm weights."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    g = torch.Generator().manual_seed(seed)
+    ko = hw.r_geom(world)[0]
+    ranks = []
+    for _ in range(world):
+        ow, osf = _mx_operand(g, hw.H, ko, 0.05)
+        xq, xcode = _mx_operand(g, rows, ko, 1.0)
+        ranks.append((ow, osf, xq, xcode))
+    c = dict(
+        rows=rows,
+        world=world,
+        ranks=ranks,
+        router=torch.randn(hw.E, hw.H, generator=g) * 0.02,
+        post_norm=(torch.randn(hw.H, generator=g) * 0.1).to(torch.bfloat16),
+        bias=torch.randn(hw.E, generator=g) * 0.05,
+        residual=(torch.randn(rows, hw.H, generator=g) * 2.0).to(torch.bfloat16),
+    )
+    # the folded router weights of each rank (float64 fold on the CPU, once)
+    c["blobs"] = [
+        hw.blobs(c["router"], c["post_norm"], ow, osf, r, world)
+        for r, (ow, osf, _, _) in enumerate(ranks)
+    ]
+    return c
+
+
+def _pair_rank(c: dict, transport, rank: int, layer: int = 0):
+    """Rank `rank`'s o_proj and post stages (their router exchange slot)."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import (
+        allreduce_norm as AN,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        OProjRouterStage,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    ow, osf, xq, xcode = c["ranks"][rank]
+    slot = AN.RouterExchangeSlot(transport, layer)
+    post = AN.PostRouteStage(
+        transport=transport,
+        rx=slot,
+        post_norm_weight=c["post_norm"].cuda(),
+        router_bias=c["bias"].cuda(),
+        rows=c["rows"],
+    )
+    post.build()
+    residual = c["residual"].cuda().contiguous()
+    o = OProjRouterStage(
+        transport=transport,
+        rx=slot,
+        o_weight=ow.cuda(),
+        o_weight_scale=hw.swizzle_128x4(osf).cuda(),
+        router_weight=c["router"].cuda(),
+        post_norm_weight=c["post_norm"].cuda(),
+        residual_mid=residual,
+        xq=xq.cuda().contiguous(),
+        xsf=hw.swizzle_128x4(xcode).cuda(),
+        rows=c["rows"],
+        blobs=tuple(b.cuda() for b in c["blobs"][rank][:2]),
+    )
+    o.build()
+    return slot, post, o, residual
+
+
+def _post_snapshot(out, rows: int) -> dict:
+    return {
+        "residual_out": out.residual_out[:rows].clone(),
+        "normed": out.normed[:rows].clone(),
+        "x4_q": out.x4_q[:rows].clone(),
+        "x4_sf": out.x4_sf_full[:rows].clone(),
+        "s_t": out.x4_pts[:rows].clone(),
+        "route": out.route[:, :rows, :4].clone(),
+    }
+
+
+def _pair_fake_world(c: dict, steps: int):
+    """The o_proj + post pair of every rank on this GPU for `steps` calls;
+    checks each call and returns the posts' outputs per step (rank 0's; every
+    rank's are checked equal)."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import (
+        allreduce_norm as AN,
+    )
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels.o_proj import (
+        weights as hw,
+    )
+
+    world, rows = c["world"], c["rows"]
+    arenas = [
+        torch.zeros(16 << 20, dtype=torch.uint8, device="cuda") for _ in range(world)
+    ]
+    tr = [_FakeRank(arenas, r) for r in range(world)]
+    built = [_pair_rank(c, tr[r], r) for r in range(world)]
+    res = c["residual"].double()
+    per_step = []
+    for step in range(1, steps + 1):
+        for _, _, o, _ in built:
+            o()
+        torch.accelerator.synchronize()
+        # 1) every rank's BF16 partial rows in rank 0's exchange (this call's parity)
+        ws0 = built[0][1].ws
+        half = ws0.maxt * world * 3072
+        words = ws0.exch.local.view(torch.int32)[((step - 1) % 2) * half :]
+        parts = torch.empty(world, rows, hw.H, dtype=torch.bfloat16)
+        z = torch.empty(world, rows, hw.E, dtype=torch.float32)
+        rx = built[0][0].rx.local.view(torch.int64).cpu()
+        for src, (ow, osf, xq, xcode) in enumerate(c["ranks"]):
+            for t in range(rows):
+                base = (t * world + src) * 3072
+                parts[src, t] = words[base : base + 3072].cpu().view(torch.bfloat16)
+            xd = hw.mxfp8_dequant(xq, xcode)
+            ref = xd @ hw.mxfp8_dequant(ow, osf).t()
+            err = (parts[src].double() - ref).abs().amax() / ref.abs().amax()
+            assert float(err) <= OPROJ_GEMV_TOL, f"rank {src} GEMV: {float(err):.3g}"
+            # 2) its router partials (tag = step, in the tag's parity half)
+            a, r, _, _ = c["blobs"][src]
+            xs = torch.exp2(xcode.double() - 127)
+            za, zr = hw.emulate(a, r, xq.float(), xs, res.float(), src, rows, world)
+            for t in range(rows):
+                i0 = (step & 1) * built[0][0].half_words + (t * world + src) * hw.E
+                w = rx[i0 : i0 + hw.E]
+                assert bool(((w >> 32) == step).all()), "router partial tags"
+                z[src, t] = (w & 0xFFFFFFFF).to(torch.int32).view(torch.float32)
+            ref_z = za + zr
+            err = (z[src].double() - ref_z).abs().amax() / ref_z.abs().amax()
+            assert float(err) < 2.0**-16, f"rank {src} router partial: {float(err):.3g}"
+        # 3) every rank's post
+        outs = []
+        for _, post, _, residual in built:
+            post(residual)
+            torch.accelerator.synchronize()
+            outs.append(_post_snapshot(post.out, rows))
+        s = parts[0].float()
+        for p in parts[1:]:
+            s = s + p.float()
+        u = (s.to(torch.bfloat16).float() + c["residual"].float()).to(torch.bfloat16)
+        got = outs[0]
+        assert torch.equal(
+            got["residual_out"].cpu().view(torch.int16), u.view(torch.int16)
+        )
+        uf = u.float()
+        rstd = torch.rsqrt(uf.pow(2).mean(-1, keepdim=True) + AN.EPS)
+        normed = (uf * rstd * (1.0 + c["post_norm"].float())).to(torch.bfloat16)
+        diff = (got["normed"].cpu().float() - normed.float()).abs()
+        assert bool((diff <= normed.float().abs() * 2.0**-7 + 1e-6).all()), "normed"
+        zs = z[0]
+        for zr_ in z[1:]:
+            zs = zs + zr_
+        logits = (zs.double() * rstd.double()).float()
+        ids, w, keys = hw.route_minimax2(logits, c["bias"])
+        tag, got_ids, got_w = AN.unpack_route(got["route"][0].cpu())
+        assert bool((tag == step).all())
+        for t in range(rows):
+            if set(got_ids[t].tolist()) != set(ids[t].tolist()):
+                # only a near tie of the 4th and 5th keys may flip
+                k = keys[t].sort(descending=True).values
+                assert float(k[3] - k[4]) < 1e-5, (t, got_ids[t], ids[t])
+            else:
+                torch.testing.assert_close(got_w[t], w[t], rtol=2.0**-7, atol=1e-6)
+        for d in range(1, world):
+            for name, v in outs[d].items():
+                assert torch.equal(v, got[name]), f"rank {d} {name}"
+        per_step.append(got)
+    return per_step
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_o_proj_post_fake_world8(rows):
+    """TP8's o_proj (K 1024, 768 residual columns, 8-way pushes) and the
+    world-8 post on one GPU, three calls (both exchange parities, rx tags
+    1..3), outputs the same on every call."""
+    c = _pair_case(rows, seed=4000 + rows)
+    steps = _pair_fake_world(c, steps=3)
+    for st in steps[1:]:
+        for name, v in st.items():
+            if name != "route":
+                assert torch.equal(v, steps[0][name]), name
+
+
+def test_o_proj_tp4_fake_world_control():
+    """The same checks at TP4 (K 2048, world 4): the comparator's control."""
+    _pair_fake_world(_pair_case(8, seed=4100, world=4), steps=2)
+
+
+# ======================================================================================
 # 8 ranks: the peer transport and the peer logits
 # ======================================================================================
 
@@ -1144,4 +1384,36 @@ def test_front_world8(tp8, multicast):
             mode = "multicast" if multicast else "unicast"
             print(f"world8 {mode} rows {rows}: {shares}")
     torch.accelerator.synchronize()
+    t.barrier()
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_o_proj_post_world8(tp8, rows):
+    """The o_proj + post pair across the two trays (8 ranks, symmetric
+    memory, unicast pushes), three calls: every rank's post output is the
+    one-GPU emulation's, bit for bit."""
+    from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _comm
+
+    rank = tp8.rank_in_group
+    c = _pair_case(rows, seed=4200 + rows)
+    want = _pair_fake_world(c, steps=3)
+    torch.accelerator.synchronize()
+    t = _comm.make_transport(
+        "auto",
+        group=tp8.device_group,
+        cpu_group=tp8.cpu_group,
+        rank=rank,
+        world=WORLD,
+        capacity=16 << 20,
+    )
+    slot, post, o, residual = _pair_rank(c, t, rank, layer=rows)
+    torch.accelerator.synchronize()
+    t.barrier()
+    for step in range(3):
+        o()
+        post(residual)
+        torch.accelerator.synchronize()
+        got = _post_snapshot(post.out, rows)
+        for name, v in got.items():
+            assert torch.equal(v, want[step][name]), f"step {step} {name}"
     t.barrier()

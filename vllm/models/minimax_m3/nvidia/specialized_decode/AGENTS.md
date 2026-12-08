@@ -270,16 +270,15 @@ handles: the container needs the IMEX channel). The exchanges push unicast
 `VLLM_MINIMAX_M3_SPECIALIZED_DECODE_MULTICAST=1` is set on every rank (one
 NVLS multicast store per chunk), which is validated separately. The kernel
 front polls the 8 ranks' partials four at a time (the TP4 build keeps its
-serial poll). The peer logits
-(`peer_logits.py`) agree over the TP group at warm-up and keep the NCCL gather
-on every rank if their setup fails anywhere.
+serial poll). The peer logits (`peer_logits.py`) agree over the TP group at
+warm-up and keep the NCCL gather on every rank if their setup fails anywhere.
 
 | stage | TP8 |
 | --- | --- |
 | front | kernel, 1..8 rows (bucket 8; 9..64 rows stock), unicast push |
 | index_score, page_topk, sparse_decode | kernel, 1..64 rows (per rank the same KV and index head as at TP4; the sparse decode's 8-head build) |
-| o_proj + allreduce_norm (pair) | stock |
-| moe | stock |
+| o_proj + allreduce_norm (pair) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 1024: router CTAs with 32 KB of folded W'' and 32 KB of W' each; post at world 8) |
+| moe | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 384: FC2 K is one full and one half 256-K tile; 24 shared CTAs) |
 | wide front / o_proj | stock (TP4 only) |
 
 Serving at TP8 on two trays (one `vllm serve` per tray):

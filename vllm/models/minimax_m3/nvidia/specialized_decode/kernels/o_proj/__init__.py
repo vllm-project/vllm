@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""o_proj stage (TP4): MXFP8 o_proj GEMV + router CTAs, one CuTe DSL launch.
+"""o_proj stage (TP4, TP8): MXFP8 o_proj GEMV + router CTAs, one CuTe DSL launch.
 
 Grid = 16 router CTAs + (6144 / 128) x split GEMV CTAs (split 2: 112 CTAs),
 fixed by the layer shapes, not by the SM count. The GEMV CTAs (2-CTA clusters,
@@ -10,6 +10,11 @@ push their bf16 rows into every rank's boundary exchange
 allreduce_norm stage. The router CTAs compute this rank's share of the MoE
 router logits from the folded weights (`weights.py`) and push them, tagged,
 into every rank's `RouterExchangeSlot`.
+
+TP8 (world 8): the same grid on K = 1024 (4 k-tiles per CTA); the router CTAs
+hold 32 KB of W'' and 32 KB of W' (768 residual columns per rank padded to
+1024, `weights.r_geom`); both pushes go to the 8 ranks (unicast: the GEMV rows
+into the boundary exchange, the router partials into the rx slots).
 
 Nothing in this grid waits on another CTA outside its own cluster, so it has
 no co-residency precondition; dependents launch after each CTA's push. The
@@ -33,7 +38,7 @@ from . import host as gemv
 from . import weights as hw
 
 H, KO, NR = hw.H, hw.KO, hw.NR
-WORLD = 4
+WORLDS = (4, 8)  # TP4 (K 2048); TP8 (K 1024)
 SPLIT = 2
 # (split, ring, contig, nacc, a_tmem, st_async, stagger, early_w, qfirst, burst, ptrig,
 # pfx): the shipped TP4 o_proj config (K 2048: 8 k-tiles per CTA, ring 8 = 128 KB).
@@ -56,14 +61,15 @@ class OProjRouterStage:
 
     Build-time inputs (addresses are baked into the router table, so the
     activation buffers are fixed for the stage's lifetime, as in a CUDA graph):
-        transport: peer transport (world 4).
+        transport: peer transport (world 4 or 8).
         rx: the layer's RouterExchangeSlot (shared with PostRouteStage).
-        o_weight: e4m3 [6144, 2048] (this rank's column slice of W_o).
+        o_weight: e4m3 [6144, KO] (this rank's column slice of W_o; KO = 2048 at
+            TP4, 1024 at TP8).
         o_weight_scale: uint8 UE8M0, 128x4-swizzled (FlashInfer F8_128x4, as
             vLLM's MXFP8 linear stores it).
         router_weight: [128, 6144] (fp32 or bf16), post_norm_weight: bf16 [6144].
         residual_mid: bf16 [rows, 6144] (the front's residual output).
-        xq: e4m3 [rows, 2048], xsf: uint8 128x4-swizzled scales (>= 128 * 64 B),
+        xq: e4m3 [rows, KO], xsf: uint8 128x4-swizzled scales (>= 128 * KO / 32 B),
             the sparse_decode stage's MXFP8 output.
         rows: 1, 2, 4 or 8.
         blobs: optional precomputed `(blob_a, blob_r)` of `weights.blobs`
@@ -92,8 +98,12 @@ class OProjRouterStage:
                 f"OProjRouterStage: rows {rows} must be 1, 2, 4 or 8 (router CTA row "
                 "passes)"
             )
-        if transport.world != WORLD:
-            raise ValueError(f"OProjRouterStage: world {transport.world}, need {WORLD}")
+        if transport.world not in WORLDS:
+            raise ValueError(
+                f"OProjRouterStage: world {transport.world}, need one of {WORLDS}"
+            )
+        self.world = world = transport.world
+        KO = hw.r_geom(world)[0]  # noqa: N806
         if o_weight.shape != (H, KO) or o_weight.dtype != torch.float8_e4m3fn:
             raise ValueError(
                 f"o_weight must be e4m3 [{H}, {KO}], got {o_weight.dtype} "
@@ -113,7 +123,8 @@ class OProjRouterStage:
             raise ValueError(f"xq must be contiguous e4m3 [{rows}, {KO}]")
         if xq.data_ptr() % 16 or xsf.numel() < 128 * (KO // 32):
             raise ValueError(
-                "xq must be 16-byte aligned and xsf hold 128 x 64 swizzled scale bytes"
+                f"xq must be 16-byte aligned and xsf hold 128 x {KO // 32} swizzled "
+                "scale bytes"
             )
         # the router CTAs size the rx parity half by the exchange bucket
         if rx.maxt != bucket(rows):
@@ -129,7 +140,7 @@ class OProjRouterStage:
         if blobs is None:
             sf = hw.unswizzle_128x4(self.ws_scale, H, KO // 32)
             a, r, _, _ = hw.blobs(
-                router_weight, post_norm_weight, self.w, sf, self.rank, WORLD
+                router_weight, post_norm_weight, self.w, sf, self.rank, world
             )
         else:
             # Integration: the blobs depend only on the layer's weights and the rank, so
@@ -162,7 +173,7 @@ class OProjRouterStage:
             self.ar_peers.data_ptr(),
             self.ws.flags.data_ptr(),
             self.rank,
-            WORLD,
+            world,
             self.ws.maxt,
             PUSH_MODE,
         )

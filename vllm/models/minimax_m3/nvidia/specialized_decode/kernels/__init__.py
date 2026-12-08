@@ -28,9 +28,11 @@ page_topk             top-16 pages per (row, index head)
 sparse_decode         16-CTA cluster FP8 sparse decode with MXFP8 output
                       (TP8: 8 query heads per KV head, the MMA tile's other 8
                       rows zero)
-o_proj                MXFP8 o_proj GEMV + router CTAs, Lamport push
+o_proj                MXFP8 o_proj GEMV + router CTAs, Lamport push (TP8:
+                      K 1024, 768 residual columns per rank, 8-way pushes)
 allreduce_norm        AR land + residual + norm + NVFP4/MXFP8 quant + top-4
-moe                   fused NVFP4 routed + MXFP8 shared experts, push
+moe                   fused NVFP4 routed + MXFP8 shared experts, push (TP8:
+                      I = 384 per rank)
 dense_mlp             stock (no entry)
 ====================  =======================================================
 
@@ -194,7 +196,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "mxfp8-gemv-router",
             "o_proj:OProjRouterStage",
             BLACKWELL,
-            (4,),
+            (4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
             pow2_rows=True,
@@ -230,7 +232,7 @@ REGISTRY: dict[str, tuple[KernelImpl, ...]] = {
             "fused-nvfp4-shared-mxfp8",
             "moe:FusedMoeStage",
             BLACKWELL,
-            (4,),
+            (4, 8),
             PAIR_MAX_ROWS,
             "CuTe DSL",
         ),

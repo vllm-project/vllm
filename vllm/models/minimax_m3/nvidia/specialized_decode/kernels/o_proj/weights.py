@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Router-hoist weights of the TP4 o_proj router CTAs.
+"""Router-hoist weights of the o_proj router CTAs (TP4; TP8 with `r_geom`).
 
 The MoE router runs on the post-attention normed row, `logits = W_r n` with
 `n = h * rstd * (1 + g)` and `h = residual + sum_k o_k` (o_k = rank k's
@@ -18,6 +18,11 @@ Blob layouts (per rank, fp32), as the kernel's router CTAs index them:
   blob_a `[r][e][m][tid][4]` = W''_k[8 r + e, 8 tid + 4 m + j]          (2 MB)
   blob_r `[r][e][m][tid][4]` = W'[8 r + e, c0 + 1024 m + 4 tid + j]      (2 MB,
          columns >= 1536 zero-padded; c0 = rank * 1536)
+
+TP8 (`r_geom(8)`): KO = 1024 and 768 residual columns per rank padded to
+1024, so blob_a `[r][e][tid][4]` = W''_k[8 r + e, 4 tid + j] and blob_r
+`[r][e][tid][4]` = W'[8 r + e, rank * 768 + 4 tid + j] (columns >= 768 zero), 1 MB
+each.
 """
 
 from __future__ import annotations
@@ -119,26 +124,38 @@ def r_cols(rank: int, world: int) -> tuple[int, int]:
     return rank * w, (rank + 1) * w
 
 
+def r_geom(world: int) -> tuple[int, int, int]:
+    """(KO, HK, HKP) of a TP `world` rank: o_proj input width, residual columns,
+    padded r-part columns (TP4: 2048, 1536, 2048; TP8: 1024, 768, 1024)."""
+    if world == 4:
+        return KO, HK, HKP
+    hk = H // world
+    return 8192 // world, hk, (hk + 1023) // 1024 * 1024
+
+
 def blobs(router, post_norm, o_w_e4m3, o_sf_u8, rank: int, world: int = 4):
     """(blob_a, blob_r, W', W''_k). o_sf_u8: the unswizzled UE8M0 [H, KO / 32] of this
     rank's o_proj slice."""
+    ko, hk, hkp = r_geom(world)
     wp = fold_router(router.cpu(), post_norm.cpu())
     w2 = fold_oproj(wp, mxfp8_dequant(o_w_e4m3.cpu(), o_sf_u8.cpu()))
-    assert wp.shape == (E, H) and w2.shape == (E, KO), (wp.shape, w2.shape)
-    a = w2.reshape(NR, RE, THR, KO // 1024, 4).permute(0, 1, 3, 2, 4).contiguous()
+    assert wp.shape == (E, H) and w2.shape == (E, ko), (wp.shape, w2.shape)
+    a = w2.reshape(NR, RE, THR, ko // 1024, 4).permute(0, 1, 3, 2, 4).contiguous()
     c0, c1 = r_cols(rank, world)
-    assert c1 - c0 == HK, (c0, c1)
-    rp = torch.zeros(E, HKP, dtype=wp.dtype)
-    rp[:, :HK] = wp[:, c0:c1]
-    r = rp.reshape(NR, RE, HKP // 1024, THR, 4).contiguous()
+    assert c1 - c0 == hk, (c0, c1)
+    rp = torch.zeros(E, hkp, dtype=wp.dtype)
+    rp[:, :hk] = wp[:, c0:c1]
+    r = rp.reshape(NR, RE, hkp // 1024, THR, 4).contiguous()
     return a, r, wp, w2
 
 
-def emulate(blob_a, blob_r, xq_f, sc, res, rank: int, t: int):
+def emulate(blob_a, blob_r, xq_f, sc, res, rank: int, t: int, world: int = 4):
     """CPU model of one rank's router CTAs with the kernel's flat indexing (fp64: layout
     check, not rounding).
     xq_f `[t][KO]` e4m3 values, sc `[t][KO / 32]` scale factors, res `[t][H]`.
     Returns (z_a, z_r) `[t][E]`."""
+    KO, HK, HKP = r_geom(world)  # noqa: N806 (the module constants' names, per world)
+    kpt = KO // THR  # a-part columns per thread: 8 at TP4, 4 at TP8
     ba, br = blob_a.reshape(-1).double(), blob_r.reshape(-1).double()
     za = torch.zeros(t, E, dtype=torch.float64)
     zr = torch.zeros(t, E, dtype=torch.float64)
@@ -151,7 +168,11 @@ def emulate(blob_a, blob_r, xq_f, sc, res, rank: int, t: int):
                     + (tid[:, None] * 4 + torch.arange(4))
                 ]
                 off = m * 1024 + 4 * tid[:, None] + torch.arange(4)
-                off = torch.where(off < HK, off, 4 * tid[:, None] + torch.arange(4))
+                # the kernel's clamp of the zero-weight padded columns
+                cl = 0 if world == 4 else HKP - HK
+                off = torch.where(
+                    off < HK, off, 4 * tid[:, None] + torch.arange(4) - cl
+                )
                 col = rank * HK + off
                 for tt in range(t):
                     zr[tt, r * RE + e] += (w * res[tt].double()[col]).sum()
@@ -160,9 +181,12 @@ def emulate(blob_a, blob_r, xq_f, sc, res, rank: int, t: int):
                     (((r * RE + e) * (KO // 1024) + m) * THR * 4)
                     + (tid[:, None] * 4 + torch.arange(4))
                 ]
-                col = 8 * tid[:, None] + 4 * m + torch.arange(4)
+                col = kpt * tid[:, None] + 4 * m + torch.arange(4)
                 for tt in range(t):
-                    x = xq_f[tt].double()[col] * sc[tt].double()[tid // 4][:, None]
+                    x = (
+                        xq_f[tt].double()[col]
+                        * sc[tt].double()[(kpt * tid) // 32][:, None]
+                    )
                     za[tt, r * RE + e] += (w * x).sum()
     return za, zr
 
@@ -208,6 +232,7 @@ __all__ = [
     "mxfp8_dequant",
     "mxfp8_quant_rows",
     "r_cols",
+    "r_geom",
     "route_minimax2",
     "swizzle_128x4",
     "unswizzle_128x4",
