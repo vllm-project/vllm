@@ -1091,6 +1091,71 @@ def _tool_call(name: str = "get_weather") -> dict:
     }
 
 
+@pytest.mark.parametrize("test_name", ["equalto", "eq", "sameas"])
+def test_role_is_test_rejects_a_dropped_turn(test_name):
+    """`m.role is equalto 'user'` is a Test node, not a Compare."""
+    template = (
+        "{% for m in messages %}"
+        f"{{% if m.role is {test_name} 'user' %}}"
+        "{{ m.content }}{% endif %}{% endfor %}"
+    )
+    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
+
+    def render_text(messages):
+        return _render_chat_template(template, messages)
+
+    with pytest.raises(VLLMValidationError, match="'usr'"):
+        assert_chat_template_rendered_messages(
+            [{"role": "usr", "content": "secret"}],
+            template,
+            render_text,
+        )
+    assert_chat_template_rendered_messages(
+        [{"role": "user", "content": "hello"}],
+        template,
+        render_text,
+    )
+
+
+def test_parenthesized_role_compare_rejects_a_dropped_turn():
+    """`(m.role) == 'user'` is the same filter as `m.role == 'user'`."""
+    template = """
+    {% for m in messages %}
+    {% if (m.role) == 'user' %}{{ m.content }}{% endif %}
+    {% endfor %}
+    """
+    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
+
+    def render_text(messages):
+        return _render_chat_template(template, messages)
+
+    with pytest.raises(VLLMValidationError, match="'usr'"):
+        assert_chat_template_rendered_messages(
+            [{"role": "usr", "content": "secret"}],
+            template,
+            render_text,
+        )
+
+
+def test_llama31_ordinary_chat_does_not_probe():
+    """A normal three-turn Llama chat must not re-render to warn."""
+    template = _read_repo_template("examples", "tool_chat_template_llama3.1_json.jinja")
+    messages = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "What is 1+1?"},
+        {"role": "assistant", "content": "It is 2."},
+    ]
+    calls = 0
+
+    def render_text(rendered_messages):
+        nonlocal calls
+        calls += 1
+        return _render_chat_template(template, rendered_messages)
+
+    assert_chat_template_rendered_messages(messages, template, render_text)
+    assert calls == 0
+
+
 def test_llama31_tool_call_with_text_is_not_rejected():
     """Assistant text plus a tool call still contributes, so it is not a 400."""
     template = _read_repo_template("examples", "tool_chat_template_llama3.1_json.jinja")
@@ -1116,7 +1181,8 @@ def test_llama31_tool_call_with_text_is_not_rejected():
     with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
         assert_chat_template_rendered_messages(messages, template, render_text)
     warn.assert_not_called()
-    assert 0 < calls <= 8
+    # User and assistant ride the catch-all branch, so they are not probed.
+    assert calls == 0
 
 
 def test_llama31_reasoning_with_tool_call_is_not_rejected():
@@ -1144,7 +1210,7 @@ def test_llama31_reasoning_with_tool_call_is_not_rejected():
     with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
         assert_chat_template_rendered_messages(messages, template, render_text)
     warn.assert_not_called()
-    assert 0 < calls <= 8
+    assert calls == 0
 
 
 def test_reasoning_only_custom_role_is_not_rejected():

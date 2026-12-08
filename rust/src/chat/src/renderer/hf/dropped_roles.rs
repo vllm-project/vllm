@@ -217,10 +217,30 @@ fn role_access_end(
 }
 
 fn comparison_after(tokens: &[&Token<'_>], end: usize) -> bool {
-    match tokens.get(end) {
+    // `(m.role) == 'user'` puts the `)` between the role and the operator.
+    let mut index = end;
+    while matches!(tokens.get(index), Some(Token::ParenClose)) {
+        index += 1;
+    }
+    match tokens.get(index) {
         Some(token) if is_comparison(token) => true,
         Some(Token::Ident(name)) if *name == "not" => {
-            matches!(tokens.get(end + 1), Some(Token::Ident(next)) if *next == "in")
+            matches!(tokens.get(index + 1), Some(Token::Ident(next)) if *next == "in")
+        }
+        Some(Token::Ident(name)) if *name == "is" => is_role_test(tokens, index + 1),
+        _ => false,
+    }
+}
+
+/// `is equalto` / `is eq` / `is sameas`, including `is not equalto`.
+fn is_role_test(tokens: &[&Token<'_>], mut index: usize) -> bool {
+    if matches!(tokens.get(index), Some(Token::Ident(name)) if *name == "not") {
+        index += 1;
+    }
+    match tokens.get(index) {
+        Some(Token::Eq | Token::Ne) => true,
+        Some(Token::Ident(name)) => {
+            matches!(*name, "equalto" | "eq" | "sameas" | "==" | "ne" | "!=")
         }
         _ => false,
     }
@@ -248,7 +268,20 @@ fn comparison_before(tokens: &[&Token<'_>], start: usize) -> bool {
                 };
                 index = before;
             }
-            Some(Token::Ident(_)) => return is_comparison_at(tokens, index.checked_sub(1)),
+            Some(Token::Ident(_)) => {
+                // `'user' == (m.role)` wraps the access in parentheses.
+                let mut before = index.checked_sub(1);
+                while matches!(before.and_then(|at| tokens.get(at)), Some(Token::ParenOpen)) {
+                    before = before.and_then(|at| at.checked_sub(1));
+                }
+                return is_comparison_at(tokens, before);
+            }
+            Some(Token::ParenOpen) => {
+                let Some(before) = index.checked_sub(1) else {
+                    return false;
+                };
+                index = before;
+            }
             Some(_) => return is_comparison_at(tokens, Some(index)),
             None => return false,
         }
@@ -590,6 +623,13 @@ mod tests {
             "{% for m in messages %}{% set role = m.role %}{% if role == 'user' %}{% endif %}{% endfor %}",
             "{% for m in messages %}{% for role in [m.role] %}{% if role == 'user' %}{% endif %}{% endfor %}{% endfor %}",
             "{% set role = m.role %}{% set other = role %}{% if other == 'user' %}",
+            "{% if (m.role) == 'user' %}{% endif %}",
+            "{% if (m['role']) == 'user' %}{% endif %}",
+            "{% if 'user' == (m.role) %}{% endif %}",
+            "{% if m.role is equalto 'user' %}{% endif %}",
+            "{% if m.role is eq 'user' %}{% endif %}",
+            "{% if m.role is sameas 'user' %}{% endif %}",
+            "{% if (m.role) is not equalto 'user' %}{% endif %}",
         ] {
             assert!(template_filters_by_role(source), "{source}");
         }

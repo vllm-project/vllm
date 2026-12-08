@@ -1735,6 +1735,17 @@ mod tests {
     }
 
     #[test]
+    fn parenthesized_role_compare_and_equalto_test_reject_dropped_turns() {
+        for template in [
+            "{% for m in messages %}{% if (m.role) == 'user' %}{{ m.content }}{% endif %}{% endfor %}",
+            "{% for m in messages %}{% if m.role is equalto 'user' %}{{ m.content }}{% endif %}{% endfor %}",
+            "{% for m in messages %}{% if m.role is sameas 'user' %}{{ m.content }}{% endif %}{% endfor %}",
+        ] {
+            assert_dropped_custom_role(template, vec![ChatMessage::custom("usr", "secret")], "usr");
+        }
+    }
+
+    #[test]
     fn dropped_standard_role_is_not_rejected() {
         let template = "{% for message in messages %}\
             {% if message['role'] == 'user' %}{{ message.content }}{% endif %}{% endfor %}";

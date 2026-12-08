@@ -198,11 +198,13 @@ class _TemplateRoles(NamedTuple):
     `selectattr`, drops by name. Neither set proves the content was
     omitted. A standard role in `excluded`, or outside a non-empty
     `handled` set, is probed and warned only when that probe shows the
-    content is gone.
+    content is gone. `catch_all` means a `not (role == ...)` branch
+    still prints the message, so other standard roles are not probed.
     """
 
     handled: frozenset[str] | None
     excluded: frozenset[str]
+    catch_all: bool = False
 
 
 def _roles_from_attr_filter(
@@ -248,19 +250,78 @@ def _roles_from_attr_filter(
 
 
 def _negated_compare_ids(parsed: jinja2.nodes.Node) -> set[int]:
-    """Compares sitting under an odd number of `not` expressions."""
+    """Compares and tests sitting under an odd number of `not` expressions."""
     negated: set[int] = set()
 
     def walk(node: jinja2.nodes.Node, depth: int) -> None:
         if isinstance(node, jinja2.nodes.Not):
             depth += 1
-        elif isinstance(node, jinja2.nodes.Compare) and depth % 2 == 1:
+        elif (
+            isinstance(node, (jinja2.nodes.Compare, jinja2.nodes.Test))
+            and depth % 2 == 1
+        ):
             negated.add(id(node))
         for child in node.iter_child_nodes():
             walk(child, depth)
 
     walk(parsed, 0)
     return negated
+
+
+def _roles_from_test(
+    node: jinja2.nodes.Test,
+    *,
+    negated: bool = False,
+    aliases: set[str] | None = None,
+) -> tuple[_RoleFinding, set[str]]:
+    """Classify `m.role is equalto 'user'` and the `eq` / `sameas` aliases.
+
+    Jinja parses `is equalto` as a Test, not a Compare. `is ne` and
+    `is not equalto` are filters without an allow-list, same as `!=`.
+    """
+    subject = node.node
+    if subject is None or not _expr_reads_role(subject, aliases or set()):
+        return "ignore", set()
+    negative = negated or node.name in _ROLE_NEGATED_TESTS
+    if node.name not in _ROLE_INCLUDE_TESTS and node.name not in _ROLE_NEGATED_TESTS:
+        return "dynamic", set()
+    if negative or not node.args:
+        return "dynamic", set()
+    names = _literal_role_names(node.args[0])
+    if names is None:
+        return "dynamic", set()
+    return "literal", set(names)
+
+
+def _stmts_render_text(stmts: Sequence[jinja2.nodes.Node]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, jinja2.nodes.Output):
+            return True
+        body = getattr(stmt, "body", None)
+        if isinstance(body, list) and _stmts_render_text(body):
+            return True
+        else_body = getattr(stmt, "else_", None)
+        if isinstance(else_body, list) and _stmts_render_text(else_body):
+            return True
+    return False
+
+
+def _catch_all_renders_other_roles(
+    parsed: jinja2.nodes.Node, aliases: set[str]
+) -> bool:
+    """A `not (role == ...)` branch that still prints the message.
+
+    Llama's tool template keeps user and assistant this way. They are not
+    on the literal allow-list, but probing them would re-render an ordinary
+    chat.
+    """
+    for node in parsed.find_all(jinja2.nodes.If):
+        test = node.test
+        if not isinstance(test, jinja2.nodes.Not):
+            continue
+        if _expr_reads_role(test.node, aliases) and _stmts_render_text(node.body):
+            return True
+    return False
 
 
 def _roles_from_compare(
@@ -345,6 +406,10 @@ def _template_roles(chat_template: str) -> _TemplateRoles:
         for node in parsed.find_all(jinja2.nodes.Compare)
     ]
     findings.extend(
+        _roles_from_test(node, negated=id(node) in negated, aliases=aliases)
+        for node in parsed.find_all(jinja2.nodes.Test)
+    )
+    findings.extend(
         _roles_from_attr_filter(node) for node in parsed.find_all(jinja2.nodes.Filter)
     )
     for kind, found in findings:
@@ -357,14 +422,19 @@ def _template_roles(chat_template: str) -> _TemplateRoles:
             excluded.update(found)
     if not saw_role_filter:
         return _TemplateRoles(None, frozenset())
-    return _TemplateRoles(frozenset(included), frozenset(excluded))
+    return _TemplateRoles(
+        frozenset(included),
+        frozenset(excluded),
+        catch_all=_catch_all_renders_other_roles(parsed, aliases),
+    )
 
 
 def roles_rendered_by_chat_template(chat_template: str) -> frozenset[str] | None:
     """Return roles a template explicitly dispatches on.
 
     The Jinja AST is walked once for comparisons that read `.role` or
-    `['role']`, and for `selectattr` / `rejectattr` on `role`.
+    `['role']`, for `is equalto` / `eq` / `sameas` tests on those reads,
+    and for `selectattr` / `rejectattr` on `role`.
     `None` means the template does not filter by role, so every role is
     emitted. A frozenset, possibly empty, means unknown roles can be
     dropped and must be checked after render. A ChatML generation guard
@@ -375,12 +445,12 @@ def roles_rendered_by_chat_template(chat_template: str) -> frozenset[str] | None
         chat_template: Resolved Jinja source.
 
     Returns:
-        Roles named by positive `==` / `in` tests or by `selectattr`
-        on `role`. An empty set means the template filters on role, but
-        the kept names are not a literal allow-list (`not in`, `!=`,
-        `not (role == ...)`, `message.role in allowed_roles`,
-        `message.role == some_var`, or `rejectattr`). `None` means
-        there is no role filter.
+        Roles named by positive `==` / `in` / `is equalto` tests or by
+        `selectattr` on `role`. An empty set means the template filters
+        on role, but the kept names are not a literal allow-list
+        (`not in`, `!=`, `not (role == ...)`, `message.role in
+        allowed_roles`, `message.role == some_var`, or `rejectattr`).
+        `None` means there is no role filter.
 
     """
     return _template_roles(chat_template).handled
@@ -725,12 +795,13 @@ def _standard_role_needs_probe(info: _TemplateRoles, role: str) -> bool:
     `assistant` still prints every other role. The caller probes, and
     warns only when the rendered prompt loses the content. An empty
     allow-list is a dynamic filter and does not put every standard role
-    on that list.
+    on that list. A catch-all `not (role == ...)` that still prints the
+    message does not either: Llama renders user and assistant that way.
     """
     handled = info.handled
     if role in info.excluded:
         return True
-    if not handled:
+    if info.catch_all or not handled:
         return False
     return role not in handled
 
