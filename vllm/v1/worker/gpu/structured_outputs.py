@@ -72,6 +72,25 @@ class StructuredOutputsWorker:
             self._old_logits_indices.data_ptr(),
             self._old_grammar_bitmask.data_ptr(),
         )
+        # DO NOT MERGE: check what the GPU reads over UVA and where it writes.
+        if not getattr(self, "_uva_checked", False):
+            self._uva_checked = True
+            seen_indices = logits_indices.clone().cpu()
+            seen_bitmask = bitmask.clone().cpu()
+            cu_num_logits = input_batch.cu_num_logits.cpu()
+            expected = torch.tensor(mapping, dtype=torch.int32)
+            req_idx = expected // self.mask_stride
+            rows = cu_num_logits[req_idx.long()] + expected % self.mask_stride
+            logger.warning(
+                "grammar UVA check: indices_mismatch=%d bitmask_mismatch=%d "
+                "rows=[%d, %d] logits_rows=%d cu_num_logits_len=%d",
+                int((seen_indices != expected).sum()),
+                int((seen_bitmask != torch.from_numpy(grammar_bitmask)).sum()),
+                int(rows.min()),
+                int(rows.max()),
+                logits.shape[0],
+                cu_num_logits.numel(),
+            )
 
         vocab_size = logits.shape[-1]
         grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
