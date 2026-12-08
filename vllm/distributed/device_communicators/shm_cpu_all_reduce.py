@@ -136,12 +136,12 @@ class ShmCpuAllReduce:
     alternating buffers, issues a release fence, and publishes its monotonic
     generation counter. Once every rank has published the same generation, an
     acquire fence orders subsequent reads and every rank sums all slots in
-    fixed rank order ``0 .. world_size - 1``, yielding bitwise-identical
+    fixed rank order `0 .. world_size - 1`, yielding bitwise-identical
     results across ranks for both integer and floating-point tensors.
 
     Double buffering guarantees a fast rank running one call ahead can never
     overwrite a slot still being read by a slower rank: advancing to call
-    ``g + 2`` requires first observing every peer reach call ``g + 1``.
+    `g + 2` requires first observing every peer reach call `g + 1`.
     """
 
     def __init__(
@@ -186,10 +186,10 @@ class ShmCpuAllReduce:
     ) -> "ShmCpuAllReduce | None":
         """Collectively establish a shared-memory segment if all ranks share a node.
 
-        Uses only ``group.rank()``, ``group.size()``, ``group.send()``,
-        ``group.recv()``, and ``gloo_all_reduce_fn``, so it works with both
+        Uses only `group.rank()`, `group.size()`, `group.send()`,
+        `group.recv()`, and `gloo_all_reduce_fn`, so it works with both
         registered and stateless (unregistered) Gloo process groups.
-        Returns ``None`` on all ranks if shared memory is unavailable or peers
+        Returns `None` on all ranks if shared memory is unavailable or peers
         span multiple nodes/IPC namespaces.
         """
         if os.name != "posix":
@@ -372,12 +372,12 @@ def get_shm_cpu_all_reduce(
     *,
     allow_uncached: bool = False,
 ) -> ShmCpuAllReduce | None:
-    """Return a cached ``ShmCpuAllReduce`` for ``group`` (or ``None`` if unusable).
+    """Return a cached `ShmCpuAllReduce` for `group` (or `None` if unusable).
 
-    Caches per ``ProcessGroup`` via a ``WeakKeyDictionary`` so stateless groups
+    Caches per `ProcessGroup` via a `WeakKeyDictionary` so stateless groups
     automatically release their shared-memory mapping when garbage-collected.
-    If ``group`` is not weak-referenceable, returns ``None`` unless
-    ``allow_uncached=True`` (used when ``GroupCoordinator`` owns the lifetime).
+    If `group` is not weak-referenceable, returns `None` unless
+    `allow_uncached=True` (used when `GroupCoordinator` owns the lifetime).
     """
     try:
         if group in _SHM_ALL_REDUCE_CACHE:
@@ -397,7 +397,7 @@ def get_shm_cpu_all_reduce(
 
 
 def release_shm_cpu_all_reduce(group: ProcessGroup | None) -> None:
-    """Close and evict any cached ``ShmCpuAllReduce`` associated with ``group``."""
+    """Close and evict any cached `ShmCpuAllReduce` associated with `group`."""
     if group is None:
         return
     try:
