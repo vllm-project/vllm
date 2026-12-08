@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton kernels for Qwen4Exp QSA index selection."""
 
+from functools import lru_cache
+
 import torch
 
 import vllm.envs as envs
@@ -15,6 +17,19 @@ from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
+_H20_NUM_SMS = 78
+
+
+@lru_cache(maxsize=1)
+def _is_h20() -> bool:
+    """True on an H20 (78 SMs): selects the H20 tuning tables."""
+    if (
+        current_platform.get_device_capability() != (9, 0)
+        or "H20" not in current_platform.get_device_name()
+    ):
+        return False
+    device = torch.accelerator.current_device_index()
+    return current_platform.num_compute_units(device) == _H20_NUM_SMS
 
 
 @triton.jit
