@@ -67,7 +67,7 @@ def benchmark(batch_size, provider, N, K, group_size, weights):
             a, weights["b_q"], weights["scales"], None, group_size
         )
     ms, min_ms, max_ms = triton.testing.do_bench(fn, quantiles=[0.5, 0.2, 0.8])
-    return ms * 1e3, max_ms * 1e3, min_ms * 1e3
+    return ms * 1e3, min_ms * 1e3, max_ms * 1e3
 
 
 if __name__ == "__main__":

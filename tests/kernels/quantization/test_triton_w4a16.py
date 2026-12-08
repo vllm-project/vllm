@@ -167,6 +167,14 @@ def test_triton_w4a16_gemm_fake_impl():
         (1, 256, 256, 16, False, 8),
         (33, 512, 512, 32, False, 8),
         (256, 1024, 512, 128, False, 8),
+        # Channelwise (group_size == K) with K not a power of two.
+        (1, 96, 256, 96, False, 4),
+        # gfx950: decode split-K, prefill 256x128 tiles with a 2-way split, and
+        # prefill 128x128 tiles.
+        (16, 4096, 1024, 128, False, 4),
+        (512, 1024, 4096, 128, True, 4),
+        (512, 1024, 4096, 128, False, 8),
+        (128, 1024, 8192, 128, False, 4),
     ],
 )
 def test_triton_w4a16_gemm_matches_reference(dtype, M, K, N, G, has_zp, bits):

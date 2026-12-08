@@ -113,9 +113,13 @@ def triton_w4a16_gemm_kernel(
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     k_tiles = tl.cdiv(K, BLOCK_K)
-    tiles_per_split = tl.cdiv(k_tiles, SPLIT_K)
-    k_tile_begin = pid_k * tiles_per_split
-    k_tile_end = tl.minimum(k_tile_begin + tiles_per_split, k_tiles)
+    if SPLIT_K == 1:
+        k_tile_begin = 0
+        k_tile_end = k_tiles
+    else:
+        tiles_per_split = tl.cdiv(k_tiles, SPLIT_K)
+        k_tile_begin = pid_k * tiles_per_split
+        k_tile_end = tl.minimum(k_tile_begin + tiles_per_split, k_tiles)
 
     for k_start in range(k_tile_begin, k_tile_end):
         offs_k = k_start * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -325,8 +329,9 @@ def _triton_w4a16_gemm_impl(
     # (one group index per iteration). If BLOCK_K > group_size, rows at the tail
     # of the tile dequantize with the wrong group's scales, silently
     # corrupting the output. Clamp BLOCK_K to group_size to keep one
-    # scale group per tile.
-    if group_size < BLOCK_K:
+    # scale group per tile. A single group (channelwise, group_size == K) needs
+    # no clamp, and clamping to a non-power-of-two K would not compile.
+    if group_size < BLOCK_K and group_size < K:
         BLOCK_K = group_size
     SPLIT_K = min(SPLIT_K, triton.cdiv(K, BLOCK_K))
 
