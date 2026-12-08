@@ -15,6 +15,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -1453,6 +1454,10 @@ def test_ignored_unexpected_patterns_match_renamed_keys():
 requires_split = pytest.mark.skipif(
     not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
 )
+requires_transpose = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.21.0"),
+    reason="`Transpose` applies from Transformers 5.21",
+)
 
 
 @requires_split
@@ -1509,6 +1514,7 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     assert list(weights([skipped])) == [("vision_tower.q_proj.weight", fused)]
 
 
+@requires_transpose
 def test_converters_apply_to_renamed_weights():
     """Like in Transformers, converters see the renamed checkpoint names, so those
     scoped to a sub-model apply too (Molmo2's `ff_proj`), a `Concatenate` joins
@@ -1632,6 +1638,7 @@ _CHECK_DIMS_CASES = {
 }
 
 
+@requires_transpose
 @pytest.mark.parametrize(
     ("proj", "shape", "experts_transposed", "loads_transposed"),
     list(_CHECK_DIMS_CASES.values()),
@@ -1658,6 +1665,7 @@ def test_convert_weights_transposes_fused_experts(
     torch.testing.assert_close(param, tensor.mT if loads_transposed else tensor)
 
 
+@requires_transpose
 @pytest.mark.parametrize(
     ("shape", "kept"),
     [((4, 32, 128), False), ((4, 128, 32), True)],
@@ -1685,8 +1693,8 @@ def test_convert_weights_into_quantized_experts(
 
 
 def test_convert_weights_skips_transpose_before_transformers_5_21(monkeypatch):
-    """Before Transformers 5.21, whose converter patterns also match longer names
-    (e.g. a quantized `gate_up_proj_scale_inv`), `Transpose` converters are skipped."""
+    """Before Transformers 5.21, converter patterns also match longer names (e.g. a
+    quantized `gate_up_proj_scale_inv`), so `Transpose` converters are skipped."""
     monkeypatch.setattr(transformers, "__version__", "5.20.2")
     model = nn.Module()
     model.gate = nn.Linear(8, 4, bias=False)
