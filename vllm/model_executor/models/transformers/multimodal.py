@@ -858,9 +858,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         itself is to process it by itself.
         """
         audios = mm_data.get("audio")
-        if not isinstance(audios, Iterable) or not audios:
+        if not isinstance(audios, Iterable):
             return
         audios = list(audios)
+        if not audios:
+            return
         tensors = {
             key: value
             for key in self._get_modality_field_names("audio")
@@ -1044,7 +1046,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
-        if not isinstance(images := mm_data.get("images"), Iterable) or not images:
+        if not isinstance(images := mm_data.get("images"), Iterable):
+            return None
+        images = list(images)
+        if not images:
             return None
         if mm_kwargs:
             Base.check_version("5.23.0", "per-request image processor kwargs")

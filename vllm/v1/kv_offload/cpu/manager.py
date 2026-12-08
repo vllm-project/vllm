@@ -616,7 +616,10 @@ class CPUOffloadingManager(OffloadingManager):
                     medium=self.medium,
                     removed=False,
                     removal_expected=True,
-                    req_context=req_context,
+                    req_id=req_context.req_id,
+                    positions=[
+                        req_context.get_offload_key_position(key) for key in stored_keys
+                    ],
                 )
             )
         return removed_keys
