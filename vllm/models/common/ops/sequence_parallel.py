@@ -12,6 +12,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.platforms import current_platform
 
 
 def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
@@ -57,13 +58,20 @@ def _has_fused_all_gather_matmul() -> bool:
     return hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
 
 
-def can_sp_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor) -> bool:
+def can_sp_all_gather_matmul(
+    x: torch.Tensor, weight: torch.Tensor, min_tokens_per_rank: int | None = None
+) -> bool:
     """Whether `sp_all_gather_matmul` applies to this shard and weight."""
+    if min_tokens_per_rank is None:
+        min_tokens_per_rank = _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
     return (
-        x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+        x.shape[0] >= min_tokens_per_rank
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.ndim == 2
-        and not torch.cuda.is_current_stream_capturing()
+        and not (
+            current_platform.is_cuda_alike()
+            and torch.cuda.is_current_stream_capturing()
+        )
         and _has_fused_all_gather_matmul()
     )
 

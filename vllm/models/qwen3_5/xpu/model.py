@@ -108,6 +108,8 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     sequence_parallel_chunk,
 )
+from vllm.models.common.ops.ag_gemm import select_ag_gemm
+from vllm.models.common.ops.gemm_rs import select_gemm_rs
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -117,8 +119,6 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
-from .ops.ag_gemm import get_ag_gemm
-from .ops.gemm_rs import get_gemm_rs
 from .specialized_decode.hooks import initialize_specialized_decode
 
 if TYPE_CHECKING:
@@ -158,8 +158,8 @@ def is_residual_sp_active() -> bool:
 class Qwen3_5NextAttention(Qwen3NextAttention):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.ag_gemm = get_ag_gemm(self.qkv_proj)
-        self.gemm_rs = get_gemm_rs(self.o_proj)
+        self.ag_gemm = select_ag_gemm(self.qkv_proj)
+        self.gemm_rs = select_gemm_rs(self.o_proj)
 
     def forward(  # type: ignore[override]
         self,
@@ -168,19 +168,19 @@ class Qwen3_5NextAttention(Qwen3NextAttention):
     ) -> torch.Tensor:
         if is_residual_sp_active():
             full_num_tokens = get_full_num_tokens()
-            qkv = self.ag_gemm(hidden_states, self.qkv_proj, full_num_tokens)
+            qkv = self.ag_gemm(hidden_states, full_num_tokens)
             q, k, v, gate = self._project_qkv_gate(qkv, positions)
             attn_output = self.attn(q, k, v)
             if gate is not None:
                 attn_output = attn_output * torch.sigmoid(gate)
-            return self.gemm_rs(attn_output, self.o_proj)
+            return self.gemm_rs(attn_output)
         return super().forward(positions, hidden_states)
 
 
 class Qwen3_5GatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.gemm_rs = get_gemm_rs(self.out_proj)
+        self.gemm_rs = select_gemm_rs(self.out_proj)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
         if is_residual_sp_active():
@@ -194,22 +194,22 @@ class Qwen3_5GatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     ) -> torch.Tensor:
         if is_residual_sp_active():
             core_attn_out = self.norm(core_attn_out, z)
-            return self.gemm_rs(core_attn_out.flatten(-2), self.out_proj)
+            return self.gemm_rs(core_attn_out.flatten(-2))
         return super()._output_projection(core_attn_out, z)
 
 
 class Qwen3_5NextMLP(Qwen3NextMLP):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self.ag_gemm = get_ag_gemm(self.gate_up_proj)
-        self.gemm_rs = get_gemm_rs(self.down_proj)
+        self.ag_gemm = select_ag_gemm(self.gate_up_proj)
+        self.gemm_rs = select_gemm_rs(self.down_proj)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
         if is_residual_sp_active():
             full_num_tokens = get_full_num_tokens()
-            gate_up = self.ag_gemm(x, self.gate_up_proj, full_num_tokens)
+            gate_up = self.ag_gemm(x, full_num_tokens)
             out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
-            return self.gemm_rs(out, self.down_proj)
+            return self.gemm_rs(out)
         return super().forward(x)
 
 
