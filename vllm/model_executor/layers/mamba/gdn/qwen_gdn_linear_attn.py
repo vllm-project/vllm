@@ -2860,6 +2860,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
             recurrent_rows=plan.rows,
+            trackers=self.kv_cache[-1] if self.use_replayssm else None,
         )
         return core_out, final_state
 
@@ -2912,6 +2913,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_checkpoint=checkpoint_state,
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
+            trackers=self.kv_cache[-1] if self.use_replayssm else None,
         )
         return core_out
 
@@ -2976,6 +2978,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             recurrent_checkpoint=checkpoint_state,
             recurrent_state=ssm_state,
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
+            trackers=self.kv_cache[-1] if self.use_replayssm else None,
         )
         return core_out, final_state
 

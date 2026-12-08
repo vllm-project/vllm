@@ -138,6 +138,16 @@ def test_stale_counter_beyond_buffer_flushes():
     assert planner.ring_pos[1].item() == 0
 
 
+@pytest.mark.parametrize("align_block_size", [0, 16])
+def test_negative_stale_counter_clamps_to_zero(align_block_size):
+    planner = _Planner(16, align_block_size=align_block_size)
+    planner.ring_pos[1] = -1075363957
+    planner.ring_pos[2] = -1
+    # Unaligned seq_lens so align_block_size > 0 does not reset pos first.
+    assert planner.step([1, 2], [20, 21]) == ([0, 0], [0, 0])
+    assert planner.ring_pos[[1, 2]].tolist() == [1, 1]
+
+
 def test_single_token_prompt_tail_appends_after_chunk_reset():
     """A one-token final prefill chunk runs as decode on the ring that the
     preceding chunk's prefill left empty."""
