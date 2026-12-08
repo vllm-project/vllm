@@ -56,9 +56,10 @@ def _check_ihc_rows(worker, sequence_parallel):
     model.register_forward_pre_hook(begin_step, with_kwargs=True)
     for layer in model.layers:
         # The fused boundaries replace the pre layers when the op is built.
+        # The ROCm decoder layer has no fused boundaries.
         for boundary, hc_layer in (
-            (layer.ihc_attn_boundary, layer.hc_attn_layer),
-            (layer.ihc_mlp_boundary, layer.hc_mlp_layer),
+            (getattr(layer, "ihc_attn_boundary", None), layer.hc_attn_layer),
+            (getattr(layer, "ihc_mlp_boundary", None), layer.hc_mlp_layer),
         ):
             (boundary or hc_layer.hc_pre).register_forward_pre_hook(
                 partial(check_rows, layer)
@@ -96,7 +97,7 @@ def test_ihc_shards_rows_and_preserves_generation(
         num_experts_per_tok=2,
         index_n_heads=32,
         indexer_types=["full", "shared"],
-        layer_types=["deepseek_sparse_attention"] * 2,
+        layer_types=["indexed_attention"] * 2,
         max_position_embeddings=4096,
         num_nextn_predict_layers=0,
     )
