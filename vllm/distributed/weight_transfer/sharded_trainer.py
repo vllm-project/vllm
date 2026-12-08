@@ -1159,7 +1159,6 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         """Gather and publish this rank's units in order, holding at most
         `gather_lookahead + 1` unreleased ones. Runs on every rank."""
         assert self.source is not None
-        self._rpc("begin_sync", live, self._sync_idx)
         bound = max(0, self._init_info.gather_lookahead)
         self._begin_gather(bound + 1)
         pending: list = []  # publishes not yet confirmed, at most 2 deep
@@ -1168,6 +1167,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         spent = [0.0, 0.0, 0.0]
         t_start = time.perf_counter()
         try:
+            self._rpc("begin_sync", live, self._sync_idx)
             for unit in self._owned_units:
                 t0 = time.perf_counter()
                 while len(self._inflight) > bound:

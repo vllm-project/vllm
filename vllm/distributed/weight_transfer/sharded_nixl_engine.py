@@ -177,8 +177,8 @@ class _NIXLAgent:
         return peer
 
     def send(self, peer: str, kind: str, *fields: int, body: bytes = b"") -> None:
-        """Send one message to `peer`."""
-        self.check()
+        """Send one message to `peer`; works without the reader thread, so a
+        broken agent can still send `abort`."""
         self._agent.send_notif(peer, encode(kind, *fields, body=body))
 
     def pin(self, memory: torch.Tensor) -> Any:

@@ -223,7 +223,7 @@ def test_a_sync_wakes_the_reader_from_its_idle_sleep(standin, monkeypatch):
     assert got_b.get(timeout=WAIT_S) == ("a", "issue", [1], b"")
 
 
-def test_a_bad_message_is_skipped_but_a_broken_agent_fails_the_next_call(
+def test_a_bad_message_is_skipped_but_a_broken_agent_fails_its_check(
     standin, monkeypatch
 ):
     got_b: queue.SimpleQueue = queue.SimpleQueue()
@@ -249,8 +249,7 @@ def test_a_bad_message_is_skipped_but_a_broken_agent_fails_the_next_call(
         time.sleep(0.001)
     with pytest.raises(RuntimeError, match="reader thread failed"):
         b.check()
-    with pytest.raises(RuntimeError, match="reader thread failed"):
-        b.send("a", "ready", 1)
+    b.send("a", "abort", 1)  # it can still tell the others
 
 
 def test_close_stops_the_reader_thread(standin):
