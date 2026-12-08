@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -14,15 +14,8 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByTy
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.v1.attention.backends.mamba2_attn import (
-    Mamba2AttentionMetadata,
-    Mamba2AttentionMetadataBuilder,
-)
-from vllm.v1.attention.backends.short_conv_attn import (
-    PleShortConvAttentionMetadataBuilder,
-    ShortConvAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
+from vllm.v1.attention.backends.mamba_attn import MambaAttentionBackend
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
@@ -47,6 +40,10 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
+    aligned_state_indices: dict[AttentionBackend, torch.Tensor] = field(
+        default_factory=dict
+    )
+    num_accepted_tokens_buffer: torch.Tensor | None = None
     mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
 
     def get_extra_common_attn_kwargs(
@@ -64,17 +61,9 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     def get_extra_attn_kwargs(
         self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
-        if not isinstance(
-            getattr(attn_backend, "metadata_builder", None),
-            (
-                Mamba2AttentionMetadataBuilder,
-                GDNAttentionMetadataBuilder,
-                ShortConvAttentionMetadataBuilder,
-                PleShortConvAttentionMetadataBuilder,
-            ),
-        ):
+        if not isinstance(attn_backend, MambaAttentionBackend):
             return {}
-        return {
+        kwargs: dict[str, Any] = {
             "num_accepted_tokens": None
             if self.num_accepted_tokens is None
             else self.num_accepted_tokens[:num_reqs],
@@ -82,6 +71,11 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             if self.num_decode_draft_tokens_cpu is None
             else self.num_decode_draft_tokens_cpu[:num_reqs],
         }
+        if attn_backend in self.aligned_state_indices:
+            kwargs["aligned_state_indices"] = self.aligned_state_indices[attn_backend]
+        if self.num_accepted_tokens_buffer is not None:
+            kwargs["num_accepted_tokens_buffer"] = self.num_accepted_tokens_buffer
+        return kwargs
 
 
 class MambaHybridModelState(DefaultModelState):
@@ -284,9 +278,9 @@ class MambaHybridModelState(DefaultModelState):
             is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
         is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
         is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
-        # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
-        # are created by attn_metadata_builder.build_for_cudagraph_capture, so we only
-        # compute them during actual (non-capture) forward execution.
+        # During CUDAGraph capture the backends derive num_decode_draft_tokens_cpu
+        # and num_accepted_tokens themselves, so we only compute them during actual
+        # (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
         if not for_capture and self.num_speculative_tokens > 0:
@@ -320,35 +314,32 @@ class MambaHybridModelState(DefaultModelState):
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
+        aligned_state_indices: dict[AttentionBackend, torch.Tensor] = {}
         if self.prefix_caching:
             ctx = self._mamba_ctx
             assert ctx is not None
-            aligned_index_builders = []
+            aligned_index_users = []
             for group_idx, group_id in enumerate(ctx.mamba_group_ids):
                 for group in attn_groups[group_id]:
-                    builder = getattr(group.instances[0], "metadata_builder", None)
-                    if hasattr(builder, "mamba_aligned_state_indices"):
-                        aligned_index_builders.append((group_idx, builder))
-            if aligned_index_builders:
+                    instance = group.instances[0]
+                    if (
+                        isinstance(instance, MambaAttentionBackend)
+                        and instance.uses_aligned_state_indices
+                    ):
+                        aligned_index_users.append((group_idx, instance))
+            if aligned_index_users:
                 all_group_indices = ctx.compute_aligned_state_indices(
                     input_batch.seq_lens, num_reqs
                 )
-                assert ctx.aligned_state_indices is not None
-                for group_idx, builder in aligned_index_builders:
-                    aligned = all_group_indices[group_idx]
-                    builder.mamba_aligned_state_indices = aligned
-                    if isinstance(builder, Mamba2AttentionMetadataBuilder):
-                        graph_size = builder.decode_cudagraph_max_bs
-                        accepted = self._mamba_num_accepted_tokens_batch
-                        builder.bind_mrv2_graph_inputs(
-                            ctx.aligned_state_indices[group_idx, :graph_size],
-                            None if accepted is None else accepted[:graph_size],
-                        )
+                for group_idx, instance in aligned_index_users:
+                    aligned_state_indices[instance] = all_group_indices[group_idx]
 
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            aligned_state_indices=aligned_state_indices,
+            num_accepted_tokens_buffer=self._mamba_num_accepted_tokens_batch,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
         attn_backends = prepare_attn_backends(
@@ -372,21 +363,19 @@ class MambaHybridModelState(DefaultModelState):
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
-            mamba_metadata = next(
+            mamba_backend = next(
                 (
-                    backend.forward_context_entry
+                    backend
                     for backend in attn_backends.values()
-                    if isinstance(
-                        backend.forward_context_entry, Mamba2AttentionMetadata
-                    )
+                    if isinstance(backend, Mamba2AttentionBackend)
                 ),
                 None,
             )
             # Autotune dummy runs and draft capture can omit Mamba metadata.
-            if mamba_metadata is not None:
+            if mamba_backend is not None:
                 self._replayssm_query_start_loc = input_batch.query_start_loc
                 replayssm_prefilling = (
-                    torch.arange(num_reqs, device="cpu") >= mamba_metadata.num_decodes
+                    torch.arange(num_reqs, device="cpu") >= mamba_backend.num_decodes
                 )
                 async_tensor_h2d(
                     replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]

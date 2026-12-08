@@ -11,8 +11,8 @@ from tests.v1.attention.utils import (
 from vllm.config import CUDAGraphMode, SpeculativeConfig
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.linear_attn import (
-    BailingLinearAttentionMetadataBuilder,
-    LinearAttentionMetadataBuilder,
+    BailingLinearAttentionBackend,
+    LinearAttentionBackend,
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -37,9 +37,9 @@ def test_bailing_linear_attention_reports_uniform_batch_cudagraph_support():
         }
     )
 
-    support = BailingLinearAttentionMetadataBuilder.get_cudagraph_support(
-        vllm_config, _create_mamba_spec()
-    )
+    support = BailingLinearAttentionBackend(
+        _create_mamba_spec(), ["layer"], vllm_config, DEVICE
+    ).get_cudagraph_support()
 
     assert support == AttentionCGSupport.UNIFORM_BATCH
 
@@ -47,9 +47,9 @@ def test_bailing_linear_attention_reports_uniform_batch_cudagraph_support():
 def test_non_bailing_linear_attention_keeps_single_token_cudagraph_support():
     vllm_config = create_vllm_config()
 
-    support = LinearAttentionMetadataBuilder.get_cudagraph_support(
-        vllm_config, _create_mamba_spec()
-    )
+    support = LinearAttentionBackend(
+        _create_mamba_spec(), ["layer"], vllm_config, DEVICE
+    ).get_cudagraph_support()
 
     assert support == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
@@ -68,7 +68,7 @@ def test_linear_attention_spec_decode_full_graph_metadata_pads_cache_slots():
     vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     vllm_config.cache_config.enable_prefix_caching = False
 
-    builder = BailingLinearAttentionMetadataBuilder(
+    backend = BailingLinearAttentionBackend(
         kv_cache_spec=_create_mamba_spec(),
         layer_names=["model.layers.0.self_attn"],
         vllm_config=vllm_config,
@@ -82,11 +82,10 @@ def test_linear_attention_spec_decode_full_graph_metadata_pads_cache_slots():
     )
     common.block_table_tensor[2].fill_(-1)
 
-    metadata = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=common,
-        num_accepted_tokens=torch.tensor([1, 2, 1], dtype=torch.int32),
+    backend.prepare(
+        common, num_accepted_tokens=torch.tensor([1, 2, 1], dtype=torch.int32)
     )
+    metadata = backend
 
     assert metadata.num_decodes == 3
     assert metadata.num_prefills == 0
@@ -121,7 +120,7 @@ def test_linear_attention_full_graph_metadata_uses_stable_decode_buffers():
     vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     vllm_config.cache_config.enable_prefix_caching = False
 
-    builder = BailingLinearAttentionMetadataBuilder(
+    backend = BailingLinearAttentionBackend(
         kv_cache_spec=_create_mamba_spec(),
         layer_names=["model.layers.0.self_attn"],
         vllm_config=vllm_config,
@@ -140,11 +139,10 @@ def test_linear_attention_full_graph_metadata_uses_stable_decode_buffers():
         device=DEVICE,
     )
 
-    first = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=common,
-        num_accepted_tokens=torch.tensor([1, 2, 1], dtype=torch.int32),
+    backend.prepare(
+        common, num_accepted_tokens=torch.tensor([1, 2, 1], dtype=torch.int32)
     )
+    first = backend
     assert first.state_indices_tensor_d is not None
     assert first.query_start_loc_d is not None
     assert first.num_accepted_tokens is not None
@@ -163,11 +161,10 @@ def test_linear_attention_full_graph_metadata_uses_stable_decode_buffers():
         dtype=torch.int32,
         device=DEVICE,
     )
-    second = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=common2,
-        num_accepted_tokens=torch.tensor([2, 1, 1], dtype=torch.int32),
+    backend.prepare(
+        common2, num_accepted_tokens=torch.tensor([2, 1, 1], dtype=torch.int32)
     )
+    second = backend
 
     assert second.state_indices_tensor_d is not None
     assert second.query_start_loc_d is not None

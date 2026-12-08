@@ -37,7 +37,10 @@ from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
+from vllm.v1.attention.backends.linear_attn import (
+    BailingLinearAttentionBackend,
+    LinearAttentionBackend,
+)
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
@@ -93,21 +96,21 @@ def jit_linear_forward_prefix(
 def clear_linear_attention_cache_for_new_sequences(
     kv_cache: torch.Tensor,
     state_indices_tensor: torch.Tensor,
-    attn_metadata: LinearAttentionMetadata,
+    backend: LinearAttentionBackend,
 ) -> None:
-    num_prefills = getattr(attn_metadata, "num_prefills", 0)
+    num_prefills = getattr(backend, "num_prefills", 0)
     if num_prefills <= 0:
         return
 
-    num_decodes = getattr(attn_metadata, "num_decodes", 0)
-    prefill_state_indices = getattr(attn_metadata, "state_indices_tensor_p", None)
+    num_decodes = getattr(backend, "num_decodes", 0)
+    prefill_state_indices = getattr(backend, "state_indices_tensor_p", None)
     for prefill_idx in range(num_prefills):
-        if num_decodes + prefill_idx + 1 >= len(attn_metadata.query_start_loc):
+        if num_decodes + prefill_idx + 1 >= len(backend.query_start_loc):
             break
-        q_start = attn_metadata.query_start_loc[num_decodes + prefill_idx]
-        q_end = attn_metadata.query_start_loc[num_decodes + prefill_idx + 1]
+        q_start = backend.query_start_loc[num_decodes + prefill_idx]
+        q_end = backend.query_start_loc[num_decodes + prefill_idx + 1]
         query_len = q_end - q_start
-        context_len = attn_metadata.seq_lens[num_decodes + prefill_idx] - query_len
+        context_len = backend.seq_lens[num_decodes + prefill_idx] - query_len
         if context_len == 0:
             if prefill_state_indices is not None:
                 block_to_clear = prefill_state_indices[prefill_idx]
@@ -122,7 +125,7 @@ def linear_attention_prefill_and_mix(
     v: torch.Tensor,
     kv_cache: torch.Tensor,
     state_indices_tensor: torch.Tensor,
-    attn_metadata: LinearAttentionMetadata,
+    backend: LinearAttentionBackend,
     slope_rate: torch.Tensor,
     block_size: int,
     decode_fn,
@@ -130,11 +133,11 @@ def linear_attention_prefill_and_mix(
     layer_idx: int | None = None,
 ) -> torch.Tensor:
     hidden = []
-    req_offset = getattr(attn_metadata, "num_decodes", 0)
-    prefill_state_indices = getattr(attn_metadata, "state_indices_tensor_p", None)
-    checkpoint = getattr(attn_metadata, "checkpoint", None)
-    for _prefill_idx in range(getattr(attn_metadata, "num_prefills", 0)):
-        if req_offset + _prefill_idx + 1 >= len(attn_metadata.query_start_loc):
+    req_offset = getattr(backend, "num_decodes", 0)
+    prefill_state_indices = getattr(backend, "state_indices_tensor_p", None)
+    checkpoint = getattr(backend, "checkpoint", None)
+    for _prefill_idx in range(getattr(backend, "num_prefills", 0)):
+        if req_offset + _prefill_idx + 1 >= len(backend.query_start_loc):
             break
         if prefill_state_indices is not None and _prefill_idx >= len(
             prefill_state_indices
@@ -142,8 +145,8 @@ def linear_attention_prefill_and_mix(
             break
         if prefill_state_indices is None and _prefill_idx >= len(state_indices_tensor):
             break
-        _start = attn_metadata.query_start_loc[req_offset + _prefill_idx]
-        _end = attn_metadata.query_start_loc[req_offset + _prefill_idx + 1]
+        _start = backend.query_start_loc[req_offset + _prefill_idx]
+        _end = backend.query_start_loc[req_offset + _prefill_idx + 1]
         if prefill_state_indices is not None:
             slot_id = prefill_state_indices[_prefill_idx]
         else:
@@ -175,10 +178,8 @@ def linear_attention_prefill_and_mix(
             )
             hidden.append(out_slice.contiguous())
 
-    if attn_metadata.num_decode_tokens > 0:
-        hidden_decode = decode_fn(
-            q, k, v, kv_cache, state_indices_tensor, attn_metadata
-        )
+    if backend.num_decode_tokens > 0:
+        hidden_decode = decode_fn(q, k, v, kv_cache, state_indices_tensor, backend)
         hidden.insert(0, hidden_decode)
 
     if not hidden:
@@ -559,10 +560,6 @@ class BailingMoELinearAttention(LinearAttention):
         )
 
     def get_attn_backend(self):
-        from vllm.v1.attention.backends.linear_attn import (
-            BailingLinearAttentionBackend,
-        )
-
         return BailingLinearAttentionBackend
 
     def get_cache_checkpoint_alignment(self) -> int | None:
@@ -591,15 +588,14 @@ class BailingMoELinearAttention(LinearAttention):
     ) -> None:
         """Actual forward implementation."""
         forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-        if attn_metadata is not None:
-            assert isinstance(attn_metadata, dict)
-            attn_metadata = attn_metadata.get(self.prefix)
-        if attn_metadata is not None:
-            assert isinstance(attn_metadata, LinearAttentionMetadata)
-            num_actual_tokens = (
-                attn_metadata.num_prefill_tokens + attn_metadata.num_decode_tokens
-            )
+        attn_backends = forward_context.attn_backends
+        backend = None
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            backend = attn_backends.get(self.prefix)
+        if backend is not None:
+            assert isinstance(backend, LinearAttentionBackend)
+            num_actual_tokens = backend.num_prefill_tokens + backend.num_decode_tokens
         else:
             num_actual_tokens = hidden_states.shape[0]
 
@@ -653,27 +649,27 @@ class BailingMoELinearAttention(LinearAttention):
             q = q * self.scaling
 
         # Get KV cache and state indices
-        if attn_metadata is not None:
+        if backend is not None:
             kv_cache = self.kv_cache[0]
-            state_indices_tensor = attn_metadata.state_indices_tensor
+            state_indices_tensor = backend.state_indices_tensor
             clear_linear_attention_cache_for_new_sequences(
-                kv_cache, state_indices_tensor, attn_metadata
+                kv_cache, state_indices_tensor, backend
             )
 
         # Compute attention
-        decode_only = getattr(attn_metadata, "num_prefills", 0) == 0
-        if attn_metadata is None:
+        decode_only = getattr(backend, "num_prefills", 0) == 0
+        if backend is None:
             hidden = torch.empty(
                 (q.shape[0], q.shape[1] * q.shape[2]), device=q.device, dtype=q.dtype
             )
         else:
             if not decode_only:
                 hidden = self._prefill_and_mix_infer(
-                    q, k, v, kv_cache, state_indices_tensor, attn_metadata
+                    q, k, v, kv_cache, state_indices_tensor, backend
                 )
             else:
                 hidden = self._decode_infer(
-                    q, k, v, kv_cache, state_indices_tensor, attn_metadata
+                    q, k, v, kv_cache, state_indices_tensor, backend
                 )
 
         # Apply group norm and gate (matching SGLang behavior)
@@ -691,9 +687,7 @@ class BailingMoELinearAttention(LinearAttention):
         dense_out, _ = self.dense(hidden)
         output[:num_actual_tokens] = dense_out
 
-    def _prefill_and_mix_infer(
-        self, q, k, v, kv_cache, state_indices_tensor, attn_metadata
-    ):
+    def _prefill_and_mix_infer(self, q, k, v, kv_cache, state_indices_tensor, backend):
         """Handle prefill (mixed with decode if any)."""
         return linear_attention_prefill_and_mix(
             q=q,
@@ -701,7 +695,7 @@ class BailingMoELinearAttention(LinearAttention):
             v=v,
             kv_cache=kv_cache,
             state_indices_tensor=state_indices_tensor,
-            attn_metadata=attn_metadata,
+            backend=backend,
             slope_rate=self.tp_slope,
             block_size=self.BLOCK,
             decode_fn=self._decode_infer,
@@ -709,11 +703,11 @@ class BailingMoELinearAttention(LinearAttention):
             layer_idx=self.layer_idx,
         )
 
-    def _decode_infer(self, q, k, v, kv_cache, state_indices_tensor, attn_metadata):
+    def _decode_infer(self, q, k, v, kv_cache, state_indices_tensor, backend):
         """Handle decode (single token per sequence)."""
-        decode_state_indices = getattr(attn_metadata, "state_indices_tensor_d", None)
-        num_accepted_tokens = getattr(attn_metadata, "num_accepted_tokens", None)
-        query_start_loc = getattr(attn_metadata, "query_start_loc_d", None)
+        decode_state_indices = getattr(backend, "state_indices_tensor_d", None)
+        num_accepted_tokens = getattr(backend, "num_accepted_tokens", None)
+        query_start_loc = getattr(backend, "query_start_loc_d", None)
         if (
             decode_state_indices is not None
             and decode_state_indices.dim() > 1
@@ -730,9 +724,9 @@ class BailingMoELinearAttention(LinearAttention):
                 query_start_loc,
                 num_accepted_tokens,
                 q_start=0,
-                q_end=attn_metadata.num_decode_tokens,
+                q_end=backend.num_decode_tokens,
                 slot_start=0,
-                slot_end=attn_metadata.num_decodes,
+                slot_end=backend.num_decodes,
                 block_size=32,
             )
         decode_state_indices = (
@@ -748,9 +742,9 @@ class BailingMoELinearAttention(LinearAttention):
             self.tp_slope,
             decode_state_indices,
             q_start=0,
-            q_end=attn_metadata.num_decode_tokens,
+            q_end=backend.num_decode_tokens,
             slot_start=0,
-            slot_end=attn_metadata.num_decodes,
+            slot_end=backend.num_decodes,
             block_size=32,
         )
         return hidden

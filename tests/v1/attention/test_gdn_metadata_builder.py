@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for GDNAttentionMetadataBuilder.build() — specifically the
+"""Tests for GDNAttentionBackend.prepare() — specifically the
 reclassification of non-spec decodes as prefills when spec decodes exist.
 Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 import torch
@@ -22,9 +23,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
+    _STEP_FIELDS,
     GDNAttentionBackend,
-    GDNAttentionMetadata,
-    GDNAttentionMetadataBuilder,
     build_flashinfer_kda_checkpoint_plan,
     plan_flashinfer_checkpoints,
 )
@@ -35,9 +35,20 @@ BLOCK_SIZE = 16
 DEVICE = torch.device("cpu")
 
 
+def make_gdn_step_state(**fields: Any) -> GDNAttentionBackend:
+    """A `GDNAttentionBackend` holding only `fields` as its step state (others
+    None), for layer and kernel tests that need no real `prepare`."""
+    state = object.__new__(GDNAttentionBackend)
+    state.__dict__.update(dict.fromkeys(_STEP_FIELDS), replayssm_align_block_size=0)
+    for name, value in fields.items():
+        assert name in _STEP_FIELDS, name
+        setattr(state, name, value)
+    return state
+
+
 @dataclass(slots=True)
 class GDNBuildTestCase:
-    """Specification for a GDN metadata builder classification test."""
+    """Specification for a GDN backend classification test."""
 
     seq_lens: list[int]
     query_lens: list[int]
@@ -152,12 +163,12 @@ GDN_BUILD_TEST_CASES = {
 }
 
 
-def _create_gdn_builder(
+def _create_gdn_backend(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
-) -> GDNAttentionMetadataBuilder:
-    """Create a GDNAttentionMetadataBuilder with minimal config."""
+) -> GDNAttentionBackend:
+    """Create a GDNAttentionBackend with minimal config."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
@@ -176,7 +187,7 @@ def _create_gdn_builder(
         shapes=((16, 64),),
         dtypes=(torch.float16,),
     )
-    return GDNAttentionMetadataBuilder(
+    return GDNAttentionBackend(
         kv_cache_spec=mamba_spec,
         layer_names=["layer.0"],
         vllm_config=vllm_config,
@@ -185,13 +196,13 @@ def _create_gdn_builder(
 
 
 def _common_attn_metadata(
-    builder: GDNAttentionMetadataBuilder, batch_spec: BatchSpec
+    backend: GDNAttentionBackend, batch_spec: BatchSpec
 ) -> CommonAttentionMetadata:
     """Common metadata whose block table also holds each request's draft-token
     state blocks, as the runner's block table does."""
     common = create_common_attn_metadata(batch_spec, BLOCK_SIZE, DEVICE)
     block_table = common.block_table_tensor
-    num_reqs, num_extra = block_table.shape[0], builder.num_speculative_blocks
+    num_reqs, num_extra = block_table.shape[0], backend.num_speculative_blocks
     extra = (
         block_table.max()
         + 1
@@ -202,17 +213,25 @@ def _common_attn_metadata(
     return common.replace(block_table_tensor=torch.cat([block_table, extra], dim=1))
 
 
+def _prepare(
+    backend: GDNAttentionBackend, common: CommonAttentionMetadata, **kwargs
+) -> GDNAttentionBackend:
+    backend.prepare(common, **kwargs)
+    return backend
+
+
 def _build(
-    builder: GDNAttentionMetadataBuilder,
+    backend: GDNAttentionBackend,
     batch_spec: BatchSpec,
     num_decode_draft_tokens: list[int] | None = None,
     block_table: torch.Tensor | None = None,
-) -> GDNAttentionMetadata:
-    """Build GDN attention metadata, optionally with spec-decode kwargs."""
-    common = _common_attn_metadata(builder, batch_spec)
+    aligned_state_indices: torch.Tensor | None = None,
+) -> GDNAttentionBackend:
+    """Prepare the GDN backend, optionally with spec-decode kwargs."""
+    common = _common_attn_metadata(backend, batch_spec)
     if block_table is not None:
         common = common.replace(block_table_tensor=block_table)
-    kwargs: dict = {}
+    kwargs: dict = {"aligned_state_indices": aligned_state_indices}
     if num_decode_draft_tokens is not None:
         kwargs["num_decode_draft_tokens_cpu"] = torch.tensor(
             num_decode_draft_tokens, dtype=torch.int32
@@ -220,17 +239,17 @@ def _build(
         kwargs["num_accepted_tokens"] = torch.ones(
             batch_spec.batch_size, dtype=torch.int32, device=DEVICE
         )
-    return builder.build(common_prefix_len=0, common_attn_metadata=common, **kwargs)
+    return _prepare(backend, common, **kwargs)
 
 
 @pytest.mark.parametrize(
     "test_case", GDN_BUILD_TEST_CASES.values(), ids=GDN_BUILD_TEST_CASES.keys()
 )
 def test_gdn_build_classification(test_case: GDNBuildTestCase):
-    """Test that GDN metadata builder classifies requests correctly."""
-    builder = _create_gdn_builder(test_case.num_speculative_tokens)
+    """Test that the GDN backend classifies requests correctly."""
+    backend = _create_gdn_backend(test_case.num_speculative_tokens)
     batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
-    meta = _build(builder, batch, test_case.num_decode_draft_tokens)
+    meta = _build(backend, batch, test_case.num_decode_draft_tokens)
 
     assert meta.num_decodes == test_case.expected_num_decodes
     assert meta.num_prefills == test_case.expected_num_prefills
@@ -245,31 +264,30 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
 @pytest.mark.parametrize(
     "test_case", GDN_BUILD_TEST_CASES.values(), ids=GDN_BUILD_TEST_CASES.keys()
 )
-def test_update_block_table_matches_build(
+def test_prepare_from_matches_prepare(
     test_case: GDNBuildTestCase, full_cuda_graph: bool, enable_prefix_caching: bool
 ):
-    """update_block_table() on another group's metadata matches build()."""
+    """prepare_from() on another group's state matches prepare()."""
     batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
     src, dst, ref = (
-        _create_gdn_builder(test_case.num_speculative_tokens, full_cuda_graph)
+        _create_gdn_backend(test_case.num_speculative_tokens, full_cuda_graph)
         for _ in range(3)
     )
-    for builder in (src, dst, ref):
-        builder.vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
+    for backend in (src, dst, ref):
+        backend.vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     common = _common_attn_metadata(ref, batch)
+    aligned = None
     if enable_prefix_caching:
         # MRV2 precomputes these for every Mamba group each step.
-        dst.mamba_aligned_state_indices = ref.mamba_aligned_state_indices = (
-            mamba_get_block_table_tensor(
-                common.block_table_tensor,
-                common.seq_lens,
-                ref.kv_cache_spec,
-                True,
-                ref.num_speculative_blocks,
-            )
+        aligned = mamba_get_block_table_tensor(
+            common.block_table_tensor,
+            common.seq_lens,
+            ref.kv_cache_spec,
+            True,
+            ref.num_speculative_blocks,
         )
     draft_tokens = test_case.num_decode_draft_tokens
-    expected = _build(ref, batch, draft_tokens, common.block_table_tensor)
+    expected = _build(ref, batch, draft_tokens, common.block_table_tensor, aligned)
     source = _build(src, batch, draft_tokens)
     fields = (
         "spec_state_indices_tensor",
@@ -278,27 +296,30 @@ def test_update_block_table_matches_build(
     )
     source_indices = [getattr(source, f) for f in fields]
     source_indices = [t if t is None else t.clone() for t in source_indices]
-    meta = dst.update_block_table(
-        source, common.block_table_tensor, common.slot_mapping
+    dst.prepare_from(
+        source,
+        common.block_table_tensor,
+        common.slot_mapping,
+        aligned_state_indices=aligned,
     )
 
     for field, source_index in zip(fields, source_indices):
-        actual = getattr(meta, field)
+        actual = getattr(dst, field)
         torch.testing.assert_close(actual, getattr(expected, field))
         # The source group's indices are untouched.
         torch.testing.assert_close(getattr(source, field), source_index)
         # FULL graph state indices land in this group's own buffers.
-        if full_cuda_graph and meta.num_prefills == 0 and actual is not None:
-            assert actual.data_ptr() == getattr(dst, field).data_ptr()
+        if full_cuda_graph and dst.num_prefills == 0 and actual is not None:
+            assert actual.data_ptr() == getattr(dst, f"_{field}_buf").data_ptr()
 
 
 def test_has_initial_state_after_reclassification():
     """After reclassification, num_prefills > 0 so the prefill kernel path
     should compute has_initial_state. For the reclassified request with
     context_lens > 0, the corresponding entry must be True."""
-    builder = _create_gdn_builder(num_speculative_tokens=2)
+    backend = _create_gdn_backend(num_speculative_tokens=2)
     batch = BatchSpec(seq_lens=[65, 20], query_lens=[1, 3])
-    meta = _build(builder, batch, num_decode_draft_tokens=[-1, 2])
+    meta = _build(backend, batch, num_decode_draft_tokens=[-1, 2])
 
     assert meta.num_prefills > 0, "reclassification should produce prefills"
     assert meta.has_initial_state is not None
@@ -309,12 +330,12 @@ def test_has_initial_state_after_reclassification():
 def test_full_cudagraph_spec_metadata_uses_request_count():
     """FULL cudagraph token padding must not pad request-indexed metadata."""
     num_speculative_tokens = 3
-    builder = _create_gdn_builder(
+    backend = _create_gdn_backend(
         num_speculative_tokens=num_speculative_tokens,
         full_cuda_graph=True,
     )
     batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
-    meta = _build(builder, batch, num_decode_draft_tokens=[3, 3])
+    meta = _build(backend, batch, num_decode_draft_tokens=[3, 3])
 
     assert meta.num_spec_decodes == batch.batch_size
     assert meta.num_spec_decode_tokens == batch.compute_num_tokens()
@@ -336,29 +357,24 @@ def test_adaptive_verification_uses_device_query_boundaries(
     num_speculative_tokens: int,
 ):
     """GDN keeps the CPU batch plan while executing the GPU's ragged plan."""
-    builder = _create_gdn_builder(
+    backend = _create_gdn_backend(
         num_speculative_tokens=num_speculative_tokens,
         adaptive_verification=True,
     )
     batch = BatchSpec(seq_lens=[80, 96, 112], query_lens=[3, 3, 3])
-    common = _common_attn_metadata(builder, batch)
+    common = _common_attn_metadata(backend, batch)
     device_query_start_loc = torch.tensor([0, 1, 5, 9], dtype=torch.int32)
     common = common.replace(query_start_loc=device_query_start_loc)
 
-    meta = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=common,
+    meta = _prepare(
+        backend,
+        common,
         num_accepted_tokens=torch.ones(3, dtype=torch.int32),
         num_decode_draft_tokens_cpu=torch.tensor([2, 2, 2], dtype=torch.int32),
     )
 
     assert GDNAttentionBackend.supports_device_cpu_query_lens_mismatch()
-    assert (
-        builder.get_varlen_cudagraph_max_query_len(
-            builder.vllm_config, builder.kv_cache_spec
-        )
-        == num_speculative_tokens + 1
-    )
+    assert backend.get_varlen_cudagraph_max_query_len() == num_speculative_tokens + 1
     torch.testing.assert_close(meta.spec_query_start_loc, device_query_start_loc)
     assert meta.num_spec_decode_tokens == 9
     assert meta.num_spec_decodes == 3
@@ -367,7 +383,7 @@ def test_adaptive_verification_uses_device_query_boundaries(
 
 def test_adaptive_cudagraph_capture_uses_spec_decode_path():
     """A varlen graph captured as one-token rows must replay multi-token rows."""
-    builder = _create_gdn_builder(
+    backend = _create_gdn_backend(
         num_speculative_tokens=3,
         full_cuda_graph=True,
         adaptive_verification=True,
@@ -377,9 +393,9 @@ def test_adaptive_cudagraph_capture_uses_spec_decode_path():
     # one four-token speculative row. Capture must therefore freeze the
     # speculative path, whose padded rows can also process one-token decodes.
     batch = BatchSpec(seq_lens=[1, 1, 1, 1], query_lens=[1, 1, 1, 1])
-    common = _common_attn_metadata(builder, batch)
+    common = _common_attn_metadata(backend, batch)
 
-    meta = builder.build_for_cudagraph_capture(common)
+    meta = _prepare(backend, common, for_cudagraph_capture=True)
 
     assert meta.num_spec_decodes == 4
     assert meta.num_decodes == 0
@@ -401,8 +417,8 @@ def _build_non_spec(
         if is_prefilling is None
         else torch.tensor(is_prefilling, dtype=torch.bool)
     )
-    builder = _create_gdn_builder(full_cuda_graph=full_cuda_graph)
-    return builder, common_attn_metadata, builder.build(0, common_attn_metadata)
+    backend = _create_gdn_backend(full_cuda_graph=full_cuda_graph)
+    return backend, common_attn_metadata, _prepare(backend, common_attn_metadata)
 
 
 @pytest.mark.parametrize(
@@ -447,7 +463,7 @@ def test_one_token_first_chunk_excludes_padding():
         is_prefilling=torch.tensor([False, True, False, False], dtype=torch.bool),
         num_actual_tokens=4,
     )
-    meta = _create_gdn_builder().build(0, common)
+    meta = _prepare(_create_gdn_backend(), common)
 
     assert meta.num_decodes == 1
     assert meta.num_prefills == 1
@@ -458,26 +474,26 @@ def test_one_token_first_chunk_excludes_padding():
 def test_cudagraph_capture_batch_stays_decode_only():
     """Capture rows have no history, but must still select decode kernels."""
     batch = BatchSpec(seq_lens=[1] * 4, query_lens=[1] * 4)
-    builder, common_attn_metadata, _ = _build_non_spec(
+    backend, common_attn_metadata, _ = _build_non_spec(
         batch, [False] * 4, full_cuda_graph=True
     )
-    meta = builder.build_for_cudagraph_capture(common_attn_metadata)
+    meta = _prepare(backend, common_attn_metadata, for_cudagraph_capture=True)
 
     assert meta.num_prefills == 0
     assert meta.num_decodes == 4
     assert meta.has_initial_state is None
     staged = meta.non_spec_state_indices_tensor
     assert staged is not None
-    assert staged.data_ptr() == builder.non_spec_state_indices_tensor.data_ptr()
+    assert staged.data_ptr() == backend._non_spec_state_indices_tensor_buf.data_ptr()
     torch.testing.assert_close(staged, common_attn_metadata.block_table_tensor[:, 0])
 
 
-def _create_checkpoint_builder_and_batch(
+def _create_checkpoint_backend_and_batch(
     num_spec: int,
     prefix_match_unit: int | None = 16,
     checkpoint_offset: int = 96,
     checkpoint_block_id: int = 41,
-) -> tuple[GDNAttentionMetadataBuilder, CommonAttentionMetadata, dict]:
+) -> tuple[GDNAttentionBackend, CommonAttentionMetadata, dict]:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
@@ -495,7 +511,7 @@ def _create_checkpoint_builder_and_batch(
         dtypes=(torch.float16,),
     )
     register_mamba_layers(vllm_config, ["layer.0"], 16)
-    builder = GDNAttentionMetadataBuilder(
+    backend = GDNAttentionBackend(
         kv_cache_spec=mamba_spec,
         layer_names=["layer.0"],
         vllm_config=vllm_config,
@@ -520,7 +536,7 @@ def _create_checkpoint_builder_and_batch(
             num_decode_draft_tokens_cpu=torch.tensor([2, -1, -1], dtype=torch.int32),
             num_accepted_tokens=torch.ones(3, dtype=torch.int32),
         )
-    return builder, common, kwargs
+    return backend, common, kwargs
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
@@ -533,10 +549,10 @@ def test_checkpoint_metadata_preserves_non_spec_order(
     """Only eligible non-spec rows get a checkpoint in their detached page."""
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+    backend, common, kwargs = _create_checkpoint_backend_and_batch(
         num_spec, prefix_match_unit, checkpoint_offset=expected_offset
     )
-    actual = builder.build(0, common, **kwargs)
+    actual = _prepare(backend, common, **kwargs)
     assert actual.checkpoint is not None
     offsets = [expected_offset, 0] if num_spec else [0, expected_offset, 0]
     slots = [41, NULL_BLOCK_ID]
@@ -556,25 +572,25 @@ def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec, monkeypatch):
     monkeypatch.setattr(
         rocm_aiter_ops, "build_gdn_flydsl_prefill_metadata", lambda *_, **__: None
     )
-    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+    backend, common, kwargs = _create_checkpoint_backend_and_batch(
         num_spec, prefix_match_unit=None, checkpoint_offset=64
     )
-    builder.gdn_prefill_backend = "triton"
-    assert builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices is None
-    builder.gdn_prefill_backend = "aiter_flydsl"
+    monkeypatch.setattr(backend, "gdn_prefill_backend", "triton")
+    assert _prepare(backend, common, **kwargs).aiter_checkpoint_chunk_indices is None
+    monkeypatch.setattr(backend, "gdn_prefill_backend", "aiter_flydsl")
 
-    actual = builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices
+    actual = _prepare(backend, common, **kwargs).aiter_checkpoint_chunk_indices
 
     assert actual is not None and actual.dtype == torch.int32
     assert actual.tolist() == ([1, -1] if num_spec else [-1, 1, -1])
 
 
-def _create_replayssm_gdn_builder(
+def _create_replayssm_gdn_backend(
     enable_prefix_caching: bool = False,
     full_cuda_graph: bool = False,
     block_size: int = BLOCK_SIZE,
-) -> GDNAttentionMetadataBuilder:
-    """Create a GDNAttentionMetadataBuilder with ReplaySSM cached decode on."""
+) -> GDNAttentionBackend:
+    """Create a GDNAttentionBackend with ReplaySSM cached decode on."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=block_size,
@@ -582,7 +598,7 @@ def _create_replayssm_gdn_builder(
     if full_cuda_graph:
         vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
     # Enable after config construction so validate_mamba_cached_kernel (Triton
-    # only) does not run; the builder reads the flags in __init__.
+    # only) does not run; the backend reads the flags in __init__.
     vllm_config.cache_config.use_replayssm = True
     vllm_config.cache_config.replayssm_buffer_len = 16
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
@@ -591,7 +607,7 @@ def _create_replayssm_gdn_builder(
         shapes=((16, 64),),
         dtypes=(torch.float16,),
     )
-    return GDNAttentionMetadataBuilder(
+    return GDNAttentionBackend(
         kv_cache_spec=mamba_spec,
         layer_names=["layer.0"],
         vllm_config=vllm_config,
@@ -600,46 +616,48 @@ def _create_replayssm_gdn_builder(
 
 
 def _build_replayssm(
-    builder: GDNAttentionMetadataBuilder,
+    backend: GDNAttentionBackend,
     seq_lens: list[int],
     query_lens: list[int],
     is_prefilling: list[bool],
-) -> GDNAttentionMetadata:
+) -> GDNAttentionBackend:
     batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
-    block_size = builder.kv_cache_spec.block_size
+    block_size = backend.kv_cache_spec.block_size
     common = create_common_attn_metadata(batch, block_size, DEVICE).replace(
         is_prefilling=torch.tensor(is_prefilling, dtype=torch.bool),
     )
-    return builder.build(common_prefix_len=0, common_attn_metadata=common)
+    return _prepare(backend, common)
 
 
 def _assert_plans_into_persistent_buffers(
-    builder: GDNAttentionMetadataBuilder, meta: GDNAttentionMetadata, num_rows: int
+    backend: GDNAttentionBackend, meta: GDNAttentionBackend, num_rows: int
 ) -> None:
     # The planner writes inside the captured graph, so the cursor must live in
-    # the builder's buffers, not a fresh allocation.
+    # the backend's buffers, not a fresh allocation.
     assert meta.write_pos_d is not None and meta.is_flush_d is not None
-    assert meta.write_pos_d.data_ptr() == builder.decode_write_pos_d.data_ptr()
-    assert meta.is_flush_d.data_ptr() == builder.decode_is_flush_d.data_ptr()
+    assert backend._write_pos_d_buf is not None
+    assert backend._is_flush_d_buf is not None
+    assert meta.write_pos_d.data_ptr() == backend._write_pos_d_buf.data_ptr()
+    assert meta.is_flush_d.data_ptr() == backend._is_flush_d_buf.data_ptr()
     assert meta.write_pos_d.numel() == meta.is_flush_d.numel() == num_rows
 
 
 def test_replayssm_single_token_prefill_runs_as_decode():
     # A final single-token prefill chunk continues from the state its earlier
     # chunks left, so it decodes on the ring that their prefill reset.
-    builder = _create_replayssm_gdn_builder(full_cuda_graph=True)
-    meta = _build_replayssm(builder, [106, 100], [1, 1], [False, True])
+    backend = _create_replayssm_gdn_backend(full_cuda_graph=True)
+    meta = _build_replayssm(backend, [106, 100], [1, 1], [False, True])
 
     assert meta.num_decodes == 2
     assert meta.num_prefills == 0
-    _assert_plans_into_persistent_buffers(builder, meta, 2)
+    _assert_plans_into_persistent_buffers(backend, meta, 2)
 
 
 def test_replayssm_first_token_prefill_stays_prefill():
     # A first-token prefill has no prior GDN state, so it must not be pulled
     # into the decode group.
-    builder = _create_replayssm_gdn_builder()
-    meta = _build_replayssm(builder, [1], [1], [True])
+    backend = _create_replayssm_gdn_backend()
+    meta = _build_replayssm(backend, [1], [1], [True])
 
     assert meta.num_decodes == 0
     assert meta.num_prefills == 1
@@ -652,12 +670,12 @@ def test_replayssm_first_token_prefill_stays_prefill():
 def test_replayssm_decode_plan_inputs(enable_prefix_caching: bool):
     """Prefix caching hands the planner each row's sequence length and the block
     size, so it restarts the ring per block and flushes on block completion."""
-    builder = _create_replayssm_gdn_builder(enable_prefix_caching, block_size=64)
+    backend = _create_replayssm_gdn_backend(enable_prefix_caching, block_size=64)
     seq_lens = [151, 192, 201]
-    meta = _build_replayssm(builder, seq_lens, [1, 1, 1], [False, False, False])
+    meta = _build_replayssm(backend, seq_lens, [1, 1, 1], [False, False, False])
 
     assert meta.num_decodes == 3
-    _assert_plans_into_persistent_buffers(builder, meta, 3)
+    _assert_plans_into_persistent_buffers(backend, meta, 3)
     if enable_prefix_caching:
         assert meta.replayssm_seq_lens_d is not None
         assert meta.replayssm_seq_lens_d.tolist() == seq_lens
@@ -670,15 +688,15 @@ def test_replayssm_decode_plan_inputs(enable_prefix_caching: bool):
 @pytest.mark.parametrize("num_spec", [0, 3])
 def test_distinct_mamba_groups_use_own_checkpoint_block_ids(num_spec):
     """Each Mamba group consumes its own scheduler-assigned checkpoint block."""
-    src, common_a, kwargs = _create_checkpoint_builder_and_batch(
+    src, common_a, kwargs = _create_checkpoint_backend_and_batch(
         num_spec, checkpoint_block_id=41
     )
-    dst, common_b, _ = _create_checkpoint_builder_and_batch(
+    dst, common_b, _ = _create_checkpoint_backend_and_batch(
         num_spec, checkpoint_block_id=141
     )
 
-    meta_a = src.build(0, common_a, **kwargs)
-    meta_b = dst.build(0, common_b, **kwargs)
+    meta_a = _prepare(src, common_a, **kwargs)
+    meta_b = _prepare(dst, common_b, **kwargs)
 
     assert meta_a.checkpoint is not None and meta_b.checkpoint is not None
     torch.testing.assert_close(
@@ -691,8 +709,8 @@ def test_distinct_mamba_groups_use_own_checkpoint_block_ids(num_spec):
 
 @pytest.mark.parametrize("is_kda", [False, True], ids=["gdn", "kda"])
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
-    """The builder uploads the plan's cu_starts, rows and slots intact.
+def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda, monkeypatch):
+    """The backend uploads the plan's cu_starts, rows and slots intact.
 
     Rows: a decode (spec when `num_spec`), two prefills checkpointing at
     3x and 4x block_size (7 emitted states, 2 used), and a short prefill.
@@ -710,7 +728,7 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     vllm_config.cache_config.enable_prefix_caching = True
     vllm_config.cache_config.prefix_match_unit = block_size
     register_mamba_layers(vllm_config, ["layer.0"], block_size)
-    builder = GDNAttentionMetadataBuilder(
+    backend = GDNAttentionBackend(
         kv_cache_spec=MambaSpec(
             block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
         ),
@@ -719,10 +737,11 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
         device=DEVICE,
     )
     if is_kda:
-        assert builder.plan_flashinfer_kda_checkpoints
-        assert not builder.plan_flashinfer_checkpoints
+        assert backend.plan_flashinfer_kda_checkpoints
+        assert not backend.plan_flashinfer_checkpoints
     else:
-        builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
+        # FlashInfer may be unavailable
+        monkeypatch.setattr(backend, "plan_flashinfer_checkpoints", True)
     vllm_config.cache_config.hash_block_size = block_size
     vllm_config.cache_config.cache_hit_alignment_tokens = block_size
     seq_lens = [40, 100, 130, 25] if is_kda else [80, 200, 260, 50]
@@ -745,7 +764,7 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
         mamba_prefill_checkpoints={1: (3 * block_size, 41), 2: (4 * block_size, 42)},
     )
 
-    plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
+    plan = _prepare(backend, common, **kwargs).flashinfer_checkpoint_plan
 
     assert plan is not None
     assert plan.every_n_tokens == block_size

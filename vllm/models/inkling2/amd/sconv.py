@@ -21,7 +21,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.inkling.amd.sconv_swa_attn import (
     InklingConvState,
-    InklingSconvMetadata,
+    InklingSconvBackend,
 )
 
 from .ops.linear import linear_k_groups
@@ -41,11 +41,11 @@ class Inkling2ConvState(InklingConvState):
         super().__init__(hidden_size=hidden_size * tp_size, **kwargs)
 
 
-def conv_metadata(owner: InklingConvState) -> InklingSconvMetadata | None:
-    attn_metadata = get_forward_context().attn_metadata
-    if not isinstance(attn_metadata, dict) or owner.kv_cache.numel() == 0:
+def get_conv_backend(owner: InklingConvState) -> InklingSconvBackend | None:
+    attn_backends = get_forward_context().attn_backends
+    if not isinstance(attn_backends, dict) or owner.kv_cache.numel() == 0:
         return None
-    return cast(InklingSconvMetadata | None, attn_metadata.get(owner.prefix))
+    return cast(InklingSconvBackend | None, attn_backends.get(owner.prefix))
 
 
 class Inkling2ShortConv(nn.Module):
@@ -128,8 +128,8 @@ class Inkling2ShortConv(nn.Module):
         """Static conv of `x`; with `addend`, returns `(residual + addend)
         + conv(x)` accumulated in fp32 (written to `out` if given)."""
         assert not self.dynamic
-        m = conv_metadata(self.owner)
-        if m is None:
+        conv_backend = get_conv_backend(self.owner)
+        if conv_backend is None:
             # No conv state (profile run): skip the conv, keep the residual sum.
             if addend is not None:
                 acc = addend.float() if residual is None else residual + addend.float()
@@ -141,10 +141,10 @@ class Inkling2ShortConv(nn.Module):
             self.conv_weight,
             self.owner.kv_cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
-            m.query_start,
+            conv_backend.block_table,
+            conv_backend.seq_idx,
+            conv_backend.slot_mapping,
+            conv_backend.query_start,
             offset,
             width,
             addend,

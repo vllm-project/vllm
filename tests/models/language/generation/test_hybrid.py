@@ -1116,13 +1116,12 @@ def test_zaya_cca_exports_state_at_checkpoint() -> None:
     import torch
     from torch import nn
 
+    from tests.v1.attention.utils import make_mamba_step_state
     from vllm.model_executor.layers.mamba.checkpoint import (
         MambaPrefillCheckpointMetadata,
     )
     from vllm.model_executor.models.zaya import ZayaCCA
-    from vllm.v1.attention.backends.short_conv_attn import (
-        ShortConvAttentionMetadata,
-    )
+    from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 
     channels, groups, delayed_dim, num_slots = 12, 3, 4, 8
     cca = object.__new__(ZayaCCA)
@@ -1139,7 +1138,8 @@ def test_zaya_cca_exports_state_at_checkpoint() -> None:
     def run(qk, delayed, num_decodes, prefill_lens, slots, checkpoint=None):
         cca.kv_cache = tuple(t.clone() for t in initial)
         query_start_loc = torch.tensor([0, *prefill_lens]).cumsum(0)
-        metadata = ShortConvAttentionMetadata(
+        metadata = make_mamba_step_state(
+            ShortConvAttentionBackend,
             num_prefills=len(prefill_lens),
             num_prefill_tokens=sum(prefill_lens),
             num_decodes=num_decodes,

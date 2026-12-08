@@ -24,7 +24,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
 from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
-from vllm.models.kimi_k3.amd.kda_metadata import KimiK3ROCmKDAMetadataBuilder
+from vllm.models.kimi_k3.amd.kda_metadata import KimiK3ROCmKDABackend
 from vllm.models.kimi_k3.amd.ops.kda_checkpoint import (
     KimiK3ROCmKDAPrefillCheckpointExporter,
 )
@@ -65,13 +65,13 @@ class _StubSpeculativeConfig:
         self.num_speculative_tokens = num_speculative_tokens
 
 
-def _builder(
+def _backend(
     num_prefill_checkpoint_blocks: int = 1,
     enable_prefix_caching: bool = True,
     block_size: int = BLOCK_SIZE,
     prefix_match_unit: int | None = None,
     num_spec: int = 0,
-) -> KimiK3ROCmKDAMetadataBuilder:
+) -> KimiK3ROCmKDABackend:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
     )
@@ -84,7 +84,7 @@ def _builder(
         ["layer.0"],
         KDA_CHECKPOINT_ALIGNMENT if num_prefill_checkpoint_blocks else None,
     )
-    builder = KimiK3ROCmKDAMetadataBuilder(
+    backend = KimiK3ROCmKDABackend(
         kv_cache_spec=MambaSpec(
             block_size=block_size,
             shapes=((16, 64),),
@@ -98,7 +98,7 @@ def _builder(
     vllm_config.cache_config.cache_hit_alignment_tokens = (
         prefix_match_unit or block_size
     )
-    return builder
+    return backend
 
 
 def _build(
@@ -106,11 +106,13 @@ def _build(
     block_size: int = BLOCK_SIZE,
     checkpoints: dict[int, tuple[int, int]] | None = None,
     **kw,
-):
+) -> KimiK3ROCmKDABackend:
     common = create_common_attn_metadata(
         batch, block_size, torch.device("cuda"), arange_block_indices=True
     ).replace(mamba_prefill_checkpoints=checkpoints)
-    return _builder(block_size=block_size, **kw).build(0, common)
+    backend = _backend(block_size=block_size, **kw)
+    backend.prepare(common)
+    return backend
 
 
 def _i32(values: list[int]) -> torch.Tensor:
@@ -149,7 +151,7 @@ def test_checkpoint_metadata_absent_without_reserved_block() -> None:
         checkpoints={0: (192, 102)},
         num_prefill_checkpoint_blocks=0,
     )
-    assert getattr(md, "checkpoint", None) is None
+    assert md.checkpoint is None
 
 
 def test_spec_checkpoint_metadata_selects_non_spec_rows_by_index() -> None:
@@ -174,8 +176,8 @@ def test_spec_checkpoint_metadata_selects_non_spec_rows_by_index() -> None:
         mamba_prefill_checkpoints={1: (192, 201), 4: (64, 204)},
     )
 
-    md = _builder(num_spec=num_spec).build(
-        0,
+    md = _backend(num_spec=num_spec)
+    md.prepare(
         common,
         num_accepted_tokens=torch.ones(rows, dtype=torch.int32, device="cuda"),
         num_decode_draft_tokens_cpu=torch.tensor(
@@ -198,7 +200,7 @@ def test_checkpoint_metadata_absent_without_prefix_caching() -> None:
         checkpoints={0: (192, 102)},
         enable_prefix_caching=False,
     )
-    assert getattr(md, "checkpoint", None) is None
+    assert md.checkpoint is None
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +439,7 @@ def test_finer_prefix_match_unit_moves_checkpoint_to_hash_grid() -> None:
 def test_checkpoint_metadata_skips_unaligned_offset() -> None:
     # Block 192, unit 96: a 700-token prompt's last hash boundary is 672, which
     # is 32 tokens off the chunk grid. The scheduler omits unaligned boundaries
-    # from `mamba_prefill_checkpoints`, so the builder emits no checkpoint.
+    # from `mamba_prefill_checkpoints`, so the backend emits no checkpoint.
     md = _build(
         BatchSpec(seq_lens=[700], query_lens=[700]),
         block_size=192,

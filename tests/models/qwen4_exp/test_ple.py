@@ -84,10 +84,7 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import with_gpu_sync_check
 from vllm.utils.torch_utils import weak_ref_tensor
 from vllm.utils.vmm_driver import imex_channel_available
-from vllm.v1.attention.backends.short_conv_attn import (
-    PleShortConvAttentionMetadata,
-    PleShortConvAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -125,7 +122,7 @@ def test_ple_metadata_preserves_request_and_token_order(
         CUDAGraphMode.FULL if full_graph else CUDAGraphMode.NONE
     )
     config.compilation_config.max_cudagraph_capture_size = 32
-    builder = PleShortConvAttentionMetadataBuilder(
+    backend = PleShortConvAttentionBackend(
         MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float32,)),
         ["ple"],
         config,
@@ -148,8 +145,7 @@ def test_ple_metadata_preserves_request_and_token_order(
     if sync_mode is not None:
         torch.cuda.set_sync_debug_mode("error")
     try:
-        metadata = builder.build(
-            0,
+        backend.prepare(
             common,
             num_accepted_tokens=accepted,
             num_decode_draft_tokens_cpu=drafts_cpu,
@@ -163,6 +159,7 @@ def test_ple_metadata_preserves_request_and_token_order(
             actual, torch.tensor(expected, dtype=actual.dtype, device=device)
         )
 
+    metadata = backend
     assert metadata.num_spec_decodes == len(spec_rows)
     assert metadata.num_decodes == sum(query_lens[i] == 1 for i in non_spec_rows)
     assert metadata.num_prefills == sum(query_lens[i] > 1 for i in non_spec_rows)
@@ -189,7 +186,7 @@ def test_ple_metadata_preserves_request_and_token_order(
             )
             assert (
                 metadata.spec_state_indices_tensor.data_ptr()
-                == builder.spec_state_indices_tensor.data_ptr()
+                == backend._spec_state_indices_tensor_buf.data_ptr()
             )
     if non_spec_rows:
         torch.testing.assert_close(
@@ -1996,7 +1993,7 @@ def _short_conv_dilated_decode_pytorch(
 
 def _short_conv_dilated_prefill_pytorch(
     x_p: torch.Tensor,
-    metadata: PleShortConvAttentionMetadata,
+    metadata: PleShortConvAttentionBackend,
     conv_state: torch.Tensor,
     conv_weights: torch.Tensor,
     state_indices_tensor_p: torch.Tensor,
@@ -2265,7 +2262,7 @@ def _short_conv_dilated_spec_pytorch(
 def _short_conv_dilated_dispatch_pytorch(
     inputs: torch.Tensor,
     residual: torch.Tensor,
-    metadata: PleShortConvAttentionMetadata,
+    metadata: PleShortConvAttentionBackend,
     conv_state: torch.Tensor,
     conv_weights: torch.Tensor,
     *,

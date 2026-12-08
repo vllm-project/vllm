@@ -54,7 +54,7 @@ from .mlp import InklingDenseMLP
 from .moe import InklingMoE
 from .ops.lamport import get_lamport_rs_conv, initialize_lamport_rs_conv
 from .ops.norm import add_rmsnorm, embed_rmsnorm
-from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvMetadata
+from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvBackend
 from .short_conv import InklingShortConv
 
 InklingDelta: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -76,10 +76,10 @@ def _sconv_add_norm(
 
     The Lamport path performs reduce-scatter + shard sconv + all-gather +
     residual add + norm. The NCCL path handles unsupported configurations."""
-    attn_metadata = get_forward_context().attn_metadata
-    m = (
-        attn_metadata.get(sconv.owner.prefix)
-        if isinstance(attn_metadata, dict)
+    attn_backends = get_forward_context().attn_backends
+    conv_backend = (
+        attn_backends.get(sconv.owner.prefix)
+        if isinstance(attn_backends, dict)
         else None
     )
     cache = sconv.owner.kv_cache
@@ -92,9 +92,9 @@ def _sconv_add_norm(
         shared_delta = None
 
     mm = get_lamport_rs_conv(hidden.shape[-1], sconv.kernel_size)
-    if mm is not None and mm.usable(delta.shape[0]) and m is not None:
+    if mm is not None and mm.usable(delta.shape[0]) and conv_backend is not None:
         assert cache.numel() > 0
-        assert isinstance(m, InklingSconvMetadata)
+        assert isinstance(conv_backend, InklingSconvBackend)
         return mm.rs_sconv_ag_add_norm(
             delta,
             hidden,
@@ -103,9 +103,9 @@ def _sconv_add_norm(
             eps,
             cache,
             positions,
-            m.block_table,
-            m.seq_idx,
-            m.slot_mapping,
+            conv_backend.block_table,
+            conv_backend.seq_idx,
+            conv_backend.slot_mapping,
             off_s,
             ws,
             sconv.owner.cache_block_size,

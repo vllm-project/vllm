@@ -3,15 +3,16 @@
 
 import numpy as np
 import pytest
+import torch
 from transformers import InklingTextConfig
 
+from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.inkling.common.mm_preprocess import InklingMultiModalDataParser
 from vllm.models.inkling.common.towers import plan_out_scales
-from vllm.models.inkling.nvidia.sconv_swa_attn import (
-    InklingSconvMetadataBuilder,
-)
+from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
 from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 
 def test_vision_scale_plan_matches_released_config():
@@ -41,8 +42,11 @@ def test_inkling_mtp_chain_norm_is_disabled_by_default():
 
 
 def test_inkling_supports_piecewise_cudagraphs():
-    support = InklingSconvMetadataBuilder.get_cudagraph_support
-    assert support(None, None) == AttentionCGSupport.UNIFORM_BATCH
+    spec = AttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    backend = InklingSconvBackend(spec, [], VllmConfig(), torch.device("cpu"))
+    assert backend.get_cudagraph_support() == AttentionCGSupport.UNIFORM_BATCH
 
     compilation_config = CompilationConfig(
         cudagraph_mode=CUDAGraphMode.PIECEWISE,

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which path GDN metadata takes when a decode row carries no draft tokens.
+"""Which path the GDN backend takes when a decode row carries no draft tokens.
 
-`build_for_cudagraph_capture` derives the draft count from the query length
-(`num_decode_draft_tokens = query_len - 1`), so a capture shape of one token
-per request describes rows with zero drafts. `GDNAttentionMetadataBuilder`
+`prepare(..., for_cudagraph_capture=True)` derives the draft count from the
+query length (`num_decode_draft_tokens = query_len - 1`), so a capture shape of
+one token per request describes rows with zero drafts. `GDNAttentionBackend`
 routes every row with `num_decode_draft_tokens_cpu >= 0` through the
 speculative path, zero drafts included: that path is the only one that
 applies each row's accepted-token offset to the recurrent state, so a
@@ -22,7 +22,7 @@ from tests.v1.attention.utils import (
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -30,12 +30,12 @@ DEVICE = torch.device("cpu")
 NUM_SPEC = 3
 
 
-def _builder(
+def _backend(
     use_spec_decode: bool,
     enable_prefix_caching: bool = False,
     shapes: tuple[tuple[int, ...], ...] = ((16, 64),),
     dtypes: tuple[torch.dtype, ...] = (torch.float16,),
-) -> GDNAttentionMetadataBuilder:
+) -> GDNAttentionBackend:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
@@ -56,7 +56,7 @@ def _builder(
         dtypes=dtypes,
     )
 
-    return GDNAttentionMetadataBuilder(
+    return GDNAttentionBackend(
         kv_cache_spec=mamba_spec,
         layer_names=["layer.0"],
         vllm_config=vllm_config,
@@ -64,18 +64,19 @@ def _builder(
     )
 
 
-def _capture_metadata(builder, query_len: int, batch_size: int = 2):
-    """Metadata as produced during CUDA-graph capture of a decode shape."""
+def _capture_metadata(backend, query_len: int, batch_size: int = 2):
+    """State as prepared during CUDA-graph capture of a decode shape."""
     batch = BatchSpec(
         seq_lens=[64] * batch_size,
         query_lens=[query_len] * batch_size,
     )
     common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE)
-    return builder.build_for_cudagraph_capture(common)
+    backend.prepare(common, for_cudagraph_capture=True)
+    return backend
 
 
-def _decode_metadata(builder, num_accepted: list[int], seq_len: int = 64):
-    """Metadata for a live decode batch where no row was given drafts.
+def _decode_metadata(backend, num_accepted: list[int], seq_len: int = 64):
+    """State for a live decode batch where no row was given drafts.
 
     Every row schedules a single token, so `num_decode_draft_tokens_cpu` is all
     zeros -- the shape the runner produces once `zero_draft_decode_mask` has
@@ -89,7 +90,7 @@ def _decode_metadata(builder, num_accepted: list[int], seq_len: int = 64):
     common = create_common_attn_metadata(
         batch, BLOCK_SIZE, DEVICE, arange_block_indices=True
     )
-    if builder.vllm_config.cache_config.enable_prefix_caching:
+    if backend.vllm_config.cache_config.enable_prefix_caching:
         # The gather takes the last 1 + num_speculative_blocks columns starting at
         # the request's current block, so the table has to reach past the end of
         # the sequence -- at runtime it is sized by max_model_len, while the
@@ -104,7 +105,12 @@ def _decode_metadata(builder, num_accepted: list[int], seq_len: int = 64):
         common.block_table_tensor = torch.cat([common.block_table_tensor, extra], dim=1)
     accepted = torch.tensor(num_accepted, dtype=torch.int32, device=DEVICE)
     num_decode_draft_tokens_cpu = torch.zeros(len(num_accepted), dtype=torch.int32)
-    return builder.build(0, common, accepted, num_decode_draft_tokens_cpu)
+    backend.prepare(
+        common,
+        num_accepted_tokens=accepted,
+        num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+    )
+    return backend
 
 
 def test_zero_draft_capture_shape_routes_through_the_speculative_path():
@@ -120,7 +126,7 @@ def test_zero_draft_capture_shape_routes_through_the_speculative_path():
     is already `> 0` and both the pre-fix and post-fix code agree, so this
     does not need parametrizing over larger draft counts.
     """
-    meta = _capture_metadata(_builder(use_spec_decode=True), query_len=1)
+    meta = _capture_metadata(_backend(use_spec_decode=True), query_len=1)
 
     assert meta.num_spec_decodes == 2
     assert meta.num_decodes == 0
@@ -134,16 +140,16 @@ def test_zero_draft_capture_shape_routes_through_the_speculative_path():
 
 
 def test_plain_decode_without_spec_decode_skips_the_speculative_path():
-    """Without a speculative config the builder never builds spec metadata,
+    """Without a speculative config the backend never builds spec state,
     so a one-token-per-row decode capture takes the plain decode path.
 
     Not a regression check for this patch (this branch is untouched by it),
     but it is what keeps the test above from passing vacuously: it would also
-    pass if the builder routed every row through the speculative path
+    pass if the backend routed every row through the speculative path
     unconditionally, regardless of whether speculative decoding is even
     configured.
     """
-    meta = _capture_metadata(_builder(use_spec_decode=False), query_len=1)
+    meta = _capture_metadata(_backend(use_spec_decode=False), query_len=1)
 
     assert meta.num_spec_decodes == 0
     assert meta.num_decodes == 2
@@ -154,7 +160,7 @@ def test_plain_decode_without_spec_decode_skips_the_speculative_path():
     [
         (False, ((16, 64),), (torch.float16,)),
         # Kimi-Linear's KDA layers subclass GatedDeltaNetAttention and consume
-        # this same metadata, and Kimi enables prefix caching by default -- so
+        # this same backend, and Kimi enables prefix caching by default -- so
         # the guarantee has to hold for that state shape and prefix caching too.
         (
             True,
@@ -180,7 +186,7 @@ def test_zero_draft_batch_still_applies_the_accepted_token_offset(
     """
     accepted = [NUM_SPEC, 1]
     meta = _decode_metadata(
-        _builder(
+        _backend(
             use_spec_decode=True,
             enable_prefix_caching=enable_prefix_caching,
             shapes=shapes,

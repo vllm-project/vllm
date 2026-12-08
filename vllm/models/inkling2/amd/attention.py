@@ -51,7 +51,7 @@ from .ops.attention import (
     rel_decode_attention,
 )
 from .ops.sconv import attention_prologue, shift_rel_proj
-from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
+from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, get_conv_backend
 
 logger = init_logger(__name__)
 
@@ -338,7 +338,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             gate_sink(out, gate, lse.t(), sinks, output)
             return
         backend = cast(Inkling2AttentionBackend, attn_backends[self.prefix])
-        conv_backend = conv_metadata(self.conv_state)
+        conv_backend = get_conv_backend(self.conv_state)
         assert conv_backend is not None
         key_cache, value_cache = self._split_kv_cache()
         attention_prologue(

@@ -38,7 +38,7 @@ from .ops.fa4_rel_attention import (
 )
 from .ops.fa4_warmup import InklingFA4WarmupConfig, register_fa4_warmup
 from .ops.qkvr_prep import fused_qkvr_prep
-from .sconv_swa_attn import _K, _V, InklingConvState, InklingSconvMetadata
+from .sconv_swa_attn import _K, _V, InklingConvState, InklingSconvBackend
 from .short_conv import InklingShortConv
 
 
@@ -236,9 +236,9 @@ class InklingAttention(nn.Module, AttentionLayerBase):
         if not isinstance(attn_backends, dict):
             attn_output.zero_()
         else:
-            conv_meta = attn_backends[self.conv_owner.prefix].forward_context_entry
+            conv_backend = attn_backends[self.conv_owner.prefix]
             backend = cast(FlashAttentionBackend, attn_backends[self.prefix])
-            assert isinstance(conv_meta, InklingSconvMetadata)
+            assert isinstance(conv_backend, InklingSconvBackend)
             assert self.kv_cache.numel() > 0
             assert self.conv_owner.kv_cache.numel() > 0
             # One launch: K/V sconv (conv-cache insert + conv + residual),
@@ -263,10 +263,10 @@ class InklingAttention(nn.Module, AttentionLayerBase):
                 key_cache,
                 value_cache,
                 positions,
-                conv_meta.block_table,
-                conv_meta.seq_idx,
-                conv_meta.slot_mapping,
-                conv_meta.query_start,
+                conv_backend.block_table,
+                conv_backend.seq_idx,
+                conv_backend.slot_mapping,
+                conv_backend.query_start,
                 backend.slot_mapping,
                 off_k,
                 off_v,

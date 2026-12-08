@@ -7,13 +7,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.v1.attention.utils import legacy_attn_backends
+from tests.v1.attention.utils import make_mamba_step_state
 from vllm.config import CompilationConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
@@ -70,14 +70,14 @@ def test_short_conv_forward_native_prefill(vllm_config):
     dispatch_cpu_unquantized_gemm(layer.in_proj, remove_weight=False)
     dispatch_cpu_unquantized_gemm(layer.out_proj, remove_weight=False)
 
-    # Mock AttentionMetadata
+    # Short-conv backend step state
     num_prefills = 1
     num_prefill_tokens = 5
     query_start_loc_p = torch.tensor([0, 5], dtype=torch.int32)
     state_indices_tensor_p = torch.tensor([0], dtype=torch.int32)
 
-    # ShortConvAttentionMetadata
-    attn_metadata = ShortConvAttentionMetadata(
+    backend = make_mamba_step_state(
+        ShortConvAttentionBackend,
         num_prefills=num_prefills,
         num_prefill_tokens=num_prefill_tokens,
         num_decodes=0,
@@ -100,10 +100,8 @@ def test_short_conv_forward_native_prefill(vllm_config):
     hidden_states = torch.randn((num_prefill_tokens, dim))
     output = torch.zeros_like(hidden_states)
 
-    attn_metadata_dict = {prefix: attn_metadata}
-    with set_forward_context(
-        attn_backends=legacy_attn_backends(attn_metadata_dict), vllm_config=vllm_config
-    ):
+    attn_backends = {prefix: backend}
+    with set_forward_context(attn_backends=attn_backends, vllm_config=vllm_config):
         layer.forward_native(hidden_states, output)
 
     # Check if KV cache was updated
@@ -127,11 +125,12 @@ def test_short_conv_forward_native_decode(vllm_config):
     dispatch_cpu_unquantized_gemm(layer.in_proj, remove_weight=False)
     dispatch_cpu_unquantized_gemm(layer.out_proj, remove_weight=False)
 
-    # Mock AttentionMetadata for 2 decode requests
+    # Short-conv backend step state for 2 decode requests
     num_decodes = 2
     state_indices_tensor_d = torch.tensor([0, 1], dtype=torch.int32)
 
-    attn_metadata = ShortConvAttentionMetadata(
+    backend = make_mamba_step_state(
+        ShortConvAttentionBackend,
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=num_decodes,
@@ -155,10 +154,8 @@ def test_short_conv_forward_native_decode(vllm_config):
 
     old_conv_state = conv_state.clone()
 
-    attn_metadata_dict = {prefix: attn_metadata}
-    with set_forward_context(
-        attn_backends=legacy_attn_backends(attn_metadata_dict), vllm_config=vllm_config
-    ):
+    attn_backends = {prefix: backend}
+    with set_forward_context(attn_backends=attn_backends, vllm_config=vllm_config):
         layer.forward_native(hidden_states, output)
 
     # Check if KV cache was updated

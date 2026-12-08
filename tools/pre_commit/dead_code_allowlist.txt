@@ -380,7 +380,6 @@ vllm/v1/attention/backends/flex_attention.py:unused-attribute:FlexAttentionImpl.
 vllm/v1/attention/backends/hpc_attn.py:unused-attribute:HpcAttentionBackend.accept_output_buffer
 vllm/v1/attention/backends/hpc_attn.py:unused-attribute:HpcAttentionImpl.num_queries_per_kv
 vllm/v1/attention/backends/hpc_attn.py:unused-variable:FP8_DTYPE
-vllm/v1/attention/backends/linear_attn.py:unused-attribute:BailingLinearAttentionMetadataBuilder.supports_spec_decode_metadata
 vllm/v1/attention/backends/mla/cpu_mla.py:unused-attribute:CPUMLAImpl._pad_v
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-attribute:ROCMAiterMLASparseMetadataBuilder.max_model_len_tensor
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-function:reference_mla_sparse_prefill

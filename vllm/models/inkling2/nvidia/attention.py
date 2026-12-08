@@ -57,7 +57,7 @@ from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
 from .ops.linear import linear
 from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
 from .ops.sconv import attention_prologue, shift_rel_proj
-from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
+from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, get_conv_backend
 
 
 class Inkling2AttentionBackend(FlashAttentionBackend):
@@ -440,7 +440,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             (num_tokens + 128, self.num_heads, self.rel_extent + 256)
         )
         if backend is not None:
-            conv_backend = conv_metadata(conv_state)
+            conv_backend = get_conv_backend(conv_state)
             assert conv_backend is not None
             key_cache, value_cache = self._split_kv_cache(kv_cache)
             attention_prologue(

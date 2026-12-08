@@ -37,7 +37,7 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.torch_utils import direct_register_custom_op, get_kv_cache_torch_dtype
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -424,19 +424,16 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         a: torch.Tensor,
         core_out: torch.Tensor,
     ) -> None:
-        context_metadata = get_forward_context().attn_metadata
-        metadata = (
-            context_metadata.get(self.prefix)
-            if isinstance(context_metadata, dict)
-            else context_metadata
+        attn_backends = get_forward_context().attn_backends
+        backend = (
+            attn_backends.get(self.prefix) if isinstance(attn_backends, dict) else None
         )
-        if not isinstance(metadata, GDNAttentionMetadata):
-            # Profile and warmup runs carry no mamba metadata.
+        if not isinstance(backend, GDNAttentionBackend):
+            # Profile and warmup runs carry no mamba state.
             return
-        attn_metadata = metadata
 
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        spec_masks = attn_metadata.spec_sequence_masks
+        num_actual_tokens = backend.num_actual_tokens
+        spec_masks = backend.spec_sequence_masks
         conv_state = (
             self.kv_cache[0]
             if is_conv_state_dim_first()
@@ -453,16 +450,16 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # and run the two through their own conv and recurrence.
         only_spec = (
             spec_masks is not None
-            and attn_metadata.num_prefills == 0
-            and attn_metadata.num_decodes == 0
+            and backend.num_prefills == 0
+            and backend.num_decodes == 0
         )
         if spec_masks is None:
             parts = [(None, mixed_vkq, b, a)]
         elif only_spec:
-            parts = [(attn_metadata.spec_token_indx, mixed_vkq, b, a)]
+            parts = [(backend.spec_token_indx, mixed_vkq, b, a)]
         else:
-            spec_idx = attn_metadata.spec_token_indx
-            non_idx = attn_metadata.non_spec_token_indx
+            spec_idx = backend.spec_token_indx
+            non_idx = backend.non_spec_token_indx
             assert spec_idx is not None and non_idx is not None
             parts = [
                 (spec_idx, *(t.index_select(0, spec_idx) for t in (mixed_vkq, b, a))),
@@ -477,7 +474,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             is_spec = spec_masks is not None and (only_spec or token_idx is not None)
             if is_spec:
                 core = self._spec_branch(
-                    attn_metadata,
+                    backend,
                     vkq,
                     b_part,
                     a_part,
@@ -487,10 +484,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     out=core_out if only_spec else None,
                 )
             else:
-                if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+                if backend.num_prefills == 0 and backend.num_decodes == 0:
                     continue
                 core = self._non_spec_branch(
-                    attn_metadata,
+                    backend,
                     vkq,
                     b_part,
                     a_part,
@@ -507,8 +504,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             if results[0][1].data_ptr() != core_out.data_ptr():  # ragged windows
                 core_out.copy_(results[0][1])
             return
-        spec_idx = attn_metadata.spec_token_indx
-        non_idx = attn_metadata.non_spec_token_indx
+        spec_idx = backend.spec_token_indx
+        non_idx = backend.non_spec_token_indx
         for idx, part in zip((spec_idx, non_idx), (r[1] for r in results)):
             core_out.index_copy_(0, idx, part)
 
@@ -545,7 +542,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
     def _spec_branch(
         self,
-        attn_metadata: GDNAttentionMetadata,
+        backend: GDNAttentionBackend,
         mixed_vkq: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
@@ -557,13 +554,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         """Verify a drafted window; the MTP kernel takes it as T tokens per row."""
         from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
-        spec_indices = attn_metadata.spec_state_indices_tensor
-        num_accepted = attn_metadata.num_accepted_tokens
-        query_start_loc = attn_metadata.spec_query_start_loc
+        spec_indices = backend.spec_state_indices_tensor
+        num_accepted = backend.num_accepted_tokens
+        query_start_loc = backend.spec_query_start_loc
         assert spec_indices is not None and num_accepted is not None
         assert query_start_loc is not None
 
-        batch = attn_metadata.num_spec_decodes
+        batch = backend.num_spec_decodes
         width = spec_indices.size(-1)
         mixed_vkq = causal_conv1d_update(
             mixed_vkq,
@@ -577,11 +574,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             max_query_len=width,
             validate_data=False,
         )
-        # These depend only on the step's metadata, so the first GDP layer builds
-        # them and the layers sharing the metadata reuse them. A graph capture
+        # These depend only on the step's state, so the first GDP layer builds
+        # them and the layers sharing the backend reuse them. A graph capture
         # builds them again, so that its replays do too.
         cache_key = (mixed_vkq.size(0), torch.cuda.is_current_stream_capturing())
-        cached = getattr(attn_metadata, "_gdp_spec_slots", None)
+        cached = getattr(backend, "_gdp_spec_slots", None)
         if cached is not None and cached[0] == cache_key:
             dst, slots, read = cached[1]
         else:
@@ -595,7 +592,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 lens = query_start_loc[1 : batch + 1].long() - starts
                 # Without output_size, repeat_interleave reads lens.sum() back
                 # from the GPU, which syncs and fails under graph capture.
-                num_spec_tokens = attn_metadata.num_spec_decode_tokens
+                num_spec_tokens = backend.num_spec_decode_tokens
                 rows = torch.repeat_interleave(
                     torch.arange(batch, device=lens.device),
                     lens,
@@ -629,7 +626,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 padded.index_fill_(0, dst, False)
                 slots = slots.masked_fill(padded.view(batch, width), -1)
             spec_slots = (cache_key, (dst, slots, read))
-            attn_metadata._gdp_spec_slots = spec_slots  # type: ignore[attr-defined]
+            backend._gdp_spec_slots = spec_slots  # ty: ignore[missing-attribute]
         if dst is not None:
             mixed_vkq, b, a = (
                 _pad_spec_window(t, dst, batch * width) for t in (mixed_vkq, b, a)
@@ -662,7 +659,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
     def _non_spec_branch(
         self,
-        attn_metadata: GDNAttentionMetadata,
+        backend: GDNAttentionBackend,
         mixed_vkq: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
@@ -673,21 +670,21 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     ) -> torch.Tensor:
         from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
-        state_indices = attn_metadata.non_spec_state_indices_tensor
-        query_start_loc = attn_metadata.non_spec_query_start_loc
+        state_indices = backend.non_spec_state_indices_tensor
+        query_start_loc = backend.non_spec_query_start_loc
         assert state_indices is not None and query_start_loc is not None
 
-        if attn_metadata.num_prefills > 0:
+        if backend.num_prefills > 0:
             mixed_vkq = causal_conv1d_fn(
                 mixed_vkq.transpose(0, 1),
                 conv_weights,
                 None,
                 activation=self.activation,
                 conv_states=conv_state,
-                has_initial_state=attn_metadata.has_initial_state,
+                has_initial_state=backend.has_initial_state,
                 cache_indices=state_indices,
                 query_start_loc=query_start_loc,
-                metadata=attn_metadata,
+                metadata=backend,
             ).transpose(0, 1)
         else:
             mixed_vkq = causal_conv1d_update(
@@ -696,22 +693,22 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 conv_weights,
                 None,
                 self.activation,
-                conv_state_indices=state_indices[: attn_metadata.num_decodes],
+                conv_state_indices=state_indices[: backend.num_decodes],
                 validate_data=True,
             )
         # The decode kernel L2-normalizes q/k itself (same rsqrt(sum + 1e-6) as
         # l2norm_fwd, in fp32), saving two kernels per layer and step.
         value, key, query = self._split_heads(
-            mixed_vkq, l2norm_qk=attn_metadata.num_prefills > 0
+            mixed_vkq, l2norm_qk=backend.num_prefills > 0
         )
         num_tokens = query.size(0)
 
-        if attn_metadata.num_prefills > 0:
+        if backend.num_prefills > 0:
             decay = -self.A_log.float().exp() * nn.functional.softplus(
                 a.float() + self.dt_bias.float()
             )
             beta = b.reshape(num_tokens, self.num_householder, self.num_heads).sigmoid()
-            has_initial_state = attn_metadata.has_initial_state
+            has_initial_state = backend.has_initial_state
             assert has_initial_state is not None
             initial_state = ssm_state[state_indices].contiguous()
             initial_state[~has_initial_state] = 0
@@ -730,7 +727,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
         # Decode applies the gating itself, so it takes the raw logits in the
         # model dtype -- unlike prefill, which consumes fp32 gates directly.
-        num_decodes = attn_metadata.num_decodes
+        num_decodes = backend.num_decodes
         decode_indices = state_indices[:num_decodes].to(torch.int32)
         core_out, _ = cake_gated_delta_product_mtp(
             q=query.reshape(num_decodes, 1, self.num_groups, self.key_head_dim),
