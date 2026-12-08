@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""AITER MegaMoE (fused dispatch, MXFP4 GEMMs, post-route norm, combine) for
-Muse Spark's token-sharded prefill under TP + EP (`--moe-backend aiter_mega_moe`).
+"""AITER MegaMoE (fused dispatch, expert GEMMs, post-route norm, combine) for
+Muse Spark's token-sharded prefill under TP + EP (`--moe-backend aiter_mega_moe`):
+MegaMoEV2 on MXFP4 experts (CDNA4), MegaMoEGfx942 on PTPC FP8 experts (CDNA3).
 
 Each rank feeds its own rows of the token-sharded residual stream and gets
 back its own rows of `sum_k w_k * rms_norm(gain * y_k)`, so the MoE needs no
 all-gather of the pooled rows or router logits and no reduce-scatter after.
-Smaller batches run the AITER MXFP4 experts (see `_MEGA_MOE_MIN_TOKENS` in model.py).
+Smaller batches run the layer's AITER experts (see `_MEGA_MOE_MIN_TOKENS` in
+model.py): MXFP4 on CDNA4, per-channel FP8 on CDNA3.
 
-Memory: MegaMoEV2 reads the AITER experts' weights in place (gate/up with
-`w1_gate_up="separated"`) and keeps only a copy of their gate/up scales
-(about 1.9 GiB per GPU for Muse Spark Open at EP8). The MORI symmetric heap
-(`MORI_SHMEM_HEAP_SIZE`) is reserved whole when the first MegaMoE batch runs.
+Memory: MegaMoE reads the AITER experts' (16, 16)-shuffled weights in place,
+`w13` gate rows then up rows. MXFP4 keeps a copy of the gate/up scales (about
+1.9 GiB per GPU for Muse Spark Open at EP8); PTPC FP8 a flat f32 copy of the
+channel scales (a few MB). The MORI symmetric heap (`MORI_SHMEM_HEAP_SIZE`)
+is reserved whole when the first MegaMoE batch runs.
 """
 
 import os
@@ -53,8 +56,8 @@ def validate_mega_moe_config(vllm_config: VllmConfig, token_sharded: bool) -> No
             "--moe-backend aiter_mega_moe requires VLLM_ROCM_USE_AITER=1 and "
             "VLLM_ROCM_USE_AITER_MOE=1."
         )
-    if get_cdna_version() < 4:
-        raise NotImplementedError("AITER MegaMoE requires CDNA4 (gfx950) or later.")
+    if get_cdna_version() < 3:
+        raise NotImplementedError("AITER MegaMoE requires CDNA3 (gfx942) or later.")
     if not token_sharded:
         raise NotImplementedError(
             "Muse Spark runs AITER MegaMoE on its token-sharded residual stream: "
@@ -67,14 +70,17 @@ def validate_mega_moe_config(vllm_config: VllmConfig, token_sharded: bool) -> No
 @dataclass
 class MuseSparkRocmMoEConfig(MuseSparkMoEConfig):
     """Under `--moe-backend aiter_mega_moe`, the batches MegaMoE does not take
-    (and the drafter's MoE layers) pick their experts as under `auto`.
+    (and the drafter's MoE layers) pick their experts as under `auto` on CDNA4
+    and under `aiter` on CDNA3, whose shuffled FP8 weights MegaMoEGfx942 reads.
     `mega_moe`: whether MegaMoE also reads the layer's expert weights."""
 
     mega_moe: bool = False
 
     def __post_init__(self) -> None:
         if self.moe_backend == MEGA_MOE_BACKEND:
-            self.moe_backend = "auto"
+            from vllm.platforms.rocm import get_cdna_version
+
+            self.moe_backend = "aiter" if get_cdna_version() == 3 else "auto"
         super().__post_init__()
 
 
@@ -120,17 +126,45 @@ def mega_weights(
     )
 
 
+def ptpc_mega_weights(layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+    """The AITER per-channel FP8 experts' `(w13, w13_scale, w2, w2_scale)` in
+    place: (16, 16)-shuffled e4m3fnuz weights, `w13` gate rows then up rows,
+    and f32 per-channel scales as `[E, N]`."""
+    w13, s13 = layer.w13_weight.data, layer.w13_weight_scale.data
+    w2, s2 = layer.w2_weight.data, layer.w2_weight_scale.data
+    n, two_i, hidden = w13.shape
+    if (
+        not getattr(layer.w13_weight, "is_shuffled", False)
+        or not getattr(layer.w2_weight, "is_shuffled", False)
+        or w13.dtype != torch.float8_e4m3fnuz
+        or w2.shape != (n, hidden, two_i // 2)
+        or s13.numel() != n * two_i
+        or s2.numel() != n * hidden
+        or s13.dtype != torch.float32
+    ):
+        raise ValueError(
+            f"unexpected PTPC FP8 expert tensors w13 {tuple(w13.shape)} {w13.dtype} "
+            f"s13 {tuple(s13.shape)} {s13.dtype} w2 {tuple(w2.shape)} "
+            f"s2 {tuple(s2.shape)}"
+        )
+    return w13, s13.view(n, two_i), w2, s2.view(n, hidden)
+
+
 _SHMEM_READY = False
 
 
-def _init_shmem(max_tok_per_rank: int) -> None:
+def _init_shmem(max_tok_per_rank: int, quant: str) -> None:
     global _SHMEM_READY
     if _SHMEM_READY:
         return
-    # MORI reserves the whole static heap up front. MegaMoEV2 allocates about
-    # 450 MB of symmetric tensors per rank at 2048 tokens per rank (Muse Spark:
-    # top-8, hidden 4096, EP8), so 1G per 2048 leaves about 2x headroom.
-    os.environ.setdefault("MORI_SHMEM_HEAP_SIZE", f"{-(-max_tok_per_rank // 2048)}G")
+    # MORI reserves the whole static heap up front. At 2048 tokens per rank
+    # (Muse Spark: top-8, hidden 4096, EP8) MegaMoEV2 allocates about 450 MB of
+    # symmetric tensors per rank for a4w4; 1G per 2048 tokens leaves about 2x
+    # headroom. MegaMoEGfx942 a8w8_ptpc ran Muse Spark at 2048 in a 4G heap.
+    tokens_per_gib = 512 if quant == "a8w8_ptpc" else 2048
+    os.environ.setdefault(
+        "MORI_SHMEM_HEAP_SIZE", f"{-(-max_tok_per_rank // tokens_per_gib)}G"
+    )
     import mori
 
     torch._C._distributed_c10d._register_process_group(
@@ -155,6 +189,7 @@ class MuseSparkMegaMoE:
         hidden_size: int,
         intermediate_size: int,
         weights: tuple[torch.Tensor, ...],
+        quant: str,
         norm_weight: torch.Tensor,
         norm_gain_center: float,
         norm_eps: float,
@@ -163,6 +198,11 @@ class MuseSparkMegaMoE:
         self.ep_rank, self.ep_size = ep.rank_in_group, ep.world_size
         self.num_experts, self.top_k = num_experts, top_k
         self.hidden_size, self.intermediate_size = hidden_size, intermediate_size
+        self.quant = quant
+        if quant == "a8w8_ptpc":
+            from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+
+            weights = MegaMoEGfx942.prepare_weights(*weights, quant=quant)
         self.weights = weights
         # MegaMoEV2's post-GEMM2 RMSNorm scales by the weight, or by 1 + weight
         # (zero-centered).
@@ -180,13 +220,40 @@ class MuseSparkMegaMoE:
     def _runtime(self) -> Any:
         key = (
             self.max_tok_per_rank,
+            self.quant,
             self.hidden_size,
             self.intermediate_size,
             self.norm_zero_centered,
         )
         rt = self._runtimes.get(key)
-        if rt is None:
-            _init_shmem(self.max_tok_per_rank)
+        if rt is None and self.quant == "a8w8_ptpc":
+            _init_shmem(self.max_tok_per_rank, self.quant)
+            from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+
+            w13, s13, w2, s2 = self.weights
+            rt = MegaMoEGfx942(
+                rank=self.ep_rank,
+                world_size=self.ep_size,
+                model_dim=self.hidden_size,
+                inter_dim=self.intermediate_size,
+                experts=self.num_experts,
+                topk=self.top_k,
+                quant=self.quant,
+                w1=w13,
+                w1_scale=s13,
+                w2=w2,
+                w2_scale=s2,
+                max_tok_per_rank=self.max_tok_per_rank,
+                large_m_enabled=True,
+                post_gemm2_rmsnorm=True,
+                post_gemm2_rms_zero_centered=self.norm_zero_centered,
+            )
+            logger.info_once(
+                "Muse Spark MegaMoE: MegaMoEGfx942 mtpr=%d", self.max_tok_per_rank
+            )
+            self._runtimes[key] = rt
+        elif rt is None:
+            _init_shmem(self.max_tok_per_rank, self.quant)
             from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
 
             w13, s13, w2, s2 = self.weights
@@ -197,7 +264,7 @@ class MuseSparkMegaMoE:
                 inter_dim=self.intermediate_size,
                 experts=self.num_experts,
                 topk=self.top_k,
-                quant="a4w4",
+                quant=self.quant,
                 w1=w13,
                 w1_scale=s13,
                 w2=w2,
@@ -225,14 +292,16 @@ class MuseSparkMegaMoE:
     ) -> torch.Tensor:
         """This rank's MoE output rows: a view into the shared runtime's
         buffer, valid until the next layer's call. `max_tokens`: the rows of
-        the largest EP rank, the same on every rank (it picks the route)."""
+        the largest EP rank, the same on every rank (it picks MegaMoEV2's
+        route; MegaMoEGfx942 picks its own from each rank's rows)."""
         rt = self._runtime()
         rt.bind_weights(*self.weights)
+        kwargs = {} if self.quant == "a8w8_ptpc" else {"max_tokens": max_tokens}
         return rt.forward(
             x.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
             topk_ids.to(torch.int32).contiguous(),
-            max_tokens=max_tokens,
             post_gemm2_rms_weight=self.norm_weight,
             post_gemm2_rms_eps=self.eps,
+            **kwargs,
         )

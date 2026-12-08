@@ -88,6 +88,7 @@ from .muse_moe_runner import (
     MuseSparkAiterMxfp4Experts,
     MuseSparkAiterRouteExperts,
     MuseSparkQuarkOCPMXFusedMoE,
+    MuseSparkQuarkW8A8Fp8FusedMoE,
     MuseSparkRoutedExperts,
     MuseSparkUnquantizedFusedMoE,
     token_sharded_moe_output,
@@ -105,7 +106,7 @@ logger = init_logger(__name__)
 # Below this the fp32 Triton router GEMM is at least as fast in serving.
 _ROUTER_BF16X3_MIN_TOKENS = 16
 # Batches of at least this many tokens run the MoE through AITER MegaMoE
-# (`--moe-backend aiter_mega_moe`); smaller ones through the AITER MXFP4 experts.
+# (`--moe-backend aiter_mega_moe`); smaller ones through the layer's other experts.
 _MEGA_MOE_MIN_TOKENS = 4096
 
 
@@ -435,19 +436,31 @@ class MuseSparkMoE(nn.Module):
             reduce_results=not self.defer_reduce,
         )
         quant_method = self.experts.routed_experts.quant_method
-        if self.use_mega_moe and not isinstance(
-            quant_method, MuseSparkQuarkOCPMXFusedMoE
-        ):
-            # MXFP4 checkpoints keep some layers' experts BF16 (Muse Spark Open:
-            # layers 0 and 61); those layers run without MegaMoE.
-            if quant_config is None or not isinstance(
+        self._mega_quant = None
+        if self.use_mega_moe:
+            from vllm.platforms.rocm import get_cdna_version
+
+            cdna3 = get_cdna_version() == 3
+            if not cdna3 and isinstance(quant_method, MuseSparkQuarkOCPMXFusedMoE):
+                self._mega_quant = "a4w4"
+            elif cdna3 and isinstance(quant_method, MuseSparkQuarkW8A8Fp8FusedMoE):
+                if not quant_method.mega_moe_ptpc:
+                    raise NotImplementedError(
+                        "--moe-backend aiter_mega_moe on CDNA3 requires per-channel "
+                        "FP8 weights with dynamic per-token activations."
+                    )
+                self._mega_quant = "a8w8_ptpc"
+            # Quantized checkpoints keep some layers' experts BF16 (Muse Spark
+            # Open: layers 0 and 61); those layers run without MegaMoE.
+            elif quant_config is None or not isinstance(
                 quant_method, MuseSparkUnquantizedFusedMoE
             ):
                 raise NotImplementedError(
-                    "--moe-backend aiter_mega_moe requires MXFP4 (W4A4) experts; "
-                    f"got {type(quant_method).__name__}."
+                    "--moe-backend aiter_mega_moe requires MXFP4 (W4A4) experts on "
+                    "CDNA4 or PTPC FP8 experts on CDNA3; got "
+                    f"{type(quant_method).__name__}."
                 )
-            self.use_mega_moe = False
+            self.use_mega_moe = self._mega_quant is not None
         self.decode_moe = MuseSparkDecodeMoE.create(self)
         self._mega_vllm_config = vllm_config if self.use_mega_moe else None
         self._mega_moe: mega_moe.MuseSparkMegaMoE | None = None
@@ -467,7 +480,7 @@ class MuseSparkMoE(nn.Module):
         if weights is None:
             return None
         norm = self.post_expert_norm
-        assert norm is not None
+        assert norm is not None and self._mega_quant is not None
         self._mega_moe = mega_moe.MuseSparkMegaMoE(
             self._mega_vllm_config,
             num_experts=self.num_experts,
@@ -475,6 +488,7 @@ class MuseSparkMoE(nn.Module):
             hidden_size=self.moe_hidden_size,
             intermediate_size=self.intermediate_size,
             weights=weights,
+            quant=self._mega_quant,
             norm_weight=norm.weight.data,
             norm_gain_center=norm.gain_center,
             norm_eps=norm.variance_epsilon,

@@ -70,6 +70,7 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     OCP_MX_BLOCK_SIZE,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
     QuantKey,
     kMxfp4Dynamic,
     kMxfp4Static,
@@ -1023,6 +1024,24 @@ class MuseSparkQuarkW8A8Fp8FusedMoE(QuarkW8A8Fp8MoEMethod):
     def supports_eplb(self) -> bool:
         # Per-expert weights and scales are moved; shared scales are left alone.
         return True
+
+    @property
+    def mega_moe_ptpc(self) -> bool:
+        """Whether MegaMoEGfx942's `a8w8_ptpc` can read these experts in place:
+        AITER's shuffled per-channel weights, dynamic per-token activations."""
+        return (
+            self.experts_cls is MuseSparkAiterFp8Experts
+            and self.weight_qscheme == "per_channel"
+            and self.act_quant_group_shape == GroupShape.PER_TOKEN
+            and not self.static_input_scales
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        super().process_weights_after_loading(layer)
+        if getattr(self.moe, "mega_moe", False) and self.mega_moe_ptpc:
+            from vllm.models.muse_spark.amd import mega_moe
+
+            layer.mega_moe_weights = mega_moe.ptpc_mega_weights(layer)
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
