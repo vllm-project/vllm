@@ -197,7 +197,7 @@ def test_rdna_split_kv_tuning_only_for_measured_head_counts(
     monkeypatch.setattr(rocm, "on_gfx1201", lambda: arch == "gfx1201")
     monkeypatch.setattr(rocm, "on_gfx1100", lambda: arch == "gfx1100")
     config = get_split_kv_config(
-        64, num_heads, num_kv_heads, torch.bfloat16, KVQuantMode.NONE, 0
+        "decode", 64, num_heads, num_kv_heads, torch.bfloat16, KVQuantMode.NONE, 0
     )
     assert (config is not None) == tuned
 

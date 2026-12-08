@@ -42,7 +42,7 @@ class TritonAttentionDiffKVMetadataBuilder(TritonAttentionMetadataBuilder):
     re-allocate with ``next_power_of_2(head_size_v)`` instead.
     """
 
-    def _split_kv_config(self, kv_cache_spec: AttentionSpec) -> None:
+    def _split_kv_config(self, kv_cache_spec: AttentionSpec, batch_kind: str) -> None:
         # The DiffKV launcher keeps vLLM's default split-KV.
         return None
 
