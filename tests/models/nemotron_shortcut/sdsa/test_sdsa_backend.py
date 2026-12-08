@@ -4,6 +4,7 @@
 from `history`, not the caches: each row selects its K best keys, and the output
 is attention over them. Indexer keys are E2M1 with a 6 per block of 16: exact."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -120,11 +121,21 @@ class SdsaFixture:
             self.slot = self.table[:, position // PAGE].long() * PAGE + position % PAGE
             self.position_of_slot = torch.zeros(pages * PAGE, dtype=torch.long)
             self.position_of_slot[self.slot] = position
+            # The core's own pages, half the pool away from the indexer's: a
+            # core that reads the indexer's table attends to other positions'
+            # K/V.
+            self.core_table = (self.table + pages // 2) % pages
+            self.core_slot = (
+                self.core_table[:, position // PAGE].long() * PAGE + position % PAGE
+            )
+            self.core_position_of_slot = torch.zeros(pages * PAGE, dtype=torch.long)
+            self.core_position_of_slot[self.core_slot] = position
             values = torch.randn(3, length, 2 * HEAD)  # the core's keys and values
             self.history = torch.cat((grid_keys(3, length, 128), values), -1).bfloat16()
             # Buffers that a CUDA graph reads: they keep their addresses.
             self.inputs = torch.zeros(tokens, heads + 3, HEAD, dtype=torch.bfloat16)
             self.slots = torch.zeros(tokens, dtype=torch.long)
+            self.core_slots = torch.zeros(tokens, dtype=torch.long)
             self.lengths = torch.zeros(2, 4, dtype=torch.int32)  # query starts, lengths
             key_bytes = sum(sdsa.INDEXER_FORMATS[sdsa_config.indexer_dtype][1:])
             k_cache = torch.zeros(pages, PAGE, key_bytes, dtype=torch.uint8)
@@ -163,12 +174,15 @@ class SdsaFixture:
     def write_cached_keys(self, cached: torch.Tensor) -> None:
         """Write the `cached` positions' keys with vLLM's own cache writers."""
         slots = self.slot[: len(cached)][cached]
+        core_slots = self.core_slot[: len(cached)][cached]
         index_key, kv = self.history[: len(cached)][cached].split((128, 2 * HEAD), -1)
         core, k_cache = self.layer.core, self.layer.indexer_cache.kv_cache
         writer_args = (core.kv_cache_dtype, core._k_scale, core._v_scale)
         cache_k, cache_v = self.kv_cache.transpose(1, 2).split(HEAD, -1)
         key, value = kv[:, None].split(HEAD, -1)
-        ops.reshape_and_cache_flash(key, value, cache_k, cache_v, slots, *writer_args)
+        ops.reshape_and_cache_flash(
+            key, value, cache_k, cache_v, core_slots, *writer_args
+        )
         keys, scales = prefill.indexer_pages(k_cache, self.sdsa.indexer_dtype)
         page, offset = slots // PAGE, slots % PAGE  # the page views are not flat
         if scales is None:  # BF16 keys, as they are
@@ -196,11 +210,12 @@ class SdsaFixture:
         if cached.any():
             self.write_cached_keys(cached)
         position = self.position.clamp(min=0)  # a padding row has none
-        slots = self.slots[: len(request)]
-        slots.copy_(
-            self.slot[self.request, position].masked_fill(self.position < 0, -1)
-        )
-        self.slot_mapping = dict.fromkeys(self.names, slots)
+        slots, core_slots = self.slots[: len(request)], self.core_slots[: len(request)]
+        padding = self.position < 0
+        slots.copy_(self.slot[self.request, position].masked_fill(padding, -1))
+        core_slot = self.core_slot[self.request, position]
+        core_slots.copy_(core_slot.masked_fill(padding, -1))
+        self.slot_mapping = dict(zip(self.names, (slots, core_slots)))
         self.lengths[0, : len(query_start)] = query_start
         self.lengths[1, : spec.batch_size] = seq_lens
         common = CommonAttentionMetadata(
@@ -216,8 +231,15 @@ class SdsaFixture:
             slot_mapping=slots,
         )
         self.metadata = {}  # a host sync here fails a test that forbids them
-        for name, builder in zip(self.names, self.builders):
-            self.metadata[name] = gsd.with_gpu_sync_check(builder.build)(0, common)
+        # Each cache's own table and slots: the indexer's, then the core's.
+        tables = (self.table, self.core_table)
+        for name, builder, table in zip(self.names, self.builders, tables):
+            own = replace(
+                common,
+                block_table_tensor=table[: spec.batch_size],
+                slot_mapping=self.slot_mapping[name],
+            )
+            self.metadata[name] = gsd.with_gpu_sync_check(builder.build)(0, own)
         rows, new_keys = len(request), self.history[self.request, position]
         self.inputs[:rows, 0, :128] = grid_keys(rows, 128)  # the indexer query
         self.inputs[:rows, 0, 128:] = new_keys[:, :128]
@@ -280,9 +302,11 @@ class SdsaFixture:
     def selected_positions(self, rows: int) -> torch.Tensor:
         """Each row's selected keys as positions in its request, -1 last. A
         decode row's are in topk_indices; a prefill row's are its group's union
-        of cache slots, filtered by its mask row (union core), or its own slots
-        (token and FA4 cores). The buffers are then poisoned."""
+        of core cache slots, filtered by its mask row (union core), or its own
+        slots (token and FA4 cores). The buffers are then poisoned."""
         layer, indexer = self.layer, self.metadata[self.names[0]]
+        # An NVFP4 core's unions hold key positions, not slots.
+        assert layer.core.kv_cache_dtype != "nvfp4"
         selected = torch.full((rows, self.sdsa.top_k), -1, device="cuda")
         decodes = indexer.num_decodes * indexer.decode_rows
         selected[:decodes] = layer.topk_indices[:decodes]
@@ -297,7 +321,8 @@ class SdsaFixture:
                 bits = layer.mask[query][:, columns // 32] >> columns % 32
                 chosen &= (bits & 1) > 0
             slots = plan.unions[batch].long().clamp(min=0)
-            positions = self.position_of_slot[slots].masked_fill(~chosen, 2**40)
+            # The unions are core cache slots.
+            positions = self.core_position_of_slot[slots].masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             selected[decodes + query] = positions.masked_fill(positions == 2**40, -1)
         for buffer in (layer.topk_indices, layer.valid_counts, layer.mask):

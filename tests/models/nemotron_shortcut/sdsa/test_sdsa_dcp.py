@@ -361,6 +361,8 @@ class DcpRankFixture(SdsaFixture):
         local = position // world
         slot = self.table[:, local // PAGE].long() * PAGE + local % PAGE
         self.slot = slot.masked_fill(~self.owned, -1)
+        core_slot = self.core_table[:, local // PAGE].long() * PAGE + local % PAGE
+        self.core_slot = core_slot.masked_fill(~self.owned, -1)
 
     def write_cached_keys(self, cached: torch.Tensor) -> None:
         super().write_cached_keys(cached & self.owned)
