@@ -2583,6 +2583,83 @@ def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("fp8", [False, True])
+def test_qsa_short_query_graph_ignores_stale_selection_tail(fp8: bool) -> None:
+    """Graph replay with a smaller live count skips stale physical rows."""
+    from vllm.triton_utils import triton
+
+    if fp8 and not current_platform.has_device_capability(89):
+        pytest.skip("Native FP8 pointers require sm_89 or newer")
+
+    torch.manual_seed(617)
+    q = torch.randn(3, 6, 256, device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn_like(q)
+    cache = torch.randn(2, 1600, 1, 512, device="cuda", dtype=torch.bfloat16)
+    if fp8:
+        q = q.to(torch.float8_e4m3fn)
+        cache = cache.to(torch.float8_e4m3fn)
+    keys, values = cache.split(256, dim=-1)
+    block_table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    requests = torch.zeros(3, device="cuda", dtype=torch.int32)
+    # Rows past the live count keep the entries of an earlier, longer selection.
+    physical_rows = torch.arange(65, device="cuda", dtype=torch.int32).repeat(3, 1)
+    counts = torch.full((3,), 65, device="cuda", dtype=torch.int32)
+    out = torch.empty(3, 6, 256, device="cuda", dtype=torch.bfloat16)
+    k_scale, v_scale = (0.5, 2.0) if fp8 else (1.0, 1.0)
+    warm_cache = cache.view(torch.uint8) if fp8 else cache
+    qsa_ops.warmup_qsa_sparse_paged_attention(
+        warm_cache.transpose(1, 2),
+        block_table,
+        num_query_heads=6,
+        block_topk=32,
+        compress_ratio=2,
+        physical_indices=True,
+    )
+
+    def invoke():
+        return qsa_ops.qsa_sparse_paged_attention(
+            q,
+            keys,
+            values,
+            physical_rows,
+            block_table,
+            requests,
+            use_prefill_config=False,
+            out=out,
+            k_scale=k_scale if fp8 else None,
+            v_scale=v_scale if fp8 else None,
+            output_gate=gate,
+            valid_counts=counts,
+        )
+
+    def fail_compile(**kwargs):
+        pytest.fail(f"QSA compiled after warmup: {kwargs.get('fn')}")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            invoke()
+        for count in (65, 17, 0, 65):
+            counts.fill_(count)
+            wanted_rows = physical_rows.clone()
+            wanted_rows[:, count:] = -1
+            expected = _qsa_sparse_paged_attention_reference(
+                q,
+                keys,
+                values,
+                wanted_rows,
+                block_table,
+                requests,
+                256**-0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            ) * torch.sigmoid(gate.float())
+            graph.replay()
+            torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("all_context_pages_resident", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     tmp_path, dist_init, workspace_init, all_context_pages_resident: bool
