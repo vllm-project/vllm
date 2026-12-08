@@ -3044,9 +3044,9 @@ tqdm==4.67.3 \
     #   -c requirements/test/cuda.txt
     #   huggingface-hub
     #   transformers
-transformers==5.26.0 \
-    --hash=sha256:0465a77e99685ac4770c6d5d1eb259556378f3a48ad9a59726e4dd148d65d666 \
-    --hash=sha256:2d004b7a9b721d2ce91cacdedc938215cdf5627a1cb4bf86a0e9c3d314a62dd1
+transformers==5.27.0 \
+    --hash=sha256:ce1887eb0c67d2d2a9fb7638c3f979a4b0619845ac9343a88a0c3bf7068d3b84 \
+    --hash=sha256:e01dad916e1ac27a24b7d2c3559baf41ed43bfa47541d414fb58fabbe14243dc
     # via
     #   -c requirements/common.txt
     #   -c requirements/test/cuda.txt
