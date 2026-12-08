@@ -2,19 +2,29 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import time
+from collections.abc import Sequence
 from contextlib import nullcontext
+from copy import deepcopy
+from types import SimpleNamespace
+from typing import TypedDict
 
 import numpy as np
 import pytest
+import torch
+from transformers.feature_extraction_utils import BatchFeature
 
 from vllm.config import ModelConfig, SchedulerConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.hasher import MultiModalHasher
+from vllm.multimodal.inputs import MultiModalFieldConfig, batched_tensors_equal
 from vllm.multimodal.parse import MultiModalDataParser
 from vllm.multimodal.processing.context import (
+    BaseProcessingInfo,
     InputProcessingContext,
-    overlay_modality_mm_kwargs,
+    _resolve_mm_processor_kwargs,
 )
 from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.multimodal.processing.processor import (
@@ -669,6 +679,30 @@ def test_apply_token_matches_with_placeholders(
             } == expected_placeholders
 
 
+def test_apply_token_matches_with_placeholders_out_of_order_items():
+    """Placeholders are indexed by item even if items appear out of order."""
+    mm_prompt_updates = {
+        "image": [
+            [PromptReplacement("image", [10], [-1]).resolve(0)],
+            [PromptReplacement("image", [20], [-2, -2]).resolve(1)],
+        ]
+    }
+
+    new_prompt, result, placeholders = _apply_token_matches_with_placeholders(
+        [1, 20, 2, 10, 3],
+        mm_prompt_updates,
+    )
+
+    assert new_prompt == [1, -2, -2, 2, -1, 3]
+    assert result == {"image": [0, 0]}
+    assert placeholders == {
+        "image": [
+            _placeholder("image", 0, 4, [-1]),
+            _placeholder("image", 1, 1, [-2, -2]),
+        ]
+    }
+
+
 @pytest.mark.parametrize(
     "repl_by_key",
     [
@@ -863,7 +897,7 @@ def test_limit_mm_per_prompt_apply(model_id, num_images, limit, is_valid):
     ],
 )
 def test_budget_caps_prevent_dummy_input_validation_failure(
-    model_id, user_limit, supported_limit
+    model_id, user_limit, supported_limit, monkeypatch
 ):
     limit_mm_per_prompt = {"image": user_limit}
 
@@ -873,7 +907,9 @@ def test_budget_caps_prevent_dummy_input_validation_failure(
     )
 
     processor = MULTIMODAL_REGISTRY.create_processor(model_config)
-    processor.info.get_supported_mm_limits = lambda: {"image": supported_limit}
+    monkeypatch.setattr(
+        processor.info, "get_supported_mm_limits", lambda: {"image": supported_limit}
+    )
 
     # This is what budget.py uses to derive mm_counts
     allowed = processor.info.allowed_mm_limits
@@ -931,7 +967,7 @@ def test_hf_processor_init_kwargs(
     )
 
     processor = ctx.get_hf_processor(
-        DummyProcessor,  # type: ignore[arg-type]
+        DummyProcessor,
         **inference_kwargs,
     )
     assert processor.a == expected_kwargs["a"]
@@ -962,7 +998,7 @@ def test_hf_processor_call_kwargs(
         tokenizer=None,
     )
 
-    processor = ctx.get_hf_processor(DummyProcessor)  # type: ignore[arg-type]
+    processor = ctx.get_hf_processor(DummyProcessor)
 
     result = ctx.call_hf_processor(processor, {}, inference_kwargs)
     assert result == expected_kwargs
@@ -1207,58 +1243,496 @@ def test_apply_prompt_updates_falls_back_with_index_targets():
     assert [p.tokens for p in placeholders["image"]] == [[200, 201], [9]]
 
 
-@pytest.mark.skip_global_cleanup
-def test_overlay_modality_mm_kwargs_scoped_video_does_not_leak_to_image():
-    """HF-style videos_kwargs must overlay only when modality is video."""
-    video_size = {"longest_edge": 469762048, "shortest_edge": 4096}
-    kwargs = {"videos_kwargs": {"size": video_size}}
-
-    assert overlay_modality_mm_kwargs(kwargs, None) == kwargs
-    assert "size" not in overlay_modality_mm_kwargs(kwargs, "image")
-    assert overlay_modality_mm_kwargs(kwargs, "video")["size"] == video_size
+class _TextProcessorKwargs(TypedDict, total=False):
+    padding: bool
 
 
-@pytest.mark.skip_global_cleanup
-def test_overlay_modality_mm_kwargs_flat_size_stays_shared():
-    """A flat size override keeps the current shared-namespace behavior."""
-    size = {"longest_edge": 469762048, "shortest_edge": 4096}
-    kwargs = {"size": size}
-
-    for modality in (None, "image", "video"):
-        assert overlay_modality_mm_kwargs(kwargs, modality)["size"] == size
+class _AudioProcessorKwargs(TypedDict, total=False):
+    sampling_rate: int
 
 
-@pytest.mark.skip_global_cleanup
-def test_overlay_modality_mm_kwargs_scoped_wins_over_flat_for_modality():
-    """A nested videos_kwargs size wins over a flat size for video reads."""
+class _ProcessorKwargs(TypedDict, total=False):
+    text_kwargs: _TextProcessorKwargs
+    audio_kwargs: _AudioProcessorKwargs
+
+
+class _ImageProcessorKwargs(TypedDict, total=False):
+    size: dict[str, int]
+    min_pixels: int
+
+
+class _VideoProcessorKwargs(TypedDict, total=False):
+    size: dict[str, int]
+    fps: float
+
+
+@pytest.mark.parametrize(
+    ("supported_mm_limits", "processor", "expected"),
+    [
+        (
+            {"image": None, "video": None},
+            SimpleNamespace(
+                valid_processor_kwargs=_ProcessorKwargs,
+                image_processor=SimpleNamespace(valid_kwargs=_ImageProcessorKwargs),
+                video_processor=SimpleNamespace(valid_kwargs=_VideoProcessorKwargs),
+            ),
+            {
+                "text_kwargs": {"padding"},
+                "images_kwargs": {"size", "min_pixels"},
+                "videos_kwargs": {"size", "fps"},
+            },
+        ),
+        (
+            {"image": None},
+            SimpleNamespace(
+                valid_processor_kwargs=_ProcessorKwargs,
+                image_processor=SimpleNamespace(valid_kwargs=_ImageProcessorKwargs),
+            ),
+            {
+                "text_kwargs": {"padding"},
+                "images_kwargs": {"size", "min_pixels"},
+            },
+        ),
+        (
+            {"audio": None},
+            SimpleNamespace(valid_processor_kwargs=_ProcessorKwargs),
+            {
+                "text_kwargs": {"padding"},
+                "audio_kwargs": {"sampling_rate"},
+            },
+        ),
+    ],
+)
+def test_get_supported_mm_processor_kwargs_uses_supported_modalities(
+    monkeypatch: pytest.MonkeyPatch,
+    supported_mm_limits: dict[str, int | None],
+    processor: SimpleNamespace,
+    expected: dict[str, set[str]],
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    info.__dict__["supported_mm_limits"] = supported_mm_limits
+    monkeypatch.setattr(info, "get_hf_processor", lambda **_: processor)
+
+    assert info.get_supported_mm_processor_kwargs() == expected
+
+
+def test_supported_mm_processor_kwargs_is_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    expected = {"images_kwargs": {"size"}}
+    calls = 0
+
+    def get_supported_mm_processor_kwargs() -> dict[str, set[str]]:
+        nonlocal calls
+        calls += 1
+        return expected
+
+    monkeypatch.setattr(
+        info,
+        "get_supported_mm_processor_kwargs",
+        get_supported_mm_processor_kwargs,
+    )
+
+    first = info.supported_mm_processor_kwargs
+    second = info.supported_mm_processor_kwargs
+
+    assert first is expected
+    assert second is first
+    assert calls == 1
+
+
+def test_video_frame_limits_read_the_hf_video_processor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    info.__dict__["supported_mm_limits"] = {"video": None}
+    monkeypatch.setattr(
+        info,
+        "get_hf_processor",
+        lambda **_: SimpleNamespace(
+            video_processor=SimpleNamespace(max_frames=384, min_frames=4)
+        ),
+    )
+
+    assert info.get_video_frame_limits() == {"max_frames": 384, "min_frames": 4}
+
+
+def test_video_frame_limits_skip_the_hf_processor_without_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    info.__dict__["supported_mm_limits"] = {"audio": None}
+    calls = 0
+
+    def get_hf_processor(**_):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace()
+
+    monkeypatch.setattr(info, "get_hf_processor", get_hf_processor)
+
+    assert info.get_video_frame_limits() == {}
+    assert calls == 0
+
+
+def test_resolve_mm_processor_kwargs_routes_supported_flat_kwargs():
     kwargs = {
-        "size": {"longest_edge": 1},
-        "videos_kwargs": {"size": {"longest_edge": 2}},
-        "images_kwargs": {"size": {"longest_edge": 3}},
+        "size": {"shortest_edge": 64},
+        "padding": True,
+        "sampling_rate": 16000,
+        "unknown": "keep",
+        "images_kwargs": {
+            "size": {"longest_edge": 1024},
+            "custom_image_kwarg": "keep",
+        },
+    }
+    kwargs_before = deepcopy(kwargs)
+
+    resolved = _resolve_mm_processor_kwargs(
+        kwargs,
+        supported_mm_processor_kwargs={
+            "text_kwargs": {"padding"},
+            "images_kwargs": {"size"},
+            "videos_kwargs": {"size"},
+            "audio_kwargs": {"sampling_rate"},
+        },
+    )
+
+    assert resolved == {
+        "unknown": "keep",
+        "text_kwargs": {"padding": True},
+        "images_kwargs": {
+            "size": {
+                "shortest_edge": 64,
+                "longest_edge": 1024,
+            },
+            "custom_image_kwarg": "keep",
+        },
+        "videos_kwargs": {
+            "size": {"shortest_edge": 64},
+        },
+        "audio_kwargs": {"sampling_rate": 16000},
+    }
+    assert kwargs == kwargs_before
+
+    video_kwargs = resolved["videos_kwargs"]
+    image_kwargs = resolved["images_kwargs"]
+    assert isinstance(video_kwargs, dict)
+    assert isinstance(image_kwargs, dict)
+    video_size = video_kwargs["size"]
+    image_size = image_kwargs["size"]
+    assert isinstance(video_size, dict)
+    assert isinstance(image_size, dict)
+    video_size["shortest_edge"] = 999
+
+    assert image_size["shortest_edge"] == 64
+    assert kwargs == kwargs_before
+
+
+def test_resolve_mm_processor_kwargs_rejects_non_mapping_destination_scope():
+    with pytest.raises(TypeError, match="images_kwargs"):
+        _resolve_mm_processor_kwargs(
+            {
+                "size": {"shortest_edge": 64},
+                "images_kwargs": 123,
+            },
+            supported_mm_processor_kwargs={
+                "images_kwargs": {"size"},
+            },
+        )
+
+
+def test_resolve_mm_processor_kwargs_without_schema_deduplicates_existing_scopes():
+    kwargs = {
+        "size": {"shortest_edge": 64},
+        "num_frames": 16,
+        "fps": 4,
+        "images_kwargs": {
+            "size": {"longest_edge": 1024},
+        },
+        "videos_kwargs": {
+            "num_frames": 8,
+        },
+        "audio_kwargs": 123,
+        "common_kwargs": {
+            "fps": 2,
+        },
+    }
+    kwargs_before = deepcopy(kwargs)
+
+    resolved = _resolve_mm_processor_kwargs(kwargs)
+
+    assert resolved == {
+        "fps": 4,
+        "images_kwargs": {
+            "size": {"longest_edge": 1024},
+        },
+        "videos_kwargs": {
+            "num_frames": 8,
+        },
+        "audio_kwargs": 123,
+        "common_kwargs": {
+            "fps": 2,
+        },
+    }
+    assert kwargs == kwargs_before
+    assert "text_kwargs" not in resolved
+
+
+@pytest.mark.parametrize(
+    "inference_kwargs",
+    [
+        {"size": {"shortest_edge": 128}},
+        {"size": {"shortest_edge": 128}, "images_kwargs": None},
+        {"size": {"shortest_edge": 128}, "images_kwargs": {}},
+    ],
+)
+def test_get_merged_mm_kwargs_treats_empty_scopes_as_absent_before_routing(
+    inference_kwargs: dict[str, object],
+):
+    mm_config = MultiModalConfig(
+        mm_processor_kwargs={
+            "size": {
+                "shortest_edge": 64,
+                "longest_edge": 512,
+            },
+            "images_kwargs": {
+                "size": {"longest_edge": 1024},
+            },
+        },
+        mm_device_do_normalize=False,
+    )
+    model_config = SimpleNamespace(get_multimodal_config=lambda: mm_config)
+    ctx = InputProcessingContext(model_config, tokenizer=None)
+
+    merged = ctx.get_merged_mm_kwargs(
+        inference_kwargs,
+        supported_mm_processor_kwargs={
+            "images_kwargs": {"size"},
+            "videos_kwargs": {"size"},
+        },
+    )
+
+    assert merged == {
+        "images_kwargs": {
+            "size": {
+                "shortest_edge": 128,
+                "longest_edge": 1024,
+            },
+        },
+        "videos_kwargs": {
+            "size": {
+                "shortest_edge": 128,
+                "longest_edge": 512,
+            },
+        },
     }
 
-    assert overlay_modality_mm_kwargs(kwargs, "video")["size"] == {"longest_edge": 2}
-    assert overlay_modality_mm_kwargs(kwargs, "image")["size"] == {"longest_edge": 3}
-    assert overlay_modality_mm_kwargs(kwargs, None)["size"] == {"longest_edge": 1}
+
+def test_get_merged_mm_kwargs_merges_before_routing():
+    mm_config = MultiModalConfig(
+        mm_processor_kwargs={
+            "size": {
+                "shortest_edge": 64,
+                "longest_edge": 512,
+            },
+            "images_kwargs": {
+                "size": {"longest_edge": 1024},
+            },
+        },
+        mm_device_do_normalize=False,
+    )
+    model_config = SimpleNamespace(get_multimodal_config=lambda: mm_config)
+    ctx = InputProcessingContext(model_config, tokenizer=None)
+
+    merged = ctx.get_merged_mm_kwargs(
+        {
+            "size": {
+                "shortest_edge": 128,
+                "longest_edge": 768,
+            },
+            "images_kwargs": {
+                "size": {"longest_edge": 2048},
+            },
+        },
+        supported_mm_processor_kwargs={
+            "images_kwargs": {"size"},
+            "videos_kwargs": {"size"},
+        },
+    )
+
+    assert merged == {
+        "images_kwargs": {
+            "size": {
+                "shortest_edge": 128,
+                "longest_edge": 2048,
+            },
+        },
+        "videos_kwargs": {
+            "size": {
+                "shortest_edge": 128,
+                "longest_edge": 768,
+            },
+        },
+    }
 
 
-@pytest.mark.skip_global_cleanup
-def test_overlay_modality_mm_kwargs_ignores_non_mapping_scoped_value():
-    kwargs = {"images_kwargs": "not-a-dict", "size": {"longest_edge": 1}}
-    assert overlay_modality_mm_kwargs(kwargs, "image")["size"] == {"longest_edge": 1}
+class _VisionChunkProcessor(BaseMultiModalProcessor):
+    """A processor whose media parser has already converted videos to chunks."""
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        return BatchFeature({"chunk_values": torch.tensor([hf_kwargs["chunk_sizes"]])})
+
+    modality = "vision_chunk"
+
+    def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
+        return {"chunk_values": MultiModalFieldConfig.batched(self.modality)}
+
+    def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
+        return [PromptReplacement(self.modality, [1], [1, 2])]
 
 
-@pytest.mark.skip_global_cleanup
-def test_mm_processor_kwargs_merge_then_overlay_preserves_scoping():
-    """Configured videos_kwargs overlay only for video reads after merge."""
-    from vllm.config.multimodal import MultiModalConfig
+def test_epd_partition_passthrough_preserves_vision_chunk_processing():
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+    )
+    qwen_processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _VisionChunkProcessor(qwen_processor.info, qwen_processor.dummy_inputs)
+    items = MultiModalDataParser().parse_mm_data({"vision_chunk": [{"video": "chunk"}]})
+    kwargs = {
+        "chunk_sizes": [3, 5],
+        "images_kwargs": {"num_frames": [8, 16]},
+        "audio_kwargs": {"fps": [2.0, 4.0]},
+    }
 
-    size = {"longest_edge": 469762048, "shortest_edge": 4096}
-    mm_config = MultiModalConfig(mm_processor_kwargs={"videos_kwargs": {"size": size}})
-    merged = mm_config.merge_mm_processor_kwargs({})
-    assert overlay_modality_mm_kwargs(merged, "video")["size"] == size
-    assert "size" not in overlay_modality_mm_kwargs(merged, "image")
-    assert "size" not in overlay_modality_mm_kwargs(merged, None)
+    def run(hf_kwargs):
+        return processor(
+            [1],
+            mm_items=items,
+            hf_processor_mm_kwargs=hf_kwargs,
+            cache=MultiModalProcessorOnlyCache(ctx.model_config),
+        )
+
+    direct = run(kwargs)
+    direct_kwargs = processor.received_kwargs
+    encoder = run({**kwargs, "_epd_video_partition": [1, 2]})
+    assert direct_kwargs == processor.received_kwargs == kwargs
+    for key in ("prompt_token_ids", "mm_hashes", "mm_placeholders"):
+        assert direct[key] == encoder[key]
+    assert batched_tensors_equal(
+        direct["mm_kwargs"].get_data(), encoder["mm_kwargs"].get_data()
+    )
+
+    with pytest.raises(VLLMValidationError, match="does not support.*fps"):
+        run({**kwargs, "fps": [2.0, 4.0], "_epd_video_partition": [1, 2]})
+    with pytest.raises(VLLMValidationError, match="Invalid EPD video position"):
+        run({**kwargs, "_epd_video_partition": [2, 2]})
+
+
+class _DeclaredVideoProcessor(_VisionChunkProcessor):
+    modality = "video"
+    per_video_kwargs = {"num_frames": "video_or_flat", "fps": "video_or_flat"}
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        return self.info.ctx.call_hf_processor(
+            self._sample, {"videos": mm_items.get("video", [])}, hf_kwargs
+        )
+
+    @staticmethod
+    def _sample(videos, **kwargs):
+        options = kwargs.get("videos_kwargs", kwargs)
+        frames = options["num_frames"]
+        fps = options.get("fps", [1] * len(frames))
+        values = [frames[i] * fps[i] for i in range(len(videos))]
+        return BatchFeature({"chunk_values": torch.tensor(values).reshape(-1, 1)})
+
+
+@pytest.mark.parametrize(
+    ("scoped", "configured_video_kwargs"),
+    [
+        (False, None),
+        (True, None),
+        (False, {"num_frames": [8, 16]}),
+        (False, {"num_frames": [8, 16], "fps": [1, 2]}),
+    ],
+)
+def test_epd_video_declaration_enables_partition_and_cache_keys(
+    scoped, configured_video_kwargs
+):
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+        limit_mm_per_prompt={"video": 2},
+        mm_processor_kwargs=(
+            {"videos_kwargs": configured_video_kwargs}
+            if configured_video_kwargs
+            else None
+        ),
+    )
+    qwen = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _DeclaredVideoProcessor(qwen.info, qwen.dummy_inputs)
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "video_backend": "opencv",
+        "do_sample_frames": False,
+    }
+    video = (frames, metadata)
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+
+    def options(values):
+        kwargs = {"num_frames": values}
+        return {"videos_kwargs": kwargs} if scoped else kwargs
+
+    def run(indices, values, *, position=None, cache=None):
+        kwargs = options(values)
+        if position is not None:
+            kwargs["_epd_video_partition"] = position
+        return processor(
+            [1] * len(indices),
+            processor.info.parse_mm_data({"video": [video] * len(indices)}),
+            mm_uuid_items={"video": [f"video-{i}" for i in indices]},
+            hf_processor_mm_kwargs=kwargs,
+            cache=cache,
+        )
+
+    # A request's flat num_frames wins over configured scoped num_frames.
+    values = [32, 64] if configured_video_kwargs else [8, 16]
+    inherited_fps = (configured_video_kwargs or {}).get("fps", [1, 1])
+    expected = [[value * fps] for value, fps in zip(values, inherited_fps, strict=True)]
+    direct = run([0, 1], values)
+    assert direct["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+
+    child = run([1], values, position=[1, 2], cache=cache)
+    assert child["mm_kwargs"].get_data()["chunk_values"].tolist() == expected[1:]
+    assert child["mm_hashes"]["video"] == direct["mm_hashes"]["video"][1:]
+    parent = run([0, 1], values, cache=cache)
+    assert parent["mm_hashes"] == direct["mm_hashes"]
+    assert parent["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+    applied = ctx.get_merged_mm_kwargs(processor.received_kwargs)
+    applied_video = applied.get("videos_kwargs", applied)
+    assert applied_video["num_frames"] == values[:1]
+    if "fps" in (configured_video_kwargs or {}):
+        assert applied_video["fps"] == inherited_fps[:1]
+        algorithm = ctx.get_mm_config().mm_hasher_algorithm
+        expected_child_key = MultiModalHasher.hash_kwargs(
+            algorithm,
+            mm_hash="uuid:video-1",
+            num_frames=values[1],
+            fps=inherited_fps[1],
+        )
+        assert child["mm_hashes"]["video"] == [expected_child_key]
+
+    changed = run([0, 1], [values[0] + 8, values[1]])
+    assert changed["mm_hashes"]["video"][0] != parent["mm_hashes"]["video"][0]
+    assert changed["mm_hashes"]["video"][1] == parent["mm_hashes"]["video"][1]
 
 
 def test_processor_inputs_hashes_partial_uuids():
@@ -1272,12 +1746,53 @@ def test_processor_inputs_hashes_partial_uuids():
 
     assert inputs.get_mm_hashes("test-model", "blake3") == {
         "image": [
-            "image-uuid",
-            MultiModalHasher.hash_kwargs(
+            "uuid:image-uuid",
+            "content:"
+            + MultiModalHasher.hash_kwargs(
                 "blake3", model_id="test-model", image=images[1]
             ),
         ]
     }
+
+
+def test_processor_inputs_hashes_separate_content_and_uuid_domains():
+    """A caller-chosen uuid must never alias a content-addressed digest.
+
+    Regression test for #66422: `get_mm_hashes()` used to emit content
+    digests and verbatim caller uuids into the same untagged string keyspace,
+    so a caller could poison the multimodal cache for later callers by
+    setting `uuid` to the content digest of a target media item.
+    """
+    image = random_image(np.random.RandomState(0), min_wh=8, max_wh=9)
+    mm_data_items = MultiModalDataParser().parse_mm_data({"image": [image]})
+
+    content_key = ProcessorInputs(
+        prompt=[],
+        mm_data_items=mm_data_items,
+    ).get_mm_hashes("test-model", "blake3")["image"][0]
+    assert content_key.startswith("content:")
+
+    raw_digest = MultiModalHasher.hash_kwargs(
+        "blake3", model_id="test-model", image=image
+    )
+    assert content_key == f"content:{raw_digest}"
+
+    # A caller sets `uuid` to the predictable content digest of the target.
+    uuid_key = ProcessorInputs(
+        prompt=[],
+        mm_data_items=mm_data_items,
+        mm_uuid_items={"image": [raw_digest]},
+    ).get_mm_hashes("test-model", "blake3")["image"][0]
+    assert uuid_key == f"uuid:{raw_digest}"
+    assert uuid_key != content_key
+
+    # A caller sets `uuid` to the full content-addressed key.
+    aliased_key = ProcessorInputs(
+        prompt=[],
+        mm_data_items=mm_data_items,
+        mm_uuid_items={"image": [content_key]},
+    ).get_mm_hashes("test-model", "blake3")["image"][0]
+    assert aliased_key != content_key
 
 
 def test_processor_inputs_hashes_scope_kwargs_by_modality():
@@ -1289,7 +1804,10 @@ def test_processor_inputs_hashes_scope_kwargs_by_modality():
             "video": [np.zeros((2, 8, 8, 3), dtype=np.uint8)],
         }
     )
-    mm_uuid_items = {"image": ["image-uuid"], "video": ["video-uuid"]}
+    mm_uuid_items: dict[str, Sequence[str | None]] = {
+        "image": ["image-uuid"],
+        "video": ["video-uuid"],
+    }
 
     def get_hashes(video_frames: int, image_size: int, video_size: int):
         return ProcessorInputs(
@@ -1324,7 +1842,9 @@ def test_processor_inputs_hashes_ignore_unrelated_kwargs():
         hf_processor_mm_kwargs={"videos_kwargs": {"size": {"longest_edge": 448}}},
     )
 
-    assert inputs.get_mm_hashes("test-model", "blake3") == {"image": ["image-uuid"]}
+    assert inputs.get_mm_hashes("test-model", "blake3") == {
+        "image": ["uuid:image-uuid"]
+    }
 
 
 @pytest.mark.parametrize(
@@ -1346,7 +1866,7 @@ def test_processor_inputs_hashes_ignore_unrelated_kwargs():
 def test_processor_inputs_hashes_distinguish_kwargs_shapes(left, right):
     """Distinct processor kwargs must not share a multi-modal hash.
 
-    ``hf_processor_mm_kwargs`` is per-request input, so both the keys and the
+    `hf_processor_mm_kwargs` is per-request input, so both the keys and the
     values here are caller-controlled. The hash is the identity of the
     processor cache entry and is mixed into the prefix-cache block key, so two
     requests sharing one is a cross-request cache hit.
@@ -1369,7 +1889,7 @@ def test_processor_inputs_hashes_distinguish_kwargs_shapes(left, right):
     [(None, 491520, 491520), (True, 491520, 8192), (True, 128, 128), (False, 128, 128)],
 )
 def test_dummy_inputs_scheduler_budget(
-    chunked_prefill, max_model_len, expected_seq_len
+    chunked_prefill, max_model_len, expected_seq_len, monkeypatch
 ):
     ctx = build_model_context(
         "llava-hf/llava-v1.6-mistral-7b-hf",
@@ -1382,11 +1902,9 @@ def test_dummy_inputs_scheduler_budget(
         ctx.model_config,
         tokenizer=ctx.tokenizer,
     )
-    processor.apply = lambda *args, **kwargs: {"prompt_token_ids": [7]}
-
-    kwargs = {}
+    scheduler_config = None
     if chunked_prefill is not None:
-        kwargs["scheduler_config"] = SchedulerConfig(
+        scheduler_config = SchedulerConfig(
             max_model_len=max_model_len,
             is_encoder_decoder=False,
             max_num_batched_tokens=8192,
@@ -1394,5 +1912,10 @@ def test_dummy_inputs_scheduler_budget(
             enable_chunked_prefill=chunked_prefill,
         )
 
-    result = processor.get_dummy_mm_inputs({"image": 1}, **kwargs)
+    monkeypatch.setattr(
+        processor, "apply", lambda *args, **kwargs: {"prompt_token_ids": [7]}
+    )
+    result = processor.get_dummy_mm_inputs(
+        {"image": 1}, scheduler_config=scheduler_config
+    )
     assert len(result["prompt_token_ids"]) == expected_seq_len

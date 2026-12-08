@@ -3,24 +3,38 @@
 
 //! Unified parser interface for reasoning and tool-call deltas.
 
+mod beam;
 mod combined;
+mod ergo;
 mod gemma4;
+mod harmony;
+mod hf;
 mod hy;
 mod inkling;
 mod kimi_k3;
+mod muse;
 
+use std::sync::Arc;
+
+use auto_impl::auto_impl;
+pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
+pub use ergo::ErgoUnifiedParser;
 pub use gemma4::Gemma4UnifiedParser;
+pub use harmony::HarmonyUnifiedParser;
+pub use hf::{HfPosition, HfTemplateError, HfUnifiedParser, ResponseTemplate};
 pub use hy::{HyV3UnifiedParser, HyV4UnifiedParser};
 pub use inkling::InklingUnifiedParser;
-pub use kimi_k3::{KimiK3StructuralTagBuilder, KimiK3UnifiedParser};
+pub use kimi_k3::KimiK3UnifiedParser;
+pub use muse::MuseUnifiedParser;
 use thiserror::Error;
 use thiserror_ext::Macro;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 
-use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
+use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::reasoning::ReasoningError;
 use crate::tool::{Tool, ToolCallDelta, ToolParserError, ToolParserEvent, ToolParserOutput};
+use crate::utils::MarkerToken;
 
 /// Result alias for unified parser operations.
 pub type Result<T> = std::result::Result<T, UnifiedParserError>;
@@ -222,13 +236,27 @@ mod tests {
     }
 }
 
-/// Incremental parser that extracts reasoning and tool-call events from assistant output.
-pub trait UnifiedParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static;
+/// Inputs for building one request's unified parser. Built per request:
+/// tools and the response template are borrowed, the tokenizer is an `Arc`.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn UnifiedParser>>`.
+/// [`UnifiedParser`] has only the per-stream methods, so parsers assembled
+/// from other parts need not be constructible from a context.
+pub struct UnifiedParserContext<'a> {
+    /// The request's tools.
+    pub tools: &'a [Tool],
+    /// The model's tokenizer.
+    pub tokenizer: DynTokenizer,
+    /// The checkpoint's `response_template`, or why it is unavailable.
+    pub response_template: &'a std::result::Result<Arc<ResponseTemplate>, HfTemplateError>,
+}
 
+/// Incremental parser that extracts reasoning and tool-call events from assistant output.
+#[auto_impl(Box)]
+pub trait UnifiedParser: Send {
     /// Initialize parser state from prompt token IDs before output deltas arrive.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
         Ok(())
@@ -237,6 +265,12 @@ pub trait UnifiedParser: Send {
     /// Return whether decoded output must preserve tokenizer special tokens.
     fn preserve_special_tokens(&self) -> bool {
         false
+    }
+
+    /// Return the tool strict level applied when the operator leaves
+    /// `--tool-strict-level` unset.
+    fn default_tool_strict_level(&self) -> ToolStrictLevel {
+        ToolStrictLevel::Auto
     }
 
     /// Build the request output grammar after prompt-based initialization.
@@ -270,21 +304,46 @@ pub trait UnifiedParser: Send {
 #[derive(Debug, Error, Macro)]
 #[thiserror_ext(macro(path = "crate::unified", mangle))]
 pub enum UnifiedParserError {
-    #[error("combined parser is constructed from split parser instances")]
-    CombinedParserConstructor,
+    /// The checkpoint's `response_template` cannot drive the parser.
+    #[error(transparent)]
+    ResponseTemplate(#[from] HfTemplateError),
     #[error("tokenizer is missing unified parser token `{token}`")]
     MissingToken { token: String },
     #[error("unified parser parsing failed: {message}")]
     ParsingFailed { message: String },
+    /// The output ended inside a tool call, e.g. at `max_tokens` or a stop
+    /// string: the call's markup is truncated rather than malformed.
+    #[error("incomplete {parser} tool call")]
+    IncompleteToolCall { parser: &'static str },
     #[error(transparent)]
     Reasoning(#[from] ReasoningError),
     #[error(transparent)]
     Tool(#[from] ToolParserError),
 }
 
+impl UnifiedParserError {
+    /// Whether the output ended inside a tool call, from this parser or the
+    /// tool parser it drives.
+    pub fn is_incomplete_tool_call(&self) -> bool {
+        matches!(
+            self,
+            Self::IncompleteToolCall { .. }
+                | Self::Tool(ToolParserError::IncompleteToolCall { .. })
+        )
+    }
+}
+
 /// Returns the ID for the given token, or an error if it's not found.
 fn token_id(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<u32> {
     tokenizer.token_to_id(token).ok_or_else(|| UnifiedParserError::MissingToken {
         token: token.to_string(),
+    })
+}
+
+/// Resolves `token` to a [`MarkerToken`], or an error if it's not found.
+fn marker_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<MarkerToken> {
+    Ok(MarkerToken {
+        id: token_id(tokenizer, token)?,
+        text: token.to_string(),
     })
 }

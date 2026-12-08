@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+import vllm.utils.humming as _hm
 from vllm import envs
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -21,6 +22,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.fused_globalize_align_block_size import (
+    fused_globalize_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
@@ -63,11 +67,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
+from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 from vllm.utils.platform_utils import num_compute_units
-from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.quantization.utils.humming import (
         HummingMoEQuantConfig,
     )
@@ -80,6 +85,17 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def _is_humming_quant_method() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    return (
+        vllm_config is not None
+        and vllm_config.model_config is not None
+        and vllm_config.model_config.quantization == "humming"
+    )
 
 
 def _is_supported_wna16_weight_key(weight_key: QuantKey | None) -> bool:
@@ -122,8 +138,80 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
     return gemm_type
 
 
+def _humming_fp8_weight_schema(
+    layer: "RoutedExperts", weight: torch.Tensor, weight_scale: torch.Tensor
+) -> dict[str, Any]:
+    """Build the humming weight schema from the canonical on-device fp8/mxfp8
+    tensors (scale dtype/shape, block size), not the producing quant method."""
+    # mxfp8: e8m0 group-32 scales (stored as uint8 bytes or e8m0). humming has
+    # no compressed-tensors mxfp8 loader; its modelopt schema fits both sources.
+    if weight_scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
+        return {"quant_method": "modelopt", "quant_algo": "mxfp8"}
+
+    if hasattr(layer, "w13_weight_scale_inv"):
+        assert hasattr(layer, "weight_block_size")
+        return {"quant_method": "fp8", "weight_block_size": layer.weight_block_size}
+
+    # fp8 (e4m3): recover the strategy from the scale layout (block from
+    # weight_block_size, else channel vs tensor by per-expert scale count).
+    config: dict[str, Any] = {
+        "quant_method": "compressed-tensors",
+        "format": "float-quantized",
+        "type": "float",
+        "num_bits": 8,
+        "symmetric": True,
+    }
+    weight_block_size = getattr(layer, "weight_block_size", None)
+    num_experts, num_output = weight.shape[0], weight.shape[-2]
+    if weight_block_size is not None:
+        config["strategy"] = "block"
+        config["block_structure"] = list(weight_block_size)
+    elif weight_scale.numel() >= num_experts * num_output:
+        config["strategy"] = "channel"
+    else:
+        config["strategy"] = "tensor"
+    return config
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     quant_config: "HummingMoEQuantConfig"
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            convert_to_humming_moe_kernel_format,
+            stage_moe_weights_for_humming,
+        )
+        from vllm.model_executor.utils import move_parameter, set_kernel_parameter
+
+        scale_name = stage_moe_weights_for_humming(
+            layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
+        )
+        convert_to_humming_moe_kernel_format(
+            layer, quant_config=_humming_fp8_weight_schema(layer, w13, w13_scale)
+        )
+        if scale_name == "weight_scale_inv":
+            # One param under both names: the loaded `_inv` holds the runtime scale.
+            for prefix in ("w13", "w2"):
+                scale = layer._parameters.pop(f"{prefix}_weight_scale").data
+                move_parameter(
+                    layer, f"{prefix}_{scale_name}", f"{prefix}_weight_scale"
+                )
+                set_kernel_parameter(layer, f"{prefix}_weight_scale", scale)
+        return (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+        )
 
     def __init__(
         self,
@@ -137,7 +225,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             "w13": humming_quant_config.w1_humming_config,
             "w2": humming_quant_config.w2_humming_config,
         }
-        self.locks = torch.zeros(1024, dtype=torch.int32, device=moe_config.device)
+        self.locks = create_humming_locks(moe_config.device)
         self.num_experts = moe_config.num_local_experts
         self.global_num_experts = moe_config.num_experts
         self.quant_config = humming_quant_config
@@ -155,6 +243,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
     def init_humming_moe(self):
         from vllm.utils.humming import get_heuristics_config
+
+        self._init_buffer_layout()
 
         self.compute_config = {
             "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
@@ -177,6 +267,56 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
 
+    def _init_buffer_layout(self) -> None:
+        """Precompute the M-independent part of `get_buffer_metas`."""
+        dtypes = _hm.dtypes
+        w13_config = self.humming_configs["w13"]
+        w2_config = self.humming_configs["w2"]
+        gate_up_dim = w13_config.shape_n - w13_config.pad_shape_n
+        intermediate_dim = w2_config.shape_k - w2_config.pad_shape_k
+        hidden_dim = w13_config.shape_k - w13_config.pad_shape_k
+        assert isinstance(self.num_experts, int)
+        assert isinstance(gate_up_dim, int)
+        assert isinstance(intermediate_dim, int)
+        assert isinstance(hidden_dim, int)
+
+        torch_dtype_map = {
+            dtypes.float16: torch.float16,
+            dtypes.bfloat16: torch.bfloat16,
+            dtypes.float32: torch.float32,
+            dtypes.float8e3m4: torch.uint8,
+            dtypes.float8e4m3: torch.float8_e4m3fn,
+            dtypes.float8e5m2: torch.float8_e5m2,
+            dtypes.int8: torch.int8,
+            dtypes.int4: torch.uint8,
+            dtypes.float4e0m3: torch.uint8,
+            dtypes.float4e2m1: torch.uint8,
+        }
+
+        def packed_width(key: str, width: int, num_bits: int) -> int:
+            if num_bits != 4:
+                return width
+            if width % 2 != 0:
+                raise ValueError(
+                    f"Int4 packing requires last dimension to be even, "
+                    f"got {width} for buffer '{key}'"
+                )
+            return width // 2
+
+        self._gate_up_dim = gate_up_dim
+        self._intermediate_dim = intermediate_dim
+        self._hidden_dim = hidden_dim
+        self._indexed_input = self.humming_gemm_type() == _hm.GemmType.INDEXED
+        self._gate_up_input_width = packed_width(
+            "quanted_gate_up_input", hidden_dim, w13_config.a_dtype.num_bits
+        )
+        self._down_input_width = packed_width(
+            "quanted_down_input", intermediate_dim, w2_config.a_dtype.num_bits
+        )
+        self._a_torch_dtype = torch_dtype_map[w13_config.a_dtype]
+        self._c_torch_dtype = torch_dtype_map[w13_config.c_dtype]
+        self._down_a_torch_dtype = torch_dtype_map[w2_config.a_dtype]
+
     def process_input(
         self,
         sublayer_name: str,
@@ -191,35 +331,49 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         from vllm.model_executor.layers.quantization.utils.humming.activation import (
             get_humming_activation,
         )
-        from vllm.utils.humming import may_process_input
 
-        quant_config = self.quant_config
-        config = self.humming_configs[sublayer_name]
         if input_scale is not None:
             assert scatter_idx is None
             if activation is not None:
                 raise ValueError("Cannot apply activation to prequantized input")
             return inputs, input_scale, None
 
+        quant_config = self.quant_config
+        config = self.humming_configs[sublayer_name]
+        prefix = "w1" if sublayer_name == "w13" else "w2"
+        mode = config.input_quant_mode
+        hadamard_block_size = getattr(quant_config, f"{prefix}_hadamard_block_size")
+        has_input_processing = (
+            mode.should_quantize
+            or (hadamard_block_size is not None and hadamard_block_size > 1)
+            or activation is not None
+            or scatter_idx is not None
+            or num_valid_tokens is not None
+        )
+        if not has_input_processing:
+            # may_process_input would return the inputs unchanged, without scales.
+            return inputs, None, None
+
         activation_kwargs = {}
         if activation is not None:
-            activation_config = self.activation_config
-            activation_kwargs = get_humming_activation(activation, activation_config)
+            activation_kwargs = get_humming_activation(
+                activation, self.activation_config
+            )
 
-        prefix = "w1" if sublayer_name == "w13" else "w2"
         scale = getattr(quant_config, f"{prefix}_input_scale")
         scale2 = getattr(quant_config, f"{prefix}_input_scale_2")
-        mode = config.input_quant_mode
         layout = "grouped_mask" if self.is_batched() else "normal"
         if scatter_idx is not None:
             layout = "scatter"
 
-        inputs, group_scales, token_scales = may_process_input(
+        # Module attribute, not a function-level import: importing from the lazy
+        # facade inside a hot function costs a failed `__path__` lookup per call.
+        inputs, group_scales, token_scales = _hm.may_process_input(
             config,
             inputs=inputs,
             outputs=quanted_input,
             token_scales=scale2 if mode.has_secondary_scale else scale,
-            hadamard_block_size=getattr(quant_config, f"{prefix}_hadamard_block_size"),
+            hadamard_block_size=hadamard_block_size,
             layout=layout,
             expert_tokens=expert_tokens if layout == "grouped_mask" else None,
             scatter_idx=scatter_idx,
@@ -240,10 +394,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         input_scale_2: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        from vllm.utils.humming import humming_forward
-
         index = 1 if sublayer_name == "w13" else 2
-        return humming_forward(
+        return _hm.humming_forward(
             self.humming_configs[sublayer_name],
             inputs=inputs,
             weight=weight,
@@ -258,25 +410,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             **kwargs,
         )
 
-    def _get_permute_scratch(
-        self, topk: int, indices_only: bool = False
-    ) -> MoEPermuteScratch | None:
+    def _get_permute_scratch(self) -> MoEPermuteScratch | None:
         if not moe_permute_unpermute_supported():
             return None
 
-        max_expanded_rows = (
-            self.moe_config.max_num_tokens
-            * self.moe_config.dp_size
-            * self.moe_config.experts_per_token
-        )
         return get_moe_permute_scratch(
-            max_num_tokens=math.ceil(max_expanded_rows / topk),
-            topk=topk,
             num_experts=self.moe_config.num_experts,
             num_local_experts=self.moe_config.num_local_experts,
             device=torch.device(self.moe_config.device),
-            hidden_size=None if indices_only else self.moe_config.hidden_dim,
-            hidden_dtype=None if indices_only else self.moe_config.in_dtype,
         )
 
     def get_global_valid_shape_m(self, topk_ids: torch.Tensor):
@@ -300,7 +441,25 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
     @classmethod
     def is_batched(cls) -> bool:
-        return cls.activation_format() == mk.FusedMoEActivationFormat.BatchedExperts
+        return cls.activation_format().is_batched
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        # Humming runs the input schema its weights are converted with. The
+        # Humming quant method, VLLM_HUMMING_INPUT_QUANT_CONFIG and the W4A8
+        # (INT4) and MXFP4 oracles supply one; the FP8/NVFP4/MXFP8/INT8 oracles
+        # convert checkpoint weights for unquantized activations.
+        if (
+            envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
+            or weight_key in (kInt4Static, kMxfp4Static)
+            or _is_supported_wna16_weight_key(weight_key)
+            or _is_humming_quant_method()
+        ):
+            return activation_key
+        return None
 
     @staticmethod
     def _supports_quant_scheme(
@@ -453,19 +612,10 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         return meta1.num_experts, num_tokens, intermediate_dim, hidden_dim, top_k
 
     def get_buffer_metas(self, M: int, topk: int, activation: MoEActivation):
-        from vllm.utils.humming import GemmType as HummingGemmType
-        from vllm.utils.humming import dtypes
-
         num_experts = self.num_experts
-        w13_config = self.humming_configs["w13"]
-        w2_config = self.humming_configs["w2"]
-        gate_up_dim = w13_config.shape_n - w13_config.pad_shape_n
-        intermediate_dim = w2_config.shape_k - w2_config.pad_shape_k
-        K = w13_config.shape_k - w13_config.pad_shape_k
-        assert isinstance(num_experts, int)
-        assert isinstance(gate_up_dim, int)
-        assert isinstance(intermediate_dim, int)
-        assert isinstance(K, int)
+        gate_up_dim = self._gate_up_dim
+        intermediate_dim = self._intermediate_dim
+        K = self._hidden_dim
         assert intermediate_dim == self.adjust_N_for_activation(gate_up_dim, activation)
 
         # hidden_states
@@ -479,70 +629,39 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         # alias workspace1.
 
         output_shape: tuple[int, ...]
-        if self.is_batched():
+        down_output_shape: tuple[int, ...]
+        is_batched = self.is_batched()
+        if is_batched:
             max_num_tokens = self.max_num_tokens
             num_dispatchers = self.num_dispatchers
             assert max_num_tokens is not None and num_dispatchers is not None
             real_shape_m = num_experts * max_num_tokens * num_dispatchers
             input_shape_m = real_shape_m
             output_shape = (num_experts, max_num_tokens * num_dispatchers, K)
+            down_output_shape = output_shape
         else:
-            input_shape_m = M
-            if self.humming_gemm_type() != HummingGemmType.INDEXED:
-                input_shape_m = M * topk
             real_shape_m = M * topk
+            input_shape_m = M if self._indexed_input else real_shape_m
             output_shape = (M, K)
+            down_output_shape = (real_shape_m, K)
 
-        a_dtype = self.humming_configs["w13"].a_dtype
-        c_dtype = self.humming_configs["w13"].c_dtype
-        down_a_dtype = w2_config.a_dtype
-        torch_dtype_map = {
-            dtypes.float16: torch.float16,
-            dtypes.bfloat16: torch.bfloat16,
-            dtypes.float32: torch.float32,
-            dtypes.float8e3m4: torch.uint8,
-            dtypes.float8e4m3: torch.float8_e4m3fn,
-            dtypes.float8e5m2: torch.float8_e5m2,
-            dtypes.int8: torch.int8,
-            dtypes.int4: torch.uint8,
-            dtypes.float4e0m3: torch.uint8,
-            dtypes.float4e2m1: torch.uint8,
-        }
-
+        c_dtype = self._c_torch_dtype
         buffer_metas = {
             "quanted_gate_up_input": {
-                "shape": (input_shape_m, K),
-                "dtype": torch_dtype_map[a_dtype],
+                "shape": (input_shape_m, self._gate_up_input_width),
+                "dtype": self._a_torch_dtype,
             },
             "gate_up_output": {
                 "shape": (real_shape_m, gate_up_dim),
-                "dtype": torch_dtype_map[c_dtype],
+                "dtype": c_dtype,
             },
             "quanted_down_input": {
-                "shape": (real_shape_m, intermediate_dim),
-                "dtype": torch_dtype_map[down_a_dtype],
+                "shape": (real_shape_m, self._down_input_width),
+                "dtype": self._down_a_torch_dtype,
             },
-            "down_output": {
-                "shape": output_shape if self.is_batched() else (real_shape_m, K),
-                "dtype": torch_dtype_map[c_dtype],
-            },
-            "output": {
-                "shape": output_shape,
-                "dtype": torch_dtype_map[c_dtype],
-            },
+            "down_output": {"shape": down_output_shape, "dtype": c_dtype},
+            "output": {"shape": output_shape, "dtype": c_dtype},
         }
-
-        for key in buffer_metas:
-            meta = buffer_metas[key]
-            input_dtype = down_a_dtype if key == "quanted_down_input" else a_dtype
-            if "quanted" in key and input_dtype.num_bits == 4:
-                last_dim = meta["shape"][-1]
-                if last_dim % 2 != 0:
-                    raise ValueError(
-                        f"Int4 packing requires last dimension to be even, "
-                        f"got {last_dim} for buffer '{key}'"
-                    )
-                meta["shape"] = meta["shape"][:-1] + (last_dim // 2,)
 
         required_buffers = [
             "quanted_gate_up_input",
@@ -552,7 +671,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         ]
 
         # batched moe use down_output as output
-        if not self.is_batched():
+        if not is_batched:
             required_buffers.append("output")
 
         return buffer_metas, required_buffers
@@ -595,17 +714,6 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         return self._workspace_shapes(M, topk, activation)
 
-    def make_workspaces(self, M: int, topk: int, activation: MoEActivation):
-        shapes = self._workspace_shapes(M, topk, activation)
-        workspace1_shape, workspace2_shape, output_shape = shapes
-        torch_dtype = self.moe_config.in_dtype
-        workspace1, workspace2 = current_workspace_manager().get_simultaneous(
-            (workspace1_shape, torch_dtype),
-            (workspace2_shape, torch_dtype),
-        )
-        output = _resize_cache(workspace1, output_shape)
-        return workspace1, workspace2, output
-
     def prepare_buffers(
         self,
         workspace1: torch.Tensor,
@@ -614,9 +722,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         topk: int,
         activation: MoEActivation,
     ) -> dict[str, torch.Tensor]:
+        """Views of the intermediate buffers in the workspaces. The final
+        output (`output`, or `down_output` when batched) is supplied by the
+        modular kernel, so no view is made for it."""
         buffer_metas, required_buffers = self.get_buffer_metas(M, topk, activation)
         buffers = {}
         for index, name in enumerate(required_buffers[::-1]):
+            if index == 0:
+                continue
             buffer_meta = buffer_metas[name]
             workspace = workspace1 if index % 2 == 0 else workspace2
             workspace = workspace.view(buffer_meta["dtype"])
@@ -635,26 +748,24 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        supported, reason = mk.FusedMoEExpertsModular.is_supported_config(
+        # Check the gemm type first: the base check warns about activation
+        # quantization fallbacks of kernels it accepts.
+        if cls._supports_current_device():
+            assert hasattr(cls, "humming_gemm_type")
+            gemm_type = cls.humming_gemm_type().value.lower()
+            preferred_gemm_type = get_humming_moe_gemm_type(moe_config)
+            if preferred_gemm_type.lower() != gemm_type:
+                return False, (
+                    f"preferred gemm type {preferred_gemm_type} != "
+                    f"supported gemm type {gemm_type}"
+                )
+        return mk.FusedMoEExpertsModular.is_supported_config(
             cls,
             moe_config,
             weight_key,
             activation_key,
             activation_format,
         )
-
-        if supported:
-            assert hasattr(cls, "humming_gemm_type")
-            gemm_type = cls.humming_gemm_type().value.lower()
-            preferred_gemm_type = get_humming_moe_gemm_type(moe_config)
-            supported = preferred_gemm_type.lower() == gemm_type
-            if not supported:
-                reason = (
-                    f"preferred gemm type {preferred_gemm_type} != "
-                    f"supported gemm type {gemm_type}"
-                )
-
-        return supported, reason
 
     def apply_activation(
         self,
@@ -679,7 +790,7 @@ class HummingIndexedExperts(HummingExpertsBase):
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
-        return mk.FusedMoEActivationFormat.Standard
+        return mk.FusedMoEActivationFormat.PaddedStandard
 
     @staticmethod
     def humming_gemm_type() -> "HummingGemmType":
@@ -713,16 +824,45 @@ class HummingIndexedExperts(HummingExpertsBase):
             num_sms = num_compute_units(topk_ids.get_device())
             use_scatter = topk_ids.numel() > 2 * num_sms
 
-        alignment = moe_align_block_size(
-            topk_ids=topk_ids,
-            block_size=moe_block_size,
-            num_experts=self.global_num_experts,
-            expert_map=expert_map,
-            ignore_invalid_experts=True,
-            return_scatter_idx=use_scatter,
+        # When DeepEP-v2 deferred globalization, fuse globalize + align + sort
+        # into one launch (topk_ids globalized in place); else align only.
+        rank_expert_offset = (
+            expert_tokens_meta.rank_expert_offset
+            if expert_tokens_meta is not None
+            else None
         )
-        sorted_ids, expert_ids, num_tokens_padded = alignment[:3]
-        scatter_idx = alignment[3] if len(alignment) == 4 else None
+        psum = (
+            expert_tokens_meta.psum_recv_per_rank
+            if expert_tokens_meta is not None
+            else None
+        )
+        if (
+            current_platform.is_cuda()
+            and rank_expert_offset is not None
+            and psum is not None
+        ):
+            alignment = fused_globalize_align_block_size(
+                recv_topk_idx=topk_ids,
+                psum_recv_per_rank=psum,
+                rank_expert_offset=rank_expert_offset,
+                global_num_experts=self.global_num_experts,
+                local_num_experts=self.num_experts,
+                block_size=moe_block_size,
+                return_scatter_idx=use_scatter,
+            )
+            _, sorted_ids, expert_ids, num_tokens_padded = alignment[:4]
+            scatter_idx = alignment[4] if use_scatter else None
+        else:
+            alignment = moe_align_block_size(
+                topk_ids=topk_ids,
+                block_size=moe_block_size,
+                num_experts=self.global_num_experts,
+                expert_map=expert_map,
+                ignore_invalid_experts=True,
+                return_scatter_idx=use_scatter,
+            )
+            sorted_ids, expert_ids, num_tokens_padded = alignment[:3]
+            scatter_idx = alignment[3] if len(alignment) == 4 else None
 
         moe_common_kwargs = {
             "sorted_ids": sorted_ids,
@@ -784,7 +924,7 @@ class HummingIndexedExperts(HummingExpertsBase):
         path (Humming quantizes the w13 input itself); for block-FP8 activations
         it carries the scale computed before dispatch, which is forwarded to
         process_input so Humming skips the redundant w13 quantization. The
-        output is written into workspace13 via the buffer management.
+        output is written into the `output` tensor the modular kernel supplies.
         """
         assert not apply_router_weight_on_input
 
@@ -796,7 +936,6 @@ class HummingIndexedExperts(HummingExpertsBase):
             topk_ids.size(1),
             activation,
         )
-        buffers["output"] = output
 
         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(
             topk_ids=topk_ids,
@@ -862,7 +1001,7 @@ class HummingGroupedExperts(HummingExpertsBase):
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
-        return mk.FusedMoEActivationFormat.Standard
+        return mk.FusedMoEActivationFormat.PaddedStandard
 
     @staticmethod
     def humming_gemm_type() -> "HummingGemmType":
@@ -895,8 +1034,8 @@ class HummingGroupedExperts(HummingExpertsBase):
         path (Humming quantizes the w13 input itself); for block-FP8 activations
         it carries the scale computed before dispatch. It is permuted alongside
         the tokens by moe_permute and forwarded to may_quant_input so Humming
-        skips the redundant w13 quantization. The output is written into
-        workspace13 via the buffer management.
+        skips the redundant w13 quantization. The output is written into the
+        `output` tensor the modular kernel supplies.
         """
         assert not apply_router_weight_on_input
 
@@ -909,16 +1048,22 @@ class HummingGroupedExperts(HummingExpertsBase):
             topk_ids.size(1),
             activation,
         )
-        buffers["output"] = output
 
+        scratch = self._get_permute_scratch()
         if a1q_scale is None:
-            scratch = self._get_permute_scratch(topk_ids.size(1), indices_only=True)
             assert scratch is not None
             scatter_metadata = moe_prepare_scatter(topk_ids, expert_map, scratch)
             expert_offsets, scatter_idx = scatter_metadata
             inv_perm = scatter_idx.flatten()
-            num_valid_tokens = expert_offsets[-1:] if expert_map is not None else None
+            # Bound the dynamic input quantization to the valid routes. Rows
+            # past expert_offsets[-1] belong to non-local experts or to invalid
+            # routes (e.g. -1 for padding tokens), with or without expert_map.
+            num_valid_tokens = expert_offsets[-1:]
         else:
+            # Prequantized inputs skip w13 quantization, so its buffer is free
+            # to hold the permuted hidden states.
+            permuted_hidden_states = buffers["quanted_gate_up_input"]
+            assert permuted_hidden_states.dtype == hidden_states.dtype
             hidden_states, a1q_scale, expert_offsets, inv_perm, _ = moe_permute(
                 hidden_states=hidden_states,
                 a1q_scale=a1q_scale,
@@ -926,7 +1071,8 @@ class HummingGroupedExperts(HummingExpertsBase):
                 n_expert=global_num_experts,
                 n_local_expert=self.num_experts,
                 expert_map=expert_map,
-                scratch=self._get_permute_scratch(topk_ids.size(1)),
+                permuted_hidden_states=permuted_hidden_states,
+                scratch=scratch,
             )
             scatter_idx = None
             num_valid_tokens = None
@@ -1022,7 +1168,7 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
         path (Humming quantizes the w13 input itself); for block-FP8 activations
         it carries the scale computed before dispatch, which is forwarded to
         process_input so Humming skips the redundant w13 quantization. The
-        output is written into workspace13 via the buffer management.
+        output is written into the `output` tensor the modular kernel supplies.
         """
         assert not apply_router_weight_on_input
         assert expert_tokens_meta is not None
@@ -1042,7 +1188,6 @@ class BatchedHummingGroupedExperts(HummingExpertsBase):
             topk_ids.size(1),
             activation,
         )
-        buffers["down_output"] = output
 
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",
