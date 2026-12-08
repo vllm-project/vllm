@@ -613,7 +613,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+            smem=self.shared_storage.size_in_bytes(),  # ty: ignore[missing-attribute]
             stream=stream,
             min_blocks_per_mp=1,
             use_pdl=True,

@@ -87,7 +87,9 @@ class PipelineCpAsyncUmma(PipelineAsync):
         return cta_rank_in_cluster // cta_v_size * cta_v_size
 
     @staticmethod
-    def _compute_is_leader_cta(cta_layout_vmnk: cute.Layout):
+    def _compute_is_leader_cta(  # unref: ignore[unused-method]
+        cta_layout_vmnk: cute.Layout,
+    ):
         """Computes leader threadblocks for 2CTA kernels. For 1CTA, all threadblocks are
         leaders."""
         bidx, bidy, _ = cute.arch.block_idx()
@@ -200,7 +202,7 @@ class PipelineCpAsyncUmma(PipelineAsync):
 
         return PipelineCpAsyncUmma(
             sync_object_full,
-            sync_object_empty,
+            sync_object_empty,  # ty: ignore[too-many-positional-arguments]
             num_stages,
             producer_mask,
             consumer_mask,

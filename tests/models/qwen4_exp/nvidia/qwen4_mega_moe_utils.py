@@ -4,7 +4,7 @@
 random ModelOpt NVFP4 checkpoint loaded through the layer's weight loader, and
 the single-GPU FlashInfer CuTeDSL MoE as the stock reference."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -38,7 +38,9 @@ HIDDEN, INTER, NUM_EXPERTS, TOP_K = 2560, 640, 512, 10
 
 
 @contextmanager
-def dep_rank(env: dict[str, str], port: int | None, capacity: int) -> Iterator:
+def dep_rank(
+    env: dict[str, str], port: int | None, capacity: int
+) -> Generator[VllmConfig, None, None]:
     """One rank of a DEP deployment with `--moe-backend qwen4_mega_moe` and up
     to `capacity` tokens per rank; yields the VllmConfig. `env` / `port`
     complete the torch.distributed environment (empty under torchrun)."""

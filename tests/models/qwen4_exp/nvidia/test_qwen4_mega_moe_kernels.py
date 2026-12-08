@@ -22,7 +22,7 @@ only over the experts the routing selects.
 
 import math
 import random
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 import cutlass.cute as cute
@@ -378,7 +378,7 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
 
 
 @contextmanager
-def _compiled_kernels() -> Iterator[list[str]]:
+def _compiled_kernels() -> Generator[list[str], None, None]:
     """Names of the kernels CuTe DSL compiles in the block. The megakernel
     has no compile counter; it looks `cute.compile` up on the module at each
     compile, so the wrapper sees every compile (and an empty warmup list fails

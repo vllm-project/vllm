@@ -42,6 +42,8 @@ MMAs accumulate 128x256 tiles in TMEM. The scheduler warp ends the tile stream
 at `num_non_exiting_tiles`; A rows at or past a tile's mn_limit are not read.
 """
 
+from typing import Any
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -113,7 +115,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # lws, cta, smem, mbar)`. Its first `num_ctas` CTAs run it
         # (staging in the B stages) before their roles; tiles are then claimed
         # from a counter, so these CTAs join the GEMM once done.
-        self.pusher = pusher
+        self.pusher: Any = pusher
         # B (weight) tiles are read once per call: load them evict-first so
         # they do not push the FC1 output out of L2 before FC2 reads it.
         self.evict_first_b = evict_first_b
@@ -650,7 +652,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             cluster=(*self.cluster_shape_mn, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+            smem=self.shared_storage.size_in_bytes(),  # ty: ignore[missing-attribute]
             stream=stream,
             min_blocks_per_mp=1,
             use_pdl=True,

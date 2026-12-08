@@ -43,6 +43,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
 )
 from tests.utils import RemoteOpenAIServer
 from vllm.config import (
+    EPLBConfig,
     KernelConfig,
     LoadConfig,
     LoRAConfig,
@@ -359,6 +360,8 @@ def _quantization(quantization_config: dict) -> dict:
                 "ubatch_size": 2,
                 "enable_eplb": True,
                 "enable_elastic_ep": True,
+                # async EPLB with elastic EP needs NIXL
+                "eplb_config": EPLBConfig(use_async=False),
             },
             ("all2all backend", "micro-batching", "elastic EP"),
         ),
@@ -443,6 +446,8 @@ _DEP2_SERVER_ARGS = [
     "4",
     "--kv-cache-memory-bytes",
     str(64 << 20),
+    "--gpu-memory-utilization",
+    "0.5",
     "--compilation-config",
     '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}',
 ]
