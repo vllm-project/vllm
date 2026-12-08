@@ -338,8 +338,10 @@ class Indexer(nn.Module):
 
     def _shardq_rows(self) -> torch.Tensor | None:
         """The rows this rank scores in a ShardQ step, else None. Never in a
-        cudagraph, which would bake in the capture batch's rows."""
-        if not getattr(self.k_cache, "use_shardq", False):
+        cudagraph, which would bake in the capture batch's rows. Only the op
+        that sets `shardq_split_scores` reads a compact q; the others slice
+        the full q themselves."""
+        if not getattr(self.k_cache, "shardq_split_scores", False):
             return None
         forward_context = get_forward_context()
         if (
@@ -356,8 +358,10 @@ class Indexer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
     ) -> torch.Tensor:
-        # A ShardQ step projects only this rank's query rows; the op detects it.
+        # A ShardQ step projects only this rank's query rows; tell the op so it
+        # does not slice them again.
         rows = self._shardq_rows()
+        self.k_cache.shardq_q_compact = rows is not None
         q_positions = positions
         if rows is not None:
             qr = qr[rows]

@@ -1484,6 +1484,13 @@ def _gathers_shardq_topk(k_cache_prefix: str) -> bool:
     return getattr(layer, "gather_shardq_topk", False)
 
 
+def shardq_q_is_compact(k_cache_prefix: str) -> bool:
+    """Whether the layer projected q and the weights for this rank's ShardQ
+    rows only; it clears this for a step it cannot slice, like a cudagraph."""
+    layer = get_forward_context().no_compile_layers.get(k_cache_prefix)
+    return getattr(layer, "shardq_q_compact", False)
+
+
 def reserve_shardq_exchange(k_cache_prefix: str, *gathered: torch.Tensor) -> None:
     """Profiling run: the layer's ShardQ gathers, live together."""
     if _gathers_shardq_topk(k_cache_prefix):

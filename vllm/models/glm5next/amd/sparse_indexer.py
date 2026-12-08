@@ -47,6 +47,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     exchange_shardq_topk,
     indexer_shardq_enabled,
     reserve_shardq_exchange,
+    shardq_q_is_compact,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -350,11 +351,11 @@ def sparse_attn_indexer_kpool(
             _pos = positions[num_decode_tokens:num_tokens].to(torch.int32)
             _buf = topk_indices_buffer[num_decode_tokens:num_tokens]
             _fill_causal_indices(_buf, _pos)
-        # Under ShardQ the chunks index the shardq_gather_indices tokens; the
-        # Indexer may have projected q and weights for those rows only.
+        # Under ShardQ the chunks index the shardq_gather_indices tokens, which
+        # the Indexer has usually projected already.
         prefill_q, prefill_weights = q_quant, weights
         indices = prefill_metadata.shardq_gather_indices
-        if indices is not None and q_quant.shape[0] != indices.shape[0]:
+        if indices is not None and not shardq_q_is_compact(k_cache_prefix):
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
         select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
         # Exchange pool ids, not tokens: a quarter of the top-k rows.
@@ -867,6 +868,8 @@ class SparseAttnIndexerKpool(CustomOp):
             return True
         self.k_cache.use_shardq = True
         self.k_cache.shardq_min_seq_len = _SHARDQ_MIN_SEQ_LEN
+        # Lets the layer project q compactly: only this op reads a compact q.
+        self.k_cache.shardq_split_scores = True
         logger.info_once(
             "Sharding kpool indexer prefill across TP ranks by token for "
             "contexts of >= %d tokens (sparse_mla_shard_q).",
