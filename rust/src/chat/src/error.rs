@@ -81,6 +81,8 @@ pub enum Error {
     RustFrontendUnsupportedModality { modality: &'static str },
     #[error("At most {limit} {modality}(s) may be provided in one prompt.")]
     MmLimitExceeded { modality: String, limit: usize },
+    #[error("{message}")]
+    MmUuidReference { message: String },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
     /// The prompt has no placeholder left for some media items: the request's
@@ -247,6 +249,7 @@ impl Error {
             | Self::UnsupportedModality { .. }
             | Self::RustFrontendUnsupportedModality { .. }
             | Self::MmLimitExceeded { .. }
+            | Self::MmUuidReference { .. }
             | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
             | Self::MissingEncoderInput { .. }

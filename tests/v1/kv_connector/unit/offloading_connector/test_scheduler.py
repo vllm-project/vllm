@@ -5654,8 +5654,6 @@ def test_async_load_fences_block_writes(
         "cpu_bytes_to_use": 8 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
         "offload_prompt_only": False,
     }
-    if sync_load:
-        extra_config["sync_load_budget_bytes"] = 1 << 30
     config = create_vllm_config(
         block_size=4,
         kv_connector="OffloadingConnector",
@@ -5704,6 +5702,17 @@ def test_async_load_fences_block_writes(
     assert cache.needs_kv_cache_zeroing == (layout != "swa")
     scheduler = create_scheduler(config, kv_cache_config=cache, hash_block_size=4)
     request.addfinalizer(scheduler.shutdown)
+    if sync_load:
+        # Config turns sync loads off for Mamba models (#70632); force them on
+        # to keep covering the fence.
+        connector = scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        assert connector.connector_scheduler is not None
+        connector.connector_scheduler.config = (
+            connector.connector_scheduler.config._replace(
+                sync_load_budget_bytes=1 << 30
+            )
+        )
 
     def prefill_and_finish(req: Request, *, complete_store: bool):
         def report_step(output: SchedulerOutput):
