@@ -428,7 +428,7 @@ class TestTemplateKwargsRenderParity:
     async def test_unset_template_values_preserve_defaults(
         self, online_renderer, serving_responses, monkeypatch
     ):
-        """Null and auto inherit server defaults; explicit false overrides them."""
+        """Null and auto inherit only defaults for their own keys."""
         online_renderer.chat_template_config.default_chat_template_kwargs = {
             "reasoning_effort": "medium",
             "mode": "strict",
@@ -438,6 +438,8 @@ class TestTemplateKwargsRenderParity:
             "reasoning_effort": None,
             "mode": "auto",
             "enable_thinking": False,
+            "custom_value": None,
+            "custom_mode": "auto",
         }
         chat = await _capture_chat(
             online_renderer,
@@ -457,6 +459,8 @@ class TestTemplateKwargsRenderParity:
                 "reasoning_effort": "medium",
                 "mode": "strict",
                 "enable_thinking": False,
+                "custom_value": None,
+                "custom_mode": "auto",
             }
 
     async def test_passthrough_fields(

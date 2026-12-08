@@ -68,7 +68,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, TokenizeParams, merge_kwargs
-from .types import MultiModalRequestPolicy
+from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -76,7 +76,6 @@ if TYPE_CHECKING:
         ChatCompletionMessageParam,
         ConversationMessage,
     )
-    from vllm.renderers.types import ChatTemplateConfig
 
 logger = init_logger(__name__)
 
@@ -136,7 +135,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
-        self.chat_template_config: ChatTemplateConfig | None = None
+        self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
 
         # Background multimodal warmup task (a future returned by
@@ -246,8 +245,8 @@ class BaseRenderer(ABC, Generic[_T]):
             maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
 
     def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
-        """Replace startup template defaults, or clear them with None."""
-        self.chat_template_config = config
+        """Replace startup template defaults, or reset them with None."""
+        self.chat_template_config = config or ChatTemplateConfig()
 
     def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
         self.mm_request_policy = policy
@@ -418,10 +417,7 @@ class BaseRenderer(ABC, Generic[_T]):
         from vllm.exceptions import ChatTemplateResolutionError
 
         if chat_params is None:
-            config = self.chat_template_config
-            chat_params = (
-                config.to_chat_params() if config is not None else ChatParams()
-            )
+            chat_params = self.chat_template_config.to_chat_params()
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):
@@ -1649,6 +1645,19 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         )
 
+    def _with_chat_tokenize_default(self, chat_params: ChatParams) -> ChatParams:
+        if isinstance(chat_params.chat_template_kwargs.get("tokenize"), bool):
+            return chat_params
+        return replace(
+            chat_params,
+            chat_template_kwargs={
+                **chat_params.chat_template_kwargs,
+                "tokenize": (
+                    self.is_mistral_tokenizer or self.model_config.enable_prompt_embeds
+                ),
+            },
+        )
+
     def render_chat(
         self,
         conversations: Sequence[list["ChatCompletionMessageParam"]],
@@ -1663,6 +1672,7 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
+        chat_params = self._with_chat_tokenize_default(chat_params)
         prompt_extras = dict(prompt_extras or {})
         req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
         default_media_io_kwargs = self._get_default_media_io_kwargs()
@@ -1719,6 +1729,7 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
+        chat_params = self._with_chat_tokenize_default(chat_params)
         prompt_extras = dict(prompt_extras or {})
         req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
         default_media_io_kwargs = self._get_default_media_io_kwargs()

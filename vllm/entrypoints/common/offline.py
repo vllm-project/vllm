@@ -24,7 +24,6 @@ from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer, ChatParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
-    ChatTemplateConfig,
     ChatTemplateContentFormatOption,
 )
 from vllm.renderers.inputs.preprocess import (
@@ -61,12 +60,11 @@ class OfflineInferenceMixin:
     @property
     def chat_template(self) -> str | None:
         """The default chat template stored on the renderer."""
-        config = self.renderer.chat_template_config
-        return config.chat_template if config is not None else None
+        return self.renderer.chat_template_config.chat_template
 
     @chat_template.setter
     def chat_template(self, template: str | None) -> None:
-        config = self.renderer.chat_template_config or ChatTemplateConfig()
+        config = self.renderer.chat_template_config
         self.renderer.set_chat_template_config(replace(config, chat_template=template))
 
     def _resolve_mm_lora(
@@ -388,8 +386,7 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
-        renderer = self.renderer
-        chat_params = renderer.resolve_chat_params(
+        chat_params = self.renderer.resolve_chat_params(
             ChatParams(
                 chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format,
@@ -399,10 +396,6 @@ class OfflineInferenceMixin:
                         add_generation_prompt=add_generation_prompt,
                         continue_final_message=continue_final_message,
                         tools=tools,
-                        tokenize=(
-                            renderer.is_mistral_tokenizer
-                            or self.model_config.enable_prompt_embeds
-                        ),
                     ),
                 ),
             ),

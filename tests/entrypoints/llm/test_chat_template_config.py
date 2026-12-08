@@ -174,6 +174,18 @@ class TestChatTemplateDefaultsAndOverrides:
             expected, add_special_tokens=False
         )
 
+    def test_explicit_template_values_without_defaults_are_preserved(self, llm):
+        output = _call_chat(
+            llm,
+            self.messages,
+            chat_template="{{ value is none }} {{ mode | default('missing') }}",
+            chat_template_kwargs={"value": None, "mode": "auto"},
+            continue_final_message=False,
+        )
+        assert output.prompt_token_ids == llm.get_tokenizer().encode(
+            "True auto", add_special_tokens=False
+        )
+
     @pytest.mark.parametrize("method", ["chat", "enqueue_chat"])
     def test_empty_template_uses_configured_template(self, llm, method):
         chat = getattr(llm, method)
