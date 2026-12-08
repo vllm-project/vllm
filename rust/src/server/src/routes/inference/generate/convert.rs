@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::num::NonZeroU32;
+use std::sync::Once;
 
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_text::{Prompt, TextDecodeOptions, TextRequest};
@@ -70,7 +71,19 @@ pub(super) fn prepare_generate_request(
             .as_ref()
             .and_then(|options| options.continuous_usage_stats)
             .unwrap_or(false);
-    let include_logprobs = request.sampling_params.inner.logprobs.is_some();
+    let sampling = &request.sampling_params.inner;
+    if sampling.logprob_token_ids.is_some() {
+        static DEPRECATED_ALIAS: Once = Once::new();
+        DEPRECATED_ALIAS.call_once(|| {
+            tracing::warn!(
+                "sampling_params.logprob_token_ids is deprecated; pass the token IDs as \
+                 sampling_params.logprobs instead."
+            );
+        });
+    }
+    // Like Python's `SamplingParams.num_logprobs`, token-ID logprobs count too.
+    let include_logprobs = sampling.logprobs.is_some()
+        || sampling.logprob_token_ids.as_ref().is_some_and(|ids| !ids.is_empty());
     let include_prompt_logprobs = request.sampling_params.inner.prompt_logprobs.is_some();
     let prompt_logprob_start = request.sampling_params.inner.prompt_logprob_start.unwrap_or(0);
     let return_token_ids = request.return_token_ids.unwrap_or(false);
@@ -143,7 +156,7 @@ pub(super) fn prepare_generate_request(
 mod tests {
     use axum::http::HeaderMap;
     use serde_json::json;
-    use vllm_text::{Prompt, TextDecodeOptions};
+    use vllm_text::{Logprobs, Prompt, TextDecodeOptions};
 
     use super::prepare_generate_request;
     use crate::lora::LoraModelResolution;
@@ -191,7 +204,10 @@ mod tests {
             Prompt::TokenIds(vec![11, 22, 33])
         );
         assert_eq!(prepared.text_request.sampling_params.max_tokens, Some(7));
-        assert_eq!(prepared.text_request.sampling_params.logprobs, Some(2));
+        assert_eq!(
+            prepared.text_request.sampling_params.logprobs,
+            Some(Logprobs::TopK(2))
+        );
         assert_eq!(
             prepared.text_request.sampling_params.prompt_logprobs,
             Some(1)
@@ -211,6 +227,28 @@ mod tests {
                 .and_then(|mut xargs| xargs.remove("kv_transfer_params")),
             Some(json!({"connector": "x"}))
         );
+    }
+
+    #[test]
+    fn prepare_generate_request_returns_token_id_logprobs() {
+        for sampling_params in [
+            json!({"logprobs": [5, 6]}),
+            json!({"logprob_token_ids": [5]}),
+        ] {
+            let request: GenerateRequest = serde_json::from_value(json!({
+                "token_ids": [11, 22],
+                "sampling_params": sampling_params.clone(),
+            }))
+            .expect("parse request");
+            let prepared = prepare_generate_request(
+                request,
+                &served(&["test-model"]),
+                ResolvedRequestContext::default(),
+                None,
+            )
+            .expect("prepare request");
+            assert!(prepared.options.include_logprobs, "{sampling_params}");
+        }
     }
 
     #[test]

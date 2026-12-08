@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -424,9 +425,34 @@ def test_max_logprobs():
             runner.generate(["Hello world"], sampling_params=bad_sampling_params)
 
 
+def test_logprobs_token_id_list():
+    """A token ID list in `logprobs` is normalized to the engine's
+    `logprob_token_ids`, also after a msgpack round trip and from JSON."""
+    params = SamplingParams(logprobs=[0, 9])
+    assert (params.logprobs, params.logprob_token_ids) == (None, [0, 9])
+    assert params.num_logprobs == 2
+    alias = SamplingParams(logprob_token_ids=[0, 9])
+    assert (alias.logprobs, alias.logprob_token_ids) == (None, [0, 9])
+    empty = SamplingParams(logprobs=[])
+    assert (empty.logprobs, empty.logprob_token_ids) == (0, None)
+    with pytest.raises(VLLMValidationError, match="set only one"):
+        SamplingParams(logprobs=[0], logprob_token_ids=[0])
+
+    for wire in (params, SamplingParams(logprobs=3)):
+        decoded = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(wire), type=SamplingParams
+        )
+        assert (decoded.logprobs, decoded.logprob_token_ids) == (
+            wire.logprobs,
+            wire.logprob_token_ids,
+        )
+    from_json = TypeAdapter(SamplingParams).validate_json('{"logprobs": [4, 5]}')
+    assert (from_json.logprobs, from_json.logprob_token_ids) == (None, [4, 5])
+
+
 @pytest.mark.parametrize("token_ids", [[0], [0, 9]])
 def test_logprob_token_ids_validate_vocab_bounds_valid(token_ids: list[int]):
-    SamplingParams(logprob_token_ids=token_ids).verify(
+    SamplingParams(logprobs=token_ids).verify(
         _model_config(),
         speculative_config=None,
         structured_outputs_config=None,
@@ -437,7 +463,7 @@ def test_logprob_token_ids_validate_vocab_bounds_valid(token_ids: list[int]):
 @pytest.mark.parametrize("token_ids", [[-1], [10], [-35, 1873042417]])
 def test_logprob_token_ids_validate_vocab_bounds_invalid(token_ids: list[int]):
     with pytest.raises(VLLMValidationError, match="logprob_token_ids"):
-        SamplingParams(logprob_token_ids=token_ids).verify(
+        SamplingParams(logprobs=token_ids).verify(
             _model_config(),
             speculative_config=None,
             structured_outputs_config=None,

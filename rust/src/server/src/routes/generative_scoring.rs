@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use futures::future;
 use tracing_futures::Instrument as _;
 use vllm_text::{
-    CollectedTextOutput, FinishReason, Prompt, PromptTruncation, PromptTruncationLimit,
+    CollectedTextOutput, FinishReason, Logprobs, Prompt, PromptTruncation, PromptTruncationLimit,
     SamplingParams, TextDecodeOptions, TextOutputStreamExt as _, TextRequest, TruncationSide,
 };
 
@@ -196,7 +196,9 @@ fn label_read_sampling_params(label_token_ids: &[u32]) -> SamplingParams {
     SamplingParams {
         watermarking: Some(false),
         max_tokens: Some(1),
-        logprobs: Some(i32::try_from(label_token_ids.len()).unwrap_or(i32::MAX)),
+        logprobs: Some(Logprobs::TopK(
+            i32::try_from(label_token_ids.len()).unwrap_or(i32::MAX),
+        )),
         logprob_token_ids: Some(label_token_ids.to_vec()),
         ..SamplingParams::neutral()
     }

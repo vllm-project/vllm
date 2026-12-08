@@ -1401,7 +1401,7 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
     .await;
 
     let mut request = sample_request("chat-logprobs");
-    request.sampling_params.logprobs = Some(1);
+    request.sampling_params.logprobs = Some(vllm_text::Logprobs::TopK(1));
     request.sampling_params.prompt_logprobs = Some(1);
     request.return_prompt_text = true;
 

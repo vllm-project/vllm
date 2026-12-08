@@ -344,14 +344,11 @@ class SamplingParams(
     min_tokens: int = 0
     """Minimum number of tokens to generate per output sequence before EOS or
     `stop_token_ids` can be generated"""
-    logprobs: int | None = None
-    """Number of log probabilities to return per output token. When set to
-    `None`, no probability is returned. If set to a non-`None` value, the
-    result includes the log probabilities of the specified number of most
-    likely tokens, as well as the chosen tokens. Note that the implementation
-    follows the OpenAI API: The API will always return the log probability of
-    the sampled token, so there may be up to `logprobs+1` elements in the
-    response. When set to -1, return all `vocab_size` log probabilities."""
+    logprobs: int | list[int] | None = None
+    """Log probabilities to return per output token, besides the sampled
+    token's. An int `k` returns the `k` most likely tokens (-1 for the whole
+    vocabulary); a list of token IDs returns exactly those tokens. `None`
+    returns no logprobs."""
     prompt_logprobs: int | None = None
     """Number of log probabilities to return per prompt token.
     When set to -1, return all `vocab_size` log probabilities."""
@@ -370,11 +367,8 @@ class SamplingParams(
     positions get None prompt logprobs. Set skip_reading_prefix_cache=False to
     reuse local cached rows before it."""
     logprob_token_ids: list[int] | None = None
-    """Specific token IDs to return logprobs for. More efficient than
-    logprobs=-1 when you only need logprobs for a small set of tokens.
-    When set, logprobs for exactly these token IDs will be returned,
-    in addition to the sampled token. This is useful for scoring tasks
-    where you want to compare probabilities of specific label tokens."""
+    """Deprecated alias for `logprobs=[...]`, which is normalized into this
+    field for the engine."""
     flat_logprobs: bool = False
     """Whether to return logprobs in flatten format (i.e. FlatLogprob)
     for better performance.
@@ -481,7 +475,7 @@ class SamplingParams(
         ignore_eos: bool = False,
         max_tokens: int | None = 16,
         min_tokens: int = 0,
-        logprobs: int | None = None,
+        logprobs: int | list[int] | None = None,
         prompt_logprobs: int | None = None,
         prompt_logprob_token_ids: np.ndarray | list[list[int]] | None = None,
         prompt_logprob_start: int | None = None,
@@ -630,6 +624,16 @@ class SamplingParams(
 
         if self.logprobs is True:
             self.logprobs = 1
+        elif isinstance(self.logprobs, list):
+            if self.logprob_token_ids is not None:
+                raise VLLMValidationError(
+                    "logprob_token_ids is a deprecated alias for logprobs as a "
+                    "token ID list; set only one of them.",
+                    parameter="logprob_token_ids",
+                )
+            # An empty list asks for the sampled token's logprob only.
+            self.logprob_token_ids = self.logprobs or None
+            self.logprobs = None if self.logprobs else 0
 
         if self.prompt_logprobs is True:
             self.prompt_logprobs = 1
@@ -749,7 +753,7 @@ class SamplingParams(
                 parameter="stream_interval",
                 value=self.stream_interval,
             )
-        if self.logprobs is not None and self.logprobs != -1 and self.logprobs < 0:
+        if isinstance(self.logprobs, int) and self.logprobs < -1:
             raise VLLMValidationError(
                 f"logprobs must be non-negative or -1, got {self.logprobs}.",
                 parameter="logprobs",
@@ -944,7 +948,7 @@ class SamplingParams(
         no sample logprobs were requested. Takes `logprob_token_ids` into
         account: when `logprobs` is unset but `logprob_token_ids` is set,
         returns `len(logprob_token_ids)`."""
-        if self.logprobs is not None:
+        if isinstance(self.logprobs, int):
             return self.logprobs
         return len(self.logprob_token_ids) if self.logprob_token_ids else None
 
@@ -981,7 +985,7 @@ class SamplingParams(
             max_logprobs = model_config.get_vocab_size()
 
         # Validate sample logprobs.
-        if num_logprobs := self.logprobs:
+        if isinstance(num_logprobs := self.logprobs, int) and num_logprobs:
             if num_logprobs == -1:
                 num_logprobs = model_config.get_vocab_size()
             if num_logprobs > max_logprobs:

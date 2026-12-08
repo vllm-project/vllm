@@ -1451,7 +1451,7 @@ class ResponsesResponse(OpenAIBaseModel):
             frequency_penalty=sampling_params.frequency_penalty,
             status=status,
             text=request.text,
-            top_logprobs=sampling_params.logprobs,
+            top_logprobs=sampling_params.num_logprobs,
             truncation=request.truncation,
             user=request.user,
             usage=usage,

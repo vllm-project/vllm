@@ -10,6 +10,7 @@ use thiserror::Error;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 
 use crate::backend::SamplingLimits;
+use crate::request::Logprobs;
 
 #[derive(Debug, Error)]
 pub enum LogprobsError {
@@ -36,6 +37,11 @@ pub enum LogprobsError {
          len(logprob_token_ids). Got logprobs={logprobs}, len(logprob_token_ids)={num_token_ids}."
     )]
     TokenIdsMismatch { logprobs: i32, num_token_ids: usize },
+    #[error(
+        "logprob_token_ids is a deprecated alias for logprobs as a token ID list; \
+         set only one of them."
+    )]
+    TokenIdsAliasConflict,
     #[error(
         "prompt_logprob_token_ids must be a non-empty integer array of shape \
          [num_rows, num_ids]."
@@ -67,13 +73,33 @@ impl LogprobsError {
             Self::InvalidCount { parameter, .. } | Self::TooManyCount { parameter, .. } => {
                 parameter
             }
-            Self::TooManyTokenIds { .. } | Self::TokenIdsMismatch { .. } => "logprob_token_ids",
+            Self::TooManyTokenIds { .. }
+            | Self::TokenIdsMismatch { .. }
+            | Self::TokenIdsAliasConflict => "logprob_token_ids",
             Self::EmptyPromptLogprobTokenIds
             | Self::PromptLogprobTokenIdsOutOfVocab { .. }
             | Self::PromptLogprobRowsMismatch { .. } => "prompt_logprob_token_ids",
             Self::PromptLogprobStartWithoutPromptLogprobs
             | Self::PromptLogprobStartOutOfRange { .. } => "prompt_logprob_start",
         }
+    }
+}
+
+/// Split `logprobs` and its deprecated `logprob_token_ids` alias into the
+/// engine's top-k count and token-ID list, as Python's `SamplingParams` does.
+pub(crate) fn split_logprobs<'a>(
+    logprobs: Option<&'a Logprobs>,
+    logprob_token_ids: Option<&'a [u32]>,
+) -> Result<(Option<i32>, Option<&'a [u32]>), LogprobsError> {
+    match logprobs {
+        Some(Logprobs::TokenIds(_)) if logprob_token_ids.is_some() => {
+            Err(LogprobsError::TokenIdsAliasConflict)
+        }
+        // An empty list asks for the sampled token's logprob only.
+        Some(Logprobs::TokenIds(ids)) if ids.is_empty() => Ok((Some(0), None)),
+        Some(Logprobs::TokenIds(ids)) => Ok((None, Some(ids))),
+        Some(Logprobs::TopK(k)) => Ok((Some(*k), logprob_token_ids)),
+        None => Ok((None, logprob_token_ids)),
     }
 }
 

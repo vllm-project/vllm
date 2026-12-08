@@ -60,7 +60,7 @@ def check_first_divergence(
         ), f"{context}: identical tokens have different stopping reasons"
         return
 
-    assert params.logprobs is not None and params.logprobs > 0, context
+    assert isinstance(params.logprobs, int) and params.logprobs > 0, context
     assert params.temperature == 0.0, context
     assert params.presence_penalty == 0.0 and params.repetition_penalty == 1.0
     assert not params.logit_bias, context

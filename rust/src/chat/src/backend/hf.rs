@@ -1097,7 +1097,7 @@ mod tests {
             ),
             (
                 "logprobs",
-                |r| r.sampling_params.logprobs = Some(-2),
+                |r| r.sampling_params.logprobs = Some(vllm_text::Logprobs::TopK(-2)),
                 crate::ErrorKind::invalid_param("logprobs"),
             ),
             (

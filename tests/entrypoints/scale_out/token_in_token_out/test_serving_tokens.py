@@ -359,7 +359,7 @@ async def test_generate_stream_force_include_usage(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("logprobs_value", [0, 1, 5])
+@pytest.mark.parametrize("logprobs_value", [0, 1, 5, [13, 279]])
 async def test_generate_logprobs(client, logprobs_value):
     payload = {
         "model": MODEL_NAME,
@@ -384,8 +384,11 @@ async def test_generate_logprobs(client, logprobs_value):
     assert len(logprobs_content) == len(choice["token_ids"])
     for entry in logprobs_content:
         assert "logprob" in entry
-        assert len(entry["top_logprobs"]) >= 1
-        assert len(entry["top_logprobs"]) == max(logprobs_value, 1)
+        top_ids = {top["token_id"] for top in entry["top_logprobs"]}
+        if isinstance(logprobs_value, list):
+            assert set(logprobs_value) <= top_ids
+        else:
+            assert len(entry["top_logprobs"]) == max(logprobs_value, 1)
 
 
 @pytest.mark.asyncio

@@ -208,14 +208,14 @@ impl NextTokenReads {
 }
 
 /// One greedy step that returns the label tokens' logprobs, Python's
-/// `SamplingParams(max_tokens=1, temperature=0.0, logprob_token_ids=...)`.
-/// The model's generation config does not apply. `logprobs` stays unset, so
-/// a choice may have more labels than `--max-logprobs`.
+/// `SamplingParams(max_tokens=1, temperature=0.0, logprobs=[...])`.
+/// The model's generation config does not apply. A token-ID list is not
+/// capped by `--max-logprobs`, so a choice may have more labels than that.
 fn sampling_params(label_ids: &[u32]) -> vllm_text::SamplingParams {
     vllm_text::SamplingParams {
         max_tokens: Some(1),
         temperature: Some(0.0),
-        logprob_token_ids: Some(label_ids.to_vec()),
+        logprobs: Some(vllm_text::Logprobs::TokenIds(label_ids.to_vec())),
         ..vllm_text::SamplingParams::neutral()
     }
 }

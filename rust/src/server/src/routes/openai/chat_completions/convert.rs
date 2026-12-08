@@ -9,6 +9,7 @@ use vllm_chat::{
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
+use vllm_text::Logprobs;
 
 use super::types::ChatCompletionRequest;
 use super::validate;
@@ -136,12 +137,15 @@ pub(super) fn prepare_chat_request(
         .or((request.echo && !request.stream).then_some(top_logprobs));
     let include_prompt_logprobs = prompt_logprobs.is_some();
     let logprob_token_ids = request.logprob_token_ids.filter(|ids| !ids.is_empty());
-    let logprobs = (request.logprobs && logprob_token_ids.is_none()).then_some(top_logprobs);
     let output_top_logprobs = if logprob_token_ids.is_some() {
         -1
     } else {
         top_logprobs
     };
+    let logprobs = request.logprobs.then_some(match logprob_token_ids {
+        Some(ids) => Logprobs::TokenIds(ids),
+        None => Logprobs::TopK(top_logprobs),
+    });
 
     let structured_outputs = convert_from_response_format(
         request.response_format.as_ref(),
@@ -191,7 +195,7 @@ pub(super) fn prepare_chat_request(
             allowed_token_ids: request.allowed_token_ids,
             bad_words: request.bad_words,
             bad_words_token_ids: None,
-            logprob_token_ids,
+            logprob_token_ids: None,
             structured_outputs,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: request.routed_experts_prompt_start,
@@ -510,7 +514,8 @@ mod tests {
         SamplingParams as VllmSamplingParams,
     };
     use vllm_text::{
-        Prompt, PromptTruncation, PromptTruncationLimit, TruncationSide, output::TextDecodeOptions,
+        Logprobs, Prompt, PromptTruncation, PromptTruncationLimit, TruncationSide,
+        output::TextDecodeOptions,
     };
     use vllm_tokenizer::{Tokenizer, test_utils::TestTokenizer};
 
@@ -2069,8 +2074,12 @@ mod tests {
             .unwrap();
             let params = prepared.chat_request.sampling_params;
             let selected = !ids.is_empty();
-            assert_eq!(params.logprob_token_ids, selected.then_some(ids));
-            assert_eq!(params.logprobs, (!selected).then_some(1));
+            let expected = if selected {
+                Logprobs::TokenIds(ids)
+            } else {
+                Logprobs::TopK(1)
+            };
+            assert_eq!(params.logprobs, Some(expected));
             assert_eq!(
                 prepared.options.output_top_logprobs,
                 if selected { -1 } else { 1 }
@@ -2096,7 +2105,10 @@ mod tests {
 
         assert!(prepared.options.requested_logprobs);
         assert!(prepared.options.include_prompt_logprobs);
-        assert_eq!(prepared.chat_request.sampling_params.logprobs, Some(0));
+        assert_eq!(
+            prepared.chat_request.sampling_params.logprobs,
+            Some(Logprobs::TopK(0))
+        );
         assert_eq!(
             prepared.chat_request.sampling_params.prompt_logprobs,
             Some(2)
@@ -2119,7 +2131,10 @@ mod tests {
         )
         .expect("request is valid");
 
-        assert_eq!(prepared.chat_request.sampling_params.logprobs, Some(3));
+        assert_eq!(
+            prepared.chat_request.sampling_params.logprobs,
+            Some(Logprobs::TopK(3))
+        );
         assert_eq!(prepared.chat_request.sampling_params.prompt_logprobs, None);
         assert!(!prepared.options.include_prompt_logprobs);
     }

@@ -8,7 +8,10 @@ pub(crate) mod logprobs;
 pub(crate) mod sampling;
 pub(crate) mod token_ids;
 
-use logprobs::{lower_prompt_logprob_token_ids, validate_logprobs, validate_prompt_logprob_start};
+use logprobs::{
+    lower_prompt_logprob_token_ids, split_logprobs, validate_logprobs,
+    validate_prompt_logprob_start,
+};
 use sampling::{SamplingParamsError, validate_resolved_sampling_params};
 use token_ids::{
     TokenIdsError, max_num_bad_words, validate_prompt_token_ids, validate_vocab_range,
@@ -181,6 +184,9 @@ pub fn lower_sampling_params(
         stream_interval,
     } = sampling_params;
 
+    let (logprobs, logprob_token_ids) =
+        split_logprobs(logprobs.as_ref(), logprob_token_ids.as_deref())?;
+    let logprob_token_ids = logprob_token_ids.map(<[u32]>::to_vec);
     validate_logprobs(
         logprobs,
         prompt_logprobs,
@@ -477,7 +483,7 @@ mod tests {
     use crate::backend::hf::{HfTextBackend, ResolvedModelFiles};
     use crate::backend::{GenerationConfigMode, SamplingHints, TextBackend as _};
     use crate::error::{LogprobsError, SamplingParamsError, TokenIdsError};
-    use crate::request::{Prompt, TextRequest};
+    use crate::request::{Logprobs, Prompt, TextRequest};
 
     fn stub_tokenizer() -> TestTokenizer {
         TestTokenizer::new()
@@ -1299,7 +1305,7 @@ mod tests {
     #[test]
     fn lower_sampling_params_passes_logprobs_fields_through() {
         let sampling_params = SamplingParams {
-            logprobs: Some(3),
+            logprobs: Some(Logprobs::TopK(3)),
             prompt_logprobs: Some(-1),
             ..Default::default()
         };
@@ -1337,7 +1343,7 @@ mod tests {
     fn lower_sampling_params_rejects_full_vocab_logprobs_over_default_cap() {
         let error = lower_sampling_params_with_limits(
             SamplingParams {
-                logprobs: Some(-1),
+                logprobs: Some(Logprobs::TopK(-1)),
                 ..Default::default()
             },
             sample_sampling_limits(),
@@ -1358,7 +1364,7 @@ mod tests {
     fn lower_sampling_params_expands_full_vocab_logprobs_from_model_vocab() {
         let params = lower_sampling_params_with_limits(
             SamplingParams {
-                logprobs: Some(-1),
+                logprobs: Some(Logprobs::TopK(-1)),
                 ..Default::default()
             },
             SamplingLimits {
@@ -1372,11 +1378,41 @@ mod tests {
     }
 
     #[test]
+    fn lower_sampling_params_splits_logprobs_token_id_list() {
+        use serde_json::json;
+
+        let lower = |sampling_params: serde_json::Value| {
+            let sampling_params = serde_json::from_value(sampling_params).unwrap();
+            lower_sampling_params_with_limits(sampling_params, sample_sampling_limits())
+                .map(|params| (params.logprobs, params.logprob_token_ids))
+        };
+
+        // Lowers like Python's `SamplingParams`, so the engine wire is unchanged.
+        let ids = Some(vec![5, 6]);
+        assert_eq!(
+            lower(json!({"logprobs": [5, 6]})).unwrap(),
+            (None, ids.clone())
+        );
+        assert_eq!(
+            lower(json!({"logprob_token_ids": [5, 6]})).unwrap(),
+            (None, ids)
+        );
+        assert_eq!(lower(json!({"logprobs": []})).unwrap(), (Some(0), None));
+        assert_eq!(lower(json!({"logprobs": 2})).unwrap(), (Some(2), None));
+        assert_eq!(
+            lower(json!({"logprobs": [5], "logprob_token_ids": [5]}))
+                .unwrap_err()
+                .to_string(),
+            "logprob_token_ids is a deprecated alias for logprobs as a token ID list; \
+             set only one of them."
+        );
+    }
+
+    #[test]
     fn lower_sampling_params_rejects_invalid_logprob_token_ids() {
         let error = lower_sampling_params_with_limits(
             SamplingParams {
-                logprobs: Some(1),
-                logprob_token_ids: Some(vec![1000]),
+                logprobs: Some(Logprobs::TokenIds(vec![1000])),
                 ..Default::default()
             },
             sample_sampling_limits(),
