@@ -300,6 +300,12 @@ python nb_coder_driver.py --issue 27106 --notebook Ser/Z3-10-CSharp.ipynb --repo
 Tests : `test_nb_coder_step_models.py` (37). 26 mutations, toutes tuées, dont la garde de
 Hermes remplacée par `if False:` et chaque branche de `run()` relue sur l'issue brute.
 
+A seat that runs **no local engine** declares it once (`SWIFT_GATE_ENGINE=none`) and the gate
+answers `not-applicable` / exit 0 instead of `unknown` / exit 3. Otherwise `block` mode refuses
+every dispatch on such a seat and the only way out is `--gate-mode off`, which removes the
+protection on the seats that *do* have an engine. The declaration moves the verdict; an engine
+that declares itself and stays silent remains `unknown` and still refuses.
+
 ### 3.4 Agentic trace
 
 - sk-agent `conversation_id` persists per notebook build → the PR body carries it;
