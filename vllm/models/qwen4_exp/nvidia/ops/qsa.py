@@ -740,7 +740,7 @@ def qsa_sparse_paged_attention(
     compressed block IDs (-1 padded, valid entries first) and `positions`
     holds each row's query position; the kernels attend those blocks' tokens
     plus the open group's causal tail (see qsa_indexer.qsa_selected_tokens).
-    FP8 logical-index batches on Blackwell and H20 use the kernel in qsa_fp8. With
+    FP8 logical-index batches on Blackwell and Hopper use the kernel in qsa_fp8. With
     `valid_counts` (e.g. HiSparse), `indices` instead holds
     `[rows, selection_width]` resolved physical rows of the supplied cache
     view, which split-K reads without the block table.

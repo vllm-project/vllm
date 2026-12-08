@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FP8 path for QSA sparse attention on Blackwell (sm_100/sm_103) and H20.
+"""FP8 path for QSA sparse attention on Blackwell (sm_100/sm_103) and Hopper.
 
 A slot pass translates each row's logical tokens through the page table once
 for all KV heads (or fuses the lookup directly at tiny batches to avoid the
@@ -17,7 +17,6 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_scalar_specialization_rep,
 )
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
-    _is_h20,
     qsa_selected_tokens,
     qsa_selection_count,
     qsa_selection_width,
@@ -29,6 +28,11 @@ from vllm.triton_utils import tl, triton
 def _is_sm100_family() -> bool:
     """True on sm_100/sm_103 (B200/B300): enables the fp8 decode kernel."""
     return current_platform.is_device_capability_family(100)
+
+
+def _is_sm90() -> bool:
+    """True on Hopper (H20, H100, H200): enables the fp8 decode kernel."""
+    return current_platform.is_device_capability_family(90)
 
 
 # positions/token_to_req are one scalar load per row and arrive as row slices
@@ -374,11 +378,11 @@ def _qsa_sparse_paged_decode_kernel(
 
 
 def use_fp8_decode_kernel(base_programs: int, cache_dtype: torch.dtype) -> bool:
-    """All fp8 logical-index batches on Blackwell and H20 take the decode kernel."""
+    """All fp8 logical-index batches on Blackwell and Hopper take the decode kernel."""
     return (
         base_programs > 0
         and cache_dtype == torch.float8_e4m3fn
-        and (_is_sm100_family() or _is_h20())
+        and (_is_sm100_family() or _is_sm90())
     )
 
 
@@ -399,16 +403,16 @@ _DECODE_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
     (640, 64, 2, 5, False),
 )
 _DECODE_DEFAULT_CONFIG = (64, 1, 5, False)
-# Tuned on H20 (78 SMs) for the Qwen4Exp FP8 layout (top-k 512, compress 4):
-# tiny batches fuse the lookups and split-K to fill the SMs; larger batches
-# split less as the row grid alone fills waves.
-_DECODE_H20_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
-    (32, 64, 64, 3, True),
-    (64, 64, 16, 3, False),
-    (256, 64, 8, 3, False),
-    (1024, 64, 4, 3, False),
+# Tuned on H20 (78 SMs) and H100 (132 SMs) for the Qwen4Exp FP8 layout (top-k
+# 512/128, compress 4). Each entry minimizes the worst gap to the per-shape best
+# over both sweeps: tiny batches fuse the lookups and split-K to fill the SMs;
+# larger batches split less as the row grid alone fills waves.
+_DECODE_SM90_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
+    (32, 64, 64, 5, True),
+    (64, 32, 8, 5, False),
+    (256, 64, 4, 3, False),
 )
-_DECODE_H20_DEFAULT_CONFIG = (32, 1, 3, False)
+_DECODE_SM90_DEFAULT_CONFIG = (64, 1, 3, False)
 
 
 def _select_decode_config(
@@ -416,8 +420,8 @@ def _select_decode_config(
 ) -> tuple[int, int, int, int, int, bool, bool]:
     """Select (block_n, num_tiles, num_splits, num_warps, num_stages,
     fused_slots, use_pdl) for the fp8 decode kernel."""
-    if _is_h20():
-        table, default = _DECODE_H20_CONFIG_TABLE, _DECODE_H20_DEFAULT_CONFIG
+    if _is_sm90():
+        table, default = _DECODE_SM90_CONFIG_TABLE, _DECODE_SM90_DEFAULT_CONFIG
     else:
         table, default = _DECODE_CONFIG_TABLE, _DECODE_DEFAULT_CONFIG
     block_n, target_splits, num_stages, fused_slots = default
