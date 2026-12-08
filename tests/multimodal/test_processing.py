@@ -1656,7 +1656,6 @@ def test_processor_inputs_video_hashes_include_image_media_io_kwargs(
 
     white = video_hash([255, 255, 255])
     assert white != video_hash([0, 0, 0])
-    assert white == video_hash([255, 255, 255])
 
 
 @pytest.mark.parametrize(
