@@ -32,7 +32,7 @@ class TestTokenizer(TokenizerLike):
         download_dir: str | None = None,
         **kwargs,
     ) -> "TestTokenizer":
-        return TestTokenizer(path_or_repo_id)  # type: ignore
+        return TestTokenizer(path_or_repo_id)
 
     def __init__(self, path_or_repo_id: str | Path) -> None:
         super().__init__()
