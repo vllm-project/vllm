@@ -433,7 +433,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._remote_physical_blocks_per_group = {}
         w._remote_block_splits = {}
         w._push_senders = defaultdict(dict)
-        w._expired_send_reqs = set()
+        w._step_done_sending = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
         w.tp_rank = 0
         w.pcp_rank = 0
@@ -1108,6 +1108,16 @@ class TestPushWriterNotifs:
         assert evicted == ["req-done"]
         assert w._push_writer_wake.is_set()
 
+    def test_queued_heartbeat_renews_expired_lease_before_reap(self):
+        """A heartbeat forwarded before the step reaps renews the lease."""
+        w = self._pollable_worker()
+        w._lease_extension = 10
+        w._reqs_to_process.add("req")
+        w._reqs_to_send["req"] = time.perf_counter() - 1
+        w._pending_completion_notifs.put(b"HB:req")
+        assert self._step(w).finished_sending == set()
+        assert w._reqs_to_send["req"] > time.perf_counter()
+
     @staticmethod
     def _pollable_worker() -> _StubWriterWorker:
         """Stub worker with the extra base-worker state the real
@@ -1120,7 +1130,7 @@ class TestPushWriterNotifs:
         w._invalid_block_ids = queue.Queue()
         w._pending_recv_notifs = {}
         w._replicated_pcp_done_sending = set()
-        w._expired_send_reqs = set()
+        w._step_done_sending = set()
         w.use_host_buffer = False
         return w
 
