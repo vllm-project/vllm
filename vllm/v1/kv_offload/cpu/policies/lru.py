@@ -4,7 +4,6 @@ import bisect
 import heapq
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
 from itertools import chain
 
 from typing_extensions import override
@@ -135,13 +134,6 @@ class _EvictionIndex:
         self.sorted_ranks.clear()
 
 
-@dataclass(slots=True)
-class _RequestRank:
-    owner: object
-    cache_generation: int
-    rank: int
-
-
 class LRUCachePolicy(CachePolicy):
     """LRU caching policy with logical recency independent of transfer pinning.
 
@@ -169,19 +161,15 @@ class LRUCachePolicy(CachePolicy):
         self._evictable: dict[OffloadKey, bool] = {}
         self._indexes = (_EvictionIndex(), _EvictionIndex())  # unretained, retained
         self._next_rank = 0
-        self._cache_generation = 0
+        # Provisional rank of each unfinished request, by req_id.
+        self._request_ranks: dict[str, int] = {}
 
     def _get_request_rank(self, req_context: ReqContext) -> int:
-        state = req_context.get_state(_RequestRank)
-        if (
-            state is None
-            or state.owner is not self
-            or state.cache_generation != self._cache_generation
-        ):
+        rank = self._request_ranks.get(req_context.req_id)
+        if rank is None:
             self._next_rank += 1
-            state = _RequestRank(self, self._cache_generation, self._next_rank)
-            req_context.set_state(state)
-        return state.rank
+            rank = self._request_ranks[req_context.req_id] = self._next_rank
+        return rank
 
     def _unindex(self, key: OffloadKey) -> None:
         retained = self._evictable.pop(key, None)
@@ -268,6 +256,7 @@ class LRUCachePolicy(CachePolicy):
         req_context: ReqContext,
     ) -> None:
         del insertion_only_keys, reused_keys
+        self._request_ranks.pop(req_context.req_id, None)
         self._update_recency(reversed(order_request_keys(key_groups, req_context)))
 
     @override
@@ -278,7 +267,7 @@ class LRUCachePolicy(CachePolicy):
         for index in self._indexes:
             index.clear()
         self._next_rank = 0
-        self._cache_generation += 1
+        self._request_ranks.clear()
 
     @override
     def evict(

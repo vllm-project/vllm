@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
+    create_scheduler,
     create_vllm_config,
     maybe_update_block_size,
     set_mtp_config,
@@ -372,6 +373,7 @@ def test_multi_example_connector_consistency():
                 {
                     "kv_connector": "TestExampleConnector",
                     "kv_role": "kv_both",
+                    "engine_id": "storage1-engine",
                     "kv_connector_extra_config": {
                         "shared_storage_path": str(storage_1_path),
                         "name": "storage1",
@@ -591,6 +593,31 @@ def get_connector_events() -> dict[str, list[str]]:
             print(f"[ERROR] Could not read connector events for {name}: {e}")
 
     return connector_events
+
+
+@pytest.mark.cpu_test
+def test_multi_connector_child_engine_ids():
+    connectors = [
+        {
+            "kv_connector": "ExampleConnector",
+            "kv_role": "kv_both",
+            "engine_id": "child-engine",
+        },
+        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+    ]
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": connectors},
+    )
+    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+
+    assert config.kv_transfer_config is not None
+    expected_ids = ("child-engine", config.kv_transfer_config.engine_id)
+    for (_, child), expected_id in zip(child_configs, expected_ids, strict=True):
+        assert child.kv_transfer_config is not None
+        assert child.kv_transfer_config.engine_id == expected_id
+    assert connectors[0]["engine_id"] == "child-engine"
+    assert "engine_id" not in connectors[1]
 
 
 def test_engine_id_conflict():
@@ -1114,6 +1141,10 @@ def test_multi_connector_overrides_all_base_methods():
         "has_connector_metadata",
         "get_kv_connector_kv_cache_events",
         "get_joint_cache_hit",  # Joint lookup is disabled for composed connectors.
+        # MultiConnector does not support process checkpoints yet.
+        "supports_checkpoint",
+        "checkpoint_prepare",
+        "checkpoint_restore",
     }
 
     base_members = {
@@ -1514,6 +1545,37 @@ def test_multi_connector_role_follows_children(
     )
     assert config.is_kv_consumer is consumer
     assert config.is_kv_producer is producer
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize(
+    ("kv_role", "bidirectional", "expected"),
+    [
+        ("kv_consumer", False, True),
+        ("kv_producer", False, False),
+        ("kv_producer", True, True),
+    ],
+)
+def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
+    connector = "NixlConnector"
+    extra_config = {"bidirectional_kv_xfer": bidirectional}
+    if multi:
+        child = {
+            "kv_connector": connector,
+            "kv_role": kv_role,
+            "kv_connector_extra_config": extra_config,
+        }
+        connector = "MultiConnector"
+        extra_config = {"connectors": [child]}
+    scheduler = create_scheduler(
+        create_vllm_config(
+            kv_connector=connector,
+            kv_role=kv_role,
+            kv_connector_extra_config=extra_config,
+        )
+    )
+    assert scheduler.connector is not None
+    assert scheduler.connector.has_unordered_loads is expected
 
 
 @pytest.mark.skipif(
