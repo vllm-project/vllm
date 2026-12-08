@@ -59,7 +59,11 @@ class ServeSubcommand(CLISubcommand):
 
         if getattr(args, "grpc", False):
             from vllm.entrypoints.launchers.grpc_server import serve_grpc
+            from vllm.entrypoints.launchers.utils.grpc_tls import (
+                validate_grpc_tls_servicer_impl,
+            )
 
+            validate_grpc_tls_servicer_impl(args)
             uvloop.run(serve_grpc(args))
             return
 

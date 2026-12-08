@@ -453,6 +453,8 @@ You can also verify the health service manually with `grpcurl`:
 grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 ```
 
+With [gRPC TLS enabled](../usage/security.md#grpc-interface), use an `exec` probe with a TLS-capable health client such as `grpc_health_probe`. Configure it to verify the server's certificate and supply client credentials if you require mutual TLS. Kubernetes native gRPC probes use plaintext.
+
 ### Rust frontend gRPC health checks
 
 The Rust frontend is a separate server from `--grpc` above. Start it with `VLLM_USE_RUST_FRONTEND=1 vllm serve <model> --grpc-port 50051` or `vllm-rs serve <model> --grpc-port 50051`. Its gRPC port serves `grpc.health.v1.Health` and reports engine liveness and inference readiness under separate service names, so a paused engine can leave the load balancer without being restarted:

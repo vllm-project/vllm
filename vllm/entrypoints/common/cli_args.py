@@ -151,9 +151,10 @@ class BaseFrontendArgs:
     were `strict: true`. When unset, the tool parser's default level applies,
     which is `auto` for most parsers."""
     tool_server: str | None = None
-    """Comma-separated list of host:port pairs (IPv4, IPv6, or hostname).
-    Examples: 127.0.0.1:8000, [::1]:8000, localhost:1234. Or `demo` for
-    built-in demo tools (browser and Python code interpreter). WARNING:
+    """Comma-separated list of MCP SSE URLs or host:port pairs. A bare
+    host:port uses HTTP, and a URL with no path uses /sse. For example,
+    https://tools.example.com/sse or [::1]:8000. Use `demo` for built-in
+    demo tools (browser and Python code interpreter). WARNING:
     The `demo` Python tool executes model-generated code in Docker without
     network isolation by default. See the security guide for more
     information."""

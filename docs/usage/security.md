@@ -408,6 +408,8 @@ vLLM supports connecting to external tool servers via the `--tool-server` argume
 
 **Important:** No tool servers are enabled by default. They must be explicitly opted into via configuration.
 
+For a remote SSE tool server, use an explicit HTTPS endpoint such as `--tool-server https://tools.example.com/sse`. A bare `host:port` uses HTTP at `/sse` for compatibility. Separate multiple endpoints with commas.
+
 ### Built-in Demo Tools (GPT-OSS)
 
 Passing `--tool-server demo` enables built-in demo tools that work with any model that supports tool calling. The tool implementations are not part of vLLM — they are provided by the separately installed [`gpt-oss`](https://github.com/openai/gpt-oss) package. vLLM provides thin wrappers that delegate to `gpt-oss`.
@@ -465,13 +467,17 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 
 ## gRPC Interface
 
-vLLM provides optional gRPC `Inference`, `Control`, and `KvEvents` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
+The Rust frontend provides optional gRPC `Inference`, `Control`, and `KvEvents` services on a separate TCP port, enabled via `--grpc-port`. The gRPC listener binds to the same host address as the HTTP server and shares its TLS settings. The Python `--grpc` mode serves the separate `VllmEngine` API.
 
-**Warning:** The gRPC interface is **insecure by default** — it does not implement authentication, authorization, or encryption. It should be considered a private, internal interface intended for use only between co-located services within a trusted network. Do not expose the gRPC port to the public internet or untrusted clients. If you enable the gRPC interface, protect it via network-level access controls such as firewall rules, network segmentation, or deployment on an isolated private network.
+**Warning:** Both gRPC servers use plaintext by default. Keep the listener on a private interface and restrict access to trusted clients. Server-side TLS encrypts the connection and authenticates the server. Use mutual TLS if you also need to authenticate clients at the transport layer.
+
+For Python gRPC, pass `--ssl-certfile` and `--ssl-keyfile` to enable TLS. A combined certificate and private key PEM can be supplied via `--ssl-certfile` alone. To require a client certificate, set `--ssl-cert-reqs 2` and provide `--ssl-ca-certs`. Python gRPC uses static `grpcio` credentials. Optional client certificates (`--ssl-cert-reqs 1`), `--ssl-ciphers`, and `--enable-ssl-refresh` are unsupported in this mode.
+
+If the installed SMG servicer defaults to its Rust implementation, select the Python implementation with `SMG_VLLM_SERVICER_IMPL=python` when using these TLS flags.
 
 ### Security Implications
 
-An attacker who can reach the gRPC port can:
+On the Rust frontend, an unauthorized client who can access the gRPC services can:
 
 1. **Run arbitrary inference** via the `Generate` and `GenerateStream` RPCs without any credentials
 2. **Mutate engine state** by pausing generation, sleeping the engine, or initiating configured RL weight updates through the `Control` service
@@ -513,6 +519,44 @@ Most cache paths default to subdirectories under a single root. Changing `VLLM_C
 - **Restrict file permissions** on `VLLM_CACHE_ROOT` (and any other cache directories used by dependencies, such as `~/.triton` if compile caching is disabled) so that only the vLLM process owner can read and write to them.
 - **Do not copy cache contents from untrusted sources.** If you distribute cache artifacts between environments, ensure they originate from a trusted build pipeline.
 - **Container deployments:** If mounting cache directories into containers, ensure the volume source is trusted.
+
+## Post-quantum TLS
+
+Deploy TLS 1.3 with a provider and clients that support a [hybrid key agreement group](https://www.rfc-editor.org/rfc/rfc10024.html) such as `X25519MLKEM768`. Configure the component that terminates TLS. When a gateway terminates TLS, verify the client-to-gateway connection and each upstream connection separately.
+
+The Python HTTP frontend uses the OpenSSL linked to Python. The Rust HTTP and gRPC listeners use the OpenSSL linked to the Rust binary. For OpenSSL 3.5 or later, the following process-level configuration restricts OpenSSL TLS contexts to TLS 1.3 and the hybrid group. Set `OPENSSL_CONF` before starting the process. This can affect outbound OpenSSL connections in the same process, so check that their peers support the policy. `--ssl-ciphers` configures cipher suites for TLS 1.2 and earlier.
+
+```ini
+openssl_conf = initialization
+
+[initialization]
+ssl_conf = ssl_configuration
+
+[ssl_configuration]
+system_default = hybrid_tls
+
+[hybrid_tls]
+MinProtocol = TLSv1.3
+Groups = X25519MLKEM768
+```
+
+Use a recent OpenSSL client to verify the hostname, certificate chain, and negotiated group against the deployed listener. If you require hybrid key agreement, repeat the probe with a classical-only group such as `P-256` and confirm that the handshake fails.
+
+```bash
+openssl s_client -connect inference.example.com:443 -servername inference.example.com \
+  -verify_hostname inference.example.com -verify_return_error -CAfile ca.pem \
+  -tls1_3 -groups X25519MLKEM768 -brief </dev/null
+```
+
+For gRPC, add `-alpn h2`. Python `--grpc` inherits the capabilities and policy of the `grpcio` build. Probe its listener independently of the Python HTTP frontend. Key agreement and certificate authentication are separate. If you require post-quantum authentication, also verify the peer's certificate chain and handshake signature algorithm.
+
+To check an image's Python HTTP stack without a GPU or a model, run this from the repository root with the image already available to Docker. The test checks a verified TLS 1.3 connection, a hybrid-only connection, and rejection of a classical-only peer under strict policy. Without `--require-hybrid`, images with an older linked OpenSSL run the basic TLS check and report the unavailable hybrid check.
+
+```bash
+bash .buildkite/scripts/test-release-image-tls.sh IMAGE --require-hybrid
+```
+
+Cluster traffic follows its own [transport and network configuration](#inter-node-communication). Verify engine RPC, KV transfers, and any direct accelerator fabric that carries sensitive data.
 
 ## FIPS Compatibility
 

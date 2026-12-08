@@ -4,15 +4,14 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from argparse import Namespace
+from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
 from openai import OpenAI
 from openai_harmony import Message, ToolDescription, ToolNamespaceConfig
 
-import vllm.entrypoints.mcp.tool_server as tool_server_module
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.mcp.tool_server import (
     MCPToolServer,
@@ -46,21 +45,69 @@ _PYTHON_TOOL_INSTRUCTION = (
 
 @pytest.mark.asyncio
 async def test_init_tool_server_without_configuration():
-    args = SimpleNamespace(tool_server=None)
+    args = Namespace(tool_server=None)
 
     assert await init_tool_server(args) is None
 
 
 @pytest.mark.asyncio
-async def test_init_tool_server_with_mcp_url(monkeypatch: pytest.MonkeyPatch):
-    server = MagicMock()
-    server.add_tool_server = AsyncMock()
-    monkeypatch.setattr(tool_server_module, "MCPToolServer", lambda: server)
+@pytest.mark.parametrize(
+    ("configured_url", "sse_url"),
+    [
+        ("mcp.test:8000", "http://mcp.test:8000/sse"),
+        ("[::1]:8000", "http://[::1]:8000/sse"),
+        ("http://mcp.test:8000", "http://mcp.test:8000/sse"),
+        ("https://mcp.test", "https://mcp.test/sse"),
+        (
+            "https://mcp.test/custom/sse?scope=test",
+            "https://mcp.test/custom/sse?scope=test",
+        ),
+    ],
+)
+async def test_init_tool_server_with_mcp_url(monkeypatch, configured_url, sse_url):
+    """Discovery and tool calls use the configured SSE endpoint."""
+    from mcp import types
+    from mcp.client._memory import InMemoryTransport
+    from mcp.server import MCPServer
 
-    result = await init_tool_server(SimpleNamespace(tool_server="http://mcp.test"))
+    external_server = MCPServer("test_server", instructions="Test tools")
 
-    assert result is server
-    server.add_tool_server.assert_awaited_once_with("http://mcp.test")
+    @external_server.tool(description="Say hello")
+    def hello() -> str:
+        return "hello"
+
+    @asynccontextmanager
+    async def sse_client(url, headers=None):
+        assert url == sse_url
+        async with InMemoryTransport(external_server) as client:
+            yield client
+
+    monkeypatch.setattr("mcp.client.sse.sse_client", sse_client)
+    tool_server = await init_tool_server(Namespace(tool_server=configured_url))
+    assert tool_server is not None
+    assert tool_server.has_tool("test_server")
+    async with tool_server.new_session("test_server", "session-id") as session:
+        result = await session.call_tool("hello", {})
+    assert result.content == [types.TextContent(type="text", text="hello")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured_url",
+    [
+        "file:///tmp/sse",
+        "https:/mcp.test/sse",
+        "https://user@mcp.test/sse",
+        "https://mcp.test/sse#fragment",
+    ],
+)
+async def test_init_tool_server_rejects_invalid_mcp_url(monkeypatch, configured_url):
+    def unexpected_connection(*args, **kwargs):
+        pytest.fail("An invalid MCP URL must be rejected before connecting")
+
+    monkeypatch.setattr("mcp.client.sse.sse_client", unexpected_connection)
+    with pytest.raises(ValueError, match=r"MCP tool server (?:URL )?must"):
+        await init_tool_server(Namespace(tool_server=configured_url))
 
 
 @pytest.mark.skip_global_cleanup
