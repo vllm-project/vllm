@@ -340,30 +340,6 @@ def derive_aiter_quant_type(quant_config: FusedMoEQuantConfig) -> AiterQuantType
     return AiterQuantType.NO
 
 
-def aiter_mxfp4_activation_keys(
-    moe_config: FusedMoEConfig,
-) -> tuple[QuantKey | None, ...]:
-    """Activations the interleaved AITER MXFP4 MoE kernels run for this layer's
-    layout."""
-    from vllm.platforms.rocm import on_gfx950
-
-    if moe_config.use_mxfp4_w4a4_dsv4:
-        # The separated DeepSeek-V4 path explicitly overrides AITER's dtype to MXFP4.
-        return (kMxfp4Dynamic,) if on_gfx950() else ()
-    if moe_config.activation == MoEActivation.SITU:
-        # SiTUv2 selects its dtype before the interleaved activation switch:
-        # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1109-L1121
-        mode = rocm_aiter_ops.get_fused_moe_situv2_activation()
-        if mode == "a16w4":
-            return (None,)
-        key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(mode)
-        return (key,) if key is not None and on_gfx950() else ()
-    # AITER switches the interleaved activations between BF16 and MXFP8 on gfx950
-    # only:
-    # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1128-L1132
-    return (None, kMxfp8Dynamic) if on_gfx950() else (None,)
-
-
 def aiter_mxfp4_q_dtype_a(
     moe_config: FusedMoEConfig, mxfp4_backend: "Mxfp4MoeBackend"
 ) -> torch.dtype | None:
@@ -395,10 +371,10 @@ def aiter_mxfp4_q_dtype_a(
 def mxfp4_w4a16_extra_kwargs(
     quant_config: FusedMoEQuantConfig,
     moe_config: FusedMoEConfig,
-    use_mxfp8: bool = False,
     q_dtype_a: torch.dtype | None = None,
 ) -> dict:
-    """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it."""
+    """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it;
+    `q_dtype_a` from `aiter_mxfp4_q_dtype_a`."""
     if not quant_config.use_mxfp4_w4a16:
         return {}
 
@@ -420,10 +396,10 @@ def mxfp4_w4a16_extra_kwargs(
         "bias2": quant_config.w2_bias,
     }
     if moe_config.activation != MoEActivation.SITU:
-        if use_mxfp8 or quant_config.deferred_activation_key == kMxfp8Dynamic:
-            kwargs["q_dtype_a"] = kMxfp8Dynamic.dtype
-        elif q_dtype_a is not None:
-            # The dtype backend selection picked, e.g. BF16 for `AITER_MXFP4_BF16`.
+        if quant_config.deferred_activation_key == kMxfp8Dynamic:
+            # MoRI EPv1 already quantized the activations before dispatch.
+            q_dtype_a = kMxfp8Dynamic.dtype
+        if q_dtype_a is not None:
             kwargs["q_dtype_a"] = q_dtype_a
     return kwargs
 
@@ -927,16 +903,10 @@ class AiterMxfp4Experts(AiterExperts):
         if not supported:
             return supported, reason
         # SiTUv2 (`VLLM_ROCM_USE_AITER_MOE_SITUV2`) and the separated DeepSeek-V4
-        # A4W4 layout run MXFP4 activations whatever the layer requests.
-        if (
-            moe_config.activation == MoEActivation.SITU
-            or moe_config.use_mxfp4_w4a4_dsv4
-            or activation_key == kMxfp4Dynamic
-        ):
-            return True, None
-        # The interleaved kernels switch between BF16 and MXFP8 on gfx950 only.
-        if activation_key not in aiter_mxfp4_activation_keys(moe_config):
-            return False, f"this layer's layout cannot run activation={activation_key}"
+        # A4W4 layout compute their own dtype whatever the layer requests, so
+        # only the interleaved kernels' BF16/MXFP8 switch is left to check, and
+        # `_supports_quant_scheme` above already did. A mismatched explicit
+        # request is rejected in `_aiter_deferred_activation_key`.
         return True, None
 
     def _extra_fused_moe_kwargs(self) -> dict:

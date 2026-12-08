@@ -277,10 +277,8 @@ def test_dsv41_flash_no_prequantized_input_without_mori_epv1(
     quant_config = _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, moe=moe)
 
     assert quant_config.deferred_activation_key is None
-    assert (
-        mxfp4_w4a16_extra_kwargs(quant_config, moe, use_mxfp8=True)["q_dtype_a"]
-        == kMxfp8Dynamic.dtype
-    )
+    kwargs = mxfp4_w4a16_extra_kwargs(quant_config, moe, q_dtype_a=kMxfp8Dynamic.dtype)
+    assert kwargs["q_dtype_a"] == kMxfp8Dynamic.dtype
 
 
 @requires_aiter_on_gfx950

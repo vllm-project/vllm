@@ -687,7 +687,6 @@ def _warn_on_bf16_fallback(
         requested_activation_key is not None
         and not _applies_requested_activation(backend, requested_activation_key)
         and _backend_activation_key(backend) is None
-        and backend != Mxfp4MoeBackend.AITER_MXFP4_MXFP8
     ):
         logger.warning_once(
             "No Mxfp4 MoE backend supports activation=%s for the deployment "
