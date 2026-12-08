@@ -1029,7 +1029,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB", "256")
     ),
     # Whether to allow HTTP redirects when fetching from media URLs.
-    # Default to True
+    # Default to True. When False, a media URL that answers a 3xx is refused.
     "VLLM_MEDIA_URL_ALLOW_REDIRECTS": lambda: bool(
         int(os.getenv("VLLM_MEDIA_URL_ALLOW_REDIRECTS", "1"))
     ),
