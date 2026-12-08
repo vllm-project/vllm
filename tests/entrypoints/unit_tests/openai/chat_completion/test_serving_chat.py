@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -573,6 +574,66 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     )
 
     assert prompts == [[7, 8], [7, 8]]
+
+
+@pytest.mark.asyncio
+async def test_chat_full_generator_parse_runs_off_event_loop():
+    parser_started = threading.Event()
+    parser_release = threading.Event()
+    parser_thread_id: int | None = None
+    parser_released = False
+
+    class BlockingParser:
+        tool_parser_cls = None
+
+        def set_prompt_token_ids(self, prompt_token_ids):
+            pass
+
+        def parse(self, model_output, request, **kwargs):
+            nonlocal parser_released, parser_thread_id
+            parser_thread_id = threading.get_ident()
+            parser_started.set()
+            parser_released = parser_release.wait(timeout=1)
+            return None, model_output, None
+
+        def count_reasoning_tokens(self, token_ids):
+            return 0
+
+    parser = BlockingParser()
+    heartbeat = asyncio.Event()
+
+    async def heartbeat_task():
+        await asyncio.to_thread(parser_started.wait)
+        heartbeat.set()
+        parser_release.set()
+
+    serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
+    response_task = asyncio.create_task(
+        serving.chat_completion_full_generator(
+            ChatCompletionRequest(
+                model="test-model",
+                messages=[{"role": "user", "content": "Test prompt"}],
+                max_tokens=10,
+            ),
+            _single_request_output(_make_metrics_request_output()),
+            "chatcmpl-test-id",
+            "test-model",
+            conversation=[{"role": "user", "content": "Test"}],
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+            parser=parser,
+        )
+    )
+    heartbeat_task_handle = asyncio.create_task(heartbeat_task())
+
+    await asyncio.wait_for(heartbeat.wait(), timeout=2)
+    response = await response_task
+    await heartbeat_task_handle
+
+    assert parser_thread_id != threading.get_ident()
+    assert parser_released
+    assert not isinstance(response, ErrorResponse)
+    assert response.choices[0].message.content == "Hello"
 
 
 @pytest.mark.asyncio
