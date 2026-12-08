@@ -170,6 +170,14 @@ OPT_FIN_ONE = 65536
 #        payload is the flag); sentinel builds with OPT_SENT_FINAL only
 OPT_SD_NODRAIN = 524288
 OPT_AR_TOK = 67108864
+# 134217728 K2's load steps (bit-exact: the same words into the same registers
+#        and LDS words): the long wait for INTER on one pair a thread of one
+#        wave before the full poll; INTER and its scale codes polled two pairs
+#        a load; the down task's scale codes of steps 0 and 1 from one load
+#        (bytes of one dword); no look-ahead batch / task issued after a wave's
+#        last down batch / a CTA's last ug task
+OPT_LEAN = 134217728
+LEAN_ON = (1, 15)  # the light poll's waves; 1 scale dword, 2 pairs, 4 down, 8 ug
 AR_TOK_MODE = 4
 K2_OPT = (
     OPT_SENTS
@@ -190,7 +198,7 @@ K2_OPT_NEW = (
     OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
 )
 # bits the switch may add that are not in K2_OPT (off at -1)
-K2_OPT_MORE = OPT_SD_NODRAIN
+K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
 
 _STREAM = fx.Stream(None)
@@ -588,6 +596,7 @@ def build(key: K2Build):
     h_late = bool(key.opt & OPT_H_LATE) and key.experts
     pad_lq = few and bool(key.opt & OPT_LDS_PAD)
     pad_ip = k2b.inter_lds(s) and bool(key.opt & OPT_LDS_PAD)
+    lean = LEAN_ON[1] if key.opt & OPT_LEAN else 0
     nkof = k2b.max_u(s) * s if few else 1
     nslot = 1 if few else k2b.max_u(s) + 1
     npick = 1 if few else s * k2b.TOPK
@@ -897,6 +906,8 @@ def build(key: K2Build):
         # the OPT_* bits' switches and regions
         c["tag_x"] = bool(key.opt & OPT_TAG_X)
         c["batch"] = bool(key.opt & OPT_BATCH)
+        c["inter_light"] = LEAN_ON[0] if lean else 0
+        c["lean"] = lean
         c["pad_lq"] = pad_lq
         c["pad_ip"] = pad_ip
         c["down_batch"] = 2 if key.opt & OPT_DOWN2 else k2b.DOWN_BATCH
@@ -1156,12 +1167,23 @@ def build(key: K2Build):
             # whose early work ends first (the AttnRes / route CTAs start ug last)
             task = BLOCKS - 1 - bid
             ops = k2b.ug_loads(c, fx.min(task, last))
-            while task < total:
-                nxt = task + BLOCKS
-                ops_n = k2b.ug_loads(c, fx.min(nxt, last))
-                k2b.stage_ug(c, task, ops)
-                task = nxt
-                ops = ops_n
+            if const_expr(bool(lean & 8)):
+                # (OPT_LEAN) the CTA's last task issues no task after it
+                while task + BLOCKS < total:
+                    nxt = task + BLOCKS
+                    ops_n = k2b.ug_loads(c, nxt)
+                    k2b.stage_ug(c, task, ops)
+                    task = nxt
+                    ops = ops_n
+                if task < total:
+                    k2b.stage_ug(c, task, ops)
+            else:
+                while task < total:
+                    nxt = task + BLOCKS
+                    ops_n = k2b.ug_loads(c, fx.min(nxt, last))
+                    k2b.stage_ug(c, task, ops)
+                    task = nxt
+                    ops = ops_n
             stamp(on, tls, tid, 3)
             if const_expr(h_late):
                 if bid < NA:
