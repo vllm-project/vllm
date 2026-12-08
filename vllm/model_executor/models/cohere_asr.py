@@ -3,14 +3,14 @@
 
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import regex as re
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import PreTrainedConfig
+from transformers import BatchFeature, PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, SpeechToTextConfig, VllmConfig
@@ -71,6 +71,7 @@ from vllm.transformers_utils.processors.cohere_asr import (
     INF_VAL,
     CohereASRFeatureExtractor,
     CohereASRProcessor,
+    FilterbankFeatures,
 )
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -2880,16 +2881,41 @@ class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessing
 
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
 
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        # The log-mel runs in the model, on the GPU (CohereAsrForConditionalGeneration
+        # ._compute_log_mel); the HF processor only tokenizes the text. The
+        # resampled waveform is added after the HF processor's outputs are cast
+        # to the model dtype, so it stays float32.
+        hf_data = dict(hf_data)
+        audios = cast(Sequence[Any], hf_data.pop("audio", None) or [])
+        if "text" in hf_data:
+            processed = super()._call_hf_processor(hf_data, hf_kwargs)
+        else:
+            processed = BatchFeature()
+        waveforms = [
+            torch.from_numpy(np.ascontiguousarray(audio, dtype=np.float32))
+            for audio in audios
+        ]
+        processed["audio_pcm"] = waveforms
+        processed["audio_num_samples"] = torch.tensor(
+            [w.shape[-1] for w in waveforms], dtype=torch.long
+        )
+        return processed
+
     def _get_mm_fields_config(
         self,
         hf_inputs,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
         return dict(
-            input_features=MultiModalFieldConfig.batched("audio"),
-            # Host-side lengths let the encoder size its packed frames without
-            # waiting for the device.
-            length=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
+            audio_pcm=MultiModalFieldConfig.batched("audio"),
+            # Host-side sample counts give the frame counts without waiting for
+            # the device.
+            audio_num_samples=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
 
     def _get_prompt_updates(
@@ -3238,9 +3264,70 @@ class CohereAsrForConditionalGeneration(
 
         return out
 
+    def _log_mel_module(self, device: torch.device) -> FilterbankFeatures:
+        """The log-mel front end on `device`, built from the same settings as
+        the processor's feature extractor. It is kept out of the module tree,
+        so the model's dtype cast doesn't touch it (it computes in float32)
+        and weight loading doesn't see it."""
+        module = self.__dict__.get("_log_mel")
+        if module is None or module.fb.device != device:
+            if get_asr_arch_version(self.config) == 2:
+                extractor = CohereASRProcessingInfo._v2_feature_extractor(
+                    self.config.feature_extractor
+                )
+            else:
+                extractor = CohereASRProcessingInfo._v1_feature_extractor(self.config)
+            module = extractor.filterbank.to(device)
+            # Dither noise must be drawn on the device.
+            module.generator = torch.Generator(device=device)
+            module.generator.manual_seed(0)
+            self.__dict__["_log_mel"] = module
+        return module
+
+    def _compute_log_mel(
+        self,
+        audio_pcm: torch.Tensor | list[torch.Tensor],
+        num_samples: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Log-mel features of a batch of float32 waveforms, in one padded call
+        on the GPU. Returns the features in the model dtype and the frame counts
+        on the host (computed from the host sample counts, so no sync)."""
+        num_samples_cpu = num_samples.reshape(-1).to("cpu", torch.long)
+        waveforms = (
+            list(audio_pcm) if isinstance(audio_pcm, torch.Tensor) else audio_pcm
+        )
+        device = self.proj_out.weight.device
+        module = self._log_mel_module(device)
+        audio = torch.zeros(
+            len(waveforms),
+            int(num_samples_cpu.max()),
+            dtype=torch.float32,
+            device=device,
+        )
+        for row, waveform in enumerate(waveforms):
+            num = int(num_samples_cpu[row])
+            audio[row, :num] = waveform.reshape(-1)[:num].to(
+                device=device, dtype=torch.float32
+            )
+        lengths = async_tensor_h2d(num_samples_cpu, device=device, dtype=torch.long)
+        # Run the processor's @torch.compile'd forward eagerly: batch size and
+        # length change every step, so compiling would recompile repeatedly,
+        # and it measured no faster.
+        forward = FilterbankFeatures.forward._torchdynamo_orig_callable
+        with torch.no_grad():
+            features, _ = forward(module, audio, lengths)
+        return features.to(self.dtype), module.get_seq_len(num_samples_cpu)
+
     def _parse_and_validate_audio_input(
         self, **kwargs: object
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        audio_pcm = kwargs.pop("audio_pcm", None)
+        if audio_pcm is not None:
+            num_samples = kwargs.pop("audio_num_samples", None)
+            if not isinstance(num_samples, torch.Tensor):
+                raise ValueError("Audio sample counts must be a tensor.")
+            return self._compute_log_mel(audio_pcm, num_samples)
+
         input_features = kwargs.pop("input_features", None)
         length = kwargs.pop("length", None)
 
