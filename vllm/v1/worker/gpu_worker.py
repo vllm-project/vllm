@@ -51,6 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.parallel_state import (
     checkpoint_prepare_distributed_state,
     checkpoint_restore_distributed_state,
+    get_engram_dp_group,
     get_pcp_group,
     get_pp_group,
     get_tp_group,
@@ -929,6 +930,12 @@ class Worker(WorkerBase):
     @instrument(span_name="Allocate KV cache")
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
+        # Connector init prefaults the CPU offload tier, so no rank may reach
+        # it while a sibling still holds the checkpoint's file mappings.
+        engram_group = get_engram_dp_group()
+        if engram_group is not None:
+            torch.distributed.barrier(group=engram_group.cpu_group)
+
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks

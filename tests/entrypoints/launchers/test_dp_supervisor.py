@@ -180,6 +180,19 @@ def test_build_multi_port_external_lb_child_args_sets_external_rank_server():
     assert child_args.api_server_count == 1
 
 
+def test_build_multi_port_external_lb_child_args_slices_numa_binding():
+    args = _make_unit_args(
+        data_parallel_start_rank=8,
+        api_server_count=None,
+        numa_bind_nodes=[0, 0, 1, 1],
+        numa_bind_cpus=["0-3", "4-7", "8-11", "12-15"],
+    )
+    child_args = _build_vllm_dp_server_args(args, local_rank=2)
+
+    assert child_args.numa_bind_nodes == [1]
+    assert child_args.numa_bind_cpus == ["8-11"]
+
+
 def test_run_vllm_dp_server_uses_python_server_by_default(monkeypatch):
     calls: list[str] = []
 

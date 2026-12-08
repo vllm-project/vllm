@@ -102,6 +102,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 self.decoder_kv_blocks_ttl,
             )
         )
+        # P-side: finished blocks must outlive the decode side's scheduling
+        # delay, which at high concurrency runs far past the transfer lease.
+        self._push_block_hold: float = max(
+            self._kv_lease_duration, self._push_registration_timeout
+        )
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -295,10 +300,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 "NixlPushConnector request_finished(%s) waiting for %d seconds "
                 "before releasing blocks",
                 request.request_id,
-                self._kv_lease_duration,
+                self._push_block_hold,
             )
             self._reqs_need_send[request.request_id] = (
-                time.perf_counter() + self._kv_lease_duration
+                time.perf_counter() + self._push_block_hold
             )
 
             block_ids = self.get_exchange_clipped_blocks(block_ids)
