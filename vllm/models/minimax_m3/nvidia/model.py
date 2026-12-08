@@ -108,7 +108,6 @@ from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
-    sp_reduce_scatter,
     sp_shard,
 )
 from vllm.models.minimax_m3.common.encoder_cudagraph import (
@@ -139,11 +138,10 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from .ops.gemm_rs import MiniMaxM3GemmRsArMMRSKernel  # noqa: F401  # registers the kernel on MMRSFactory
 from .specialized_decode import specialized_decode_config
 
 if TYPE_CHECKING:
-    from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
-
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
@@ -154,11 +152,6 @@ logger = init_logger(__name__)
 FUSED_MOE_FINALIZE_MAX_TOKENS = 32
 
 _QKV_FUSED_EPILOGUE_MIN_TOKENS = 512
-
-# Smallest batch whose o_proj/down_proj runs the fused GEMM-RS kernel. Below
-# it, the GEMM followed by sp_reduce_scatter is as fast (TP4 GB300, see
-# benchmarks/kernels/benchmark_gemm_rs_ar.py --model minimax_m3).
-_GEMM_RS_MIN_TOKENS = 1024
 
 
 def _supports_qkv_fused_epilogue(attn: "MiniMaxM3SparseAttention") -> bool:
@@ -237,55 +230,6 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
         parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
     )
-
-
-def _maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
-    if not (use_sequence_parallel and envs.VLLM_ENABLE_GEMM_RS):
-        return False
-    max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    if max_num_batched_tokens < _GEMM_RS_MIN_TOKENS:
-        logger.info_once(
-            "MiniMax-M3 GEMM-RS is disabled because max_num_batched_tokens=%d is "
-            "below its %d-token dispatch threshold.",
-            max_num_batched_tokens,
-            _GEMM_RS_MIN_TOKENS,
-        )
-        return False
-
-    from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
-        maybe_init_gemm_rs_ar,
-    )
-
-    hidden_size = vllm_config.model_config.hf_text_config.hidden_size
-    if not maybe_init_gemm_rs_ar(vllm_config, N=hidden_size, all_reduce=False):
-        return False
-    logger.info_once("To disable MiniMax-M3 GEMM-RS, set VLLM_ENABLE_GEMM_RS=0.")
-    return True
-
-
-def _bind_gemm_rs(linear: RowParallelLinear) -> "GemmRsAr | None":
-    from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
-        get_gemm_rs_ar,
-    )
-
-    gemm_rs = get_gemm_rs_ar()
-    if gemm_rs.can_run(linear):
-        return gemm_rs
-    gemm_rs.warn_incompatible_projection()
-    return None
-
-
-def _row_parallel_reduce_scatter(
-    x: torch.Tensor | QuantizedActivation,
-    linear: RowParallelLinear,
-    gemm_rs: "GemmRsAr | None",
-) -> torch.Tensor:
-    """`linear` followed by a reduce-scatter to this rank's token shard."""
-    num_tokens = x.orig_shape[0] if isinstance(x, QuantizedActivation) else x.shape[0]
-    if gemm_rs is not None and num_tokens >= _GEMM_RS_MIN_TOKENS:
-        return gemm_rs.apply(x, linear)
-    x, _ = linear(x)
-    return sp_reduce_scatter(x)
 
 
 # MiniMax-M3.1 QAT quantizes the FC2 input with a fixed global scale of 16;
@@ -414,7 +358,6 @@ class MiniMaxM3MLP(nn.Module):
         reduce_results: bool = True,
         disable_tp: bool = False,
         use_sequence_parallel: bool = False,
-        run_gemm_rs: bool = False,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -432,15 +375,13 @@ class MiniMaxM3MLP(nn.Module):
             config.hidden_size,
             bias=False,
             quant_config=quant_config,
-            # Under SP the forward reduce-scatters the output itself.
+            # Under SP the layer owns the output reduce-scatter: fused
+            # through the bound MMRS kernel when it accepts the forward,
+            # explicit inside the layer otherwise.
             reduce_results=reduce_results and not use_sequence_parallel,
+            fused_gemm_comms=use_sequence_parallel,
             disable_tp=disable_tp,
             prefix=f"{prefix}.down_proj",
-        )
-        self.gemm_rs = (
-            _bind_gemm_rs(self.down_proj)
-            if use_sequence_parallel and run_gemm_rs
-            else None
         )
         # gate * sigmoid(alpha * gate) * (up + 1), with both halves clamped.
         self.act_fn = SiluAndMulWithClamp(
@@ -479,8 +420,7 @@ class MiniMaxM3MLP(nn.Module):
         else:
             gate_up, _ = self.gate_up_proj(x)
             x = self.act_fn(gate_up)
-        if self.use_sequence_parallel:
-            return _row_parallel_reduce_scatter(x, self.down_proj, self.gemm_rs)
+        # Under SP the down_proj layer owns the output reduce-scatter.
         x, _ = self.down_proj(x)
         return x
 
@@ -744,7 +684,6 @@ class MiniMaxM3Attention(nn.Module):
         prefix: str = "",
         cache_config: CacheConfig | None = None,
         use_sequence_parallel: bool = False,
-        run_gemm_rs: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -773,23 +712,20 @@ class MiniMaxM3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
-        # reduce_results=False: under sequence parallelism o_proj reduce-scatters
-        # in forward; otherwise the all-reduce is fused with the following
+        # reduce_results=False: under sequence parallelism o_proj owns the
+        # reduce-scatter (fused through its bound MMRS kernel when it accepts
+        # the forward); otherwise the all-reduce is fused with the following
         # post_attention_layernorm via fused_allreduce_gemma_rms_norm.
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             reduce_results=False,
+            fused_gemm_comms=use_sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
         self.use_sequence_parallel = use_sequence_parallel
-        self.gemm_rs = (
-            _bind_gemm_rs(self.o_proj)
-            if use_sequence_parallel and run_gemm_rs
-            else None
-        )
 
         # Per-head QK norm (qk_norm_type == "per_head", use_gemma_norm == True).
         self.q_norm = MiniMAXGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -834,8 +770,9 @@ class MiniMaxM3Attention(nn.Module):
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         attn_output = self.attn(q, k, v)
-        if self.use_sequence_parallel:
-            return _row_parallel_reduce_scatter(attn_output, self.o_proj, self.gemm_rs)
+        # Under SP the o_proj layer owns the output reduce-scatter (fused
+        # through its MMRS kernel when it accepts the forward, explicit
+        # inside the layer otherwise).
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -865,7 +802,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         cache_config: CacheConfig | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
         use_sequence_parallel: bool = False,
-        run_gemm_rs: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -905,23 +841,20 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
-        # reduce_results=False: under sequence parallelism o_proj reduce-scatters
-        # in forward; otherwise the all-reduce is fused with the following
+        # reduce_results=False: under sequence parallelism o_proj owns the
+        # reduce-scatter (fused through its bound MMRS kernel when it accepts
+        # the forward); otherwise the all-reduce is fused with the following
         # post_attention_layernorm via fused_allreduce_gemma_rms_norm.
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             reduce_results=False,
+            fused_gemm_comms=use_sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
         self.use_sequence_parallel = use_sequence_parallel
-        self.gemm_rs = (
-            _bind_gemm_rs(self.o_proj)
-            if use_sequence_parallel and run_gemm_rs
-            else None
-        )
 
         # Per-head QK norm (qk_norm_type == "per_head", use_gemma_norm == True).
         self.q_norm = MiniMAXGemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -1207,8 +1140,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
         output = torch.empty((num_tokens, self.q_size), dtype=dtype, device=device)
         attn_output = self._run_attention(q, index_q, output)
-        if self.use_sequence_parallel:
-            return _row_parallel_reduce_scatter(attn_output, self.o_proj, self.gemm_rs)
+        # Under SP the o_proj layer owns the output reduce-scatter (fused
+        # through its MMRS kernel when it accepts the forward, explicit
+        # inside the layer otherwise).
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -1236,7 +1170,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
         force_moe: bool = False,
         is_mtp_block: bool = False,
         topk_indices_buffer: torch.Tensor | None = None,
-        run_gemm_rs: bool = False,
     ) -> None:
         super().__init__()
         self.use_sequence_parallel = (
@@ -1273,7 +1206,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 cache_config=cache_config,
                 topk_indices_buffer=topk_indices_buffer,
                 use_sequence_parallel=self.use_sequence_parallel,
-                run_gemm_rs=run_gemm_rs,
             )
         else:
             self.self_attn = MiniMaxM3Attention(
@@ -1283,7 +1215,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 cache_config=cache_config,
                 use_sequence_parallel=self.use_sequence_parallel,
-                run_gemm_rs=run_gemm_rs,
             )
 
         # Dense layers store the FFN under `mlp`; MoE layers under
@@ -1318,7 +1249,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 reduce_results=reduce_results,
                 use_sequence_parallel=self.use_sequence_parallel,
-                run_gemm_rs=run_gemm_rs,
             )
 
         # config.use_gemma_norm is True for M3 -> Gemma-style RMSNorm.
@@ -1429,7 +1359,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self.config = config
         self.use_mega_moe = _use_mega_moe(vllm_config)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
-        run_gemm_rs = _maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
         self.vocab_size = config.vocab_size
 
@@ -1470,7 +1399,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
-                run_gemm_rs=run_gemm_rs,
             ),
             prefix=f"{prefix}.layers",
         )

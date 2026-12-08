@@ -602,7 +602,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         vllm_config: VllmConfig,
         prefix: str = "",
         aux_stream: torch.cuda.Stream | None = None,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
+        fused_gemm_comms: bool = False,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
         self.use_recoverssm = self.cache_config.use_kda_recoverssm
@@ -919,19 +920,26 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self.hidden_size,
             bias=False,
             quant_config=self.quant_config,
+            # Under sequence parallel the layer owns the reduce-scatter at
+            # its output: fused through the bound MMRS kernel when it
+            # accepts the forward, explicit otherwise.
+            reduce_results=not fused_gemm_comms,
+            fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.o_proj",
         )
-        self.gemm_rs_ar = None
-        if run_gemm_rs_ar:
+        self.gemm_ar = None
+        # The replicated-token GEMM-AR stays model-side; the sequence
+        # parallel reduce-scatter is covered by the MMRS kernel above.
+        if run_gemm_ar and not fused_gemm_comms:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
                 get_gemm_rs_ar,
             )
 
-            gemm_rs_ar = get_gemm_rs_ar()
-            if gemm_rs_ar.can_run(self.o_proj):
-                self.gemm_rs_ar = gemm_rs_ar
+            gemm_ar = get_gemm_rs_ar()
+            if gemm_ar.can_run(self.o_proj):
+                self.gemm_ar = gemm_ar
             else:
-                gemm_rs_ar.warn_incompatible_projection()
+                gemm_ar.warn_incompatible_projection()
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -1000,8 +1008,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             core_attn_out=core_attn_out,
         )
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(core_attn_out):
-            return self.gemm_rs_ar.apply(core_attn_out, self.o_proj)
+        if self.gemm_ar is not None and self.gemm_ar.should_run(core_attn_out):
+            return self.gemm_ar.apply(core_attn_out, self.o_proj)
         return self.o_proj(core_attn_out)[0]
 
     def _recoverssm_verify(

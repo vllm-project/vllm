@@ -4,7 +4,7 @@
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.nn.parameter import Parameter
@@ -15,15 +15,20 @@ from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.kernels.linear.agmm import AGMMFactory, AGMMKernel
+from vllm.model_executor.kernels.linear.mmrs import MMRSFactory, MMRSKernel
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
@@ -47,6 +52,9 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
+
+if TYPE_CHECKING:
+    from vllm.forward_context import ForwardContext
 
 logger = init_logger(__name__)
 
@@ -251,6 +259,48 @@ def apply_flattened(
     if x.ndim <= 2 or not x.is_contiguous():
         return fn(x)
     return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
+
+
+def _current_forward_context() -> "ForwardContext | None":
+    return get_forward_context() if is_forward_context_available() else None
+
+
+def _custom_sequence_parallel_collective(
+    name: str, input_: torch.Tensor
+) -> torch.Tensor | None:
+    device_communicator = get_tp_group().device_communicator
+    if device_communicator is None:
+        return None
+    collective = getattr(device_communicator, name, None)
+    return None if collective is None else collective(input_)
+
+
+def _sequence_parallel_all_gather(input_: torch.Tensor) -> torch.Tensor:
+    """Gather token shards across the TP group along dim 0.
+
+    All ranks contribute the same number of rows; callers shard with padding
+    (see `_sequence_parallel_reduce_scatter`), so no padding is needed here.
+    """
+    output = _custom_sequence_parallel_collective("custom_all_gather", input_)
+    if output is None:
+        output = tensor_model_parallel_all_gather(input_, dim=0)
+    return output
+
+
+def _sequence_parallel_reduce_scatter(input_: torch.Tensor) -> torch.Tensor:
+    """Sum partial results and scatter them along the token dimension.
+
+    Pads the leading dimension up to a multiple of the TP world size first,
+    so callers do not have to pad the batch themselves.
+    """
+    sp_pad = (-input_.shape[0]) % get_tensor_model_parallel_world_size()
+    if sp_pad > 0:
+        pad = (0, 0) * (input_.ndim - 1) + (0, sp_pad)
+        input_ = torch.nn.functional.pad(input_, pad)
+    output = _custom_sequence_parallel_collective("custom_reduce_scatter", input_)
+    if output is not None:
+        return output
+    return tensor_model_parallel_reduce_scatter(input_, dim=0)
 
 
 class LinearBase(PluggableLayer):
@@ -466,6 +516,15 @@ class ColumnParallelLinear(LinearBase):
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
+        fused_gemm_comms: Opt this layer into a fused all-gather + GEMM
+            kernel (default False). When set, the layer owns the
+            sequence-parallel all-gather at its input: the GEMM fuses the
+            gather through the kernel selected from the factory when one
+            supports this layer and accepts the input, otherwise the layer
+            gathers explicitly before its ordinary GEMM. The constructor
+            value also controls kernel binding; afterwards the attribute
+            can be toggled per forward, and False keeps the layer on its
+            plain full-input path (no gather, no fused kernel).
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
             the global TP rank. Used to shard at a coarser granularity than one
             shard per rank (see `DCPGroupColumnParallelLinear`).
@@ -489,6 +548,7 @@ class ColumnParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        fused_gemm_comms: bool = False,
         tp_rank: int | None = None,
         tp_size: int | None = None,
     ):
@@ -570,6 +630,13 @@ class ColumnParallelLinear(LinearBase):
             self.register_parameter("bias", None)
         self.update_param_tp_status()
 
+        self.fused_gemm_comms = fused_gemm_comms
+        self._agmm_kernel: AGMMKernel | None = None
+        if fused_gemm_comms and self.tp_size > 1:
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None:
+                self._agmm_kernel = AGMMFactory.create(self, vllm_config)
+
     def _maybe_allow_fp8_block_shape_mismatch(self) -> None:
         quant_config = getattr(self, "quant_config", None)
         weight_block = getattr(quant_config, "weight_block_size", None)
@@ -628,11 +695,14 @@ class ColumnParallelLinear(LinearBase):
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
-        bias = self.bias if not self.skip_bias_add else None
+        output_parallel = self.try_fused_gemm_comm(input_, _current_forward_context())
+        if output_parallel is None:
+            input_ = self.prepare_input(input_)
+            bias = self.bias if not self.skip_bias_add else None
 
-        # Matrix multiply.
-        apply = partial(self.quant_method.apply, self, bias=bias)
-        output_parallel = apply_flattened(apply, input_)
+            # Matrix multiply.
+            apply = partial(self.quant_method.apply, self, bias=bias)
+            output_parallel = apply_flattened(apply, input_)
 
         if self.gather_output and self.tp_size > 1:
             # All-gather across the partitions.
@@ -645,12 +715,70 @@ class ColumnParallelLinear(LinearBase):
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
+    def try_fused_gemm_comm(
+        self,
+        input_: torch.Tensor,
+        forward_context: "ForwardContext | None",
+    ) -> torch.Tensor | None:
+        """Common execution entry for the fused all-gather + GEMM.
+
+        Returns the fused result when an AGMM kernel is bound and accepts
+        this forward; returns None to fall back to prepare_input + the
+        QuantMethod GEMM. The kernel owns the collective, so on success
+        neither prepare_input nor quant_method.apply may run.
+
+        A layer with `fused_gemm_comms=False` never fuses and never gathers
+        in prepare_input either; the attribute is re-read on every forward,
+        so a model can toggle the fused path at runtime (e.g. per batch
+        size).
+
+        Subclasses overriding `forward` should call this method (or
+        `super().forward()`) so the fused path is not bypassed.
+        """
+        kernel = self._agmm_kernel
+        if (
+            kernel is None
+            or not self.fused_gemm_comms
+            or not kernel.should_run(input_, forward_context)
+        ):
+            return None
+        output = kernel(input_, self)
+        if self.bias is not None and not self.skip_bias_add:
+            output = output + self.bias
+        return output
+
+    def prepare_input(
+        self,
+        input_: torch.Tensor,
+    ) -> torch.Tensor:
+        """Gather the token-sharded input at a sequence-parallel boundary.
+
+        Only layers that opted into `fused_gemm_comms` gather here. The input
+        is already full width when the model did not shard this activation
+        (e.g. the first decoder layer) or when an upstream projection
+        gathered it once for several consumers. The gathered width is either
+        `num_tokens` or `num_tokens` padded up to a TP multiple; anything
+        else is a shard that needs gathering.
+        """
+        if not self.fused_gemm_comms or self.tp_size == 1:
+            return input_
+        if (
+            forward_context := _current_forward_context()
+        ) is not None and forward_context.batch_descriptor is not None:
+            num_tokens = forward_context.batch_descriptor.num_tokens
+            padded = num_tokens + (-num_tokens) % self.tp_size
+            if input_.shape[0] in (num_tokens, padded):
+                return input_
+        return _sequence_parallel_all_gather(input_)
+
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
         s += f", output_features={self.output_size_per_partition}"
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
+        if self.fused_gemm_comms:
+            s += ", fused_gemm_comms=True"
         return s
 
 
@@ -777,6 +905,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                     will be treated as a "Replicated" MergedLinear.
         padding_size: Extra output rows on each TP rank, appended after the
             real output_sizes. These rows are zeroed and are not checkpoint shards.
+        fused_gemm_comms: Opt this layer into a fused all-gather + GEMM
+            kernel; see ColumnParallelLinear.
 
     """
 
@@ -794,6 +924,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         padding_size: int = 0,
+        fused_gemm_comms: bool = False,
     ):
         self.padding_size = padding_size
         self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
@@ -815,6 +946,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            fused_gemm_comms=fused_gemm_comms,
         )
         if padding_size:
             for param in (self.weight, self.bias):
@@ -1116,6 +1248,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
                         (e.g. model.layers.0.qkv_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
+        fused_gemm_comms: Opt this layer into a fused all-gather + GEMM
+            kernel; see ColumnParallelLinear.
 
     """
 
@@ -1136,6 +1270,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        fused_gemm_comms: bool = False,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1172,6 +1307,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            fused_gemm_comms=fused_gemm_comms,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str):
@@ -1751,6 +1887,16 @@ class RowParallelLinear(LinearBase):
                         (e.g. model.layers.0.down_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
+        fused_gemm_comms: Opt this layer into a fused GEMM + reduce-scatter
+            kernel (default False). When given together with
+            reduce_results=False, this layer owns the sequence-parallel
+            reduce-scatter at its output: the GEMM fuses the reduce-scatter
+            through the kernel selected from the factory when one supports
+            this layer and accepts the input, otherwise the layer
+            reduce-scatters explicitly after its ordinary GEMM. The
+            constructor value also controls kernel binding; afterwards the
+            attribute can be toggled per forward, and False keeps the layer
+            on its plain partial-output path.
 
     """
 
@@ -1770,6 +1916,7 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        fused_gemm_comms: bool = False,
     ):
         # Divide the weight matrix along the first dimension.
         self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
@@ -1838,6 +1985,13 @@ class RowParallelLinear(LinearBase):
             self.register_parameter("bias", None)
         self.update_param_tp_status()
 
+        self.fused_gemm_comms = fused_gemm_comms
+        self._mmrs_kernel: MMRSKernel | None = None
+        if fused_gemm_comms and not self.reduce_results and self.tp_size > 1:
+            vllm_config = get_current_vllm_config_or_none()
+            if vllm_config is not None:
+                self._mmrs_kernel = MMRSFactory.create(self, vllm_config)
+
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         input_dim = getattr(param, "input_dim", None)
         is_sharded_weight = getattr(param, "is_sharded_weight", False)
@@ -1881,18 +2035,60 @@ class RowParallelLinear(LinearBase):
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        apply = partial(self.quant_method.apply, self, bias=bias_)
-        output_parallel = apply_flattened(apply, input_parallel)
+        output = self.try_fused_gemm_comm(input_parallel, _current_forward_context())
+        if output is None:
+            apply = partial(self.quant_method.apply, self, bias=bias_)
+            output_parallel = apply_flattened(apply, input_parallel)
 
-        if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
-        else:
-            output = output_parallel
+            output = self.reduce_output(output_parallel)
 
         if not self.return_bias:
             return output
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
+
+    def try_fused_gemm_comm(
+        self,
+        input_parallel: torch.Tensor,
+        forward_context: "ForwardContext | None",
+    ) -> torch.Tensor | None:
+        """Common execution entry for the fused GEMM + reduce-scatter.
+
+        Returns the fused result when an MMRS kernel is bound and accepts
+        this forward; returns None to fall back to the QuantMethod GEMM
+        followed by `reduce_output`. The kernel owns the collective, so on
+        success neither quant_method.apply nor reduce_output may run. `bias_`
+        must be None on success: with reduce_results=False a fused bias add
+        is rejected in __init__.
+
+        A layer with `reduce_results=True` (all-reduce mode) or
+        `fused_gemm_comms=False` never fuses; both are plain attributes
+        re-read on every forward, so a model can toggle the fused path at
+        runtime (e.g. per batch size).
+
+        Subclasses overriding `forward` should call this method (or
+        `super().forward()`) so the fused path is not bypassed.
+        """
+        kernel = self._mmrs_kernel
+        if (
+            kernel is None
+            or not self.fused_gemm_comms
+            or self.reduce_results
+            or not kernel.should_run(input_parallel, forward_context)
+        ):
+            return None
+        return kernel(input_parallel, self)
+
+    def reduce_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
+        if self.tp_size == 1:
+            return output_parallel
+        if self.fused_gemm_comms and not self.reduce_results:
+            # The layer owns the sequence-parallel reduce-scatter; it pads
+            # the batch up to a TP multiple itself.
+            return _sequence_parallel_reduce_scatter(output_parallel)
+        if not self.reduce_results:
+            return output_parallel
+        return tensor_model_parallel_all_reduce(output_parallel)
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size_per_partition}"
@@ -1900,4 +2096,6 @@ class RowParallelLinear(LinearBase):
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", reduce_results={self.reduce_results}"
+        if self.fused_gemm_comms:
+            s += ", fused_gemm_comms=True"
         return s

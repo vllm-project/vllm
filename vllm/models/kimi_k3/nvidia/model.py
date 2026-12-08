@@ -95,7 +95,6 @@ from vllm.model_executor.models.vision import is_vit_use_data_parallel
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
-    sp_reduce_scatter,
     sp_shard,
 )
 from vllm.models.kimi_k3.common.dsa_cache import packed_dsa_block_size
@@ -201,13 +200,16 @@ def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
     )
 
 
-def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
-    # Both feature flags may be enabled; the worker's static SP topology binds
-    # its singleton to exactly one mode.
+def maybe_init_gemm_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
+    """Initialize the process-wide GEMM-AR workspace for the non-SP mode.
+
+    Sequence parallel binds the reduce-scatter workspace through the MMRS
+    kernels attached to the projections' layers (see
+    `GemmRsArMMRSKernel.initialize`), so only the replicated-token
+    all-reduce mode is initialized here.
+    """
     all_reduce = not use_sequence_parallel
-    mode = "GEMM-AR" if all_reduce else "GEMM-RS"
-    enabled = envs.VLLM_KIMI_K3_GEMM_AR if all_reduce else envs.VLLM_ENABLE_GEMM_RS
-    if not enabled:
+    if not all_reduce or not envs.VLLM_KIMI_K3_GEMM_AR:
         return False
 
     # The kernel module pulls in cute_dsl, so import it only once the flag
@@ -218,11 +220,10 @@ def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) 
 
     config = vllm_config.model_config.hf_text_config
     if not maybe_init_shared_gemm_rs_ar(
-        vllm_config, N=config.hidden_size, all_reduce=all_reduce
+        vllm_config, N=config.hidden_size, all_reduce=True
     ):
         return False
-    flag = "VLLM_KIMI_K3_GEMM_AR" if all_reduce else "VLLM_ENABLE_GEMM_RS"
-    logger.info_once("To disable %s, set %s=0.", mode, flag)
+    logger.info_once("To disable GEMM-AR, set VLLM_KIMI_K3_GEMM_AR=0.")
     return True
 
 
@@ -251,7 +252,7 @@ class KimiMLP(nn.Module):
         reduce_results: bool = True,
         use_sequence_parallel: bool = False,
         can_shard_sequence_parallel: bool = False,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
         prefix: str = "",
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
@@ -279,27 +280,29 @@ class KimiMLP(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
-            # Sharded sequence parallel reduces via the reduce-scatter in
-            # forward(), which also restores the sequence sharding.
+            # Sharded sequence parallel owns the reduce-scatter at this
+            # layer's output, which also restores the sequence sharding.
             reduce_results=False if self.shard_sequence_parallel else reduce_results,
+            # The reduce-scatter fuses through the MMRS kernel bound
+            # layer-side under sharded sequence parallel; the non-SP GEMM-AR
+            # stays model-side below.
+            fused_gemm_comms=self.shard_sequence_parallel,
             disable_tp=replicate,
             prefix=f"{prefix}.down_proj",
         )
-        self.gemm_rs_ar = None
-        # RS requires sequence sharding; AR operates on replicated tokens.
-        use_gemm_rs_ar = self.shard_sequence_parallel or (
-            not use_sequence_parallel and reduce_results
-        )
-        if use_gemm_rs_ar and run_gemm_rs_ar:
+        self.gemm_ar = None
+        # The non-SP GEMM-AR operates on replicated tokens and stays
+        # model-side; the MMRS framework covers the SP reduce-scatter only.
+        if not use_sequence_parallel and reduce_results and run_gemm_ar:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
                 get_gemm_rs_ar,
             )
 
-            gemm_rs_ar = get_gemm_rs_ar()
-            if gemm_rs_ar.can_run(self.down_proj):
-                self.gemm_rs_ar = gemm_rs_ar
+            gemm_ar = get_gemm_rs_ar()
+            if gemm_ar.can_run(self.down_proj):
+                self.gemm_ar = gemm_ar
             else:
-                gemm_rs_ar.warn_incompatible_projection()
+                gemm_ar.warn_incompatible_projection()
         if hidden_act == "silu":
             self.act_fn = SiluAndMul()
         elif hidden_act == "situ":
@@ -323,12 +326,13 @@ class KimiMLP(nn.Module):
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
 
-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
-            return self.gemm_rs_ar.apply(x, self.down_proj)
+        if self.gemm_ar is not None and self.gemm_ar.should_run(x):
+            return self.gemm_ar.apply(x, self.down_proj)
 
+        # Sharded sequence parallel: the down_proj layer owns the output
+        # reduce-scatter (fused through its MMRS kernel when it accepts the
+        # forward, explicit inside the layer otherwise).
         x, _ = self.down_proj(x)
-        if self.shard_sequence_parallel:
-            x = sp_reduce_scatter(x)
         return x
 
 
@@ -397,7 +401,7 @@ class KimiMoE(nn.Module):
         prefix: str = "",
         layer_idx: int = 0,
         use_sequence_parallel: bool = False,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
     ):
         super().__init__()
         hidden_size = config.hidden_size
@@ -491,7 +495,7 @@ class KimiMoE(nn.Module):
                 can_shard_sequence_parallel=can_shard_sequence_parallel_shared_expert(
                     vllm_config
                 ),
-                run_gemm_rs_ar=run_gemm_rs_ar,
+                run_gemm_ar=run_gemm_ar,
                 prefix=f"{prefix}.shared_experts",
                 activation_situ_beta=activation_situ_beta,
                 activation_situ_linear_beta=activation_situ_linear_beta,
@@ -692,7 +696,8 @@ class KimiMoE(nn.Module):
             and self.tp_size > 1
             and dep_moe_supported(self)
             and not se.shard_sequence_parallel
-            and se.gemm_rs_ar is None
+            and se.gemm_ar is None
+            and se.down_proj._mmrs_kernel is None
             and self.routed_expert_down_proj is not None
             # Every weight DepMoe reads directly must be unquantized BF16.
             and all(
@@ -766,7 +771,7 @@ class KimiDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         aux_stream: torch.cuda.Stream | None = None,
-        run_gemm_rs_ar: bool = False,
+        run_gemm_ar: bool = False,
         topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
@@ -785,6 +790,10 @@ class KimiDecoderLayer(nn.Module):
         )
 
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
+        # Under sequence parallel the attention o_proj owns its output
+        # reduce-scatter layer-side (fused through the bound MMRS kernel
+        # when it accepts the forward). The non-SP GEMM-AR stays model-side.
+        fused_gemm_comms = self.use_sequence_parallel
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
@@ -796,13 +805,15 @@ class KimiDecoderLayer(nn.Module):
                     vllm_config,
                     prefix=f"{prefix}.self_attn",
                     aux_stream=aux_stream,
-                    run_gemm_rs_ar=run_gemm_rs_ar,
+                    run_gemm_ar=run_gemm_ar,
+                    fused_gemm_comms=fused_gemm_comms,
                 )
             else:
                 self.self_attn = KimiLinearGatedDeltaNetAttention(
                     config,
                     vllm_config,
                     prefix=f"{prefix}.self_attn",
+                    fused_gemm_comms=fused_gemm_comms,
                 )
         else:
             qk_nope_head_dim = config.qk_nope_head_dim
@@ -828,6 +839,8 @@ class KimiDecoderLayer(nn.Module):
                     cache_config=cache_config,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
+                    reduce_results=not self.use_sequence_parallel,
+                    fused_gemm_comms=fused_gemm_comms,
                     topk_indices_buffer=topk_indices_buffer,
                     aux_stream=aux_stream,
                 )
@@ -848,11 +861,9 @@ class KimiDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                     aux_stream=aux_stream,
-                    run_gemm_rs_ar=run_gemm_rs_ar,
+                    run_gemm_ar=run_gemm_ar,
+                    fused_gemm_comms=fused_gemm_comms,
                 )
-
-        if self.use_sequence_parallel:
-            self.self_attn.o_proj.reduce_results = False
 
         if self.is_moe_layer:
             self.block_sparse_moe = KimiMoE(
@@ -862,7 +873,7 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.block_sparse_moe",
                 layer_idx=layer_idx,
                 use_sequence_parallel=self.use_sequence_parallel,
-                run_gemm_rs_ar=run_gemm_rs_ar,
+                run_gemm_ar=run_gemm_ar,
             )
             self.mlp = self.block_sparse_moe
         else:
@@ -874,7 +885,7 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 use_sequence_parallel=self.use_sequence_parallel,
                 can_shard_sequence_parallel=True,
-                run_gemm_rs_ar=run_gemm_rs_ar,
+                run_gemm_ar=run_gemm_ar,
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
             )
@@ -997,20 +1008,15 @@ class KimiDecoderLayer(nn.Module):
         )
         assert hidden_states is not None
 
-        M = None
         if self.use_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)
             # Remove SP padding before attention.
             hidden_states = hidden_states[: positions.shape[0]]
-            M = hidden_states.shape[0]
 
-        # Attention.
+        # Attention. Under sequence parallel the o_proj layer owns the output
+        # reduce-scatter: fused through its MMRS kernel when the kernel
+        # accepts the forward, explicit inside the layer otherwise.
         hidden_states = self._run_self_attn(positions, hidden_states)
-
-        # GEMM-RS returns the local sequence shard; standard O-proj preserves M.
-        if self.use_sequence_parallel and hidden_states.shape[0] == M:
-            # Add SP padding if needed, and then perform reduce scatter.
-            hidden_states = sp_reduce_scatter(hidden_states)
 
         hidden_states, prefix_sum, residual = self._post_attn_norm(
             hidden_states, residual, prefix_sum
@@ -1065,9 +1071,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
         self.vocab_size = config.vocab_size
 
-        # GEMM-RS/AR uses NCCL symmetric-memory multicast, which requires all
+        # GEMM-AR uses NCCL symmetric-memory multicast, which requires all
         # TP ranks to belong to one NVLink domain.
-        self.run_gemm_rs_ar = maybe_init_gemm_rs_ar(
+        self.run_gemm_ar = maybe_init_gemm_ar(
             vllm_config, self.use_sequence_parallel
         )
 
@@ -1116,7 +1122,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 vllm_config,
                 prefix,
                 aux_stream=aux_stream,
-                run_gemm_rs_ar=self.run_gemm_rs_ar,
+                run_gemm_ar=self.run_gemm_ar,
                 topk_indices_buffer=self.topk_indices_buffer,
             )
 

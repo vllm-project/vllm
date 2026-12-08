@@ -29,7 +29,6 @@ from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
-    sp_reduce_scatter,
     sp_shard,
 )
 from vllm.models.deepseek_v41.common.ops import (
@@ -39,7 +38,6 @@ from vllm.models.deepseek_v41.common.ops import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
     from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
         RocmSparseMQAIndexer,
     )
@@ -387,6 +385,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
+        fused_gemm_comms: bool = False,
+        wo_b_reduce_results: bool = True,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -508,11 +508,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             bias=False,
             quant_config=quant_config,
             return_bias=False,
+            # Under sequence parallel the layer owns the reduce-scatter:
+            # fused through the bound MMRS kernel when it accepts the
+            # forward, explicit otherwise.
+            reduce_results=wo_b_reduce_results,
+            fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.wo_b",
         )
-        # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
-        # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
-        self.gemm_rs: GemmRsAr | None = None
         # Set by the NVIDIA decoder layer from _shard_fused_wqa_wkv.
         self.shard_fused_wqa_wkv = False
 
@@ -850,40 +852,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     latent, cache_positions, self.indexer_rotary_emb
                 )
 
-    def bind_gemm_rs(self) -> None:
-        """Fuse `wo_b` with the sequence-parallel TP reduce-scatter.
-
-        The decoder layer calls this after the model initialized the
-        process-wide GEMM-RS workspace and before weights load: the
-        eligibility check inspects the projection's linear kernel and weight
-        shape, which online quantization may later re-layout.
-        """
-        from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
-            get_gemm_rs_ar,
-        )
-
-        # The layer owns the reduction under sequence parallel.
-        assert not self.wo_b.reduce_results
-        gemm_rs = get_gemm_rs_ar()
-        if gemm_rs.can_run(self.wo_b):
-            self.gemm_rs = gemm_rs
-        else:
-            gemm_rs.warn_incompatible_projection()
-
     def _wo_b_proj(self, z: torch.Tensor | QuantizedActivation) -> torch.Tensor:
-        """Apply `wo_b`; with GEMM-RS bound, also reduce-scatter the result.
+        """Apply `wo_b`.
 
-        Every `_o_proj` implementation projects through this so the decoder
-        layer sees one contract: when `gemm_rs` is bound the output is
-        already the local sequence-parallel shard, otherwise it is the
-        unreduced TP partial.
+        Under sequence parallel `wo_b` is constructed with
+        ``reduce_results=False`` and a bound MMRS kernel: the layer fuses
+        the GEMM + reduce-scatter when the kernel accepts the forward and
+        runs the explicit reduce-scatter otherwise. Without sequence
+        parallel it owns its TP all-reduce. Either way the decoder layer
+        sees one contract.
         """
-        if self.gemm_rs is None:
-            return self.wo_b(z)
-        if isinstance(z, torch.Tensor) and self.gemm_rs.should_run(z):
-            return self.gemm_rs.apply(z, self.wo_b)
-        # Small batches stay on the unfused path, which is faster there.
-        return sp_reduce_scatter(self.wo_b(z))
+        return self.wo_b(z)
 
     def _alloc_attn_out(
         self, num_tokens: int, hidden_states: torch.Tensor

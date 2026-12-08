@@ -104,7 +104,12 @@ class RowParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
         packed_modules_list: list,
         model_config: PreTrainedConfig | None = None,
     ) -> bool:
-        return type(source_layer) is maybe_get_oot_by_class(RowParallelLinear)
+        # A fused MMRS kernel reads the base weight and owns the collective;
+        # a LoRA wrapper would silently bypass both.
+        return (
+            type(source_layer) is maybe_get_oot_by_class(RowParallelLinear)
+            and not getattr(source_layer, "fused_gemm_comms", False)
+        )
 
 
 # The following layer is based on the tensor parallelism strategy given in
