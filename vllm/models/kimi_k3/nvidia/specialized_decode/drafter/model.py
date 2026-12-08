@@ -144,32 +144,27 @@ def install_draft_fold(attn) -> None:
     token; the stock `forward_mqa` for a batch it does not fold)."""
     from .attention import draft_forward_mqa
 
-    if not attn.non_causal_multi_token_decode:
-        # A causal draft block: the TP decode folds its shared context
-        # (attention.causal_folded_decode), and DraftDcp serves it under DCP.
-        attn.impl.__class__ = _folded_impl(type(attn.impl))  # type: ignore[arg-type]
-        attn.draft_fold = draft_forward_mqa  # read by DraftDcp.eligible
-        return
     attn.draft_fold = draft_forward_mqa  # read by DraftDcp.eligible
-    attn.impl.__class__ = _folded_impl(type(attn.impl))  # type: ignore[arg-type]
+    attn.attn_backend = _folded_backend(attn.attn_backend)
 
 
 @cache
-def _folded_impl(base):
-    """`base` (the layer's MLA impl class) whose `forward_mqa` runs the folded
-    draft decode first. Keeps the class name (logs, backend checks)."""
+def _folded_backend(base):
+    """`base` (the layer's MLA backend class) whose `forward_mqa` runs the
+    folded draft decode first."""
+    from vllm.v1.attention.backend import subclass_attention_backend
+
     from .attention import draft_forward_mqa
 
-    class Folded(base):  # type: ignore[valid-type, misc]
-        def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
-            out = draft_forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer)
-            if out is None:
-                out = super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
-            return out
+    def forward_mqa(self, layer, impl, q, kv_c_and_k_pe_cache):
+        out = draft_forward_mqa(impl, q, kv_c_and_k_pe_cache, self, layer)
+        if out is None:
+            out = base.forward_mqa(self, layer, impl, q, kv_c_and_k_pe_cache)
+        return out
 
-    Folded.__name__ = base.__name__
-    Folded.__qualname__ = base.__qualname__
-    return Folded
+    return subclass_attention_backend(
+        "DraftFolded_", base, {"forward_mqa": forward_mqa}
+    )
 
 
 @cache

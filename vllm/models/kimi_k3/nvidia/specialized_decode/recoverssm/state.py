@@ -59,7 +59,7 @@ class DeferredRecoverSSMState(RecoverSSMState):
         Only ubatch 0's builders: the hybrid state does not support DBO."""
         for group_list in attn_groups:
             for group in groups_with_instances(group_list):
-                builder = group.instances[0].metadata_builder
+                builder = getattr(group.instances[0], "metadata_builder", None)
                 if not isinstance(builder, KimiK3KDAMetadataBuilder):
                     continue
                 if not builder.use_recoverssm:
