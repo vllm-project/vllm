@@ -63,15 +63,18 @@ steps:
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
   commands:
-  # only the TP8 cases; the 4-GPU step above runs TP2/TP4 (TP8 skips there)
+  # only the TP8 cases; the 4-GPU step above runs TP2/TP4 (TP8 skips there).
+  # The 8-row cases also run the merged K2+K1 check.
   - >-
     pytest -v -s
     "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_ds_mla]"
     "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_e4m3]"
   - >-
     pytest -v -s
-    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-8]"
-    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-28]"
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[auto-8-8]"
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[auto-8-28]"
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[fp8_e4m3-8-8]"
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[fp8_e4m3-8-28]"
 
 - label: ':amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Layers'
   key: dsv41-mono-decode-layers-gfx942-amd
