@@ -252,6 +252,7 @@ class QkvFrontKernel(muse.QkvFrontKernel):
 
         if warp == muse.AUX_WARP:
             cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
             if lane < ntok:
                 token = Int64(rank + lane * CLUSTER)
                 cute.arch.store(
