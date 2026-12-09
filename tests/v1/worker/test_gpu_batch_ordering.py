@@ -309,3 +309,60 @@ def test_no_speculator_dispatches_on_query_length_alone():
         "these speculators classify a decode batch by query length alone; use "
         f"get_uniform_decode_token_count instead: {offenders}"
     )
+
+
+def test_padded_fresh_one_token_prefill_sorts_after_partial_decode():
+    """A fresh 1-token prompt padded with -1 placeholder drafts has no prior
+    state (is_prefilling=True) and must never sort ahead of partial-width
+    verification decodes in split_decodes_and_prefills."""
+    runner = _make_runner(
+        {
+            "decode_full": (16, 16),
+            "padded_1tok_prefill": (0, 1),
+            "decode_partial": (20, 20),
+        },
+        decode_query_len=5,
+    )
+    num_tokens_per_req = {
+        "decode_full": 5,
+        "padded_1tok_prefill": 5,
+        "decode_partial": 3,
+    }
+    draft_tokens = {
+        "decode_full": [1, 2, 3, 4],
+        "padded_1tok_prefill": [-1, -1, -1, -1],
+        "decode_partial": [5, 6],
+    }
+    assert sort_batch_req_ids(
+        num_tokens_per_req, draft_tokens, 5, runner.req_states
+    ) == ["decode_full", "decode_partial", "padded_1tok_prefill"]
+
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens=num_tokens_per_req,
+        total_num_scheduled_tokens=13,
+        scheduled_spec_decode_tokens=draft_tokens,
+    )
+    # With AV and PCP both disabled, runner preserves legacy batch ordering.
+    legacy_state, _ = runner.gather_batch_req_state(scheduler_output, False)
+    assert legacy_state is not None
+    assert legacy_state.req_ids == [
+        "decode_full",
+        "padded_1tok_prefill",
+        "decode_partial",
+    ]
+
+    # With AV active, padded 1-token fresh prompts sort after partial decodes.
+    runner.adaptive_verification = SimpleNamespace(
+        get_num_tokens=lambda scheduled, drafts, slots: int(scheduled.sum())
+    )
+    state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
+    assert state is not None
+    assert uniform_tok_count is None
+    assert state.req_ids == ["decode_full", "decode_partial", "padded_1tok_prefill"]
+    assert state.is_prefilling_np.tolist() == [False, False, True]
+
+    cm = _make_common_attn_metadata([num_tokens_per_req[r] for r in state.req_ids])
+    cm = cm.replace(is_prefilling=torch.from_numpy(state.is_prefilling_np))
+    assert split_decodes_and_prefills(
+        cm, decode_threshold=5, treat_short_extends_as_decodes=False
+    ) == (2, 1, 8, 5)

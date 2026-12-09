@@ -39,6 +39,9 @@ def make_manager(
     manager.req_states = SimpleNamespace(
         num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
+        prompt_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
+        max_seq_len=np.full(num_reqs, 1_000_000, dtype=np.int32),
+        min_num_output_tokens=np.zeros(num_reqs, dtype=np.int32),
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager.kv_cost_ms_per_token = 0.0
@@ -574,8 +577,7 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
     manager._max_total_logits = 3  # 2 bonus logits + at most 1 draft
     manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
     assert manager._batch_budget is not None
-    _, _, draft_budget = manager._batch_budget
-    assert draft_budget <= 1
+    assert manager._batch_budget.draft_budget <= 1
 
 
 @pytest.mark.parametrize(
@@ -628,8 +630,7 @@ def test_zero_budget_rebuilds_cpu_cu_num_logits():
     drafts = np.array([2, 2, 0], dtype=np.int32)
     manager.get_num_tokens(scheduled, drafts, np.arange(3))
     assert manager._batch_budget is not None
-    _, _, draft_budget = manager._batch_budget
-    assert draft_budget == 0
+    assert manager._batch_budget.draft_budget == 0
 
     scheduled_cu_num_logits = np.array([0, 3, 6, 7], dtype=np.int32)
     compacted, cu_num_logits_np = manager.compact_batch(
