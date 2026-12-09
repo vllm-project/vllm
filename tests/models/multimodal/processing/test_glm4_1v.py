@@ -194,6 +194,7 @@ def test_video_loader_consistency(
     dynamic_video, dynamic_metadata = loader.load_bytes(
         video_bytes, fps=fps, backend=backend
     )
+    assert len(dynamic_video) == len(dynamic_metadata["frames_indices"])
 
     # pre-sampled loader shouldn't read all frames
     assert len(dynamic_video) < len(static_video)

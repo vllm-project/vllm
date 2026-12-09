@@ -41,7 +41,9 @@ def _frame_nbytes(frames: DecodedFrames) -> int:
     return frames[0].nbytes
 
 
-def _repeat_single_frame(frames: DecodedFrames) -> DecodedFrames:
+def _repeat_single_frame(
+    frames: DecodedFrames, metadata: dict[str, Any]
+) -> DecodedFrames:
     """Repeat a lone frame. GLM video processors reject a single frame; HF's
     `sample_frames` avoids it by padding to an even count, but the decoders
     drop repeated indices. Longer odd-length videos are padded by the processor.
@@ -49,6 +51,7 @@ def _repeat_single_frame(frames: DecodedFrames) -> DecodedFrames:
     if len(frames) != 1:
         return frames
     charge_frame_copies(1, _frame_nbytes(frames))
+    metadata["frames_indices"].append(metadata["frames_indices"][-1])
     return frames[[0, 0]]
 
 
@@ -798,7 +801,7 @@ class DynamicVideoBackend(VideoBackend):
             backend=backend,
             **kwargs,
         )
-        return _repeat_single_frame(frames), metadata
+        return _repeat_single_frame(frames, metadata), metadata
 
 
 @VIDEO_LOADER_REGISTRY.register(
@@ -924,7 +927,7 @@ class GLM46VVideoBackend(VideoBackend):
             backend=backend,
             **kwargs,
         )
-        return _repeat_single_frame(frames), metadata
+        return _repeat_single_frame(frames, metadata), metadata
 
 
 @VIDEO_LOADER_REGISTRY.register(
