@@ -78,6 +78,7 @@ from vllm.transformers_utils.configs.muse_spark import (
     MuseSparkDSparkConfig,
     MuseSparkTextConfig,
 )
+from vllm.v1.worker.workspace import current_workspace_manager
 
 from . import fp8_dense, mega_moe
 from . import ulysses_sp as usp
@@ -495,6 +496,17 @@ class MuseSparkMoE(nn.Module):
         )
         return self._mega_moe
 
+    def _size_experts_workspace(self, like: torch.Tensor) -> None:
+        """Run the layer's experts once on the largest batch they still take
+        (`_MEGA_MOE_MIN_TOKENS - 1` tokens). The profile run's batch goes through
+        MegaMoE, so it would not size their workspace, and the workspace cannot
+        grow once it is locked after warmup. Every EP rank takes MegaMoE on the
+        same batches, so the experts' collectives line up."""
+        x = like.new_zeros((_MEGA_MOE_MIN_TOKENS - 1, like.shape[1]))
+        router_logits = self._router_logits(x)
+        with token_sharded_moe_output():
+            self.experts(hidden_states=self._pool(x), router_logits=router_logits)
+
     def _forward_mega_moe(
         self,
         hidden_states: torch.Tensor,
@@ -674,6 +686,8 @@ class MuseSparkMoE(nn.Module):
             if kernels is not None:
                 return self.decode_moe(self, hidden_states, kernels, shard, fp8_act)
         if shard is not None and (mega := self._mega_moe_for(shard)) is not None:
+            if not current_workspace_manager().is_locked():
+                self._size_experts_workspace(hidden_states)
             return self._forward_mega_moe(hidden_states, mega, shard.rows, fp8_act)
         if self.is_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
