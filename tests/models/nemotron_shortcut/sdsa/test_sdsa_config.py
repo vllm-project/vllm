@@ -21,9 +21,11 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import (
 
 from ..configuration_nemotron4 import Nemotron4TextConfig as TextConfig
 
-# Stand-ins for the indexer's key projection, of which only the dtype matters.
-BF16_PROJ = SimpleNamespace(params_dtype=torch.bfloat16)
-FP16_PROJ = SimpleNamespace(params_dtype=torch.float16)
+# The indexer's key projection, in a BF16 model and in an FP16 one.
+BF16_PROJ = LinearBase(
+    16, 128, bias=False, params_dtype=torch.bfloat16, disable_tp=True
+)
+FP16_PROJ = LinearBase(16, 128, bias=False, params_dtype=torch.float16, disable_tp=True)
 
 
 def test_sdsa_config_comes_from_the_model_config() -> None:
@@ -44,10 +46,7 @@ def test_mtp_draft_token_inclusion_comes_from_text_config(include_drafts) -> Non
     config = TextConfig(index_topk=512)
     if include_drafts is not None:
         config.sdsa_mtp_include_draft_tokens = include_drafts
-    projection = LinearBase(
-        16, 128, bias=False, params_dtype=torch.bfloat16, disable_tp=True
-    )
-    resolved = get_sdsa_config(config, "auto", projection)
+    resolved = get_sdsa_config(config, "auto", BF16_PROJ)
     assert resolved.mtp_include_draft_tokens is (include_drafts is not False)
     assert resolved.top_k == 512
 
