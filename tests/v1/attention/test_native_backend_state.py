@@ -27,6 +27,7 @@ from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.backends.mla.prefill.selector import get_mla_prefill_backend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
@@ -209,18 +210,31 @@ MLA_BACKENDS = {
     AttentionBackendEnum.FLASHINFER_MLA: 64,
 }
 
+SPARSE_MLA_BACKENDS = {
+    AttentionBackendEnum.FLASHMLA_SPARSE: 64,
+    AttentionBackendEnum.FLASHINFER_MLA_SPARSE: 64,
+    AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM90: 64,
+    AttentionBackendEnum.FLASH_ATTN_MLA_SPARSE: 64,
+}
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA MLA backends")
-@pytest.mark.parametrize("backend", list(MLA_BACKENDS), ids=lambda b: b.name)
-def test_mla_prepare_assigns_the_same_state_on_every_path(backend):
+SPARSE_CONFIG = {
+    "index_topk": 64,
+    "index_n_heads": 64,
+    "index_head_dim": 128,
+}
+
+
+def _mla_instance(backend: AttentionBackendEnum, block_size: int) -> AttentionBackend:
     backend_cls = backend.get_class()
     if not backend_cls.supports_compute_capability(
         current_platform.get_device_capability()
     ):
         pytest.skip(f"{backend.name} does not support this GPU")
-    block_size = MLA_BACKENDS[backend]
+    sparse = backend_cls.is_sparse()
     vllm_config = create_vllm_config(
-        model_name="deepseek-ai/DeepSeek-V2-Lite", block_size=block_size
+        model_name="deepseek-ai/DeepSeek-V2-Lite",
+        block_size=block_size,
+        hf_config_override=SPARSE_CONFIG if sparse else None,
     )
     model_config = vllm_config.model_config
     dims = get_mla_dims(model_config)
@@ -230,7 +244,6 @@ def test_mla_prepare_assigns_the_same_state_on_every_path(backend):
         head_size=model_config.get_head_size(),
         dtype=model_config.dtype,
     )
-    device = torch.device("cuda")
     with set_current_vllm_config(vllm_config):
         num_heads = model_config.get_num_attention_heads(vllm_config.parallel_config)
         prefill_backend = get_mla_prefill_backend(vllm_config)(
@@ -250,14 +263,57 @@ def test_mla_prepare_assigns_the_same_state_on_every_path(backend):
                 qk_nope_head_dim=dims.qk_nope_head_dim,
                 qk_rope_head_dim=dims.qk_rope_head_dim,
                 v_head_dim=dims.v_head_dim,
+                get_attn_backend=lambda: backend_cls,
+                impl=SimpleNamespace(masked_mha_available=False),
             )
         )
-        instance = backend_cls(spec, ["layer.0"], vllm_config, device)
+        return backend_cls(spec, ["layer.0"], vllm_config, torch.device("cuda"))
 
-        def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
-            common = create_common_attn_metadata(batch, block_size, device)
-            return lambda: instance.prepare(common, for_cudagraph_capture=capture)
 
-        paths = {name: prepare(batch) for name, batch in BATCHES.items()}
-        paths["capture"] = prepare(BATCHES["decode"], capture=True)
-        _check_prepare_paths(instance, paths)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA MLA backends")
+@pytest.mark.parametrize(
+    "backend",
+    list(MLA_BACKENDS) + list(SPARSE_MLA_BACKENDS),
+    ids=lambda b: b.name,
+)
+def test_mla_prepare_assigns_the_same_state_on_every_path(backend):
+    block_size = (MLA_BACKENDS | SPARSE_MLA_BACKENDS)[backend]
+    instance = _mla_instance(backend, block_size)
+    device = torch.device("cuda")
+
+    def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
+        common = create_common_attn_metadata(batch, block_size, device)
+        return lambda: instance.prepare(common, for_cudagraph_capture=capture)
+
+    paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+    paths["capture"] = prepare(BATCHES["decode"], capture=True)
+    _check_prepare_paths(instance, paths)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA indexer backend")
+def test_indexer_prepare_assigns_the_same_state_on_every_path():
+    block_size = 64
+    vllm_config = create_vllm_config(
+        model_name="deepseek-ai/DeepSeek-V2-Lite",
+        block_size=block_size,
+        hf_config_override=SPARSE_CONFIG,
+    )
+    spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=SPARSE_CONFIG["index_head_dim"] + 4,
+        dtype=torch.uint8,
+    )
+    device = torch.device("cuda")
+    with set_current_vllm_config(vllm_config):
+        instance = DeepseekV32IndexerBackend(
+            spec, ["layer.0"], vllm_config, device, block_table_width=16
+        )
+
+    def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
+        common = create_common_attn_metadata(batch, block_size, device)
+        return lambda: instance.prepare(common, for_cudagraph_capture=capture)
+
+    paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+    paths["capture"] = prepare(BATCHES["decode"], capture=True)
+    _check_prepare_paths(instance, paths)
