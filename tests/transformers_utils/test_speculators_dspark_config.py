@@ -66,6 +66,8 @@ def test_dspark_updater_maps_bonus_anchor_semantics() -> None:
         ("en", None),
         ([], None),
         (["en", ""], None),
+        (["en", " "], None),
+        ([" en "], ["en"]),
     ],
 )
 def test_declared_languages_are_read_and_malformed_values_ignored(

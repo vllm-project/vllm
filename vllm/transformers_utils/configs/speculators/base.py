@@ -93,7 +93,7 @@ class SpeculatorsConfig(PreTrainedConfig):
         if (
             not isinstance(languages, list)
             or not languages
-            or not all(isinstance(lang, str) and lang for lang in languages)
+            or not all(isinstance(lang, str) and lang.strip() for lang in languages)
         ):
             logger.warning(
                 "Ignoring speculators_config.languages=%r: expected a non-empty "
@@ -101,7 +101,7 @@ class SpeculatorsConfig(PreTrainedConfig):
                 languages,
             )
             return None
-        return languages
+        return [lang.strip() for lang in languages]
 
     @classmethod
     def validate_speculators_config(cls, config_dict: dict[str, Any]) -> None:
