@@ -427,6 +427,19 @@ pub struct ServerUnsupportedArgs {
     )]
     pub disable_fastapi_docs: Option<Noop>,
 
+    /// Disable logging of the vLLM ASCII logo at server startup time.
+    ///
+    /// Accepted as a no-op: the Rust frontend does not print the Python ASCII
+    /// startup logo.
+    #[arg(
+        long,
+        aliases = ["no-disable-log-logo", "enable-log-logo"],
+        default_missing_value = "true",
+        num_args = 0..=1,
+        hide = true
+    )]
+    pub disable_log_logo: Option<Noop>,
+
     /// Maximum size (bytes) of an incomplete HTTP event (header or body) for
     /// h11 parser. Helps mitigate header abuse. Default: 4194304 (4 MB).
     #[arg(long)]

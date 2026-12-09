@@ -405,7 +405,12 @@ def create_server_unix_socket(path: str) -> socket.socket:
 @instrument(span_name="API server setup")
 def setup_server(args, *, reuse_port: bool):
     """Validate API server args and create the server socket."""
-    log_version_and_model(logger, VLLM_VERSION, args.model)
+    log_version_and_model(
+        logger,
+        VLLM_VERSION,
+        args.model,
+        disable_log_logo=args.disable_log_logo,
+    )
     log_non_default_args(args)
     init_parser_plugin(args)
     validate_api_server_args(args)
