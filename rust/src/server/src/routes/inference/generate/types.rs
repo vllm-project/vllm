@@ -235,7 +235,7 @@ pub(super) struct GenerateLogProbs {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct GenerateLogProbsContent {
     pub token_id: u32,
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: Option<u32>,
     pub top_logprobs: Vec<GenerateLogProb>,
 }
@@ -244,14 +244,14 @@ pub(super) struct GenerateLogProbsContent {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct GenerateLogProb {
     pub token_id: u32,
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: Option<u32>,
 }
 
 /// Mirrors the Python vLLM `Logprob` class used in prompt-logprobs payloads.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct GenerateLogprob {
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: Option<u32>,
     pub decoded_token: Option<String>,
 }
