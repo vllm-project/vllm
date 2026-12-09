@@ -397,6 +397,15 @@ vLLM enforces several configurable limits to prevent this:
 
 Connections that fail (ZMQ socket errors, handshake failures) are handled gracefully — the request falls back to local prefill instead of crashing the engine.
 
+A consumer transfer ID from `remote_prefiller` or `remote_kv_source` identifies
+one live engine request per peer per engine. The P2P tier rejects a second live
+request that reuses the same `(peer, kv_request_id)` pair in that engine.
+Non-streaming API callers receive an HTTP 400 validation error; streaming
+callers receive an error event. The ID may be reused after its owning request
+finishes or is aborted. Callers, routers, and proxies must assign a distinct
+`kv_request_id` to every concurrent engine request, including requests produced
+by prompt or sampling fan-out.
+
 **Recommendations:**
 
 - **Public-facing deployments with P2P enabled:** Lower `VLLM_P2P_MAX_PEERS` to the expected number of legitimate peers (e.g., `16` or `32`).

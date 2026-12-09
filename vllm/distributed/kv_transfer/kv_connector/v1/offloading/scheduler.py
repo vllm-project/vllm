@@ -233,6 +233,7 @@ def _create_req_context(
         kv_hints=req.kv_hints,
         session_id=req.session_id,
         load_tier_filter=load_filter,
+        abort_immediately=req.abort_immediately,
         _scheduler=scheduler,
         _hashes=block_hashes,
     )
@@ -1027,6 +1028,16 @@ class OffloadingConnectorScheduler:
             del self._req_status[request.request_id]
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
+
+    def on_new_request_rejected(self, request: Request) -> None:
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            return
+        try:
+            with self._manager_locked():
+                self.manager.on_request_finished(req_status.req_context)
+        finally:
+            self._remove_request(request.request_id)
 
     def get_num_new_matched_tokens(
         self,

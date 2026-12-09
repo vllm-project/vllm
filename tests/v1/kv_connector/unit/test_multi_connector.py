@@ -43,6 +43,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.exceptions import VLLMValidationError
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -277,6 +281,23 @@ def mc() -> MultiConnector:
     )
 
     return mc
+
+
+def test_on_new_request_rolls_back_admitted_connectors():
+    connector = object.__new__(MultiConnector)
+    first = MagicMock(spec_set=KVConnectorBase_V1)
+    offloading = object.__new__(OffloadingConnector)
+    offloading.connector_scheduler = MagicMock()
+    connector._connectors = [first, offloading]
+    request = MagicMock(request_id="request")
+    offloading.connector_scheduler.on_new_request.side_effect = VLLMValidationError(
+        "rejected"
+    )
+
+    with pytest.raises(VLLMValidationError, match="rejected"):
+        connector.on_new_request(request)
+
+    first.on_new_request_rejected.assert_called_once_with(request)
 
 
 @pytest.mark.parametrize("chosen", [0, 1])

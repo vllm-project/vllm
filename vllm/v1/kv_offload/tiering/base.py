@@ -458,6 +458,10 @@ class SecondaryTierManager(ABC):
         Args:
             req_context: Per-request context.
 
+        Raises:
+            VLLMValidationError: If the request cannot be admitted. Implementations
+                must leave no per-request state behind when raising.
+
         """
         return SecondaryTierRequestContext()
 

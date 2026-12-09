@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from typing_extensions import override
 
 import vllm.envs as envs
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import get_none_hash_seed
 from vllm.v1.kv_offload.base import (
@@ -397,6 +398,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._init_region(init_data)
 
         self._sessions: dict[str, P2PSession] = {}
+        # (peer_id, kv_request_id) -> owning engine request. A consumer-side
+        # transfer ID may belong to only one live request per peer.
+        self._source_owners: dict[tuple[str, str], str] = {}
         # peer_id → (backoff, retry_at); see _schedule_reconnect_backoff.
         self._reconnect_backoff: dict[str, tuple[float, float]] = {}
         # peer_id → data-plane faults over this process's lifetime. Unlike
@@ -452,6 +456,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if request is None:
             return LookupResult.MISS
         source = request.source
+        owner_key = (source.peer_id, source.kv_request_id)
+        owner = self._source_owners.get(owner_key)
+        if owner is not None and owner != req_context.req_id:
+            return LookupResult.MISS
         if source.kv_request_id in self._failed_req_ids:
             return LookupResult.MISS
 
@@ -505,7 +513,19 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 self._skipped_prefill_ids.add(dest.kv_request_id)
             return context
         source = _parse_source(req_context.kv_transfer_params)
-        if source is not None:
+        if source is not None and not req_context.abort_immediately:
+            owner_key = (source.peer_id, source.kv_request_id)
+            owner = self._source_owners.get(owner_key)
+            if owner is not None and owner != req_context.req_id:
+                source_param = (
+                    "remote_kv_source" if source.do_probe else "remote_prefiller"
+                )
+                raise VLLMValidationError(
+                    f"`kv_transfer_params['{source_param}']` is already in use "
+                    "by another live request for this peer.",
+                    parameter=f"kv_transfer_params.{source_param}",
+                )
+            self._source_owners[owner_key] = req_context.req_id
             self._fetching[req_context.req_id] = _FetchingRequest(source)
             session = self._get_or_create_session(source.peer_id)
             if session is None:
@@ -543,28 +563,43 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         if not self._finish_request(req_context):
             return
         request = self._fetching.pop(req_context.req_id, None)
-        source = _parse_source(req_context.kv_transfer_params)
+        source = request.source if request is not None else None
+        if req_context.abort_immediately:
+            marker_source = _parse_source(req_context.kv_transfer_params)
+            if marker_source is not None and not marker_source.do_probe:
+                owner_key = (marker_source.peer_id, marker_source.kv_request_id)
+                if owner_key not in self._source_owners:
+                    marker_session = self._get_or_create_session(marker_source.peer_id)
+                    if marker_session is not None:
+                        marker_session.finish_request(
+                            marker_source.kv_request_id, notify_peer=True
+                        )
         dest = _parse_dest(req_context.kv_transfer_params)
         source_id = source.kv_request_id if source is not None else None
         dest_id = dest.kv_request_id if dest is not None else None
         if source_id is None and dest_id is None:
             return
-        if source_id is not None:
-            self._failed_req_ids.discard(source_id)
         if dest_id is not None and dest_id != source_id:
             self._failed_req_ids.discard(dest_id)
 
         source_session = None
         if source is not None:
-            source_session = self._sessions.get(source.peer_id)
-            if source_session is not None:
-                # A submitted PD fetch closes its own round; symmetric
-                # consumers send their terminal via ClientRole.finish.
-                source_session.finish_request(
-                    source.kv_request_id,
-                    notify_peer=not source.do_probe
-                    and not (request is not None and request.pd_fetch_submitted),
-                )
+            owner_key = (source.peer_id, source.kv_request_id)
+            source_owned = self._source_owners.get(owner_key) == req_context.req_id
+            if source_owned:
+                self._failed_req_ids.discard(source.kv_request_id)
+                source_session = self._sessions.get(source.peer_id)
+                if source_session is not None:
+                    # A submitted PD fetch closes its own round; symmetric
+                    # consumers send their terminal via ClientRole.finish.
+                    source_session.finish_request(
+                        source.kv_request_id,
+                        notify_peer=(
+                            not source.do_probe
+                            and not (request is not None and request.pd_fetch_submitted)
+                        ),
+                    )
+                self._source_owners.pop(owner_key, None)
 
         if dest_id is not None:
             # Prefiller-side finish: identify the session via kv_request_id.
@@ -693,6 +728,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         kv_request_id = source.kv_request_id
         peer_id = source.peer_id
+
+        owner_key = (peer_id, kv_request_id)
+        owner = self._source_owners.get(owner_key)
+        if owner is not None and owner != job_metadata.req_context.req_id:
+            self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            return
 
         if not keys:
             logger.debug(
@@ -1327,6 +1368,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             # to flush them and no TieringManager left to release.
             session.close()
         self._sessions.clear()
+        self._source_owners.clear()
         self._kv_to_session.clear()
         self._fetching.clear()
         # Surface buffered store jobs as failed so the engine doesn't

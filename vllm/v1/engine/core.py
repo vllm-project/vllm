@@ -2167,6 +2167,14 @@ class EngineCoreProc(EngineCore):
         )
         return True
 
+    def add_request(self, request: Request, request_wave: int = 0) -> bool:
+        try:
+            super().add_request(request, request_wave)
+        except VLLMValidationError as error:
+            self._handle_request_validation_error(request, error)
+            return False
+        return True
+
     @staticmethod
     def _invoke_utility_method(
         name: str, get_result: Callable, output: UtilityOutput, enqueue_output: Callable
@@ -2550,14 +2558,19 @@ class EngineCoreProc(EngineCore):
         self._send_error_outputs_to_client([request.request_id], request.client_index)
 
     def _handle_request_validation_error(
-        self, request: EngineCoreRequest, error: VLLMValidationError
+        self, request: EngineCoreRequest | Request, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
+        message = error.args[0] if error.args else str(error)
         self._send_finish_outputs_to_client(
             [request.request_id],
             request.client_index,
             FinishReason.ERROR,
-            RequestError(code="validation_error", message=str(error)),
+            RequestError(
+                code="validation_error",
+                message=message,
+                parameter=error.parameter,
+            ),
         )
 
     def pause_scheduler(
@@ -2820,8 +2833,9 @@ class DPEngineCoreProc(EngineCoreProc):
 
         return False
 
-    def add_request(self, request: Request, request_wave: int = 0):
-        super().add_request(request, request_wave)
+    def add_request(self, request: Request, request_wave: int = 0) -> bool:
+        if not super().add_request(request, request_wave):
+            return False
         if self.has_coordinator:
             if request_wave > self.current_wave:
                 self.current_wave = request_wave
@@ -2834,6 +2848,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.output_queue.put_nowait(
                     (-1, EngineCoreOutputs(start_wave=self.current_wave))
                 )
+        return True
 
     def resume_scheduler(self):
         if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):

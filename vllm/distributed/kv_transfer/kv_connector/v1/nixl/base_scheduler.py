@@ -305,6 +305,10 @@ class NixlBaseConnectorScheduler:
         )
         self._new_heartbeat_reqs.add((remote_engine_id, remote_request_id))
 
+    def on_new_request_rejected(self, request: "Request") -> None:
+        if request.request_id in self._heartbeat_req_engine:
+            self.request_finished(request, ())
+
     def _stop_heartbeat(self, req_id: ReqId) -> None:
         """Remove *req_id* from heartbeat tracking (if tracked)."""
         if key := self._heartbeat_req_engine.pop(req_id, None):
