@@ -85,7 +85,7 @@ For more advanced usage, including parallel tool calls and different model-speci
 
 ## Named Function Calling
 
-vLLM supports named function calling in the chat completion API when the server runs a tool parser. Start the server with both `--enable-auto-tool-choice` and `--tool-call-parser`. vLLM loads the parser named by `--tool-call-parser` only when `--enable-auto-tool-choice` is also set. Without a loaded parser, a request with a named `tool_choice` returns HTTP 400. Requests to models in the official Mistral format and to gpt-oss models are not rejected by this check.
+vLLM supports named function calling in the chat completion API when the server runs a tool parser. With the Python frontend, set both `--enable-auto-tool-choice` and `--tool-call-parser`. The Python frontend loads the named parser only when `--enable-auto-tool-choice` is set. Without a loaded parser, it returns HTTP 400 for a named `tool_choice`, with exceptions for models in the official Mistral format and gpt-oss. With the Rust frontend, select the appropriate `--tool-call-parser` for your model and omit `--enable-auto-tool-choice`.
 
 The function call is constrained with structured outputs. This should work with most structured outputs backends supported by vLLM. You are guaranteed a validly-parsable function call - not a high-quality one. How far the arguments are held to the tool's parameter schema depends on the parser and on the tool's `strict` field; see [Constrained Decoding Behavior](#constrained-decoding-behavior). On recent Mistral models in the official Mistral format, a call is not guaranteed; see [Mistral Models](#mistral-models-mistral).
 
@@ -162,10 +162,11 @@ The floor never relaxes a constraint the request would already receive: tools th
 
 ## Automatic Function Calling
 
-To enable this feature, you should set the following flags:
+Use `--tool-call-parser` to select a parser for your model. The Python frontend also requires `--enable-auto-tool-choice`. The Rust frontend ignores that flag and defaults to `tool_choice="auto"` when a request supplies tools and leaves `tool_choice` unset. Model examples below that include `--enable-auto-tool-choice` show the Python frontend form.
 
-* `--enable-auto-tool-choice` -- **mandatory** Auto tool choice. It tells vLLM that you want to enable the model to generate its own tool calls when it
-deems appropriate. vLLM loads the tool parser selected by `--tool-call-parser` only when this flag is set, so [named](#named-function-calling) and [required](#required-function-calling) function calling also need it.
+The tool-calling flags are:
+
+* `--enable-auto-tool-choice` -- enables automatic tool choice on the Python frontend. The Python frontend also requires the flag to load the parser for [named](#named-function-calling) and [required](#required-function-calling) function calling.
 * `--tool-call-parser` -- select the tool parser to use (listed below). Additional tool parsers
 will continue to be added in the future. You can also register your own tool parsers in the `--tool-parser-plugin`.
 * `--tool-parser-plugin` -- **optional** tool parser plugin used to register user defined tool parsers into vllm, the registered tool parser name can be specified in `--tool-call-parser`.
@@ -540,7 +541,7 @@ Supported models:
 
 Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
 
-Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
+Use `--tool-call-parser qwen4 --reasoning-parser qwen4` on either frontend. Add `--enable-auto-tool-choice` when running the Python frontend.
 
 ### MiMo-V2.6 Models (`mimo`)
 
