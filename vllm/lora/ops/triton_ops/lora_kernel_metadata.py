@@ -113,6 +113,7 @@ class LoRAKernelMeta:
         """Gather token slots and regroup them without reading GPU data on the host."""
         slots = self.token_lora_mapping[:num_tokens]
         num_rows = rows.numel() if mapping is not None else 0
+        # mapping is the full batch's token-row to lora slow tensor (before trimming)
         if mapping is not None:
             torch.index_select(mapping, 0, rows, out=slots[:num_rows])
         slots[num_rows:].fill_(-1)
