@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 from typing_extensions import override
@@ -49,7 +49,7 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
@@ -263,18 +263,9 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self,
         num_chunks: int,
         mmap_region: SharedOffloadRegion,
-        cache_policy: str = "lru",
-        cache_policy_module_path: str | None = None,
-        enable_events: bool = False,
-        info: CPUOffloadingInfo | None = None,
+        **cpu_manager_kwargs: Any,
     ):
-        super().__init__(
-            num_chunks=num_chunks,
-            cache_policy=cache_policy,
-            cache_policy_module_path=cache_policy_module_path,
-            enable_events=enable_events,
-            info=info,
-        )
+        super().__init__(num_chunks=num_chunks, **cpu_manager_kwargs)
         self._mmap_region = mmap_region
         # read/write is for CPU<->secondary transfers,
         # load/store is for CPU<->GPU transfers.
