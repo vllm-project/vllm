@@ -1511,7 +1511,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank's hidden states to MXFP4 before the all-gather instead of letting
     # the kernel quantize the gathered BF16 rows, so the gather moves about a
     # quarter of the bytes. Same per-1x32 quantization, applied per row.
-    # By default is disabled.
+    # Only for models that allow it (`FusedMoEConfig.allow_mxfp4_dispatch`,
+    # GLM-5.x). By default is disabled.
     "VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH", "False").lower()
         in ("true", "1")

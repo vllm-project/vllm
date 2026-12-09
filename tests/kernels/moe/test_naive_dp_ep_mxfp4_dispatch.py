@@ -137,20 +137,24 @@ def test_mxfp4_dispatch_falls_back_to_bf16(num_tokens, kwargs):
     assert result[1] is None
 
 
+@pytest.mark.parametrize("allowed", [True, False])
 @pytest.mark.parametrize("aiter", [True, False])
-def test_modular_kernel_enables_mxfp4_dispatch_for_aiter_experts_only(aiter):
-    """Only AITER's fused MoE takes the MXFP4 dispatch's pre-quantized rows."""
+def test_modular_kernel_enables_mxfp4_dispatch_for_aiter_experts_only(aiter, allowed):
+    """Only AITER's fused MoE takes the MXFP4 dispatch's pre-quantized rows,
+    and only for models that allow it."""
     from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 
     pf = naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular()
     experts = MagicMock(
         spec=rocm_aiter_moe.AiterExperts if aiter else mk.FusedMoEExpertsModular
     )
-    experts.moe_config = SimpleNamespace(moe_parallel_config=None)
+    experts.moe_config = SimpleNamespace(
+        moe_parallel_config=None, allow_mxfp4_dispatch=allowed
+    )
     rocm = SimpleNamespace(is_rocm=lambda: True, is_cuda=lambda: False)
     with patch.object(mk, "current_platform", rocm):
         mk.FusedMoEKernelModularImpl(pf, experts)
-    assert pf.mxfp4_dispatch is aiter
+    assert pf.mxfp4_dispatch is (aiter and allowed)
 
 
 @pytest.mark.parametrize(
@@ -183,10 +187,15 @@ def test_num_dispatched_tokens_without_forward_context():
         assert naive_dp_ep._num_dispatched_tokens() == 163
 
 
+@pytest.mark.parametrize("allowed", [True, False])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_workspace_output_width_with_packed_input(enabled):
+def test_workspace_output_width_with_packed_input(enabled, allowed):
     experts = SimpleNamespace(
-        moe_config=SimpleNamespace(use_mori_epv1_kernels=False, hidden_dim=6144),
+        moe_config=SimpleNamespace(
+            use_mori_epv1_kernels=False,
+            hidden_dim=6144,
+            allow_mxfp4_dispatch=allowed,
+        ),
         quant_config=SimpleNamespace(use_mxfp4_w4a4=True),
     )
 
@@ -201,7 +210,8 @@ def test_workspace_output_width_with_packed_input(enabled):
         return_value=enabled,
     ):
         assert output(6144) == (256, 6144)
-        assert output(3072) == ((256, 6144) if enabled else (256, 3072))
+        packed = enabled and allowed
+        assert output(3072) == ((256, 6144) if packed else (256, 3072))
         experts.quant_config.use_mxfp4_w4a4 = False
         assert output(3072) == (256, 3072)
 

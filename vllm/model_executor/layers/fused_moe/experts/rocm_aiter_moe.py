@@ -117,7 +117,8 @@ def use_mxfp4_dispatch(num_dispatched_tokens: int, hidden_size: int) -> bool:
     """Whether a naive DP dispatch of `num_dispatched_tokens` rows (summed over
     the ranks, so every rank decides the same) should quantize to MXFP4 before
     the all-gather. The caller checks that the experts are MXFP4 W4A4 and
-    quantize their own input."""
+    quantize their own input, and that the model allows it
+    (`FusedMoEConfig.allow_mxfp4_dispatch`)."""
     return (
         bool(rocm_aiter_ops.is_fused_moe_fp4_dispatch_enabled())
         # The packed values (K / 2 bytes) and e8m0 scales (K / 32 bytes) are
@@ -630,7 +631,8 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         packed_fp4_input = self.quant_config.use_mxfp4_w4a4 and (
             self.moe_config.use_mori_epv1_kernels
             or (
-                bool(rocm_aiter_ops.is_fused_moe_fp4_dispatch_enabled())
+                self.moe_config.allow_mxfp4_dispatch
+                and bool(rocm_aiter_ops.is_fused_moe_fp4_dispatch_enabled())
                 and self.moe_config.hidden_dim == K * 2
             )
         )

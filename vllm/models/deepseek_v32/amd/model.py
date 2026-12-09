@@ -94,6 +94,12 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 prefix=f"{prefix}.mlp",
             )
             moe_cfg = self.mlp.experts.moe_config
+            # The MXFP4 naive DP dispatch is validated on GLM-5.x only. Checks
+            # the target model, as the MTP draft config is renamed to
+            # deepseek_mtp.
+            moe_cfg.allow_mxfp4_dispatch = (
+                vllm_config.model_config.hf_config.model_type == "glm_moe_dsa"
+            )
             pc = moe_cfg.moe_parallel_config
             # Validated on MoRI only. DeepEP, pplx and the other combines
             # keep the previous always-skip behavior.
