@@ -30,8 +30,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
+from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
-from vllm.v1.hisparse.runtime import HiSparseHostPool
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -1709,13 +1709,15 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
     physical_per_logical = spec.block_size // kernel_block_size
     physical_page_bytes = spec.page_size_bytes // physical_per_logical
-    caches = allocate_hisparse_kv_caches(
-        kv_cache_config,
-        torch.device("cpu"),
-        KVCacheLayout.LBNHC,
-        [kernel_block_size] * 2,
-        HiSparseHostPool(vllm_config, kv_cache_config),
-    )
+    # Only pinning the host pool needs a GPU; NIXL reads where it is.
+    with patch.object(hisparse_runtime, "pin_tensor"):
+        caches = allocate_hisparse_kv_caches(
+            kv_cache_config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [kernel_block_size] * 2,
+            hisparse_runtime.HiSparseHostPool(vllm_config, kv_cache_config),
+        )
 
     with (
         patch.object(bw, "NixlWrapper"),
