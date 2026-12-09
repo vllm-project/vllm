@@ -1204,7 +1204,7 @@ def test_modelopt_w8a16_fp8_checkpoint(tmp_path, vllm_runner, backend):
                 (kernels,) = llm.llm.apply_model(kernel_names)
                 humming = backend is None and has_humming()
                 expected = "Humming" if humming else "Marlin"
-                assert kernels == {f"{expected}FP8ScaledMMLinearKernel"}
+                assert kernels == {f"{expected}Fp8LinearKernel"}
             output = llm.llm.generate([{"prompt_token_ids": prompt}], params)[0]
         assert output.prompt_logprobs is not None
         logprobs.append(
