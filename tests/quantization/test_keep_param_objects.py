@@ -313,6 +313,7 @@ def _ct_int(
 INT = dict(type="int", symmetric=True, dynamic=False)
 W4_GROUP = INT | dict(num_bits=4, strategy="group", group_size=128)
 W8_CHANNEL = INT | dict(num_bits=8, strategy="channel")
+MXFP6 = dict(num_bits=6, type="float", strategy="group", group_size=32, symmetric=True)
 A8_STATIC_ASYM = INT | dict(num_bits=8, strategy="tensor", symmetric=False)
 A8_TOKEN_ASYM = A8_STATIC_ASYM | dict(strategy="token", dynamic=True)
 A8_FP8_TOKEN = dict(num_bits=8, type="float", strategy="token", dynamic=True)
@@ -369,6 +370,14 @@ RELOAD_CASES = [
         lambda: _linear(GPTQ, params_dtype=torch.bfloat16),
         "marlin",
         id="gptq-w4a16-marlin",
+    ),
+    pytest.param(
+        lambda: _linear(
+            _ct_int(MXFP6, fmt="mxfp6-pack-quantized"), params_dtype=torch.bfloat16
+        ),
+        "humming",
+        id="ct-mxfp6-humming",
+        marks=pytest.mark.skipif(not has_humming(), reason="MXFP6 needs humming"),
     ),
     # asymmetric INT8 registers azp_adj
     *(
