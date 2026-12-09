@@ -37,7 +37,9 @@ logger = init_logger(__name__)
 
 
 class BlockLeaseGuard(Protocol):
-    """Protect cached blocks held by external readers."""
+    """Hooks for a KV connector whose external readers copy cached blocks. The guard can
+    keep a cached block from being reused while a reader still copies it.
+    """
 
     def on_cached(
         self,
@@ -46,35 +48,44 @@ class BlockLeaseGuard(Protocol):
         *,
         num_tokens: int | None,
     ) -> None:
-        """Observe a cached key and that key's token boundary, if known."""
+        """Called when `block` is registered in the prefix cache under `key`."""
         ...
 
     def on_uncached(self, block: KVCacheBlock) -> bool:
-        """Retire aliases and report whether the block is pinned."""
+        """Called before `block` leaves the prefix cache. Returns True if a reader still
+        holds the block; the pool then does not reuse it until the guard releases it.
+        """
         ...
 
     def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
-        """Retire popped cached blocks and return the IDs to withhold."""
+        """`on_uncached` for cached blocks popped from the free queue for reuse. Returns
+        the IDs of the blocks a reader still holds. The pool skips them and the guard
+        hands them back with `BlockPool.return_withheld`.
+        """
         ...
 
-    def admission_reserve(self, max_reserve: int) -> int:
-        """Return reserved capacity, trimming unused credits to a nonnegative limit."""
+    def admission_reserve(self, max_reserve: int | None = None) -> int:
+        """Number of free blocks set aside for readers. If `max_reserve` is given, the
+        guard first tries to shrink the reserve to it.
+        """
         ...
 
     def reset_scope(self) -> AbstractContextManager[bool]:
-        """Freeze leases, yield reset readiness, and always unfreeze on exit."""
+        """Context manager around a prefix cache reset. Stops new readers while active
+        and yields whether the reset may proceed.
+        """
         ...
 
 
 class BlockEvictionOrderPolicy(Protocol):
-    """Optional eviction-order hints that cannot affect cache correctness."""
+    """Optional hint for the order in which freed cached blocks are evicted."""
 
     def classify(self, blocks: list[KVCacheBlock]) -> list[bool]:
-        """Return one flag per newly free cached row; True prepends the row."""
+        """Returns one flag per freed cached block; True evicts the block first."""
         ...
 
     def on_reuse(self, block: KVCacheBlock) -> None:
-        """Forget the free period when `touch` removes a row from the queue."""
+        """Called when a free cached block is taken back into use."""
         ...
 
 
@@ -774,7 +785,7 @@ class BlockPool:
         return ret
 
     def _get_new_blocks_guarded(self, num_blocks: int) -> list[KVCacheBlock]:
-        # Retirement can withhold rows, so guarded allocation may need another batch.
+        # Blocks still held by a reader are skipped, so more may need to be popped.
         assert self.lease_guard is not None
         ret: list[KVCacheBlock] = []
         while len(ret) < num_blocks:
@@ -838,7 +849,16 @@ class BlockPool:
         self.free_block_queue.insert_before_cached(moved)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
-        """Reset cached hash metadata and return whether a key was evicted."""
+        """If a block is cached in `cached_block_hash_to_block`, we reset its hash
+        metadata and evict it from the cache.
+
+        Args:
+            block: The block to evict.
+
+        Returns:
+            True if the block is evicted, False otherwise.
+
+        """
         if self.lease_guard is not None and block.block_hash is not None:
             pinned = self.lease_guard.on_uncached(block)
             if pinned and block.ref_cnt == 0:
@@ -859,7 +879,9 @@ class BlockPool:
         return True
 
     def return_withheld(self, blocks: list[KVCacheBlock]) -> None:
-        """Return retired, unreferenced blocks withheld by a lease guard."""
+        """Put blocks withheld by the lease guard back at the front of the free
+        queue.
+        """
         for block in blocks:
             assert block.ref_cnt == 0 and block.block_hash is None
             assert not block.is_null
@@ -1014,11 +1036,20 @@ class BlockPool:
         return True
 
     def get_num_free_blocks(self, required: int = 0) -> int:
-        """Return allocatable capacity, reclaiming unused credits if required."""
+        """Get the number of free blocks in the pool.
+
+        Args:
+            required: Blocks the caller is about to allocate. A lease guard may release
+                part of its reserve so that they fit.
+
+        Returns:
+            The number of free blocks.
+
+        """
         free = self.free_block_queue.num_free_blocks
         if self.lease_guard is not None:
             reserve = self.lease_guard.admission_reserve(
-                free - required if required > 0 else -1
+                free - required if required else None
             )
             free = max(0, free - reserve)
         return free

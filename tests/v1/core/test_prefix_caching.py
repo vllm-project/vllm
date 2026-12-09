@@ -7222,7 +7222,7 @@ class _ExternalLeases:
         return {b.block_id for b in blocks if self.on_uncached(b)}
 
     def admission_reserve(self, max_reserve):
-        if max_reserve >= 0:
+        if max_reserve is not None and max_reserve >= 0:
             self.window = min(self.window, max_reserve + len(self.withheld))
         return self.window - len(self.withheld)
 

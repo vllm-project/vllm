@@ -501,8 +501,12 @@ class PeerScheduler:
         assert self._reserve >= 0
         return withheld
 
-    def admission_reserve(self, max_reserve: int = -1) -> int:
-        if 0 <= max_reserve < self._reserve and self._owner is not None:
+    def admission_reserve(self, max_reserve: int | None = None) -> int:
+        if (
+            max_reserve is not None
+            and 0 <= max_reserve < self._reserve
+            and self._owner is not None
+        ):
             self._reserve = self._owner.admission_reserve(max_reserve)
         return self._reserve
 
