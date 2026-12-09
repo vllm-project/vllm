@@ -6,15 +6,11 @@ from unittest import mock
 
 import pytest
 import torch
-from torch import nn
 
 from vllm.config import CompilationConfig, set_current_vllm_config
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
-from vllm.model_executor.models import qwen3_dflash, qwen3_dflash2
-from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 from vllm.model_executor.models.qwen3_dflash2 import (
-    DFlash2Qwen3ForCausalLM,
     _grouped_conv,
     _score_edges,
     _score_edges_reference,
@@ -475,7 +471,6 @@ def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
         speculative_config=SimpleNamespace(
             draft_model_config=SimpleNamespace(
                 hf_config=hf_config,
-                model="test-draft",
                 quantization=None,
             ),
             num_speculative_tokens=4,
@@ -556,190 +551,127 @@ def test_candidate_model_decoder_layer_cls(monkeypatch, variant):
     assert type(model.layers[0]) is expected
 
 
-class _VocabModule(nn.Module):
-    def __init__(self, vocab_size: int, hidden_size: int, **_kwargs):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(vocab_size, hidden_size))
-
-
-class _CandidateSelector(nn.Module):
-    def __init__(self, *, top_k: int, **_kwargs):
-        super().__init__()
-        self.top_k = top_k
-
-
-def _dflash_vocab_test_config(
-    architecture: str,
-    has_embed_tokens: bool | None,
-    has_lm_head: bool | None,
-    *,
-    checkpoint: str = "test-draft",
-):
-    dflash_config = {"selector_rank": 2, "selector_top_k": 2}
-    if has_embed_tokens is not None:
-        dflash_config["has_own_embed_tokens"] = has_embed_tokens
-    if has_lm_head is not None:
-        dflash_config["has_own_lm_head"] = has_lm_head
-    hf_config = SimpleNamespace(
-        architectures=[architecture],
-        vocab_size=8,
-        draft_vocab_size=8,
-        hidden_size=4,
-        num_hidden_layers=0,
-        rms_norm_eps=1e-6,
-        eagle_config={"use_aux_hidden_state": False},
-        dflash_config=dflash_config,
-    )
-    return SimpleNamespace(
-        speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(hf_config=hf_config, model=checkpoint)
-        ),
-        model_config=SimpleNamespace(
-            dtype=torch.float32,
-            head_dtype=None,
-            get_total_num_hidden_layers=lambda: 0,
-            get_vocab_size=lambda: 8,
-        ),
-        parallel_config=SimpleNamespace(),
-        compilation_config=CompilationConfig(mode=0, custom_ops=["all"]),
-    )
-
-
-def _patch_dflash_vocab_modules(monkeypatch):
-    monkeypatch.setattr(
-        qwen3_dflash.DFlashQwen3Model,
-        "_make_mxfp8_context_kv_proj",
-        lambda self, layers: None,
-    )
-    monkeypatch.setattr(qwen3_dflash, "get_draft_quant_config", lambda _: None)
-    monkeypatch.setattr(qwen3_dflash, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(qwen3_dflash, "VocabParallelEmbedding", _VocabModule)
-    monkeypatch.setattr(qwen3_dflash, "ParallelLMHead", _VocabModule)
-    monkeypatch.setattr(qwen3_dflash2, "CandidateSelector", _CandidateSelector)
-
-
 @pytest.mark.parametrize(
-    ("has_embed_tokens", "has_lm_head"),
-    [(False, False), (True, False), (False, True), (True, True)],
-)
-@pytest.mark.parametrize(
-    ("model_cls", "architecture"),
+    ("owns_embed", "owns_head", "legacy_head"),
     [
-        (DFlashQwen3ForCausalLM, "DFlashDraftModel"),
-        (DFlash2Qwen3ForCausalLM, "DFlash2DraftModel"),
+        (False, False, False),
+        (False, True, True),
+        (True, False, False),
+        (True, True, False),
     ],
 )
-def test_dflash_vocab_ownership_is_config_driven(
-    monkeypatch,
-    model_cls,
-    architecture: str,
-    has_embed_tokens: bool,
-    has_lm_head: bool,
+def test_dflash2_loads_local_checkpoint_and_shares_missing_vocab(
+    tmp_path, dist_init, monkeypatch, owns_embed, owns_head, legacy_head
 ):
-    _patch_dflash_vocab_modules(monkeypatch)
-    vllm_config = _dflash_vocab_test_config(
-        architecture,
-        has_embed_tokens,
-        has_lm_head,
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm.config import (
+        DeviceConfig,
+        ModelConfig,
+        ParallelConfig,
+        SpeculativeConfig,
+        VllmConfig,
     )
-    with set_current_vllm_config(vllm_config):
-        model = model_cls(vllm_config=vllm_config)
-    model.model._build_fused_kv_buffers = lambda: None
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+    from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 
-    state_dict = model.state_dict()
-    assert ("model.embed_tokens.weight" in state_dict) is has_embed_tokens
-    assert ("lm_head.weight" in state_dict) is has_lm_head
+    target_path, draft_path = tmp_path / "target", tmp_path / "draft"
+    target_path.mkdir()
+    draft_path.mkdir()
+    config = {
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "vocab_size": 64,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "head_dim": 64,
+        "max_position_embeddings": 128,
+        "tie_word_embeddings": False,
+    }
+    (target_path / "config.json").write_text(json.dumps(config))
+    draft_config = config | {
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "block_size": 4,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "selector_rank": 2,
+            "selector_top_k": 2,
+            "target_layer_ids": [0],
+            "mask_token_id": 63,
+        },
+    }
+    if legacy_head:
+        draft_config["has_own_lm_head"] = True
+    (draft_path / "config.json").write_text(json.dumps(draft_config))
 
-    weights = []
-    if has_embed_tokens:
-        weights.append(("embed_tokens.weight", torch.full((8, 4), 2.0)))
-    if has_lm_head:
-        weights.append(("lm_head.weight", torch.full((8, 4), 3.0)))
-    model.load_weights(weights)
-
-    assert model.has_own_embed_tokens is has_embed_tokens
-    assert model.has_own_lm_head is has_lm_head
-    if model.model.embed_tokens is not None:
-        torch.testing.assert_close(
-            model.model.embed_tokens.weight, torch.full((8, 4), 2.0)
+    target_config = ModelConfig(
+        model=str(target_path), tokenizer_mode="skip", dtype="float32"
+    )
+    spec = SpeculativeConfig(
+        method="dflash",
+        model=str(draft_path),
+        num_speculative_tokens=3,
+        target_model_config=target_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    vllm_config = VllmConfig(
+        model_config=target_config,
+        speculative_config=spec,
+        device_config=DeviceConfig("cpu"),
+        compilation_config=CompilationConfig(mode=0),
+    )
+    with set_current_vllm_config(vllm_config), torch.no_grad():
+        target = Qwen3ForCausalLM(vllm_config=vllm_config)
+        target.model.embed_tokens.weight.zero_()
+        target.lm_head.weight.zero_()
+    template = initialize_model(
+        vllm_config, model_config=spec.draft_model_config, prefix="template"
+    )
+    weights = {
+        key.removeprefix("model."): torch.zeros_like(weight)
+        for key, weight in template.named_parameters()
+        if key
+        not in {"model.mask_embedding", "model.embed_tokens.weight", "lm_head.weight"}
+    }
+    if owns_embed:
+        weights["embed_tokens.weight"] = torch.ones(64, 64)
+    if owns_head:
+        weights["lm_head.weight"] = torch.eye(64)
+    if owns_embed and not owns_head:
+        # The standard loader supports an index pointing at nested shards.
+        (draft_path / "tensors").mkdir()
+        filename = "tensors/draft.safetensors"
+        save_file(weights, draft_path / filename)
+        (draft_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(weights, filename)})
         )
-    if model.lm_head is not None:
-        torch.testing.assert_close(model.lm_head.weight, torch.full((8, 4), 3.0))
+    else:
+        save_file(weights, draft_path / "model.safetensors")
 
+    if not torch.accelerator.is_available():
+        # Some PyTorch releases raise when clearing the cache on CPU-only hosts.
+        monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    draft = load_dflash_model(target, vllm_config)
 
-def test_legacy_non_dflash2_config_keeps_eager_vocab_modules(monkeypatch):
-    _patch_dflash_vocab_modules(monkeypatch)
-    vllm_config = _dflash_vocab_test_config(
-        "Qwen3DSparkModel",
-        None,
-        None,
-    )
+    assert (draft.model.embed_tokens is target.model.embed_tokens) is not owns_embed
+    assert (draft.lm_head is target.lm_head) is not owns_head
+    assert ("has_own_embed_tokens" in draft.config.dflash_config) is not owns_embed
+    assert ("has_own_lm_head" in draft.config.dflash_config) is not owns_head
+    assert "has_own_embed_tokens" not in spec.draft_model_config.hf_config.dflash_config
     with set_current_vllm_config(vllm_config):
-        model = DFlashQwen3ForCausalLM(vllm_config=vllm_config)
-
-    assert model.has_own_embed_tokens is True
-    assert model.model.embed_tokens is not None
-    assert model.lm_head is not None
-    assert model.has_own_lm_head is True
-
-    model.model._build_fused_kv_buffers = lambda: None
-    model.load_weights([])
-    assert model.has_own_embed_tokens is False
-    assert model.has_own_lm_head is False
-
-
-@pytest.mark.parametrize(
-    "checkpoint", ["incoai/Qwen3.8-27B-DFlash2", "z-lab/Qwen3.8-27B-DFlash2"]
-)
-def test_original_dflash2_checkpoints_default_to_shared_vocab(monkeypatch, checkpoint):
-    _patch_dflash_vocab_modules(monkeypatch)
-    vllm_config = _dflash_vocab_test_config(
-        "DFlash2DraftModel",
-        None,
-        None,
-        checkpoint=checkpoint,
-    )
-    with set_current_vllm_config(vllm_config):
-        model = DFlash2Qwen3ForCausalLM(vllm_config=vllm_config)
-
-    assert model.model.embed_tokens is None
-    assert model.lm_head is None
-    assert model.has_own_embed_tokens is False
-    assert model.has_own_lm_head is False
-
-
-def test_unrecognized_legacy_dflash2_loads_checkpoint_vocab_weights(monkeypatch):
-    _patch_dflash_vocab_modules(monkeypatch)
-    vllm_config = _dflash_vocab_test_config("DFlash2DraftModel", None, None)
-    with set_current_vllm_config(vllm_config):
-        model = DFlash2Qwen3ForCausalLM(vllm_config=vllm_config)
-
-    embedding = torch.full((8, 4), 2.0)
-    lm_head = torch.full((8, 4), 3.0)
-    model.load_weights(
-        [("embed_tokens.weight", embedding), ("lm_head.weight", lm_head)]
-    )
-
-    assert model.has_own_embed_tokens and model.has_own_lm_head
-    torch.testing.assert_close(model.model.embed_tokens.weight, embedding)
-    torch.testing.assert_close(model.lm_head.weight, lm_head)
-
-
-def test_legacy_dflash2_top_level_head_flag_overrides_sharing_default(monkeypatch):
-    _patch_dflash_vocab_modules(monkeypatch)
-    vllm_config = _dflash_vocab_test_config(
-        "DFlash2DraftModel", None, None, checkpoint="incoai/Qwen3.8-27B-DFlash2"
-    )
-    vllm_config.speculative_config.draft_model_config.hf_config.has_own_lm_head = True
-    with set_current_vllm_config(vllm_config):
-        model = DFlash2Qwen3ForCausalLM(vllm_config=vllm_config)
-
-    lm_head = torch.full((8, 4), 3.0)
-    model.load_weights([("lm_head.weight", lm_head)])
-
-    assert model.model.embed_tokens is None
-    assert model.has_own_lm_head
-    torch.testing.assert_close(model.lm_head.weight, lm_head)
+        embeds = draft.model.embed_input_ids(torch.tensor([1]))
+        ids, scores = draft.compute_candidates(torch.eye(64)[1:2])
+    torch.testing.assert_close(embeds, torch.full((1, 64), float(owns_embed)))
+    assert scores[0, 0].item() == float(owns_head)
+    if owns_head:
+        assert ids[0, 0].item() == 1
 
 
 @pytest.mark.skip_global_cleanup
