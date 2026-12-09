@@ -1268,10 +1268,12 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
                 parsed = json.loads(value)
             except (json.JSONDecodeError, ValueError, TypeError):
                 continue
-            if _is_json_finite(parsed):
+            expected_type = dict if candidate_type == "object" else list
+            if isinstance(parsed, expected_type) and _is_json_finite(parsed):
                 return parsed
-            # Non-finite floats (e.g. "[1e999]" -> [inf]) cannot be
-            # serialized back to valid JSON; preserve the raw string.
+            # Non-matching JSON types (e.g. a JSON number for object/array) or
+            # non-finite floats (e.g. "[1e999]" -> [inf]) cannot be coerced as
+            # this type; fall through to remaining candidates.
             continue
 
     try:

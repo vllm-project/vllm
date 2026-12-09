@@ -231,6 +231,10 @@ class TestCoerceToSchemaType:
                 ["integer", "string"],
                 ["string", "number"],
                 ["string", "integer", "number"],
+                ["string", "number", "object"],
+                ["string", "number", "array"],
+                ["string", "object"],
+                ["string", "array"],
                 ["str", "int"],
                 ["null", "integer", "string"],
             ],
@@ -257,6 +261,10 @@ class TestCoerceToSchemaType:
             [
                 ["string", "number"],
                 ["string", "integer", "number"],
+                ["string", "number", "object"],
+                ["string", "number", "array"],
+                ["string", "object"],
+                ["string", "array"],
             ],
         )
         @pytest.mark.parametrize(
@@ -316,6 +324,23 @@ class TestCoerceToSchemaType:
 
         def test_nullable_integer_or_string(self):
             assert coerce_to_schema_type("null", ["null", "integer", "string"]) is None
+
+        def test_object_and_array_require_matching_json_type(self):
+            assert coerce_to_schema_type('{"k": 1}', ["string", "number", "object"]) == {
+                "k": 1
+            }
+            assert coerce_to_schema_type("[1, 2]", ["string", "number", "array"]) == [
+                1,
+                2,
+            ]
+            assert coerce_to_schema_type("[1, 2]", ["string", "object"]) == "[1, 2]"
+            assert coerce_to_schema_type('{"k": 1}', ["string", "array"]) == '{"k": 1}'
+            assert coerce_to_schema_type("3.50", ["string", "number", "object"]) == (
+                "3.50"
+            )
+            assert coerce_to_schema_type("3.50", ["string", "number", "array"]) == (
+                "3.50"
+            )
 
     class TestFallback:
         def test_unknown_type_returns_string(self):
