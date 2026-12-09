@@ -104,3 +104,27 @@ async def test_death_outside_shutdown_is_still_reported(caplog_vllm):
 
     assert FAILURE_LOG in caplog_vllm.text
     assert STOP_LOG not in caplog_vllm.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_handler_still_fails_in_flight_requests(monkeypatch):
+    engine = _make_engine()
+    try:
+        request = await _start_long_request(engine)
+        handler_blocked = asyncio.Event()
+
+        async def stop_reading_outputs():
+            handler_blocked.set()
+            await asyncio.Event().wait()
+
+        # Force the race: shutdown cancels the handler before it reads the
+        # client's EngineDeadError.
+        monkeypatch.setattr(
+            engine.engine_core, "get_output_async", stop_reading_outputs
+        )
+        await asyncio.wait_for(handler_blocked.wait(), TIMEOUT_SEC)
+        await asyncio.get_running_loop().run_in_executor(None, engine.shutdown)
+        with pytest.raises(EngineDeadError):
+            await asyncio.wait_for(request, TIMEOUT_SEC)
+    finally:
+        engine.shutdown()
