@@ -81,6 +81,17 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
 `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
 constraints described above.
 
+### Parallelism Groups
+
+Some layers can use a TP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to `-tp` (`--tensor-parallel-size`): `-tp.<group> N`. Groups are nested, and a group without a size of its own uses its parent's. When a group flag is passed, the server logs each group's resolved sizes at startup, and each worker warns about a group size that no layer of the model uses.
+
+| Group | Layers | Example |
+| ----- | ------ | ------- |
+| `embed_tokens` | The token embedding. Its TP size can span the PCP ranks and then a divisor of the DP ranks, which exchange their tokens' IDs and partial embeddings. | `-tp 1 -pcp 4 -dp 2 -tp.embed_tokens 8` holds an eighth of the embedding per rank instead of all of it. |
+| `lm_head` | The LM head. Its TP size can span the PCP ranks and then a divisor of the DP ranks. | `-tp 2 -pcp 2 -dp 2 -tp.lm_head 8` holds an eighth of the LM head per rank instead of half. |
+
+`-tp.embed_tokens` and `-tp.lm_head` must equal `tp_size` or `tp_size * pcp_size * d` where `d` divides `dp_size`; with tied word embeddings they must match. Spanning the DP ranks (`d > 1`) requires an MoE model, whose DP ranks step together, without multimodal or prompt-embedding inputs. When `-tp.lm_head` spans DP ranks, prompt logprobs, local argmax/top-k vocabulary reductions, and async-scheduled pipeline parallelism are not supported (`PCP`-only and embedding-only DP sharding keep sampling DP-local and retain support for prompt logprobs and local argmax/top-k reductions). Neither group above `tp_size` supports speculative decoding, LoRA, batch-sharded sampling, microbatching, or elastic EP.
+
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).

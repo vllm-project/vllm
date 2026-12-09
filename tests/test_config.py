@@ -1904,6 +1904,50 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     return ParallelConfig(**kwargs)
 
 
+def test_parallel_group_sizes_override_model_wide_sizes():
+    from vllm.config import ParallelGroup
+
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 8},
+    )
+    assert config.for_group(ParallelGroup.EMBED_TOKENS).tensor_parallel_size == 16
+    assert config.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size == 8
+    assert config.for_group(None).tensor_parallel_size == 2
+    assert config.tensor_parallel_size == 2
+    assert config.lm_head_dp_size == 2
+    assert not config.supports_prompt_logprobs
+
+    pcp_only = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 4},
+    )
+    assert pcp_only.lm_head_dp_size == 1
+    assert pcp_only.supports_prompt_logprobs
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 6}}, r"tp.embed_tokens=6"),
+        ({"tensor_parallel_group_sizes": {"lm_head": 12}}, r"tp.lm_head=12"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 1}}, r"tp.embed_tokens=1"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _parallel_config(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            data_parallel_size=4,
+            **sizes,
+        )
+
+
 @pytest.fixture
 def one_sided_capable_host(monkeypatch):
     """A GB200 host with FlashInfer present, i.e. everything but the EP group."""

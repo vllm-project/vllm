@@ -720,6 +720,28 @@ def test_multi_node_world_size_includes_pcp():
     assert vllm_config.parallel_config.world_size == 2
 
 
+def test_parallel_group_sizes_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "-tp",
+            "2",
+            "-pcp",
+            "2",
+            "-dp",
+            "4",
+            "-tp.embed_tokens",
+            "16",
+            "-tp.lm_head",
+            "8",
+        ]
+    )
+    assert args.tensor_parallel_size == 2
+    assert args.prefill_context_parallel_size == 2
+    assert args.data_parallel_size == 4
+    assert args.tensor_parallel_group_sizes == {"embed_tokens": 16, "lm_head": 8}
+
+
 def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(

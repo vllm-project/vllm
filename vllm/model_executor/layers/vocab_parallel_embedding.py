@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -10,13 +11,26 @@ from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     GroupCoordinator,
     divide,
+    get_dp_group,
+    get_dp_subgroup,
+    get_pcp_tp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_token_group,
+    get_tp_group,
+    peek_tp_group_for_parallel_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
@@ -36,8 +50,39 @@ from vllm.model_executor.layers.utils import (
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import direct_register_custom_op
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
+
+_EMBED_NAMES = frozenset(
+    {"embed_tokens", "wte", "word_embeddings", "embedding", "tok_embeddings"}
+)
+_LMHEAD_NAMES = frozenset({"lm_head", "output", "embed_out", "head"})
+_EMBED_LAYER_COUNTER = 0
+_EMBED_LAYERS: dict[str, weakref.ReferenceType["VocabParallelEmbedding"]] = {}
+
+
+def _resolve_vocab_parallel_group(
+    *,
+    is_lm_head: bool,
+    org_vocab_size: int,
+    prefix: str,
+    config: VllmConfig,
+) -> ParallelGroup | None:
+    parts = prefix.split(".") if prefix else []
+    if "mtp" in parts:
+        return None
+    if config.model_config is not None:
+        hf_vocab = getattr(config.model_config.hf_text_config, "vocab_size", None)
+        valid_vocabs = {config.model_config.get_vocab_size()}
+        if hf_vocab is not None:
+            valid_vocabs.add(hf_vocab)
+        if org_vocab_size not in valid_vocabs:
+            return None
+    leaf = parts[-1] if parts else ""
+    if is_lm_head:
+        return ParallelGroup.LM_HEAD if (not leaf or leaf in _LMHEAD_NAMES) else None
+    return ParallelGroup.EMBED_TOKENS if (not leaf or leaf in _EMBED_NAMES) else None
 
 
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
@@ -272,6 +317,78 @@ class VocabParallelEmbedding(PluggableLayer):
         parallel_group: GroupCoordinator | None = None,
     ):
         super().__init__()
+
+        self.token_group: GroupCoordinator | None = None
+        self.dp_group: GroupCoordinator | None = None
+        self.pcp_tp_group: GroupCoordinator | None = None
+        self.embed_dp_size: int = 1
+        self.embed_max_tokens: int = 1
+        self.lmhead_max_rows: int = 1
+        self._embed_op_key: str | None = None
+
+        vllm_config = get_current_vllm_config_or_none()
+        resolved_org_vocab = org_num_embeddings or num_embeddings
+        if (
+            parallel_group is None
+            and not disable_tp
+            and vllm_config is not None
+            and vllm_config.parallel_config.tensor_parallel_group_sizes
+        ):
+            vocab_group = _resolve_vocab_parallel_group(
+                is_lm_head=isinstance(self, ParallelLMHead),
+                org_vocab_size=resolved_org_vocab,
+                prefix=prefix,
+                config=vllm_config,
+            )
+            if (
+                vocab_group is not None
+                and vocab_group
+                in vllm_config.parallel_config.tensor_parallel_group_sizes
+                and peek_tp_group_for_parallel_group(vocab_group) is not None
+            ):
+                parallel_group = get_tp_group(vocab_group)
+                pc = vllm_config.parallel_config
+                pcp_tp = pc.tensor_parallel_size * pc.prefill_context_parallel_size
+                decode_q = 1 + getattr(vllm_config, "num_scheduled_spec_tokens", 0)
+                self.lmhead_max_rows = max(
+                    1, vllm_config.scheduler_config.max_num_seqs * decode_q
+                )
+                if vocab_group is ParallelGroup.EMBED_TOKENS:
+                    if not reduce_results:
+                        raise ValueError(
+                            "tp.embed_tokens above tp_size requires "
+                            "reduce_results=True."
+                        )
+                    self.token_group = get_token_group(vocab_group)
+                    self.embed_dp_size = (
+                        parallel_group.world_size // pcp_tp
+                        if parallel_group.world_size > pcp_tp
+                        else 1
+                    )
+                    cg_max = (
+                        vllm_config.compilation_config.max_cudagraph_capture_size or 0
+                    )
+                    cg_sizes = vllm_config.compilation_config.cudagraph_capture_sizes
+                    self.embed_max_tokens = max(
+                        1,
+                        vllm_config.scheduler_config.max_num_batched_tokens,
+                        cg_max,
+                        max(cg_sizes) if cg_sizes else 0,
+                    )
+                    global _EMBED_LAYER_COUNTER
+                    self._embed_op_key = f"vocab_embed:{_EMBED_LAYER_COUNTER}"
+                    _EMBED_LAYER_COUNTER += 1
+                    _EMBED_LAYERS[self._embed_op_key] = weakref.ref(self)
+                    lm_pg = peek_tp_group_for_parallel_group(ParallelGroup.LM_HEAD)
+                    if (
+                        lm_pg is not None
+                        and lm_pg.world_size == parallel_group.world_size
+                    ):
+                        self.dp_group = get_dp_subgroup(ParallelGroup.LM_HEAD)
+                        self.pcp_tp_group = get_pcp_tp_group()
+                else:
+                    self.dp_group = get_dp_subgroup(vocab_group)
+                    self.pcp_tp_group = get_pcp_tp_group()
 
         # Keep the input dimensions.
         self.disable_tp = disable_tp
@@ -544,9 +661,28 @@ class VocabParallelEmbedding(PluggableLayer):
 
     def forward(self, input_):
         """Look up IDs, optionally reducing contributions from vocabulary shards."""
+        if self.token_group is not None:
+            assert self._embed_op_key is not None
+            flat_input = input_ if input_.ndim == 1 else input_.reshape(-1)
+            output = torch.ops.vllm.embed_across_ranks(flat_input, self._embed_op_key)
+            if input_.ndim != 1:
+                output = output.view(*input_.shape, self.embedding_dim)
+            return output
         if self.tp_size == 1:
             return self.quant_method.embedding(self, input_.long())
 
+        output_parallel, output_dtype = self.embed_shard(input_)
+        if self.reduce_results:
+            output_parallel = (
+                self.parallel_group.all_reduce(output_parallel)
+                if self.parallel_group is not None
+                else tensor_model_parallel_all_reduce(output_parallel)
+            )
+        return output_parallel.view(output_dtype)
+
+    def embed_shard(self, input_: torch.Tensor) -> tuple[torch.Tensor, torch.dtype]:
+        """This rank's vocabulary shard's contributions to the embeddings of
+        `input_`, which sum across the shards, and their dtype."""
         if self.use_fused_embedding:
             output_parallel = ops.vocab_parallel_embedding(
                 input_ if input_.ndim == 1 else input_.reshape(-1),
@@ -578,13 +714,7 @@ class VocabParallelEmbedding(PluggableLayer):
             output_parallel = output_parallel.view(torch.int8)
         if not self.use_fused_embedding:
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-        if self.reduce_results:
-            output_parallel = (
-                self.parallel_group.all_reduce(output_parallel)
-                if self.parallel_group is not None
-                else tensor_model_parallel_all_reduce(output_parallel)
-            )
-        return output_parallel.view(output_dtype)
+        return output_parallel, output_dtype
 
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings}"
@@ -594,6 +724,65 @@ class VocabParallelEmbedding(PluggableLayer):
         s += f", num_embeddings_padded={self.num_embeddings_padded}"
         s += f", tp_size={self.tp_size}"
         return s
+
+
+def _embed_across_ranks(flat_input: torch.Tensor, layer_key: str) -> torch.Tensor:
+    """Embed `flat_input` with vocabulary sharded over `PCP` and `FG_DP` peers."""
+    layer_ref = _EMBED_LAYERS.get(layer_key)
+    layer = layer_ref() if layer_ref is not None else None
+    if layer is None:
+        raise RuntimeError(f"Embedding layer {layer_key} is no longer live.")
+    assert layer.token_group is not None
+
+    num_tokens = flat_input.shape[0]
+    exchange_tokens = max(1, num_tokens)
+    if is_forward_context_available():
+        fc = get_forward_context()
+        if (
+            fc.cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and layer.embed_dp_size > 1
+            and fc.dp_metadata is not None
+        ):
+            dp_rank = get_dp_group().rank_in_group
+            chunk_start = (dp_rank // layer.embed_dp_size) * layer.embed_dp_size
+            chunk_tokens = fc.dp_metadata.num_tokens_across_dp_cpu[
+                chunk_start : chunk_start + layer.embed_dp_size
+            ]
+            exchange_tokens = max(exchange_tokens, int(chunk_tokens.max().item()))
+    elif layer.embed_dp_size > 1:
+        exchange_tokens = max(exchange_tokens, layer.embed_max_tokens)
+
+    padded = (
+        F.pad(flat_input, (0, exchange_tokens - num_tokens))
+        if num_tokens < exchange_tokens
+        else flat_input
+    )
+    gathered_ids = layer.token_group.all_gather(padded, dim=0)
+    output_parallel, output_dtype = layer.embed_shard(gathered_ids)
+    output_parallel = layer.token_group.reduce_scatter(output_parallel, dim=0)
+    output_parallel = output_parallel[:num_tokens]
+    if layer.reduce_results and get_tp_group().world_size > 1 and num_tokens > 0:
+        output_parallel = tensor_model_parallel_all_reduce(output_parallel)
+    return output_parallel.view(output_dtype)
+
+
+def _embed_across_ranks_fake(flat_input: torch.Tensor, layer_key: str) -> torch.Tensor:
+    layer_ref = _EMBED_LAYERS.get(layer_key)
+    layer = layer_ref() if layer_ref is not None else None
+    if layer is None:
+        raise RuntimeError(f"Embedding layer {layer_key} is no longer live.")
+    return torch.empty(
+        (flat_input.shape[0], layer.embedding_dim),
+        dtype=layer.params_dtype,
+        device=flat_input.device,
+    )
+
+
+direct_register_custom_op(
+    op_name="embed_across_ranks",
+    op_func=_embed_across_ranks,
+    fake_impl=_embed_across_ranks_fake,
+)
 
 
 # --8<-- [start:parallel_lm_head]
@@ -658,6 +847,12 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     def tie_weights(self, embed_tokens: VocabParallelEmbedding):
         """Tie the weights with word embeddings."""
+        if (self.tp_rank, self.tp_size) != (embed_tokens.tp_rank, embed_tokens.tp_size):
+            raise ValueError(
+                "Cannot tie weights across mismatched vocabulary shards: "
+                f"lm_head=({self.tp_rank}/{self.tp_size}), "
+                f"embed_tokens=({embed_tokens.tp_rank}/{embed_tokens.tp_size})."
+            )
         return self.quant_method.tie_weights(self, embed_tokens)
 
     def forward(self, input_):

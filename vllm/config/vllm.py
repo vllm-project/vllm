@@ -53,7 +53,7 @@ from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2134,6 +2134,59 @@ class VllmConfig:
                 raise ValueError(
                     "HiSparse is only supported for DSA models with index_topk "
                     "and QSA models with indexer_budget."
+                )
+
+        parallel_config = self.parallel_config
+        tp = parallel_config.tensor_parallel_size
+        pcp_tp = tp * parallel_config.prefill_context_parallel_size
+        embed_tp, lm_head_tp = (
+            parallel_config.for_group(group).tensor_parallel_size
+            for group in (ParallelGroup.EMBED_TOKENS, ParallelGroup.LM_HEAD)
+        )
+        if max(embed_tp, lm_head_tp) > tp:
+            if (
+                self.speculative_config is not None
+                or self.lora_config is not None
+                or parallel_config.enable_batch_sharded_sampling
+                or parallel_config.use_ubatching
+                or parallel_config.enable_elastic_ep
+            ):
+                raise ValueError(
+                    "tp.embed_tokens and tp.lm_head above tp_size do not support "
+                    "speculative decoding, LoRA, batch-sharded sampling, "
+                    "microbatching, or elastic EP."
+                )
+            model_config = self.model_config
+            if model_config is not None:
+                if lm_head_tp > tp and model_config.runner_type == "pooling":
+                    raise ValueError(
+                        "tp.lm_head above tp_size is not supported with the "
+                        "pooling runner."
+                    )
+                if (
+                    getattr(model_config.hf_text_config, "tie_word_embeddings", False)
+                    and embed_tp != lm_head_tp
+                ):
+                    raise ValueError(
+                        "Tied word embeddings need tp.embed_tokens == tp.lm_head."
+                    )
+                if max(embed_tp, lm_head_tp) > pcp_tp and (
+                    not model_config.is_moe
+                    or model_config.supports_multimodal_inputs
+                    or model_config.enable_prompt_embeds
+                ):
+                    raise ValueError(
+                        "tp.embed_tokens and tp.lm_head across DP ranks need an "
+                        "MoE model without multimodal or prompt-embedding inputs."
+                    )
+            if (
+                lm_head_tp > pcp_tp
+                and parallel_config.pipeline_parallel_size > 1
+                and self.scheduler_config.async_scheduling
+            ):
+                raise ValueError(
+                    "tp.lm_head across DP ranks is not supported with pipeline "
+                    "parallelism and async scheduling."
                 )
 
         self._normalize_piecewise_cudagraph_mode(

@@ -3,6 +3,8 @@
 """A layer that compute logits from hidden_stats."""
 
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 
 import torch
@@ -10,6 +12,7 @@ import torch.nn.functional as F
 
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
+    GroupCoordinator,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_gather,
 )
@@ -51,6 +54,29 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     if impl is None or not scores.is_cuda:
         return torch.topk(scores, k, dim=-1)
     return impl(scores, k, sorted=True, deterministic=True)
+
+
+_step_lmhead_capacity: ContextVar[int | None] = ContextVar(
+    "step_lmhead_capacity", default=None
+)
+
+
+@contextmanager
+def lmhead_step_capacity_context(capacity: int | None):
+    """Publish the DP-agreed LM-head row count for the current step."""
+    token = _step_lmhead_capacity.set(capacity)
+    try:
+        yield
+    finally:
+        _step_lmhead_capacity.reset(token)
+
+
+def _all_gather(lm_head: VocabParallelEmbedding, x: torch.Tensor) -> torch.Tensor:
+    """Concatenate `x`'s last dim across the ranks that shard `lm_head`."""
+    parallel_group: GroupCoordinator | None = getattr(lm_head, "parallel_group", None)
+    if parallel_group is not None:
+        return parallel_group.all_gather(x.contiguous(), dim=-1)
+    return tensor_model_parallel_all_gather(x, dim=-1)
 
 
 # --8<-- [start:logits_processor]
@@ -189,12 +215,67 @@ class LogitsProcessor(PluggableLayer):
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
         # Get the logits for the next tokens.
+        dp_group: GroupCoordinator | None = getattr(lm_head, "dp_group", None)
+        if dp_group is not None and dp_group.world_size > 1:
+            if skip_gather:
+                raise ValueError(
+                    "skip_gather is not supported when tp.lm_head spans DP ranks."
+                )
+            leading_shape = hidden_states.shape[:-1]
+            flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+            num_rows = flat_hidden.shape[0]
+            capacity = _step_lmhead_capacity.get()
+            if capacity is None:
+                capacity = getattr(lm_head, "lmhead_max_rows", max(1, num_rows))
+            if num_rows > capacity:
+                raise ValueError(
+                    f"LM head row count ({num_rows}) exceeds DP exchange capacity "
+                    f"({capacity})."
+                )
+            padded_hidden = (
+                F.pad(flat_hidden, (0, 0, 0, capacity - num_rows))
+                if num_rows < capacity
+                else flat_hidden
+            )
+            gathered_hidden = dp_group.all_gather(padded_hidden, dim=0)
+            partial_logits = self._apply_head(lm_head, gathered_hidden, embedding_bias)
+            vocab_shard = partial_logits.shape[-1]
+            sub_dp = dp_group.world_size
+            exchanged = dp_group.all_to_all_single(partial_logits.contiguous())
+            local_dp_logits = exchanged.view(sub_dp, capacity, vocab_shard)[
+                :, :num_rows, :
+            ]
+            if num_rows == 0:
+                return local_dp_logits.new_empty((*leading_shape, self.org_vocab_size))
+            pcp_tp_group: GroupCoordinator | None = getattr(
+                lm_head, "pcp_tp_group", None
+            )
+            if pcp_tp_group is not None and pcp_tp_group.world_size > 1:
+                pcp_tp = pcp_tp_group.world_size
+                gathered = pcp_tp_group.all_gather(local_dp_logits.contiguous(), dim=0)
+                logits = (
+                    gathered.view(pcp_tp, sub_dp, num_rows, vocab_shard)
+                    .permute(2, 1, 0, 3)
+                    .reshape(num_rows, sub_dp * pcp_tp * vocab_shard)
+                )
+            else:
+                logits = (
+                    local_dp_logits.permute(1, 0, 2)
+                    .contiguous()
+                    .reshape(num_rows, sub_dp * vocab_shard)
+                )
+            return logits[..., : self.org_vocab_size].view(
+                *leading_shape, self.org_vocab_size
+            )
+
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if skip_gather:
             return logits
 
         # Gather logits for TP
-        if lm_head.tp_size > 1:
+        if getattr(lm_head, "parallel_group", None) is not None:
+            logits = _all_gather(lm_head, logits)
+        elif lm_head.tp_size > 1:
             logits = self._gather_logits(logits)
 
         # Remove paddings in vocab (if any).
@@ -235,6 +316,12 @@ class LogitsProcessor(PluggableLayer):
                 "non-positive logit scaling factors."
             )
         tp_size = lm_head.tp_size
+        dp_group: GroupCoordinator | None = getattr(lm_head, "dp_group", None)
+        if dp_group is not None and dp_group.world_size > 1:
+            raise ValueError(
+                "Local argmax reduction is not supported when tp.lm_head spans "
+                "DP ranks."
+            )
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         # In place, so that no second logits-sized tensor is live.
@@ -260,7 +347,7 @@ class LogitsProcessor(PluggableLayer):
             [local_max_vals.float(), global_indices.float()], dim=-1
         )
         # [batch, 2] -> [batch, 2 * tp_size]
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+        gathered = _all_gather(lm_head, local_pair)
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
@@ -293,6 +380,11 @@ class LogitsProcessor(PluggableLayer):
                 "The local top-k reduction optimization is not supported for "
                 "non-positive logit scaling factors."
             )
+        dp_group: GroupCoordinator | None = getattr(lm_head, "dp_group", None)
+        if dp_group is not None and dp_group.world_size > 1:
+            raise ValueError(
+                "Local top-k reduction is not supported when tp.lm_head spans DP ranks."
+            )
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if return_log_probs:
@@ -307,7 +399,7 @@ class LogitsProcessor(PluggableLayer):
             log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
             if lm_head.tp_size > 1:
                 log_partition = torch.logsumexp(
-                    tensor_model_parallel_all_gather(log_partition, dim=-1),
+                    _all_gather(lm_head, log_partition),
                     dim=-1,
                     keepdim=True,
                 )
@@ -317,8 +409,8 @@ class LogitsProcessor(PluggableLayer):
         ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 
         if lm_head.tp_size > 1:
-            values = tensor_model_parallel_all_gather(values, dim=-1)
-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            values = _all_gather(lm_head, values)
+            ids = _all_gather(lm_head, ids)
             values, selected = _topk(values, k)
             ids = ids.gather(-1, selected)
 
