@@ -11,7 +11,7 @@ import msgspec
 import torch
 
 from ..ranges import ByteRanges
-from ..transport import PeerReadTransport, ReadBatch, ReadState, RemoteSession
+from ..transport import PeerReadTransport, ReadBatch, ReadState
 
 
 @dataclass(frozen=True)
@@ -24,18 +24,19 @@ class Advertisement:
 class MoRIBatch:
     """Keep owned submission arguments and status alive across both worker threads."""
 
-    def __init__(self, submission: Any):
-        self.submission = submission
+    def __init__(self, status: Any, arguments: tuple[Any, ...]):
+        self.status = status
+        self.arguments = arguments
 
     def state(self) -> ReadState:
-        if self.submission.status.Succeeded():
+        if self.status.Succeeded():
             return ReadState.SUCCEEDED
-        if self.submission.status.Failed():
+        if self.status.Failed():
             return ReadState.FAILED
         return ReadState.PENDING
 
     def quiesced(self) -> bool:
-        return self.submission.status.Succeeded()
+        return self.status.Succeeded()
 
 
 class MoRISession:
@@ -48,18 +49,27 @@ class MoRISession:
         self.wrapper, self.session, self.memory = wrapper, session, memory
 
     def prepare(self, ranges: ByteRanges) -> MoRIBatch:
+        from mori import cpp
+
+        engine = self.wrapper.moriio_engine
+        assert engine is not None and self.wrapper.local_memory_registered
+        status = cpp.TransferStatus()
         return MoRIBatch(
-            self.wrapper.prepare_owned_read(
-                ranges.sizes.tolist(),
-                ranges.target.tolist(),
-                ranges.source.tolist(),
-                self.memory,
-            )
+            status,
+            (
+                [self.wrapper.local_memory_metadata],
+                [ranges.target.tolist()],
+                [self.memory],
+                [ranges.source.tolist()],
+                [ranges.sizes.tolist()],
+                [status],
+                [engine.allocate_transfer_uid()],
+            ),
         )
 
     def post(self, batch: ReadBatch) -> None:
         assert isinstance(batch, MoRIBatch)
-        self.wrapper.submit_owned_read(batch.submission)
+        self.wrapper.moriio_engine._engine.BatchRead(*batch.arguments)
 
 
 class MoRITransport(PeerReadTransport):
@@ -106,7 +116,7 @@ class MoRITransport(PeerReadTransport):
     def advertisement(self) -> bytes:
         return self._advertisement
 
-    def open(self, advertisement: bytes) -> RemoteSession:
+    def open(self, advertisement: bytes) -> MoRISession:
         advertised = msgspec.json.decode(advertisement, type=Advertisement)
         if advertised.version != 1:
             raise ValueError("Unsupported MoRI peer advertisement version")

@@ -171,6 +171,19 @@ def test_mori_transport_registers_whole_storage_and_reuses_owned_reads(
     assert batch.state() is ReadState.SUCCEEDED and batch.quiesced()
     backend.engine.statuses[0].result = "failed"
     assert batch.state() is ReadState.FAILED and not batch.quiesced()
+    source = MoRITransport(torch.UntypedStorage(32), "127.0.0.1")
+    session = backend.open(source.advertisement())
+    partial_batch = session.prepare(ByteRanges.from_rows([(8, 4, 16)]))
+
+    def partial_post(*arguments):
+        assert arguments[5][0] is partial_batch.status
+        raise RuntimeError("partial native post")
+
+    monkeypatch.setattr(backend.engine, "BatchRead", partial_post)
+    with pytest.raises(RuntimeError, match="partial native post"):
+        session.post(partial_batch)
+    assert partial_batch.arguments[5][0] is partial_batch.status
+    assert partial_batch.arguments[2][0] is source.wrapper.local_memory_metadata
     backend.close()
     assert backend.tensor.numel() == 128
     with pytest.raises(ValueError, match="version"):
