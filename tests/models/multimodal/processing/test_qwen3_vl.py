@@ -19,6 +19,7 @@ from vllm.config import ModelConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
+from vllm.model_executor.models.vision import repeat_single_frame_patches
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.processing import ProcessorInputs
@@ -130,8 +131,8 @@ def test_processor_partial_scoped_image_size(model_id: str) -> None:
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])
 def test_processor_sends_single_frame_images(model_id: str) -> None:
-    """Images are sent as one frame, the first of the identical frames HF
-    makes, which the vision tower repeats. Videos keep all their frames."""
+    """Images are sent as one frame, which the vision tower repeats back to the
+    identical frames HF makes. Videos keep all their frames."""
     ctx = build_model_context(
         model_id,
         limit_mm_per_prompt={"image": 1, "video": 1},
@@ -150,11 +151,12 @@ def test_processor_sends_single_frame_images(model_id: str) -> None:
         images=[image], return_tensors="pt", **mm_config.merge_mm_processor_kwargs({})
     )
     hf_pixels = hf_outputs["pixel_values"]
-    frames = hf_pixels.unflatten(-1, (3, image_processor.temporal_patch_size, -1))
-    # HF fills both frames of an image patch with the same pixels.
-    assert frames.shape[2] == 2
-    assert torch.equal(frames[:, :, 0], frames[:, :, 1])
-    assert torch.equal(outputs["pixel_values"], frames[:, :, 0].flatten(1))
+    pixels = outputs["pixel_values"]
+    assert pixels.shape[-1] == 3 * image_processor.patch_size**2
+    repeated = repeat_single_frame_patches(
+        pixels, 3, image_processor.temporal_patch_size, image_processor.patch_size
+    )
+    assert torch.equal(repeated, hf_pixels)
     assert torch.equal(outputs["image_grid_thw"], hf_outputs["image_grid_thw"])
     assert outputs["pixel_values_videos"].shape[-1] == hf_pixels.shape[-1]
 

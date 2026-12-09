@@ -410,9 +410,6 @@ class Qwen3_VisionPatchEmbed(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         L, C = x.shape
-        x = repeat_single_frame_patches(
-            x, self.proj.in_channels, self.temporal_patch_size, self.patch_size
-        )
         x = x.view(L, -1, self.temporal_patch_size, self.patch_size, self.patch_size)
         x = self.proj(x).view(L, self.hidden_size)
         return x
@@ -881,6 +878,13 @@ class Qwen3_VisionTransformer(nn.Module):
     ) -> torch.Tensor:
         hidden_states = self.input_norm(
             x.to(device=self.device, non_blocking=True), self.dtype
+        )
+        # Kept out of the compiled patch embed, which is traced for one width.
+        hidden_states = repeat_single_frame_patches(
+            hidden_states,
+            self.patch_embed.proj.in_channels,
+            self.temporal_patch_size,
+            self.patch_size,
         )
         hidden_states = self.patch_embed(hidden_states)
 
