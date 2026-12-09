@@ -14,7 +14,7 @@ steps:
   - tests/evals/gsm8k/gsm8k_eval.py
   - tests/evals/gsm8k/test_gsm8k_scoring.py
   commands:
-  - python3 -m pytest --noconftest -v -s tests/evals/gsm8k/test_gsm8k_scoring.py
+  - pytest -v -s tests/evals/gsm8k/test_gsm8k_scoring.py
 
 - label: ":nvidia: (H200 MIG 35GB) LM Eval Small Models"
   device: h200_35gb
