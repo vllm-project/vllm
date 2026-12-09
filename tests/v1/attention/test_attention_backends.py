@@ -282,6 +282,7 @@ class MockAttentionLayer:
         self._q_scale_float = q_scale
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
+        self.use_mm_prefix = True
 
 
 def _clone_kv_cache_in_layout(
