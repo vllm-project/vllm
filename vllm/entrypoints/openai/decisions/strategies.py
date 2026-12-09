@@ -62,7 +62,7 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
-from vllm.utils.async_utils import make_async
+from vllm.utils.async_utils import collect_from_async_generator, make_async
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
@@ -160,6 +160,8 @@ def state_text(state: Any) -> str:
 class ReadStrategy(ABC):
     #: The engine task reads run as.
     task: ClassVar[SupportedTask] = "generate"
+    #: Opt pooling strategies into /v1/decisions (all strategies serve /v1/systemone).
+    serves_pooling_decisions: ClassVar[bool] = False
     #: The modalities a request may attach media of.
     modalities: frozenset[str] = frozenset()
     #: Whether read_joint answers several questions from one canvas.
@@ -182,8 +184,8 @@ class ReadStrategy(ABC):
             allowed_media_domains=model_config.allowed_media_domains,
         )
 
-    @abstractmethod
-    def limits(self) -> DecisionLimits: ...
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(max_questions=64, max_options=len(LABELS))
 
     def render_state(self, state: Any) -> str:
         """The request's state as the model reads it."""
@@ -2238,6 +2240,133 @@ class SlotLMStrategy(NextTokenStrategy):
         ]
 
 
+class GLiNER2DecideStrategy(ReadStrategy):
+    task = "token_classify"
+    serves_pooling_decisions = True
+    # GLiNER2's word splitter: Python alphanumerics plus marks and joiners.
+    _WORD = r"[\p{L}\p{N}\p{M}_\u200c\u200d]"
+    WORDS = re.compile(
+        r"(?:https?://|www\.)\S+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"
+        rf"|@[a-z0-9_]+|{_WORD}+(?:-{_WORD}+)*|\S",
+        re.IGNORECASE,
+    )
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        tokenizer = context.online_renderer.renderer.get_tokenizer()
+        if not isinstance(tokenizer, TokenizersBackend):
+            raise ValueError("GLiNER2.5 Decide requires a fast tokenizer")
+        markers = ["[P]", "[L]", "[DESCRIPTION]", "[SEP_STRUCT]", "[SEP_TEXT]"]
+        self.encode_words = partial(
+            tokenizer,
+            is_split_into_words=True,
+            add_special_tokens=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+        )
+        ids = tokenizer.convert_tokens_to_ids(markers)
+        if tokenizer.unk_token_id in ids or self.encode_words(markers).input_ids != ids:
+            raise ValueError("GLiNER2.5 Decide requires atomic schema tokens")
+        self.label_id = ids[1]
+        self.max_length = context.engine_client.model_config.max_model_len
+        self.max_chars = self.max_length * tokenizer.max_chars_per_token
+
+    def _encode_questions(
+        self, state: str, questions: list[Question], instructions: str | None
+    ) -> tuple[list[int], list[int] | None]:
+        """Return the prompt and, if needed, the structural rows of the STEP output."""
+        words: list[str] = []
+        label_words: set[int] = set()
+        # Bound repeated schema text before materializing or tokenizing it.
+        remaining = (
+            self.max_chars - len(state) - len(questions) * len(instructions or "")
+        )
+        for question in questions:
+            remaining -= len(question.id) + len(question.instructions)
+            for option in question.options:
+                remaining -= len(option.name)
+                if option.description:
+                    remaining -= len(option.name) + len(option.description)
+            if remaining < 0:
+                raise StructuredDecisionError("GLiNER2.5 input exceeds max_model_len")
+            if words:
+                words.append("[SEP_STRUCT]")
+            prompt = "\n".join(filter(None, (instructions, question.instructions)))
+            header = f"{question.id}: {prompt}" if prompt else question.id
+            for option in question.options:
+                if option.description:
+                    header += f" [DESCRIPTION] {option.name}: {option.description}"
+            words.extend(("(", "[P]", header, "("))
+            for option in question.options:
+                label_words.add(len(words))
+                words.extend(("[L]", option.name))
+            words.extend((")", ")"))
+        words.append("[SEP_TEXT]")
+        text = state if state.endswith((".", "!", "?")) else state + "."
+        words.extend(map(str.lower, self.WORDS.findall(text)))
+        encoded = self.encode_words(words)
+        ids = encoded.input_ids
+        if len(ids) > self.max_length:
+            raise StructuredDecisionError("GLiNER2.5 input exceeds max_model_len")
+        if ids.count(self.label_id) == len(label_words):
+            return ids, None
+        # STEP also scores literal [L]s in user text. Keep only schema markers.
+        markers = (i for i, token in enumerate(ids) if token == self.label_id)
+        word_ids = encoded.word_ids()
+        return ids, [row for row, i in enumerate(markers) if word_ids[i] in label_words]
+
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        return 1
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+    ) -> list[QuestionRead]:
+        if media or chat_template_kwargs or cache_salt is not None:
+            raise StructuredDecisionError(
+                "GLiNER2.5 Decide accepts text only, without chat options "
+                "or cache salts"
+            )
+        ids, label_rows = self._encode_questions(state, questions, instructions)
+        params = PoolingParams(
+            task="token_classify", step_tag_id=self.label_id, use_activation=False
+        )
+        outputs = self.context.engine_client.encode(
+            tokens_input(ids),
+            params,
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+        )
+        (result,) = await collect_from_async_generator(outputs)
+        if result.error is not None:
+            raise result.error.to_exception()
+        scores = result.outputs.data.squeeze(-1)
+        if label_rows is not None:
+            scores = scores[label_rows]
+        groups = scores.split([len(q.options) for q in questions])
+        return [
+            QuestionRead(
+                probs=label_softmax(logits.tolist()),
+                label_mass=1.0,
+                argmax_is_label=True,
+                input_tokens=len(ids) if index == 0 else 0,
+            )
+            for index, logits in enumerate(groups)
+        ]
+
+
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "ClefFlashForJointSchema": ClefFlashStrategy,
     "ClefOmniForJointSchema": JointSchemaStrategy,
@@ -2246,6 +2375,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Gemma4ForConditionalGeneration": NextTokenStrategy,
     "Gemma4ForSlotDecision": SlotLMStrategy,
     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,
+    "Gliner2ForSchemaExtraction": GLiNER2DecideStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
     "Qwen3ForCausalLM": NextTokenStrategy,
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,

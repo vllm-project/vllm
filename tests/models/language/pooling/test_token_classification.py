@@ -7,6 +7,7 @@ from transformers import AutoModelForMaskedLM, AutoModelForTokenClassification
 
 from tests.models.registry import HF_EXAMPLE_MODELS
 from tests.models.utils import softmax
+from vllm import PoolingParams
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -65,6 +66,36 @@ def test_bert_model_runner_v2(
             hf_output = hf_output.detach().clone().cpu().float()
             vllm_output = vllm_output.detach().clone().cpu().float()
             torch.testing.assert_close(hf_output, vllm_output, atol=3.2e-2, rtol=1e-3)
+
+
+def test_gliner2_decide_scores_label_markers(vllm_runner) -> None:
+    """STEP returns one raw scalar per [L] in prompt order, even in a mixed batch."""
+    prompts = [
+        "([P] intent ([L] refund [L] cancel)) [SEP_TEXT] cancel.",
+        "no labels",
+        "([P] intent ([L] refund)) [SEP_TEXT] I want a refund.",
+    ]
+    with vllm_runner(
+        "fastino/GLiNER2.5-Decide",
+        revision="9d1bfb848cd16d93ee56ccbc59cd92bf0f284d90",
+        dtype="half",
+        max_model_len=32,
+    ) as runner:
+        marker = runner.llm.get_tokenizer().convert_tokens_to_ids("[L]")
+        outputs = runner.llm.encode(
+            prompts,
+            pooling_task="token_classify",
+            pooling_params=PoolingParams(step_tag_id=marker, use_activation=False),
+        )
+
+    # CPU FP32 reference: score each prompt's [L] tokens with HF DeBERTa and the
+    # checkpoint's classifier.
+    reference = [[-3.691011, 3.755066], [], [4.195556]]
+    for output, logits in zip(outputs, reference, strict=True):
+        expected = torch.tensor(logits).reshape(-1, 1)
+        torch.testing.assert_close(
+            output.outputs.data.float(), expected, atol=0, rtol=1e-2
+        )
 
 
 @pytest.mark.parametrize("model", ["vllm/electrical-ner-ModernBERT-base"])

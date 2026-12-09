@@ -36,7 +36,7 @@ def init_decisions_state(
         logger.warning("/v1/systemone and /v1/decisions are off: %s", e)
         return None
 
-    if strategy.task == "generate":
+    if strategy.task == "generate" or strategy.serves_pooling_decisions:
         state.openai_serving_decisions = OpenAIServingDecisions(
             state.openai_serving_models,
             strategy,

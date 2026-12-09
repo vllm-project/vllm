@@ -89,7 +89,7 @@ from vllm.outputs import (
     PoolingRequestOutput,
     RequestOutput,
 )
-from vllm.renderers import BaseRenderer
+from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
@@ -980,6 +980,102 @@ async def test_d3_rejects_instructions(d3):
     )
     assert isinstance(response, ErrorResponse)
     assert response.error.code == 400
+    engine.encode.assert_not_called()
+
+
+@pytest.fixture
+def gliner2(request):
+    config = ModelConfig(
+        model="fastino/GLiNER2.5-Decide", dtype="float32", max_model_len=71
+    )
+    renderer = renderer_from_config(VllmConfig(model_config=config))
+    request.addfinalizer(renderer.shutdown)
+    engine = MagicMock(
+        spec=EngineClient,
+        model_config=config,
+        renderer=renderer,
+        input_processor=MagicMock(),
+        errored=False,
+    )
+    online = OnlineRenderer(config, renderer, request_logger=None)
+    strategy = select_read_strategy(config, ("token_classify",))(
+        ReadContext(engine, online)
+    )
+    logits = torch.tensor([0.2, 0.5, 0.3, 0.75, 0.25, 0.1, 0.6, 0.3]).log()
+
+    async def encode(prompt, params, request_id, **kwargs):
+        ids = prompt["prompt_token_ids"]
+        scores = logits
+        if ids.count(params.step_tag_id) == 9:
+            # A literal [L] in the second question must not win a decision.
+            scores = torch.cat((logits[:3], torch.tensor([10.0]), logits[3:]))
+        yield PoolingRequestOutput(
+            request_id, PoolingOutput(scores[:, None]), ids, 0, True
+        )
+
+    engine.encode.side_effect = encode
+    return serving(engine, strategy), engine
+
+
+@pytest.mark.parametrize("ending", ["!", ""], ids=["punctuated", "unpunctuated"])
+@pytest.mark.asyncio
+async def test_gliner2_reads_questions_in_one_token_classify_request(gliner2, ending):
+    service, engine = gliner2
+    tokenizer = engine.renderer.get_tokenizer()
+    state = "İstanbul cafe\u0301 a\u200db, alice@example.com" + ending
+    request = StructuredDecisionRequest(state=state, questions=D3_REQUEST["questions"])
+    urgent = "Is [L] urgent?" if ending else "Is it urgent?"
+    request.questions["urgent"].instructions = urgent
+    response = await service.create_decision(request)
+    assert isinstance(response, StructuredDecisionResponse)
+    engine.check_admission.assert_called_once_with(1)
+    engine.encode.assert_called_once()
+    prompt, params = engine.encode.call_args.args[:2]
+    assert params.task == "token_classify" and params.use_activation is False
+    assert params.step_tag_id == tokenizer.convert_tokens_to_ids("[L]")
+    words = (
+        "(|[P]|team: Which team? [DESCRIPTION] billing: payments "
+        "[DESCRIPTION] shipping: deliveries|(|[L]|billing|[L]|shipping|[L]|x|)|)|"
+        f"[SEP_STRUCT]|(|[P]|urgent: {urgent}|(|[L]|yes|[L]|no|)|)|"
+        "[SEP_STRUCT]|(|[P]|tone|(|[L]|calm|[L]|annoyed|[L]|furious|)|)|"
+        "[SEP_TEXT]|i\u0307stanbul|cafe\u0301|a\u200db|,|alice@example.com|"
+        f"{ending or '.'}"
+    ).split("|")
+    ids = tokenizer.encode(words, is_split_into_words=True, add_special_tokens=False)
+    assert prompt["prompt_token_ids"] == ids
+    assert response.answers["team"]["probabilities"] == pytest.approx(
+        {"billing": 0.2, "shipping": 0.5, "x": 0.3}
+    )
+    assert response.answers["urgent"]["noul"] == pytest.approx(0.75)
+    assert response.answers["tone"]["score"] == pytest.approx(1.2)
+    assert response.usage.input_tokens == len(ids) == engine.model_config.max_model_len
+    assert response.usage.output_tokens == 0
+
+
+WIDE_CHOICE = {"type": "choice", "criteria": {str(i): None for i in range(27)}}
+
+
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        ({"chat_template_kwargs": {"enable_thinking": True}}, "accepts text only"),
+        ({"cache_salt": "example"}, "accepts text only"),
+        ({"questions": {"q": WIDE_CHOICE}}, "at most 26 options"),
+        ({"state": "x " * 71}, "exceeds max_model_len"),
+        # Whitespace tokenizes away, but repeating it in three headers exceeds the cap.
+        ({"instructions": " " * 800}, "exceeds max_model_len"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gliner2_rejects_unsupported_options_before_encoding(
+    gliner2, extra, message
+):
+    service, engine = gliner2
+    request = {"state": "x", "questions": D3_REQUEST["questions"]} | extra
+    response = await service.create_decision(StructuredDecisionRequest(**request))
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    assert message in response.error.message
     engine.encode.assert_not_called()
 
 
