@@ -292,6 +292,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     # The compressor of kv-source layers; a platform subclass swaps in one
     # that writes its compressed KV record with its own kernel.
     compressor_cls: ClassVar[type[DeepseekCompressor]] = DeepseekCompressor
+    supports_sm90_compact_cache: ClassVar[bool] = False
     # Prefill is processed in fixed-size chunks; this bounds the bf16 kv-gather
     # workspace allocated in _forward_prefill and is also read by the dummy-run
     # path to pre-reserve that workspace.
@@ -612,7 +613,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             cache_config,
             self.packed_kv_cache_dtype,
         )
-        self.kv_mxfp8 = _use_v41_mxfp8_kv_record()
+        self.kv_mxfp8 = _use_v41_mxfp8_kv_record() or (
+            self.supports_sm90_compact_cache
+            and current_platform.is_device_capability_family(90)
+            and self.kv_cache_dtype == "nvfp4_ds_mla"
+        )
         self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
         # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
         # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
@@ -625,8 +630,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.kv_page_alignment = 512 if self.kv_mxfp8 else 576
         if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
             raise ValueError(
-                "nvfp4_ds_mla needs the V4.1 KV records, which FlashMLA "
-                "decodes only on SM100."
+                "nvfp4_ds_mla needs the V4.1 528/288 KV records, which are only "
+                "supported on SM100, SM80, and the SM90 Hopper compact path "
+                "(without PCP)."
             )
 
         swa_bounded_replay = cache_config.swa_bounded_replay
@@ -1378,7 +1384,11 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             "nvfp4_ds_mla",
         )
         page_alignment = (
-            576 if uses_fp8_ds_mla_layout and not _use_v41_mxfp8_kv_record() else 512
+            576
+            if uses_fp8_ds_mla_layout
+            and vllm_config.cache_config.cache_dtype != "nvfp4_ds_mla"
+            and not _use_v41_mxfp8_kv_record()
+            else 512
         )
         spec = MLAAttentionSpec(
             block_size=self.cache_config.block_size,
