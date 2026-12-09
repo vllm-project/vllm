@@ -253,3 +253,20 @@ steps:
     tests/models/kimi_k3/amd_specialized_decode/test_numerics.py
     tests/models/kimi_k3/amd_specialized_decode/test_runtime.py
     tests/models/kimi_k3/amd_specialized_decode/test_engine_fault.py
+
+- label: ":amd: (MI355) MiMo-V2 RoPE + KV-Cache Fusion"
+  key: mimo-v2-rope-kv-fusion-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/mimo_v2/amd/
+  - vllm/model_executor/models/mimo_v2.py
+  - tests/kernels/attention/test_mimo_rope_kv_cache.py
+  commands:
+  - pytest -v -s tests/kernels/attention/test_mimo_rope_kv_cache.py
