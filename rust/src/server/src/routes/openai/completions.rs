@@ -14,6 +14,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use futures::future::Either;
 use futures::{StreamExt as _, future, pin_mut};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
@@ -120,6 +121,43 @@ pub async fn completions(
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
     let tokenizer = state.chat.text().tokenizer();
+    // Collect one choice's response. `Either` lets beam search streams share it.
+    let collect_choice = |text_stream, echo| {
+        collect_completion(
+            text_stream,
+            echo,
+            tokenizer.clone(),
+            prepared.request_id.clone(),
+            prepared.response_model.clone(),
+            created,
+            state.system_fingerprint.clone(),
+            api_server_options,
+            prepared.options.clone(),
+        )
+    };
+    if let Some(params) = prepared.beam_search {
+        // Like Python, each prompt of a batch runs its own search. Each prompt
+        // collects its own beams, so a failed prompt drops the other searches
+        // at once, which aborts their steps.
+        let responses = future::try_join_all(prepared.prompts.into_iter().map(
+            |PreparedPrompt { text_request, echo }| {
+                let search = state.chat.text().beam_search(text_request, params);
+                async move {
+                    let beams = search
+                        .await
+                        .map_err(|error| text_request_error("failed to run beam search", error))?;
+                    future::try_join_all(
+                        (beams.into_iter())
+                            .map(|beam| collect_choice(Either::Right(beam), echo.clone())),
+                    )
+                    .await
+                }
+            },
+        ))
+        .instrument(request_span)
+        .await?;
+        return Ok(Json(merge_batch_choice_responses(responses)).into_response());
+    }
     // A failed submission drops the streams of the earlier prompts, which
     // aborts them.
     let mut streams_by_prompt = Vec::with_capacity(prepared.prompts.len());
@@ -166,19 +204,10 @@ pub async fn completions(
     } else {
         let responses =
             future::try_join_all(streams_by_prompt.into_iter().map(|(echo, text_streams)| {
-                future::try_join_all(text_streams.into_iter().map(|text_stream| {
-                    collect_completion(
-                        text_stream,
-                        echo.clone(),
-                        tokenizer.clone(),
-                        prepared.request_id.clone(),
-                        prepared.response_model.clone(),
-                        created,
-                        state.system_fingerprint.clone(),
-                        api_server_options,
-                        prepared.options.clone(),
-                    )
-                }))
+                future::try_join_all(
+                    (text_streams.into_iter())
+                        .map(|text_stream| collect_choice(Either::Left(text_stream), echo.clone())),
+                )
             }))
             .instrument(request_span.clone())
             .await?;
@@ -880,6 +909,7 @@ mod tests {
             stream::iter(vec![
                 Ok(DecodedTextEvent::Start {
                     prompt_token_ids: vec![1].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: None,
                     prompt_token_id_logprobs: None,
                 }),
@@ -973,6 +1003,7 @@ mod tests {
         let mut outputs = vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2, 3, 4, 5].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1197,6 +1228,7 @@ mod tests {
             let last = deltas.len() - 1;
             let events = std::iter::once(Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }))
@@ -1251,6 +1283,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1321,6 +1354,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1392,6 +1426,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1451,6 +1486,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9707].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1513,6 +1549,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1609,6 +1646,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9707].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1703,6 +1741,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.clone().into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1754,6 +1793,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1812,6 +1852,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9707].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1874,6 +1915,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
@@ -1920,6 +1962,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1966,6 +2009,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 1,
                     first_token: "he".to_string(),
