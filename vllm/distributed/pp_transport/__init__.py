@@ -6,6 +6,7 @@ last stage's per-step broadcasts to the earlier stages."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -113,6 +114,10 @@ class PPTransport(ABC):
         """Protect reusable model storage before the next forward."""
         self.wait_sends()
 
+    def drain(self) -> None:
+        """Finish transport work before sleep or shutdown."""
+        self.wait_sends()
+
 
 class NcclTransport(PPTransport):
     """`PPTransport` over the PP group's own send and receive. Each TP rank
@@ -141,8 +146,12 @@ class NcclTransport(PPTransport):
         # metadata handle.
         self.send_work: list[Handle] = []
         self.sender = None
+        self.recv_stream = None
+        self.recv_work: list[Handle] = []
         from vllm.platforms import current_platform
 
+        if current_platform.is_cuda() and not pp_group.is_first_rank:
+            self.recv_stream = torch.cuda.Stream(device=pp_group.device)
         if current_platform.is_cuda() and not pp_group.is_last_rank:
             from vllm.distributed.parallel_state import get_tp_group
             from vllm.distributed.pp_transport.nccl_sender import BufferedPPSender
@@ -187,13 +196,38 @@ class NcclTransport(PPTransport):
         )
         self.send_work = handles[1:]
 
+    def drain(self) -> None:
+        self.wait_sends()
+        if self.recv_stream is not None:
+            with torch.cuda.stream(self.recv_stream):
+                for handle in self.recv_work:
+                    handle.wait()
+            self.recv_stream.synchronize()
+            self.recv_work = []
+
     def recv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
         from vllm.distributed.parallel_state import get_tp_group
 
-        tensors, handles, postprocess = pp_group.irecv_tensor_dict(
-            all_gather_group=get_tp_group(), all_gather_tensors=self.recv_all_gather
-        )
+        # Submission must not inherit the preceding forward's compute-stream tail.
+        with (
+            torch.cuda.stream(self.recv_stream)
+            if self.recv_stream is not None
+            else nullcontext()
+        ):
+            tensors, handles, postprocess = pp_group.irecv_tensor_dict(
+                all_gather_group=get_tp_group(), all_gather_tensors=self.recv_all_gather
+            )
         assert tensors is not None
+        if self.recv_stream is not None:
+            self.recv_work = handles
+
+            def retain_inputs() -> None:
+                for tensor in tensors.values():
+                    if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                        tensor.record_stream(torch.cuda.current_stream(tensor.device))
+
+            # Retain the original slices before TP reconstruction replaces them.
+            postprocess.insert(0, retain_inputs)
         return AsyncIntermediateTensors(
             tensors, comm_handles=handles, comm_postprocess=postprocess
         )

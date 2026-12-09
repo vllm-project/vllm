@@ -173,6 +173,7 @@ class PPTransportWorker:
                     graph_residual.fill_(-value)
 
             lag = torch.randn(4096, 4096, device="cuda")
+            checks = []
             for step in range(STEPS):
                 # Senders often lag (a receiver reading too early sees stale
                 # values), the last stage sometimes (a sender overwriting too
@@ -220,8 +221,14 @@ class PPTransportWorker:
                 h, r = received["hidden_states"], received["residual"]
                 assert h.shape == (cdiv(rows, tp_size), WIDTH), step
                 assert r.shape == (rows, WIDTH), step
-                assert (h == base + sent + hops).all(), step
-                assert (r == hops - sent).all(), step
+                # Keep consumers asynchronous while later receives allocate
+                # storage on another stream.
+                checks.append(
+                    (h == base + sent + hops).all() & (r == hops - sent).all()
+                )
+            if checks:
+                assert torch.stack(checks).all()
+            chain.drain()
             torch.accelerator.synchronize()
             # A stage's last metadata send completes only once the next stage
             # receives it, so no stage may exit before the chain is done.

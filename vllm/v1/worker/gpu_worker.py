@@ -323,7 +323,7 @@ class Worker(WorkerBase):
 
     def sleep(self, level: int = 1) -> None:
         if self._pp_transport is not None:
-            self._pp_transport.wait_sends()
+            self._pp_transport.drain()
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -1861,7 +1861,7 @@ class Worker(WorkerBase):
 
     def shutdown(self) -> None:
         if (transport := getattr(self, "_pp_transport", None)) is not None:
-            transport.wait_sends()
+            transport.drain()
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
             eplb_state := getattr(model_runner, "eplb_state", None)
         ) is not None:
