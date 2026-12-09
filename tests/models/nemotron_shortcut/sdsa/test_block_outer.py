@@ -33,7 +33,9 @@ from ..utils import make_config
 # A small hybrid model (not a real configuration): NUM_SDSA SDSA layers, one
 # more with the MTP head, and NUM_GDP GDP layers, whose states a block row
 # holds STATES_PER_ROW at a time; fp8 core K/V (one 256-dim head: 512 B per
-# token) and BF16 indexer keys (256 B per token).
+# token) and BF16 indexer keys (256 B per token). The GDP state is sized so
+# that counting the MTP core at 512 B per token, not 288, makes the block too
+# small for STATES_PER_ROW states.
 NUM_SDSA, NUM_GDP = 3, 6
 MODEL_LAYERS = ["linear_attention", "shortcut_moe_gdp", "shortcut_moe_attn"] * NUM_SDSA
 MODEL_LAYERS += ["mlp"]
@@ -41,7 +43,7 @@ STATES_PER_ROW = math.ceil(NUM_GDP / math.ceil(NUM_GDP / (NUM_SDSA + 1)))
 MODEL_GDP = dict(
     gdp_num_heads=8,
     gdp_num_groups=8,
-    gdp_head_dim=64,
+    gdp_head_dim=128,
     gdp_key_head_dim=128,
     gdp_num_householder=2,
     gdp_conv_kernel=4,

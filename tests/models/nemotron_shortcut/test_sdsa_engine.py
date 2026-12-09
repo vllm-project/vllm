@@ -94,12 +94,6 @@ def run(path, index_topk, **kwargs) -> tuple[list, dict]:
     """Greedy outputs for PROMPTS at TP2, with SDSA (`index_topk`) or full
     attention (None), and the engine's metrics."""
     generate = kwargs.pop("generate", None)  # outputs of other prompts
-    # The two engines must batch the prompts alike: the random-weight model
-    # amplifies batch-dependent rounding past the tolerance. With prefix
-    # caching, prefill chunks end at the Mamba blocks, whose size differs
-    # between the SDSA model (block-outer KV cache) and the full attention
-    # one; and how requests share a step depends on when they arrive.
-    kwargs = {"enable_prefix_caching": False, "max_num_seqs": 1, **kwargs}
     with VllmRunner(
         str(path),
         trust_remote_code=True,  # the checkpoint's config is remote code
@@ -146,9 +140,15 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     save_tiny_checkpoint(tmp_path)
 
+    # The two engines must batch the prompts alike: the random-weight model
+    # amplifies batch-dependent rounding past the tolerance. With prefix
+    # caching, prefill chunks end at the Mamba blocks, whose size differs
+    # between the SDSA model (block-outer KV cache) and the full attention
+    # one; and how requests share a step depends on when they arrive.
+    alike = {"enable_prefix_caching": False, "max_num_seqs": 1}
     mtp = {"method": "mtp", "num_speculative_tokens": 2}
-    sdsa, metrics = run(tmp_path, K, speculative_config=mtp)
-    full, _ = run(tmp_path, None)
+    sdsa, metrics = run(tmp_path, K, speculative_config=mtp, **alike)
+    full, _ = run(tmp_path, None, **alike)
 
     for sdsa_prompt, full_prompt in zip(sdsa, full):
         difference = prompt_logprobs(sdsa_prompt) - prompt_logprobs(full_prompt)
