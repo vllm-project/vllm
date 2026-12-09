@@ -9,6 +9,11 @@ import pytest
 import requests
 import urllib3
 from prometheus_client.parser import text_string_to_metric_families
+from transformers import AutoTokenizer
+
+from vllm.benchmarks.datasets import get_samples
+from vllm.benchmarks.serve import add_cli_args
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from ..utils import RemoteOpenAIServer
 
@@ -225,3 +230,41 @@ def test_bench_serve_chat(server):
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        pytest.param(["--no-oversample"], [112, 96], id="without-replacement"),
+        pytest.param([], [96, 112, 112], id="with-replacement"),
+    ],
+)
+def test_burstgpt_honors_no_oversample(
+    tmp_path: Path, flags: list[str], expected: list[int]
+) -> None:
+    trace = tmp_path / "burst.csv"
+    trace.write_text(
+        "Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type\n"
+        "0,GPT-4,32,96,128,ChatGPT\n"
+        "1,GPT-4,48,112,160,ChatGPT\n",
+        encoding="utf-8",
+    )
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    args = parser.parse_args(
+        [
+            "--dataset-name",
+            "burstgpt",
+            "--dataset-path",
+            str(trace),
+            "--num-prompts",
+            "3",
+            "--seed",
+            "0",
+            *flags,
+        ]
+    )
+    tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+    samples = get_samples(args, tokenizer)
+    assert [sample.expected_output_len for sample in samples] == expected
