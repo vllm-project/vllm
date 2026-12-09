@@ -747,7 +747,8 @@ class DynamicVideoBackend(VideoBackend):
         duration = source.duration
         original_fps = source.original_fps
         max_duration = target.max_duration
-        fps = target.fps
+        # fps <= 0 means unset; 2 matches load_bytes and HF
+        fps = target.fps if target.fps > 0 else 2
         max_frame_idx = source.total_frames_num - 1
 
         # Refer to:
