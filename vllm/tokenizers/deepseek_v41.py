@@ -89,7 +89,7 @@ def _normalize_messages(
         content = original_message.get("content")
         if isinstance(content, Iterator):
             original_message["content"] = list(content)
-        result.append(dict(copy.deepcopy(original_message)))
+        result.append(dict(original_message))
     image_idx = 0
     for message in result:
         for key in _ENCODER_KEYS:
@@ -136,13 +136,20 @@ def _normalize_messages(
         elif content is not None:
             message["content"] = text_escape(content)
         # Tool call names and arguments are plain text for every token.
-        for tool_call in message.get("tool_calls") or []:
-            function = tool_call["function"]
-            function["name"] = escape(function.get("name"))
-            # The same parsing as the encoder, so what it renders is escaped.
-            function["arguments"] = _escape_deep(
-                parse_tool_call_arguments(function.get("arguments")), escape
-            )
+        # Shallow-copy only the small tool_calls wrapper dicts so caller
+        # messages remain unmodified without deep-copying large payloads.
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            escaped_tool_calls = []
+            for tool_call in tool_calls:
+                function = dict(tool_call["function"])
+                function["name"] = escape(function.get("name"))
+                # The same parsing as the encoder, so what it renders is escaped.
+                function["arguments"] = _escape_deep(
+                    parse_tool_call_arguments(function.get("arguments")), escape
+                )
+                escaped_tool_calls.append({**tool_call, "function": function})
+            message["tool_calls"] = escaped_tool_calls
 
     return result
 
