@@ -58,7 +58,7 @@ def test_get_valid_backends_records_environment_failure(exc):
     "exc",
     [
         RuntimeError("CUDA error: no kernel image is available"),
-        AttributeError("module has no attribute 'get_builder_cls'"),
+        AttributeError("module has no attribute 'get_impl_cls'"),
         KeyboardInterrupt(),
     ],
 )

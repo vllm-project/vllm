@@ -50,7 +50,7 @@ import torch
 
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.logger import init_logger
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -457,7 +457,7 @@ class KVConnectorBase_V1(ABC):
         self,
         layer_name: str,
         kv_layer: torch.Tensor,
-        attn_metadata: "AttentionMetadata",
+        backend: "AttentionBackend",
         **kwargs: Any,
     ) -> None:
         """Start saving a layer of KV cache from vLLM's paged buffer
@@ -468,7 +468,7 @@ class KVConnectorBase_V1(ABC):
             layer_name (str): the name of the layer.
             kv_layer (torch.Tensor): the paged KV buffer of the current
                 layer in vLLM.
-            attn_metadata (AttentionMetadata): the attention metadata.
+            backend (AttentionBackend): the layer's attention backend.
             **kwargs: additional arguments for the save operation.
 
         """

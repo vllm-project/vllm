@@ -44,7 +44,7 @@ from vllm.v1.simple_kv_offload.worker import (
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
     from vllm.forward_context import ForwardContext
-    from vllm.v1.attention.backend import AttentionMetadata
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -276,7 +276,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         layer_name: str,
         kv_layer: torch.Tensor,
-        attn_metadata: "AttentionMetadata",
+        backend: "AttentionBackend",
         **kwargs: Any,
     ) -> None:
         pass  # Always save asynchronously, issued in wait_for_save()

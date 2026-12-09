@@ -81,7 +81,7 @@ def inverse_scales(attn: nn.Module) -> tuple[float, float]:
 
 
 def layer_metadata(layer: nn.Module, context):
-    md = context.attn_metadata
+    md = context.attn_backends
     if isinstance(md, list):
         # Speculative decoding: [0] is the target model's.
         md = md[0] if md else None

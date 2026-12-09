@@ -416,18 +416,7 @@ def _run_single_benchmark(
     def benchmark_fn():
         for i in range(config.num_layers):
             layer.kv_cache = cache_list[i]
-            if backend.get_builder_cls() is None:
-                backend.forward(layer, impl, q_list[i], k_list[i], v_list[i], out)
-            else:
-                impl.forward(
-                    layer,
-                    q_list[i],
-                    k_list[i],
-                    v_list[i],
-                    cache_list[i],
-                    backend.attn_metadata,
-                    output=out,
-                )
+            backend.forward(layer, impl, q_list[i], k_list[i], v_list[i], out)
 
     if config.ncu_profile:
         run_ncu_profile(benchmark_fn)

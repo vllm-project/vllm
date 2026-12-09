@@ -140,7 +140,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backend import AttentionMetadata
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
@@ -524,7 +524,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         layer_name: str,
         kv_layer: torch.Tensor,
-        attn_metadata: "AttentionMetadata",
+        backend: "AttentionBackend",
         **kwargs,
     ) -> None:
         # Only producer/prefill saves KV Cache
@@ -538,7 +538,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             "Connector metadata not initialized yet"
         )
         self.connector_worker.save_kv_layer(
-            self._connector_metadata, layer_name, kv_layer, attn_metadata, **kwargs
+            self._connector_metadata, layer_name, kv_layer, backend, **kwargs
         )
 
         return None
@@ -3513,7 +3513,7 @@ class MoRIIOConnectorWorker:
         metadata: MoRIIOConnectorMetadata,
         layer_name: str,
         kv_layer: torch.Tensor,
-        attn_metadata: "AttentionMetadata | None",
+        backend: "AttentionBackend | None",
         **kwargs,
     ):
         if not self.is_producer:

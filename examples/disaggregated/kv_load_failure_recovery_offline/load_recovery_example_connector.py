@@ -83,9 +83,9 @@ class LoadRecoveryExampleConnector(ExampleConnector):
         super().clear_connector_metadata()
 
     def start_load_kv(self, forward_context: ForwardContext, **kwargs) -> None:
-        if self._async_load and forward_context.attn_metadata is None:
+        if self._async_load and forward_context.attn_backends is None:
             # Bypass  sanity check in super().start_load_kv
-            forward_context.attn_metadata = "None"
+            forward_context.attn_backends = "None"  # type: ignore[assignment]
 
         super().start_load_kv(forward_context, **kwargs)
 

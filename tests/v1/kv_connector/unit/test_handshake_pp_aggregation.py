@@ -135,7 +135,7 @@ class _LegacyConnector(KVConnectorBase_V1):
         self,
         layer_name: str,
         kv_layer: Any,
-        attn_metadata: Any,
+        backend: Any,
         **kwargs: Any,
     ) -> None:
         pass

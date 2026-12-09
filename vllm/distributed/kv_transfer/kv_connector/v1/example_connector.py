@@ -15,14 +15,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention.mla_attention import (
-    MLACommonBackend,
-    MLACommonMetadata,
-)
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import safe_hash
 from vllm.utils.torch_utils import token_ids_to_tensor
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
@@ -164,7 +161,7 @@ class ExampleConnector(KVConnectorBase_V1):
             dst_kv_cache_layer: torch.Tensor,
             src_kv_cache: torch.Tensor,
             slot_mapping: torch.Tensor,
-            attn_metadata: AttentionMetadata,
+            backend: AttentionBackend,
         ) -> None:
             """Inject the KV cache into the layer.
 
@@ -174,8 +171,8 @@ class ExampleConnector(KVConnectorBase_V1):
                 src_kv_cache (torch.Tensor): the source KV cache.
                 slot_mapping (torch.Tensor): the slot mapping. In shape
                     [num_tokens].
-                attn_metadata (AttentionMetadata): attention metadata for the
-                    current forward pass.
+                backend (AttentionBackend): the layer's attention backend
+                    for the current forward pass.
 
             """
             # Deliberate bulk transfers in this reference connector.
@@ -183,7 +180,7 @@ class ExampleConnector(KVConnectorBase_V1):
                 slot_mapping = slot_mapping.to(
                     dst_kv_cache_layer.device, non_blocking=True
                 )
-            if isinstance(attn_metadata, (MLACommonBackend, MLACommonMetadata)):
+            if isinstance(backend, MLACommonBackend):
                 # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
                 dst_kv_cache_layer = dst_kv_cache_layer.reshape(
                     -1, dst_kv_cache_layer.shape[-1]
@@ -233,7 +230,7 @@ class ExampleConnector(KVConnectorBase_V1):
                         kv_cache_layer,
                         kv_cache,
                         request.slot_mapping,
-                        attn_backends[layer_name].forward_context_entry,
+                        attn_backends[layer_name],
                     )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -252,7 +249,7 @@ class ExampleConnector(KVConnectorBase_V1):
         self,
         layer_name: str,
         kv_layer: torch.Tensor,
-        attn_metadata: AttentionMetadata,
+        backend: AttentionBackend,
         **kwargs: Any,
     ) -> None:
         """Start saving the KV cache of the layer from vLLM's paged buffer
@@ -262,7 +259,7 @@ class ExampleConnector(KVConnectorBase_V1):
             layer_name (str): the name of the layer.
             kv_layer (torch.Tensor): the paged KV buffer of the current
                 layer in vLLM.
-            attn_metadata (AttentionMetadata): the attention metadata.
+            backend (AttentionBackend): the layer's attention backend.
             **kwargs: additional arguments for the save operation.
 
         """
@@ -278,7 +275,7 @@ class ExampleConnector(KVConnectorBase_V1):
             # Deliberate bulk transfer in this reference connector.
             with gpu_sync_allowed():
                 slot_mapping = slot_mapping.to(layer.device, non_blocking=True)
-            if isinstance(attn_metadata, (MLACommonBackend, MLACommonMetadata)):
+            if isinstance(backend, MLACommonBackend):
                 # [B, 1, N, C] -> [B * N, C]; slot_mapping indexes B * N slots.
                 return layer.reshape(-1, layer.shape[-1])[slot_mapping, ...]
             block_idxs = slot_mapping // self._block_size

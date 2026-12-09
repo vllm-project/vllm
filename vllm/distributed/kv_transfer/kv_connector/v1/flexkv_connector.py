@@ -26,7 +26,7 @@ from vllm.v1.outputs import KVConnectorOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
     from vllm.forward_context import ForwardContext
-    from vllm.v1.attention.backend import AttentionMetadata
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -171,7 +171,7 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
         self,
         layer_name: str,
         kv_layer: torch.Tensor,
-        attn_metadata: "AttentionMetadata",
+        backend: "AttentionBackend",
         **kwargs,
     ) -> None:
         """No-op for FlexKV (currently).
@@ -186,13 +186,11 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
         Args:
             layer_name (str): the name of the layer (unused).
             kv_layer (torch.Tensor): the paged KV buffer (unused).
-            attn_metadata (AttentionMetadata): the attention metadata (unused).
+            backend (AttentionBackend): the layer's attention backend (unused).
             **kwargs (Any): additional arguments (unused).
 
         """
-        self._flexkv_connector.save_kv_layer(
-            layer_name, kv_layer, attn_metadata, **kwargs
-        )
+        self._flexkv_connector.save_kv_layer(layer_name, kv_layer, backend, **kwargs)
 
     def wait_for_save(self):
         """No-op for FlexKV (currently).

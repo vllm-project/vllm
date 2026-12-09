@@ -124,12 +124,10 @@ def make_mla_backend(
     route: SparseMLAPrefillRoute = SparseMLAPrefillRoute.DENSE_MHA,
     num_decode_tokens: int = 0,
 ):
-    backend = SimpleNamespace(
+    return SimpleNamespace(
         num_decode_tokens=num_decode_tokens,
         prefill=SimpleNamespace(route=route),
     )
-    backend.forward_context_entry = backend
-    return backend
 
 
 @pytest.mark.parametrize(

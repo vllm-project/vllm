@@ -1645,7 +1645,7 @@ def test_index_group_convert_during_piecewise_capture():
     block_table = torch.arange(
         num_requests * blocks_per_req, dtype=torch.int32, device=device
     ).view(num_requests, blocks_per_req)
-    attn_metadata = SimpleNamespace(
+    backend = SimpleNamespace(
         req_id_per_token=req_id, block_table=block_table, block_size=block_size
     )
     expected = triton_convert_req_index_to_global_index(
@@ -1677,7 +1677,7 @@ def test_index_group_convert_during_piecewise_capture():
                 lambda: group.convert_logical_to_physical_topk(
                     layer_index,
                     logical_topk_indices,
-                    attn_metadata,
+                    backend,
                     block_stride_rows=None,
                     return_valid_counts=False,
                 )
@@ -1940,7 +1940,7 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
     num_batch_tokens = 12
     num_mqa_tokens = 2
 
-    attn_metadata = _step_state(
+    backend = _step_state(
         FlashMLASparseBackend,
         req_id_per_token=torch.tensor(
             [0, 1] + [2] * 5 + [3] * 5, dtype=torch.int32, device=device
@@ -1950,7 +1950,7 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
         num_decode_tokens=num_mqa_tokens,
         num_actual_tokens=num_mqa_tokens,
     )
-    assert attn_metadata.req_id_per_token.shape[0] == num_batch_tokens
+    assert backend.req_id_per_token.shape[0] == num_batch_tokens
 
     q = torch.zeros(num_mqa_tokens, 4, 576, dtype=torch.bfloat16, device=device)
     kv_cache = torch.zeros(40, block_size, 576, dtype=torch.bfloat16, device=device)
@@ -1994,15 +1994,15 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
     )
 
     out, _ = FlashMLASparseImpl._forward_bf16_kv(
-        stub_impl, q, kv_cache, topk_indices, attn_metadata, q.shape[1]
+        stub_impl, q, kv_cache, topk_indices, backend, q.shape[1]
     )
 
     assert out.shape[0] == num_mqa_tokens
     assert captured["indices"].shape[0] == num_mqa_tokens
     assert captured["actual_num_heads"] == q.shape[1]
     reference = _triton_convert_reference_impl(
-        attn_metadata.req_id_per_token[:num_mqa_tokens],
-        attn_metadata.block_table,
+        backend.req_id_per_token[:num_mqa_tokens],
+        backend.block_table,
         topk_indices,
         block_size,
         num_topk_tokens,
@@ -3252,7 +3252,7 @@ def test_hisparse_resolver_reads_current_request_ids():
         query_start_loc = torch.arange(
             0, num_rows + 1, rows_per_req, dtype=torch.int32, device=device
         )
-        attn_metadata = SimpleNamespace(
+        backend = SimpleNamespace(
             req_id_per_token=req_ids,
             query_start_loc=torch.cat([query_start_loc, query_start_loc[-1:]]),
             block_size=block_size,
@@ -3261,7 +3261,7 @@ def test_hisparse_resolver_reads_current_request_ids():
         ready.record(current_stream())
         torch.cuda._sleep(200_000_000)
         hot_indices = index_group.convert_logical_to_physical_topk(
-            0, topk, attn_metadata, block_stride_rows=None, return_valid_counts=False
+            0, topk, backend, block_stride_rows=None, return_valid_counts=False
         )
         assert isinstance(hot_indices, torch.Tensor)
         torch.accelerator.synchronize()

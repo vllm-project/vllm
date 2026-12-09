@@ -3022,13 +3022,12 @@ class Gemma4ForConditionalGeneration(
             for key in matching_keys:
                 backend = backends.get(key)
                 if backend is not None:
-                    state = backend.forward_context_entry
-                    if hasattr(state, "mm_prefix_range"):
-                        state.mm_prefix_range = None
-                    if hasattr(state, "mm_prefix_range_tensor"):
-                        state.mm_prefix_range_tensor = None
-                    if hasattr(state, "mm_prefix_query_range_tensor"):
-                        state.mm_prefix_query_range_tensor = None
+                    if hasattr(backend, "mm_prefix_range"):
+                        backend.mm_prefix_range = None
+                    if hasattr(backend, "mm_prefix_range_tensor"):
+                        backend.mm_prefix_range_tensor = None
+                    if hasattr(backend, "mm_prefix_query_range_tensor"):
+                        backend.mm_prefix_query_range_tensor = None
 
         if isinstance(attn_backends, list):
             for ubatch_backends in attn_backends:

@@ -17,7 +17,7 @@ from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ubatch_utils import UBatchSlices
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
+    from vllm.v1.attention.backend import AttentionBackend
 
     AttnBackends: TypeAlias = (
         dict[str, AttentionBackend] | list[dict[str, AttentionBackend]]
@@ -199,33 +199,6 @@ class ForwardContext:
         assert self.cudagraph_runtime_mode.is_valid_runtime_mode(), (
             f"Invalid cudagraph runtime mode: {self.cudagraph_runtime_mode}"
         )
-
-    _attn_metadata: tuple[Any, Any] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-
-    @property
-    def attn_metadata(
-        self,
-    ) -> "dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]":
-        """Each layer's `AttentionBackend.forward_context_entry`, shaped like
-        `attn_backends`: the metadata of backends without per-instance state."""
-        backends = self.attn_backends
-        cached = self._attn_metadata
-        if cached is None or cached[0] is not backends:
-            cached = self._attn_metadata = (
-                backends,
-                _forward_context_entries(backends),
-            )
-        return cached[1]
-
-
-def _forward_context_entries(attn_backends: "AttnBackends | None") -> Any:
-    if attn_backends is None:
-        return None
-    if isinstance(attn_backends, list):
-        return [_forward_context_entries(view) for view in attn_backends]
-    return {name: b.forward_context_entry for name, b in attn_backends.items()}
 
 
 _forward_context: ForwardContext | None = None

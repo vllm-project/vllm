@@ -198,35 +198,20 @@ def create_whisper_attention_backend_with_block_pooling(
         )
         underlying_attn_backend.prepare(self, pooled, for_cudagraph_capture, **kwargs)
         self.slot_mapping = slot_mapping
-        self.forward_context_entry.slot_mapping = slot_mapping
 
-    def write_kv_cache(impl, layer, key, value, slot_mapping) -> None:
+    def forward(self, layer, impl, query, key, value, output, *args) -> None:
         if (
             not underlying_attn_backend.forward_includes_kv_cache_update
             and layer.kv_sharing_target_layer_name is None
             and key is not None
             and value is not None
         ):
-            impl.do_kv_cache_update(layer, key, value, layer.kv_cache, slot_mapping)
-
-    def forward(self, layer, impl, query, key, value, output, *args) -> None:
-        write_kv_cache(impl, layer, key, value, self.slot_mapping)
+            impl.do_kv_cache_update(
+                layer, key, value, layer.kv_cache, self.slot_mapping
+            )
         underlying_attn_backend.forward(
             self, layer, impl, query, key, value, output, *args
         )
-
-    underlying_impl = underlying_attn_backend.get_impl_cls()
-
-    class WhisperCausalAttentionWithBlockPoolingImpl(underlying_impl):  # type: ignore[valid-type,misc]
-        """Deprecated: the legacy path for an underlying backend that
-        dispatches through its metadata."""
-
-        def forward(self, layer, query, key, value, kv_cache, attn_metadata, *args):
-            if attn_metadata is not None:
-                write_kv_cache(self, layer, key, value, attn_metadata.slot_mapping)
-            return super().forward(
-                layer, query, key, value, kv_cache, attn_metadata, *args
-            )
 
     _SUPPORTED_BACKENDS = tuple(
         b
@@ -269,9 +254,6 @@ def create_whisper_attention_backend_with_block_pooling(
             "get_cudagraph_support": get_cudagraph_support,
             "prepare": prepare,
             "forward": forward,
-            "get_impl_cls": staticmethod(
-                lambda: WhisperCausalAttentionWithBlockPoolingImpl
-            ),
             "forward_includes_kv_cache_update": True,
         },
     )

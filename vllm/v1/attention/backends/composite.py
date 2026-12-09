@@ -271,7 +271,7 @@ def create_composite_attention_backend(
             # Readers of the step state see the selected variant's.
             if name in ("variant", "variants") or name.startswith("__"):
                 raise AttributeError(name)
-            return getattr(self.variants[self.variant].forward_context_entry, name)
+            return getattr(self.variants[self.variant], name)
 
         def get_cudagraph_support(self):
             return min(
@@ -303,31 +303,16 @@ def create_composite_attention_backend(
             output_scale=None,
             output_block_scale=None,
         ):
-            variant = self.variants[self.variant]
-            variant_impl = impl.get_impl_variants()[self.variant]
-            if variant.get_builder_cls() is None:
-                variant.forward(
-                    layer,
-                    variant_impl,
-                    query,
-                    key,
-                    value,
-                    output,
-                    output_scale,
-                    output_block_scale,
-                )
-            else:
-                variant_impl.forward(
-                    layer,
-                    query,
-                    key,
-                    value,
-                    layer.kv_cache,
-                    variant.attn_metadata,
-                    output,
-                    output_scale,
-                    output_block_scale,
-                )
+            self.variants[self.variant].forward(
+                layer,
+                impl.get_impl_variants()[self.variant],
+                query,
+                key,
+                value,
+                output,
+                output_scale,
+                output_block_scale,
+            )
 
         # Share the runner's workspace with every variant that allocates one.
         def get_workspace_buffer(self):

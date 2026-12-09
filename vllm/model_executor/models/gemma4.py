@@ -1413,10 +1413,9 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
         if attn_backends is not None:
             assert isinstance(attn_backends, dict)
             backend = attn_backends[self.layers[-1].self_attn.attn.layer_name]
-            state = backend.forward_context_entry
-            if isinstance(state, KVSharingFastPrefillMetadata):
-                logits_indices_padded = state.logits_indices_padded
-                num_logits_indices = state.num_logits_indices
+            if isinstance(backend, KVSharingFastPrefillMetadata):
+                logits_indices_padded = backend.logits_indices_padded
+                num_logits_indices = backend.num_logits_indices
 
         batch_size = positions.size(0)
         self.positions[:batch_size].copy_(positions)

@@ -158,11 +158,9 @@ def test_draft_decode_update_matches_fresh_prepare(backend_cls):
 
     fresh = _draft_backend(backend_cls, rswa_window=None)
     fresh.prepare(replayed)
-    state = backend.forward_context_entry
-    expected = fresh.forward_context_entry
-    assert torch.equal(state.seq_lens, expected.seq_lens)
-    assert torch.equal(state.block_table, expected.block_table)
-    assert torch.equal(state.query_start_loc, expected.query_start_loc)
+    assert torch.equal(backend.seq_lens, fresh.seq_lens)
+    assert torch.equal(backend.block_table, fresh.block_table)
+    assert torch.equal(backend.query_start_loc, fresh.query_start_loc)
 
 
 # CDNA3 uses 64 segments until the 16-segment grid reaches about two programs per

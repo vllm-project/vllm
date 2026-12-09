@@ -4,7 +4,7 @@ import functools
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1158,35 +1158,12 @@ def create_fast_prefill_custom_backend(
             for_cudagraph_capture,
             **kwargs,
         )
-        entry = self.forward_context_entry
-        if entry is not self:
-            self.attn_metadata = _with_fast_prefill_fields(entry, common_attn_metadata)
-            return
         self.logits_indices_padded = common_attn_metadata.logits_indices_padded
         self.num_logits_indices = common_attn_metadata.num_logits_indices
 
     return subclass_attention_backend(
         prefix, underlying_attn_backend, {"prepare": prepare}
     )
-
-
-def _with_fast_prefill_fields(
-    metadata, common_attn_metadata: CommonAttentionMetadata
-) -> KVSharingFastPrefillMetadata:
-    """A copy of a legacy backend's metadata with the fast prefill fields, which
-    slotted metadata classes cannot hold."""
-
-    class KVSharingFastPrefillAttentionMetadata(
-        metadata.__class__,
-        KVSharingFastPrefillMetadata,
-    ):
-        def __init__(self, metadata, common_attn_metadata):
-            for _field in fields(metadata.__class__):
-                setattr(self, _field.name, getattr(metadata, _field.name))
-            self.logits_indices_padded = common_attn_metadata.logits_indices_padded
-            self.num_logits_indices = common_attn_metadata.num_logits_indices
-
-    return KVSharingFastPrefillAttentionMetadata(metadata, common_attn_metadata)
 
 
 def compute_causal_conv1d_metadata(

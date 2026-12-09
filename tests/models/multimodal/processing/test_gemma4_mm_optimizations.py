@@ -230,7 +230,6 @@ def test_clear_mm_prefix_for_full_attn_layers_memoization():
             self.mm_prefix_range = prefix
             self.mm_prefix_range_tensor = prefix
             self.mm_prefix_query_range_tensor = prefix
-            self.forward_context_entry = self
 
     layer_metadata = {
         "model.layers.0.self_attn": MockBackend([0, 10]),

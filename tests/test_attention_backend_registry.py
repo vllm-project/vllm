@@ -38,11 +38,6 @@ class CustomAttentionBackend(AttentionBackend):
     def get_impl_cls():
         return CustomAttentionImpl
 
-    @staticmethod
-    def get_builder_cls():
-        """Mock builder class."""
-        return None
-
 
 class CustomMambaAttentionImpl(AttentionImpl):
     """Mock custom mamba attention implementation for testing."""
@@ -66,11 +61,6 @@ class CustomMambaAttentionBackend(AttentionBackend):
     def get_impl_cls():
         return CustomMambaAttentionImpl
 
-    @staticmethod
-    def get_builder_cls():
-        """Mock builder class."""
-        return None
-
 
 class StringDecoratorAttentionBackend(AttentionBackend):
     """Mock backend defined at module level so get_class() can resolve
@@ -83,10 +73,6 @@ class StringDecoratorAttentionBackend(AttentionBackend):
     @staticmethod
     def get_impl_cls():
         return CustomAttentionImpl
-
-    @staticmethod
-    def get_builder_cls():
-        return None
 
     @staticmethod
     def get_required_kv_cache_layout():
@@ -104,10 +90,6 @@ class StringDecoratorMambaBackend(AttentionBackend):
     @staticmethod
     def get_impl_cls():
         return CustomMambaAttentionImpl
-
-    @staticmethod
-    def get_builder_cls():
-        return None
 
     @staticmethod
     def get_required_kv_cache_layout():

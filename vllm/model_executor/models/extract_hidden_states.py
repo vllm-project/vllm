@@ -10,7 +10,7 @@ extract_hidden_states speculative decoding method.
 
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -27,14 +27,13 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionCGSupport,
     AttentionImpl,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheLayerConfig,
     is_quantized_kv_cache,
@@ -124,47 +123,24 @@ class CacheOnlyAttentionBackend(AttentionBackend):
     def get_impl_cls() -> type["CacheOnlyAttentionImpl"]:
         return CacheOnlyAttentionImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["CacheOnlyAttentionMetadataBuilder"]:
-        return CacheOnlyAttentionMetadataBuilder
-
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
         return []
 
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.NEVER
 
-class CacheOnlyAttentionMetadata:
-    def __init__(self, slot_mapping: torch.Tensor):
-        self.slot_mapping = slot_mapping
-
-
-class CacheOnlyAttentionMetadataBuilder(
-    AttentionMetadataBuilder[CacheOnlyAttentionMetadata]
-):
-    def __init__(
+    def prepare(
         self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
-    def build(
-        self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> CacheOnlyAttentionMetadata:
-        causal = common_attn_metadata.causal
-        if not causal:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        if not common_attn_metadata.causal:
             raise NotImplementedError(
                 "Non-causal attention not supported by CacheOnlyAttention"
             )
-
-        return CacheOnlyAttentionMetadata(
-            slot_mapping=common_attn_metadata.slot_mapping,
-        )
+        self.slot_mapping = common_attn_metadata.slot_mapping
 
 
 class CacheOnlyAttentionImpl(AttentionImpl):
@@ -203,10 +179,6 @@ class CacheOnlyAttentionImpl(AttentionImpl):
         )
 
         basic_cache(to_cache, kv_cache, slot_mapping)
-
-    def forward(self, *args, **kwargs):
-        # Empty implementation of abstract method
-        pass
 
 
 ############## CacheOnlyAttentionLayer (replaces Attention) ############

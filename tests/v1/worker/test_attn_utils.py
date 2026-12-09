@@ -36,7 +36,6 @@ from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     MultipleOf,
 )
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
@@ -353,31 +352,21 @@ def test_attention_checks_preserve_global_and_target_scoped_support():
     )
 
 
-def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch):
+def test_no_attn_metadata_layers_keep_their_layout_without_instances(monkeypatch):
     """A context-K/V-only drafter's layers keep their kernel blocks, so the cache
-    layout is unchanged, but get no builders: no workspace, no CUDA graph limit
-    and no metadata."""
+    layout is unchanged, but get no backend instances: no workspace, no CUDA
+    graph limit and no per-step state."""
     workspaces: list[str] = []
 
     def backend(name, kernel_block_sizes, cg_support, owns_workspace):
-        class Builder:
-            requires_block_table_width = False
-            supports_update_block_table = False
+        def get_workspace_buffer(self):
+            if not owns_workspace:
+                return None
+            workspaces.append(name)
+            return torch.empty(0)
 
-            def __init__(self, *_args):
-                pass
-
-            def get_cudagraph_support(self, *_args):
-                return cg_support
-
-            def build(self, *_args, **_kwargs):
-                return name
-
-            if owns_workspace:
-
-                def _get_workspace_buffer(self):
-                    workspaces.append(name)
-                    return torch.empty(0)
+        def prepare(self, *_args, **_kwargs):
+            self.step = name
 
         return type(
             name,
@@ -390,9 +379,11 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
                 get_supported_kernel_block_sizes_for_layers=staticmethod(
                     lambda *_: kernel_block_sizes
                 ),
-                get_builder_cls=staticmethod(lambda: Builder),
                 get_name=staticmethod(lambda: name),
                 get_impl_cls=staticmethod(lambda: None),
+                get_cudagraph_support=lambda self: cg_support,
+                get_workspace_buffer=get_workspace_buffer,
+                prepare=prepare,
             ),
         )
 
@@ -465,7 +456,7 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         kv_cache_config=kv_cache_config,
     )
     assert attn_backends.keys() == {"target"}
-    assert attn_backends["target"].forward_context_entry == "Target"
+    assert attn_backends["target"].step == "Target"
 
 
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
@@ -1281,15 +1272,11 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 
 
-class _TableBuilder(AttentionMetadataBuilder):
-    requires_block_table_width = False
-    supports_update_block_table = False
+class _TableBackend(AttentionBackend):
+    """Holds the block table it was prepared with."""
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        self.kv_cache_spec = kv_cache_spec
-
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        return common_attn_metadata.block_table_tensor
+    def prepare(self, common_attn_metadata, for_cudagraph_capture=False, **kwargs):
+        self.block_table = common_attn_metadata.block_table_tensor
 
 
 _VLLM_CONFIG = SimpleNamespace(
@@ -1312,9 +1299,8 @@ def _packed_group(
     )
     backend = type(
         "_PackedBackend",
-        (AttentionBackend,),
+        (_TableBackend,),
         dict(
-            get_builder_cls=staticmethod(lambda: _TableBuilder),
             get_supported_kernel_block_sizes=staticmethod(
                 lambda _=None: supported_sizes
             ),
@@ -1351,7 +1337,7 @@ def test_packed_compressed_group_gets_kernel_block_table():
     pages = map_kv_caches_to_kernel_blocks({"layer.0": manager}, [group])["layer.0"]
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.prepare(metadata).forward_context_entry
+    table = group.prepare(metadata).block_table
     assert table.tolist() == [[0, 1, 2, 3, 10, 11, 12, 13]]
     assert torch.equal(pages[table[0, 4:], 0].flatten(0, 1), manager[2, 0])
 
@@ -1372,18 +1358,17 @@ def test_split_group_maps_manager_block_table():
 
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.prepare(metadata).forward_context_entry
+    table = group.prepare(metadata).block_table
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
 
 
-class _DraftAwareBackend(AttentionBackend):
+class _DraftAwareBackend(_TableBackend):
     """Takes 512-token kernel pages, except on the draft layer."""
 
     @staticmethod
     def get_supported_kernel_block_sizes_for_layers(kv_cache_spec, layer_names):
         return [64] if "draft" in layer_names else [64, 512]
 
-    get_builder_cls = staticmethod(lambda: _TableBuilder)
     get_name = staticmethod(lambda: "DRAFT_AWARE")
 
 
@@ -1447,7 +1432,7 @@ def test_packed_token_cache_without_slot_mapping_is_split():
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
 
-    table = group.prepare(metadata).forward_context_entry
+    table = group.prepare(metadata).block_table
 
     assert group.instances[0].kv_cache_spec.block_size == 64
     second_block = pages[table[0, 16:], 0].flatten(0, 1)
