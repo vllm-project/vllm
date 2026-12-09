@@ -280,6 +280,12 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
         },
     ),
+    "ErgoForCausalLM": _HfExamplesInfo(
+        "Amazon-FMR/Ergo",
+        use_original_num_layers=True,
+        # Keep the first dense layer and the first MoE layer.
+        hf_overrides={"num_hidden_layers": 2},
+    ),
     "Ernie4_5ForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-0.3B-PT"),
     "Ernie4_5_MoeForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-21B-A3B-PT"),
     "ExaoneForCausalLM": _HfExamplesInfo(
@@ -446,7 +452,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         trust_remote_code=True,
     ),
     "MiniCPM5MoEForCausalLM": _HfExamplesInfo(
-        "openbmb/MiniCPM5-15B-A2.5B", is_available_online=False
+        "openbmb/MiniCPM5-15B-A2.5B", max_model_len=4096
     ),
     "MiniMaxM2ForCausalLM": _HfExamplesInfo("MiniMaxAI/MiniMax-M2"),
     "MiniMaxM3SparseForCausalLM": _HfExamplesInfo(
@@ -471,6 +477,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "ModernBertDecoderForCausalLM": _HfExamplesInfo("jhu-clsp/ettin-decoder-17m"),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
+    "NemotronForDecision": _HfExamplesInfo(
+        "",
+        min_transformers_version="5.23.0",
+        is_available_online=False,
+    ),
     "NemotronHForCausalLM": _HfExamplesInfo("nvidia/Nemotron-H-8B-Base-8K"),
     "NemotronHPuzzleForCausalLM": _HfExamplesInfo(
         "",
@@ -516,7 +527,10 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "Param2MoEForCausalLM": _HfExamplesInfo(
         "bharatgenai/Param2-17B-A2.4B-Thinking",
-        trust_remote_code=True,
+        min_transformers_version="5.25.0",
+        transformers_version_reason={
+            "vllm": "Needs https://github.com/huggingface/transformers/pull/46395"
+        },
     ),
     "PhiForCausalLM": _HfExamplesInfo("microsoft/phi-2"),
     "Phi3ForCausalLM": _HfExamplesInfo("microsoft/Phi-3-mini-4k-instruct"),
@@ -696,6 +710,7 @@ _LATE_INTERACTION_EXAMPLE_MODELS = {
     "ColQwen3": _HfExamplesInfo("TomoroAI/tomoro-colqwen3-embed-4b"),
     "OpsColQwen3Model": _HfExamplesInfo("OpenSearch-AI/Ops-Colqwen3-4B"),
     "ColQwen3_5": _HfExamplesInfo("vllm/colqwen3.5-4.5B-v3", max_model_len=4096),
+    "OmniEVIEBackbone": _HfExamplesInfo("tencent/OmniEVIE-4B", max_model_len=4096),
     "Qwen3VLNemotronEmbedModel": _HfExamplesInfo(
         "nvidia/nemotron-colembed-vl-4b-v2",
     ),
@@ -756,7 +771,6 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
     ),
     "GteForSequenceClassification": _HfExamplesInfo(
         "alibaba-nlp-community/gte-multilingual-reranker-base",
-        min_transformers_version="5.18",
         hf_overrides={"architectures": ["GteForSequenceClassification"]},
     ),
     "GteNewForSequenceClassification": _HfExamplesInfo(
@@ -813,13 +827,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     # [Decoder-only]
     "Alpamayo2Edge": _HfExamplesInfo("nvidia/Alpamayo2-Edge", max_model_len=8192),
     "Alpamayo2Super": _HfExamplesInfo("nvidia/Alpamayo2-Super", max_model_len=8192),
-    "AriaForConditionalGeneration": _HfExamplesInfo(
-        "rhymes-ai/Aria",
-        min_transformers_version="5.18.0",
-        transformers_version_reason={
-            "vllm": "Needs https://github.com/huggingface/transformers/pull/48907"
-        },
-    ),
+    "AriaForConditionalGeneration": _HfExamplesInfo("rhymes-ai/Aria"),
     "AudioFlamingo3ForConditionalGeneration": _HfExamplesInfo(
         "nvidia/audio-flamingo-3-hf"
     ),
@@ -919,6 +927,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "Gemma4ForConditionalGeneration": _HfExamplesInfo(
         "google/gemma-4-E2B-it",
+    ),
+    "Gemma4ForSlotDecision": _HfExamplesInfo(
+        "baselabs/bison-1",
+        max_model_len=4096,
     ),
     "Gemma4UnifiedForConditionalGeneration": _HfExamplesInfo(
         "google/gemma-4-12B-it",
@@ -1168,9 +1180,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "openbmb/MiniCPM-V-4_6",
     ),
     "MiniCPMV4_7ForConditionalGeneration": _HfExamplesInfo(
-        "openbmb/MiniCPM-V-4_7",
-        min_transformers_version="5.18.0",
-        is_available_online=False,
+        "openbmb/MiniCPM-V-4_7", is_available_online=False
     ),
     "MiniMaxM3SparseForConditionalGeneration": _HfExamplesInfo(
         "MiniMaxAI/MiniMax-M3",
@@ -1274,7 +1284,6 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "NemotronH_Omni_Reasoning_V3": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
-        min_transformers_version="5.18.0",
         max_model_len=4096,
         use_original_num_layers=True,
         hf_overrides={
@@ -1282,7 +1291,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         },
     ),
     "Nemotron3_5TranscribeForConditionalGeneration": _HfExamplesInfo(
-        "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", is_available_online=False
+        "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
     ),
     "OmniASRForConditionalGeneration": _HfExamplesInfo(
         "hf-audio/omniasr-llm-300m-v2", min_transformers_version="5.24.1"
@@ -1298,16 +1307,16 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "OpenVLAForActionPrediction": _HfExamplesInfo("openvla/openvla-7b"),
     "Ovis": _HfExamplesInfo(
-        "AIDC-AI/Ovis2-1B",
+        "ATH-MaaS/Ovis2-1B",
         max_transformers_version="4.53",
         transformers_version_reason={"hf": "HF model is not compatible"},
         extras={
-            "1.6-llama": "AIDC-AI/Ovis1.6-Llama3.2-3B",
-            "1.6-gemma": "AIDC-AI/Ovis1.6-Gemma2-9B",
+            "1.6-llama": "ATH-MaaS/Ovis1.6-Llama3.2-3B",
+            "1.6-gemma": "ATH-MaaS/Ovis1.6-Gemma2-9B",
         },
     ),
     "Ovis2_5": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.5-2B",
+        "ATH-MaaS/Ovis2.5-2B",
         trust_remote_code=True,
         max_transformers_version="4.57",
         transformers_version_reason={
@@ -1315,11 +1324,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
             "in Transformers v5."
         },
     ),
-    "Ovis2_6ForCausalLM": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.6-2B", is_available_online=False, trust_remote_code=True
-    ),
+    "Ovis2_6ForCausalLM": _HfExamplesInfo("ATH-MaaS/OvisOCR", trust_remote_code=True),
     "Ovis2_6_MoeForCausalLM": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.6-30B-A3B", trust_remote_code=True
+        "ATH-MaaS/Ovis2.6-30B-A3B", trust_remote_code=True
     ),
     "PaddleOCRVLForConditionalGeneration": _HfExamplesInfo("PaddlePaddle/PaddleOCR-VL"),
     "PaliGemmaForConditionalGeneration": _HfExamplesInfo(
@@ -1387,6 +1394,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "baselabs/elephant-1",
         extras={"mammoth": "baselabs/mammoth-1"},
         max_model_len=4096,
+    ),
+    "Qwen4MoeForConditionalGeneration": _HfExamplesInfo(
+        "Qwen/Qwen4-35B-A3B",
+        trust_remote_code=True,
+        extras={"fp8": "Qwen/Qwen4-35B-A3B-FP8"},
     ),
     "Qwen4ExpForConditionalGeneration": _HfExamplesInfo(
         "",
@@ -1496,6 +1508,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "CanaryForConditionalGeneration": _HfExamplesInfo("nvidia/canary-1b-v2"),
     "CohereAsrForConditionalGeneration": _HfExamplesInfo(
         "CohereLabs/cohere-transcribe-03-2026"
+    ),
+    "HybridAsrForConditionalGeneration": _HfExamplesInfo(
+        "AI71ai/Sirocco-ASR-v1",
     ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
@@ -1875,7 +1890,6 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
     "Nemotron3_5TranscribeMTPModel": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
         speculative_model="nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
-        is_available_online=False,
     ),
     "NemotronShortcutMTPModel": _HfExamplesInfo(
         "nvidia/NemotronShortcut",

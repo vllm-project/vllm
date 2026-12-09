@@ -4,7 +4,7 @@
 import enum
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
@@ -115,6 +115,18 @@ class PrefixHashConfig:
 
 
 @dataclass(slots=True)
+class KVCacheGroupMetadata:
+    """Layout of one KV cache group after initialization."""
+
+    group_idx: int
+    # `KVCacheSpecKind` value, e.g. "full_attention" or "mamba".
+    kind: str
+    # Tokens per block as the scheduler sees it (scaled under DCP).
+    block_size: int
+    sliding_window: int | None = None
+
+
+@dataclass(slots=True)
 class EngineCoreReadyResponse:
     """Sent from EngineCore to each frontend at the end of engine startup.
 
@@ -184,6 +196,13 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # The configured KV connectors (`KVTransferConfig.connector_names()`) and
+    # `--kv-cache-metrics`, which decide the metric series a frontend without
+    # a VllmConfig (the Rust frontend) creates at startup, as Python does.
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
+    # Empty for models without a KV cache.
+    kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
 
 
 class EngineCoreRequest(
@@ -295,7 +314,6 @@ class EngineCoreOutput(
     request_id: str
     new_token_ids: list[int]
 
-    new_logprobs: LogprobsLists | None = None
     new_prompt_logprobs_tensors: LogprobsTensors | None = None
 
     pooling_output: torch.Tensor | None = None
@@ -385,6 +403,11 @@ class EngineCoreOutputs(
     # Weight version used for this step.
     weight_version: str | None = None
 
+    # The outputs' sample logprobs, gathered into one batch by the scheduler:
+    # each output's rows in output order, with its first row in
+    # cu_num_generated_tokens; slice_request(i) gives output i's rows.
+    packed_logprobs: LogprobsLists | None = None
+
     def __post_init__(self):
         if self.timestamp == 0.0:
             self.timestamp = time.monotonic()
@@ -403,6 +426,8 @@ class EngineCoreRequestType(enum.Enum):
     EXECUTOR_FAILED = b"\x04"
     # Sentinel to wake up input_queue.get() during shutdown.
     WAKEUP = b"\x05"
+    # Enter fault recovery at a busy-loop step boundary.
+    FT_PAUSE = b"\x06"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):
@@ -426,5 +451,5 @@ class EngineStatusType(enum.IntEnum):
     HEALTHY = 0
     DEAD = 1
     UNHEALTHY = 2
-    # Faulted; querying the workers' all2all mask before going UNHEALTHY.
+    # Stopping or faulted; not yet ready for recovery commands.
     DIAGNOSING = 3
