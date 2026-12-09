@@ -2,8 +2,60 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Verify native mixed FMHA against the real vLLM writer, not a simulated pack."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="requires a CUDA build of vLLM")
+def test_direct_reader_without_trtllm(monkeypatch):
+    fi = pytest.importorskip("flashinfer")
+    from vllm.v1.attention.backends import flashinfer as backend
+
+    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", True)
+    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL", "direct")
+    monkeypatch.setattr(
+        backend.current_platform, "is_device_capability_family", lambda x: x == 100
+    )
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(disable_flashinfer_q_quantization=False),
+        cache_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    monkeypatch.setattr(backend, "get_current_vllm_config_or_none", lambda: config)
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("direct mixed attention should not probe TRTLLM")
+
+    monkeypatch.setattr(backend, "supports_trtllm_attention", unexpected_probe)
+    monkeypatch.setattr(backend, "can_use_trtllm_attention", unexpected_probe)
+    mixed = "fp8_k_nvfp4_v"
+    cls = backend.FlashInferBackend
+    args = (128, torch.bfloat16, mixed, 64, False, False, False, False)
+    sm = backend.DeviceCapability(10, 3)
+    assert cls.supports_kv_cache_dtype(mixed)
+    monkeypatch.setattr(fi, "paged_fp8_k_nvfp4_v_fmha", None, raising=False)
+    assert (
+        cls.supports_combination(*args, sm)
+        == "Installed FlashInfer lacks paged_fp8_k_nvfp4_v_fmha"
+    )
+    monkeypatch.setattr(fi, "paged_fp8_k_nvfp4_v_fmha", lambda: None)
+    assert cls.supports_combination(*args, sm) is None
+    impl = backend.FlashInferImpl(8, 128, 0.125, 2, None, None, mixed)
+    assert impl.supports_quant_query_input
+    assert impl._trtllm_multi_ctas_kv_counter_buffer is None
+
+    # The opt-in only affects mixed KV. Homogeneous and legacy gates are unchanged.
+    monkeypatch.setattr(backend, "supports_trtllm_attention", lambda **kwargs: False)
+    assert cls.supports_kv_cache_dtype("fp8")
+    assert not cls.supports_kv_cache_dtype("nvfp4")
+    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL", "staged")
+    monkeypatch.setattr(backend, "force_use_trtllm_attention", lambda: None)
+    with pytest.raises(ValueError, match="Staged mixed prefill requires"):
+        backend.FlashInferImpl(8, 128, 0.125, 2, None, None, mixed)
+    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", False)
+    assert not cls.supports_kv_cache_dtype(mixed)
 
 
 def test_staged_prefill_budget_falls_back_before_allocation():

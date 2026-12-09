@@ -118,7 +118,7 @@ def maybe_staged_prefill(
             table.shape[1],
             w,
         )
-    from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
+    from flashinfer import paged_fp8_k_nvfp4_v_fmha
     from flashinfer.prefill import trtllm_batch_context_with_kv_cache
 
     if nt:

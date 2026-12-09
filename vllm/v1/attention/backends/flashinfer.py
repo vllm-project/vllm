@@ -514,6 +514,8 @@ class FlashInferBackend(AttentionBackend):
 
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
+        if kv_cache_dtype == "fp8_k_nvfp4_v" and envs.VLLM_FLASHINFER_MIXED_KV_QMUL:
+            return current_platform.is_device_capability_family(100)
         if kv_cache_dtype is not None and (
             kv_cache_dtype.startswith("nvfp4") or kv_cache_dtype == "fp8_k_nvfp4_v"
         ):
@@ -569,6 +571,16 @@ class FlashInferBackend(AttentionBackend):
             return "fp8_k_nvfp4_v supports dense decoder attention only"
         if has_sink:
             return "fp8_k_nvfp4_v does not support attention sinks"
+        if envs.VLLM_FLASHINFER_MIXED_KV_QMUL:
+            import flashinfer
+
+            if device_capability not in (
+                DeviceCapability(10, 0),
+                DeviceCapability(10, 3),
+            ):
+                return "Direct mixed attention requires SM100 or SM103"
+            if not callable(getattr(flashinfer, "paged_fp8_k_nvfp4_v_fmha", None)):
+                return "Installed FlashInfer lacks paged_fp8_k_nvfp4_v_fmha"
         return None
 
     @classmethod
@@ -1946,10 +1958,11 @@ class FlashInferImpl(AttentionImpl):
         self.cache_dtype = kv_cache_dtype
         self.is_kvcache_nvfp4 = kv_cache_dtype.startswith("nvfp4")
         self.is_kvcache_fp8_k_nvfp4_v = kv_cache_dtype == "fp8_k_nvfp4_v"
+        use_mixed_qmul = (
+            self.is_kvcache_fp8_k_nvfp4_v and envs.VLLM_FLASHINFER_MIXED_KV_QMUL
+        )
         self.stage_mixed_prefill = (
-            self.is_kvcache_fp8_k_nvfp4_v
-            and envs.VLLM_FLASHINFER_MIXED_KV_QMUL
-            and envs.VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL == "staged"
+            use_mixed_qmul and envs.VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL == "staged"
         )
         if self.stage_mixed_prefill and (
             force_use_trtllm_attention() is False
@@ -1992,17 +2005,18 @@ class FlashInferImpl(AttentionImpl):
                 )
             self.sinks = sinks
 
-        self.supports_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
-            num_heads, num_kv_heads, is_prefill=False
+        self.supports_xqa_or_trtllm_gen_decode = (
+            not use_mixed_qmul
+            and can_use_trtllm_attention(num_heads, num_kv_heads, is_prefill=False)
         )
         vllm_config = get_current_vllm_config_or_none()
         # The layout is resolved after model construction, so read it lazily.
         self.cache_config = vllm_config.cache_config if vllm_config else None
         # Query pre-quantization needs a single dtype for the whole query tensor.
         # SM90 XQA needs BF16/FP16-Q for decode and FP8 for prefill,
-        # so only enable this for SM100 trtllm-gen where both use FP8-Q.
+        # Both SM100 trtllm-gen and direct mixed attention accept FP8-Q.
         self.supports_quant_query_input = (
-            self.supports_xqa_or_trtllm_gen_decode
+            (use_mixed_qmul or self.supports_xqa_or_trtllm_gen_decode)
             and is_quantized_kv_cache(self.kv_cache_dtype)
             and current_platform.is_device_capability_family(100)
             and vllm_config is not None
@@ -2014,7 +2028,6 @@ class FlashInferImpl(AttentionImpl):
         self._trtllm_multi_ctas_kv_counter_buffer = None
         if (
             self.is_kvcache_fp8_k_nvfp4_v
-            and not envs.VLLM_FLASHINFER_MIXED_KV_QMUL
             and self.supports_xqa_or_trtllm_gen_decode
             and vllm_config is not None
             and current_platform.is_device_capability_family(100)
@@ -2287,7 +2300,7 @@ class FlashInferImpl(AttentionImpl):
                 kv_cache_permute, hs
             )
             if (batch := attn_metadata.mixed_qmul) is not None:
-                from flashinfer.attention.mixed_kv import paged_fp8_k_nvfp4_v_fmha
+                from flashinfer import paged_fp8_k_nvfp4_v_fmha
 
                 if get_flashinfer_layout_string(self.kv_cache_layout) == "NHD":
                     key_data = key_data.transpose(1, 2)

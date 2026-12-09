@@ -68,6 +68,20 @@ llm = LLM(
 
 ---
 
+## FP8 Keys and NVFP4 Values
+
+`fp8_k_nvfp4_v` stores FP8 E4M3 keys and packed NVFP4 values, with one FP8 scale per 16 value elements. This uses 21.875% fewer attention-cache bytes than FP8 K/V. Actual serving capacity also depends on other allocations, including recurrent state in hybrid models.
+
+To use the direct FlashInfer reader for both prefill and decode:
+
+```bash
+VLLM_FLASHINFER_MIXED_KV_QMUL=1 vllm serve <model> \
+  --dtype bfloat16 --attention-backend FLASHINFER \
+  --block-size 64 --kv-cache-dtype fp8_k_nvfp4_v
+```
+
+This opt-in requires dense causal attention on SM100 or SM103, head dimension 128 or 256, a CUDA 13.4-capable assembler, and a FlashInfer build exporting [`paged_fp8_k_nvfp4_v_fmha`](https://github.com/flashinfer-ai/flashinfer/pull/10002). It does not require prebuilt mixed-KV cubins. Setting `VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL=staged` additionally requires the FlashInfer TRTLLM **FP8 context** kernel. Neither option changes homogeneous FP8 or NVFP4 attention.
+
 ## Examples
 
 ### 1. No Calibration (`kv_cache_dtype="fp8"`)
