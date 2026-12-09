@@ -7689,6 +7689,8 @@ def _create_encoder_decoder_scheduler(
     from vllm.v1.core.encoder_cache_manager import EncoderDecoderCacheManager
 
     model_config = ModelConfig(model="facebook/opt-125m", dtype="float16", seed=42)
+    # Without chunked prefill the config rejects a context longer than the step.
+    model_config.max_model_len = min(model_config.max_model_len, max_num_batched_tokens)
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
