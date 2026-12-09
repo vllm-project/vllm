@@ -615,13 +615,13 @@ int octave_decode_wmma(torch::Tensor query, torch::Tensor cache,
                        const int* qpos, const int* wtags, int wmask,
                        const int* stags, int smask, int64_t query_group) {
   using namespace octave_wmma;
-  // 0: gfx1100 or gfx1151 (this file), 1: gfx942 (octave_decode_mfma_cdna.cu,
-  // dense only).
+  // 0: gfx1100 or gfx1151 (this file), 1: gfx942 or gfx950
+  // (octave_decode_mfma_cdna.cu, dense only).
   static const int arch = [] {
     const std::string name =
         at::cuda::getCurrentDeviceProperties()->gcnArchName;
     if (octave::is_wmma_arch(name)) return 0;
-    if (name.rfind("gfx942", 0) == 0) return 1;
+    if (octave::is_mfma_arch(name)) return 1;
     return -1;
   }();
   if (arch == 1)

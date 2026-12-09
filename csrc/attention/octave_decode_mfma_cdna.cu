@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Octave decode on MFMA for CDNA3 (gfx942). Same scheme as the WMMA decode
+// Octave decode on MFMA (gfx942, gfx950). Same scheme as the WMMA decode
 // (octave_decode_wmma_rdna3.cu): independent waves, one (split, 16-query row
 // tile) per wave, transposed orientation, codebook bytes fed to fp16 as
 // x + 1152 and debiased afterwards. With 16x16x16 MFMA on wave64 (lane l
@@ -25,9 +25,10 @@
   #include <hip/hip_bf16.h>
   #include <hip/hip_fp16.h>
 
+  #include "octave_arch.cuh"
   #include "octave_format.cuh"
 
-  #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx942__)
+  #if defined(__HIP_DEVICE_COMPILE__) && !defined(OCTAVE_MFMA_TARGET)
     #define OCTAVE_MFMA_STUB
   #endif
 
@@ -512,7 +513,7 @@ __global__ __launch_bounds__(64 * NW) void decode_mfma(
   #endif  // OCTAVE_MFMA_STUB
 }
 
-// Split combine for gfx942: grid (num_q, num_q_heads), 16 waves. Thread t
+// Split combine on MFMA: grid (num_q, num_q_heads), 16 waves. Thread t
 // weighs split t; wave w sums splits w, w + 16, ... four at a time over
 // dims 4 lane .. + 3; wave 0 adds the 16 partials and undoes the 256-dim V
 // rotation in registers (two in-lane stages, six shuffle stages).
@@ -608,7 +609,7 @@ __global__ __launch_bounds__(1024) void reduce_mfma(
 
 }  // namespace octave_mfma
 
-// Split combine on gfx942; false when the shape is not covered.
+// Split combine on MFMA; false when the shape is not covered.
 bool octave_reduce_mfma(torch::Tensor out, torch::Tensor mid_o,
                         torch::Tensor v_signs, int num_splits,
                         cudaStream_t stream) {

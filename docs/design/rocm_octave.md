@@ -2,7 +2,7 @@
 
 `ROCM_OCTAVE` is an attention backend for AMD GPUs that keeps the KV cache of
 full-attention layers at 3-4 bits per value, with native HIP kernels on RDNA3,
-CDNA3, and RDNA4. Select it with `--kv-cache-dtype octave_k3v3_compact`,
+CDNA3, CDNA4, and RDNA4. Select it with `--kv-cache-dtype octave_k3v3_compact`,
 `octave_k3v3` or
 `octave_k3v4` (the backend is picked from the cache dtype;
 `--attention-backend ROCM_OCTAVE` also works). The name comes from the 3-bit
@@ -20,7 +20,7 @@ is bounded by compute. The existing options on ROCm were:
   fused multi-step MTP draft.
 
 Octave KV targets the same bit budget as TurboQuant with HIP kernels written for
-the AMD matrix instructions (WMMA on RDNA3 and RDNA4, MFMA on CDNA3),
+the AMD matrix instructions (WMMA on RDNA3 and RDNA4, MFMA on CDNA3 and CDNA4),
 reading the packed cache directly in decode, and with
 multi-token verification (MTP / speculative decoding) as a first-class case.
 
@@ -38,7 +38,7 @@ Models with full RoPE (Llama, Qwen3, Mistral, ...) or other head sizes are
 rejected with an explicit error. Sliding window, ALiBi, attention
 sinks, soft-capping and encoder attention are not supported.
 
-RDNA3 and CDNA3 decode support GQA groups of 1, 2, 4, 6, or 8 query heads per
+RDNA3, CDNA3 and CDNA4 decode support GQA groups of 1, 2, 4, 6, or 8 query heads per
 KV head. RDNA4 dense decode also supports these groups and has a generic
 kernel for other positive integer ratios. The ratio is computed per GPU.
 For example, Qwen3.5-122B-A10B has 32 query heads and 2 KV heads. TP=2 gives
@@ -131,17 +131,18 @@ naming what is missing. The kernels in this tree are HIP; a FlyDSL kernel
 (for example a CDNA prefill) must keep the same signature and semantics, pass
 the same tests, and report a clear error when `flydsl` is not installed.
 
-`ROCM_OCTAVE` selects the native implementation for RDNA3, CDNA3, or RDNA4.
-Runtime testing covers `gfx1100`, `gfx942` (MI300), `gfx1201` (ROCm 10), and
-`gfx1200`. CMake builds the RDNA3/CDNA3 sources and registers
-their ops when the target list includes `gfx1100` or `gfx942`. For other
+`ROCM_OCTAVE` selects the native implementation for RDNA3, CDNA3/CDNA4, or
+RDNA4. Runtime testing covers `gfx1100`, `gfx942` (MI300), `gfx950` (MI355),
+`gfx1201` (ROCm 10), and `gfx1200`. CMake builds the RDNA3/CDNA sources and
+registers their ops when the target list includes `gfx1100`, `gfx1151`,
+`gfx942` or `gfx950`. For other
 targets in the same build, those architecture-specific kernels compile as
 empty stubs. Kernel dispatch identifies other RDNA3 targets as unvalidated.
 
-| Piece | gfx1100 (RDNA3) | gfx942 (CDNA3 / MI300) | gfx1201/gfx1200 (RDNA4) |
+| Piece | gfx1100 (RDNA3) | gfx942/gfx950 (CDNA3 MI300 / CDNA4 MI355) | gfx1201/gfx1200 (RDNA4) |
 | --- | --- | --- | --- |
 | int8 dot4 | `v_dot4_i32_iu8` | `v_dot4_i32_i8` | Signed `sudot4` |
-| Cache store, reduce, rotate | portable | portable (decode reduce: gfx942 kernel) | Native HIP |
+| Cache store, reduce, rotate | portable | portable (decode reduce: MFMA-tier kernel) | Native HIP |
 | Decode | WMMA | MFMA (`v_mfma_i32_16x16x32_i8`) | WMMA and scalar kernels |
 | Prefill | WMMA | MFMA | Streamed WMMA, FP16-expanded WMMA, and packed HIP |
 

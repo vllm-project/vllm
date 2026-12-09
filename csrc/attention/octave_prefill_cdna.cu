@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Octave prefill for CDNA3 (gfx942), head size 256, fp16. Same contract as
+// Octave prefill for gfx942/gfx950, head size 256, fp16. Same contract as
 // octave_prefill_rdna3.cu: reads the packed cache directly, everything in the
 // rotated space, phase 1 writes (O, m, l) partials over the cached prefix and
 // phase 2 runs causal attention over the chunk and merges.
@@ -28,9 +28,10 @@
   #include <hip/hip_runtime.h>
   #include <hip/hip_fp16.h>
 
+  #include "octave_arch.cuh"
   #include "octave_format.cuh"
 
-  #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx942__)
+  #if defined(__HIP_DEVICE_COMPILE__) && !defined(OCTAVE_MFMA_TARGET)
     #define OCTAVE_CDNA_STUB
   #endif
 
@@ -620,8 +621,8 @@ __global__ void __launch_bounds__(NT1)
 
 }  // namespace octave_cdna
 
-// Called by octave_prefill (octave_prefill_rdna3.cu) on gfx942; same
-// arguments, already validated there.
+// Called by octave_prefill (octave_prefill_rdna3.cu) on gfx942 and gfx950;
+// same arguments, already validated there.
 void octave_prefill_cdna(torch::Tensor out, torch::Tensor q, torch::Tensor k,
                          torch::Tensor v, torch::Tensor cache,
                          torch::Tensor block_table, torch::Tensor cu_seqlens_q,
