@@ -5846,14 +5846,18 @@ def test_invalid_watermark_key_file_is_rejected_without_quoting_it(tmp_path, con
     key_file.write_text(content)
 
     with pytest.raises(ValidationError, match="decimal integer") as error:
-        WatermarkConfig(key_file=str(key_file))  # type: ignore[call-arg]
+        pydantic.TypeAdapter(WatermarkConfig).validate_python(
+            {"key_file": str(key_file)}
+        )
 
     assert content not in str(error.value).replace(str(key_file), "")
 
 
 def test_missing_watermark_key_file_is_rejected(tmp_path):
     with pytest.raises(ValidationError, match="Cannot read watermark key file"):
-        WatermarkConfig(key_file=str(tmp_path / "missing"))  # type: ignore[call-arg]
+        pydantic.TypeAdapter(WatermarkConfig).validate_python(
+            {"key_file": str(tmp_path / "missing")}
+        )
 
 
 @patch("vllm.config.ModelConfig")

@@ -7,6 +7,7 @@ import dataclasses
 import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.fs.test_fs_worker import RecordingFSWorker
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -21,6 +22,15 @@ def _make_spec(root_dir, **extra_config) -> FSOffloadingSpec:
             extra_config={"root_dir": str(root_dir), **extra_config},
         )
     )
+
+
+def test_rejects_incompatible_backend_at_spec_construction(tmp_path):
+    with pytest.raises(TypeError, match="RecordingFSWorker.*keyword arguments"):
+        _make_spec(
+            tmp_path,
+            fs_backend=RecordingFSWorker.__name__,
+            fs_backend_module_path=RecordingFSWorker.__module__,
+        )
 
 
 @pytest.mark.parametrize(

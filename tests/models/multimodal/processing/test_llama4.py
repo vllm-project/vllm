@@ -86,8 +86,11 @@ def test_processor_override(
 
     # patch sizes and masks
     num_patches_per_chunk = processor.info.get_patch_per_chunk(config.vision_config)
+    patches_per_image = mm_data["patches_per_image"]
+    assert isinstance(patches_per_image, torch.Tensor)
+    num_chunks = patches_per_image.sum().item()
     assert (
         prompt_token_ids.count(config.image_token_index)
-        == sum(mm_data["patches_per_image"]) * num_patches_per_chunk
+        == num_chunks * num_patches_per_chunk
     )
-    assert len(mm_data["pixel_values"]) == sum(mm_data["patches_per_image"])
+    assert len(mm_data["pixel_values"]) == num_chunks

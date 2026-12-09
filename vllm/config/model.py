@@ -1018,7 +1018,7 @@ class ModelConfig:
         try:
             info = MULTIMODAL_REGISTRY.get_processing_info(self)
         except ValueError:
-            # Speculative drafters for multimodal targets (e.g. Qwen3_5MTP,
+            # Speculative drafters for multimodal targets (e.g.
             # Exaone4_5_MTP, MiMoV2OmniMTP) declare `SupportsMultiModal` so
             # that they can consume the embeddings merged by the target model,
             # but they never run a multi-modal processor of their own. Running

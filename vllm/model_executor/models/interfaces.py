@@ -192,6 +192,43 @@ class SupportsMultiModalEmbeddings(Protocol):
 
     supports_multimodal_embeddings: ClassVar[Literal[True]] = True
 
+    _has_oov_mm_tokens: bool = False
+    """
+    In general, this should be set at init time by invoking
+    `configure_mm_token_handling` models & passing all potentially
+    OOV multimodal tokens.
+    """
+
+    def configure_mm_token_handling(self, vocab_size: int, mm_token_ids: list[int]):
+        """Check if any multimodal tokens are out of vocabulary. If so, we will
+        explicitly mask all multimodal tokens out when computing text embeddings,
+        since the multimodal embeddings will be scattered over the results.
+        """
+        self._has_oov_mm_tokens = any(tok_id >= vocab_size for tok_id in mm_token_ids)
+        logger.info(
+            "Contains out of vocabulary multimodal tokens? %s",
+            self._has_oov_mm_tokens,
+        )
+
+    def _embed_text_input_ids(
+        self,
+        input_ids: Tensor,
+        embed_input_ids: Callable[[Tensor], Tensor],
+        *,
+        is_multimodal: Tensor | None,
+    ) -> Tensor:
+        if is_multimodal is not None and self._has_oov_mm_tokens:
+            # Force all input IDs to be in vocab; we do this instead of squeezing
+            # to ensure that any external configuration requiring offset tracking,
+            # e.g., LoRA, are applied correctly regardless of whether or not
+            # we have multimodal tokens.
+            in_vocab_ids = input_ids.masked_fill(
+                is_multimodal.to(device=input_ids.device, non_blocking=True), 0
+            )
+            return embed_input_ids(in_vocab_ids)
+
+        return embed_input_ids(input_ids)
+
     @overload
     def embed_input_ids(
         self,
@@ -209,6 +246,26 @@ class SupportsMultiModalEmbeddings(Protocol):
         *,
         is_multimodal: Tensor,
     ) -> Tensor: ...
+
+
+@runtime_checkable
+class SupportsMultiModalTowerLoRA(Protocol):
+    """Token accounting for models with tower or connector LoRA adapters."""
+
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: "MultiModalKwargsItem | None",
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        """Return `(tower_tokens, connector_tokens)` for multimodal LoRA mappings.
+
+        MM LoRA uses these counts to build adapter mappings for the tower and
+        connector forwards. Models with multiple modalities can override this
+        when each modality has different encoder padding or pooling behavior.
+        """
+        ...
 
 
 @runtime_checkable
@@ -269,13 +326,6 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     Set internally by `_mark_tower_model`.
     """
 
-    _has_oov_mm_tokens: bool = False
-    """
-    In general, this should be set at init time by invoking
-    `configure_mm_token_handling` models & passing all potentially
-    OOV multimodal tokens.
-    """
-
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         """Get the placeholder text for the `i`th `modality` item in the prompt."""
@@ -292,17 +342,6 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
 
         """
         ...
-
-    def configure_mm_token_handling(self, vocab_size: int, mm_token_ids: list[int]):
-        """Check if any multimodal tokens are out of vocabulary. If so, we will
-        explicitly mask all multimodal tokens out when computing text embeddings,
-        since the multimodal embeddings will be scattered over the results.
-        """
-        self._has_oov_mm_tokens = any(tok_id >= vocab_size for tok_id in mm_token_ids)
-        logger.info(
-            "Contains out of vocabulary multimodal tokens? %s",
-            self._has_oov_mm_tokens,
-        )
 
     def get_language_model(self) -> "VllmModel":
         """Returns the underlying language model used for text generation.
@@ -475,43 +514,6 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
                 )
 
             yield
-
-    def get_mm_lora_token_counts(
-        self,
-        *,
-        modality: str,
-        mm_kwargs: "MultiModalKwargsItem | None",
-        num_mm_embeds: int,
-    ) -> tuple[int, int | None]:
-        """Return `(tower_tokens, connector_tokens)` for multimodal LoRA mappings.
-
-        MM LoRA uses these counts to build adapter mappings for the tower and
-        connector forwards. Models with multiple modalities can override this
-        when each modality has different encoder padding or pooling behavior.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__} must implement get_mm_lora_token_counts "
-            "to support tower/connector LoRA."
-        )
-
-    def _embed_text_input_ids(
-        self,
-        input_ids: Tensor,
-        embed_input_ids: Callable[[Tensor], Tensor],
-        *,
-        is_multimodal: Tensor | None,
-    ) -> Tensor:
-        if is_multimodal is not None and self._has_oov_mm_tokens:
-            # Force all input IDs to be in vocab; we do this instead of squeezing
-            # to ensure that any external configuration requiring offset tracking,
-            # e.g., LoRA, are applied correctly regardless of whether or not
-            # we have multimodal tokens.
-            in_vocab_ids = input_ids.masked_fill(
-                is_multimodal.to(device=input_ids.device, non_blocking=True), 0
-            )
-            return embed_input_ids(in_vocab_ids)
-
-        return embed_input_ids(input_ids)
 
     @overload
     def embed_input_ids(

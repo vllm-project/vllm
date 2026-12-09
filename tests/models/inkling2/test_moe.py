@@ -61,7 +61,6 @@ else:
     from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
-swiglu_quantize = _activation.swiglu_quantize
 route = route_module.route
 
 # ROCm runs MXFP8 experts only, in the checkpoint's layout (rows not shuffled,
@@ -230,10 +229,14 @@ def test_situ_quantize_matches_separate_quantization(fmt: str, tile: int, n: int
     w_amax = torch.rand(num_experts, device="cuda") + 0.5 if nvfp4 else None
     w_denominator = torch.tensor([2688.0], device="cuda") if nvfp4 else None
     if _is_rocm:
+        from vllm.models.inkling2.amd.ops.activation import swiglu_quantize
+
         values, scales = swiglu_quantize(
             x, gammas, 4.0, 25.0, (routed, num_routed), tile
         )
     else:
+        from vllm.models.inkling2.nvidia.ops.activation import swiglu_quantize
+
         values, scales, row_scales = swiglu_quantize(
             x,
             gammas,

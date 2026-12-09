@@ -6,10 +6,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from transformers import AutoConfig, Qwen3_5MoeConfig
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import AutoConfig, Qwen3_5MoeConfig, TokenizersBackend
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-from vllm.tokenizers import TokenizerLike, registry
+from vllm.tokenizers import registry
 from vllm.tokenizers.registry import (
     TokenizerRegistry,
     cached_get_tokenizer,
@@ -21,7 +23,7 @@ from vllm.tokenizers.registry import (
 )
 
 
-class TestTokenizer(TokenizerLike):
+class TestTokenizer(TokenizersBackend):
     @classmethod
     def from_pretrained(
         cls,
@@ -35,25 +37,15 @@ class TestTokenizer(TokenizerLike):
         return TestTokenizer(path_or_repo_id)
 
     def __init__(self, path_or_repo_id: str | Path) -> None:
-        super().__init__()
-
+        vocab = {"[BOS]": 0, "[EOS]": 1, "[PAD]": 2, "[UNK]": 3}
+        super().__init__(
+            tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+            bos_token="[BOS]",
+            eos_token="[EOS]",
+            pad_token="[PAD]",
+            unk_token="[UNK]",
+        )
         self.path_or_repo_id = path_or_repo_id
-
-    @property
-    def bos_token_id(self) -> int:
-        return 0
-
-    @property
-    def eos_token_id(self) -> int:
-        return 1
-
-    @property
-    def pad_token_id(self) -> int:
-        return 2
-
-    @property
-    def is_fast(self) -> bool:
-        return True
 
 
 @pytest.mark.parametrize("runner_type", ["generate", "pooling"])

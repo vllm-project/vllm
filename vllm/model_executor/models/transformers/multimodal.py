@@ -1339,8 +1339,9 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         per_layer_inputs = self.model.get_decoder().get_per_layer_inputs(input_ids)
         self.per_layer_inputs[0, : len(input_ids)].copy_(per_layer_inputs)
 
+    @staticmethod
     def _find_encoder_classes(
-        self, model: "PreTrainedModel"
+        model: "PreTrainedModel",
     ) -> dict[str, type["PreTrainedModel"]]:
         """Modalities whose encoder cannot be told apart from the model itself are
         omitted, as are those `get_encoder` rejects or has no encoder for."""
