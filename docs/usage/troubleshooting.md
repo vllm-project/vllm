@@ -345,6 +345,18 @@ EOF
 
 Note that we use CUDA 12.9 as an example here, and you may want to install a higher version of cuda-compat package in case vLLM's default CUDA version goes higher.
 
+## FlashInfer JIT error: CUDA compiler and CUDA toolkit headers are incompatible
+
+Fresh CUDA 13 installations of vLLM 0.34.0 can pick up `nvcc` 13.5 even
+when PyTorch uses CUDA 13.0. Builds with `humming-kernels` 0.1.20 resolve
+the Linux compiler packages through the same `cuda-toolkit` version as
+PyTorch.
+
+For an affected vLLM 0.34.0 installation, set `CUDA_HOME` to a system CUDA
+toolkit matching `torch.version.cuda` before starting vLLM. You can also
+[install precompiled FlashInfer kernels](../getting_started/installation/gpu.md#pre-built-wheels)
+to avoid compiling those kernels locally.
+
 ## ptxas fatal: Value 'sm_110a' is not defined for option 'gpu-name'
 
 If you use triton kernels with cuda 13, you might see an error like `ptxas fatal: Value 'sm_110a' is not defined for option 'gpu-name'`:
