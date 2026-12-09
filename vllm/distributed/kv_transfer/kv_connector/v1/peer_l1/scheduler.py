@@ -160,6 +160,379 @@ class _LookupExpired(Exception):
     pass
 
 
+class _BlockPresence:
+    __slots__ = (
+        "bound",
+        "full_checked",
+        "group_suffixes",
+        "local",
+        "local_tokens",
+        "peer",
+        "peer_keys",
+        "remote",
+        "replica",
+        "scheduler",
+    )
+
+    def __init__(
+        self,
+        scheduler: "PeerScheduler",
+        replica: PlacementReplica | CandidateReplicas,
+        local_tokens: int,
+    ):
+        self.scheduler = scheduler
+        self.replica = replica
+        self.local_tokens = local_tokens
+        self.group_suffixes = scheduler._group_suffixes
+        self.peer_keys: list[dict[BlockHash, bytes]] = [{} for _ in self.group_suffixes]
+        self.local: dict[tuple[BlockHash, int], bool] = {}
+        self.remote: dict[tuple[BlockHash, int], np.ndarray] = {}
+        self.full_checked: dict[tuple[BlockHash, int], int] = {}
+        self.peer: int
+        self.bound: int
+
+    def peer_key_for(self, h: BlockHash, group: int) -> bytes:
+        cache = self.peer_keys[group]
+        key = cache.get(h)
+        if key is None:
+            cache[h] = key = make_peer_key(h + self.group_suffixes[group])
+        return key
+
+    def is_local(self, h: BlockHash, group: int) -> bool:
+        if self.local_tokens == 0:
+            return False
+        pair = (h, group)
+        if pair not in self.local:
+            self.local[pair] = self.scheduler._local(h, group, self.local_tokens)
+        return self.local[pair]
+
+    def presence(self, h: BlockHash, group: int) -> bool:
+        if self.is_local(h, group):
+            return True
+        pair = (h, group)
+        if pair in self.full_checked:
+            return self.full_checked[pair] < self.bound
+        if pair not in self.remote:
+            self.remote[pair] = self.replica.query([self.peer_key_for(h, group)])[0]
+        return bool(self.remote[pair][self.peer])
+
+
+class _ReadPlan(NamedTuple):
+    length: int
+    positions: tuple[tuple[int, int], ...]
+    peer_keys: list[bytes]
+    advertised_pin_window: int
+    decode_source: bool
+
+
+@dataclass(slots=True)
+class _PeerMatch:
+    scheduler: "PeerScheduler"
+    request: Request
+    local_tokens: int
+    replica: PlacementReplica | CandidateReplicas
+    waiting: _Waiting | None
+    limit: int
+    selected: _Selected | None = None
+    rpc_deadline: float | None = None
+    expired: bool = False
+    fallback_reason: str = "no_match"
+    num_fallback_blocks: int = 0
+    full_prefix_verified: bool = False
+    sliding_counts: list[_SlidingCounts] | None = None
+
+    def eligible_peers(self) -> list[int] | None:
+        scheduler, waiting = self.scheduler, self.waiting
+        available = []
+        for peer in range(len(scheduler._channels)):
+            if waiting is not None and peer in waiting.generations:
+                if self.replica.generation(peer) <= waiting.generations[peer]:
+                    continue
+                del waiting.generations[peer]
+            available.append(peer)
+        if not available:
+            return None
+        eligible = []
+        for peer in available:
+            if scheduler._rdma_blocked(peer, self.request.request_id):
+                if scheduler._rdma_failed.get(self.request.request_id, False):
+                    self.fallback_reason = "rdma_request_failed"
+                elif scheduler._rdma_disabled:
+                    self.fallback_reason = "rdma_quarantine_budget"
+                else:
+                    self.fallback_reason = "rdma_cooldown"
+            elif scheduler._control_blocked(peer):
+                self.fallback_reason = "control_backoff"
+            else:
+                eligible.append(peer)
+        return eligible
+
+    def ordered_prefixes(
+        self, eligible: list[int], blocks: _BlockPresence
+    ) -> list[tuple[int, int]]:
+        scheduler = self.scheduler
+        limit = self.limit
+        full_sizes = scheduler._full_block_sizes
+        local_tokens = self.local_tokens
+        block_hashes = self.request.block_hashes
+        hash_block_size = scheduler.hash_block_size
+        peer_key_for, is_local = blocks.peer_key_for, blocks.is_local
+        full_checked = blocks.full_checked
+        # Full groups bound the prefix. Walk starts across groups so that a
+        # cold placement miss also bounds the work done to construct keys.
+        starts = heapq.merge(
+            *(
+                zip(
+                    range(local_tokens // size * size, limit - size + 1, size),
+                    repeat(group),
+                    repeat(size),
+                )
+                for group, size in full_sizes
+            )
+        )
+        num_checked_blocks = 0
+        bounds = dict.fromkeys(eligible, limit)
+        alive = eligible
+        while alive:
+            chunk = list(islice(starts, MATCH_CHUNK))
+            if not chunk:
+                break
+            peer_keys, block_starts = [], []
+            for start, group, size in chunk:
+                h = block_hashes[(start + size) // hash_block_size - 1]
+                if start < local_tokens and is_local(h, group):
+                    continue
+                peer_keys.append(peer_key_for(h, group))
+                block_starts.append(start)
+                full_checked[h, group] = start
+            num_checked_blocks += len(peer_keys)
+            misses = self.replica.first_misses(
+                peer_keys, np.asarray(block_starts, dtype=np.int64), alive
+            )
+            remaining = []
+            for peer, miss in zip(alive, misses, strict=True):
+                if miss < 0:
+                    remaining.append(peer)
+                else:
+                    bounds[peer] = int(miss)
+            alive = remaining
+        order = sorted(
+            bounds.items(),
+            key=lambda item: (
+                int(scheduler._channels[item[0]].lease_s is not None),
+                -item[1],
+                (item[0] - scheduler._round_robin) % len(scheduler._channels),
+            ),
+        )
+        self.full_prefix_verified = (
+            bool(full_sizes)
+            and num_checked_blocks == len(full_checked)
+            and local_tokens % scheduler.alignment == 0
+        )
+        return order
+
+    def _read_budget(
+        self, blocks: _BlockPresence, peer: int, bound: int, decode_source: bool
+    ) -> tuple[int, int, bool] | None:
+        scheduler, local_tokens = self.scheduler, self.local_tokens
+        max_num_blocks = min(scheduler.pin_window, scheduler.pin_cap)
+        capacity_limited = False
+        if decode_source:
+            capacity = self.replica.capacity(peer)
+            if capacity == 0:
+                self.fallback_reason = "owner_capacity"
+                return None
+            capacity_limited = capacity < max_num_blocks
+            max_num_blocks = min(max_num_blocks, capacity)
+        is_local = blocks.is_local
+        if self.sliding_counts is None:
+            if self.full_prefix_verified and local_tokens:
+                # first_misses only checked blocks beyond the local prefix.
+                self.full_prefix_verified = all(
+                    is_local(
+                        self.request.block_hashes[end // scheduler.hash_block_size - 1],
+                        g,
+                    )
+                    for g, size in scheduler._full_block_sizes
+                    for end in range(size, local_tokens + 1, size)
+                )
+            self.sliding_counts = scheduler._local_sliding_counts(
+                self.request, local_tokens, is_local
+            )
+        length = scheduler._full_budget(
+            bound, local_tokens, max_num_blocks, self.sliding_counts
+        )
+        return length, max_num_blocks, capacity_limited
+
+    def plan_read(
+        self, peer: int, bound: int, best: int, blocks: _BlockPresence
+    ) -> _ReadPlan | None:
+        scheduler, local_tokens = self.scheduler, self.local_tokens
+        blocks.peer, blocks.bound = peer, bound
+        decode_source = scheduler._members[peer].role == "decode"
+        advertised_pin_window = self.replica.pin_window(peer)
+        budget = self._read_budget(blocks, peer, bound, decode_source)
+        if budget is None:
+            return None
+        length, max_num_blocks, capacity_limited = budget
+        budget_truncated = length < bound
+        presence, is_local = blocks.presence, blocks.is_local
+        num_requested_blocks = None
+        positions: tuple[tuple[int, int], ...] = ()
+        while length > local_tokens:
+            length, hashes = scheduler._lookup.find_longest_cache_hit(
+                self.request.block_hashes,
+                length,
+                presence,
+                num_request_tokens=self.request.num_tokens,
+                verified_full_groups=scheduler._full_groups
+                if self.full_prefix_verified
+                else (),
+            )
+            positions = tuple(
+                (g, index)
+                for g, group_hashes in enumerate(hashes)
+                for index, h in enumerate(group_hashes)
+                if h is not None and (not local_tokens or not is_local(h, g))
+            )
+            if num_requested_blocks is None:
+                num_requested_blocks = len(positions)
+            if len(positions) <= max_num_blocks:
+                break
+            length = (length // scheduler.alignment - 1) * scheduler.alignment
+        num_granted_blocks = len(positions) if length > local_tokens else 0
+        self._record_truncation(
+            num_requested_blocks, num_granted_blocks, budget_truncated, capacity_limited
+        )
+        if length <= best:
+            return None
+        if (
+            scheduler._channels[peer].lease_s is not None
+            and length - best < MIN_GAIN_BLOCKS * scheduler.alignment
+        ):
+            return None
+        peer_key_for = blocks.peer_key_for
+        peer_keys = []
+        for group, index in positions:
+            block_hash = hashes[group][index]
+            assert block_hash is not None
+            peer_keys.append(peer_key_for(block_hash, group))
+        if not peer_keys:
+            return None
+        return _ReadPlan(
+            length, positions, peer_keys, advertised_pin_window, decode_source
+        )
+
+    def _record_truncation(
+        self,
+        num_requested_blocks: int | None,
+        num_granted_blocks: int,
+        budget_truncated: bool,
+        capacity_limited: bool,
+    ) -> None:
+        self.num_fallback_blocks = max(
+            self.num_fallback_blocks, num_requested_blocks or 0
+        )
+        if not budget_truncated and (num_requested_blocks or 0) <= num_granted_blocks:
+            return
+        if capacity_limited:
+            reason = "protected_cap"
+        elif self.scheduler.pin_window <= self.scheduler.pin_cap:
+            reason = "pin_window"
+        else:
+            reason = "pin_cap"
+        self.fallback_reason = reason
+        self.scheduler._stats.inc("reader_truncations", reason=reason)
+        logger.debug(
+            "peer L1: truncation request=%s granted=%d reason=%s",
+            self.request.request_id,
+            num_granted_blocks,
+            reason,
+        )
+
+    def _start_waiting(self) -> _Waiting:
+        waiting = self.waiting
+        if waiting is None:
+            self.waiting = waiting = _Waiting(
+                deadline=monotonic() + BUSY_TIMEOUT_S, generations={}
+            )
+            self.scheduler._waiting[self.request.request_id] = waiting
+        return waiting
+
+    def request_grant(self, peer: int, plan: _ReadPlan) -> bool:
+        """Return whether the owner queued this read for a later retry."""
+        if self.rpc_deadline is None:
+            self.rpc_deadline = monotonic() + RPC_TIMEOUT_MS / 1000
+        try:
+            grant = self.scheduler._acquire(
+                peer,
+                plan.peer_keys,
+                self.rpc_deadline,
+                defer=self.selected is None
+                and (
+                    len(plan.peer_keys) > plan.advertised_pin_window
+                    or plan.decode_source
+                ),
+            )
+        except _LookupExpired:
+            self.fallback_reason = "rpc_deadline"
+            self.expired = True
+        except OwnerDeferred as deferred:
+            waiting = self._start_waiting()
+            waiting.generations[peer] = deferred.generation
+            waiting.max_num_blocks = max(waiting.max_num_blocks, len(plan.positions))
+            waiting.queued = _Queued(
+                peer=peer,
+                sequence=deferred.sequence,
+                peer_keys=plan.peer_keys,
+                tokens=plan.length,
+                local_tokens=self.local_tokens,
+                positions=plan.positions,
+                acquired_before=deferred.acquired_before,
+            )
+            return True
+        except OwnerGated:
+            self.fallback_reason = "gate"
+        except OwnerBusy as busy:
+            # A reply can reveal a smaller pin window than a stale replica.
+            waiting = self._start_waiting()
+            waiting.generations[peer] = busy.generation - int(
+                busy.pin_window < plan.advertised_pin_window
+            )
+            waiting.max_num_blocks = max(waiting.max_num_blocks, len(plan.positions))
+        else:
+            if grant is None:
+                self.fallback_reason = "authorization"
+            else:
+                if self.selected is not None:
+                    self.scheduler._channels[self.selected.peer].cancel_unsubmitted(
+                        self.selected.grant.sequence
+                    )
+                self.selected = _Selected(plan.length, peer, plan.positions, grant)
+        return False
+
+    def finish(self) -> tuple[int | None, bool]:
+        scheduler, request, waiting = self.scheduler, self.request, self.waiting
+        if self.expired:
+            scheduler._cancel_queued(waiting)
+            scheduler._waiting.pop(request.request_id, None)
+            waiting = None
+        if self.selected is not None:
+            length, peer, positions, grant = self.selected
+            return scheduler._accept(
+                request, self.local_tokens, peer, grant, length, positions
+            )
+        if waiting is not None and waiting.generations:
+            return None, False
+        scheduler._log_fallback(
+            request,
+            reason=self.fallback_reason,
+            num_blocks=self.num_fallback_blocks,
+        )
+        scheduler._waiting.pop(request.request_id, None)
+        return 0, False
+
+
 class PeerScheduler:
     """The scheduler thread updates the block pool.
 
@@ -830,15 +1203,11 @@ class PeerScheduler:
         )
         return 0, False
 
-    def match(self, request: Request, local_tokens: int) -> tuple[int | None, bool]:
-        """Return the additional prefix tokens and whether the worker must load them
-        asynchronously.
-
-        A token count of None asks the scheduler to retry.
-        """
+    def _prepare_match(
+        self, request: Request, local_tokens: int
+    ) -> _PeerMatch | tuple[int | None, bool]:
         if self.decode_only or request.skip_reading_external_kv:
             return 0, False
-        rpc_deadline: float | None = None
         self._adopt_remotes()
         self._stats.inc("reader_lookups")
         saved = self._reads.get(request.request_id)
@@ -873,284 +1242,35 @@ class PeerScheduler:
                 return retry
         if waiting is not None and monotonic() >= waiting.deadline:
             return self._deadline_fallback(request, waiting)
-        available = []
-        for peer in range(len(self._channels)):
-            if waiting is not None and peer in waiting.generations:
-                if replica.generation(peer) <= waiting.generations[peer]:
-                    continue
-                del waiting.generations[peer]
-            available.append(peer)
-        if not available:
+        return _PeerMatch(self, request, local_tokens, replica, waiting, limit)
+
+    def match(self, request: Request, local_tokens: int) -> tuple[int | None, bool]:
+        """Return the additional prefix tokens and whether the worker must load them
+        asynchronously.
+
+        A token count of None asks the scheduler to retry.
+        """
+        match = self._prepare_match(request, local_tokens)
+        if not isinstance(match, _PeerMatch):
+            return match
+        eligible = match.eligible_peers()
+        if eligible is None:
             return None, False
-        fallback_reason, num_fallback_blocks = "no_match", 0
-        eligible = []
-        for peer in available:
-            if self._rdma_blocked(peer, request.request_id):
-                if self._rdma_failed.get(request.request_id, False):
-                    fallback_reason = "rdma_request_failed"
-                elif self._rdma_disabled:
-                    fallback_reason = "rdma_quarantine_budget"
-                else:
-                    fallback_reason = "rdma_cooldown"
-            elif self._control_blocked(peer):
-                fallback_reason = "control_backoff"
-            else:
-                eligible.append(peer)
-
-        group_suffixes = self._group_suffixes
-        hash_block_size = self.hash_block_size
-        peer_key_cache: list[dict[BlockHash, bytes]] = [{} for _ in group_suffixes]
-        local: dict[tuple[BlockHash, int], bool] = {}
-        remote: dict[tuple[BlockHash, int], np.ndarray] = {}
-
-        def peer_key_for(h: BlockHash, group: int) -> bytes:
-            cache = peer_key_cache[group]
-            cached_peer_key = cache.get(h)
-            if cached_peer_key is None:
-                cache[h] = cached_peer_key = make_peer_key(h + group_suffixes[group])
-            return cached_peer_key
-
-        def is_local(h: BlockHash, group: int) -> bool:
-            if local_tokens == 0:
-                return False
-            pair = (h, group)
-            if pair not in local:
-                local[pair] = self._local(h, group, local_tokens)
-            return local[pair]
-
-        # Full groups bound the prefix. Walk starts across groups so that a
-        # cold placement miss also bounds the work done to construct keys.
-        full_sizes = self._full_block_sizes
-        starts = heapq.merge(
-            *(
-                zip(
-                    range(local_tokens // size * size, limit - size + 1, size),
-                    repeat(group),
-                    repeat(size),
-                )
-                for group, size in full_sizes
-            )
-        )
-        full_checked: dict[tuple[BlockHash, int], int] = {}
-        num_checked_blocks = 0
-        bounds = dict.fromkeys(eligible, limit)
-        alive = eligible
-        while alive:
-            chunk = list(islice(starts, MATCH_CHUNK))
-            if not chunk:
+        blocks = _BlockPresence(self, match.replica, local_tokens)
+        for peer, bound in match.ordered_prefixes(eligible, blocks):
+            if match.rpc_deadline is not None and monotonic() >= match.rpc_deadline:
+                match.fallback_reason = "rpc_deadline"
+                match.expired = True
                 break
-            peer_keys, block_starts = [], []
-            for start, group, size in chunk:
-                h = request.block_hashes[(start + size) // hash_block_size - 1]
-                if start < local_tokens and is_local(h, group):
-                    continue
-                peer_keys.append(peer_key_for(h, group))
-                block_starts.append(start)
-                full_checked[h, group] = start
-            num_checked_blocks += len(peer_keys)
-            misses = replica.first_misses(
-                peer_keys, np.asarray(block_starts, dtype=np.int64), alive
-            )
-            remaining = []
-            for peer, miss in zip(alive, misses, strict=True):
-                if miss < 0:
-                    remaining.append(peer)
-                else:
-                    bounds[peer] = int(miss)
-            alive = remaining
-        selected = None
-        order = sorted(
-            eligible,
-            key=lambda peer: (
-                int(self._channels[peer].lease_s is not None),
-                -bounds[peer],
-                (peer - self._round_robin) % len(self._channels),
-            ),
-        )
-        best = local_tokens
-        sliding_counts = None
-        expired = False
-        full_prefix_verified = (
-            bool(full_sizes)
-            and num_checked_blocks == len(full_checked)
-            and local_tokens % self.alignment == 0
-        )
-        for peer in order:
-            if rpc_deadline is not None and monotonic() >= rpc_deadline:
-                fallback_reason = "rpc_deadline"
-                expired = True
+            best = local_tokens if match.selected is None else match.selected.length
+            if bound <= best:
+                continue
+            plan = match.plan_read(peer, bound, best, blocks)
+            if plan is not None and match.request_grant(peer, plan):
+                return None, False
+            if match.expired:
                 break
-            if bounds[peer] <= best:
-                continue
-
-            def presence(h: BlockHash, group: int, peer_index: int = peer) -> bool:
-                if is_local(h, group):
-                    return True
-                pair = (h, group)
-                if pair in full_checked:
-                    return full_checked[pair] < bounds[peer_index]
-                if pair not in remote:
-                    remote[pair] = replica.query([peer_key_for(h, group)])[0]
-                return bool(remote[pair][peer_index])
-
-            source = self._members[peer]
-            decode_source = source.role == "decode"
-            advertised_pin_window = replica.pin_window(peer)
-            max_num_blocks = min(self.pin_window, self.pin_cap)
-            capacity_limited = False
-            if decode_source:
-                capacity = replica.capacity(peer)
-                if capacity == 0:
-                    fallback_reason = "owner_capacity"
-                    continue
-                capacity_limited = capacity < max_num_blocks
-                max_num_blocks = min(max_num_blocks, capacity)
-            if sliding_counts is None:
-                if full_prefix_verified and local_tokens:
-                    # first_misses only checked blocks beyond the local prefix.
-                    full_prefix_verified = all(
-                        is_local(
-                            request.block_hashes[end // self.hash_block_size - 1], g
-                        )
-                        for g, size in full_sizes
-                        for end in range(size, local_tokens + 1, size)
-                    )
-                sliding_counts = self._local_sliding_counts(
-                    request, local_tokens, is_local
-                )
-            length = self._full_budget(
-                bounds[peer], local_tokens, max_num_blocks, sliding_counts
-            )
-            num_requested_blocks = None
-            budget_truncated = length < bounds[peer]
-            while length > local_tokens:
-                length, hashes = self._lookup.find_longest_cache_hit(
-                    request.block_hashes,
-                    length,
-                    presence,
-                    num_request_tokens=request.num_tokens,
-                    verified_full_groups=self._full_groups
-                    if full_prefix_verified
-                    else (),
-                )
-                positions = tuple(
-                    (g, index)
-                    for g, group_hashes in enumerate(hashes)
-                    for index, h in enumerate(group_hashes)
-                    if h is not None and not is_local(h, g)
-                )
-                if num_requested_blocks is None:
-                    num_requested_blocks = len(positions)
-                if len(positions) <= max_num_blocks:
-                    break
-                length = (length // self.alignment - 1) * self.alignment
-            num_granted_blocks = len(positions) if length > local_tokens else 0
-            num_fallback_blocks = max(num_fallback_blocks, num_requested_blocks or 0)
-            if budget_truncated or (
-                num_requested_blocks is not None
-                and num_requested_blocks > num_granted_blocks
-            ):
-                if capacity_limited:
-                    reason = "protected_cap"
-                elif self.pin_window <= self.pin_cap:
-                    reason = "pin_window"
-                else:
-                    reason = "pin_cap"
-                fallback_reason = reason
-                self._stats.inc("reader_truncations", reason=reason)
-                logger.debug(
-                    "peer L1: truncation request=%s granted=%d reason=%s",
-                    request.request_id,
-                    num_granted_blocks,
-                    reason,
-                )
-            if length <= best:
-                continue
-            if (
-                self._channels[peer].lease_s is not None
-                and length - best < MIN_GAIN_BLOCKS * self.alignment
-            ):
-                continue
-            peer_keys = []
-            for group, index in positions:
-                block_hash = hashes[group][index]
-                assert block_hash is not None
-                peer_keys.append(peer_key_for(block_hash, group))
-            if peer_keys:
-                if rpc_deadline is None:
-                    rpc_deadline = monotonic() + RPC_TIMEOUT_MS / 1000
-                try:
-                    grant = self._acquire(
-                        peer,
-                        peer_keys,
-                        rpc_deadline,
-                        defer=selected is None
-                        and (len(peer_keys) > advertised_pin_window or decode_source),
-                    )
-                except _LookupExpired:
-                    fallback_reason = "rpc_deadline"
-                    expired = True
-                    break
-                except OwnerDeferred as deferred:
-                    if waiting is None:
-                        waiting = _Waiting(
-                            deadline=monotonic() + BUSY_TIMEOUT_S, generations={}
-                        )
-                        self._waiting[request.request_id] = waiting
-                    waiting.generations[peer] = deferred.generation
-                    waiting.max_num_blocks = max(waiting.max_num_blocks, len(positions))
-                    waiting.queued = _Queued(
-                        peer=peer,
-                        sequence=deferred.sequence,
-                        peer_keys=peer_keys,
-                        tokens=length,
-                        local_tokens=local_tokens,
-                        positions=positions,
-                        acquired_before=deferred.acquired_before,
-                    )
-                    return None, False
-                except OwnerGated:
-                    fallback_reason = "gate"
-                    continue
-                except OwnerBusy as busy:
-                    if waiting is None:
-                        waiting = _Waiting(
-                            deadline=monotonic() + BUSY_TIMEOUT_S, generations={}
-                        )
-                        self._waiting[request.request_id] = waiting
-                    # A reply can reveal a smaller pin window than a stale replica.
-                    # Retry once that generation (and its budget) is visible.
-                    waiting.generations[peer] = busy.generation - int(
-                        busy.pin_window < advertised_pin_window
-                    )
-                    waiting.max_num_blocks = max(waiting.max_num_blocks, len(positions))
-                    continue
-                if grant is not None:
-                    if selected is not None:
-                        self._channels[selected.peer].cancel_unsubmitted(
-                            selected.grant.sequence
-                        )
-                    # A stale peer must not hide the next complete candidate.
-                    best = length
-                    selected = _Selected(length, peer, positions, grant)
-                else:
-                    fallback_reason = "authorization"
-        if expired:
-            self._cancel_queued(waiting)
-            self._waiting.pop(request.request_id, None)
-            waiting = None
-        if selected is not None:
-            length, peer, positions, grant = selected
-            return self._accept(request, local_tokens, peer, grant, length, positions)
-        if waiting is not None and waiting.generations:
-            return None, False
-        self._log_fallback(
-            request,
-            reason=fallback_reason,
-            num_blocks=num_fallback_blocks,
-        )
-        self._waiting.pop(request.request_id, None)
-        return 0, False
+        return match.finish()
 
     def allocated(self, request: Request, blocks: KVCacheBlocks, tokens: int) -> None:
         read = self._reads.get(request.request_id)
