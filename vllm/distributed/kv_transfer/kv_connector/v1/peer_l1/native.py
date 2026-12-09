@@ -108,7 +108,6 @@ def library():
         )
     source_dir = Path(__file__).with_suffix("")
     digest = hashlib.sha256()
-    sources = sorted(source_dir.glob("*.cpp"))
     for path in sorted(source_dir.rglob("*")):
         if path.suffix in (".h", ".cpp"):
             digest.update(path.relative_to(source_dir).as_posix().encode() + b"\0")
@@ -118,7 +117,7 @@ def library():
     build_directory.mkdir(parents=True, exist_ok=True)
     load(
         name=name,
-        sources=[str(path) for path in sources],
+        sources=[str(source_dir / "c_api.cpp")],
         build_directory=str(build_directory),
         extra_cflags=["-std=c++17", "-O3", "-pthread"],
         extra_ldflags=["-pthread"],
