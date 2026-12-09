@@ -566,6 +566,7 @@ steps:
       tests/models/qwen4_exp/test_qsa_prepare.py
       tests/models/qwen4_exp/test_qsa_reference.py
     - pytest -v -s tests/models/qwen4_exp/test_ple.py
+    - pytest -v -s tests/models/qwen4_exp/test_aux_hidden_states.py
   mirror:
     amd:
       automatic_shard: true
