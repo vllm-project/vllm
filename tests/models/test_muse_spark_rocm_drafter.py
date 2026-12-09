@@ -27,6 +27,7 @@ from tests.models.test_muse_spark_rocm_mono import (
     _vllm_config,
     requires_gfx950,
 )
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import CUDAGraphMode, set_current_vllm_config
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.models.muse_spark.amd.mono.drafter import (
@@ -343,7 +344,7 @@ class DraftStep:
         with (
             set_current_vllm_config(tiny.vllm_config),
             set_forward_context(
-                self.metadata,
+                legacy_attn_backends(self.metadata),
                 tiny.vllm_config,
                 num_tokens=self.tokens,
                 cudagraph_runtime_mode=mode,

@@ -167,7 +167,7 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     runner.eplb = SimpleNamespace(step=Mock())
     runner.execute_model_state = ExecuteModelState(
         input_batch=local_batch,
-        attn_metadata=None,
+        attn_backends=None,
         slot_mappings_by_layer=None,
         hidden_states=None,
         aux_hidden_states=None,

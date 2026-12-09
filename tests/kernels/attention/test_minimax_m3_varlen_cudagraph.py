@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.v1.attention.utils import backend_instance
 from vllm.models.minimax_m3.amd import indexer_msa, sparse_attention_nvfp4
 from vllm.models.minimax_m3.common import indexer, sparse_attention
 from vllm.platforms import current_platform
@@ -49,13 +50,11 @@ def test_backends_allow_query_lens_mismatch_only_with_varlen_builders(
 
 
 @pytest.mark.parametrize(
-    "builder",
-    [
-        indexer.MiniMaxM3IndexerTritonMetadataBuilder,
-        sparse_attention.MiniMaxM3SparseMetadataBuilder,
-    ],
+    "backend",
+    [indexer.MiniMaxM3IndexerBackend, sparse_attention.MiniMaxM3SparseBackend],
 )
-def test_varlen_builders_pass_adaptive_gate(builder):
+def test_varlen_builders_pass_adaptive_gate(backend):
+    builder = backend.get_builder_cls()
     config = _vllm_config(adaptive=True)
     assert (
         builder.get_cudagraph_support(config, None) == AttentionCGSupport.UNIFORM_BATCH
@@ -66,9 +65,8 @@ def test_varlen_builders_pass_adaptive_gate(builder):
     group = SimpleNamespace(
         layer_names=["layer"],
         kv_cache_spec=None,
-        backend=SimpleNamespace(__name__=builder.__name__),
-        metadata_builders=[builder],
-        get_metadata_builder=lambda _: builder,
+        backend=backend,
+        instances=[backend_instance(backend, builder, None, config)],
     )
     assert (
         get_varlen_cudagraph_unsupported_backend(

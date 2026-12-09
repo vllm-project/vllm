@@ -15,6 +15,7 @@ from tests.v1.attention.test_gdn_metadata_builder import (
 )
 from tests.v1.attention.utils import (
     BatchSpec,
+    backend_instance,
     create_vllm_config,
     register_mamba_layers,
 )
@@ -46,8 +47,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 def _recoverssm_attn_groups(layer_name: str) -> list[list[AttentionGroup]]:
     """RecoverSSMState.record_step reads only each group's `layer_names` and
-    `metadata_builders`."""
-    group = SimpleNamespace(layer_names=[layer_name], metadata_builders=[object()])
+    `instances`."""
+    group = SimpleNamespace(layer_names=[layer_name], instances=[object()])
     return [[group]]  # type: ignore[list-item]  # stand-in group
 
 
@@ -95,7 +96,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
             [name],
             spec,
             kv_cache_group_id=group_idx,
-            metadata_builders=[builders[group_idx]],
+            instances=[backend_instance(Mamba2AttentionBackend, builders[group_idx])],
         )
         for group_idx, name in enumerate(layer_names)
     ]
@@ -180,7 +181,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     batch.positions = torch.zeros(num_tokens, dtype=torch.int64, device="cuda")
     batch.prompt_lens = None
 
-    metadata = state.prepare_attn(
+    backends = state.prepare_attn(
         input_batch=batch,
         cudagraph_mode=CUDAGraphMode.FULL,
         block_tables=block_tables,
@@ -190,6 +191,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
         attn_groups=attn_groups,
         kv_cache_config=kv_cache_config,
     )
+    metadata = {name: b.forward_context_entry for name, b in backends.items()}
 
     for group_idx, name in enumerate(layer_names):
         expected = mamba_get_block_table_tensor(
@@ -293,8 +295,8 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         mamba_prefill_checkpoints=None,
     )
     expected_metadata = {"layer": object()}
-    build_attn_metadata = Mock(return_value=expected_metadata)
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    prepare_attn_backends = Mock(return_value=expected_metadata)
+    monkeypatch.setattr(mamba_hybrid, "prepare_attn_backends", prepare_attn_backends)
 
     metadata = state.prepare_attn(
         input_batch=input_batch,
@@ -306,7 +308,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
     )
 
     assert metadata is expected_metadata
-    assert build_attn_metadata.call_args.kwargs["positions"] is positions
+    assert prepare_attn_backends.call_args.kwargs["positions"] is positions
 
 
 def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
@@ -370,8 +372,8 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         prompt_lens=None,
         mamba_prefill_checkpoints=None,
     )
-    build_attn_metadata = Mock(return_value={})
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    prepare_attn_backends = Mock(return_value={})
+    monkeypatch.setattr(mamba_hybrid, "prepare_attn_backends", prepare_attn_backends)
     state.prepare_attn(
         input_batch=input_batch,
         cudagraph_mode=CUDAGraphMode.NONE,
@@ -380,7 +382,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         attn_groups=[],
         kv_cache_config=Mock(),
     )
-    mamba_metadata = build_attn_metadata.call_args.kwargs[
+    mamba_metadata = prepare_attn_backends.call_args.kwargs[
         "model_specific_attn_metadata"
     ]
     assert mamba_metadata.is_prefilling.tolist() == [False, False, True]
@@ -498,14 +500,14 @@ def test_replayssm_uses_built_mamba_decode_split(
             ["gdn"],
             gdn_builder.kv_cache_spec,
             kv_cache_group_id=0,
-            metadata_builders=[gdn_builder],
+            instances=[backend_instance(GDNAttentionBackend, gdn_builder)],
         ),
         AttentionGroup(
             Mamba2AttentionBackend,  # type: ignore[type-abstract]
             ["mamba"],
             mamba_builder.kv_cache_spec,
             kv_cache_group_id=1,
-            metadata_builders=[mamba_builder],
+            instances=[backend_instance(Mamba2AttentionBackend, mamba_builder)],
         ),
     ]
     kv_cache_config = KVCacheConfig(
@@ -570,7 +572,7 @@ def test_replayssm_uses_built_mamba_decode_split(
         assert not state._is_prefilling_gpu.any()
         return
     assert list(metadata) == ["gdn", "mamba"]
-    assert metadata["mamba"].num_decodes == expected.count(False)
+    assert metadata["mamba"].forward_context_entry.num_decodes == expected.count(False)
     assert state._is_prefilling_gpu[:padded_reqs].tolist() == expected
     assert state._replayssm_query_start_loc is batch.query_start_loc
 
@@ -583,13 +585,13 @@ def _prepare_attn_metadata(
 ) -> SimpleNamespace:
     captured = {}
 
-    def fake_build_attn_metadata(**kwargs):
+    def fake_prepare_attn_backends(**kwargs):
         captured.update(kwargs)
         return Mock()
 
     monkeypatch.setattr(
-        "vllm.v1.worker.gpu.model_states.mamba_hybrid.build_attn_metadata",
-        fake_build_attn_metadata,
+        "vllm.v1.worker.gpu.model_states.mamba_hybrid.prepare_attn_backends",
+        fake_prepare_attn_backends,
     )
 
     if input_batch is None:
@@ -713,7 +715,7 @@ def test_chunked_prefill_tail_of_two_or_three_tokens_keeps_the_sentinel(
 def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
     runner_kind: str,
 ) -> None:
-    """Explicit prefill checkpoints route through build_attn_metadata to only
+    """Explicit prefill checkpoints route through prepare_attn_backends to only
     their owning Mamba groups, bypass cached_metadata reuse when present, and
     still share batch-level metadata via update_block_table when absent."""
     from vllm.model_executor.layers.mamba.checkpoint import (
@@ -742,6 +744,15 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
             fast_build: bool = False,
         ) -> CommonAttentionMetadata:
             return common_attn_metadata
+
+    class _RecordBackend(AttentionBackend):
+        @staticmethod
+        def get_name() -> str:
+            return "RECORD"
+
+        @staticmethod
+        def get_builder_cls() -> type[_RecordCommonBuilder]:
+            return _RecordCommonBuilder
 
     block_size = 256
     device = torch.device("cpu")
@@ -772,11 +783,11 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
     attn_groups = [
         [
             AttentionGroup(
-                AttentionBackend,  # type: ignore[type-abstract]
+                _RecordBackend,
                 ["attn.0"],
                 attn_spec,
                 kv_cache_group_id=0,
-                metadata_builders=[attn_builder],
+                instances=[backend_instance(_RecordBackend, attn_builder)],
             )
         ],
         [
@@ -785,7 +796,7 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
                 ["mamba.1"],
                 mamba_spec,
                 kv_cache_group_id=1,
-                metadata_builders=[mamba_builders[0]],
+                instances=[backend_instance(Mamba2AttentionBackend, mamba_builders[0])],
             )
         ],
         [
@@ -794,7 +805,7 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
                 ["mamba.2"],
                 mamba_spec,
                 kv_cache_group_id=2,
-                metadata_builders=[mamba_builders[1]],
+                instances=[backend_instance(Mamba2AttentionBackend, mamba_builders[1])],
             )
         ],
     ]
@@ -840,7 +851,7 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
     def _run(raw_ckpts: dict[int, dict[str, tuple[int, int]]] | None):
         aligned = align_mamba_prefill_checkpoints(raw_ckpts, ["req_0", "req_1"])
         if runner_kind == "gpu":
-            return gpu_attn_utils.build_attn_metadata(
+            attn_backends = gpu_attn_utils.prepare_attn_backends(
                 attn_groups=attn_groups,
                 num_reqs=2,
                 num_tokens=1000,
@@ -859,21 +870,26 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
                     mamba_prefill_checkpoints=aligned,
                 ),
             )
-        return cpu_attn_utils.build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=2,
-            num_tokens=1000,
-            query_start_loc=qsl,
-            max_query_len=900,
-            seq_lens=seq_lens,
-            max_seq_len=900,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            seq_lens_cpu_upper_bound=seq_lens,
-            is_prefilling=is_prefilling,
-            mamba_prefill_checkpoints=aligned,
-        )
+        else:
+            attn_backends = cpu_attn_utils.prepare_attn_backends(
+                attn_groups=attn_groups,
+                num_reqs=2,
+                num_tokens=1000,
+                query_start_loc=qsl,
+                max_query_len=900,
+                seq_lens=seq_lens,
+                max_seq_len=900,
+                block_tables=block_tables,
+                slot_mappings=slot_mappings,
+                kv_cache_config=kv_cache_config,
+                seq_lens_cpu_upper_bound=seq_lens,
+                is_prefilling=is_prefilling,
+                mamba_prefill_checkpoints=aligned,
+            )
+        return {
+            name: backend.forward_context_entry
+            for name, backend in attn_backends.items()
+        }
 
     # 1. Both Mamba groups receive their own detached checkpoint blocks;
     #    full attention receives none; cached_metadata reuse is bypassed.
@@ -986,7 +1002,11 @@ def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
     num_accepted_tokens = torch.ones(2, dtype=torch.int32)
     attn_groups = _recoverssm_attn_groups("layer")
 
-    state.record_step({"layer": metadata}, attn_groups, for_capture=False)
+    state.record_step(
+        {"layer": SimpleNamespace(forward_context_entry=metadata)},
+        attn_groups,
+        for_capture=False,
+    )
     state.commit_step(
         num_sampled,
         idx_mapping,
@@ -1036,7 +1056,11 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     idx_mapping = torch.tensor([3, 1], dtype=torch.int32, device=GPU_DEVICE)
     attn_groups = _recoverssm_attn_groups("layer")
 
-    state.recoverssm.record_step({"layer": metadata}, attn_groups, for_capture=False)
+    state.recoverssm.record_step(
+        {"layer": SimpleNamespace(forward_context_entry=metadata)},
+        attn_groups,
+        for_capture=False,
+    )
 
     state.postprocess_state(idx_mapping, num_sampled)
 

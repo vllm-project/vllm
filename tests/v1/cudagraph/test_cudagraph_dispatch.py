@@ -89,7 +89,7 @@ class TestCUDAGraphWrapper:
 
         # 0. global warmup
         with set_forward_context(
-            attn_metadata=None,
+            attn_backends=None,
             vllm_config=self.vllm_config,
             cudagraph_runtime_mode=CUDAGraphMode.NONE,
             batch_descriptor=None,
@@ -99,7 +99,7 @@ class TestCUDAGraphWrapper:
         # 1. Capture
         with (
             set_forward_context(
-                attn_metadata=None,
+                attn_backends=None,
                 vllm_config=self.vllm_config,
                 cudagraph_runtime_mode=CUDAGraphMode.FULL,
                 batch_descriptor=batch_descriptor,
@@ -118,7 +118,7 @@ class TestCUDAGraphWrapper:
         # 2. Replay
         with (
             set_forward_context(
-                attn_metadata=None,
+                attn_backends=None,
                 vllm_config=self.vllm_config,
                 cudagraph_runtime_mode=CUDAGraphMode.FULL,
                 batch_descriptor=batch_descriptor,
@@ -142,7 +142,7 @@ class TestCUDAGraphWrapper:
 
         with (
             set_forward_context(
-                attn_metadata=None,
+                attn_backends=None,
                 vllm_config=self.vllm_config,
                 cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
                 batch_descriptor=batch_descriptor,
@@ -165,7 +165,7 @@ class TestCUDAGraphWrapper:
 
         with (
             set_forward_context(
-                attn_metadata=None,
+                attn_backends=None,
                 vllm_config=self.vllm_config,
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
                 batch_descriptor=batch_descriptor,
@@ -188,7 +188,7 @@ def _run_and_monitor_call(
         entry = wrapper.concrete_cudagraph_entries.get(batch_descriptor, None)
 
         context = set_forward_context(
-            attn_metadata=None,
+            attn_backends=None,
             vllm_config=vllm_config,
             cudagraph_runtime_mode=runtime_mode,
             batch_descriptor=batch_descriptor,
@@ -242,7 +242,7 @@ def test_capture_replay_bypass_logic():
 
     # 0. global warmup
     with set_forward_context(
-        attn_metadata=None,
+        attn_backends=None,
         vllm_config=vllm_config,
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
         batch_descriptor=None,
@@ -311,7 +311,7 @@ def test_nested_wrappers():
 
     # 0. global warmup
     with set_forward_context(
-        attn_metadata=None,
+        attn_backends=None,
         vllm_config=vllm_config,
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
         batch_descriptor=None,

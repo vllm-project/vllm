@@ -31,6 +31,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 
 TP = 4
@@ -587,7 +588,9 @@ def _run_indexer(indexer, step, stock=False, all_gather=None):
     )
 
     hidden = torch.empty(step.rows, 1, device="cuda")
-    with override_forward_context(ForwardContext({}, {"indexer": step.metadata}, {})):
+    with override_forward_context(
+        ForwardContext({}, legacy_attn_backends({"indexer": step.metadata}), {})
+    ):
         if stock:
             indexer.forward_cuda(hidden, step.q, None, step.weights)
         else:

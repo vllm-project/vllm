@@ -27,8 +27,6 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
 """
 
-from typing import Any
-
 import torch
 
 from vllm.config import VllmConfig
@@ -39,6 +37,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
@@ -489,7 +488,7 @@ class DSparkSpeculator(DFlashSpeculator):
         self,
         num_reqs: int,
         num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
@@ -498,7 +497,7 @@ class DSparkSpeculator(DFlashSpeculator):
         # then sequential Markov sampling over its hidden state outputs.
         head_hidden = self._run_model(
             num_tokens_padded,
-            attn_metadata,
+            attn_backends,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import FlashInferMLASparseImpl
@@ -2036,7 +2037,7 @@ def run_layer_step(
             md = builder.build(0, mla_common)
             index_md = index_builder.build(0, index_common)
             context = create_forward_context(
-                dict(zip(names, (md, index_md))),
+                legacy_attn_backends(dict(zip(names, (md, index_md)))),
                 config,
                 slot_mapping=dict(zip(names, (new_mla, index_md.slot_mapping))),
             )

@@ -6,7 +6,6 @@ import math
 from dataclasses import replace
 from fractions import Fraction
 from functools import partial
-from typing import ClassVar, Protocol
 
 import torch
 import torch.nn.functional as F
@@ -28,10 +27,9 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadata,
     AttentionType,
     CommonAttentionMetadata,
-    subclass_attention_backend_with_overrides,
+    subclass_attention_backend,
 )
 from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
@@ -54,11 +52,6 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 CausalRMSNorm = partial(RMSNorm, eps=1e-5)
-
-
-class _BlockPoolingAttentionMetadata(Protocol):
-    @property
-    def slot_mapping(self) -> torch.Tensor: ...
 
 
 def _pad1d(
@@ -127,178 +120,112 @@ def create_whisper_attention_backend_with_block_pooling(
     underlying_attn_backend: type[AttentionBackend],
     block_pool_size: int,
 ) -> type[AttentionBackend]:
-    prefix = "WhisperCausalAttentionWithBlockPooling_"
-    underlying_builder = underlying_attn_backend.get_builder_cls()
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        kv_cache_spec = replace(
+            kv_cache_spec,
+            block_size=kv_cache_spec.block_size * block_pool_size,
+            tokens_per_state=1,
+        )
+        underlying_attn_backend.__init__(
+            self, kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
+        # Capture-safe buffers for the pooled per-step metadata.
+        sched = vllm_config.scheduler_config
+        self._qsl_buf = torch.empty(
+            sched.max_num_seqs + 1, dtype=torch.int32, device=device
+        )
+        self._seq_buf = torch.empty(
+            sched.max_num_seqs, dtype=torch.int32, device=device
+        )
+        self._slot_buf = torch.empty(
+            sched.max_num_batched_tokens * block_pool_size,
+            dtype=torch.int64,
+            device=device,
+        )
+        self._pool_arange = torch.arange(
+            block_pool_size, dtype=torch.int64, device=device
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # Capture bakes in the pooled buffers' addresses, which only uniform
+        # single-token decode keeps fixed.
+        return min(
+            underlying_attn_backend.get_cudagraph_support(self),
+            AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE,
+            key=lambda support: support.value,
+        )
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        cm = common_attn_metadata
+        qsl = self._qsl_buf[: cm.query_start_loc.numel()]
+        torch.mul(cm.query_start_loc, block_pool_size, out=qsl)
+        seq_lens = self._seq_buf[: cm.seq_lens.numel()]
+        torch.mul(cm.seq_lens, block_pool_size, out=seq_lens)
+        # Expand each slot into block_pool_size contiguous slots. Padding
+        # slots (-1) stay -1 after clamp so the KV write is skipped.
+        m = cm.slot_mapping.numel()
+        slot_mapping = self._slot_buf[: m * block_pool_size]
+        torch.add(
+            cm.slot_mapping.unsqueeze(1) * block_pool_size,
+            self._pool_arange,
+            out=slot_mapping.view(m, block_pool_size),
+        )
+        slot_mapping.clamp_(min=-1)
+        upper_bound = cm.seq_lens_cpu_upper_bound
+        pooled = cm.replace(
+            query_start_loc=qsl,
+            query_start_loc_cpu=cm.query_start_loc_cpu * block_pool_size,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=(
+                upper_bound * block_pool_size if upper_bound is not None else None
+            ),
+            num_actual_tokens=cm.num_actual_tokens * block_pool_size,
+            max_query_len=cm.max_query_len * block_pool_size,
+            max_seq_len=cm.max_seq_len * block_pool_size,
+            slot_mapping=slot_mapping,
+        )
+        underlying_attn_backend.prepare(self, pooled, for_cudagraph_capture, **kwargs)
+        self.slot_mapping = slot_mapping
+        self.forward_context_entry.slot_mapping = slot_mapping
+
+    def write_kv_cache(impl, layer, key, value, slot_mapping) -> None:
+        if (
+            not underlying_attn_backend.forward_includes_kv_cache_update
+            and layer.kv_sharing_target_layer_name is None
+            and key is not None
+            and value is not None
+        ):
+            impl.do_kv_cache_update(layer, key, value, layer.kv_cache, slot_mapping)
+
+    def forward(self, layer, impl, query, key, value, output, *args) -> None:
+        write_kv_cache(impl, layer, key, value, self.slot_mapping)
+        underlying_attn_backend.forward(
+            self, layer, impl, query, key, value, output, *args
+        )
+
     underlying_impl = underlying_attn_backend.get_impl_cls()
 
-    class WhisperCausalAttentionWithBlockPoolingBuilder(underlying_builder):
-        # Full cudagraphs only for uniform single-token decode: capture bakes in
-        # tensor addresses, so `build` writes metadata into persistent buffers
-        # (below). Prefill/mixed batches fall back to piecewise.
-        _cudagraph_support: ClassVar[  # unref: ignore[unused-attribute]
-            AttentionCGSupport
-        ] = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
-        # Disable the update_block_table fast path: it would bypass block pooling
-        # by splicing the raw slot_mapping/block_table into cached metadata.
-        supports_update_block_table: bool = False
-
-        def __init__(
-            self,
-            kv_cache_spec: AttentionSpec,
-            layer_names: list[str],
-            vllm_config: VllmConfig,
-            device: torch.device,
-        ):
-            kv_cache_spec = replace(
-                kv_cache_spec,
-                block_size=kv_cache_spec.block_size * block_pool_size,
-                tokens_per_state=1,
-            )
-            super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-            # Override model_config-derived values with the actual
-            # encoder values from kv_cache_spec
-            self.num_heads_kv = kv_cache_spec.num_kv_heads
-            self.headdim = kv_cache_spec.head_size
-            # num_heads_q for the encoder is the same as num_kv_heads
-            # (no GQA in whisper encoder)
-            self.num_heads_q = kv_cache_spec.num_kv_heads
-            # Persistent capture-safe buffers for pooled metadata; lazily sized
-            # on first `build` to match the incoming tensors' dtype/device.
-            self._pool_buffers_ready = False
-
-        def _maybe_init_pool_buffers(
-            self, common_attn_metadata: CommonAttentionMetadata
-        ) -> None:
-            if self._pool_buffers_ready:
-                return
-            device = common_attn_metadata.slot_mapping.device
-            sched = self.vllm_config.scheduler_config
-            self._qsl_buf = torch.empty(
-                sched.max_num_seqs + 1,
-                dtype=common_attn_metadata.query_start_loc.dtype,
-                device=device,
-            )
-            self._seq_buf = torch.empty(
-                sched.max_num_seqs,
-                dtype=common_attn_metadata.seq_lens.dtype,
-                device=device,
-            )
-            self._slot_buf = torch.empty(
-                sched.max_num_batched_tokens * block_pool_size,
-                dtype=common_attn_metadata.slot_mapping.dtype,
-                device=device,
-            )
-            self._pool_arange = torch.arange(
-                block_pool_size,
-                dtype=common_attn_metadata.slot_mapping.dtype,
-                device=device,
-            )
-            self._pool_buffers_ready = True
-
-        def build(
-            self,
-            common_prefix_len: int,
-            common_attn_metadata: CommonAttentionMetadata,
-            fast_build: bool = False,
-        ) -> AttentionMetadata:
-            cm = common_attn_metadata
-            self._maybe_init_pool_buffers(cm)
-
-            # Scale query_start_loc / seq_lens into the persistent buffers.
-            n = cm.query_start_loc.numel()
-            assert n <= self._qsl_buf.numel(), (
-                f"{n=} exceeds pooled query_start_loc buffer {self._qsl_buf.numel()}"
-            )
-            qsl_buf = self._qsl_buf[:n]
-            qsl_buf.copy_(cm.query_start_loc)
-            qsl_buf.mul_(block_pool_size)
-
-            r = cm.seq_lens.numel()
-            assert r <= self._seq_buf.numel(), (
-                f"{r=} exceeds pooled seq_lens buffer {self._seq_buf.numel()}"
-            )
-            seq_buf = self._seq_buf[:r]
-            seq_buf.copy_(cm.seq_lens)
-            seq_buf.mul_(block_pool_size)
-
-            # Expand each slot into block_pool_size contiguous slots. Padding
-            # slots (-1) stay -1 after clamp so the KV write is skipped.
-            m = cm.slot_mapping.numel()
-            assert m * block_pool_size <= self._slot_buf.numel(), (
-                f"pooled slot_mapping {m * block_pool_size} exceeds buffer "
-                f"{self._slot_buf.numel()}"
-            )
-            slot_buf = self._slot_buf[: m * block_pool_size]
-            slot_buf.view(m, block_pool_size).copy_(
-                cm.slot_mapping.unsqueeze(1) * block_pool_size + self._pool_arange
-            )
-            slot_buf.clamp_(min=-1)
-
-            # CPU tensors aren't captured; fresh scaled copies avoid mutating
-            # the runner's shared buffers.
-            qsl_cpu = cm.query_start_loc_cpu * block_pool_size
-            seq_lens_cpu_upper_bound = (
-                cm.seq_lens_cpu_upper_bound * block_pool_size
-                if cm.seq_lens_cpu_upper_bound is not None
-                else None
-            )
-
-            new_common_attn_metadata = cm.replace(
-                query_start_loc=qsl_buf,
-                query_start_loc_cpu=qsl_cpu,
-                seq_lens=seq_buf,
-                seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                num_actual_tokens=cm.num_actual_tokens * block_pool_size,
-                max_query_len=cm.max_query_len * block_pool_size,
-                max_seq_len=cm.max_seq_len * block_pool_size,
-                slot_mapping=slot_buf,
-            )
-            attn_metadata = super().build(
-                common_prefix_len * block_pool_size,
-                new_common_attn_metadata,
-                fast_build,
-            )
-            attn_metadata.slot_mapping = slot_buf  # type: ignore[attr-defined]
-            return attn_metadata
-
-    # NOTE: We need a custom impl so we can use the transformed slot_mapping
-    # computed by `WhisperCausalAttentionWithBlockPoolingBuilder` instead of
-    # the one from `forward_context.slot_mapping` (model runner).
-    # This follows the same pattern as CrossAttentionImpl.
     class WhisperCausalAttentionWithBlockPoolingImpl(underlying_impl):  # type: ignore[valid-type,misc]
-        def forward(
-            self,
-            layer: torch.nn.Module,
-            query: torch.Tensor,
-            key: torch.Tensor,
-            value: torch.Tensor,
-            kv_cache: torch.Tensor,
-            attn_metadata: _BlockPoolingAttentionMetadata | None,
-            output: torch.Tensor,
-            output_scale: torch.Tensor | None = None,
-            output_block_scale: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            if (
-                not underlying_attn_backend.forward_includes_kv_cache_update
-                and attn_metadata is not None
-                and layer.kv_sharing_target_layer_name is None
-                and key is not None
-                and value is not None
-            ):
-                self.do_kv_cache_update(
-                    layer, key, value, kv_cache, attn_metadata.slot_mapping
-                )
+        """Deprecated: the legacy path for an underlying backend that
+        dispatches through its metadata."""
 
+        def forward(self, layer, query, key, value, kv_cache, attn_metadata, *args):
+            if attn_metadata is not None:
+                write_kv_cache(self, layer, key, value, attn_metadata.slot_mapping)
             return super().forward(
-                layer,
-                query,
-                key,
-                value,
-                kv_cache,
-                attn_metadata,
-                output,
-                output_scale,
-                output_block_scale,
+                layer, query, key, value, kv_cache, attn_metadata, *args
             )
 
     _SUPPORTED_BACKENDS = tuple(
@@ -334,17 +261,20 @@ def create_whisper_attention_backend_with_block_pooling(
             underlying_attn_backend.get_name(),
         )
 
-    attn_backend = subclass_attention_backend_with_overrides(
-        name_prefix=prefix,
-        attention_backend_cls=underlying_attn_backend,
-        overrides={
-            "get_builder_cls": lambda: WhisperCausalAttentionWithBlockPoolingBuilder,
-            "get_impl_cls": lambda: WhisperCausalAttentionWithBlockPoolingImpl,
+    return subclass_attention_backend(
+        "WhisperCausalAttentionWithBlockPooling_",
+        underlying_attn_backend,
+        {
+            "__init__": __init__,
+            "get_cudagraph_support": get_cudagraph_support,
+            "prepare": prepare,
+            "forward": forward,
+            "get_impl_cls": staticmethod(
+                lambda: WhisperCausalAttentionWithBlockPoolingImpl
+            ),
             "forward_includes_kv_cache_update": True,
         },
     )
-
-    return attn_backend
 
 
 class WhisperCausalAttentionWithBlockPooling(Attention):

@@ -111,6 +111,8 @@ def _build_decode_metadata():
 
     builder_cls = AttentionBackendEnum.ROCM_AITER_MLA.get_class().get_builder_cls()
 
+    assert builder_cls is not None
+
     # The builder reads prefill_backend and the MLA latent dims off the layer,
     # so the stub carries both; the dims come from the model config to stay in
     # step with the checkpoint.

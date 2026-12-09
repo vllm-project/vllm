@@ -12,6 +12,7 @@ import torch.multiprocessing as mp
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 
 if not current_platform.is_cuda_alike():
@@ -173,7 +174,9 @@ def _check_decoder_ple(rank: int) -> None:
                 inputs = tuple(sp_shard(x) for x in inputs)
             with (
                 set_current_vllm_config(config),
-                set_forward_context({layer.ple.prefix: metadata}, config),
+                set_forward_context(
+                    legacy_attn_backends({layer.ple.prefix: metadata}), config
+                ),
             ):
                 if hasattr(layer.ple, "start_prefetch"):
                     layer.ple.start_prefetch(ids, qsl, context)

@@ -18,7 +18,7 @@ from tests.models.nemotron_shortcut.sdsa.test_sdsa_backend import (
     grid_keys,
     worker_config,
 )
-from tests.v1.attention.utils import BatchSpec
+from tests.v1.attention.utils import BatchSpec, legacy_attn_backends
 from vllm.config import set_current_vllm_config
 from vllm.distributed import parallel_state
 from vllm.forward_context import set_forward_context
@@ -481,7 +481,9 @@ def run_layer(
             fixture.inputs[:tokens, 1:-2] = q[:, rank * mine : (rank + 1) * mine]
             mapping = fixture.slot_mapping
             with set_forward_context(
-                fixture.metadata, fixture.config, slot_mapping=mapping
+                legacy_attn_backends(fixture.metadata),
+                fixture.config,
+                slot_mapping=mapping,
             ):
                 return inputs, fixture.layer(*inputs).clone()
 

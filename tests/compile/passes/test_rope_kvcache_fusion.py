@@ -167,7 +167,9 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
         )
 
         # Initialize attn MetadataBuilder
-        self.builder = self.attn_backend.get_builder_cls()(
+        builder_cls = self.attn_backend.get_builder_cls()
+        assert builder_cls is not None
+        self.builder = builder_cls(
             kv_cache_spec=self.kv_cache_spec,
             layer_names=[self.attn.layer_name],
             vllm_config=vllm_config,

@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for v1 attention backends without GPUModelRunner dependency."""
 
+import contextlib
+import unittest.mock
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import torch
@@ -13,12 +16,11 @@ from transformers import LlamaConfig
 
 from tests.v1.attention.utils import (
     BatchSpec,
+    backend_forward,
     create_common_attn_metadata,
     create_standard_kv_cache_spec,
     create_vllm_config,
     registered_attention_layers,
-    try_backend_includes_kv_cache_update,
-    try_get_attention_backend,
 )
 from vllm.config import (
     AttentionConfig,
@@ -37,9 +39,9 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
+    decode_threshold,
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -268,6 +270,8 @@ def create_and_prepopulate_kv_cache(
 class MockAttentionLayer:
     """A mock attention layer for testing."""
 
+    kv_cache: torch.Tensor
+
     def __init__(
         self,
         device: torch.device,
@@ -282,6 +286,9 @@ class MockAttentionLayer:
         self._q_scale_float = q_scale
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
+        self.kv_sharing_target_layer_name = None
+        self.use_mm_prefix = False
+        self.mm_prefix_clamp_sliding_window = False
 
 
 def _clone_kv_cache_in_layout(
@@ -324,125 +331,105 @@ def run_attention_backend(
     use_direct_block_mask = backend != "FLEX_ATTENTION_SLOW"
     backend = _actual_backend(backend)
 
-    builder_cls, impl_cls = try_get_attention_backend(backend)
+    try:
+        backend_cls = backend.get_class()
+    except ImportError as e:
+        pytest.skip(f"{backend.name} not available: {e}")
+    impl_cls = backend_cls.get_impl_cls()
     # Every dense backend's impl derives from AttentionImpl.
     assert issubclass(impl_cls, AttentionImpl)
 
-    # Mock flashinfer's get_per_layer_parameters if needed
-    if backend == AttentionBackendEnum.FLASHINFER:
-        import unittest.mock
+    with contextlib.ExitStack() as stack:
+        if backend == AttentionBackendEnum.FLASHINFER:
+            from vllm.v1.attention.backends.utils import PerLayerParameters
 
-        from vllm.v1.attention.backends.utils import PerLayerParameters
+            def mock_get_per_layer_parameters(vllm_config, layer_names, impl_cls):
+                head_size = vllm_config.model_config.get_head_size()
+                return {
+                    layer_name: PerLayerParameters(
+                        window_left=-1,
+                        logits_soft_cap=0.0,
+                        sm_scale=1.0 / (head_size**0.5),
+                        has_sinks=sinks is not None,
+                    )
+                    for layer_name in layer_names
+                }
 
-        def mock_get_per_layer_parameters(vllm_config, layer_names, impl_cls):
-            # Return mock parameters for a single layer
-            head_size = vllm_config.model_config.get_head_size()
-            return {
-                layer_name: PerLayerParameters(
-                    window_left=-1,  # No sliding window
-                    logits_soft_cap=0.0,  # No soft cap
-                    sm_scale=1.0 / (head_size**0.5),  # Standard scale
-                    has_sinks=sinks is not None,
+            stack.enter_context(
+                unittest.mock.patch(
+                    "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
+                    mock_get_per_layer_parameters,
                 )
-                for layer_name in layer_names
-            }
-
-        with unittest.mock.patch(
-            "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
-            mock_get_per_layer_parameters,
-        ):
-            builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
-            attn_metadata = builder.build(
-                common_prefix_len=0,
-                common_attn_metadata=common_attn_metadata,
             )
-    elif backend == AttentionBackendEnum.FLEX_ATTENTION:
-        # FlexAttention reads the attention type and sliding window from the
-        # group's layers.
-        with registered_attention_layers(
-            vllm_config, layer_names, attn_type, sliding_window
-        ):
-            from vllm.v1.attention.backends.flex_attention import (
-                FlexAttentionMetadataBuilder,
+        elif backend == AttentionBackendEnum.FLEX_ATTENTION:
+            # FlexAttention reads the attention type and sliding window from the
+            # group's layers.
+            stack.enter_context(
+                registered_attention_layers(
+                    vllm_config, layer_names, attn_type, sliding_window
+                )
+            )
+        instance = backend_cls(kv_cache_spec, layer_names, vllm_config, device)
+        if not use_direct_block_mask:
+            stack.enter_context(
+                unittest.mock.patch.object(
+                    instance.metadata_builder, "direct_build", False
+                )
+            )
+        instance.prepare(common_attn_metadata)
+
+        num_heads = vllm_config.model_config.get_num_attention_heads(
+            vllm_config.parallel_config
+        )
+        num_kv_heads = vllm_config.model_config.get_num_kv_heads(
+            vllm_config.parallel_config
+        )
+        head_size = vllm_config.model_config.get_head_size()
+        scale = 1.0 / (head_size**0.5)
+        # Impls capture the current vllm config at construction, as in model loading.
+        with set_current_vllm_config(vllm_config):
+            impl = impl_cls(
+                num_heads=num_heads,
+                head_size=head_size,
+                scale=scale,
+                num_kv_heads=num_kv_heads,
+                alibi_slopes=None,
+                sliding_window=sliding_window,
+                attn_type=attn_type,
+                kv_cache_dtype=kv_cache_dtype,
+                **({"sinks": sinks} if sinks is not None else {}),
             )
 
-            builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
-            assert isinstance(builder, FlexAttentionMetadataBuilder)
-            builder.direct_build = use_direct_block_mask
-            attn_metadata = builder.build(
-                common_prefix_len=0,
-                common_attn_metadata=common_attn_metadata,
-            )
-    else:
-        # Build metadata
-        builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
-        attn_metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common_attn_metadata,
+        mock_layer = MockAttentionLayer(
+            device, layer_k_scale, layer_v_scale, layer_q_scale
         )
+        output = torch.empty_like(query)
 
-    # Instantiate implementation
-    num_heads = vllm_config.model_config.get_num_attention_heads(
-        vllm_config.parallel_config
-    )
-    num_kv_heads = vllm_config.model_config.get_num_kv_heads(
-        vllm_config.parallel_config
-    )
-    head_size = vllm_config.model_config.get_head_size()
-    scale = 1.0 / (head_size**0.5)
-    # Impls capture the current vllm config at construction, as in model loading.
-    with set_current_vllm_config(vllm_config):
-        impl = impl_cls(
-            num_heads=num_heads,
-            head_size=head_size,
-            scale=scale,
-            num_kv_heads=num_kv_heads,
-            alibi_slopes=None,
-            sliding_window=sliding_window,
-            attn_type=attn_type,
-            kv_cache_dtype=kv_cache_dtype,
-            **({"sinks": sinks} if sinks is not None else {}),
-        )
+        if is_quantized_kv_cache(kv_cache_dtype) and impl.supports_quant_query_input:
+            query = (query / layer_q_scale).to(current_platform.fp8_dtype())
 
-    # Create mock layer and output buffer
-    mock_layer = MockAttentionLayer(device, layer_k_scale, layer_v_scale, layer_q_scale)
-    output = torch.empty_like(query)
-
-    if is_quantized_kv_cache(kv_cache_dtype) and impl.supports_quant_query_input:
-        query = (query / layer_q_scale).to(current_platform.fp8_dtype())
-
-    # Run forward pass
-    # NOTE: The query, key, and value are already shaped correctly
-    # in the calling test function.
-    if not try_backend_includes_kv_cache_update(backend):
-        # only impls whose backend sets forward_includes_kv_cache_update=False define it
-        impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            mock_layer, key, value, kv_cache, common_attn_metadata.slot_mapping
-        )
-    if use_cuda_graph:
-        impl.forward(
-            mock_layer, query, key, value, kv_cache, attn_metadata, output=output
-        )
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            impl.forward(
+        if not backend_cls.forward_includes_kv_cache_update:
+            cast(Any, impl).do_kv_cache_update(
                 mock_layer,
-                query,
                 key,
                 value,
                 kv_cache,
-                attn_metadata,
-                output=output,
+                common_attn_metadata.slot_mapping,
             )
-        graph.replay()
-    else:
-        backend_output = impl.forward(
-            mock_layer, query, key, value, kv_cache, attn_metadata, output=output
-        )
-        if backend_output is not None:
-            output = backend_output
 
-    return output
+        def run() -> torch.Tensor:
+            return backend_forward(
+                instance, mock_layer, impl, query, key, value, kv_cache, output
+            )
+
+        if not use_cuda_graph:
+            return run()
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        graph.replay()
+        return output
 
 
 def _test_backend_correctness(
@@ -966,17 +953,17 @@ def test_flash_attn_fa4_unit_fp8_descale_is_exact(default_vllm_config):
 
     shape = (len(seq_lens), num_kv_heads)
     unit = torch.ones(1, device=device)
-    assert impl._descale(unit, 1.0, shape) is None
+    assert impl.descale(unit, 1.0, shape) is None
     expanded = unit.expand(shape)  # What FA4 got for a unit scale before.
-    output = run(impl._descale(unit, 1.0, shape))
+    output = run(impl.descale(unit, 1.0, shape))
     torch.testing.assert_close(output, run(expanded), atol=0, rtol=0)
     # Descales are applied when given, so the comparison above is not vacuous.
     assert not torch.equal(output, run(2 * expanded))
     # Calibrated and per-head scales (whose float holds the max) keep theirs.
-    calibrated = impl._descale(0.5 * unit, 0.5, shape)
+    calibrated = impl.descale(0.5 * unit, 0.5, shape)
     assert calibrated is not None and torch.equal(calibrated, 0.5 * expanded)
     per_head = torch.tensor([1.0, 0.5, 1.0, 0.25], device=device)
-    assert impl._descale(per_head, 1.0, shape) is not None
+    assert impl.descale(per_head, 1.0, shape) is not None
 
 
 @pytest.mark.skipif(
@@ -1679,8 +1666,15 @@ def test_flashinfer_varlen_cudagraph_capability(
     if bound is not None:
         # A wrapper forcing NEVER inherits the override but not the bound.
         chunked_local = create_chunked_local_attention_backend(fi.FlashInferBackend, 16)
-        wrapped_cls = chunked_local.get_builder_cls()
-        assert wrapped_cls.get_varlen_cudagraph_max_query_len(config, spec) is None
+        for backend_cls, backend_bound in (
+            (fi.FlashInferBackend, bound),
+            (chunked_local, None),
+        ):
+            instance = object.__new__(backend_cls)
+            vars(instance).update(
+                vllm_config=config, kv_cache_spec=spec, metadata_builder=builder_cls
+            )
+            assert instance.get_varlen_cudagraph_max_query_len() == backend_bound
 
 
 @pytest.mark.parametrize(
@@ -1694,15 +1688,7 @@ def test_flashinfer_varlen_cudagraph_capability(
 )
 def test_spec_as_decode_width(num_speculative_tokens, drafting_slots, expected):
     """Decode requests are verification requests plus the drafter's extra slots."""
-
-    class Builder(AttentionMetadataBuilder):
-        def __init__(self, vllm_config):
-            self.vllm_config = vllm_config
-
-        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-            raise NotImplementedError
-
-    config = SimpleNamespace(
+    config: Any = SimpleNamespace(
         speculative_config=None
         if num_speculative_tokens is None
         else SimpleNamespace(
@@ -1712,9 +1698,10 @@ def test_spec_as_decode_width(num_speculative_tokens, drafting_slots, expected):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     assert max_decode_query_len(config) == expected
-    builder = Builder(config)
-    builder._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-    assert builder.reorder_batch_threshold == expected
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
+    )
+    assert decode_threshold(config, spec, 1, supports_spec_as_decode=True) == expected
 
 
 @pytest.mark.skipif(

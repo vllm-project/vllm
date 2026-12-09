@@ -107,9 +107,6 @@ def _get_c128_boundary(metadata: CommonAttentionMetadata) -> bool | None:
 
 
 class CompressorBackend(AttentionBackend):
-    def __init__(self):
-        super().__init__()
-
     @staticmethod
     def get_name() -> str:
         return "CompressorBackend"

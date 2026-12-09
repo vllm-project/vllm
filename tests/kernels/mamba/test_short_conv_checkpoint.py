@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import CompilationConfig, VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
@@ -78,7 +79,7 @@ def _forward(layer, vllm_config, hidden, num_decodes, prefill_lens, slots, ckpt)
         checkpoint=ckpt,
     )
     output = torch.empty_like(hidden)
-    with set_forward_context({PREFIX: metadata}, vllm_config):
+    with set_forward_context(legacy_attn_backends({PREFIX: metadata}), vllm_config):
         layer.forward_cuda(hidden, output)
 
 

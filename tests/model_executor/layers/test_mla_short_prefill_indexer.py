@@ -4,12 +4,14 @@
 import inspect
 from functools import partial
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
 
 import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 import vllm.models.deepseek_v32.attention as deepseek_attention
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
@@ -1511,13 +1513,14 @@ def test_candidate_indexer_matches_dense(
         k_cache.bind_kv_cache(cache.transpose(1, 2))
         spec = k_cache.get_kv_cache_config(config).spec
         indexer = CandidateIndexer(k_cache, 512, 128, 16384, out, candidates, 8)
-        builder = k_cache.get_attn_backend().get_builder_cls()(
+        builder_cls: Any = k_cache.get_attn_backend().get_builder_cls()
+        builder = builder_cls(
             spec, [INDEXER_LAYER], config, device, block_table_width=table.shape[1]
         )
         metadata = builder.build(0, common)
         context = ForwardContext(
             no_compile_layers=config.compilation_config.static_forward_context,
-            attn_metadata={INDEXER_LAYER: metadata},
+            attn_backends=legacy_attn_backends({INDEXER_LAYER: metadata}),
             slot_mapping={},
         )
         with override_forward_context(context):

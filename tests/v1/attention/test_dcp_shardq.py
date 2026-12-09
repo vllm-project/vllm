@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 from vllm.utils.import_utils import has_cutedsl
@@ -702,7 +703,9 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                     layer.layer_name: mla_metadata,
                     indexer.k_cache.prefix: index_metadata,
                 }
-                with override_forward_context(create_forward_context(metadata, config)):
+                with override_forward_context(
+                    create_forward_context(legacy_attn_backends(metadata), config)
+                ):
                     indexer.score(*inputs, index_k=None)
 
             # The prefill requests' tokens, new MLA entries included.

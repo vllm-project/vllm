@@ -593,7 +593,7 @@ def _deepgemm_fp8_fp4_mega_moe_warmup(
         for offset in offsets:
             forward_context = ForwardContext(
                 no_compile_layers={},
-                attn_metadata={},
+                attn_backends={},
                 slot_mapping={},
                 is_padding=is_padding[offset : offset + num_tokens],
             )

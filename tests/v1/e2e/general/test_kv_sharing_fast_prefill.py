@@ -166,6 +166,7 @@ def _gemma4_first_token_logprobs(
     *,
     kv_sharing_fast_prefill: bool,
     quantization: str | None,
+    attention_backend: str,
 ) -> tuple[bool, list[dict[int, float]]]:
     """Whether the last KV-producing layer is split, and the top logprobs of
     the first generated token of each prompt."""
@@ -180,6 +181,7 @@ def _gemma4_first_token_logprobs(
         language_model_only=True,
         quantization=quantization,
         kv_sharing_fast_prefill=kv_sharing_fast_prefill,
+        attention_backend=attention_backend,
         max_model_len=256,
         max_num_batched_tokens=128,
         max_num_seqs=16,
@@ -203,6 +205,7 @@ def _gemma4_first_token_logprobs(
 
 @use_fork_for_test
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only test")
+@pytest.mark.parametrize("attention_backend", ["FLASH_ATTN", "TRITON_ATTN"])
 @pytest.mark.parametrize(
     "quantization,min_shared,atol",
     [
@@ -219,6 +222,7 @@ def test_gemma4_kv_sharing_fast_prefill_split_last_layer(
     quantization: str | None,
     min_shared: int,
     atol: float | None,
+    attention_backend: str,
 ):
     """Under fast prefill, the last KV-producing layer only caches K/V for all
     tokens and runs the rest on the logits rows: the logprobs do not change."""
@@ -232,11 +236,19 @@ def test_gemma4_kv_sharing_fast_prefill_split_last_layer(
     ]
 
     is_split, expected = _gemma4_first_token_logprobs(
-        monkeypatch, prompts, kv_sharing_fast_prefill=False, quantization=quantization
+        monkeypatch,
+        prompts,
+        kv_sharing_fast_prefill=False,
+        quantization=quantization,
+        attention_backend=attention_backend,
     )
     assert not is_split
     is_split, actual = _gemma4_first_token_logprobs(
-        monkeypatch, prompts, kv_sharing_fast_prefill=True, quantization=quantization
+        monkeypatch,
+        prompts,
+        kv_sharing_fast_prefill=True,
+        quantization=quantization,
+        attention_backend=attention_backend,
     )
     assert is_split, "fast prefill did not split the last KV-producing layer"
 

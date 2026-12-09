@@ -27,6 +27,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.v1.attention.utils import legacy_attn_backends
+
 pytest.importorskip("flydsl")
 
 from vllm.models.minimax_m3.amd.mono.drafter import dispatch  # noqa: E402
@@ -300,7 +302,7 @@ def _numerics_rank(rank: int, port: int, results) -> None:
     def attention(slots, bt, seq):
         md = SimpleNamespace(block_table=bt, seq_lens=seq)
         return set_forward_context(
-            {a.layer_name: md for a in attns},
+            legacy_attn_backends({a.layer_name: md for a in attns}),
             config,
             slot_mapping={a.layer_name: slots for a in attns},
         )

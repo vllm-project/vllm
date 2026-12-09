@@ -65,7 +65,7 @@ class DraftBench:
         with runner.draft_context():
             self.tokens = self.speculator.propose(
                 self.batch,
-                self.context.attn_metadata,
+                self.context.attn_backends,
                 self.context.slot_mapping,
                 draft_hidden,
                 aux,

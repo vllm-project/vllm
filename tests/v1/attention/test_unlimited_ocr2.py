@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.dash_attention import (
     dash_attention,
@@ -761,7 +762,7 @@ def test_dash_mixed_forward_does_not_read_cuda_metadata(dist_init):
         hidden = torch.randn(6, text.hidden_size, dtype=torch.bfloat16, device=device)
         with (
             set_forward_context(
-                {layer.attn.layer_name: metadata},
+                legacy_attn_backends({layer.attn.layer_name: metadata}),
                 config,
                 slot_mapping={layer.attn.layer_name: slots},
             ),

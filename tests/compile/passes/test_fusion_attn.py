@@ -11,6 +11,7 @@ from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
     dense_kv_cache_views,
+    legacy_attn_backends,
 )
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm._custom_ops import cutlass_scaled_fp4_mm, scaled_fp4_quant
@@ -376,7 +377,7 @@ def test_attention_quant_pattern(
     vllm_config_unfused = copy.deepcopy(vllm_config)
     with (
         set_current_vllm_config(vllm_config_unfused),
-        set_forward_context(attn_metadata=None, vllm_config=vllm_config_unfused),
+        set_forward_context(attn_backends=None, vllm_config=vllm_config_unfused),
     ):
         model_unfused = model_class(
             num_qo_heads=num_qo_heads,
@@ -390,7 +391,13 @@ def test_attention_quant_pattern(
         result_unfused_0 = model_unfused(q, k, v)  # noqa: F841  HACK: See #131044
 
         forward_ctx = get_forward_context()
-        forward_ctx.attn_metadata = model_unfused.build_attn_metadata(batch_size)
+        forward_ctx.attn_backends = legacy_attn_backends(
+            {
+                model_unfused.attn.layer_name: model_unfused.build_attn_metadata(
+                    batch_size
+                )
+            }
+        )
 
         # Run model directly without fusion
         # Still compile so query QuantFP8 has closer numerics
@@ -403,7 +410,7 @@ def test_attention_quant_pattern(
     )
     with (
         set_current_vllm_config(vllm_config),
-        set_forward_context(attn_metadata=None, vllm_config=vllm_config),
+        set_forward_context(attn_backends=None, vllm_config=vllm_config),
     ):
         model_fused = model_class(
             num_qo_heads=num_qo_heads,
@@ -417,7 +424,9 @@ def test_attention_quant_pattern(
         model_fused = model_fused.to(device)
 
         forward_ctx = get_forward_context()
-        forward_ctx.attn_metadata = model_fused.build_attn_metadata(batch_size)
+        forward_ctx.attn_backends = legacy_attn_backends(
+            {model_fused.attn.layer_name: model_fused.build_attn_metadata(batch_size)}
+        )
 
         # Create test backend with fusion passes enabled
         noop_pass = NoOpEliminationPass(vllm_config)
