@@ -466,12 +466,16 @@ def run_context_prefill_warmup(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     num_context_tokens: int,
+    *,
+    num_query_tokens: int | None = None,
 ) -> bool:
     """Run a prefill step over about `num_context_tokens` of cached context.
 
     MLA up-projects a prefix cache hit's context chunk by chunk, a transient
-    that no step starting from an empty prefix reaches. The queries are kept
-    short: the full-budget step already measured theirs.
+    that no step starting from an empty prefix reaches. When `num_query_tokens`
+    is set, additional no-context prefills fill the remaining token budget so
+    `_compute_prefill_context` allocates `init_mla_context_partial` at full
+    size. Otherwise queries stay short (`decode_query_len + 1`).
     """
     query_len = model_runner.decode_query_len + 1
     # Leave room for a sampled token after the prompt; and no request needs
@@ -484,16 +488,77 @@ def run_context_prefill_warmup(
     block_count = _warmup_block_counter(model_runner)
     block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
     blocks = _WarmupBlockIds(model_runner)
+    max_context_reqs = (
+        model_runner.max_num_reqs - 1
+        if num_query_tokens is not None and model_runner.max_num_reqs > 1
+        else model_runner.max_num_reqs
+    )
     num_reqs = min(
         cdiv(num_context_tokens, context_len),
-        _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, query_len),
+        _cap_num_warmup_reqs(model_runner, max_context_reqs, query_len),
         blocks.num_reqs_fitting(block_counts),
     )
     if num_reqs < 1:
         return False
-    blocks.ensure(num_reqs, block_counts)
+
+    total_context_blocks = [c * num_reqs for c in block_counts]
+    fresh_prefill_lens: list[int] = []
+    fresh_block_counts: list[list[int]] = []
+    if num_query_tokens is not None:
+        num_draft_slots = _num_draft_slots(model_runner)
+        max_prefill_len = model_runner.max_model_len - 1
+        max_fresh_reqs = model_runner.max_num_reqs - num_reqs
+        target_tokens = min(num_query_tokens, model_runner.max_num_tokens)
+        remaining_tokens = target_tokens - num_reqs * query_len
+        avail_runner_budget = model_runner.max_num_tokens - num_reqs * (
+            query_len + num_draft_slots
+        )
+        if (
+            max_fresh_reqs > 0
+            and max_prefill_len > 0
+            and remaining_tokens > 0
+            and avail_runner_budget >= 1 + num_draft_slots
+        ):
+            num_fresh_reqs = min(
+                cdiv(remaining_tokens, max_prefill_len),
+                max_fresh_reqs,
+                avail_runner_budget // (1 + num_draft_slots),
+            )
+            fresh_tokens = min(
+                remaining_tokens,
+                num_fresh_reqs * max_prefill_len,
+                avail_runner_budget - num_fresh_reqs * num_draft_slots,
+            )
+            if fresh_tokens > 0:
+                num_fresh_reqs = cdiv(fresh_tokens, max_prefill_len)
+                fresh_prefill_lens = _pack_prefill_lens(
+                    fresh_tokens, num_fresh_reqs, max_prefill_len
+                )
+                fresh_block_counts = [
+                    [block_count(prefill_len, g) for g in kv_cache_groups]
+                    for prefill_len in fresh_prefill_lens
+                ]
+                while fresh_prefill_lens and (
+                    blocks.num_reqs_fitting(
+                        [
+                            sum(counts)
+                            for counts in zip(total_context_blocks, *fresh_block_counts)
+                        ]
+                    )
+                    < 1
+                ):
+                    fresh_prefill_lens.pop()
+                    fresh_block_counts.pop()
+
+    total_block_counts = [
+        sum(counts) for counts in zip(total_context_blocks, *fresh_block_counts)
+    ]
+    blocks.ensure(1, total_block_counts)
 
     req_ids = [f"_context_warmup_{i}_" for i in range(num_reqs)]
+    fresh_req_ids = [
+        f"_context_warmup_fresh_{i}_" for i in range(len(fresh_prefill_lens))
+    ]
     token_ids = _warmup_token_ids(model_runner, context_len + query_len)
     sampling_params = SamplingParams(max_tokens=1, temperature=0.0)
     prefill_output = SchedulerOutput.make_empty()
@@ -515,10 +580,30 @@ def run_context_prefill_warmup(
         for req_id in req_ids
     ]
     prefill_output.num_scheduled_tokens = dict.fromkeys(req_ids, query_len)
-    prefill_output.total_num_scheduled_tokens = num_reqs * query_len
+    for req_id, prefill_len, req_block_counts in zip(
+        fresh_req_ids, fresh_prefill_lens, fresh_block_counts
+    ):
+        fresh_token_ids = _warmup_token_ids(model_runner, prefill_len)
+        prefill_output.scheduled_new_reqs.append(
+            NewRequestData(
+                req_id=req_id,
+                prompt_token_ids=fresh_token_ids,
+                mm_features=[],
+                sampling_params=sampling_params,
+                pooling_params=None,
+                block_ids=blocks.alloc(req_block_counts),
+                num_computed_tokens=0,
+                lora_request=None,
+                prefill_token_ids=fresh_token_ids,
+            )
+        )
+        prefill_output.num_scheduled_tokens[req_id] = prefill_len
+    prefill_output.total_num_scheduled_tokens = num_reqs * query_len + sum(
+        fresh_prefill_lens
+    )
 
     cleanup_output = SchedulerOutput.make_empty()
-    cleanup_output.finished_req_ids = set(req_ids)
+    cleanup_output.finished_req_ids = {*req_ids, *fresh_req_ids}
 
     model_runner.kv_connector.set_disabled(True)
     try:
@@ -620,8 +705,9 @@ def run_kv_cache_sizing_warmup(
             MLACommonMetadataBuilder,
         )
 
-        # Fill one chunked-context workspace, so the measured peak covers
-        # up-projecting a prefix cache hit's context.
+        # Fill one chunked-context workspace and the full query budget with a
+        # no-context request so `_compute_prefill_context` reaches
+        # `init_mla_context_partial` at peak size.
         workspace_size = (
             MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(
                 model_runner.vllm_config
@@ -629,7 +715,11 @@ def run_kv_cache_sizing_warmup(
         )
         with _measure_sizing_step(model_runner):
             run_context_prefill_warmup(
-                model_runner, worker_execute_model, worker_sample_tokens, workspace_size
+                model_runner,
+                worker_execute_model,
+                worker_sample_tokens,
+                workspace_size,
+                num_query_tokens=max_num_tokens,
             )
 
 

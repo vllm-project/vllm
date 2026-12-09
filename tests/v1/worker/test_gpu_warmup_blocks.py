@@ -903,3 +903,80 @@ def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
     assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
     assert len(host_ids) > 2 and set(host_ids) == {1, 2}
     assert cache.commits == [4]
+
+
+def test_context_prefill_warmup_fills_query_budget_with_no_context_requests():
+    """With num_query_tokens set (MLA sizing), mix cached-context and
+    no-context requests up to the token budget so `init_mla_context_partial`
+    is reached at full step size."""
+    runner = _make_runner([_attention_group()], NUM_SPEC_STEPS)
+    runner.speculative_config.max_num_new_slots_for_drafting = 3
+    runner.max_num_reqs = 4
+    runner.max_num_tokens = 2048
+    runner.extensible_kv_cache = _StubExtensibleCache(1024)
+    outputs: list[SchedulerOutput] = []
+
+    assert run_context_prefill_warmup(
+        runner,
+        outputs.append,
+        lambda grammar_output: None,
+        num_context_tokens=100,
+        num_query_tokens=2048,
+    )
+
+    prefill_output = outputs[0]
+    context_reqs = [
+        r for r in prefill_output.scheduled_new_reqs if r.num_computed_tokens > 0
+    ]
+    fresh_reqs = [
+        r for r in prefill_output.scheduled_new_reqs if r.num_computed_tokens == 0
+    ]
+    assert len(context_reqs) == 1
+    assert len(fresh_reqs) >= 1
+    num_total_reqs = len(prefill_output.scheduled_new_reqs)
+    assert prefill_output.total_num_scheduled_tokens == 2048 - num_total_reqs * 3
+    assert prefill_output.total_num_scheduled_tokens == sum(
+        prefill_output.num_scheduled_tokens.values()
+    )
+    assert outputs[1].finished_req_ids == {
+        r.req_id for r in prefill_output.scheduled_new_reqs
+    }
+
+
+def test_context_prefill_warmup_reserves_slot_and_respects_kv_cap_for_fresh_reqs():
+    """When context requests would fill max_num_reqs, reserve one slot for a
+    no-context request; drop fresh prefills that exceed KV cache capacity."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.max_num_reqs = 2
+    runner.extensible_kv_cache = _StubExtensibleCache(1024)
+    outputs: list[SchedulerOutput] = []
+
+    assert run_context_prefill_warmup(
+        runner,
+        outputs.append,
+        lambda grammar_output: None,
+        num_context_tokens=2 * MAX_MODEL_LEN,
+        num_query_tokens=2048,
+    )
+
+    reqs = outputs[0].scheduled_new_reqs
+    assert len(reqs) == 2
+    assert sum(r.num_computed_tokens > 0 for r in reqs) == 1
+    assert sum(r.num_computed_tokens == 0 for r in reqs) == 1
+
+    # With only enough blocks for the single context request, drop fresh prefills.
+    blocks_per_req = cdiv(MAX_MODEL_LEN, BLOCK_SIZE)
+    runner_tight = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner_tight.max_num_reqs = 2
+    runner_tight.extensible_kv_cache = _StubExtensibleCache(blocks_per_req + 1)
+    tight_outputs: list[SchedulerOutput] = []
+
+    assert run_context_prefill_warmup(
+        runner_tight,
+        tight_outputs.append,
+        lambda grammar_output: None,
+        num_context_tokens=MAX_MODEL_LEN,
+        num_query_tokens=2048,
+    )
+    assert len(tight_outputs[0].scheduled_new_reqs) == 1
+    assert tight_outputs[0].scheduled_new_reqs[0].num_computed_tokens > 0
