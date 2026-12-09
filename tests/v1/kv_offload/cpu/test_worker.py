@@ -769,11 +769,15 @@ def test_transfer(
                 len(gpu_blocks)
                 * sum([x.page_size_bytes for x in handler.layer_refs_per_group[0]])
             )
-            # a successful CPU transfer always reports its duration
             transfer_time = finished[0].transfer_time
-            assert transfer_time is not None
-            assert transfer_time > 0
-            assert transfer_time < (time.time() - start_time)
+            if current_platform.is_confidential_compute():
+                # transfers are not timed under Confidential Computing
+                assert transfer_time is None
+            else:
+                # a successful CPU transfer always reports its duration
+                assert transfer_time is not None
+                assert transfer_time > 0
+                assert transfer_time < (time.time() - start_time)
             break
         time.sleep(0.1)
 
