@@ -51,6 +51,19 @@ from vllm.models.ncp_qwen35_v3.nvidia.ops.route_kernels import (
     norm_add_norm,
     source_scales,
 )
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request
+from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.concept_clock_utils import one_phase
 
 STRIDE = 4
@@ -352,3 +365,215 @@ def test_fused_route_and_norm_kernels_match_reference(rows: int):
         + alpha * F.rms_norm(r, (hidden,), w2, eps).float()
     ).to(torch.bfloat16)
     assert torch.allclose(fused, fused_ref, atol=2e-2, rtol=2e-2)
+
+
+def _make_ncp_scheduler(
+    block_size: int = 64,
+    max_num_batched_tokens: int = 512,
+    enable_prefix_caching: bool = True,
+) -> Scheduler:
+    from vllm.config import (
+        CacheConfig,
+        ModelConfig,
+        ObservabilityConfig,
+        ParallelConfig,
+        SchedulerConfig,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        NCPQwen35V3Config(shift_tokens=STRIDE - 1).save_pretrained(tmpdir)
+        model_config = ModelConfig(
+            model=tmpdir,
+            dtype="bfloat16",
+            seed=42,
+            skip_tokenizer_init=True,
+            max_model_len=2048,
+        )
+    assert model_config.concept_stride == STRIDE
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=16,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_model_len=2048,
+        enable_chunked_prefill=True,
+        async_scheduling=False,
+        is_encoder_decoder=False,
+        watermark=0.0,
+    )
+    cache_config = CacheConfig(
+        block_size=block_size,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=enable_prefix_caching,
+    )
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+        observability_config=ObservabilityConfig(),
+    )
+    cache_config.num_gpu_blocks = 256
+    kv_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.bfloat16,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=256,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_spec)],
+    )
+    register_all_kvcache_specs(vllm_config)
+    return Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=block_size,
+        log_stats=False,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+
+def _make_req(req_id: str, tokens: list[int], block_size: int = 64) -> Request:
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(block_size, sha256)
+    params = SamplingParams(ignore_eos=True, max_tokens=32)
+    params.update_from_generation_config({}, 99999)
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=tokens,
+        sampling_params=params,
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+
+
+def _step_and_sample(scheduler: Scheduler):
+    before_computed = {
+        req_id: req.num_computed_tokens
+        for req_id, req in scheduler.requests.items()
+    }
+    sched_out = scheduler.schedule()
+    # Every scheduled 1-token step must share a single concept-clock phase.
+    single_tok_computed = []
+    new_computed = {r.req_id: r.num_computed_tokens for r in sched_out.scheduled_new_reqs}
+    for req_id, n_toks in sched_out.num_scheduled_tokens.items():
+        comp = new_computed.get(req_id, before_computed[req_id])
+        if n_toks == 1:
+            single_tok_computed.append(comp)
+    one_phase(single_tok_computed, STRIDE)
+
+    req_ids = list(sched_out.num_scheduled_tokens.keys())
+    sampled = []
+    for req_id in req_ids:
+        req = scheduler.requests[req_id]
+        # Sample a token whenever the request reaches or exceeds prompt completion.
+        if req.num_computed_tokens + sched_out.num_scheduled_tokens[req_id] >= req.num_prompt_tokens:
+            sampled.append([11])
+        else:
+            sampled.append([])
+    model_out = ModelRunnerOutput(
+        req_ids=req_ids,
+        req_id_to_index={rid: idx for idx, rid in enumerate(req_ids)},
+        sampled_token_ids=sampled,
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    scheduler.update_from_output(sched_out, model_out)
+    return sched_out
+
+
+def test_scheduler_delays_prefix_cached_single_token_tail_to_matching_phase():
+    scheduler = _make_ncp_scheduler(block_size=64, max_num_batched_tokens=512)
+    req0 = _make_req("req0", [7] * 65, block_size=64)
+    scheduler.add_request(req0)
+
+    # Chunk 1 prefills the 64-token aligned prefix; subsequent steps complete
+    # the 1-token tail at phase 0 and decode up to computed == 67 (phase 3).
+    while req0.num_computed_tokens < 67:
+        _step_and_sample(scheduler)
+    assert req0.num_computed_tokens == 67
+
+    # Advance current_step so the next schedule() executes at phase 3 (67 % 4 == 3).
+    while (scheduler.current_step + 1) % STRIDE != 3:
+        _step_and_sample(scheduler)
+        if req0.num_computed_tokens > 67:
+            break
+    # Ensure req0 sits at phase 3 right before a phase-3 step.
+    while req0.num_computed_tokens % STRIDE != 3:
+        _step_and_sample(scheduler)
+    while (scheduler.current_step + 1) % STRIDE != 3:
+        scheduler.current_step += 1
+
+    # Add req1 (identical 65-token prompt -> 64-token prefix cache hit, 1 token left
+    # at phase 0) and req2 (cold 12-token prompt behind req1 in WAITING).
+    req1 = _make_req("req1", [7] * 65, block_size=64)
+    req2 = _make_req("req2", [9] * 12, block_size=64)
+    scheduler.add_request(req1)
+    scheduler.add_request(req2)
+
+    out_phase3 = _step_and_sample(scheduler)
+    assert out_phase3.num_scheduled_tokens["req0"] == 1
+    assert "req1" not in out_phase3.num_scheduled_tokens
+    # req2 behind req1 must not be stalled while req1 waits for phase 0.
+    assert out_phase3.num_scheduled_tokens["req2"] == 12
+
+    # Next step is phase 0: req0, req1 (prefix-cached 1-token tail at 64), and req2
+    # (now decoding at 12) all share phase 0 and run together.
+    out_phase0 = _step_and_sample(scheduler)
+    assert out_phase0.num_scheduled_tokens["req0"] == 1
+    assert out_phase0.num_scheduled_tokens["req1"] == 1
+    assert out_phase0.num_scheduled_tokens["req2"] == 1
+
+    # A 1-token cold prompt (computed == 0, phase 0) arriving before a phase-1 step
+    # is likewise held until phase 0.
+    req3 = _make_req("req3", [5], block_size=64)
+    scheduler.add_request(req3)
+    out_phase1 = _step_and_sample(scheduler)
+    assert "req3" not in out_phase1.num_scheduled_tokens
+    _step_and_sample(scheduler)  # phase 2
+    _step_and_sample(scheduler)  # phase 3
+    out_next_phase0 = _step_and_sample(scheduler)  # phase 0
+    assert out_next_phase0.num_scheduled_tokens["req3"] == 1
+
+
+def test_scheduler_concept_aligned_split_budget_and_resume_invariants():
+    scheduler = _make_ncp_scheduler(block_size=64, max_num_batched_tokens=64)
+
+    # 1. Intermediate prefill chunk with budget < concept_stride returns 0 rather
+    # than advancing computed to an unaligned position.
+    req_mid = _make_req("mid", [3] * 128, block_size=64)
+    for tiny_budget in (1, 2, 3):
+        assert scheduler._concept_aligned_split(req_mid, tiny_budget, computed=64) == 0
+    assert scheduler._concept_aligned_split(req_mid, 7, computed=64) == 4
+
+    # 2. Trailing < stride prompt tail (L = 67, whole = 64, remaining = 3) must not
+    # be split or clipped to 1 when token_budget < 3.
+    req_tail = _make_req("tail", [4] * 67, block_size=64)
+    assert scheduler._concept_aligned_split(req_tail, 1, computed=64) == 0
+    assert scheduler._concept_aligned_split(req_tail, 2, computed=64) == 0
+    assert scheduler._concept_aligned_split(req_tail, 3, computed=64) == 3
+
+    # 3. Preempted & resumed request (prompt = 5, total tokens = 15) aligns whole
+    # re-prefill chunks up to 12, schedules the 3-token tail intact, and returns 1
+    # during subsequent sync and async decode.
+    req_resumed = _make_req("resumed", [8] * 5, block_size=64)
+    for tok in range(10):
+        req_resumed.append_output_token_ids(100 + tok)
+    assert req_resumed.num_prompt_tokens == 5
+    assert req_resumed.num_tokens == 15
+    assert scheduler._concept_aligned_split(req_resumed, 15, computed=0) == 12
+    assert scheduler._concept_aligned_split(req_resumed, 2, computed=12) == 0
+    assert scheduler._concept_aligned_split(req_resumed, 3, computed=12) == 3
+
+    # Async decode right after 15-token re-prefill (num_tokens=15, placeholders=1, computed=15).
+    req_resumed.num_computed_tokens = 15
+    req_resumed.num_output_placeholders = 1
+    assert scheduler._concept_aligned_split(req_resumed, 1) == 1
+
+    # Sync decode after token 16 is appended (num_tokens=16, placeholders=0, computed=15).
+    req_resumed.num_output_placeholders = 0
+    req_resumed.append_output_token_ids(200)
+    assert req_resumed.num_tokens == 16
+    assert scheduler._concept_aligned_split(req_resumed, 1) == 1

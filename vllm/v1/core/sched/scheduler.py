@@ -544,32 +544,42 @@ class Scheduler(SchedulerInterface):
         # Reaching max_tokens finishes the request, so no step verifies the drafts.
         return min_num_output_tokens >= request.max_tokens
 
-    def _concept_aligned_split(self, request: Request, num_new_tokens: int) -> int:
+    def _concept_aligned_split(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        computed: int | None = None,
+    ) -> int:
         """Clip prefill chunks to multiples of `concept_stride`."""
-        if self.concept_stride is None:
+        if self.concept_stride is None or num_new_tokens <= 0:
             return num_new_tokens
-        computed = request.num_computed_tokens
-        whole = (
-            request.num_prompt_tokens // self.concept_stride
-        ) * self.concept_stride
-        if (
-            computed < request.num_prompt_tokens
-            and computed % self.concept_stride
-            and computed < whole
-        ):
-            raise ValueError(
-                f"request {request.request_id} has {computed} computed "
-                f"positions, which is not a multiple of concept_stride "
-                f"{self.concept_stride}"
-            )
-        if computed >= whole:
+        if computed is None:
+            computed = request.num_computed_tokens
+        total_tokens = request.num_tokens + request.num_output_placeholders
+        if computed >= request.num_prompt_tokens and total_tokens - computed <= 1:
             return num_new_tokens
-        if computed + num_new_tokens >= request.num_tokens:
-            return whole - computed
-        aligned = (
-            (computed + num_new_tokens) // self.concept_stride
-        ) * self.concept_stride - computed
-        return aligned if aligned > 0 else num_new_tokens
+        target = max(request.num_prompt_tokens, request.num_tokens)
+        whole = (target // self.concept_stride) * self.concept_stride
+        if computed < whole:
+            if computed % self.concept_stride:
+                raise ValueError(
+                    f"request {request.request_id} has {computed} computed "
+                    f"positions, which is not a multiple of concept_stride "
+                    f"{self.concept_stride}"
+                )
+            if computed + num_new_tokens >= target:
+                return whole - computed
+            aligned = (
+                (computed + num_new_tokens) // self.concept_stride
+            ) * self.concept_stride - computed
+            if aligned > 0 or self.concept_stride <= self.max_num_scheduled_tokens:
+                return aligned
+            return num_new_tokens
+        remaining = target - computed
+        if remaining > 0 and num_new_tokens < remaining:
+            if remaining <= self.max_num_scheduled_tokens:
+                return 0
+        return num_new_tokens
 
     def _mamba_block_aligned_split(
         self,
@@ -945,6 +955,15 @@ class Scheduler(SchedulerInterface):
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
+                req_index += 1
+                continue
+
+            if (
+                self.concept_stride is not None
+                and num_new_tokens == 1
+                and (request.num_computed_tokens % self.concept_stride)
+                != (self.current_step % self.concept_stride)
+            ):
                 req_index += 1
                 continue
 
@@ -1409,6 +1428,10 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens = 1
                             pad_spec_decode = False
 
+                    num_new_tokens = self._concept_aligned_split(
+                        request, num_new_tokens, computed=num_computed_tokens
+                    )
+
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
                         (
@@ -1437,9 +1460,14 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
-                num_new_tokens = self._concept_aligned_split(
-                    request, num_new_tokens
-                )
+                    if (
+                        self.concept_stride is not None
+                        and num_new_tokens == 1
+                        and (num_computed_tokens % self.concept_stride)
+                        != (self.current_step % self.concept_stride)
+                    ):
+                        skip_request(request_queue)
+                        continue
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
