@@ -497,8 +497,9 @@ class KernelConfig:
     - "aiter_flydsl_mxfp4": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
       (ROCm gfx1250; Kimi-K3). Chooses MXFP8 if `AITER_FORCE_A8W4=1`, otherwise
       MXFP4. Opt-in only; `aiter_flydsl_mxfp4_bf16` is a legacy alias.
-    - "aiter_flydsl_mxfp4_mxfp8" / "aiter_flydsl_mxfp4_mxfp4": Require that
-      the selected AITER FlyDSL SiTU activation dtype is MXFP8 / MXFP4.
+    - "aiter_flydsl_mxfp4_mxfp8" / "aiter_flydsl_mxfp4_mxfp4": Use the AITER
+      FlyDSL MXFP4 SiTU MoE kernel with MXFP8 / MXFP4 activations, regardless
+      of `AITER_FORCE_A8W4` (ROCm gfx1250).
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)

@@ -1094,6 +1094,7 @@ class _AiterMxfp4PolicyCase(NamedTuple):
                     selected,
                     (dtype, dtype),
                     backend="aiter_flydsl_mxfp4",
+                    pin=dtype,
                     situ_mode=mode,
                     gfx="gfx1250",
                     force_a8w4=force,
@@ -1112,8 +1113,10 @@ def test_aiter_mxfp4_activation_policy_reaches_fused_moe(
     monkeypatch, default_vllm_config, cutoff, at_cutoff, case
 ):
     """Fixed and mixed policies reach AITER's kernel lookup with the right dtype."""
+    import inspect
+
     from aiter import dtypes
-    from aiter.fused_moe import resolve_activation_dtype
+    from aiter.fused_moe import get_2stage_cfgs, resolve_activation_dtype
     from aiter.ops.flydsl.moe_common import GateMode
 
     from tests.kernels.moe.utils import make_dummy_moe_config
@@ -1145,6 +1148,10 @@ def test_aiter_mxfp4_activation_policy_reaches_fused_moe(
     monkeypatch.setenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", str(cutoff))
     # AITER reads the separated SwiGLU cutoff at module import; update its
     # cached value without reloading the module and re-registering its ops.
+    # These are AITER-private names: fail clearly if a bump renames them.
+    aiter_globals = resolve_activation_dtype.__globals__
+    assert {"_SWIGLU_MXFP4_BF16_BOUND", "get_gfx_runtime"} <= aiter_globals.keys()
+    assert "q_dtype_a" in inspect.signature(get_2stage_cfgs).parameters
     monkeypatch.setitem(
         resolve_activation_dtype.__globals__, "_SWIGLU_MXFP4_BF16_BOUND", cutoff
     )

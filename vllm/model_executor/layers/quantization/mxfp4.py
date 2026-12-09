@@ -24,11 +24,13 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
+    aiter_situv2_activation_key,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
     mxfp4_round_up_hidden_size_and_intermediate_size,
+    resolve_default_moe_activation_key,
     select_deepseek_v4_mxfp4_moe_backend,
     select_mxfp4_moe_backend,
     triton_weight,
@@ -533,6 +535,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self.is_k3_situ_aiter:
             from vllm._aiter_ops import rocm_aiter_ops
 
+            situv2_key = aiter_situv2_activation_key()
+            requested_key = resolve_default_moe_activation_key(situv2_key)
+            if requested_key != situv2_key:
+                # Otherwise selection silently falls back to EMULATION.
+                raise ValueError(
+                    "quantization_config.moe.activation="
+                    f"{requested_key or 'null (BF16)'} does not match "
+                    f"activation={situv2_key or 'null (BF16)'} that "
+                    "VLLM_ROCM_USE_AITER_MOE_SITUV2="
+                    f"{rocm_aiter_ops.get_fused_moe_situv2_activation()} runs "
+                    "for Kimi-K3 SiTU MoE. Set VLLM_ROCM_USE_AITER_MOE_SITUV2 "
+                    "instead."
+                )
             self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
                 moe, activation_key=activation_key
             )

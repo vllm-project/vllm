@@ -347,12 +347,20 @@ def aiter_mxfp4_q_dtype_a(
 ) -> torch.dtype | None:
     """Translate the selected backend to AITER's compute dtype override.
 
-    Mixed policies and SiTUv2 leave the choice to AITER. SiTUv2 backend
-    selection already matches the dtype of AITER's configured policy.
+    Mixed policies and gfx950 SiTUv2 leave the choice to AITER: SiTUv2 backend
+    selection already matches the dtype of AITER's configured policy, whose
+    env also picks the tuned configs. gfx1250 FlyDSL backends pin their dtype
+    over AITER_FORCE_A8W4.
     """
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
     from vllm.platforms.rocm import on_gfx950
 
+    if mxfp4_backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP8:
+        return kMxfp8Dynamic.dtype
+    if mxfp4_backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4:
+        from aiter import dtypes
+
+        return dtypes.fp4x2
     if moe_config.activation == MoEActivation.SITU or not on_gfx950():
         return None
     if mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
@@ -527,6 +535,9 @@ def rocm_aiter_fused_experts(
 
 class AiterExperts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = True
+    # Activation dtype pinned by the selected MXFP4 backend, or None for
+    # AITER's own policy. Set by `make_mxfp4_moe_kernel`.
+    q_dtype_a: torch.dtype | None = None
 
     @staticmethod
     def prepare_fp8_weights(
@@ -845,8 +856,6 @@ class AiterMxfp4Experts(AiterExperts):
     `AITER_MXFP4_*` backend selects (`q_dtype_a`). gfx950-only (not gfx1250)."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
-
-    q_dtype_a: torch.dtype | None = None
 
     @staticmethod
     def _supports_quant_scheme(

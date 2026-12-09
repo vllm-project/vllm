@@ -67,10 +67,10 @@ def _make_eep_experts(
 
     experts = experts_cls(**experts_kwargs)
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterMxfp4Experts,
+        AiterExperts,
     )
 
-    if isinstance(experts, AiterMxfp4Experts):
+    if isinstance(experts, AiterExperts):
         # Same backend as the experts being replaced, so same activation dtype.
         experts.q_dtype_a = getattr(source_experts, "q_dtype_a", None)
     return experts

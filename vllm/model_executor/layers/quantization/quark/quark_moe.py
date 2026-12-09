@@ -1677,6 +1677,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                     self.mxfp4_backend,
                     hidden_size,
                     intermediate_size_per_partition,
+                    activation=self.moe.activation,
                     use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
                 )
             )

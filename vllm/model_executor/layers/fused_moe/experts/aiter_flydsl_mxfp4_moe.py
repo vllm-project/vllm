@@ -25,8 +25,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 class AiterFlydslMxfp4Experts(AiterExperts):
     """gfx1250 FlyDSL MoE with BF16 inputs and MXFP4 weights.
 
-    AITER's gfx1250 policy quantizes activations to MXFP8 when
-    AITER_FORCE_A8W4=1 and MXFP4 otherwise.
+    AITER quantizes activations to the dtype the selected
+    `AITER_FLYDSL_MXFP4_*` backend pins (`q_dtype_a`), MXFP8 or MXFP4.
     """
 
     @staticmethod
@@ -46,24 +46,6 @@ class AiterFlydslMxfp4Experts(AiterExperts):
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation == MoEActivation.SITU
-
-    @staticmethod
-    def is_supported_config(
-        cls, moe_config, weight_key, activation_key, activation_format
-    ):
-        is_supported, reason = super().is_supported_config(
-            cls, moe_config, weight_key, activation_key, activation_format
-        )
-        if not is_supported:
-            return is_supported, reason
-        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-            aiter_situv2_activation_key,
-        )
-
-        computed_key = aiter_situv2_activation_key()
-        if activation_key != computed_key:
-            return False, f"AITER FlyDSL SiTUv2 computes activation={computed_key}"
-        return True, None
 
     def apply(
         self,
@@ -140,6 +122,7 @@ class AiterFlydslMxfp4Experts(AiterExperts):
             ),
             beta=moe_config.activation_situ_beta,
             linear_beta=moe_config.activation_situ_linear_beta,
+            q_dtype_a=self.q_dtype_a,
         )
         # avoid redundant copy when output is a view of the result
         if (

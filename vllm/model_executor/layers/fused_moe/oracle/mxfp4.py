@@ -551,7 +551,6 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     if current_platform.is_rocm():
         return [
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.EMULATION,
         ]
@@ -675,7 +674,10 @@ def _aiter_deferred_activation_key(
     if activation_key is None and not user_requested:
         return None
 
-    if config.activation == MoEActivation.SITU:
+    if (
+        config.activation == MoEActivation.SITU
+        and backend not in AITER_FLYDSL_MXFP4_BACKENDS
+    ):
         computed_key = aiter_situv2_activation_key()
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
@@ -803,9 +805,11 @@ def _filter_by_activation(
     comes first (mixed BF16/MXFP8 for gpt-oss, MXFP8 otherwise)."""
     if (
         config.activation == MoEActivation.SITU
-        and any(
-            b in (*AITER_SITUV2_BACKENDS, *AITER_FLYDSL_MXFP4_BACKENDS)
-            for b in backends
+        and (
+            any(b in AITER_SITUV2_BACKENDS for b in backends)
+            # A single FlyDSL backend pins its own dtype; AITER's policy only
+            # chooses between them.
+            or all(b in backends for b in AITER_FLYDSL_MXFP4_BACKENDS)
         )
         and not _user_moe_activation_override_is_set()
     ):
@@ -917,6 +921,13 @@ def select_mxfp4_moe_backend(
         # The opt-in requires AITER's separated layout with fixed MXFP4
         # compute. The checkpoint's default activation does not select it.
         backend = Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            raise ValueError(
+                "VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 is gfx950-only: AITER on "
+                "gfx1250 has no separated gate/up MXFP4 MoE kernel. Unset it."
+            )
         if runner_backend not in ("auto", "aiter", "aiter_mxfp4_mxfp4"):
             raise ValueError(
                 f"VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 requires {backend.value}, "
@@ -948,7 +959,7 @@ def select_mxfp4_moe_backend(
             )
             raise ValueError(
                 f"moe_backend={runner_backend!r} does not support "
-                f"activation={requested_activation_key}{strict}"
+                f"activation={requested_activation_key or 'null (BF16)'}{strict}"
             )
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
         last_error: Exception | None = None
@@ -2676,12 +2687,12 @@ def make_mxfp4_moe_kernel(
     )
     if current_platform.is_rocm():
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-            AiterMxfp4Experts,
+            AiterExperts,
             aiter_mxfp4_q_dtype_a,
         )
 
         experts = getattr(kernel, "fused_experts", None)
-        if isinstance(experts, AiterMxfp4Experts):
+        if isinstance(experts, AiterExperts):
             # The selected backend decides the activation dtype AITER is passed.
             experts.q_dtype_a = aiter_mxfp4_q_dtype_a(moe_config, mxfp4_backend)
     return kernel
