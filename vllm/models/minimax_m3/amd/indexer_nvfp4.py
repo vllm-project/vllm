@@ -9,11 +9,9 @@ per request (DSpark 3/7) and at most 256 4-row requests score
 context-parallel (`ops/index_cp`).
 """
 
-from dataclasses import dataclass, fields
-
 import torch
 
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd.indexer_msa import (
@@ -25,21 +23,13 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     MiniMaxM3IndexerMSAMetadata,
     _score_width,
 )
-from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
-    nvfp4_dequant_page_budget,
-)
 from vllm.models.minimax_m3.common.indexer import (
-    MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerDecodeMetadata,
     MiniMaxM3IndexerImpl,
-    MiniMaxM3IndexerMetadata,
-    MiniMaxM3IndexerPrefillMetadata,
-    MiniMaxM3IndexerTritonImpl,
-    MiniMaxM3IndexerTritonMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.torch_utils import nvfp4_split_data_scale
 from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
@@ -275,102 +265,112 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
         return decode_topk, prefill_topk
 
 
-@dataclass(slots=True)
-class MiniMaxM3IndexerRocmNvfp4TritonPrefillMetadata(MiniMaxM3IndexerPrefillMetadata):
-    """Adds the compact cache a prefill batch dequantizes its NVFP4 index pages
-    into (``minimax_m3_nvfp4_kv_dequant_layout``). Batches over the budget keep
-    the base metadata and score the NVFP4 pages in the kernel."""
+class MiniMaxM3IndexerRocmNvfp4AiterImpl(MiniMaxM3IndexerImpl):
+    """AITER FlyDSL NVFP4 index scores + top-k block ids (gfx1250). An index
+    page holds its packed data, then its block scales
+    (`nvfp4_split_data_scale`)."""
 
-    dequant_total_pages: int = 0
-    dequant_page_start: torch.Tensor | None = None
-    dequant_block_table: torch.Tensor | None = None
+    # Uniform decode rows, as the AITER decode indexer takes them.
+    indexer_backend_cls = MiniMaxM3IndexerMSABackend
+    # Blocks one workgroup of the prefill scorer covers.
+    PREFILL_CHUNK_BLOCKS = 32
 
-
-class MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder(
-    MiniMaxM3IndexerTritonMetadataBuilder
-):
-    """Adds the compact layout prefill dequantizes its NVFP4 index pages into."""
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.max_dequant_pages = nvfp4_dequant_page_budget(
-            vllm_config, kv_cache_spec.block_size
-        )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3IndexerMetadata:
-        from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
-            minimax_m3_nvfp4_kv_dequant_layout,
-        )
-
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        p = metadata.prefill
-        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-        if p is None or seq_lens_cpu is None:
-            return metadata
-        block = self.kv_cache_spec.block_size
-        total = int(((seq_lens_cpu[metadata.num_decodes :] + block - 1) // block).sum())
-        if total <= self.max_dequant_pages:
-            page_start, block_table = minimax_m3_nvfp4_kv_dequant_layout(
-                p.seq_lens, p.max_seq_len
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        if self.indexer_kv_dtype != "nvfp4":
+            raise ValueError(
+                f"{type(self).__name__} requires indexer_kv_dtype='nvfp4', got "
+                f"{self.indexer_kv_dtype!r}"
             )
-            metadata.prefill = MiniMaxM3IndexerRocmNvfp4TritonPrefillMetadata(
-                **{f.name: getattr(p, f.name) for f in fields(p)},
-                dequant_total_pages=total,
-                dequant_page_start=page_start,
-                dequant_block_table=block_table,
+
+    def forward(
+        self,
+        index_query: torch.Tensor,
+        **_aiter_table_args,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        from aiter.ops.flydsl.index_score_decode import (
+            index_topk_decode_nvfp4,
+            index_topk_decode_score_plane,
+        )
+        from aiter.ops.flydsl.index_score_prefill import index_score_prefill_nvfp4
+
+        from .ops.index_topk import minimax_m3_index_topk
+
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return None, None  # profiling run; caches unbound
+        md = attn_metadata[self.index_cache.prefix]
+        assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
+        num_tokens = md.num_actual_tokens
+        nd = md.num_decode_tokens
+        heads = self.num_index_heads
+        iq = index_query[:num_tokens].view(-1, heads, self.index_head_dim)
+        data, scale = (
+            side.squeeze(1)
+            for side in nvfp4_split_data_scale(self.index_cache.kv_cache.unsqueeze(1))
+        )
+        buf = self.topk_indices_buffer
+        if buf is None:
+            buf = torch.empty(
+                (heads, num_tokens, self.topk_blocks),
+                dtype=torch.int32,
+                device=iq.device,
             )
-        return metadata
 
-
-class MiniMaxM3IndexerRocmNvfp4TritonBackend(MiniMaxM3IndexerBackend):
-    """NVFP4 index pages scored by the Triton indexer (gfx1250)."""
-
-    @staticmethod
-    def get_builder_cls() -> type[MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder]:
-        return MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder
-
-
-class MiniMaxM3IndexerRocmNvfp4TritonImpl(MiniMaxM3IndexerTritonImpl):
-    """Triton indexer over NVFP4 index pages (gfx1250). Decode scores them in
-    the kernel; prefill scores a compact FP8 copy when the batch fits."""
-
-    indexer_backend_cls = MiniMaxM3IndexerRocmNvfp4TritonBackend
-
-    def _prefill_index_cache(
-        self, kv: torch.Tensor, p: MiniMaxM3IndexerPrefillMetadata
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if (
-            not isinstance(p, MiniMaxM3IndexerRocmNvfp4TritonPrefillMetadata)
-            or p.dequant_block_table is None
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return kv, p.block_table
-        from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
-            minimax_m3_nvfp4_index_dequant_pages,
-        )
-
-        # Decode each NVFP4 index page once into compact FP8 pages
-        # (`e4m3_rn_satfinite(e2m1 * scale)`, as the NVIDIA Q8KV8 prefill
-        # gathers them) and score those with the e4m3 Q.
-        assert p.dequant_page_start is not None
-        compact = minimax_m3_nvfp4_index_dequant_pages(
-            kv,
-            p.block_table,
-            p.seq_lens,
-            p.dequant_page_start,
-            p.dequant_block_table.shape[1],
-            p.dequant_total_pages,
-            torch.float8_e4m3fn,
-        )
-        return compact, p.dequant_block_table
+        decode_topk: torch.Tensor | None = None
+        prefill_topk: torch.Tensor | None = None
+        if md.num_decodes > 0:
+            d = md.decode
+            assert d is not None
+            decode_topk = buf[:, :nd, :]
+            index_topk_decode_nvfp4(
+                iq[:nd],
+                data,
+                scale,
+                index_topk_decode_score_plane(
+                    heads, nd, cdiv(d.max_seq_len, self.block_size), iq.device
+                ),
+                d.block_table,
+                d.seq_lens,
+                self.scale,
+                d.decode_query_len,
+                decode_topk,
+                self.init_blocks,
+                self.local_blocks,
+            )
+        if md.num_prefills > 0:
+            p = md.prefill
+            assert p is not None
+            score = torch.empty(
+                (
+                    heads,
+                    num_tokens - nd,
+                    round_up(cdiv(p.max_seq_len, self.block_size), 16),
+                ),
+                dtype=torch.float32,
+                device=iq.device,
+            )
+            index_score_prefill_nvfp4(
+                iq[nd:],
+                data,
+                scale,
+                score,
+                p.block_table,
+                p.cu_seqlens_q,
+                p.seq_lens,
+                p.context_lens,
+                self.scale,
+                p.max_query_len,
+                self.PREFILL_CHUNK_BLOCKS,
+            )
+            prefill_topk = minimax_m3_index_topk(
+                score,
+                p.cu_seqlens_q,
+                p.context_lens,
+                p.max_query_len,
+                self.topk_blocks,
+                self.init_blocks,
+                self.local_blocks,
+                out=buf[:, nd:, :],
+            )
+        return decode_topk, prefill_topk

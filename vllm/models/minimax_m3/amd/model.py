@@ -19,7 +19,7 @@ The MiniMax-M3-preview config selects a single set of branches:
 
 from collections.abc import Iterable
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -119,6 +119,7 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     select_msa_indexer_impl_cls,
 )
 from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
+    MiniMaxM3IndexerRocmNvfp4AiterImpl,
     MiniMaxM3IndexerRocmNvfp4Impl,
     init_rocm_nvfp4_indexer_decode_cp,
 )
@@ -165,7 +166,10 @@ from vllm.models.minimax_m3.common.vision_tower import MiniMaxVLVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms.rocm import on_gfx1250
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import (
+    kv_cache_dtype_str_to_dtype,
+    nvfp4_split_data_scale,
+)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -180,9 +184,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# gfx1250 has no FlyDSL NVFP4 kernels: an NVFP4 K/V cache is inserted and
-# attended by Triton.
-_NVFP4_KV_TRITON = on_gfx1250()
+# gfx1250: the AITER ops insert and attend an NVFP4 K/V cache.
+_NVFP4_KV_AITER = on_gfx1250()
 
 
 def _sparse_attention_layer_ids(config: PreTrainedConfig) -> set[int]:
@@ -834,7 +837,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # One fused kernel inserts both caches, so NVFP4 K/V needs an NVFP4
         # index cache.
         self.use_nvfp4_kv = get_kv_quant_mode(self.kv_cache_dtype).is_nvfp4
-        self.nvfp4_kv_triton = self.use_nvfp4_kv and _NVFP4_KV_TRITON
+        self.nvfp4_kv_aiter = self.use_nvfp4_kv and _NVFP4_KV_AITER
         # Whether the attention can emit MXFP8 for o_proj; resolved on first use.
         self._o_proj_mxfp8: bool | None = None
         # Indexer and main attention are separate impls. This indexer is
@@ -851,22 +854,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # The backend names the metadata builder, which for the MSA path is
         # the one that rebases the block table the indexer's top-k resolves
         # through, so both have to come from the same selection.
-        if self.nvfp4_kv_triton:
+        self.attn_backend, main_impl_cls = select_main_backend_and_impl_cls(
+            topk_blocks=config.index_topk_blocks,
+            kv_cache_dtype=self.kv_cache_dtype,
+            num_kv_heads=self.num_kv_heads,
+            emits_sparse_block_table=self.indexer_emits_table,
+        )
+        if self.nvfp4_kv_aiter:
             from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
-                MiniMaxM3SparseRocmNvfp4TritonBackend,
-                MiniMaxM3SparseRocmNvfp4TritonImpl,
+                MiniMaxM3SparseRocmNvfp4AiterImpl,
             )
 
-            logger.info_once("MiniMax M3 sparse attention selected Triton NVFP4")
-            self.attn_backend = MiniMaxM3SparseRocmNvfp4TritonBackend
-            main_impl_cls = MiniMaxM3SparseRocmNvfp4TritonImpl
-        else:
-            self.attn_backend, main_impl_cls = select_main_backend_and_impl_cls(
-                topk_blocks=config.index_topk_blocks,
-                kv_cache_dtype=self.kv_cache_dtype,
-                num_kv_heads=self.num_kv_heads,
-                emits_sparse_block_table=self.indexer_emits_table,
-            )
+            main_impl_cls = MiniMaxM3SparseRocmNvfp4AiterImpl
         # impl is AttentionImplBase (broader than AttentionLayerBase's annotation).
         self.impl: MiniMaxM3SparseImpl = main_impl_cls(  # type: ignore[assignment]
             self.num_heads,
@@ -906,21 +905,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # Same condition the forward dispatches on, so the indexer built here
         # and the branch that calls it cannot disagree about which one this is.
         self.indexer: MiniMaxM3Indexer | MiniMaxM3MSAIndexer | None
-        if self.use_nvfp4_kv and not self.nvfp4_kv_triton:
+        if self.use_nvfp4_kv and not self.nvfp4_kv_aiter:
             self.indexer = MiniMaxM3MSAIndexer(
                 impl_cls=MiniMaxM3IndexerRocmNvfp4Impl, **indexer_kwargs
             )
         elif self.skip_index_topk:
             self.indexer = None
+        elif self.nvfp4_kv_aiter:
+            self.indexer = MiniMaxM3MSAIndexer(
+                impl_cls=MiniMaxM3IndexerRocmNvfp4AiterImpl, **indexer_kwargs
+            )
         elif msa_indexer_impl_cls is None:
             # Self-contained nn.Module: owns its side cache, selects its impl.
-            if self.indexer_kv_dtype == "nvfp4" and _NVFP4_KV_TRITON:
-                from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
-                    MiniMaxM3IndexerRocmNvfp4TritonImpl,
-                )
-
-                logger.info_once("MiniMax M3 indexer: selected Triton NVFP4")
-                indexer_kwargs["impl_cls"] = MiniMaxM3IndexerRocmNvfp4TritonImpl
             self.indexer = MiniMaxM3Indexer(**indexer_kwargs)
         else:
             # The impl has no signature for the Triton fused-table call the
@@ -1092,90 +1088,59 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             return
         minimax_m3_insert_index_cache(index_k, index_cache, index_slot_mapping)
 
-    def _norm_rope_nvfp4_triton_insert(
+    def _norm_rope_nvfp4_aiter_insert(
         self,
         qkv: torch.Tensor,
         positions: torch.Tensor,
         main_slot_mapping: torch.Tensor,
         fwd_slot_mapping: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """gfx1250: HIP norm + RoPE in place on `qkv`, then one Triton launch
-        quantizing K / V (and NVFP4 index K) into the caches, or the plain
-        index-K insert for a bf16 / fp8 index cache; returns q, index-q."""
-        from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
-            minimax_m3_nvfp4_kv_insert,
-        )
-        from vllm.models.minimax_m3.amd.ops.sparse_pa import (
-            minimax_m3_insert_index_cache,
-        )
+        """gfx1250: AITER fused norm + RoPE + NVFP4 K/V and index-K insert;
+        returns q, index-q."""
+        from aiter import fused_qknorm_idxrqknorm
 
         num_tokens = qkv.shape[0]
         q = qkv.new_empty((num_tokens, self.q_size))
+        (k, k_scale), (v, v_scale) = (
+            nvfp4_split_data_scale(side)
+            for side in self.kv_cache.split(self.num_kv_heads, dim=1)
+        )
         index_q = None
-        index_insert: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[()] = ()
-        k_start = self.q_size
-        v_start = k_start + self.kv_size
-        if self.skip_index_topk:
-            ops.fused_minimax_m3_qknorm_rope_kv_insert(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rotary_emb.cos_sin_cache,
-                positions,
-                self.num_heads,
-                self.num_kv_heads,
-                self.rotary_emb.rotary_dim,
-                self.q_norm.variance_epsilon,
-                num_index_heads=self.num_idx_heads,
-                q_out=q,
-                skip_index_branch=True,
-            )
-        else:
+        index: dict[str, Any] = {"skip_index_branch": True}
+        if not self.skip_index_topk:
             assert self.indexer is not None
-            index_q = qkv.new_empty(
-                (num_tokens, self.index_q_size),
-                dtype=self.indexer.index_cache.query_dtype,
-            )
-            ops.fused_minimax_m3_qknorm_rope_kv_insert(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rotary_emb.cos_sin_cache,
-                positions,
-                self.num_heads,
-                self.num_kv_heads,
-                self.rotary_emb.rotary_dim,
-                self.q_norm.variance_epsilon,
-                self.index_q_norm.weight,
-                self.index_k_norm.weight,
-                self.num_idx_heads,
-                q_out=q,
-                index_q_out=index_q,
-            )
-            index_k_start = v_start + self.kv_size + self.index_q_size
-            index_k = qkv[:, index_k_start : index_k_start + self.idx_head_dim]
-            index_slot_mapping = fwd_slot_mapping[self.indexer.index_cache.prefix]
-            if self.indexer.index_cache.dtype == torch.uint8:
-                # NVFP4 index pages: quantized in the K/V insert's launch.
-                index_insert = (
-                    index_k,
-                    self.indexer.index_cache.kv_cache,
-                    index_slot_mapping,
-                )
-            else:
-                minimax_m3_insert_index_cache(
-                    index_k, self.indexer.index_cache.kv_cache, index_slot_mapping
-                )
-        minimax_m3_nvfp4_kv_insert(
-            qkv[:, k_start:v_start].view(num_tokens, self.num_kv_heads, self.head_dim),
-            qkv[:, v_start : v_start + self.kv_size].view(
-                num_tokens, self.num_kv_heads, self.head_dim
-            ),
-            self.kv_cache,
-            main_slot_mapping,
-            self._k_scale,
-            self._v_scale,
-            *index_insert,
+            index_cache = self.indexer.index_cache
+            index_q = qkv.new_empty((num_tokens, self.index_q_size))
+            data, scale = nvfp4_split_data_scale(index_cache.kv_cache.unsqueeze(1))
+            index = {
+                "index_q_norm_weight": self.index_q_norm.weight,
+                "index_k_norm_weight": self.index_k_norm.weight,
+                "index_cache": data.squeeze(1),
+                "index_scale": scale.squeeze(1),
+                "index_cache_dtype": "nvfp4",
+                "index_q_out": index_q,
+                "index_slot_mapping": fwd_slot_mapping[index_cache.prefix],
+            }
+        fused_qknorm_idxrqknorm(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.rotary_emb.cos_sin_cache,
+            positions,
+            self.num_heads,
+            self.num_kv_heads,
+            self.rotary_emb.rotary_dim,
+            self.q_norm.variance_epsilon,
+            num_index_heads=self.num_idx_heads,
+            slot_mapping=main_slot_mapping,
+            kv_cache_k=k,
+            kv_cache_v=v,
+            block_size=128,
+            q_out=q,
+            kv_cache_dtype="nvfp4",
+            k_scale=k_scale,
+            v_scale=v_scale,
+            **index,
         )
         return q, index_q
 
@@ -1251,8 +1216,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             return qkv.new_zeros((num_tokens, self.hidden_size))
 
         main_slot_mapping = fwd_slot_mapping[self.layer_name]
-        if self.nvfp4_kv_triton:
-            q, index_q = self._norm_rope_nvfp4_triton_insert(
+        if self.nvfp4_kv_aiter:
+            q, index_q = self._norm_rope_nvfp4_aiter_insert(
                 qkv, positions, main_slot_mapping, fwd_slot_mapping
             )
             output = torch.empty_like(q)
@@ -1858,7 +1823,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             # no page table.
             impl_cls = (
                 None
-                if use_nvfp4_kv and not _NVFP4_KV_TRITON
+                if use_nvfp4_kv
                 else select_msa_indexer_impl_cls(
                     topk_blocks=config.index_topk_blocks,
                     sparse_block_size=config.index_block_size,
@@ -1896,7 +1861,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 vllm_config,
                 msa_indexer_selected=self.msa_indexer_impl_cls is not None,
             )
-            if use_nvfp4_kv and not _NVFP4_KV_TRITON:
+            if use_nvfp4_kv and not _NVFP4_KV_AITER:
                 # A TP collective (IPC buffers), outside graph capture.
                 init_rocm_nvfp4_indexer_decode_cp(
                     vllm_config.model_config.max_model_len

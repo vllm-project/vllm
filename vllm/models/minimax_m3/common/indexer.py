@@ -446,12 +446,6 @@ class MiniMaxM3IndexerImpl(nn.Module):
 class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
     """Triton indexer score + top-k for both prefill and decode."""
 
-    def _prefill_index_cache(
-        self, kv: torch.Tensor, p: MiniMaxM3IndexerPrefillMetadata
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Index cache and block table the prefill scorer reads."""
-        return kv, p.block_table
-
     def forward(
         self,
         index_query: torch.Tensor,
@@ -525,11 +519,10 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         if index_md.num_prefills > 0:
             p = index_md.prefill
             assert p is not None
-            prefill_kv, prefill_block_table = self._prefill_index_cache(kv, p)
             score = minimax_m3_index_score(
                 iq[nd:],
-                prefill_kv,
-                prefill_block_table,
+                kv,
+                p.block_table,
                 p.cu_seqlens_q,
                 p.seq_lens,
                 p.context_lens,
@@ -715,15 +708,13 @@ class MiniMaxM3Indexer(nn.Module):
         indexer_kv_dtype: IndexerKVDType | str = "bf16",
         topk_indices_buffer: torch.Tensor | None = None,
         use_flashinfer_msa: bool = False,
-        impl_cls: type[MiniMaxM3IndexerImpl] | None = None,
     ) -> None:
         super().__init__()
-        if impl_cls is None:
-            impl_cls = select_indexer_impl_cls(
-                topk_blocks=topk_blocks,
-                indexer_kv_dtype=indexer_kv_dtype,
-                use_flashinfer_msa=use_flashinfer_msa,
-            )
+        impl_cls = select_indexer_impl_cls(
+            topk_blocks=topk_blocks,
+            indexer_kv_dtype=indexer_kv_dtype,
+            use_flashinfer_msa=use_flashinfer_msa,
+        )
         self.impl = impl_cls(
             num_kv_heads=num_kv_heads,
             scale=scale,
