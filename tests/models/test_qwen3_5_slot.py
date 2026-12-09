@@ -8,6 +8,7 @@ import torch
 from transformers.models.qwen3_5 import Qwen3_5Config
 
 from vllm.config import VllmConfig
+from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 from vllm.model_executor.models.qwen3_5_slot import Qwen3_5SlotDecisionModelState
@@ -170,6 +171,21 @@ def test_config_raises_a_budget_below_max_model_len(tmp_path, budget, expected):
     assert config.scheduler_config.max_num_batched_tokens == expected
 
 
+def test_model_state_keeps_prefills_out_of_full_cudagraphs(tmp_path):
+    config = make_vllm_config(tmp_path)
+    support = Qwen3_5SlotDecisionModelState(
+        config, torch.nn.Module(), None, torch.device("cpu")
+    ).get_additional_cg_support()
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL,
+        splitting_ops=list(CompilationConfig._attention_ops),
+    )
+    assert (
+        compilation_config.resolve_cudagraph_mode_and_sizes(*support)
+        == CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+
+
 def make_model_state(monkeypatch):
     monkeypatch.setattr(MambaHybridModelState, "add_request", lambda *args: None)
     monkeypatch.setattr(MambaHybridModelState, "remove_request", lambda *args: None)
@@ -194,11 +210,13 @@ def make_model_state(monkeypatch):
 def make_batch(req_ids, computed, scheduled):
     """A batch of 10-token prompts; a row with 10 computed tokens decodes."""
     computed = np.array(computed)
+    is_prefilling = computed < 10
     return SimpleNamespace(
         req_ids=req_ids,
         num_computed_prefill_tokens_np=computed,
         num_scheduled_tokens=np.array(scheduled),
-        is_prefilling_np=computed < 10,
+        is_prefilling_np=is_prefilling,
+        has_prefill=bool(is_prefilling.any()),
     )
 
 
