@@ -31,25 +31,23 @@
 // One prototype per generated entry point.
 #include "attention_paged_attn_entries.inc"
 
-// gfx11/gfx12 (RDNA) need a different kernel set than gfx9 (CDNA). Keep this
-// predicate in sync with the arch filter in CMakeLists.txt, which defines
-// VLLM_ROCM_ATTN_NO_NAVI when no Navi arch is targeted.
-bool is_navi_gpu() {
-  static bool is_cached = false;
-  static bool result;
-
-  if (!is_cached) {
+static const std::string& gcn_arch_name() {
+  static const std::string arch = [] {
     int device_id;
     hipDeviceProp_t deviceProp;
     hipGetDevice(&device_id);
     hipGetDeviceProperties(&deviceProp, device_id);
+    return std::string(deviceProp.gcnArchName);
+  }();
+  return arch;
+}
 
-    std::string arch = deviceProp.gcnArchName;
-    result = arch.find("gfx11") == 0 || arch.find("gfx12") == 0;
-    is_cached = true;
-  }
-
-  return result;
+// gfx11/gfx12 (RDNA) need a different kernel set than gfx9 (CDNA). Keep this
+// predicate in sync with the arch filter in CMakeLists.txt, which defines
+// VLLM_ROCM_ATTN_NO_NAVI when no Navi arch is targeted.
+bool is_navi_gpu() {
+  const std::string& arch = gcn_arch_name();
+  return arch.find("gfx11") == 0 || arch.find("gfx12") == 0;
 }
 
 // clang-format off
@@ -75,6 +73,10 @@ void paged_attention(
     bool use_interleaved_v_cache) {
   // clang-format on
   bool is_navi = is_navi_gpu();
+  TORCH_CHECK(!use_interleaved_v_cache || !is_navi ||
+                  gcn_arch_name().find("gfx1250") == 0,
+              "Reading interleaved V-cache layout from paged decode "
+              "attention not supported on RDNA GPUs");
   const int head_size = query.size(2);
   // clang-format off
   #include "attention_paged_attn_dispatch.inc"
