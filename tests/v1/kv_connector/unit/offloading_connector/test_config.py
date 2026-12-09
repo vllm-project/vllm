@@ -26,7 +26,7 @@ from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
-    HiSparseResidentManager,
+    HiSparseDeviceManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -592,7 +592,7 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
 
 
 def test_hisparse_offloads_only_indexer_group():
-    source = make_kv_cache_group(
+    host = make_kv_cache_group(
         ["source"],
         _full_attention_spec(),
         host_resident=True,
@@ -605,7 +605,7 @@ def test_hisparse_offloads_only_indexer_group():
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[source, indexer],
+        kv_cache_groups=[host, indexer],
         hisparse_host_num_blocks=4,
     )
     config = _make_vllm_config()
@@ -622,21 +622,21 @@ def test_hisparse_offloads_only_indexer_group():
 
 
 def test_hisparse_indexer_tier_is_single_copy_under_tp():
-    """The resident groups' raw pages carry no TP metadata; they must not
+    """The device groups' raw pages carry no TP metadata; they must not
     force a copy of the replicated indexer per rank."""
-    source = make_kv_cache_group(["source"], _mla_spec(), host_resident=True)
+    host = make_kv_cache_group(["source"], _mla_spec(), host_resident=True)
     indexer = make_kv_cache_group(
         ["indexer"], _mla_spec(head_size=128), role=KVCacheGroupRole.HISPARSE_INDEXER
     )
-    resident = make_kv_cache_group(
-        ["source.hisparse_resident"],
+    device = make_kv_cache_group(
+        ["source.hisparse_device"],
         HiSparsePageSpec(block_size=16, page_size=_MLA_PAGE),
-        manager_cls=HiSparseResidentManager,
+        manager_cls=HiSparseDeviceManager,
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[source, indexer, resident],
+        kv_cache_groups=[host, indexer, device],
         hisparse_host_num_blocks=4,
     )
 
@@ -646,7 +646,7 @@ def test_hisparse_indexer_tier_is_single_copy_under_tp():
 def test_hisparse_partial_group_size_survives_scheduler_flattening():
     """Worker and scheduler representations must produce identical mmap rows."""
     layer_specs = {name: _full_attention_spec() for name in ("indexer.0", "indexer.1")}
-    source = make_kv_cache_group(
+    host = make_kv_cache_group(
         ["source"],
         _full_attention_spec(),
         host_resident=True,
@@ -657,7 +657,7 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[source, indexer],
+        kv_cache_groups=[host, indexer],
         hisparse_host_num_blocks=4,
     )
 
