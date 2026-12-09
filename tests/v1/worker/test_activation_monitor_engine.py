@@ -314,6 +314,19 @@ def test_vllm_config_allows_local_kv_offloading(tmp_path, gpu_platform):
     assert config.kv_transfer_config is not None
 
 
+def test_compile_factors_name_a_monitor_only_when_configured(tmp_path, gpu_platform):
+    """Without a monitor the compile hash, and the FlashInfer autotune key
+    built from the same factors, stay as they are without this feature."""
+    with_monitor = _monitor_vllm_config(tmp_path)
+    without_monitor = replace(with_monitor, activation_monitor_config=None)
+    assert "activation_monitor" not in without_monitor.compile_factors()
+    factors = with_monitor.compile_factors()
+    assert factors.pop("activation_monitor") == (
+        with_monitor.activation_monitor_config.compile_factors()
+    )
+    assert factors == without_monitor.compile_factors()
+
+
 def test_vllm_config_rejects_other_platforms(tmp_path, gpu_platform, monkeypatch):
     from vllm.config.vllm import current_platform
 
