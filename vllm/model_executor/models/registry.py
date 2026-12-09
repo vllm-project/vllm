@@ -182,6 +182,7 @@ _TEXT_GENERATION_MODELS = {
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
+    "NemotronForDecision": ("nemotron_decision", "NemotronForDecision"),
     "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
     "NemotronHPuzzleForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
     "NemotronLabsDiffusionForCausalLM": (
@@ -199,7 +200,6 @@ _TEXT_GENERATION_MODELS = {
     "PanguEmbeddedForCausalLM": ("openpangu", "PanguEmbeddedForCausalLM"),
     "PanguProMoEV2ForCausalLM": ("openpangu", "PanguProMoEV2ForCausalLM"),
     "PanguUltraMoEForCausalLM": ("openpangu", "PanguUltraMoEForCausalLM"),
-    "Param2MoEForCausalLM": ("param2moe", "Param2MoEForCausalLM"),
     "PhiMoEForCausalLM": ("phimoe", "PhiMoEForCausalLM"),
     "Plamo3ForCausalLM": ("plamo3", "Plamo3ForCausalLM"),
     "Qwen3ForCausalLM": ("qwen3", "Qwen3ForCausalLM"),
@@ -276,6 +276,7 @@ _LATE_INTERACTION_MODELS = {
     "ColQwen3": ("colqwen3", "ColQwen3Model"),
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
+    "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
     "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
 }
 
@@ -826,6 +827,7 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "Olmo2ForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Olmo3ForCausalLM": ("transformers", "TransformersForCausalLM"),
     "OlmoeForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
+    "Param2MoEForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
     "PhiForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Phi3ForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Qwen2ForCausalLM": ("transformers", "TransformersForCausalLM"),
@@ -1023,6 +1025,7 @@ class _ModelInfo:
     supports_pp: bool
     supports_lora: bool
     supports_hc_sp: bool
+    supports_multi_kv_head_dcp: bool
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
@@ -1059,6 +1062,9 @@ class _ModelInfo:
             supports_pp=supports_pp(model),
             supports_lora=supports_lora(model),
             supports_hc_sp=supports_hc_sp(model),
+            supports_multi_kv_head_dcp=getattr(
+                model, "supports_multi_kv_head_dcp", False
+            ),
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),

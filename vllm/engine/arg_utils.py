@@ -669,6 +669,9 @@ class EngineArgs:
     mm_encoder_fp8_scale_save_margin: float = (
         MultiModalConfig.mm_encoder_fp8_scale_save_margin
     )
+    mm_encoder_fp8_scale_save_every_wrap: bool = (
+        MultiModalConfig.mm_encoder_fp8_scale_save_every_wrap
+    )
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
@@ -1564,6 +1567,10 @@ class EngineArgs:
             **multimodal_kwargs["mm_encoder_fp8_scale_save_margin"],
         )
         multimodal_group.add_argument(
+            "--mm-encoder-fp8-scale-save-every-wrap",
+            **multimodal_kwargs["mm_encoder_fp8_scale_save_every_wrap"],
+        )
+        multimodal_group.add_argument(
             "--interleave-mm-strings", **multimodal_kwargs["interleave_mm_strings"]
         )
         multimodal_group.add_argument(
@@ -2097,6 +2104,9 @@ class EngineArgs:
             mm_encoder_fp8_scale_path=self.mm_encoder_fp8_scale_path,
             mm_encoder_fp8_scale_save_path=self.mm_encoder_fp8_scale_save_path,
             mm_encoder_fp8_scale_save_margin=self.mm_encoder_fp8_scale_save_margin,
+            mm_encoder_fp8_scale_save_every_wrap=(
+                self.mm_encoder_fp8_scale_save_every_wrap
+            ),
             pooler_config=self.pooler_config,
             generation_config=self.generation_config,
             override_generation_config=self.override_generation_config,
@@ -2785,20 +2795,6 @@ class EngineArgs:
             if self.enable_lora
             else None
         )
-
-        if (
-            lora_config is not None
-            and speculative_config is not None
-            and scheduler_config.max_num_batched_tokens
-            < (
-                scheduler_config.max_num_seqs
-                * (speculative_config.num_speculative_tokens + 1)
-            )
-        ):
-            raise ValueError(
-                "Consider increasing max_num_batched_tokens or "
-                "decreasing num_speculative_tokens"
-            )
 
         # Attention config overrides
         attention_config = copy.deepcopy(self.attention_config)

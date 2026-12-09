@@ -20,14 +20,14 @@ from vllm.model_executor.kernels.linear import (
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.fp8 import (
+    CutlassFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8BlockLinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    CutlassFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFp8BlockScaledMMKernel,
 )
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.fused_moe import (
@@ -947,16 +947,6 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             weight_key=kNvfp4Static,
             activation_key=activation_key,
         )
-        # NONE: requantization source, which has no compute backend.
-        if self.per_token_activation and self.nvfp4_backend not in (
-            NvFp4MoeBackend.FLASHINFER_TRTLLM,
-            NvFp4MoeBackend.NONE,
-        ):
-            raise ValueError(
-                "Per-token NVFP4 activation for pre-quantized weights "
-                "requires the FlashInfer TRTLLM MoE backend."
-            )
-
         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
             self.nvfp4_backend
         )
@@ -3274,12 +3264,12 @@ class ModelOptLinearMethod(LinearMethodBase):
             w.dtype == FP4_DTYPE
             or (
                 w in (kFp8StaticTensorSym, kFp8StaticChannelSym)
-                and isinstance(self.kernel, CutlassFP8ScaledMMLinearKernel)
+                and isinstance(self.kernel, CutlassFp8LinearKernel)
                 and type(self.fmt) is FormatScheme
             )
             or (
                 w == kFp8Static128BlockSym
-                and isinstance(self.kernel, CutlassFp8BlockScaledMMKernel)
+                and isinstance(self.kernel, CutlassFp8BlockLinearKernel)
                 and type(self.fmt) is _Fp8PbWoPartialBlock
             )
             or (
