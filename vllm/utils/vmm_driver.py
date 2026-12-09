@@ -564,8 +564,9 @@ class XpuVmmDriver(VmmDriver):
         self._ops.vmm_release(handle)
 
     def uint8_tensor(self, ptr: int, num_bytes: int, device_index: int) -> torch.Tensor:
-        # DLPack cannot be used: torch infers a kDLOneAPI tensor's device from
-        # its pointer, which fails for addresses outside a USM allocation.
+        # DLPack cannot be used on XPU: for XPU tensors (DLPack device
+        # type kDLOneAPI), torch.from_dlpack infers the device by querying SYCL
+        # USM pointer metadata, which rejects VMM virtual addresses.
         return self._ops.vmm_tensor_from_ptr(ptr, num_bytes, device_index)
 
 

@@ -8,14 +8,15 @@ import pytest
 import torch
 
 from tests.utils import create_new_process_for_each_test
+from vllm.platforms import current_platform
 from vllm.utils.extensible_tensor import ExtensibleTensor
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 
 # Each test runs in its own process: touching the driver here would initialize
 # the device in the pytest parent and break later fork-based tests in the shard.
-DEVICE = "xpu" if torch.xpu.is_available() else "cuda"
+DEVICE = current_platform.device_type
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="requires CUDA or XPU",
 )
 
@@ -234,7 +235,7 @@ def test_release_physical_keeps_addresses() -> None:
         et.free()
 
 
-@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA driver export")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA driver export")
 @pytest.mark.parametrize("posix_fd_importer", [False, True])
 @create_new_process_for_each_test("spawn")
 def test_only_posix_fd_importers_get_a_posix_fd(posix_fd_importer: bool) -> None:

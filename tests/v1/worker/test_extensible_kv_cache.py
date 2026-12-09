@@ -30,9 +30,9 @@ from vllm.v1.worker.extensible_kv_cache import (
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
-DEVICE = torch.device("xpu" if torch.xpu.is_available() else "cuda")
+DEVICE = torch.device(current_platform.device_type)
 requires_vmm_device = pytest.mark.skipif(
-    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="requires CUDA or XPU",
 )
 
@@ -485,6 +485,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     assert measure() == 0
 
 
+@requires_vmm_device
 def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     """The process may start another engine, which must not inherit the cap."""
     fractions: list[float] = []

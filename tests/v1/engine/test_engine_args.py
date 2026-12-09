@@ -14,6 +14,7 @@ from vllm.config import ModelConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.hashing import _xxhash
@@ -254,7 +255,7 @@ def test_extensible_kv_cache_from_cli():
 
 # Off CUDA and XPU the platform check trips first, before the behavior under test.
 requires_vmm_device = pytest.mark.skipif(
-    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="requires CUDA or XPU",
 )
 # ROCm refuses single-chunk KV cache access, which POSIX fd importers need.
