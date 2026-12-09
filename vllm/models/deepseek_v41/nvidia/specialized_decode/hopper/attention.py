@@ -5,11 +5,13 @@
 It is the FlashMLA layer with one change: decode tokens attend through the
 CuTe DSL sparse MLA (`ampere/sparse_mla.py`) instead of FlashMLA's decode
 kernel. Each decode token attends to its window keys (the SWA cache) and to
-the compressed keys its indexer selected (the compressed cache), both stored
-as 584-byte V4 records, which the kernel reads in place
-(`v4_records=True`). The kernel leaves the output's RoPE dims rotated, as
-FlashMLA does, because the stock FP8 output projection applies the inverse
-RoPE.
+the compressed keys its indexer selected (the compressed cache). By default
+(`--kv-cache-dtype auto`), both caches stay on 584-byte V4 records
+(`v4_records=True`). With opt-in `--kv-cache-dtype nvfp4_ds_mla`, the SWA
+cache stores 528-byte V4.1 MXFP8 records and `HopperCompressor` writes
+288-byte NVFP4 compressed records (`v4_records=False`). In both modes the
+kernel leaves the output's RoPE dims rotated, as FlashMLA does, because the
+stock FP8 output projection applies the inverse RoPE.
 
 FlashMLA's decode kernel was the only reason to pad the queries to 64 heads:
 its sparse prefill takes 8, 16 or 32 heads on SM90 as they are. For those
@@ -21,13 +23,11 @@ their candidate keys on decode steps. Prefill context parallelism keeps the
 stock layer (the model selects it).
 """
 
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
-from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Indexer,
     DeepseekV4IndexerCache,
@@ -43,10 +43,8 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLABackend,
     DeepseekV4FlashMLAMetadata,
 )
-from vllm.platforms import current_platform
 
-from ..ampere import rope_table_f32
-from ..ampere.quantize import store_compressed_records
+from ..ampere.attention import AmpereCompressor
 from ..ampere.sparse_mla import sparse_mla
 from .indexer import HopperIndexer, HopperIndexerCache
 
@@ -78,18 +76,23 @@ class HopperSWABackend(DeepseekSparseSWAFlashMLABackend):
 
 
 class HopperPackedBackend(DeepseekV4FlashMLABackend):
-    """Compressed-cache backend on SM90, adding opt-in V4.1 528/288 support."""
+    """Compressed-cache backend on SM90, declaring opt-in V4.1 528/288 support
+    consistent with `AmpereSparseMLABackend` and `FlashMLAMegaAttnBackend`."""
 
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         *DeepseekV4FlashMLABackend.supported_kv_cache_dtypes,
         "nvfp4_ds_mla",
     ]
 
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return False
 
-class HopperCompressor(DeepseekCompressor):
-    """Writes 288-byte NVFP4 compressed records on SM90 when compact KV is
-    active; delegates legacy 584-byte records to `DeepseekCompressor`.
-    Shared by both decode and prefill."""
+
+class HopperCompressor(AmpereCompressor):
+    """Writes 288-byte NVFP4 compressed records via `AmpereCompressor` when
+    compact KV is active; delegates legacy 584-byte records to
+    `DeepseekCompressor`. Shared by both decode and prefill."""
 
     def insert_cache(
         self,
@@ -99,22 +102,13 @@ class HopperCompressor(DeepseekCompressor):
     ) -> None:
         if latent is None:
             return
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        # Shape-based dispatch keeps one compressor class across auto (584 B)
+        # and nvfp4_ds_mla (288 B); the dtype/shape check is host-side O(1).
         kv_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
         if kv_cache.dtype == torch.uint8 and kv_cache.shape[-1] == 288:
-            store_compressed_records(
-                latent,
-                positions,
-                k_cache_metadata.slot_mapping,
-                rope_table_f32(rotary_emb),
-                self.compress_ratio,
-                kv_cache,
-                strict_rope=True,
-            )
+            super().insert_cache(latent, positions, rotary_emb)
             return
-        super().insert_cache(latent, positions, rotary_emb)
+        DeepseekCompressor.insert_cache(self, latent, positions, rotary_emb)
 
 
 class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
@@ -124,42 +118,6 @@ class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
     backend_cls = HopperPackedBackend
     compressor_cls = HopperCompressor
     supports_sm90_compact_cache = True
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        self._validate_sm90_compact_cache(vllm_config)
-        super().__init__(vllm_config, *args, **kwargs)
-
-    @classmethod
-    def _validate_sm90_compact_cache(cls, vllm_config: VllmConfig) -> None:
-        """Fail closed before weight/context setup or KV allocation on
-        unvalidated SM90 528/288 configs."""
-        cache_config = vllm_config.cache_config
-        if not (
-            cache_config is not None
-            and current_platform.is_device_capability_family(90)
-            and cache_config.cache_dtype == "nvfp4_ds_mla"
-        ):
-            return
-        if cache_config.enable_prefix_caching:
-            raise ValueError(
-                "nvfp4_ds_mla on SM90 does not yet support prefix caching; "
-                "pass --no-enable-prefix-caching or use --kv-cache-dtype auto."
-            )
-        if cache_config.block_size is not None and cache_config.block_size != 64:
-            raise ValueError(
-                "nvfp4_ds_mla on SM90 currently requires block_size=64, "
-                f"got {cache_config.block_size}."
-            )
-        if getattr(vllm_config, "kv_transfer_config", None) is not None:
-            raise ValueError(
-                "nvfp4_ds_mla on SM90 does not yet support cross-instance KV "
-                "transfer without peer format validation."
-            )
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
