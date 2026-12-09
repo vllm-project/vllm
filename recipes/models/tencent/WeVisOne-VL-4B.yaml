@@ -1,0 +1,77 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: WeVisOne-VL-4B
+  slug: wevisone-vl-4b
+  provider: Hunyuan (Tencent)
+  description: Tencent WeChat Vision's 4B vision-language model for localization, counting, OCR and visual question answering.
+  date_added: "2026-12-09"
+  date_updated: "2026-12-09"
+  tasks: [multimodal]
+  hardware: {rtx_4090: verified}
+model:
+  model_id: tencent/WeVisOne-VL-4B
+  architecture: dense
+  parameter_count: 4B
+  active_parameters: 4B
+  context_length: 262144
+  docker_image: vllm/vllm-omni:nightly
+  base_args: []
+  base_env: {}
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 10
+    description: BF16 checkpoint on a single RTX 4090.
+compatible_strategies: [single_node_tp]
+guide: |
+  ## Overview
+
+  Serve the [WeVisOne-VL-4B checkpoint](https://modelscope.cn/models/tencent-community/WeVisOne-VL-4B)
+  with the standard vLLM vision-language chat server. The single RTX 4090
+  deployment uses the nightly container and default model arguments. A request
+  containing an image of a red circle returned the correct color, shape and a
+  bounding box. The model's context limit is distinct from the KV cache
+  capacity available on this 24 GB card.
+
+  ## Try an image question
+
+  Once the server is ready, send an image and a question in the same message.
+  The server needs network access to fetch the example image.
+
+  ```bash
+  curl -fsS http://localhost:8000/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{
+      "model": "tencent/WeVisOne-VL-4B",
+      "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://huggingface.co/spaces/hugging-apps/wevisone-vl-4b/resolve/main/examples/dogs.jpg"}},
+        {"type": "text", "text": "Describe the dogs in this image."}
+      ]}]
+    }'
+  ```
+
+  Read the answer in `choices[0].message.content`.
+
+  ## Vision tasks
+
+  The [interactive demo](https://huggingface.co/spaces/hugging-apps/wevisone-vl-4b)
+  exposes these ten tasks. Its menu labels select task-specific prompts and
+  postprocessing in the demo client. The chat request above illustrates Caption / VQA.
+
+  | Demo task | Purpose and output | Example query |
+  | --- | --- | --- |
+  | Grounding | Locate the objects matching a referring expression with bounding boxes. | Boys holding a microphone |
+  | Dense Detection | Detect instances of the requested categories with boxes. Supply one category per line. | Sofa, pillow and lamp on separate lines |
+  | Counting (boxes) | Count matching objects and show a box around each instance. | White chess pieces |
+  | Counting (points) | Count matching objects and mark each with a point for visual checking. | White chess pieces |
+  | Pointing | Mark the locations of the requested objects with points. | Dogs |
+  | OCR (all text) | Read all visible text and locate it with boxes. | No query required |
+  | OCR (locate text) | Find the boxes containing a specific string. | COFFEE |
+  | Caption / VQA | Generate a description or answer a question about the image. | What are the dogs doing? |
+  | Segmentation | Produce a binary foreground mask for the object described. | The person holding a parasol |
+  | Matting | Produce an alpha matte with soft boundaries for compositing. | The person in the foreground |
+
+  For overlays, masks and cutouts, use the demo or the
+  [upstream inference implementation](https://huggingface.co/tencent/WeVisOne-VL-4B).
+  Segmentation and matting require WeVisOne's pixel decoder. The plain chat
+  endpoint returns generated text; it does not run that decoder or render images.
