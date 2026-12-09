@@ -89,7 +89,10 @@ fn with_test_options(state: AppState) -> AppState {
 
 /// The same frontend as `remote_llm_app`, generating on a local mock engine
 /// that runs `script`.
-async fn local_app(script: Script) -> (axum::Router, MockEngineTask) {
+async fn local_app<F>(script: F) -> (axum::Router, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let (state, _health, engine_task) = setup_app_state_with_engine_script(
         b"engine-local-llm",
         default_ready_response(),
@@ -104,9 +107,26 @@ async fn local_app(script: Script) -> (axum::Router, MockEngineTask) {
     )
 }
 
-/// An engine script, as a function pointer so that one scenario can run it
-/// against both a remote and a local engine.
-type Script = for<'a> fn(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a>;
+/// An engine script for one request, given its ID, as a function pointer so
+/// that one scenario can run it against both a remote and a local engine.
+type Script = for<'a> fn(&'a mut DealerSocket, &'a mut PushSocket, String) -> TestFuture<'a>;
+
+/// Runs `script` on the next engine request, after passing the request to
+/// `on_request`.
+fn serve_request(
+    script: Script,
+    on_request: impl FnOnce(EngineCoreRequest) + Send + 'static,
+) -> impl for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static
+{
+    move |dealer, push| {
+        boxed_test_future(async move {
+            let request = recv_add_request(dealer).await;
+            let request_id = request.request_id.clone();
+            on_request(request);
+            script(dealer, push, request_id).await;
+        })
+    }
+}
 
 /// The frontend's text and chat backend. Unlike `FakeTextBackend`, whose chat
 /// renderer returns an empty prompt, it renders the messages' text, so that
@@ -176,9 +196,8 @@ fn first_output_with_cached_tokens(request_id: &str) -> EngineCoreOutput {
     }
 }
 
-/// Receives the next engine request and returns its ID.
-async fn recv_add_request_id(dealer: &mut DealerSocket) -> String {
-    decode_add_request(&recv_engine_message(dealer).await).request_id
+async fn recv_add_request(dealer: &mut DealerSocket) -> EngineCoreRequest {
+    decode_add_request(&recv_engine_message(dealer).await)
 }
 
 /// Sends "h" and then `tail` for `request_id` without finishing it.
@@ -208,23 +227,26 @@ async fn expect_abort(dealer: &mut DealerSocket, request_id: String) {
     );
 }
 
-/// Generates "hello" for the next request without finishing it, so that only
+/// Generates "hello" for the request without finishing it, so that only
 /// a stop string ends it, then expects the request's abort.
 fn hello_until_aborted<'a>(
     dealer: &'a mut DealerSocket,
     push: &'a mut PushSocket,
+    request_id: String,
 ) -> TestFuture<'a> {
     boxed_test_future(async move {
-        let request_id = recv_add_request_id(dealer).await;
         send_h_and_then(push, &request_id, b"ello").await;
         expect_abort(dealer, request_id).await;
     })
 }
 
-/// Generates "hel" and finishes the next request at its length limit.
-fn hel_until_length<'a>(dealer: &'a mut DealerSocket, push: &'a mut PushSocket) -> TestFuture<'a> {
+/// Generates "hel" and finishes the request at its length limit.
+fn hel_until_length<'a>(
+    _dealer: &'a mut DealerSocket,
+    push: &'a mut PushSocket,
+    request_id: String,
+) -> TestFuture<'a> {
     boxed_test_future(async move {
-        let request_id = recv_add_request_id(dealer).await;
         send_outputs(
             push,
             RequestBatchOutputs {
@@ -245,14 +267,14 @@ fn hel_until_length<'a>(dealer: &'a mut DealerSocket, push: &'a mut PushSocket) 
     })
 }
 
-/// Sends "he" for the next request, then expects its abort once the client
+/// Sends "he" for the request, then expects its abort once the client
 /// goes away.
 fn hello_prefix_until_aborted<'a>(
     dealer: &'a mut DealerSocket,
     push: &'a mut PushSocket,
+    request_id: String,
 ) -> TestFuture<'a> {
     boxed_test_future(async move {
-        let request_id = recv_add_request_id(dealer).await;
         send_h_and_then(push, &request_id, b"e").await;
         expect_abort(dealer, request_id).await;
     })
@@ -346,21 +368,44 @@ fn pretty(value: &serde_json::Value) -> String {
 }
 
 /// Runs `body` against `uri` twice, over `GrpcLlm` and over a local engine,
-/// both running `script`, and checks that the responses are the same apart
-/// from error messages. Returns the remote status and normalized body.
+/// both running `script`, and checks that the engine requests and the
+/// responses are the same apart from error messages. Returns the remote status
+/// and normalized body.
 async fn post_matching_local(
     uri: &str,
     body: serde_json::Value,
     script: Script,
 ) -> serde_json::Value {
-    let (app, server_task, engine_task) = remote_llm_app(FakeTextBackend::default(), script).await;
+    let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
+    let (app, server_task, engine_task) = remote_llm_app(
+        FakeTextBackend::default(),
+        serve_request(script, |request| remote_tx.send(request).unwrap()),
+    )
+    .await;
     let mut remote = post_json(app, uri, &body).await;
     finish_engine(engine_task).await;
     server_task.abort();
 
-    let (app, engine_task) = local_app(script).await;
+    let (local_tx, local_request) = tokio::sync::oneshot::channel();
+    let (app, engine_task) = local_app(serve_request(script, |request| {
+        local_tx.send(request).unwrap()
+    }))
+    .await;
     let mut local = post_json(app, uri, &body).await;
     finish_engine(engine_task).await;
+
+    let [remote_request, local_request] =
+        [remote_request.await, local_request.await].map(|request| EngineCoreRequest {
+            request_id: "<placeholder>".to_string(),
+            arrival_time: 0.0,
+            // The worker does not get the frontend's ID, so it makes its own.
+            external_req_id: None,
+            ..request.expect("the engine receives the request")
+        });
+    assert_eq!(
+        remote_request, local_request,
+        "GrpcLlm sends a different engine request"
+    );
 
     let [remote, local] = [&mut remote, &mut local].map(|(status, body)| {
         normalize(body);
@@ -394,8 +439,11 @@ async fn post_completion(app: axum::Router, body: serde_json::Value) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_completion_stops_on_a_stop_string_that_spans_tokens() {
-    let (app, server_task, engine_task) =
-        remote_llm_app(FakeTextBackend::default(), hello_until_aborted).await;
+    let (app, server_task, engine_task) = remote_llm_app(
+        FakeTextBackend::default(),
+        serve_request(hello_until_aborted, drop),
+    )
+    .await;
 
     let completion = post_completion(
         app,
@@ -446,7 +494,7 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
     let (llm, server_task, engine_task) = remote_llm(
         FakeTextBackend::default(),
         serve_control,
-        hello_until_aborted,
+        serve_request(hello_until_aborted, drop),
     )
     .await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
@@ -490,8 +538,11 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_completion_keeps_the_stop_string_on_request() {
-    let (app, server_task, engine_task) =
-        remote_llm_app(FakeTextBackend::default(), hello_until_aborted).await;
+    let (app, server_task, engine_task) = remote_llm_app(
+        FakeTextBackend::default(),
+        serve_request(hello_until_aborted, drop),
+    )
+    .await;
 
     let completion = post_completion(
         app,
@@ -536,7 +587,8 @@ async fn remote_llm_completion_stops_on_a_stop_string_without_a_worker_tokenizer
         skip_tokenizer_init: true,
         ..Default::default()
     };
-    let (app, server_task, engine_task) = remote_llm_app(worker, hello_until_aborted).await;
+    let (app, server_task, engine_task) =
+        remote_llm_app(worker, serve_request(hello_until_aborted, drop)).await;
 
     let completion = post_completion(
         app,
@@ -1182,8 +1234,11 @@ async fn remote_llm_messages_stream_matches_local() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_stream_disconnect_aborts_the_worker_request() {
-    let (mut app, server_task, engine_task) =
-        remote_llm_app(FakeTextBackend::default(), hello_prefix_until_aborted).await;
+    let (mut app, server_task, engine_task) = remote_llm_app(
+        FakeTextBackend::default(),
+        serve_request(hello_prefix_until_aborted, drop),
+    )
+    .await;
     let body = json!({
         "model": "test-model",
         "messages": chat_messages(),
@@ -1214,7 +1269,7 @@ async fn remote_llm_non_stream_disconnect_aborts_the_worker_request() {
     let (app, server_task, engine_task) =
         remote_llm_app(FakeTextBackend::default(), move |dealer, push| {
             boxed_test_future(async move {
-                let request_id = recv_add_request_id(dealer).await;
+                let request_id = recv_add_request(dealer).await.request_id;
                 send_h_and_then(push, &request_id, b"e").await;
                 generating_tx.send(()).expect("the test waits for generation");
                 expect_abort(dealer, request_id).await;
@@ -1238,13 +1293,13 @@ async fn remote_llm_non_stream_disconnect_aborts_the_worker_request() {
     server_task.abort();
 }
 
-/// Sends "h" and then finishes the next request with an engine error.
+/// Sends "h" and then finishes the request with an engine error.
 fn h_then_engine_error<'a>(
-    dealer: &'a mut DealerSocket,
+    _dealer: &'a mut DealerSocket,
     push: &'a mut PushSocket,
+    request_id: String,
 ) -> TestFuture<'a> {
     boxed_test_future(async move {
-        let request_id = recv_add_request_id(dealer).await;
         send_outputs(
             push,
             RequestBatchOutputs {
