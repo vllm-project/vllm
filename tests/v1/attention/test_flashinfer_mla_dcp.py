@@ -54,12 +54,12 @@ def test_flashinfer_mla_forward_uses_gathered_head_count(monkeypatch):
     impl.qk_rope_head_dim = 64
     impl.kv_cache_dtype = "auto"
 
-    attn_metadata = object.__new__(flashinfer_mla.FlashInferMLABackend)
-    attn_metadata.causal = True
-    attn_metadata.num_decode_tokens = 2
-    attn_metadata.num_decodes = 2
-    attn_metadata.max_seq_len = 1
-    attn_metadata.decode = flashinfer_mla.FlashInferMLADecodeMetadata(
+    backend = object.__new__(flashinfer_mla.FlashInferMLABackend)
+    backend.causal = True
+    backend.num_decode_tokens = 2
+    backend.num_decodes = 2
+    backend.max_seq_len = 1
+    backend.decode = flashinfer_mla.FlashInferMLADecodeMetadata(
         block_table=torch.zeros(2, 1, dtype=torch.int32),
         seq_lens=torch.ones(2, dtype=torch.int32),
         dcp_tot_seq_lens=None,
@@ -78,7 +78,7 @@ def test_flashinfer_mla_forward_uses_gathered_head_count(monkeypatch):
     monkeypatch.setattr(flashinfer_mla, "trtllm_batch_decode_with_kv_cache_mla", kernel)
     layer = MagicMock()
 
-    output, lse = attn_metadata.forward_mqa(layer, impl, query, kv_cache)
+    output, lse = backend.forward_mqa(layer, impl, query, kv_cache)
 
     assert kernel.call_args.kwargs["backend"] == "cute-dsl"
     assert output.shape == (2, 24, 512)
@@ -112,12 +112,12 @@ def test_flashinfer_mla_forward_uses_native_dcp_api(monkeypatch, causal, query_l
     block_table = torch.tensor([[10], [20]], dtype=torch.int32)
     seq_lens = torch.tensor([4, 5], dtype=torch.int32)
     global_causal_seq_lens = torch.tensor([31, 35], dtype=torch.int32)
-    attn_metadata = object.__new__(flashinfer_mla.FlashInferMLABackend)
-    attn_metadata.causal = causal
-    attn_metadata.num_decode_tokens = num_tokens
-    attn_metadata.num_decodes = num_reqs
-    attn_metadata.max_seq_len = 9
-    attn_metadata.decode = flashinfer_mla.FlashInferMLADecodeMetadata(
+    backend = object.__new__(flashinfer_mla.FlashInferMLABackend)
+    backend.causal = causal
+    backend.num_decode_tokens = num_tokens
+    backend.num_decodes = num_reqs
+    backend.max_seq_len = 9
+    backend.decode = flashinfer_mla.FlashInferMLADecodeMetadata(
         block_table=block_table,
         seq_lens=seq_lens,
         dcp_tot_seq_lens=global_causal_seq_lens,
@@ -149,7 +149,7 @@ def test_flashinfer_mla_forward_uses_native_dcp_api(monkeypatch, causal, query_l
     monkeypatch.setattr(flashinfer_mla, "_get_workspace_buffer", MagicMock())
     monkeypatch.setattr(flashinfer_mla, "trtllm_batch_decode_with_kv_cache_mla", kernel)
 
-    output, lse = attn_metadata.forward_mqa(MagicMock(), impl, query, kv_cache)
+    output, lse = backend.forward_mqa(MagicMock(), impl, query, kv_cache)
 
     call = kernel.call_args.kwargs
     assert call["query"].shape == (kernel_batch, kernel_query_len, 24, 576)

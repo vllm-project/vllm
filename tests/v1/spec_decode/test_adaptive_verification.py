@@ -11,13 +11,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from tests.v1.attention.utils import backend_instance
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
 )
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
@@ -204,21 +202,6 @@ def test_manager_checks_target_varlen_cudagraph_bound(
     width; draft-only groups are not checked."""
 
     def group(backend_name, layer_name, support, bound=None, mismatch=True):
-        class Builder(AttentionMetadataBuilder):
-            _cudagraph_support = support
-
-            def __init__(self):
-                pass
-
-            def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-                raise NotImplementedError
-
-            if bound is not None:
-
-                @classmethod
-                def get_varlen_cudagraph_max_query_len(cls, *_args):
-                    return bound
-
         backend = type(
             backend_name,
             (AttentionBackend,),
@@ -228,14 +211,15 @@ def test_manager_checks_target_varlen_cudagraph_bound(
                 ),
                 "get_name": staticmethod(lambda: backend_name),
                 "get_impl_cls": staticmethod(lambda: None),
-                "get_builder_cls": staticmethod(lambda: Builder),
+                "get_cudagraph_support": lambda self: support,
+                "get_varlen_cudagraph_max_query_len": lambda self: bound,
             },
         )
         return SimpleNamespace(
             layer_names=[layer_name],
             backend=backend,
             kv_cache_spec=None,
-            instances=[backend_instance(backend, Builder())],
+            instances=[object.__new__(backend)],
         )
 
     groups = [

@@ -785,26 +785,22 @@ class Attention(nn.Module, AttentionLayerBase):
 
 def get_attention_context(
     layer_name: str,
-) -> tuple[Any, "Attention | MLAAttention", torch.Tensor, Any]:
-    """The attention layer's `AttentionBackend.forward_context_entry` for the
-    current forward (None when the forward has no attention state), the layer,
-    its KV cache and its slot mapping."""
+) -> tuple["AttentionBackend | None", "Attention | MLAAttention", torch.Tensor, Any]:
+    """The attention layer's backend instance for the current forward (None when
+    the forward has no attention state), the layer, its KV cache and its slot
+    mapping."""
     forward_context: ForwardContext = get_forward_context()
     attn_backends = forward_context.attn_backends
     if isinstance(attn_backends, list):
         # Speculative decoding: [0] holds the base model's backends.
         attn_backends = attn_backends[0]
-    entry = (
-        None
-        if attn_backends is None
-        else attn_backends[layer_name].forward_context_entry
-    )
+    backend = None if attn_backends is None else attn_backends[layer_name]
     attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
     slot_mapping = forward_context.slot_mapping
     assert isinstance(slot_mapping, dict), (
         f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
     )
-    return entry, attn_layer, attn_layer.kv_cache, slot_mapping.get(layer_name)
+    return backend, attn_layer, attn_layer.kv_cache, slot_mapping.get(layer_name)
 
 
 def unified_kv_cache_update(
@@ -865,30 +861,16 @@ def unified_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
-    entry, self, kv_cache, _ = get_attention_context(layer_name)
+    backend, self, _, _ = get_attention_context(layer_name)
     if self.attention_state_layer_name is not None:
-        entry, self, kv_cache, _ = get_attention_context(
-            self.attention_state_layer_name
-        )
-    if isinstance(entry, AttentionBackend):
-        entry.forward(
-            self, self.impl, query, key, value, output, output_scale, output_block_scale
-        )
-    elif entry is None and self.attn_backend.get_builder_cls() is None:
+        backend, self, _, _ = get_attention_context(self.attention_state_layer_name)
+    if backend is None:
         # Profile run.
         self.impl.reserve_workspace()
         output.fill_(0)
     else:
-        self.impl.forward(
-            self,
-            query,
-            key,
-            value,
-            kv_cache,
-            entry,
-            output=output,
-            output_scale=output_scale,
-            output_block_scale=output_block_scale,
+        backend.forward(
+            self, self.impl, query, key, value, output, output_scale, output_block_scale
         )
 
 

@@ -57,7 +57,7 @@ class FlashAttnMLASparseBackend(SparseMLACommonBackend):
         return "FLASH_ATTN_MLA_SPARSE"
 
     @staticmethod
-    def get_impl_cls() -> type[MLAAttentionImpl[Any]]:
+    def get_impl_cls() -> type[MLAAttentionImpl]:
         return FlashAttnMLASparseImpl
 
     @classmethod
@@ -262,7 +262,7 @@ class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
         return "FLASH_ATTN_MLA_SPARSE_FA4"
 
     @staticmethod
-    def get_impl_cls() -> type[MLAAttentionImpl[Any]]:
+    def get_impl_cls() -> type[MLAAttentionImpl]:
         return FlashAttnMLASparseFA4Impl
 
     @classmethod

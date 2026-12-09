@@ -117,7 +117,7 @@ scores are those of the unrotated vectors.
 | Q/K/V chunk rotation for prefill | `octave_rotate` | `octave_attn.cu` |
 | Codebooks (`v_perm_b32` tables) and byte layout | — | `octave_format.cuh` |
 
-The metadata builder builds, on the device and without host syncs, the
+The backend's `prepare` builds, on the device and without host syncs, the
 per-query request and causal-length maps the kernels index by. They are what
 makes MTP verification batches (several query tokens per request, each with
 its own causal length) work without special cases, and they give cudagraph
@@ -151,7 +151,7 @@ and causal metadata. Dense prefill selects a path based on the chunk size,
 prefix length, query/head tiling, and available workspace. Streamed prefill
 reads the packed prefix directly. Expanded prefill unpacks the prefix for reuse
 across query positions. The packed path can run with one split and no split
-scratch. The metadata builder reserves shared workspace before graph capture.
+scratch. The backend reserves shared workspace before graph capture.
 RDNA4 also provides packed sparse attention for QSA.
 
 gfx1151 runs the gfx1100 WMMA kernels unchanged: it has the register file of

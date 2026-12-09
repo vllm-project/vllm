@@ -26,8 +26,6 @@ from vllm.config.model import ModelDType
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionImplBase,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     LayerConfig,
@@ -132,21 +130,6 @@ def create_common_attn_metadata(
     )
 
 
-def backend_instance(
-    backend: type[AttentionBackend],
-    builder: AttentionMetadataBuilder,
-    kv_cache_spec: Any = None,
-    vllm_config: Any = None,
-) -> AttentionBackend:
-    """An instance of `backend` driving `builder`, without running `__init__`."""
-    instance: Any = object.__new__(backend)
-    instance.metadata_builder = builder
-    instance.kv_cache_spec = kv_cache_spec or getattr(builder, "kv_cache_spec", None)
-    instance.vllm_config = vllm_config or getattr(builder, "vllm_config", None)
-    instance.attn_metadata = None
-    return instance
-
-
 def prepare_backend(
     backend: type[AttentionBackend],
     kv_cache_spec: Any,
@@ -172,40 +155,9 @@ def backend_forward(
     output: torch.Tensor,
 ) -> torch.Tensor:
     """Run `layer`'s attention through `instance` as the attention op does."""
-    entry = instance.forward_context_entry
-    if isinstance(entry, AttentionBackend):
-        layer.kv_cache = kv_cache
-        entry.forward(layer, impl, query, key, value, output)
-        return output
-    result = impl.forward(layer, query, key, value, kv_cache, entry, output=output)
-    return output if result is None else result
-
-
-def legacy_attn_backends(attn_metadata: Any) -> Any:
-    """`ForwardContext.attn_backends` entries that expose legacy metadata as
-    their `forward_context_entry`, as legacy backend instances do."""
-    if attn_metadata is None:
-        return None
-    if isinstance(attn_metadata, list):
-        return [legacy_attn_backends(view) for view in attn_metadata]
-    return {
-        name: SimpleNamespace(forward_context_entry=metadata)
-        for name, metadata in attn_metadata.items()
-    }
-
-
-def try_get_attention_backend(
-    backend: AttentionBackendEnum,
-) -> tuple[type[AttentionMetadataBuilder], type[AttentionImplBase]]:
-    """Try to get the attention backend class, skipping test if not found."""
-    try:
-        backend_class = backend.get_class()
-    except ImportError as e:
-        pytest.skip(f"{backend.name} not available: {e}")
-        raise AssertionError("unreachable") from None
-    builder_cls = backend_class.get_builder_cls()
-    assert builder_cls is not None, f"{backend.name} has no metadata builder"
-    return builder_cls, backend_class.get_impl_cls()
+    layer.kv_cache = kv_cache
+    instance.forward(layer, impl, query, key, value, output)
+    return output
 
 
 def try_backend_includes_kv_cache_update(
