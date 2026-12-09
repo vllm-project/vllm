@@ -19,7 +19,7 @@ from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
-    MLACommonMetadataBuilder,
+    MLACommonBackend,
 )
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -831,7 +831,7 @@ def _pcp_dcp_shard_rows(vllm_config: VllmConfig) -> int:
     dcp_world_size = parallel_config.decode_context_parallel_size
     interleave = parallel_config.cp_kv_cache_interleave_size
     rows = max(
-        MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(vllm_config),
+        MLACommonBackend.determine_chunked_prefill_workspace_size(vllm_config),
         vllm_config.model_config.max_model_len,
     )
     return cdiv(rows, dcp_world_size * interleave) * interleave
