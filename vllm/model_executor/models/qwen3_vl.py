@@ -2360,8 +2360,13 @@ class Qwen3VLForConditionalGeneration(
                 if self.vision_pruning_method == "rate":
                     # Prune image embeddings via RATE; retained embeddings
                     # keep their original (unpruned-grid) mrope positions.
+                    # Score only the main merger output columns: the
+                    # DeepStack feature channels appended after hidden_size
+                    # would otherwise dominate the similarity and skew
+                    # selection (see PR #60963 discussion).
+                    hidden_size = self.config.text_config.hidden_size
                     retention_mask = compute_retention_mask_rate(
-                        emb, q=self.vision_pruning_rate
+                        emb[:, :hidden_size], q=self.vision_pruning_rate
                     )
                 positions = async_tensor_h2d(
                     compute_mrope_for_media(size, merge_size), emb.device
