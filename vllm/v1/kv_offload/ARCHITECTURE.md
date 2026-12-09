@@ -39,7 +39,7 @@ Native offload core
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
-| CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
+| CPU primary tier manager | Physical slot pool, key refcounts, prepare/complete; a key owns one or more slots, with eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |

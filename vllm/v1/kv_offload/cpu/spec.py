@@ -187,6 +187,14 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.replicated_layout = (
             config.replicated_layout or any(g.replicated_layout for g in config.groups)
         ) and self._uses_shared_region()
+        self._group_slot_counts = (
+            {
+                g.group_id: 1 if g.replicated_layout else world_size
+                for g in config.groups
+            }
+            if self.replicated_layout and not config.replicated_layout
+            else {}
+        )
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
             # Replicated workers share one row per host. The configured budget
@@ -197,10 +205,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
             if self.replicated_layout and not config.replicated_layout:
-                kv_bytes_per_block = max(
-                    g.kv_bytes_per_block * (1 if g.replicated_layout else world_size)
-                    for g in config.groups
-                )
+                kv_bytes_per_block = max(g.kv_bytes_per_block for g in config.groups)
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
             # calculate cpu_page_size_per_worker
@@ -237,7 +242,10 @@ class CPUOffloadingSpec(OffloadingSpec):
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
 
         self.cpu_info = CPUOffloadingInfo.from_config(
-            config, self.num_chunks, self.kv_bytes_per_chunk * region_copies
+            config,
+            self.num_chunks,
+            self.kv_bytes_per_chunk * region_copies,
+            group_slot_counts=self._group_slot_counts,
         )
 
         # scheduler-side
@@ -275,7 +283,9 @@ class CPUOffloadingSpec(OffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         if not self._manager:
             self._manager = CPUOffloadingManager(
-                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
+                num_chunks=self.num_chunks,
+                group_slot_counts=self._group_slot_counts,
+                **self._cpu_manager_kwargs(),
             )
         return self._manager
 

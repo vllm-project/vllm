@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -285,6 +286,7 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        rank: int = 0,
     ):
         """Initialize a CopyPlanner.
 
@@ -296,10 +298,12 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
+            rank: worker index selecting this rank's CPU slot IDs.
 
         """
         assert len(cpu_rows) > 0
 
+        self.rank = rank
         self.cpu_rows = cpu_rows
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
@@ -499,7 +503,12 @@ class CopyPlanner:
         """Fill the copy descriptors of one transfer.
 
         Returns (number of descriptors filled, bytes they copy)."""
-        cpu_blocks = cpu_spec.block_ids
+        cpu_blocks = (
+            cpu_spec.rank_chunk_ids[self.rank]
+            if isinstance(cpu_spec, CPULoadStoreSpec)
+            and cpu_spec.rank_chunk_ids is not None
+            else cpu_spec.block_ids
+        )
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
 
@@ -547,6 +556,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        rank: int = 0,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -560,6 +570,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
             engine: copy engine for this direction.
+            rank: worker index selecting this rank's CPU slot IDs.
 
         """
         for cpu_tensor in cpu_tensors:
@@ -572,6 +583,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            rank,
         )
         # Kept alive while their rows are addressed.
         self.cpu_tensors = cpu_tensors
@@ -806,11 +818,7 @@ class CPUOffloadingWorker(OffloadingWorker):
             cpu_refs = []
             for group, refs in zip(groups, kv_caches.group_data_refs):
                 assert sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
-                offset = (
-                    (0 if group.replicated_layout else rank)
-                    * group.kv_bytes_per_block
-                    * blocks_per_chunk
-                )
+                offset = 0
                 group_refs = []
                 for ref in refs:
                     group_refs.append(replace(ref, tensor_idx=len(cpu_tensors)))
@@ -869,6 +877,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                 layer_refs_per_group=refs,
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
+                rank=rank,
                 engine=self._runtime.create_copy_engine(
                     device_to_cpu=device_to_cpu,
                     host_memory_is_pinned=host_memory_is_pinned,

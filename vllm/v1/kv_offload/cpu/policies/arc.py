@@ -211,10 +211,11 @@ class ARCCachePolicy(CachePolicy):
             return []
 
         # Collect candidates atomically: simulate T1 size changes as we select,
-        # but do not modify actual data structures until all n are found.
+        # but do not modify actual data structures until enough slots are found.
         candidates: list[
             tuple[OffloadKey, ChunkStatus, bool]
         ] = []  # (key, chunk, from_t1)
+        num_slots = 0
         virtual_t1_size = len(self.t1)
         target_t1_size = int(self.target_t1_size)
         # Scan each list monotonically within an eviction class.
@@ -340,7 +341,7 @@ class ARCCachePolicy(CachePolicy):
                 owner_iters.clear()
                 owners_scanned.clear()
 
-            while len(candidates) < n:
+            while num_slots < n:
                 entry = None
                 from_t1 = virtual_t1_size >= target_t1_size
                 if from_t1:
@@ -356,16 +357,17 @@ class ARCCachePolicy(CachePolicy):
 
                 key, chunk = entry
                 candidates.append((key, chunk, from_t1))
+                num_slots += chunk.num_slots
                 if from_t1:
                     virtual_t1_size -= 1
 
-            if len(candidates) == n:
+            if num_slots >= n:
                 break
 
-        if len(candidates) < n:
+        if num_slots < n:
             return None
 
-        # Apply all evictions now that we know n candidates exist.
+        # Apply all evictions now that we have enough slots.
         result: list[tuple[OffloadKey, ChunkStatus]] = []
         for key, chunk, from_t1 in candidates:
             if from_t1:
