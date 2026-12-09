@@ -10508,7 +10508,7 @@ async fn chat_completions_reject_request_body_above_configured_limit() {
         .await
         .expect("call app");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("length limit exceeded"), "{body}");
@@ -10556,6 +10556,126 @@ async fn chat_completions_accept_request_body_above_default_limit_when_unlimited
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     engine_task.await.expect("mock engine task");
+}
+
+/// Compress `body` with the `Content-Encoding` coding `encoding`.
+async fn encode_request_body(encoding: &str, body: &[u8]) -> Vec<u8> {
+    use async_compression::tokio::bufread::{BrotliEncoder, GzipEncoder, ZlibEncoder, ZstdEncoder};
+    use tokio::io::AsyncReadExt as _;
+
+    let mut encoded = Vec::new();
+    let read = match encoding {
+        "gzip" => GzipEncoder::new(body).read_to_end(&mut encoded).await,
+        // HTTP `deflate` is the zlib format (RFC 9110).
+        "deflate" => ZlibEncoder::new(body).read_to_end(&mut encoded).await,
+        "br" => BrotliEncoder::new(body).read_to_end(&mut encoded).await,
+        "zstd" => ZstdEncoder::new(body).read_to_end(&mut encoded).await,
+        _ => panic!("unknown encoding {encoding}"),
+    };
+    read.expect("encode request body");
+    encoded
+}
+
+async fn post_encoded(
+    app: &mut axum::Router,
+    uri: &str,
+    encoding: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("content-encoding", encoding)
+                .body(Body::from(body))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, headers, json)
+}
+
+/// A compressed body reaches the handler as the same JSON as a plain one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_decodes_compressed_request_bodies() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "Hello world" });
+    let (status, plain) = post_json(&mut app, "/tokenize", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+
+    for encoding in ["gzip", "deflate", "br", "zstd", "identity"] {
+        let body = request.to_string().into_bytes();
+        let body = match encoding {
+            "identity" => body,
+            _ => encode_request_body(encoding, &body).await,
+        };
+        let (status, _, decoded) = post_encoded(&mut app, "/tokenize", encoding, body).await;
+        assert_eq!((status, &decoded), (StatusCode::OK, &plain), "{encoding}");
+    }
+}
+
+/// The request body limit caps both the decoded body and the encoded bytes,
+/// including encoded bytes that decode to nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_limit_caps_encoded_and_decoded_bytes() {
+    const LIMIT: usize = 1024;
+    let (chat, _engine_task) = test_chat_with_engine_outputs(
+        b"engine-openai-encoded-body-limit",
+        default_stream_output_specs(),
+    )
+    .await;
+    let mut app = build_router(Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                request_body_limit_bytes: Some(LIMIT),
+                ..Default::default()
+            },
+        ),
+    ));
+    let tokenize = |prompt: String| {
+        json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt })
+            .to_string()
+            .into_bytes()
+    };
+
+    let small = encode_request_body("zstd", &tokenize("hello".to_string())).await;
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", small.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let decoded_over = encode_request_body("zstd", &tokenize("a".repeat(LIMIT))).await;
+    assert!(decoded_over.len() < LIMIT);
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", decoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+
+    // A zstd skippable frame (magic 0x184D2A5?, little-endian length, payload)
+    // decodes to no output, so only the encoded cap rejects it.
+    let mut encoded_over = small;
+    encoded_over.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
+    encoded_over.extend_from_slice(&(LIMIT as u32).to_le_bytes());
+    encoded_over.extend(std::iter::repeat_n(0, LIMIT));
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", encoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}"#]].assert_eq(&body.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_with_malformed_encoding_is_rejected() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hi" }).to_string();
+
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "gzip", request.into_bytes()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: Invalid gzip header","type":"Bad Request","param":null,"code":400}}"#]].assert_eq(&body.to_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
