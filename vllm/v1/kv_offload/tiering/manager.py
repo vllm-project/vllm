@@ -1184,12 +1184,18 @@ class TieringOffloadingManager(OffloadingManager):
     def _plan_has_pending_key(self, state: RequestState) -> bool:
         """Whether a committed key has not landed yet.
 
-        Every readable plan key is pinned: the commit pins what is readable,
-        and each landing pins the key for every plan holding it. So a plan
-        with fewer pins than keys still waits on one (or one is gone, which the
-        next commit refuses).
+        A plan whose keys are all pinned waits on nothing. Otherwise an
+        unpinned key may be in flight, or resident or gone once the plan's
+        pins were released, so check where each one is.
         """
-        return len(state.plan_sources) > len(state.commit_pins)
+        if len(state.plan_sources) == len(state.commit_pins):
+            return False
+        return any(
+            self._locate(key, state.req_context, promote=False)[0]
+            is LookupResult.HIT_PENDING
+            for key in state.plan_sources
+            if key not in state.commit_pins
+        )
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
