@@ -231,9 +231,14 @@ class EngineCore:
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
             # Workers send KV transfer reports through the channel, not with
             # step outputs.
-            addresses = self.collective_rpc("init_kv_connector_channel")
+            engine_id = os.urandom(16)
+            addresses = self.collective_rpc(
+                "init_kv_connector_channel", args=(engine_id,)
+            )
             if worker_addresses := [a for a in addresses if a is not None]:
-                self.kv_channel = KVConnectorChannelReceiver(worker_addresses)
+                self.kv_channel = KVConnectorChannelReceiver(
+                    worker_addresses, engine_id
+                )
         if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 

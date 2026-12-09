@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import zmq
 
 import vllm.v1.worker.gpu.kv_connector as kv_connector_module
 from vllm.config import KVTransferConfig, ParallelConfig
@@ -159,6 +160,9 @@ class _WorkerMeta(KVConnectorWorkerMetadata):
         raise NotImplementedError
 
 
+_ENGINE_ID = b"engine-core"
+
+
 def _connector_with_channel(
     monkeypatch: pytest.MonkeyPatch,
     *results: KVConnectorTransferResults,
@@ -171,9 +175,9 @@ def _connector_with_channel(
         *results,
         *(KVConnectorTransferResults() for _ in range(8)),
     ]
-    address = connector.init_channel(rank=0)
+    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
     assert address is not None
-    return connector, KVConnectorChannelReceiver([address])
+    return connector, KVConnectorChannelReceiver([address], _ENGINE_ID)
 
 
 def _empty_output():
@@ -213,6 +217,42 @@ def test_results_reach_the_engine_through_the_channel(
     reports = channel.take(fence)
     assert [r.finished_recving for r in reports] == [{"a"}, {"b"}]
     assert reports[1].finished_sending == {"c"}
+
+
+def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
+    """A report sent before the engine core connects waits for it, and another
+    peer connected to the worker's end receives nothing."""
+    connector = _make_connector(monkeypatch, [], polls=True)
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    backend.get_transfer_results.side_effect = None
+    backend.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"a"}
+    )
+    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
+    assert address is not None
+    stranger = zmq.Context.instance().socket(zmq.DEALER)
+    stranger.setsockopt(zmq.PROBE_ROUTER, 1)
+    stranger.connect(address)
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+
+    sending = threading.Event()
+    channels: list[KVConnectorChannelReceiver] = []
+
+    def connect_engine_core():
+        sending.wait()
+        channels.append(KVConnectorChannelReceiver([address], _ENGINE_ID))
+
+    thread = threading.Thread(target=connect_engine_core)
+    thread.start()
+    sending.set()
+    fence = connector.poll()
+    thread.join()
+
+    [report] = channels[0].take(fence)
+    assert report.finished_recving == {"a"}
+    assert not stranger.poll(0)
+    stranger.close(linger=0)
 
 
 def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch):

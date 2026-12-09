@@ -86,7 +86,7 @@ class KVConnector:
     def poll(self, step_bound: bool = False) -> dict[int, int] | None:
         return None
 
-    def init_channel(self, rank: int) -> str | None:
+    def init_channel(self, rank: int, engine_id: bytes) -> str | None:
         """Start sending transfer results through the connector channel;
         returns the address of this worker's end."""
         return None
@@ -281,8 +281,8 @@ class ActiveKVConnector(KVConnector):
         kv_connector_output = self.post_forward(finished_req_ids)
         return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
-    def init_channel(self, rank: int) -> str | None:
-        self._channel = KVConnectorChannelSender(self.vllm_config, rank)
+    def init_channel(self, rank: int, engine_id: bytes) -> str | None:
+        self._channel = KVConnectorChannelSender(self.vllm_config, rank, engine_id)
         return self._channel.address
 
     def next_poll_time(self) -> float | None:

@@ -50,6 +50,10 @@ class KVConnector:
     def next_poll_time(self) -> float | None:
         return None
 
+    def init_channel(self, rank: int, engine_id: bytes) -> str | None:
+        # Results are reported with step outputs.
+        return None
+
     def set_disabled(self, disabled: bool) -> None:
         pass
 

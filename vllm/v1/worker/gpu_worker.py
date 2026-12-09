@@ -1536,8 +1536,8 @@ class Worker(WorkerBase):
             return self.model_runner.pool()
         return None
 
-    def init_kv_connector_channel(self) -> str | None:
-        return self.model_runner.kv_connector.init_channel(self.rank)
+    def init_kv_connector_channel(self, engine_id: bytes) -> str | None:
+        return self.model_runner.kv_connector.init_channel(self.rank, engine_id)
 
     def next_kv_transfer_poll_time(self) -> float | None:
         return self.model_runner.kv_connector.next_poll_time()

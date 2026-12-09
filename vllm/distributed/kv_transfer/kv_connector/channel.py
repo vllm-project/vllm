@@ -9,13 +9,17 @@ applied with that step's output, which names it in its fence, and the worker's
 later reports wait for it. Every other report is applied with the first step
 output processed after it arrives.
 
-Like the worker response queue, each worker binds its end and the engine core
-connects to the addresses the workers report.
+Each worker binds a ROUTER socket that sends only to the engine core's
+routing id, and the engine core connects one DEALER socket with that id to the
+addresses the workers report. As with the worker response queue, a process
+only decodes messages from connections it opened, and other peers that connect
+to a worker receive nothing.
 """
 
 import pickle
 import queue
 import threading
+import time
 from collections import defaultdict, deque
 from typing import NamedTuple
 
@@ -83,7 +87,7 @@ class KVReportStreams:
 class KVConnectorChannelSender:
     """Worker end. Not thread-safe: used only by the thread that runs the model."""
 
-    def __init__(self, vllm_config: VllmConfig, rank: int):
+    def __init__(self, vllm_config: VllmConfig, rank: int, engine_id: bytes):
         parallel_config = vllm_config.parallel_config
         local_only = (
             parallel_config.nnodes_within_dp == 1
@@ -92,11 +96,16 @@ class KVConnectorChannelSender:
         self._socket = make_zmq_socket(
             zmq.Context.instance(),
             get_open_zmq_ipc_path() if local_only else get_tcp_uri(get_ip(), 0),
-            zmq.PUSH,
+            zmq.ROUTER,
             bind=True,
             linger=0,
         )
+        # Fail instead of dropping reports while the engine core is not connected.
+        self._socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
+        # Peers send nothing but the engine core's connection probe.
+        self._socket.setsockopt(zmq.RCVHWM, 1)
         self.address: str = self._socket.getsockopt(zmq.LAST_ENDPOINT).decode()
+        self._engine_id = engine_id
         self._rank = rank
         self._seq = 0
 
@@ -106,21 +115,38 @@ class KVConnectorChannelSender:
         """Send a report; returns the fence that names it."""
         self._seq += 1
         message = KVReport(self._rank, self._seq, step_bound, report)
-        self._socket.send(
-            pickle.dumps(tuple(message), protocol=pickle.HIGHEST_PROTOCOL),
-            copy=False,
-        )
-        return {self._rank: self._seq}
+        payload = pickle.dumps(tuple(message), protocol=pickle.HIGHEST_PROTOCOL)
+        deadline = time.monotonic() + _FENCE_TIMEOUT_S
+        while True:
+            try:
+                self._socket.send_multipart([self._engine_id, payload], copy=False)
+                return {self._rank: self._seq}
+            except zmq.ZMQError as e:
+                if e.errno != zmq.EHOSTUNREACH:
+                    raise
+            # The engine core's connection announces itself with an empty
+            # message; anything that arrives is discarded unread.
+            timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if not self._socket.poll(timeout_ms):
+                raise RuntimeError(
+                    f"The engine core did not connect to the KV connector "
+                    f"channel within {_FENCE_TIMEOUT_S} s"
+                )
+            self._socket.recv_multipart()
 
 
 class KVConnectorChannelReceiver:
     """Engine-core end. A background thread receives the reports; the engine
     core takes them on its own thread."""
 
-    def __init__(self, worker_addresses: list[str]):
+    def __init__(self, worker_addresses: list[str], engine_id: bytes):
         self._ctx = zmq.Context()
         # Only the receiver thread uses the socket once it starts.
-        socket = self._ctx.socket(zmq.PULL)
+        socket = self._ctx.socket(zmq.DEALER)
+        socket.setsockopt(zmq.ROUTING_ID, engine_id)
+        # Each new connection sends an empty message, which tells the worker
+        # that it can send.
+        socket.setsockopt(zmq.PROBE_ROUTER, 1)
         socket.setsockopt(zmq.RCVHWM, 0)
         socket.setsockopt(zmq.LINGER, 0)
         for address in worker_addresses:

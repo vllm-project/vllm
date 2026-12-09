@@ -4,12 +4,13 @@ import os
 from collections.abc import Callable
 from concurrent.futures import Future
 from multiprocessing import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import (
     aiter_requires_tcp_store,
@@ -24,6 +25,9 @@ from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.serial_utils import run_method
 from vllm.v1.worker.worker_base import WorkerWrapperBase
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
 
 
 class AsyncOutputFuture(Future):
@@ -140,6 +144,11 @@ class UniProcExecutor(Executor):
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.collective_rpc("take_draft_token_ids", single_value=True)
+
+    def init_kv_output_aggregator(self, connector: "KVConnectorBase") -> None:
+        # The engine hears only from its own worker, also when an external
+        # launcher runs one engine per rank.
+        self.kv_output_aggregator = KVOutputAggregator(expected_finished_count=1)
 
     def check_health(self) -> None:
         # UniProcExecutor will always be healthy as long as
