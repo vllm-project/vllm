@@ -1411,13 +1411,23 @@ class AsyncLLM(EngineClient):
 
     async def wait_for_requests_to_drain(self, drain_timeout: int = 300):
         """Wait for all requests to be drained."""
+        parallel_config = self.vllm_config.parallel_config
+        if (
+            parallel_config.data_parallel_external_lb
+            and len(self.engine_core.live_dp_ranks) < parallel_config.data_parallel_size
+        ):
+            # Survivors keep stepping dummy batches until the topology commits.
+            requests_pending = self.get_num_unfinished_requests
+        else:
+            requests_pending = self.engine_core.dp_engines_running
+
         start_time = time.time()
         while time.time() - start_time < drain_timeout:
-            if not self.engine_core.dp_engines_running():
-                logger.info("Engines are idle, requests have been drained")
+            if not requests_pending():
+                logger.info("Requests have been drained")
                 return
 
-            logger.info("Engines are still running, waiting for requests to drain...")
+            logger.info("Waiting for remaining requests to drain before scaling...")
             await asyncio.sleep(1)  # Wait 1 second before checking again
 
         raise TimeoutError(
@@ -1449,7 +1459,7 @@ class AsyncLLM(EngineClient):
             await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self, new_data_parallel_size: int, drain_timeout: int
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = len(self.engine_core.live_dp_ranks)
@@ -1460,7 +1470,8 @@ class AsyncLLM(EngineClient):
             )
             return
 
-        # Recreate stat loggers before new engines start sending stats.
+        # recreate stat loggers before the new engines start: they send
+        # scheduler stats as soon as they come up.
         if new_data_parallel_size > old_data_parallel_size and self.log_stats:
             # TODO(rob): fix this after talking with Ray team.
             # This resets all the prometheus metrics since we
@@ -1535,7 +1546,7 @@ class AsyncLLM(EngineClient):
                         target = await asyncio.to_thread(
                             self.engine_core.prepare_ft_scale_up, request
                         )
-                        await self._scale_elastic_ep(target)
+                        await self._scale_elastic_ep(target, 300)
                     else:
                         result = await self.engine_core.handle_fault(request)
             except Exception as exc:

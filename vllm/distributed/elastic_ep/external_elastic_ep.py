@@ -15,11 +15,7 @@ import msgspec.msgpack
 import zmq
 
 from vllm.logger import init_logger
-from vllm.utils.network_utils import (
-    get_ip,
-    make_zmq_socket,
-    zmq_socket_ctx,
-)
+from vllm.utils.network_utils import get_ip, make_zmq_socket, zmq_socket_ctx
 from vllm.v1.engine import (
     ReconfigureDistributedRequest,
     ReconfigureRankType,
@@ -310,6 +306,7 @@ class _PreparedExternalElasticEPScale:
     bootstrap: ReconfigureDistributedRequest
     dp_rank: int
     num_redundant_experts: int
+    scale_up: bool
     handshake_server: ExternalElasticEPScaleUpHandshakeServer | None
 
 
@@ -406,6 +403,7 @@ class ExternalElasticEPScaleCoordinator:
     def _setup_reconfig_bootstrap(self) -> tuple[str, int]:
         from vllm.distributed.utils import create_tcp_store
 
+        self.control_store_ref = getattr(self.client, "_coord_store", None)
         ip = self.client.vllm_config.parallel_config.data_parallel_master_ip
         # Keep the serving configuration on the old store until commit succeeds.
         self.reconfig_store_ref = create_tcp_store(
@@ -551,7 +549,6 @@ class ExternalElasticEPScaleCoordinator:
                     "Another external Elastic EP scaling operation is already active."
                 )
 
-        self.control_store_ref = getattr(self.client, "_coord_store", None)
         if 0 not in existing_dp_ranks:
             ip, _ = get_control_store_address(self.client)
             coord_store_port = 0
@@ -683,28 +680,22 @@ class ExternalElasticEPScaleCoordinator:
 
     def _publish_error(
         self,
-        epoch: str,
+        prepared: _PreparedExternalElasticEPScale,
         error: BaseException,
-        *stores: Any,
     ) -> None:
-        for store in stores:
-            if store is not None:
-                with contextlib.suppress(Exception):
-                    store.set(
-                        self.key(epoch, "error"),
-                        (str(error) or type(error).__name__).encode(),
-                    )
-                    self._set_phase(store, epoch, ExternalElasticEPScalePhase.FAILED)
+        error_key = self.key(prepared.epoch, "error")
+        error_payload = (str(error) or type(error).__name__).encode()
+        for store in (prepared.control_store, prepared.reconfig_store):
+            with contextlib.suppress(Exception):
+                store.set(error_key, error_payload)
+                self._set_phase(
+                    store, prepared.epoch, ExternalElasticEPScalePhase.FAILED
+                )
 
     def abort(self, error: str) -> None:
         prepared = self.prepared_scale
         if prepared is not None:
-            self._publish_error(
-                prepared.epoch,
-                RuntimeError(error),
-                prepared.control_store,
-                prepared.reconfig_store,
-            )
+            self._publish_error(prepared, RuntimeError(error))
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
             self.prepared_scale = None
 
@@ -758,16 +749,13 @@ class ExternalElasticEPScaleCoordinator:
             f"new_data_parallel_size {new_data_parallel_size} must be "
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
-        if (
-            new_data_parallel_size < cur_data_parallel_size
-            and existing_dp_ranks != list(range(cur_data_parallel_size))
-        ):
-            raise ValueError(
-                "Planned scale-down with sparse surviving ranks is not supported; "
-                "restore the full topology first."
-            )
         scale_up = new_data_parallel_size > cur_data_parallel_size
-        if scale_up and cur_data_parallel_size < original_size:
+        if cur_data_parallel_size < original_size:
+            if not scale_up:
+                raise ValueError(
+                    "Planned scale-down after fault recovery requires restoring "
+                    "the full topology first."
+                )
             if new_data_parallel_size < original_size:
                 raise ValueError(
                     f"Restore at least {original_size} DP ranks after a fault."
@@ -833,13 +821,9 @@ class ExternalElasticEPScaleCoordinator:
                 bootstrap.new_data_parallel_master_ip,
                 bootstrap.coord_store_port,
             )
-            if dp_rank < bootstrap.new_data_parallel_size:
-                reconfig_request = msgspec.structs.replace(
-                    bootstrap,
-                    new_data_parallel_rank=dp_rank,
-                )
+            if scale_up or dp_rank < bootstrap.new_data_parallel_size:
                 await self.client.call_utility_async(
-                    "reinitialize_distributed", reconfig_request
+                    "reinitialize_distributed", bootstrap
                 )
 
             if bootstrap.coordinator_addresses is not None:
@@ -863,20 +847,33 @@ class ExternalElasticEPScaleCoordinator:
                 bootstrap=bootstrap,
                 dp_rank=dp_rank,
                 num_redundant_experts=num_redundant_experts,
+                scale_up=scale_up,
                 handshake_server=handshake_server,
             )
         except BaseException as e:
             self.prepared_scale = None
             if epoch is not None:
                 self.active_epoch = epoch
-                self._publish_error(
-                    epoch,
-                    e,
-                    control_store,
+                error_key = self.key(epoch, "error")
+                error_payload = (str(e) or type(e).__name__).encode()
+                with contextlib.suppress(Exception):
+                    control_store.set(error_key, error_payload)
+                    self._set_phase(
+                        control_store, epoch, ExternalElasticEPScalePhase.FAILED
+                    )
+                failed_reconfig_store = (
                     reconfig_store
                     if reconfig_store is not None
-                    else self.reconfig_store_ref,
+                    else self.reconfig_store_ref
                 )
+                if failed_reconfig_store is not None:
+                    with contextlib.suppress(Exception):
+                        failed_reconfig_store.set(error_key, error_payload)
+                        self._set_phase(
+                            failed_reconfig_store,
+                            epoch,
+                            ExternalElasticEPScalePhase.FAILED,
+                        )
             self._stop_handshake_server(handshake_server, suppress_errors=True)
             raise
 
@@ -888,7 +885,9 @@ class ExternalElasticEPScaleCoordinator:
         bootstrap = prepared.bootstrap
         assert bootstrap.existing_dp_ranks is not None
         master = prepared.dp_rank == bootstrap.existing_dp_ranks[0]
-        remaining = prepared.dp_rank < bootstrap.new_data_parallel_size
+        remaining = prepared.scale_up or (
+            prepared.dp_rank < bootstrap.new_data_parallel_size
+        )
         try:
             await self._wait_for_commit_ready(prepared)
             for store in (prepared.control_store, prepared.reconfig_store):
@@ -932,9 +931,7 @@ class ExternalElasticEPScaleCoordinator:
                 prepared.handshake_server, suppress_errors=False
             )
         except BaseException as e:
-            self._publish_error(
-                prepared.epoch, e, prepared.control_store, prepared.reconfig_store
-            )
+            self._publish_error(prepared, e)
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
             raise
         finally:

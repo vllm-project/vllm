@@ -596,6 +596,9 @@ def test_scale_down_removes_dead_rank_and_recovers(
     """
     monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv(
+        "VLLM_ELASTIC_EP_DRAIN_REQUESTS", "1" if quantization is None else "0"
+    )
     dp_size = 4
     eplb_args = [
         "--enable-elastic-ep",

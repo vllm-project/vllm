@@ -542,9 +542,10 @@ class NixlEPAll2AllManager(All2AllManagerBase):
                 state.pending_activation_ranks.update(joining)
 
     def commit_ep_size(self) -> None:
+        """Commit the staged EP size to the active communication set."""
         with NixlEPAll2AllManager._lock:
+            assert NixlEPAll2AllManager._buffer is not None
             state = NixlEPAll2AllManager._buffer
-            assert state is not None
             state.buffer.set_tcp_store_group(self.tcp_store_group.store)
             self._disconnect_ranks(state.connected_ranks - set(range(self.world_size)))
             self.stage_ep_size()

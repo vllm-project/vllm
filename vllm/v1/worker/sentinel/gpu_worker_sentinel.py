@@ -19,7 +19,6 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
-from vllm.distributed.eplb.eplb_communicator import NixlEplbCommunicator
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
@@ -225,11 +224,6 @@ class WorkerSentinel:
             )
 
         self._redistribute_experts(dead_ep_ranks)
-
-        for model_state in model_runner.eplb_state.model_states.values():
-            communicator = model_state.communicator
-            if isinstance(communicator, NixlEplbCommunicator):
-                communicator.retire_peers(dead_ep_ranks)
 
         retired = []
         for group in (get_dp_group(), get_ep_group(), get_eplb_group()):
