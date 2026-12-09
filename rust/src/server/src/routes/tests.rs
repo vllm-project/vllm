@@ -6390,6 +6390,71 @@ async fn openai_rejects_activation_scores_without_monitor() {
     engine_task.await.expect("mock engine task");
 }
 
+/// Like Python, which types the field `bool`, an omitted or `false`
+/// `return_activation_scores` asks for no scores, and an explicit `null` is a
+/// 400 rather than meaning `false`. The engine does not answer a `null` body,
+/// so one that gets past the check times out instead of hanging the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_rejects_null_return_activation_scores() {
+    let mut results = Vec::new();
+    for endpoint in ["/v1/completions", "/v1/chat/completions"] {
+        for value in [None, Some(json!(false)), Some(serde_json::Value::Null)] {
+            let mut body = json!({"max_tokens": 4});
+            if let Some(value) = &value {
+                body["return_activation_scores"] = value.clone();
+            }
+            let reaches_engine = value != Some(serde_json::Value::Null);
+            let response = openai_response_from_engine_script(
+                endpoint,
+                openai_request_body(endpoint, body),
+                default_ready_response(),
+                FakeChatBackend::new(),
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        if !reaches_engine {
+                            return;
+                        }
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        let params = request.sampling_params.as_ref().expect("sampling params");
+                        assert!(!params.return_activation_scores);
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![request_output(
+                                    &request.request_id,
+                                    bytes_to_token_ids(b"ok"),
+                                    Some(EngineCoreFinishReason::Length),
+                                )],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
+                    })
+                },
+            );
+            let (status, text) = tokio::time::timeout(Duration::from_secs(10), response)
+                .await
+                .expect("a rejected body never reaches the engine");
+            let json: serde_json::Value = serde_json::from_str(&text).expect("json body");
+            let value = value.map_or("omitted".to_string(), |value| value.to_string());
+            results.push(format!(
+                "{endpoint} {value}: {status} {}",
+                json["error"]["param"]
+            ));
+        }
+    }
+    expect_test::expect![[r#"
+        /v1/completions omitted: 200 OK null
+        /v1/completions false: 200 OK null
+        /v1/completions null: 400 Bad Request "body.return_activation_scores"
+        /v1/chat/completions omitted: 200 OK null
+        /v1/chat/completions false: 200 OK null
+        /v1/chat/completions null: 400 Bad Request "body.return_activation_scores""#]].assert_eq(&results.join("\n"));
+}
+
 /// Activation scores follow the metadata gating of `token_ids`: with hidden
 /// reasoning, streamed updates that touch the reasoning carry neither, while
 /// purely visible updates carry both, and a collected response that produced

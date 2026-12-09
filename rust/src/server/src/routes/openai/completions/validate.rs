@@ -29,10 +29,7 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         );
     }
 
-    if request.return_activation_scores == Some(true)
-        && request.echo
-        && request.max_tokens == Some(0)
-    {
+    if request.return_activation_scores && request.echo && request.max_tokens == Some(0) {
         bail_invalid_request!(
             param = "return_activation_scores",
             "`return_activation_scores` is not supported when `echo=True` and \

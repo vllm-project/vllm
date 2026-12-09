@@ -233,8 +233,10 @@ pub struct CompletionRequest {
     /// Skip the first N prompt tokens from the returned routed-expert rows.
     pub routed_experts_prompt_start: Option<u32>,
 
-    /// Return activation monitor scores for each generated token.
-    pub return_activation_scores: Option<bool>,
+    /// Return activation monitor scores for each generated token. Python types
+    /// this `bool`, so an explicit `null` is rejected.
+    #[serde(default)]
+    pub return_activation_scores: bool,
 
     /// Salt for prefix cache isolation in multi-user environments
     pub cache_salt: Option<String>,
