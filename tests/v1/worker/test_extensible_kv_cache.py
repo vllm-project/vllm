@@ -655,6 +655,137 @@ def test_block_outermost_views_have_mapped_memory_past_their_start(vmm, num_laye
 
 
 @requires_cuda
+def test_block_outermost_min_committed_addresses_only_null_block(vmm):
+    """At min_committed_blocks under a block-outermost layout, block 1 is
+    guard padding for block 0's views, so only the null block is addressable."""
+    device = torch.device("cuda")
+    for layout, expected_min in [
+        (KVCacheLayout.BLNHC, 2),
+        (KVCacheLayout.LBNHC, 1),
+    ]:
+        config, _ = _make_config(layout)
+        kv_cache = ExtensibleKVCache(config, device, layout)
+        try:
+            allocate_kv_cache(config, device, layout, allocate=kv_cache.allocate)
+            assert kv_cache.num_committed_blocks == expected_min
+            assert kv_cache.num_addressable_blocks == 1
+
+            kv_cache.commit(4)
+            assert kv_cache.num_committed_blocks == 4
+            assert kv_cache.num_addressable_blocks == 4
+
+            kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            assert kv_cache.num_committed_blocks == expected_min
+            assert kv_cache.num_addressable_blocks == 1
+        finally:
+            kv_cache.free()
+
+
+@requires_cuda
+def test_dummy_context_uses_only_null_block_at_min_committed_blocks(vmm, monkeypatch):
+    """Dummy runs with context_len (e.g. profile_adaptive_verification during
+    capture_model) must not expose the block-outermost guard block (block 1)
+    to set_dummy_context."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.worker.gpu import model_runner as mr_mod
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    device = torch.device("cuda")
+    layout = KVCacheLayout.BLNHC
+    config, spec = _make_config(layout)
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        allocate_kv_cache(config, device, layout, allocate=kv_cache.allocate)
+        assert kv_cache.num_committed_blocks == 2
+
+        block_tables = BlockTables(
+            block_sizes=[spec.block_size],
+            max_num_reqs=4,
+            max_num_batched_tokens=64,
+            max_num_blocks_per_group=[16],
+            device=device,
+        )
+        input_buffers = InputBuffers(
+            max_num_reqs=4,
+            max_num_tokens=64,
+            device=device,
+        )
+
+        class _StopAfterDummyContext(Exception):
+            pass
+
+        captured_num_blocks: list[tuple[int, ...]] = []
+        orig_set_dummy_context = mr_mod.set_dummy_context
+
+        def _recording_set_dummy_context(
+            input_batch, bt, context_len, num_kv_blocks_per_group, *args, **kwargs
+        ):
+            captured_num_blocks.append(tuple(num_kv_blocks_per_group))
+            orig_set_dummy_context(
+                input_batch, bt, context_len, num_kv_blocks_per_group, *args, **kwargs
+            )
+            raise _StopAfterDummyContext()
+
+        monkeypatch.setattr(mr_mod, "set_dummy_context", _recording_set_dummy_context)
+        monkeypatch.setattr(
+            mr_mod,
+            "dispatch_cg_and_sync_dp",
+            lambda *args, **kwargs: (
+                BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=2,
+                    num_reqs=2,
+                    max_query_len=1,
+                ),
+                None,
+            ),
+        )
+
+        runner = SimpleNamespace(
+            kv_connector=SimpleNamespace(handle_preemptions=lambda *_: None),
+            gather_batch_req_state=lambda *_: (None, 1),
+            lora_config=None,
+            is_encoder_decoder=False,
+            cudagraph_manager=None,
+            dp_size=1,
+            dp_rank=0,
+            parallel_config=None,
+            ubatch_runner=None,
+            decode_query_len=1,
+            max_model_len=256,
+            max_num_reqs=4,
+            input_buffers=input_buffers,
+            pcp_manager=None,
+            block_tables=block_tables,
+            extensible_kv_cache=kv_cache,
+            kv_cache_config=config,
+        )
+        runner.prepare_dummy_attn = functools.partial(
+            GPUModelRunner.prepare_dummy_attn, runner
+        )
+        dummy_out = SchedulerOutput.make_empty()
+        dummy_out.total_num_scheduled_tokens = 2
+        dummy_out.num_scheduled_tokens = {"_dummy_req_0": 1, "_dummy_req_1": 1}
+
+        with pytest.raises(_StopAfterDummyContext):
+            GPUModelRunner.execute_model(
+                runner,
+                dummy_out,
+                dummy_run=True,
+                context_len=64,
+            )
+
+        assert captured_num_blocks == [(1,)]
+        assert (block_tables.input_block_tables[0] == 0).all()
+    finally:
+        kv_cache.free()
+
+
+@requires_cuda
 def test_mixed_block_strides_commit_per_layer(vmm):
     """Layers with different page sizes get segments of their own stride; a
     commit backs the same block count in each and the views stay valid."""

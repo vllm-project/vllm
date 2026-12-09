@@ -2034,7 +2034,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 if context_len:
                     if self.extensible_kv_cache is not None:
-                        num_blocks = self.extensible_kv_cache.num_committed_blocks
+                        num_blocks = self.extensible_kv_cache.num_addressable_blocks
                     else:
                         num_blocks = self.kv_cache_config.num_blocks
                     set_dummy_context(
