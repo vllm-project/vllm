@@ -125,8 +125,10 @@ def packed_sdsa_block_size(
     indexer_bytes = sum(layer.head_dim for layer in indexers) + max(
         num_sdsa - len(indexers), 0
     ) * min(sum(INDEXER_FORMATS[f][1:]) for f in formats)
-    row = indexer_bytes + num_sdsa * core_bytes_per_token + num_mtp * (
-        mtp_core - core_bytes_per_token
+    row = (
+        indexer_bytes
+        + num_sdsa * core_bytes_per_token
+        + num_mtp * (mtp_core - core_bytes_per_token)
     )
     states = cdiv(num_gdp, cdiv(num_gdp, num_sdsa)) * state_bytes
     return alignment * cdiv(states, alignment * row)
