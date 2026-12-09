@@ -18,7 +18,9 @@ class WeightUpdateState(enum.StrEnum):
 
     INCOMPLETE = "incomplete"
     """An update is open, so some weights may be overwritten. The model must
-    not serve until it finishes."""
+    not serve until it finishes. Also reported once an update has finished
+    and until its version is committed, while the reported version still
+    names the old weights."""
 
     POISONED = "poisoned"
     """An update failed, so some weights may be overwritten. The model must

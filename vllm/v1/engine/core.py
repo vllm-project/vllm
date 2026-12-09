@@ -172,6 +172,9 @@ class EngineCore:
         # The version the last finished weight update committed, cleared by any
         # later finish or manual version change.
         self._finished_weight_version: str | None = None
+        # The version a finished weight update waits to commit, while the old
+        # version still names the new weights.
+        self._uncommitted_weight_version: str | None = None
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -1306,6 +1309,7 @@ class EngineCore:
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
         self._finished_weight_version = None
+        self._uncommitted_weight_version = None
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         """Finish the open weight update on every worker. The caller commits
@@ -1323,20 +1327,24 @@ class EngineCore:
             return
         self._finished_weight_version = None
         self.collective_rpc("finish_weight_update")
+        self._uncommitted_weight_version = weight_version
 
     def commit_weight_version(self, weight_version: str) -> None:
         """Commit the version of an update that every engine has finished."""
         self._weight_version = self._finished_weight_version = weight_version
+        self._uncommitted_weight_version = None
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self._weight_version
 
     def get_weight_update_state(self) -> str:
-        """Return the worst state weight updates left any worker in."""
-        return WeightUpdateState.worst(
-            self.collective_rpc("get_weight_update_state")
-        ).value
+        """Return the worst state weight updates left any worker in, or
+        INCOMPLETE while a finished update waits to commit its version."""
+        states = self.collective_rpc("get_weight_update_state")
+        if self._uncommitted_weight_version is not None:
+            states.append(WeightUpdateState.INCOMPLETE)
+        return WeightUpdateState.worst(states).value
 
     def get_weight_info(self) -> tuple[str, str]:
         """Return the committed weight version and the weight update state,
