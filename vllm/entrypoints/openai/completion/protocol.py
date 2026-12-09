@@ -541,11 +541,6 @@ class CompletionRequest(OpenAIBaseModel):
         if not isinstance(data, dict):
             return data
         validate_beam_search_request(data)
-        if data.get("return_activation_scores") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`return_activation_scores` is not supported with beam search.",
-                parameter="return_activation_scores",
-            )
 
         if (
             data.get("use_beam_search")
@@ -567,17 +562,6 @@ class CompletionRequest(OpenAIBaseModel):
                 "`logprob_token_ids` is not supported when `echo=True` and "
                 "`max_tokens=0` because no output tokens are generated.",
                 parameter="logprob_token_ids",
-            )
-
-        if (
-            data.get("return_activation_scores")
-            and data.get("echo")
-            and data.get("max_tokens") == 0
-        ):
-            raise VLLMValidationError(
-                "`return_activation_scores` is not supported when `echo=True` "
-                "and `max_tokens=0` because no output tokens are generated.",
-                parameter="return_activation_scores",
             )
 
         if data.get("logprob_token_ids") and data.get("logprobs") is None:
@@ -617,6 +601,23 @@ class CompletionRequest(OpenAIBaseModel):
             )
 
         return data
+
+    @model_validator(mode="after")
+    def check_activation_scores(self) -> "CompletionRequest":
+        if not self.return_activation_scores:
+            return self
+        if self.use_beam_search:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported with beam search.",
+                parameter="return_activation_scores",
+            )
+        if self.echo and self.max_tokens == 0:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported when `echo=True` "
+                "and `max_tokens=0` because no output tokens are generated.",
+                parameter="return_activation_scores",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod

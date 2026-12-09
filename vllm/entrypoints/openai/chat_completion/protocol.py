@@ -901,17 +901,21 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
         return data
 
+    @model_validator(mode="after")
+    def check_activation_scores(self) -> "ChatCompletionRequest":
+        if self.return_activation_scores and self.use_beam_search:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported with beam search.",
+                parameter="return_activation_scores",
+            )
+        return self
+
     @model_validator(mode="before")
     @classmethod
     def check_logprobs(cls, data):
         if not isinstance(data, dict):
             return data
         validate_beam_search_request(data)
-        if data.get("return_activation_scores") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`return_activation_scores` is not supported with beam search.",
-                parameter="return_activation_scores",
-            )
 
         if data.get("logprob_token_ids") and not data.get("logprobs"):
             raise VLLMValidationError(
@@ -1234,6 +1238,16 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     # matching ChatCompletionRequest.return_tokens_as_token_ids.
     return_tokens_as_token_ids: bool | None = None
     return_token_ids: bool = False
+    return_activation_scores: bool = False
+
+    @model_validator(mode="after")
+    def check_activation_scores(self) -> "BatchChatCompletionRequest":
+        if self.return_activation_scores:
+            raise VLLMValidationError(
+                "Batch chat completions do not support `return_activation_scores`.",
+                parameter="return_activation_scores",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -1247,11 +1261,6 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 "Batch chat completions do not support beam search. "
                 "Please set `use_beam_search` to False.",
                 parameter="use_beam_search",
-            )
-        if data.get("return_activation_scores"):
-            raise VLLMValidationError(
-                "Batch chat completions do not support `return_activation_scores`.",
-                parameter="return_activation_scores",
             )
         if data.get("logprob_token_ids") and not data.get("logprobs"):
             raise VLLMValidationError(
