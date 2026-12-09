@@ -221,8 +221,9 @@ const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         name: "vllm:kv_offload_cpu_chunk_lifetime_seconds",
-        help: "Seconds from CPU chunk readiness to capacity eviction",
-        labels: &[],
+        help: "Seconds from CPU chunk readiness to its removal, by whether a capacity eviction or \
+               a cpu.invalidate hint removed it",
+        labels: &["reason"],
         kind: Kind::Histogram(CPU_CHUNK_AGE_BUCKETS),
     },
     Definition {
@@ -706,7 +707,10 @@ mod tests {
                 ),
                 (
                     "vllm:kv_offload_cpu_chunk_lifetime_seconds".to_string(),
-                    BTreeMap::from([(vec![], OffloadingSample::Observations(vec![45.0]))]),
+                    BTreeMap::from([(
+                        vec!["eviction".to_string()],
+                        OffloadingSample::Observations(vec![45.0]),
+                    )]),
                 ),
                 // `TieringOffloadingSpec` families, labeled by tier.
                 (
@@ -751,8 +755,8 @@ mod tests {
             vllm:kv_offload_cpu_cache_resident_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_cache_usage_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_chunk_evictions_total{model_name="model",engine="0",ever_used="true"} 4.0
-            vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0"} 2
-            vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0"} 90.0
+            vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0",reason="eviction"} 2
+            vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0",reason="eviction"} 90.0
             vllm:kv_offload_load_bytes_total{model_name="model",engine="0"} 8192.0
             vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 4
             vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 10000000.0
