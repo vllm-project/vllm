@@ -17,6 +17,7 @@ pytestmark = pytest.mark.skipif(
 
 OMNI_MODEL_IDS = [
     "Qwen/Qwen2.5-Omni-3B",
+    "google/gemma-3n-E2B-it",
     "google/gemma-4-E2B-it",
     "Qwen/Qwen3-Omni-30B-A3B-Instruct",
 ]
@@ -83,7 +84,9 @@ def test_omni_multimodal_processor(model_id):
     info = mm_processor.info
     assert isinstance(info, MultiModalProcessingInfo)
     hf_processor = info.get_hf_processor()
-    mm_data = _mm_data()
+    mm_data = {
+        m: v for m, v in _mm_data().items() if m in info.get_supported_mm_limits()
+    }
     prompt = _prompt(hf_processor, *mm_data)
 
     result = mm_processor(
@@ -92,8 +95,12 @@ def test_omni_multimodal_processor(model_id):
         hf_processor_mm_kwargs={},
     )
 
+    ids = torch.tensor(result["prompt_token_ids"])
     for modality in mm_data:
-        assert len(result["mm_placeholders"][modality]) == 1
+        (placeholder,) = result["mm_placeholders"][modality]
+        assert placeholder.is_embed is not None
+        span = ids[placeholder.offset : placeholder.offset + placeholder.length]
+        assert span[placeholder.is_embed].eq(info._get_placeholder_id(modality)).all()
         assert len(result["mm_kwargs"][modality]) == 1
 
     hf_inputs = hf_processor(text=prompt, **_hf_mm_kwargs(mm_data), return_tensors="pt")

@@ -252,6 +252,7 @@ def test_repeated_image_hits_the_processor_cache():
     [
         ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "<image>\nWhat is this?"),
         ("google/gemma-3-4b-it", "<start_of_image> What is this?"),
+        ("google/gemma-3-4b-it", "What is\n<start_of_image>\nthis?"),
         ("HuggingFaceTB/SmolVLM-256M-Instruct", "<image>What is this?"),
         ("BAAI/Emu3-Chat-hf", "<image> and more text"),
     ],

@@ -57,6 +57,8 @@ from vllm.multimodal.processing import (
 from vllm.multimodal.processing.processor import (
     HFMultiModalInputs,
     MultiModalProcessingResult,
+    MultiModalPromptUpdates,
+    MultiModalPromptUpdatesApplyResult,
     PlaceholderFeaturesInfo,
 )
 from vllm.multimodal.utils import get_load_audio_from_video
@@ -984,6 +986,54 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             # load_audio_from_video can't make use of a cache yet
             return self._apply_hf_processor(inputs, timing_ctx)
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
+
+    def _apply_token_matches_with_placeholders(
+        self,
+        token_ids: list[int],
+        mm_prompt_updates: MultiModalPromptUpdates,
+    ) -> tuple[
+        list[int],
+        MultiModalPromptUpdatesApplyResult,
+        Mapping[str, list[PlaceholderFeaturesInfo]],
+    ]:
+        token_ids, result, placeholders = (
+            super()._apply_token_matches_with_placeholders(token_ids, mm_prompt_updates)
+        )
+        # Since our replacement can insert "\n\n" next to "\n" tokens, we have to
+        # combine them to be consistent with the output of the tokenizer
+        tokenizer = self.info.get_tokenizer()
+        added_ids = set(tokenizer.get_added_vocab().values())
+        added_ids -= set(tokenizer.all_special_ids)
+        items = [p for ps in placeholders.values() for p in ps]
+        for p in items:
+            added_ids -= set(torch.tensor(p.tokens)[p.is_embed].tolist())
+        runs = set[tuple[int, int]]()
+        for edge in {i for p in items for i in (p.start_idx, p.start_idx + p.length)}:
+            start = end = edge
+            while start > 0 and token_ids[start - 1] in added_ids:
+                start -= 1
+            while end < len(token_ids) and token_ids[end] in added_ids:
+                end += 1
+            runs.add((start, end))
+        for start, end in sorted(runs, reverse=True):
+            run = tokenizer.encode(
+                tokenizer.decode(token_ids[start:end]), add_special_tokens=False
+            )
+            if run == token_ids[start:end]:
+                continue
+            token_ids[start:end] = run
+            for p in items:
+                assert isinstance(p.is_embed, torch.Tensor)
+                if start < p.start_idx + p.length < end:
+                    cut = p.start_idx + p.length - start
+                    p.tokens, p.is_embed = p.tokens[:-cut], p.is_embed[:-cut]
+                if start < p.start_idx < end:
+                    cut = end - p.start_idx
+                    p.tokens, p.is_embed = p.tokens[cut:], p.is_embed[cut:]
+                    p.start_idx = start + len(run)
+                elif p.start_idx >= end:
+                    p.start_idx += len(run) - (end - start)
+        return token_ids, result, placeholders
 
     def _maybe_apply_prompt_updates(
         self,
