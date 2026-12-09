@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
 from inspect import isclass, signature
@@ -93,6 +94,7 @@ from vllm.v1.engine import (
     EngineCoreRequestType,
     EngineHealthState,
     FinishReason,
+    KVCacheGroupMetadata,
     PauseMode,
     PrefixHashConfig,
     ReconfigureDistributedRequest,
@@ -111,8 +113,10 @@ from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     FT_UTILITY_METHOD,
     EngineCoreSentinel,
+    FaultTolerancePause,
     fault_tolerant_wrapper,
 )
+from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -218,9 +222,9 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
-        if self.scheduler.connector is not None:  # type: ignore
-            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
-        if self.scheduler.ec_connector is not None:  # type: ignore
+        if self.scheduler.connector is not None:
+            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+        if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
         self.mm_receiver_cache = engine_receiver_cache_from_config(vllm_config)
@@ -536,29 +540,30 @@ class EngineCore:
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
         be kept.
         """
+        return [asdict(group) for group in self._kv_cache_group_metadata()]
+
+    def _kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         kv_cache_config = getattr(self.scheduler, "kv_cache_config", None)
         if kv_cache_config is None:
             return []
 
         kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
         managers = kv_cache_manager.coordinator.single_type_managers
-        metadata: list[dict[str, int | str | None]] = []
-        for group_idx, (group, manager) in enumerate(
-            zip(kv_cache_config.kv_cache_groups, managers, strict=True)
-        ):
-            metadata.append(
-                {
-                    "group_idx": group_idx,
-                    "kind": get_kv_cache_kind(
-                        group.manager_config, group.distinct_specs
-                    ).value,
-                    "block_size": manager.block_size,
-                    "sliding_window": getattr(
-                        group.manager_config.params, "sliding_window", None
-                    ),
-                }
+        return [
+            KVCacheGroupMetadata(
+                group_idx=group_idx,
+                kind=get_kv_cache_kind(
+                    group.manager_config, group.distinct_specs
+                ).value,
+                block_size=manager.block_size,
+                sliding_window=getattr(
+                    group.manager_config.params, "sliding_window", None
+                ),
             )
-        return metadata
+            for group_idx, (group, manager) in enumerate(
+                zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+            )
+        ]
 
     def add_request(self, request: Request, request_wave: int = 0):
         """Add request to the scheduler.
@@ -1385,6 +1390,8 @@ class EngineCoreProc(EngineCore):
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
     addresses: EngineZmqAddresses
+    # Whether _report_idle() last reported the engine as idle.
+    _reported_idle = False
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1912,6 +1919,7 @@ class EngineCoreProc(EngineCore):
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
+            self._report_idle(True)
             if self.input_queue.empty():
                 # Drain aborts queue; all aborts are also processed via input_queue.
                 with self.aborts_queue.mutex:
@@ -1936,6 +1944,22 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+
+        if self._reported_idle and self.has_work():
+            self._report_idle(False)
+
+    def _report_idle(self, idle: bool) -> None:
+        """Send stat loggers the scheduler stats when the engine stops or
+        resumes stepping."""
+        if idle == self._reported_idle:
+            return
+        self._reported_idle = idle
+        if (
+            self.vllm_config.observability_config.enable_logging_iteration_details
+            and (stats := self.scheduler.make_stats()) is not None
+        ):
+            stats.engine_idle = idle
+            self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
     def execute_dummy_batch(self) -> None:
         records = self.model_executor.execute_dummy_batch()
@@ -2081,6 +2105,14 @@ class EngineCoreProc(EngineCore):
             self._invoke_utility_method(method_name, get_result, output, enqueue_output)
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
             raise RuntimeError("Executor failed.")
+        elif request_type == EngineCoreRequestType.FT_PAUSE:
+            if self.ft_sentinel.pause_requested:
+                self.model_executor.collective_rpc(
+                    "handle_ft_command",
+                    args=(FaultToleranceRequest(instruction="pause", params={}),),
+                    timeout=self.ft_sentinel.engine_recovery_timeout_sec,
+                )
+                raise FaultTolerancePause
         else:
             logger.error(
                 "Unrecognized input request type encountered: %s", request_type
@@ -2269,6 +2301,7 @@ class EngineCoreProc(EngineCore):
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
+            kv_cache_groups=self._kv_cache_group_metadata(),
         )
 
     def process_input_sockets(
@@ -2997,8 +3030,13 @@ class DPEngineCoreProc(EngineCoreProc):
             self.ignore_start_dp_wave = True
             self.pending_pause = False
             logger.debug("DP pause consensus reached, ignoring START_DP_WAVE.")
-        elif self.enable_fault_tolerance and self.ft_sentinel.coordinator_disabled:
-            # Coordinator disabled: never idle-pause; engines keep stepping.
+        elif (
+            self.enable_fault_tolerance
+            and self.ft_sentinel.coordinator_disabled
+            and not self.ignore_start_dp_wave
+        ):
+            # Coordinator disabled: never idle-pause; engines keep stepping
+            # unless generation is paused.
             return True
 
         return has_unfinished
