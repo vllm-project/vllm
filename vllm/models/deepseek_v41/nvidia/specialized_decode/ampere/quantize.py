@@ -294,9 +294,6 @@ class CompressedRecord:
     """NVFP4 compressed KV records into the paged compressed cache; see the
     module docstring."""
 
-    def __init__(self, strict_rope: bool = False):
-        self.strict_rope = strict_rope
-
     @cute.jit
     def __call__(
         self,
@@ -369,13 +366,12 @@ class CompressedRecord:
                 )
                 for i in cutlass.range_constexpr(8):
                     pair = (dim - KV_ROPE_FIRST) // 2 + i
-                    if cutlass.const_expr(self.strict_rope):
-                        c, s = gCosSin[pair], gCosSin[32 + pair]
-                        even, odd = x[2 * i], x[2 * i + 1]
-                        x[2 * i] = mul_rn_f32(even, c) - mul_rn_f32(odd, s)
-                        x[2 * i + 1] = mul_rn_f32(odd, c) + mul_rn_f32(even, s)
-                    else:
-                        _rope(x, i, gCosSin[pair], gCosSin[32 + pair])
+                    # Separate mul.rn.f32 prevents FMA contraction from shifting
+                    # boundary values across E2M1 midpoints vs reference.
+                    c, s = gCosSin[pair], gCosSin[32 + pair]
+                    even, odd = x[2 * i], x[2 * i + 1]
+                    x[2 * i] = mul_rn_f32(even, c) - mul_rn_f32(odd, s)
+                    x[2 * i + 1] = mul_rn_f32(odd, c) + mul_rn_f32(even, s)
             amax = Float32(0.0)
             for i in cutlass.range_constexpr(16):
                 amax = cute.arch.fmax(amax, cute.math.absf(x[i]))
@@ -457,13 +453,11 @@ def _key_kernel(device_index: int, slot_dtype: torch.dtype):
 
 
 @cache
-def _record_kernel(
-    device_index: int, slot_dtype: torch.dtype, strict_rope: bool = False
-):
+def _record_kernel(device_index: int, slot_dtype: torch.dtype):
     """`CompressedRecord` compiled for a device and slot-mapping dtype."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            CompressedRecord(strict_rope),
+            CompressedRecord(),
             _fake(BFloat16, 2),
             _fake(cutlass.Int64, 8),
             _fake(_DTYPES[slot_dtype], 4),
@@ -566,8 +560,6 @@ def store_compressed_records(
     cos_sin_cache: torch.Tensor,
     compress_ratio: int,
     kv_cache: torch.Tensor,
-    *,
-    strict_rope: bool = False,
 ) -> None:
     """`reference.nvfp4_kv_record` of the group-boundary latents, stored at
     their slots of the compressed cache `[blocks, block_size, 288]`."""
@@ -581,7 +573,7 @@ def store_compressed_records(
     assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.stride(1) == 1
     assert kv_cache.shape[-1] == NVFP4_RECORD
     block_size, block_bytes = _cache_geometry(kv_cache, NVFP4_RECORD)
-    _record_kernel(latent.device.index, slot_mapping.dtype, strict_rope)(
+    _record_kernel(latent.device.index, slot_mapping.dtype)(
         _pointer(BFloat16, latent, 2),
         _pointer(cutlass.Int64, positions, 8),
         _pointer(_DTYPES[slot_mapping.dtype], slot_mapping, 4),
