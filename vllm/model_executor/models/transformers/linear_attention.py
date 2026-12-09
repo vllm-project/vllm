@@ -45,9 +45,6 @@ VLLM_MAMBA2_SIZES_ATTR = "vllm_mamba2_sizes"
 """Attribute in which `shard_mamba2_mixer` stores the global `Mamba2Sizes` of a
 Transformers mixer, whose own size attributes it makes rank-local."""
 
-LINEAR_ATTENTION_LAYER_TYPES = ("linear_attention", "hybrid")
-"""`layer_types` entries whose layer contains a linear attention mixer."""
-
 
 @dataclass(frozen=True)
 class Mamba2Sizes:

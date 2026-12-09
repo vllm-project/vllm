@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from torch import fx, nn
 
+from vllm.model_executor.models.transformers.fusers.attention import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.base import BaseFuser
 from vllm.model_executor.models.transformers.linear_attention import (
     CAUSAL_CONV1D_FORWARD,
@@ -50,7 +51,4 @@ class SSDFuser(BaseFuser):
         shard_mamba2_mixer(module, prefix, vllm_config)
         return module
 
-    def layer_index(self, module: nn.Module) -> int | None:
-        """The layer `module` computes the SSD for, if it declares one."""
-        layer_idx = getattr(module, "layer_idx", None)
-        return layer_idx if isinstance(layer_idx, int) else None
+    layer_index = AttentionFuser.layer_index
