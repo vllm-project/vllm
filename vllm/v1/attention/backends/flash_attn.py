@@ -7,7 +7,6 @@ import functools
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-import numpy as np
 import torch
 
 from vllm.model_executor.layers.attention import Attention
@@ -17,10 +16,7 @@ from vllm.model_executor.warmup.jit_warmup import (
     zip_inputs,
 )
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import (
-    PIN_MEMORY,
-    canonicalize_singleton_dim_strides,
-)
+from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
@@ -83,6 +79,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.cp_utils import (
     run_split_fa2_dcp_context_attention,
     should_skip_dcp_context_attention,
@@ -930,20 +927,20 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 [self.rswa_window], dtype=torch.int32, device=self.device
             )
 
-        # mm_prefix: persistent staging + device buffers owned by this builder,
-        # sized by scheduled query tokens so build() never allocates.
-        self.mm_prefix_query_ranges_cpu: torch.Tensor | None = None
-        self.mm_prefix_query_ranges_np: np.ndarray | None = None
-        self.mm_prefix_query_ranges_gpu: torch.Tensor | None = None
-        if self.model_config.is_mm_prefix_lm and not self.use_doc_segments:
-            max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            self.mm_prefix_query_ranges_cpu = torch.empty(
-                (max_num_tokens, 2), dtype=torch.int32, pin_memory=PIN_MEMORY
+        # mm_prefix: keep the reused host buffer unpinned so copy_to_gpu()
+        # stages each upload into a fresh pinned slice (when PIN_MEMORY is on)
+        # instead of letting the next build() overwrite an in-flight H2D copy.
+        self.mm_prefix_query_ranges = (
+            CpuGpuBuffer(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                2,
+                dtype=torch.int32,
+                device=self.device,
+                pin_memory=False,
             )
-            self.mm_prefix_query_ranges_np = self.mm_prefix_query_ranges_cpu.numpy()
-            self.mm_prefix_query_ranges_gpu = torch.empty(
-                (max_num_tokens, 2), dtype=torch.int32, device=self.device
-            )
+            if self.model_config.is_mm_prefix_lm and not self.use_doc_segments
+            else None
+        )
 
     def build(
         self,
@@ -1120,7 +1117,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # multimodal tokens with bidirectional ranges.  Built for every FA
         # group; Gemma4 nulls the field for its non-sliding layers.
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
-        if mm_ranges is not None and self.mm_prefix_query_ranges_np is not None:
+        if mm_ranges is not None and self.mm_prefix_query_ranges is not None:
             # The upper bound is exact for prefill rows, which is where
             # mm_prefix ranges live; decode rows only ever get an optimistic
             # (larger) context, moving them further past every range.
@@ -1128,20 +1125,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 "mm_prefix requires seq_lens_cpu_upper_bound"
             )
             num_mm_tokens = fill_mm_prefix_query_ranges(
-                self.mm_prefix_query_ranges_np,
+                self.mm_prefix_query_ranges.np,
                 mm_ranges,
                 common_attn_metadata.query_start_loc_cpu,
                 common_attn_metadata.seq_lens_cpu_upper_bound,
             )
             if num_mm_tokens > 0:
-                assert self.mm_prefix_query_ranges_cpu is not None
-                assert self.mm_prefix_query_ranges_gpu is not None
-                mm_query_ranges = self.mm_prefix_query_ranges_gpu[:num_mm_tokens]
-                mm_query_ranges.copy_(
-                    self.mm_prefix_query_ranges_cpu[:num_mm_tokens],
-                    non_blocking=True,
+                attn_metadata.mm_prefix_query_range_tensor = (
+                    self.mm_prefix_query_ranges.copy_to_gpu(num_mm_tokens)
                 )
-                attn_metadata.mm_prefix_query_range_tensor = mm_query_ranges
 
         # R-SWA: copy prefix lengths into persistent buffers (outside the
         # compiled region) so forward() never allocates during CUDA graph
