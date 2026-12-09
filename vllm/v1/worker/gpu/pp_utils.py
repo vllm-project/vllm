@@ -15,7 +15,7 @@ from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadc
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d, current_stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 PP_POSITIONS_KEY = "pp_positions"
@@ -76,7 +76,7 @@ class PPHandler:
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
-        self.main_stream = torch.cuda.current_stream(device)
+        self.main_stream = current_stream()
         self.broadcast_stream = torch.cuda.Stream(device)
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
