@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
+    _LookupProbe,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
@@ -1025,11 +1026,13 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
     primary.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
+    # A present-but-unreadable chunk now counts as a hit; the commit/readiness
+    # layer is what defers the request.
     assert (
         OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [key], ctx, req, group, 0
+            scheduler, [key], ctx, req, group, 0, probe=_LookupProbe()
         )
-        is None
+        == 1
     )
     assert primary.lookup(key, ctx) is LookupResult.HIT_PENDING
     assert list(tracker.take_events(primary.take_events())) == []
@@ -1110,9 +1113,10 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
         _chunks_being_loaded=None,
         _events_tracker=tracker,
     )
+    # A present chunk counts as a hit even before it is readable.
     assert OffloadingConnectorScheduler._lookup_partial_tail(
-        scheduler, req_status, boundary, bridge_pending=False
-    ) == (False, True)
+        scheduler, req_status, boundary, bridge_pending=False, probe=_LookupProbe()
+    ) == (True, False)
     assert primary.lookup(key, ctx) is LookupResult.HIT_PENDING
     assert list(tracker.take_events(primary.take_events())) == []
 
@@ -1183,7 +1187,7 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
         _events_tracker=tracker,
     )
     assert OffloadingConnectorScheduler._lookup_partial_tail(
-        scheduler, req_status, boundary=28, bridge_pending=False
+        scheduler, req_status, boundary=28, bridge_pending=False, probe=_LookupProbe()
     ) == (False, True)
     assert key not in tracker._pending_event_metadata
 
@@ -1226,9 +1230,11 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         manager=primary,
         _chunks_being_loaded=None,
         _events_tracker=tracker,
-        _lookup_partial_tail=lambda rs, boundary, bp: (False, bp),
+        _lookup_partial_tail=lambda rs, boundary, bp, **_: (False, bp),
     )
 
+    # A pending bridge chunk counts as present, so the search does not wait;
+    # the stubbed tail search finds no tail.
     assert (
         OffloadingConnectorScheduler._lookup_partial_tail_hit(
             scheduler,
@@ -1236,8 +1242,9 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
             complete_hit=0,
             full_attention_hit_boundary=8,
             max_num_new_tokens=None,
+            probe=_LookupProbe(),
         )
-        is None
+        == 0
     )
     primary.complete_store(
         [bridge_key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
@@ -1260,7 +1267,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         manager=fail_primary,
         _chunks_being_loaded=None,
         _events_tracker=fail_tracker,
-        _lookup_partial_tail=lambda rs, boundary, bp: (False, bp),
+        _lookup_partial_tail=lambda rs, boundary, bp, **_: (False, bp),
     )
     assert (
         OffloadingConnectorScheduler._lookup_partial_tail_hit(
@@ -1277,8 +1284,9 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
             complete_hit=0,
             full_attention_hit_boundary=8,
             max_num_new_tokens=None,
+            probe=_LookupProbe(),
         )
-        is None
+        == 0
     )
     fail_primary.complete_store(
         [bridge_key], fail_ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
@@ -1293,7 +1301,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         manager=SimpleNamespace(lookup=lambda k, c: LookupResult.RETRY),
         _chunks_being_loaded=None,
         _events_tracker=retry_tracker,
-        _lookup_partial_tail=lambda rs, boundary, bp: (False, bp),
+        _lookup_partial_tail=lambda rs, boundary, bp, **_: (False, bp),
     )
     assert (
         OffloadingConnectorScheduler._lookup_partial_tail_hit(
@@ -1302,6 +1310,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
             complete_hit=0,
             full_attention_hit_boundary=8,
             max_num_new_tokens=None,
+            probe=_LookupProbe(),
         )
         is None
     )
@@ -1337,7 +1346,11 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
         _events_tracker=tracker,
     )
     assert OffloadingConnectorScheduler._lookup_partial_tail(
-        scheduler, req_status, boundary=boundary, bridge_pending=False
+        scheduler,
+        req_status,
+        boundary=boundary,
+        bridge_pending=False,
+        probe=_LookupProbe(),
     ) == (False, False)
 
     primary.complete_store([key0], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True)
@@ -1369,9 +1382,9 @@ def test_failed_pending_chunk_does_not_remove_shared_ready_prefix():
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     assert (
         OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [failed_key], ctx, failed_req, group, 0
+            scheduler, [failed_key], ctx, failed_req, group, 0, probe=_LookupProbe()
         )
-        is None
+        == 1
     )
     primary.complete_store(
         [failed_key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
@@ -1396,9 +1409,9 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
 
         assert (
             OffloadingConnectorScheduler._maximal_prefix_lookup(
-                scheduler, [key], ctx, req, group, 0
+                scheduler, [key], ctx, req, group, 0, probe=_LookupProbe()
             )
-            is None
+            == 1
         )
         if attempt == 0:
             primary.complete_store(
