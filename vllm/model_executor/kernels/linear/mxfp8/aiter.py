@@ -182,6 +182,12 @@ class AiterTritonMxfp8LinearKernel(Mxfp8LinearKernel):
             return False, f"K={K} is not a multiple of {MXFP8_BLOCK_SIZE}"
         if _monokernel_enabled():
             return False, "--monokernel reads the 32x32 block scales"
+        blocks = config.scale_block_size
+        if blocks != (1, MXFP8_BLOCK_SIZE) and not _aiter_backend_forced():
+            # This kernel reads the scales expanded per row; the native kernel
+            # keeps the blocks and runs AITER's FlyDSL block-scaled GEMM where
+            # tuned, which is faster on DeepSeek V4.1's shapes.
+            return False, f"{blocks} scale blocks run on the native kernel"
         if rocm_aiter_ops.is_triton_gemm_afp8wfp8_tuned(N, K):
             return True, None
         # Untuned shapes are slower than native, so take them only when forced.
