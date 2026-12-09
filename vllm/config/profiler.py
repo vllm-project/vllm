@@ -296,10 +296,5 @@ class ProfilerConfig:
                 "capture_torch_profiler is only applicable when profiler is "
                 "set to 'torch'"
             )
-        if self.capture_torch_profiler:
-            logger.warning_once(
-                "capture_torch_profiler is deprecated and has no effect. It will "
-                "be removed in a future release."
-            )
 
         return self
