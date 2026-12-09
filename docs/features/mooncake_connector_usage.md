@@ -84,6 +84,10 @@ until all paired consumer workers finish. PCP does not change the existing
 TP/PP mapping or cache-layout requirements. Configure P requests to generate
 one token so the handoff uses the replicated prefill cache.
 
+Request mode also supports `kv_both`: every PCP rank can receive KV, while
+only PCP rank 0 serves outgoing transfers. Layerwise mode requires the fixed
+`kv_producer` and `kv_consumer` roles.
+
 ### Layerwise limits
 
 - Per-layer hooks in the AMD DeepSeek V3.2 and MiniMax M3 fused attention paths

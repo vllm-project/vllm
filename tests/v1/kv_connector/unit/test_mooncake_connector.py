@@ -924,6 +924,7 @@ async def test_bootstrap_server(bootstrap_server: MooncakeBootstrapServer):
 
 def _make_bootstrap_vllm_config(
     *,
+    pcp_size: int = 1,
     local_engines_only: bool = False,
     data_parallel_rank_local: int = 0,
     data_parallel_index: int = 0,
@@ -939,6 +940,7 @@ def _make_bootstrap_vllm_config(
             },
         ),
         parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size,
             local_engines_only=local_engines_only,
             data_parallel_rank_local=data_parallel_rank_local,
             data_parallel_index=data_parallel_index,
@@ -1109,6 +1111,7 @@ async def test_sender_listener_failure_propagates_to_caller(monkeypatch):
         "internal_lb_nonzero_dp_engine",
     ],
 )
+@pytest.mark.parametrize("pcp_size,pcp_rank", [(1, 0), (2, 0), (2, 1)])
 def test_should_launch_bootstrap_server_selects_single_owner(
     tp_rank: int,
     pp_rank: int,
@@ -1116,8 +1119,11 @@ def test_should_launch_bootstrap_server_selects_single_owner(
     data_parallel_rank_local: int,
     data_parallel_index: int,
     expected: bool,
+    pcp_size: int,
+    pcp_rank: int,
 ):
     vllm_config = _make_bootstrap_vllm_config(
+        pcp_size=pcp_size,
         local_engines_only=local_engines_only,
         data_parallel_rank_local=data_parallel_rank_local,
         data_parallel_index=data_parallel_index,
@@ -1132,9 +1138,13 @@ def test_should_launch_bootstrap_server_selects_single_owner(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
             "mooncake_connector.get_pp_group"
         ) as mock_pp_group,
+        patch.object(mooncake_connector, "get_pcp_group") as mock_pcp_group,
     ):
         mock_pp_group.return_value.rank_in_group = pp_rank
-        assert should_launch_bootstrap_server(vllm_config) is expected
+        mock_pcp_group.return_value.rank_in_group = pcp_rank
+        assert should_launch_bootstrap_server(vllm_config) is (
+            expected and pcp_rank == 0
+        )
 
 
 @pytest.mark.parametrize(
@@ -1610,8 +1620,11 @@ def test_mooncake_compressed_kernel_split(kernel_block_size, raises):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remote_pcp_size", [1, 2])
+@pytest.mark.parametrize("local_pp_size,remote_pp_size", [(4, 2), (1, 1)])
 async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
     remote_pcp_size,
+    local_pp_size,
+    remote_pp_size,
 ):
     """Retain KV until every D PP/PCP worker finishes, including no-op pulls."""
     config = _make_worker_vllm_config("kv_producer")
@@ -1625,7 +1638,7 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
         ).connector_worker
         assert worker is not None
         try:
-            worker.pp_size = 4
+            worker.pp_size = local_pp_size
             worker.kv_caches_base_addr = [0x1000]
             worker.block_len_per_layer = [256]
             worker.kv_block_len_per_layer = [256]
@@ -1644,8 +1657,8 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
                 patch.object(worker, "sender_loop", asyncio.get_running_loop()),
                 patch.object(worker, "_send_blocks", return_value=None) as send,
             ):
-                for peer in range(2 * remote_pcp_size):
-                    pcp_rank, pp_rank = divmod(peer, 2)
+                for peer in range(remote_pp_size * remote_pcp_size):
+                    pcp_rank, pp_rank = divmod(peer, remote_pp_size)
                     metadata = _xfer_meta(
                         [
                             _region(
@@ -1658,7 +1671,7 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
                         {"d-req": ("transfer", [[2]])},
                         remote_hostname="consumer",
                         remote_port=1234 + peer,
-                        remote_pp_size=2,
+                        remote_pp_size=remote_pp_size,
                         remote_pcp_rank=pcp_rank,
                         remote_pcp_size=remote_pcp_size,
                     )
@@ -1668,13 +1681,18 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
                     )
                     assert response.status == MooncakeXferResponseStatus.FINISH
                     assert response.ok_reqs == ["d-req"]
-                    complete = peer == 2 * remote_pcp_size - 1
+                    complete = peer == remote_pp_size * remote_pcp_size - 1
                     assert ("transfer" in worker.reqs_need_send) == (not complete)
                     assert worker.finished_sending_reqs == (
                         {"p-req"} if complete else set()
                     )
                 assert [call.args for call in send.call_args_list] == [
-                    (f"consumer:{1234 + 2 * rank}", [0x1100], [0x2200], [256])
+                    (
+                        f"consumer:{1234 + remote_pp_size * rank}",
+                        [0x1100],
+                        [0x2200],
+                        [256],
+                    )
                     for rank in range(remote_pcp_size)
                 ]
         finally:
@@ -1687,6 +1705,7 @@ def test_request_pcp_replica_reports_completion_without_pending_sends():
     """Non-sending replicas finish only after P publishes its handoff blocks."""
     config = _make_worker_vllm_config("kv_producer")
     config.parallel_config.prefill_context_parallel_size = 2
+    kv_cache_config = _make_test_kv_cache_config()
     with (
         set_current_vllm_config(config),
         patch_worker_dependencies(),
@@ -1695,11 +1714,18 @@ def test_request_pcp_replica_reports_completion_without_pending_sends():
         pcp.return_value.rank_in_group = 1
         pcp.return_value.broadcast_object.return_value = "pcp-engine"
         worker = MooncakeConnector(
-            config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            config, KVConnectorRole.WORKER, kv_cache_config
         ).connector_worker
         assert worker is not None
         try:
             assert worker.engine_id == "pcp-engine"
+            name = "model.layers.0.self_attn"
+            spec = kv_cache_config.kv_cache_groups[0].kv_cache_specs[name]
+            raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
+            (cache,) = dense_kv_cache_views(raw, spec, 2, 1, KVCacheLayout.LBHNC)
+            worker.register_kv_caches({name: cache})
+            assert worker.registered_layer_names == [name]
+            assert worker.side_channel_port == 0
             for blocks, finished in (([], None), ([[1]], {"p-req"})):
                 metadata = MooncakeConnectorMetadata()
                 metadata.reqs_to_send = {"p-req": ("transfer", blocks)}
@@ -1707,6 +1733,37 @@ def test_request_pcp_replica_reports_completion_without_pending_sends():
                 assert worker.get_finished() == (finished, None)
                 assert not worker.reqs_need_send
             assert worker.get_finished() == (None, None)
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer", "kv_both"])
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_request_pcp_rejects_dcp_sharded_cache(kv_role, role):
+    config = _make_worker_vllm_config(kv_role)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="complete KV replicas"):
+        MooncakeConnector(config, role, _make_test_kv_cache_config())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size,rank", [(0, 0), (-1, 0), (2, -1), (2, 2)])
+async def test_request_rejects_invalid_pcp_before_recording_transfer(size, rank):
+    with mooncake_register_worker(
+        _make_test_kv_cache_config(), kv_role="kv_producer"
+    ) as (worker, _):
+        try:
+            meta = _xfer_meta(
+                [],
+                {"d-req": ("transfer", [[1]])},
+                remote_pcp_size=size,
+                remote_pcp_rank=rank,
+            )
+            with pytest.raises(ValueError, match="Invalid remote PCP topology"):
+                await worker.send_kv_to_decode(b"consumer", AsyncMock(), meta)
+            assert not worker.reqs_need_send
         finally:
             worker.shutdown()
 

@@ -2227,7 +2227,7 @@ class MooncakeConnectorWorker:
             self._sender_listener_t.start()
 
             # Start bootstrap server on global rank 0.
-            if self.pcp_rank == 0 and should_launch_bootstrap_server(vllm_config):
+            if should_launch_bootstrap_server(vllm_config):
                 _, port = get_mooncake_bootstrap_addr(vllm_config)
                 self.bootstrap_server = MooncakeBootstrapServer("0.0.0.0", port)
                 self.bootstrap_server.start()
@@ -2565,6 +2565,10 @@ class MooncakeConnectorWorker:
                 identity, sock, meta
             )
             return
+        if meta.remote_pcp_size < 1 or not (
+            0 <= meta.remote_pcp_rank < meta.remote_pcp_size
+        ):
+            raise ValueError("Invalid remote PCP topology: require 0 <= rank < size")
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
         if meta.remote_tp_rank not in remote_tp_ranks:
@@ -3595,11 +3599,8 @@ class MooncakeConnectorWorker:
             self.kv_block_len_per_layer,
         )
 
-        if self.pcp_rank != 0:
-            return
-
-        # No need to launch server for D node.
-        if self.is_kv_consumer:
+        # Only the producer's canonical PCP replica needs a sender listener.
+        if self.is_kv_consumer or self.pcp_rank != 0:
             return
 
         # httpx applies the timeout to each phase (connect, read, write, pool)
@@ -5372,10 +5373,15 @@ def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
     ):
         return False
     assert (parallel_config := vllm_config.parallel_config)
-    # Only the TP=0, PP=0 worker of the designated engine should launch it.
+    # Only the TP=0, PP=0, PCP=0 worker of the designated engine should launch it.
     if get_tensor_model_parallel_rank() != 0:
         return False
     if get_pp_group().rank_in_group != 0:
+        return False
+    if (
+        parallel_config.prefill_context_parallel_size > 1
+        and get_pcp_group().rank_in_group != 0
+    ):
         return False
 
     # In hybrid or external LB mode,
