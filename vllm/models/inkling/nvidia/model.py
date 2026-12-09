@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from transformers import InklingConfig, InklingTextConfig
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -51,7 +51,7 @@ from .attention import InklingAttention, compute_log_scaling_tau
 from .layernorm import InklingRMSNorm
 from .logits_processor import InklingLogitsProcessor
 from .mlp import InklingDenseMLP
-from .moe import InklingMoE
+from .moe import InklingMoE, _inkling_moe_ep_size
 from .ops.lamport import get_lamport_rs_conv, initialize_lamport_rs_conv
 from .ops.norm import add_rmsnorm, embed_rmsnorm
 from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvMetadata
@@ -639,6 +639,7 @@ class InklingForConditionalGeneration(_TmlForCausalLMBase, SupportsMultiModal):
 _MOE_EXPERT_WEIGHT_RE = re.compile(
     r"^(?P<mlp>.*\.mlp)\.(?P<rest>(?:shared_)?experts\..+)$"
 )
+_MOE_GATE_WEIGHT_RE = re.compile(r"^(?P<mlp>.*\.mlp)\.gate\.(?P<attr>weight|bias)$")
 
 
 def _load_inkling_weights(
@@ -646,6 +647,8 @@ def _load_inkling_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
     config: InklingTextConfig,
 ) -> set[str]:
+    from vllm.distributed.eplb.init_disperse import build_init_disperse_permutations
+
     moe_modules = {
         name: mod for name, mod in module.named_modules() if isinstance(mod, InklingMoE)
     }
@@ -653,6 +656,28 @@ def _load_inkling_weights(
     tp_size = get_tensor_model_parallel_world_size()
     tp_rank = get_tensor_model_parallel_rank()
     local_ids = set(config.local_layer_ids)
+
+    disperse_n2o: dict[int, torch.Tensor] | None = None
+    ep_size = _inkling_moe_ep_size()
+    moe_layer_ids = [
+        lid for mname in moe_modules if (lid := _layer_id(f"{mname}.")) is not None
+    ]
+    if ep_size > 1 and moe_layer_ids:
+        vllm_cfg = get_current_vllm_config()
+        model_dir = vllm_cfg.model_config.model_weights or vllm_cfg.model_config.model
+        perms = build_init_disperse_permutations(
+            model_dir=model_dir,
+            gate_key_template="model.llm.layers.{}.mlp.gate.weight",
+            layer_ids=moe_layer_ids,
+            num_routed_experts=config.n_routed_experts,
+            ep_size=ep_size,
+        )
+        if perms is not None:
+            disperse_n2o, _ = perms
+            for mname, moe in moe_modules.items():
+                lid = _layer_id(f"{mname}.")
+                if lid is not None and lid in disperse_n2o:
+                    moe._init_disperse_new_to_old = disperse_n2o[lid].tolist()
 
     def _iter_loadable_weights() -> Iterable[tuple[str, torch.Tensor]]:
         for name, weight in module.hf_to_vllm_mapper.apply(weights):
@@ -685,6 +710,22 @@ def _load_inkling_weights(
                 for rel in moe.load_expert_weight(moe_match.group("rest"), weight):
                     loaded.add(f"{moe_match.group('mlp')}.{rel}")
                 continue
+
+            # Initial EP dispersion: permute routed rows of gate.weight /
+            # gate.bias (leaving trailing shared-sink rows untouched).
+            if disperse_n2o is not None:
+                gate_match = _MOE_GATE_WEIGHT_RE.match(name)
+                if gate_match is not None and gate_match.group("mlp") in moe_modules:
+                    lid = _layer_id(name)
+                    if lid is not None and lid in disperse_n2o:
+                        perm = disperse_n2o[lid]
+                        e_routed = perm.shape[0]
+                        if gate_match.group("attr") == "weight":
+                            w_perm = weight.clone()
+                            w_perm[:e_routed] = weight[perm]
+                            weight = w_perm
+                        else:
+                            weight = weight[perm].contiguous()
 
             yield name, weight
 

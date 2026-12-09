@@ -483,6 +483,13 @@ class DefaultModelLoader(BaseModelLoader):
         ):
             return
 
+        if parallel_config.eplb_config.pclb.predict_load:
+            logger.info_once(
+                "EP weight filter disabled: eplb_config.pclb.predict_load=True "
+                "assigns per-layer expert permutations across EP ranks."
+            )
+            return
+
         num_experts = model_config.get_num_experts()
         if num_experts <= 0:
             return

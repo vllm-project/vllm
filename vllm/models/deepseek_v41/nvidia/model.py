@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
+    get_ep_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -1626,6 +1627,40 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Pre-compute expert mapping ONCE.
         expert_mapping = self.get_expert_mapping()
 
+        # Optional load-time initial EP expert dispersion.
+        disperse_n2o: dict[int, torch.Tensor] | None = None
+        disperse_o2n: dict[int, torch.Tensor] | None = None
+        if self.parallel_config.enable_expert_parallel:
+            from vllm.distributed.eplb.init_disperse import (
+                build_init_disperse_permutations,
+            )
+
+            ep_size = get_ep_group().world_size
+            local_moe_lids = [
+                lid
+                for lid in range(self.start_layer, self.end_layer)
+                if hasattr(self.layers[lid].ffn, "gate")
+            ]
+            if ep_size > 1 and local_moe_lids:
+                # Use all MoE layer IDs when full model is on this stage so
+                # cross-layer routing covariance spans the entire model.
+                all_lids = (
+                    list(range(self.config.num_hidden_layers))
+                    if len(local_moe_lids) == (self.end_layer - self.start_layer)
+                    else local_moe_lids
+                )
+                model_cfg = self.vllm_config.model_config
+                perms = build_init_disperse_permutations(
+                    model_dir=model_cfg.model_weights or model_cfg.model,
+                    gate_key_template="layers.{}.ffn.gate.weight",
+                    layer_ids=all_lids,
+                    num_routed_experts=self.config.n_routed_experts,
+                    ep_size=ep_size,
+                )
+                if perms is not None:
+                    disperse_n2o, disperse_o2n = perms
+        _layer_idx_re = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
         # block count so the standard loaders below slice it evenly (trailing
         # ranks land on the zero pad). SP / unquantized ones need no padding.
@@ -1684,6 +1719,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     ):
                         loaded_weight = loaded_weight.view(torch.uint8)
                     name_mapped = None
+                    o2n_l = None
+                    if disperse_o2n is not None:
+                        m_lid = _layer_idx_re.search(name)
+                        if m_lid is not None:
+                            o2n_l = disperse_o2n.get(int(m_lid.group(1)))
                     for mapping in expert_mapping:
                         param_name, weight_name, expert_id, expert_shard_id = mapping
                         if weight_name not in name:
@@ -1698,12 +1738,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         weight_loader = typing.cast(
                             Callable[..., bool], param.weight_loader
                         )
+                        mapped_expert_id = (
+                            int(o2n_l[expert_id])
+                            if o2n_l is not None and expert_id < len(o2n_l)
+                            else expert_id
+                        )
                         success = weight_loader(
                             param,
                             loaded_weight,
                             name_mapped,
                             shard_id=expert_shard_id,
-                            expert_id=expert_id,
+                            expert_id=mapped_expert_id,
                             return_success=True,
                         )
                         if success:
@@ -1715,6 +1760,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 else:
                     if is_pp_missing_parameter(name, self):
                         continue
+                    if disperse_n2o is not None and (
+                        name.endswith(".ffn.gate.weight")
+                        or name.endswith(".ffn.gate.e_score_correction_bias")
+                        or name.endswith(".ffn.gate.bias_vl")
+                    ):
+                        m_lid = _layer_idx_re.search(name)
+                        if m_lid is not None:
+                            n2o_l = disperse_n2o.get(int(m_lid.group(1)))
+                            if (
+                                n2o_l is not None
+                                and loaded_weight.shape[0] >= n2o_l.shape[0]
+                            ):
+                                e_routed = n2o_l.shape[0]
+                                if loaded_weight.shape[0] == e_routed:
+                                    loaded_weight = loaded_weight[n2o_l].contiguous()
+                                else:
+                                    w_perm = loaded_weight.clone()
+                                    w_perm[:e_routed] = loaded_weight[n2o_l]
+                                    loaded_weight = w_perm
                     # Non-LoRA params on a LoRA-wrapped module live at
                     # ``<head>.base_layer.<leaf>``; the checkpoint is plain.
                     if name not in params_dict:

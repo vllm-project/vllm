@@ -455,6 +455,7 @@ class InklingMoE(nn.Module):
         self.experts.moe_config.skip_final_all_reduce = True
 
         self._routed_sel: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._init_disperse_new_to_old: list[int] | None = None
 
         sink_experts_cls = (
             InklingSinkExpertsLinear
@@ -572,8 +573,15 @@ class InklingMoE(nn.Module):
 
         param = getattr(experts, key)
         slots = self._local_expert_slots()
-        gids = sorted(slots)
-        lids = [slots[g] for g in gids]
+        pairs = sorted(slots.items())
+        n2o = self._init_disperse_new_to_old
+        if n2o is not None:
+            pairs = [
+                (n2o[gid] if gid < self.n_routed_experts else gid, lid)
+                for gid, lid in pairs
+            ]
+        gids = [gid for gid, _ in pairs]
+        lids = [lid for _, lid in pairs]
         tp_rank = experts.moe_config.moe_parallel_config.tp_rank
 
         if key.endswith(("_scale_2", "_global_scale")):
@@ -602,7 +610,7 @@ class InklingMoE(nn.Module):
             # untrimmed tensors pins the mmap pages of the entire checkpoint
             # and OOMs the host) and de-interleave on device.
             half = param.shape[1] // 2
-            for gid, lid in slots.items():
+            for gid, lid in pairs:
                 slab = weight[gid].narrow(0, tp_rank * 2 * half, 2 * half)
                 slab = slab.to(param.device)
                 param.data[lid, :half].copy_(slab[0::2])
@@ -610,7 +618,7 @@ class InklingMoE(nn.Module):
         else:
             # w2: shard the packed intermediate (last) dim.
             shard = param.shape[2]
-            for gid, lid in slots.items():
+            for gid, lid in pairs:
                 param.data[lid].copy_(weight[gid].narrow(1, tp_rank * shard, shard))
         return [f"experts.routed_experts.{key}"]
 

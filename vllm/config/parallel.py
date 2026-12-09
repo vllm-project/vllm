@@ -169,6 +169,20 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
 
 
 @config
+class PCLBConfig:
+    """Predict-and-correct expert load balancing (PCLB) options."""
+
+    predict_load: bool = False
+    """Load-time zero-data EP expert dispersion via parameter-free CKA^2
+    cross-layer routing subspaces and the Plackett-Mehler bivariate normal
+    co-activation kernel (kK=0: zero redundant expert slots, zero extra HBM,
+    zero runtime overhead, and bit-equivalent MoE outputs).
+
+    Works standalone with Static EP (``enable_eplb=False``) and requires
+    ``num_redundant_experts`` to be unset or ``0`` (no ``kk`` replica slots)."""
+
+
+@config
 class EPLBConfig:
     """Configuration for Expert Parallel Load Balancing (EP)."""
 
@@ -238,6 +252,9 @@ class EPLBConfig:
     at most one peer. This reduces per-rank network contention at the cost of
     additional sequential communication steps. This option only applies to
     async EPLB and is disabled by default."""
+
+    pclb: PCLBConfig = Field(default_factory=PCLBConfig)
+    """Predict-and-correct load balancing (PCLB) options."""
 
     @property
     def migration_batching_enabled(self) -> bool:
@@ -752,6 +769,19 @@ class ParallelConfig:
                     f"DP={self.data_parallel_size}."
                 )
 
+        if self.eplb_config.pclb.predict_load:
+            if not self.enable_expert_parallel:
+                raise ValueError(
+                    "enable_expert_parallel must be True to use "
+                    "eplb_config.pclb.predict_load."
+                )
+            if self.eplb_config.num_redundant_experts not in (None, 0):
+                raise ValueError(
+                    "eplb_config.pclb.predict_load does not support redundant "
+                    "expert slots (kK=0); num_redundant_experts must be 0 or "
+                    f"unset, got {self.eplb_config.num_redundant_experts}."
+                )
+
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
                 raise ValueError(
@@ -804,6 +834,12 @@ class ParallelConfig:
             # Ensure (num_logical_experts + num_redundant_experts) is
             # divisible by ep_size, supporting non-standard ep_size values
             min_redundant = get_min_num_redundant_experts(num_logical_experts, ep_size)
+            if self.eplb_config.pclb.predict_load and min_redundant > 0:
+                raise ValueError(
+                    "eplb_config.pclb.predict_load requires zero redundant "
+                    f"expert slots (kK=0), but num_logical_experts="
+                    f"{num_logical_experts} is not divisible by ep_size={ep_size}."
+                )
             self.eplb_config.num_redundant_experts = min_redundant
             logger.info_once(
                 "EPLB num_redundant_experts not specified, "
