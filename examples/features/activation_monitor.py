@@ -33,7 +33,7 @@ def main() -> None:
         print(completion.text)
         tokens = llm.get_tokenizer().convert_ids_to_tokens(completion.token_ids)
         for token, scores in zip(tokens, completion.activation_scores):
-            print(f"{token!r:>16} {scores.round(3).tolist()}")
+            print(f"{token!r:>16}", *(f"{score:.3f}" for score in scores))
 
 
 if __name__ == "__main__":

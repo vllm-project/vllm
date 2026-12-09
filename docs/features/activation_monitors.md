@@ -42,9 +42,8 @@ where at least one request asked for them. Set
 carries `activation_scores`, a `[num_tokens, num_outputs]` numpy array aligned
 with `token_ids`.
 
-The columns are the probe's `outputs`, in order; their names and score types
-are available as
-`llm.llm_engine.vllm_config.activation_monitor_config.spec.outputs`.
+The columns are the `outputs` listed in the probe's `config.json`, in order;
+each entry gives its column's name and score type.
 
 Row `i` scores the position that predicted token `i`, so the first row comes
 from the last prompt position. Scores are the probe's raw outputs; logits are
@@ -74,9 +73,12 @@ A probe directory contains a `config.json` and a safetensors file:
 - `weights_dtype` (optional): the dtype of every tensor in the weights file
   (`float32`, `float16` or `bfloat16`), checked at load time.
 - `base_model.id` (optional): the model the probe was trained on. Startup fails
-  if the served model is a different one. A local directory matches only if its
-  path includes the model's Hugging Face cache folder, `models--org--name`, as
-  a cache snapshot does; set it to `null` to skip the check.
+  if the served model is a different one. The served model matches if its
+  `--model` value equals `base_model.id` exactly, as a string, or if its path
+  has the Hugging Face cache folder of `base_model.id` (`models--org--name`) as
+  one of its components, as a cache snapshot does. A local directory therefore
+  matches only under its exact path or inside such a cache folder. Set
+  `base_model.id` to `null` to skip the check.
 - `base_model.revision` (optional): the commit of that model. Startup fails if
   the served model resolves to another commit, or if its commit cannot be
   determined (for example, a plain local directory). Set it to `null` to skip
@@ -93,8 +95,9 @@ A probe directory contains a `config.json` and a safetensors file:
 - `architecture: "mlp"`: a single tap with `feature.{weight,bias}`,
   `readout.{weight,bias}` and, exactly when normalization is `rms_norm`,
   `input_norm.weight`. Normalization may only be `none` or `rms_norm`. The
-  probe runs in `compute_dtype` (default `float32`). The optional `hidden_size`
-  and `feature_size` are checked against the model and the weights.
+  feature layer and its GELU run in `compute_dtype` (default `float32`); the
+  readout runs in `float32`. The optional `hidden_size` and `feature_size` are
+  checked against the model and the weights.
 
 Unknown keys are rejected, so a typo in an optional key cannot skip its check.
 
@@ -123,8 +126,11 @@ Startup fails for:
 - pipeline parallelism
 - speculative methods that use aux hidden states, such as EAGLE-3 and DFlash
 - adaptive verification (`enable_adaptive_verification`)
-- KV transfer (disaggregated prefill), since the prefill instance samples the
-  first token. Local KV offloading through `--kv-offloading-size` is supported.
+- KV transfer (disaggregated prefill), which is not validated with a monitor
+  yet. The prefill instance samples one token, which vLLM's example proxies
+  discard; the decode instance recomputes the last prompt position and samples
+  every token it returns, the first included. Local KV offloading through
+  `--kv-offloading-size` is supported.
 - `--kv-sharing-fast-prefill`, whose forward pass returns no aux hidden states
 - models without the EAGLE-3 aux hidden state interface
 - platforms other than CUDA and ROCm
