@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.host_memory import (
     exclude_from_core_dump,
+    host_error_text,
     pin_tensor,
     unregister_host_range,
 )
@@ -119,7 +120,9 @@ def _check_pages(address: int, num_bytes: int, node: int | None, huge: bool) -> 
 def _unregister(mapping: mmap.mmap, pointer: int) -> None:
     # Keeps the mapping alive until CUDA has released the registration.
     if (err := unregister_host_range(pointer)) != 0:
-        logger.warning("Engram pool cudaHostUnregister failed (code=%d)", err)
+        logger.warning(
+            "Engram pool cudaHostUnregister failed: %s", host_error_text(err)
+        )
 
 
 # Not in Python's mmap module yet (Linux 6.1+).

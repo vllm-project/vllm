@@ -634,6 +634,7 @@ def _check_shared_storage_lifetime_and_failures(failure):
                 cudaHostRegister=register,
                 cudaHostUnregister=unregister,
                 cudaGetLastError=runtime.cudaGetLastError,
+                cudaGetErrorString=runtime.cudaGetErrorString,
             ),
         )
         if failure == "pinned" and group.rank_in_group == failed_rank:

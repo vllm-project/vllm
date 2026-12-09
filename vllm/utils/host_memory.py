@@ -64,19 +64,21 @@ def unregister_host_range(ptr: int) -> int:
     return err
 
 
+def host_error_text(err: int) -> str:
+    """Describe an error code returned by the (un)register helpers."""
+    return f"{_cudart().cudaGetErrorString(ctypes.c_int(err))} (code={err})"
+
+
 def pin_tensor(tensor: torch.Tensor) -> None:
     """Register one CPU range, bypassing the caching host allocator's rounding."""
-    err = register_host_range(tensor.data_ptr(), tensor.nbytes)
-    if err != 0:
-        reason = _cudart().cudaGetErrorString(ctypes.c_int(err))
-        raise RuntimeError(f"cudaHostRegister failed: {reason} (code={err}).")
+    if (err := register_host_range(tensor.data_ptr(), tensor.nbytes)) != 0:
+        raise RuntimeError(f"cudaHostRegister failed: {host_error_text(err)}.")
 
 
 def unpin_tensor(tensor: torch.Tensor) -> None:
     """Unregister exactly the range passed to pin_tensor."""
-    err = unregister_host_range(tensor.data_ptr())
-    if err != 0:
-        raise RuntimeError(f"cudaHostUnregister failed (code={err}).")
+    if (err := unregister_host_range(tensor.data_ptr())) != 0:
+        raise RuntimeError(f"cudaHostUnregister failed: {host_error_text(err)}.")
 
 
 def host_registration_ranges(

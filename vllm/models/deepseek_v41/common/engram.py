@@ -62,7 +62,11 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
-from vllm.utils.host_memory import register_host_range, unregister_host_range
+from vllm.utils.host_memory import (
+    host_error_text,
+    register_host_range,
+    unregister_host_range,
+)
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
@@ -885,7 +889,9 @@ class DPSharedEngramStorage:
                 _allow_any_numa_node(pointer, num_bytes)
                 tensor = torch.from_numpy(owner)
                 if (err := register_host_range(pointer, num_bytes)) != 0:
-                    raise RuntimeError(f"cudaHostRegister failed (code={err})")
+                    raise RuntimeError(
+                        f"cudaHostRegister failed: {host_error_text(err)}"
+                    )
                 finalizer = weakref.finalize(
                     owner, DPSharedEngramStorage._unregister, mapping, pointer
                 )
@@ -927,7 +933,7 @@ class DPSharedEngramStorage:
         # Torch storage retains the numpy owner, including through cached UVA views.
         # Keep its mmap alive until CUDA has released the registration.
         if (err := unregister_host_range(pointer)) != 0:
-            logger.warning("Engram cudaHostUnregister failed (code=%d)", err)
+            logger.warning("Engram cudaHostUnregister failed: %s", host_error_text(err))
 
     def load_weight(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
@@ -993,7 +999,8 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     pointer = tensor.data_ptr()
     if (err := register_host_range(pointer, num_bytes)) != 0:
         logger.warning(
-            "Engram cudaHostRegister failed (code=%d); using pinned memory.", err
+            "Engram cudaHostRegister failed: %s; using pinned memory.",
+            host_error_text(err),
         )
         return None
     # Tensor views retain owner; its finalizer retains mapping until unregister.
