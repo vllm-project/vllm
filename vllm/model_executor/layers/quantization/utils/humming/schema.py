@@ -11,6 +11,9 @@ import torch
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.gptq_utils import (
+    match_dynamic_override,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP4_DTYPE,
     FP8_DTYPE,
@@ -484,10 +487,9 @@ def resolve_humming_layer_config(config: dict[str, Any], prefix: str) -> dict[st
     layer_config = config.copy()
     dynamic = config.get("dynamic", {})
     if isinstance(dynamic, dict):
-        for pattern, overrides in dynamic.items():
-            if pattern.startswith("+") and re.match(pattern[2:], prefix):
-                layer_config.update(overrides)
-                break
+        overrides = match_dynamic_override(dynamic, prefix)
+        if isinstance(overrides, dict):
+            layer_config.update(overrides)
     return layer_config
 
 
