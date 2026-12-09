@@ -227,6 +227,7 @@ steps:
   - vllm/distributed/kv_transfer/kv_connector/v1/ssm_conv_transfer_utils.py
   - examples/disaggregated/disaggregated_serving/moriio_toy_proxy_server.py
   - tests/v1/kv_connector/unit/moriio/
+  - tests/v1/kv_connector/unit/hybrid_cache_utils.py
   - tests/v1/kv_connector/unit/utils.py
   - requirements/test/rocm.txt
   commands:
