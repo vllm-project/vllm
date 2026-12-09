@@ -178,3 +178,56 @@ def test_unquantized_linear_missing_weight_is_reported():
     with pytest.raises(ValueError, match="not initialized from checkpoint") as exc:
         loader.track_weights_loading(model, set(), quantized=False)
     assert "'layer.o_proj.weight'" in str(exc.value)
+
+
+def test_as_seq_cls_model_tracks_score_bias_when_loaded():
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.models.adapters import as_seq_cls_model
+
+    class _DummyTextConfig:
+        def get_text_config(self):
+            return self
+
+    class _DummyModel(nn.Module):
+        def __init__(self, *, vllm_config, prefix: str = ""):
+            super().__init__()
+            self.config = _DummyTextConfig()
+            self.pooler = nn.Identity()
+            self.score = ReplicatedLinear(HIDDEN, 2, bias=False)
+            self.load_weights_return: set[str] | None = set()
+
+        def load_weights(self, weights):
+            seen = {name for name, _ in weights}
+            assert "score.bias" not in seen
+            if self.load_weights_return is None:
+                return None
+            return set(self.load_weights_return) | seen
+
+    seq_cls_cls = as_seq_cls_model(_DummyModel)
+    vllm_config = SimpleNamespace(load_config=LoadConfig())
+    model = seq_cls_cls(vllm_config=vllm_config)
+
+    model.load_weights_return = set()
+    loaded = model.load_weights(
+        [("score.weight", torch.ones(2, HIDDEN)), ("score.bias", torch.ones(2))]
+    )
+    assert loaded == {"score.weight", "score.bias"}
+    assert model.score.bias is not None
+    assert model.score.skip_bias_add is False
+
+    DefaultModelLoader(LoadConfig()).track_weights_loading(
+        model, loaded, quantized=False
+    )
+
+    loaded_no_bias = model.load_weights([("score.weight", torch.ones(2, HIDDEN))])
+    assert loaded_no_bias == {"score.weight"}
+
+    model.load_weights_return = None
+    assert (
+        model.load_weights(
+            [("score.weight", torch.ones(2, HIDDEN)), ("score.bias", torch.ones(2))]
+        )
+        is None
+    )
