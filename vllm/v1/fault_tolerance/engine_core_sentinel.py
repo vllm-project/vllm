@@ -3,6 +3,7 @@
 """EngineCoreSentinel and fault_tolerant_wrapper for the engine core."""
 
 import threading
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
@@ -26,6 +27,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import (
     FT_STATUS_CALL_ID,
     EngineCoreOutputs,
+    EngineCoreRequestType,
     EngineStatusType,
     UtilityOutput,
 )
@@ -51,6 +53,10 @@ FT_UTILITY_METHOD = "handle_fault_tolerance"
 _ROUND_CHECKIN_TIMEOUT_SEC = 10
 
 
+class FaultTolerancePause(Exception):
+    """Controller-requested pause for fault recovery."""
+
+
 class EngineCoreSentinel:
     """Manages fault tolerance state for a single engine core."""
 
@@ -63,8 +69,10 @@ class EngineCoreSentinel:
 
         self.resumed = threading.Event()
         self.resumed.set()
+        self._status_lock = threading.Lock()
         self.status_type = EngineStatusType.HEALTHY
         self.fault_info: str | None = None
+        self.pause_requested = False
         self._initial_dp_size = parallel_config.data_parallel_size
         self._dead_dp_ranks: set[int] = set()
         self._recovery_store: TCPStore | None = None
@@ -112,6 +120,8 @@ class EngineCoreSentinel:
                 success=False,
                 reason=reason,
             )
+        elif ft_request.instruction == "pause":
+            result = self.pause(ft_request)
         elif self.status_type != EngineStatusType.UNHEALTHY:
             reason = (
                 f"[FT] Rejecting {ft_request.instruction} on engine "
@@ -146,35 +156,56 @@ class EngineCoreSentinel:
         )
 
         engine = self.engine
-        aborted = engine.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
-        engine._send_abort_outputs(aborted)
+        scheduler = cast(Scheduler, engine.scheduler)
+        ft_config = self.parallel_config.fault_tolerance_config
+        # Evict the KV blocks that the failed step may have partially written.
+        self._clear_contaminated_blocks()
 
-        if (
-            hasattr(engine.model_executor, "is_failed")
-            and engine.model_executor.is_failed
-        ):
-            self.status_type = EngineStatusType.DEAD
-            mask = None
+        if ft_config.request_failure_policy == "recompute":
+            timestamp = time.monotonic()
+            while scheduler.running:
+                request = scheduler.running.pop()
+                scheduler._preempt_request(request, timestamp)
+            # Clear abandoned outputs: already-preempted requests also wait
+            # for stale outputs that recovery discards.
+            for request in scheduler.requests.values():
+                request.num_in_flight_tokens = 0
+                request.num_stale_output_tokens = 0
         else:
-            # Push DIAGNOSING first. Commands are rejected until UNHEALTHY.
-            self.status_type = EngineStatusType.DIAGNOSING
-            self._push_status()
+            aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            engine._send_abort_outputs(aborted)
+
+        with self._status_lock:
+            if self.status_type == EngineStatusType.DEAD or getattr(
+                engine.model_executor, "is_failed", False
+            ):
+                self.status_type = EngineStatusType.DEAD
+            else:
+                # Push DIAGNOSING first. Commands are rejected until UNHEALTHY.
+                self.status_type = EngineStatusType.DIAGNOSING
+                self._push_status()
+        mask = None
+        if self.status_type == EngineStatusType.DIAGNOSING and not isinstance(
+            exc, FaultTolerancePause
+        ):
             try:
                 mask = self._query_mask()
             except Exception:
                 logger.warning("[FT] Failed to query mask for status push")
                 mask = None
+        with self._status_lock:
             # on_executor_failed may have set DEAD concurrently.
             if self.status_type == EngineStatusType.DIAGNOSING:
                 self.status_type = EngineStatusType.UNHEALTHY
-        self.fault_info = f"{type(exc).__name__}"
-        logger.info(
-            "[FT] Engine %d status -> %s:",
-            self.engine_index,
-            self.status_type.name,
-            exc_info=exc,
-        )
-        self._push_status(mask)
+            self.pause_requested = False
+            self.fault_info = f"{type(exc).__name__}"
+            logger.info(
+                "[FT] Engine %d status -> %s:",
+                self.engine_index,
+                self.status_type.name,
+                exc_info=exc,
+            )
+            self._push_status(mask)
 
     def _drain_batch_queue(self) -> None:
         """Drain the batch queue, feeding leftover kv_connector_outputs to
@@ -208,6 +239,34 @@ class EngineCoreSentinel:
                 ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output),
             )
         engine.batch_queue.clear()
+        # Its sampling is never requested, and while set no step is scheduled.
+        engine.deferred_step = None
+
+    def _clear_contaminated_blocks(self) -> None:
+        """Evict KV blocks possibly contaminated by the failed step."""
+        scheduler = cast(Scheduler, self.engine.scheduler)
+        kv_cache_manager = scheduler.kv_cache_manager
+        dirty_block_ids: set[int] = set()
+
+        for request in scheduler.running:
+            num_written = request.num_in_flight_tokens
+            if num_written <= 0:
+                continue
+            start = max(request.num_computed_tokens - num_written, 0)
+            end = request.num_computed_tokens - 1
+
+            for mgr in kv_cache_manager.coordinator.single_type_managers:
+                blocks = mgr.req_to_blocks.get(request.request_id)
+                if not blocks:
+                    continue
+                blk_start = start // mgr.block_size
+                blk_end = end // mgr.block_size
+                for blk in blocks[blk_start : blk_end + 1]:
+                    if not blk.is_null:
+                        dirty_block_ids.add(blk.block_id)
+
+        if dirty_block_ids:
+            kv_cache_manager.evict_blocks(dirty_block_ids)
 
     def _install_executor_failure_callback(self) -> None:
         """Report executor failure to the sentinel as well.
@@ -228,9 +287,10 @@ class EngineCoreSentinel:
 
     def on_executor_failed(self):
         """Notify the client about the executor failure"""
-        if self.status_type != EngineStatusType.HEALTHY:
-            self.status_type = EngineStatusType.DEAD
-            self._push_status()
+        with self._status_lock:
+            if self.status_type != EngineStatusType.HEALTHY:
+                self.status_type = EngineStatusType.DEAD
+                self._push_status()
 
     def _push_status(self, mask: list[int] | None = None):
         """Push current health to the client so it can refresh its cache."""
@@ -261,10 +321,33 @@ class EngineCoreSentinel:
         )
         return [max(bits) for bits in zip(*(r["mask"] for r in results))]
 
+    def pause(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
+        with self._status_lock:
+            if self.status_type != EngineStatusType.HEALTHY:
+                return FaultToleranceResult(
+                    request_id=ft_request.request_id,
+                    success=False,
+                    reason=f"cannot pause: status is {self.status_type.name}",
+                )
+            self.pause_requested = True
+            # Close admission before waiting for the busy loop or device.
+            self.status_type = EngineStatusType.DIAGNOSING
+            self._push_status()
+            self.engine.input_queue.put_nowait((EngineCoreRequestType.FT_PAUSE, None))
+        return FaultToleranceResult(
+            request_id=ft_request.request_id,
+            success=True,
+        )
+
     def retry(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
         # Workers replay masks for the cumulative dead set.
         ft_request.params["dead_dp_ranks"] = sorted(self._dead_dp_ranks)
         self._prepare_round(ft_request)
+        if ft_request.params.get("abort", False):
+            aborted = self.engine.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
+            self.engine._send_abort_outputs(aborted)
         self._recover_and_vote(ft_request, terminal=False)
         return self._mark_healthy(ft_request)
 
@@ -308,6 +391,10 @@ class EngineCoreSentinel:
         self._recover_and_vote(ft_request, terminal=True)
         # Commit the dead set only after the full recovery succeeded.
         self._dead_dp_ranks = new_dead
+        # Wake idle survivors without disturbing a generation pause.
+        engine = cast("DPEngineCoreProc", self.engine)
+        if not engine.ignore_start_dp_wave:
+            engine.engines_running = True
         logger.info(
             "[FT] Engine %d scale_down complete: removed %s, "
             "cumulative dead_dp_ranks=%s",
@@ -453,18 +540,20 @@ class EngineCoreSentinel:
             return
 
         if terminal:
-            self.status_type = EngineStatusType.DEAD
-            self.fault_info = "Recovery failed; full restart required"
-            self._push_status()
+            with self._status_lock:
+                self.status_type = EngineStatusType.DEAD
+                self.fault_info = "Recovery failed; full restart required"
+                self._push_status()
         if local_error is not None:
             raise local_error
         raise RuntimeError("[FT] Recovery vote failed")
 
     def _mark_healthy(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
-        self.status_type = EngineStatusType.HEALTHY
-        logger.info("[FT] Engine %d status -> HEALTHY", self.engine_index)
-        self.resumed.set()
-        self._push_status()
+        with self._status_lock:
+            self.status_type = EngineStatusType.HEALTHY
+            logger.info("[FT] Engine %d status -> HEALTHY", self.engine_index)
+            self.resumed.set()
+            self._push_status()
         return FaultToleranceResult(request_id=ft_request.request_id, success=True)
 
     def _reinit_engine_groups(

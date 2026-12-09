@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm import _custom_ops as ops
+from vllm import _cpu_ops as ops
 from vllm.sampling_params import SamplingParams
 
 if TYPE_CHECKING:
@@ -23,7 +23,7 @@ MAX_NUM_LOGIT_BIAS_TOKENS = 1024
 MAX_NUM_STOP_TOKEN_IDS = 128
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LogitsProcRequestState:
     device: torch.device
     max_num_reqs: int
@@ -50,7 +50,7 @@ class LogitsProcRequestState:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LogitsContext:
     expanded_idx_mapping: torch.Tensor
     idx_mapping: torch.Tensor
@@ -280,6 +280,25 @@ class CPUPenalties(_CPULogitsProcessor):
             return logits
 
         vocab_size = logits.shape[1]
+        if not torch.any(repetition_by_row[active_rows] != 1.0):
+            output_ids = []
+            req_indices_list = req_indices.tolist()
+            for row in active_rows.tolist():
+                req_idx = req_indices_list[row]
+                output_ids.append(
+                    self._output_tokens(req_idx, row, ctx) + row * vocab_size
+                )
+
+            flat_logits = logits.view(-1)
+            output_ids_flat, counts = torch.unique(
+                torch.cat(output_ids).long(), return_counts=True
+            )
+            output_rows = output_ids_flat // vocab_size
+            frequency = frequency_by_row[output_rows]
+            presence = presence_by_row[output_rows]
+            flat_logits[output_ids_flat] -= frequency * counts + presence
+            return logits
+
         prompt_ids = []
         output_ids = []
         req_indices_list = req_indices.tolist()

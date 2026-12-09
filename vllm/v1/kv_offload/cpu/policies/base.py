@@ -28,16 +28,36 @@ class ChunkStatus(ctypes.Structure):
 
     ref_cnt - the current number of transfers using this chunk as a source.
         A value of -1 indicates the chunk is not yet ready to be read.
+    lease_cnt - the number of leases preferring to keep the chunk resident.
     chunk_id - index of the physical CPU buffer slot.
+    ready_time - monotonic time at which the chunk became readable.
+    last_demand_time - monotonic time of the last demand, or ready_time
+        if there was none.
+    ever_used - whether a GPU load or a peer demanded the chunk.
+    invalidated - whether an invalidate hint dropped the chunk while it was
+        in use; lookups miss it and it is removed once its transfers complete.
     """
 
-    _fields_ = [("ref_cnt", ctypes.c_int32), ("chunk_id", ctypes.c_int64)]
+    _fields_ = [
+        ("ref_cnt", ctypes.c_int32),
+        ("lease_cnt", ctypes.c_int32),
+        ("chunk_id", ctypes.c_int64),
+        ("ready_time", ctypes.c_double),
+        ("last_demand_time", ctypes.c_double),
+        ("ever_used", ctypes.c_bool),
+        ("invalidated", ctypes.c_bool),
+    ]
 
     def __init__(self, chunk_id: int):
         super().__init__()
         # initialize chunk as "not ready" (ref_cnt = -1)
         self.ref_cnt = -1
         self.chunk_id = chunk_id
+
+    @property
+    def retained(self) -> bool:
+        """Return whether this chunk has an active retention lease."""
+        return self.lease_cnt > 0
 
     @property
     def is_ready(self) -> bool:
@@ -91,7 +111,7 @@ class CachePolicy(ABC):
 
         Keys first observed here may not yet be resident. This hook can
         maintain prefix order during a request without committing the
-        frequency access handled by ``on_request_finished``.
+        frequency access handled by `on_request_finished`.
         """
         return
 
@@ -105,8 +125,8 @@ class CachePolicy(ABC):
     ) -> None:
         """Apply one request-scoped cache access in prefix order.
 
-        ``key_groups`` contains keys observed for each KV cache group in
-        head-to-tail order. ``insertion_only_keys`` and ``reused_keys``
+        `key_groups` contains keys observed for each KV cache group in
+        head-to-tail order. `insertion_only_keys` and `reused_keys`
         distinguish chunks only created by this request from ready chunks it
         actually reused, which matters for policies such as ARC where reuse
         changes frequency but insertion and pending observations do not.
@@ -117,6 +137,10 @@ class CachePolicy(ABC):
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
         """Evict exactly n chunks, skipping any in protected.
+
+        Built-in policies prefer eligible non-retained chunks, falling back
+        to eligible retained chunks if needed. Retention is optional for
+        external policies.
 
         Returns a list of (key, chunk) for the evicted chunks,
         or None if n evictions cannot be satisfied. The operation is atomic:
@@ -132,6 +156,10 @@ class CachePolicy(ABC):
 
         Ghost lists and adaptive state are also reset.
         """
+
+    def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
+        """Called whenever a resident chunk gains its first lease or loses its last."""
+        return
 
     def mark_evictable(self, key: OffloadKey) -> None:
         """Called when a chunk's ref_cnt transitions to 0."""

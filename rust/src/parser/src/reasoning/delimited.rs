@@ -9,7 +9,7 @@ use winnow::stream::StreamIsPartial;
 use xgrammar_structural_tag::format::Format;
 
 use super::{ReasoningDelta, ReasoningError, Result};
-use crate::utils::{Marker, SpecialToken, attributed_with_markers, safe_text_len_mul};
+use crate::utils::{Marker, MarkerToken, attributed_with_markers, safe_text_len_mul};
 
 /// Build a delimited reasoning parser with fixed text at each boundary.
 pub(crate) struct DelimitedReasoningParserBuilder {
@@ -78,14 +78,16 @@ impl DelimitedReasoningParserBuilder {
         })?;
 
         let delimiter = |token: String, id: u32, before: &str| {
-            let token = SpecialToken { text: token, id };
+            let token = MarkerToken { text: token, id };
             (
-                Marker::special(&token),
-                Marker::text(before).then_special(&token),
+                Marker::token(&token),
+                Marker::text(before).then_token(&token),
             )
         };
         let (start, framed_start) = delimiter(self.start_token, start_token_id, self.before_start);
         let (end, framed_end) = delimiter(self.end_token, end_token_id, self.before_end);
+        let preserve_special_tokens = self.tokenizer.is_special_id(start_token_id)
+            || self.tokenizer.is_special_id(end_token_id);
 
         Ok(DelimitedReasoningParser {
             tokenizer: self.tokenizer,
@@ -95,9 +97,12 @@ impl DelimitedReasoningParserBuilder {
             framed_end,
             start_token_id,
             end_token_id,
+            before_start: self.before_start,
             after_start: self.after_start,
             after_end: self.after_end,
+            preserve_special_tokens,
             current_in_reasoning: false,
+            prompt_closed_reasoning: false,
             buffer: DecodedText::default(),
             pending_after: "",
         })
@@ -128,20 +133,32 @@ pub(crate) struct DelimitedReasoningParser {
     framed_end: Marker,
     start_token_id: u32,
     end_token_id: u32,
+    before_start: &'static str,
     after_start: &'static str,
     after_end: &'static str,
+    /// The tokenizer marks a delimiter special, so decoding must keep special
+    /// tokens or the delimiter never reaches the parser.
+    preserve_special_tokens: bool,
 
     // Mutable state.
     current_in_reasoning: bool,
+    /// The prompt's last reasoning boundary is an end marker.
+    prompt_closed_reasoning: bool,
     buffer: DecodedText,
     pending_after: &'static str,
 }
 
 impl DelimitedReasoningParser {
+    /// Whether decoding must keep special tokens for the delimiters to arrive.
+    pub(crate) fn preserve_special_tokens(&self) -> bool {
+        self.preserve_special_tokens
+    }
+
     /// Initialize the starting state and remaining framing from prompt tokens.
     pub(crate) fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer = DecodedText::default();
         self.current_in_reasoning = false;
+        self.prompt_closed_reasoning = false;
         self.pending_after = "";
         if let Some((index, in_reasoning)) = last_reasoning_boundary_position(
             prompt_token_ids,
@@ -150,6 +167,7 @@ impl DelimitedReasoningParser {
             self.tokenizer.as_ref(),
         ) {
             self.current_in_reasoning = in_reasoning;
+            self.prompt_closed_reasoning = !in_reasoning;
             self.pending_after = if in_reasoning {
                 self.after_start
             } else {
@@ -175,27 +193,49 @@ impl DelimitedReasoningParser {
 
     /// Wrap visible output from the initialized reasoning and framing state.
     pub(crate) fn wrap_visible_format(&self, visible: &Format) -> Format {
-        let begin = if self.current_in_reasoning {
-            "".to_string()
-        } else {
-            self.framed_start.as_str().to_string()
-        };
-        let mut reasoning = Format::tag(begin, Format::any_text(), self.end.as_str());
-        if !self.after_end.is_empty() {
-            reasoning = Format::sequence(vec![reasoning, Format::const_string(self.after_end)]);
-        }
-        if !self.current_in_reasoning {
-            reasoning = Format::optional(reasoning);
-            if !self.pending_after.is_empty() {
-                return Format::sequence(vec![
-                    Format::const_string(self.pending_after),
-                    reasoning,
-                    visible.clone(),
-                ]);
+        // A prompt that closed reasoning (e.g. thinking disabled in the chat
+        // template) leaves only its unconsumed separator before visible output,
+        // as Python constrains it from the first generated token.
+        if self.prompt_closed_reasoning {
+            if self.pending_after.is_empty() {
+                return visible.clone();
             }
+            return Format::sequence(vec![
+                Format::const_string(self.pending_after),
+                visible.clone(),
+            ]);
         }
 
-        Format::sequence(vec![reasoning, visible.clone()])
+        Format::sequence(vec![self.reasoning_format(), visible.clone()])
+    }
+
+    /// The reasoning block before visible output, matched by marker tokens as
+    /// the parser matches it.
+    ///
+    /// The parser opens reasoning only on the start token and leaves it only on
+    /// the end token, so a delimiter spelled by ordinary tokens never opens or
+    /// closes reasoning. The body excludes the end token, which is therefore
+    /// the only way out of reasoning.
+    fn reasoning_format(&self) -> Format {
+        let mut elements = Vec::new();
+        if !self.current_in_reasoning {
+            if !self.before_start.is_empty() {
+                elements.push(Format::const_string(self.before_start));
+            }
+            elements.push(Format::token(self.start.as_str()));
+        }
+        elements.push(Format::any_tokens_excluding(&[self.end.as_str()]));
+        elements.push(Format::token(self.end.as_str()));
+        if !self.after_end.is_empty() {
+            elements.push(Format::const_string(self.after_end));
+        }
+
+        let reasoning = Format::sequence(elements);
+        if self.current_in_reasoning {
+            reasoning
+        } else {
+            Format::optional(reasoning)
+        }
     }
 
     /// Parse one decoded text delta and return its reasoning/content split.

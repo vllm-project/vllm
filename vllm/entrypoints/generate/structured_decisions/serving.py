@@ -63,27 +63,14 @@ def parse_questions(
 
 
 class ServingStructuredDecisions(BaseServingDecisions):
-    def _media_modalities(self) -> frozenset[str]:
-        modalities = self.strategy.modalities
-        if type(self.strategy) is NextTokenStrategy:
-            renderer = self.strategy.context.online_renderer.renderer
-            processor = renderer.mm_processor
-            if processor is not None and processor.info.allowed_mm_limits.get(
-                "image", 0
-            ):
-                return modalities | {"image"}
-        return modalities
-
-    def _media(
-        self, request: StructuredDecisionRequest, modalities: frozenset[str]
-    ) -> dict[str, list[str]]:
+    def _media(self, request: StructuredDecisionRequest) -> dict[str, list[str]]:
         urls = {
             "image": request.images,
             "audio": request.audio,
             "video": request.videos,
         }
         media = {modality: items for modality, items in urls.items() if items}
-        if unsupported := media.keys() - modalities:
+        if unsupported := media.keys() - self.strategy.modalities:
             names = ", ".join(sorted(unsupported))
             raise StructuredDecisionError(f"this model does not take {names} inputs")
         return media
@@ -100,7 +87,6 @@ class ServingStructuredDecisions(BaseServingDecisions):
             error := renderer.validate_chat_template(
                 request_chat_template=None,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=renderer.trust_request_chat_template,
             )
         ) is not None:
             return error
@@ -112,6 +98,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
         request_id = f"decision-{base_id}"
         try:
             parsed = parse_questions(request, self.limits)
+            read_kwargs = self._read_kwargs(request.read_kwargs)
             questions = [q for q in parsed if isinstance(q, Question)]
             boxes = [q for q in parsed if isinstance(q, BoxQuestion)]
             if boxes:
@@ -123,17 +110,17 @@ class ServingStructuredDecisions(BaseServingDecisions):
                     raise StructuredDecisionError(
                         f"at most {BOX_MAX_QUESTIONS} box questions per request"
                     )
-            modalities = self._media_modalities()
-            if boxes and (
-                type(self.strategy) is not NextTokenStrategy
-                or "image" not in modalities
-            ):
-                return self.create_error_response(
-                    "generated boxes need an autoregressive image read strategy",
-                    "NotImplementedError",
-                    HTTPStatus.NOT_IMPLEMENTED,
-                )
-            media = self._media(request, modalities)
+                if (
+                    type(self.strategy) is not NextTokenStrategy
+                    or (processor := renderer.renderer.mm_processor) is None
+                    or not processor.info.allowed_mm_limits.get("image", 0)
+                ):
+                    return self.create_error_response(
+                        "generated boxes need an autoregressive image read strategy",
+                        "NotImplementedError",
+                        HTTPStatus.NOT_IMPLEMENTED,
+                    )
+            media = self._media(request)
             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
             if boxes:
                 engine_client.check_admission(
@@ -175,6 +162,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
                     cache_salt=request.cache_salt,
                     trace_headers=trace_headers,
                     media=media,
+                    **read_kwargs,
                 )
                 if questions
                 else []

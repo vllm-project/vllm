@@ -89,7 +89,7 @@ async def generate_boxes(
         result = None
         complete = False
         try:
-            async for result in engine.generate(
+            async for update in engine.generate(
                 engine_input,
                 params,
                 rid,
@@ -97,7 +97,7 @@ async def generate_boxes(
                 priority=priority,
                 trace_headers=trace_headers,
             ):
-                pass
+                result = update
             complete = result is not None and result.finished
             if not complete or result is None or len(result.outputs) != 1:
                 raise BoxOutputError("box generation returned no completed answer")
