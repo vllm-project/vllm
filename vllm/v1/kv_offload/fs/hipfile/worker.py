@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """hipFile offloading worker — direct GPU<->NVMe via hipFile sync API."""
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 
-from vllm.config.kv_transfer import KVCacheAccess
 from vllm.platforms import current_platform
-from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.base import CanonicalKVCaches, KVCacheAccess
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.hipfile.hipfile_bindings import (
     disable_compat_mode,
@@ -35,9 +35,6 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
     """
 
     extra_config_keys = frozenset({"hipfile_max_io_threads"})
-    # hipFile transfers a single device allocation, not the driver-mapped
-    # memory of the extensible KV cache.
-    kv_cache_access = KVCacheAccess.REGISTERS
     api_name = "hipFile"
     probe_hint = (
         "Run `ais-check` as root to check that hipFile is supported for this "
@@ -63,6 +60,12 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
             root_dir=root_dir,
             max_io_threads=int(extra_config.get("hipfile_max_io_threads", 32)),
         )
+
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        # hipFile transfers a single device allocation, not the driver-mapped
+        # memory of the extensible KV cache.
+        return KVCacheAccess.REGISTERS
 
     def open_driver(self) -> None:
         disable_compat_mode()
