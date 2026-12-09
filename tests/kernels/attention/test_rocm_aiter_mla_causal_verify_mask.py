@@ -15,6 +15,7 @@ that the 4-D MTP contract is used with per-request `block_table` and
 """
 
 import types
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -102,7 +103,7 @@ def _run_verify_block():
         max_num_batched_tokens=8192,
         hf_config_override={"num_attention_heads": NUM_QUERY_HEADS},
     )
-    # What raises reorder_batch_threshold to QLEN, so a QLEN-token block is
+    # What raises decode_threshold to QLEN, so a QLEN-token block is
     # classified as a decode instead of a prefill. ngram needs no draft model.
     vllm_config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=QLEN - 1
@@ -121,8 +122,6 @@ def _run_verify_block():
     )
 
     backend_cls = AttentionBackendEnum.ROCM_AITER_MLA.get_class()
-    builder_cls = backend_cls.get_builder_cls()
-    assert builder_cls is not None
     impl_cls = backend_cls.get_impl_cls()
 
     # The builder reads layer.prefill_backend from static_forward_context; a
@@ -155,12 +154,11 @@ def _run_verify_block():
         patch(_GLUON_SUPPORTED_TARGET, lambda: True),
         set_current_vllm_config(vllm_config),
     ):
-        builder = builder_cls(spec, [layer_name], vllm_config, device)
-        common_attn_metadata = create_common_attn_metadata(
-            batch_spec, PAGE_SIZE, device, arange_block_indices=True
-        )
-        metadata = builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
+        metadata: Any = backend_cls(spec, [layer_name], vllm_config, device)
+        metadata.prepare(
+            create_common_attn_metadata(
+                batch_spec, PAGE_SIZE, device, arange_block_indices=True
+            )
         )
 
         impl = impl_cls(
@@ -205,7 +203,7 @@ def _run_verify_block():
         ),
     ):
         assert isinstance(impl, AiterMLAImpl)
-        impl.forward_mqa((q_nope, q_pe), kv_cache, metadata, layer=None)
+        metadata.forward_mqa(None, impl, (q_nope, q_pe), kv_cache)
 
     return metadata, captured
 

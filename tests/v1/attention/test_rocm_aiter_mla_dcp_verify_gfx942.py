@@ -103,7 +103,7 @@ def _vllm_config(heads_per_rank: int, qlen: int, fp8_kv: bool):
 
 
 def _ctx_layer(monkeypatch: pytest.MonkeyPatch):
-    """The registered-layer fields MLACommonMetadataBuilder.__init__ reads."""
+    """The registered-layer fields MLACommonBackend.__init__ reads."""
     from vllm.v1.attention.ops.dcp import MLADCPManager
 
     dcp_manager = object.__new__(MLADCPManager)
@@ -143,7 +143,7 @@ def _impl(dcp_rank: int, heads_per_rank: int, fp8_kv: bool):
 def _run_rank(config, spec, layer_name, group, rank, q, kv_cache_src, k_scale):
     """Shard the KV round-robin onto `rank` and run its verify step."""
     from vllm.v1.attention.backend import CommonAttentionMetadata
-    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLAMetadataBuilder
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLABackend
 
     device = q.device
     qlen, heads = q.shape[1], q.shape[2] // DCP
@@ -185,16 +185,16 @@ def _run_rank(config, spec, layer_name, group, rank, q, kv_cache_src, k_scale):
     )
 
     group.rank_in_group = group.rank = group.local_rank = rank
-    builder = AiterMLAMetadataBuilder(spec, [layer_name], config, device)
-    metadata = builder.build(0, common)
+    backend = AiterMLABackend(spec, [layer_name], config, device)
+    backend.prepare(common)
     layer = SimpleNamespace(
         _q_scale=torch.tensor(1.0, device=device),
         _k_scale=torch.tensor(k_scale, device=device),
     )
     impl = _impl(rank, heads, kv_cache_src.dtype != torch.bfloat16)
-    output, lse = impl.forward_mqa(q.flatten(0, 1), kv_cache, metadata, layer)
-    assert metadata.decode is not None
-    return metadata.decode.dcp_route.name, output, lse
+    output, lse = backend.forward_mqa(layer, impl, q.flatten(0, 1), kv_cache)
+    assert backend.decode is not None
+    return backend.decode.dcp_route.name, output, lse
 
 
 @pytest.mark.parametrize(

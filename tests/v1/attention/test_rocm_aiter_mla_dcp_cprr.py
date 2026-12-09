@@ -110,20 +110,20 @@ def test_route_needs_gfx950(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# AiterMLAMetadataBuilder -- the route the builder selects
+# AiterMLABackend -- the route the backend selects
 # --------------------------------------------------------------------------
 
 DCP = 8
 
 
 def _build(monkeypatch, gathered_heads, segmented_supported=True):
-    """Run the real builder __init__ on CPU at TP8/DCP8 with speculative decoding.
+    """Run the real backend __init__ on CPU at TP8/DCP8 with speculative decoding.
 
     Stubs only what needs a GPU, AITER, or a DCP group, so the route decision
-    under test is the one the builder actually makes.
+    under test is the one the backend actually makes.
     """
 
-    def init_common_builder(self, *args, **kwargs):
+    def init_common_backend(self, *args, **kwargs):
         self.num_heads = gathered_heads // DCP
         self.q_data_type = torch.bfloat16
         self.mla_dims = SimpleNamespace(
@@ -134,10 +134,10 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
         )
         self.dcp_world_size = DCP
         self.non_causal_multi_token_decode = False
-        self.reorder_batch_threshold = 5
+        self.decode_threshold = 5
 
     monkeypatch.setattr(
-        rocm_aiter_mla.MLACommonMetadataBuilder, "__init__", init_common_builder
+        rocm_aiter_mla.MLACommonBackend, "__init__", init_common_backend
     )
     monkeypatch.setattr(
         rocm_aiter_mla,
@@ -183,7 +183,7 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
             cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False)
         ),
     )
-    return rocm_aiter_mla.AiterMLAMetadataBuilder(
+    return rocm_aiter_mla.AiterMLABackend(
         kv_cache_spec=SimpleNamespace(block_size=1, dtype=torch.bfloat16),
         layer_names=["layer.0"],
         vllm_config=config,

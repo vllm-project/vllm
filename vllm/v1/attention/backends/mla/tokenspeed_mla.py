@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TokenSpeed CuTe DSL MLA decode backend (Blackwell, FP8 KV cache only)."""
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import torch
 
@@ -10,25 +10,19 @@ from vllm.config import get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonBackend,
     MLACommonImpl,
-    MLACommonMetadata,
-    MLACommonMetadataBuilder,
     QueryLenSupport,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
-    AttentionLayer,
     AttentionType,
     MultipleOf,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
 
@@ -73,32 +67,14 @@ def _get_workspace(
     return current_workspace_manager().get_simultaneous(((needed,), torch.int8))[0]
 
 
-class TokenspeedMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+class TokenspeedMLABackend(MLACommonBackend):
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
     # The kernel accepts an explicit causal mask, so a non-causal DSpark
     # block can remain fused instead of being flattened to single tokens.
     supports_non_causal_multi_token_decode: ClassVar[bool] = True
     supports_non_causal_multi_token_dcp: ClassVar[bool] = True
+    supports_dcp_with_varlen: ClassVar[bool] = True
 
-    def __init__(
-        self,
-        kv_cache_spec: "AttentionSpec",
-        layer_names: list[str],
-        vllm_config: "VllmConfig",
-        device: torch.device,
-    ) -> None:
-        super().__init__(
-            kv_cache_spec,
-            layer_names,
-            vllm_config,
-            device,
-            MLACommonMetadata,
-            supports_dcp_with_varlen=True,
-        )
-
-
-class TokenspeedMLABackend(MLACommonBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "fp8",
@@ -116,10 +92,6 @@ class TokenspeedMLABackend(MLACommonBackend):
     @staticmethod
     def get_impl_cls() -> type["TokenspeedMLAImpl"]:
         return TokenspeedMLAImpl
-
-    @staticmethod
-    def get_builder_cls() -> type["TokenspeedMLAMetadataBuilder"]:
-        return TokenspeedMLAMetadataBuilder
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
@@ -170,8 +142,109 @@ class TokenspeedMLABackend(MLACommonBackend):
                 )
         return None
 
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
 
-class TokenspeedMLAImpl(MLACommonImpl[MLACommonMetadata]):
+    def forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: "TokenspeedMLAImpl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        from tokenspeed_mla import tokenspeed_mla_decode
+
+        assert kv_c_and_k_pe_cache.numel() > 0
+        assert self.decode is not None
+
+        if isinstance(q, tuple):
+            q_nope, q_pe = q
+            q = torch.cat([q_nope, q_pe], dim=-1)
+
+        # supports_quant_query_input=True (set in MLACommonImpl) tells the
+        # pipeline to concat+FP8-quantize Q upstream via _decode_concat_quant_fp8_op.
+        # The kernel is shape-specialized for FP8 Q + FP8 KV, so anything else
+        # here means the upstream quant didn't run and the kernel will produce
+        # garbage.
+        assert q.dtype == torch.float8_e4m3fn, (
+            f"TokenspeedMLAImpl expected FP8 query (supports_quant_query_input=True), "
+            f"got {q.dtype}. Pipeline isinstance(q, tuple)={isinstance(q, tuple)}, "
+            f"q_scale={layer._q_scale_float}, k_scale={layer._k_scale_float}."
+        )
+
+        num_decodes = self.num_decodes
+        num_decode_tokens = self.num_decode_tokens
+        block_tables = self.decode.block_table
+        seq_lens = self.decode.seq_lens
+        causal_seqs = self.decode.dcp_tot_seq_lens
+
+        # tokenspeed_mla_decode expects query shape
+        # (num_decodes, q_len_per_request, num_heads, head_dim).
+        if num_decode_tokens % num_decodes != 0:
+            logger.warning_once(
+                """TokenspeedMLAImpl got a query of uneven length.
+                This usually indicates an issue in batch reordering
+                or incorrect setup in dummy_run."""
+            )
+            q = q.unsqueeze(1)
+        else:
+            q = q.view(num_decodes, -1, q.shape[-2], q.shape[-1])
+
+        if impl.softmax_scale is None:
+            # FP8 KV cache is mandatory for this backend, so q_scale/k_scale
+            # always apply. softmax_scale is bmm1; output_scale is bmm2 — both
+            # required to recover the correct attention output from the FP8
+            # KV cache (V is stored as V_real/k_scale).
+            impl.softmax_scale = (
+                impl.scale * layer._q_scale_float * layer._k_scale_float
+            )
+            impl.output_scale = layer._k_scale_float
+
+        workspace = _get_workspace(
+            q.device,
+            q.shape[-2],
+            impl.kv_lora_rank,
+            impl._min_split_kv,
+            impl._max_decode_tokens,
+        )
+
+        # vLLM kv_c_and_k_pe_cache is already (num_blocks, block_size, head_size).
+        # tokenspeed_mla_decode wants 3D — pass as-is (no unsqueeze, unlike trtllm).
+        return_lse = impl.need_to_return_lse_for_decode
+        kernel_out = tokenspeed_mla_decode(
+            query=q,
+            kv_cache=kv_c_and_k_pe_cache,
+            workspace_buffer=workspace,
+            kv_lora_rank=impl.kv_lora_rank,
+            qk_rope_head_dim=impl.qk_rope_head_dim,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=self.max_seq_len,
+            softmax_scale=impl.softmax_scale,
+            output_scale=impl.output_scale,
+            enable_pdl=False,
+            return_lse=return_lse,
+            causal_mask=self.causal,
+            causal_seqs=causal_seqs if impl.dcp_world_size > 1 else None,
+            cp_world=impl.dcp_world_size,
+            cp_rank=impl.dcp_rank,
+            cp_interleave_size=impl._parallel_config.cp_kv_cache_interleave_size,
+            min_split_kv=impl._min_split_kv,
+        )
+        if return_lse:
+            o, lse = kernel_out
+            # DCP ranks with no local KV may return undefined outputs (e.g.,
+            # NaNs). The downstream DCP combine path must mask empty
+            # shards and ignore their outputs when merging partial attention.
+            lse = lse.view(-1, lse.shape[-1])
+        else:
+            o, lse = kernel_out, None
+
+        o = o.view(-1, o.shape[-2], o.shape[-1])
+        return o, lse
+
+
+class TokenspeedMLAImpl(MLACommonImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
@@ -262,101 +335,3 @@ class TokenspeedMLAImpl(MLACommonImpl[MLACommonMetadata]):
                 d_v=self.v_head_dim,
                 enable_pdl=False,
             )
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        from tokenspeed_mla import tokenspeed_mla_decode
-
-        assert kv_c_and_k_pe_cache.numel() > 0
-        assert attn_metadata.decode is not None
-
-        if isinstance(q, tuple):
-            q_nope, q_pe = q
-            q = torch.cat([q_nope, q_pe], dim=-1)
-
-        # supports_quant_query_input=True (set in MLACommonImpl) tells the
-        # pipeline to concat+FP8-quantize Q upstream via _decode_concat_quant_fp8_op.
-        # The kernel is shape-specialized for FP8 Q + FP8 KV, so anything else
-        # here means the upstream quant didn't run and the kernel will produce
-        # garbage.
-        assert q.dtype == torch.float8_e4m3fn, (
-            f"TokenspeedMLAImpl expected FP8 query (supports_quant_query_input=True), "
-            f"got {q.dtype}. Pipeline isinstance(q, tuple)={isinstance(q, tuple)}, "
-            f"q_scale={layer._q_scale_float}, k_scale={layer._k_scale_float}."
-        )
-
-        num_decodes = attn_metadata.num_decodes
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        block_tables = attn_metadata.decode.block_table
-        seq_lens = attn_metadata.decode.seq_lens
-        causal_seqs = attn_metadata.decode.dcp_tot_seq_lens
-
-        # tokenspeed_mla_decode expects query shape
-        # (num_decodes, q_len_per_request, num_heads, head_dim).
-        if num_decode_tokens % num_decodes != 0:
-            logger.warning_once(
-                """TokenspeedMLAImpl got a query of uneven length.
-                This usually indicates an issue in batch reordering
-                or incorrect setup in dummy_run."""
-            )
-            q = q.unsqueeze(1)
-        else:
-            q = q.view(num_decodes, -1, q.shape[-2], q.shape[-1])
-
-        if self.softmax_scale is None:
-            # FP8 KV cache is mandatory for this backend, so q_scale/k_scale
-            # always apply. softmax_scale is bmm1; output_scale is bmm2 — both
-            # required to recover the correct attention output from the FP8
-            # KV cache (V is stored as V_real/k_scale).
-            self.softmax_scale = (
-                self.scale * layer._q_scale_float * layer._k_scale_float
-            )
-            self.output_scale = layer._k_scale_float
-
-        workspace = _get_workspace(
-            q.device,
-            q.shape[-2],
-            self.kv_lora_rank,
-            self._min_split_kv,
-            self._max_decode_tokens,
-        )
-
-        # vLLM kv_c_and_k_pe_cache is already (num_blocks, block_size, head_size).
-        # tokenspeed_mla_decode wants 3D — pass as-is (no unsqueeze, unlike trtllm).
-        return_lse = self.need_to_return_lse_for_decode
-        kernel_out = tokenspeed_mla_decode(
-            query=q,
-            kv_cache=kv_c_and_k_pe_cache,
-            workspace_buffer=workspace,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            block_tables=block_tables,
-            seq_lens=seq_lens,
-            max_seq_len=attn_metadata.max_seq_len,
-            softmax_scale=self.softmax_scale,
-            output_scale=self.output_scale,
-            enable_pdl=False,
-            return_lse=return_lse,
-            causal_mask=attn_metadata.causal,
-            causal_seqs=causal_seqs if self.dcp_world_size > 1 else None,
-            cp_world=self.dcp_world_size,
-            cp_rank=self.dcp_rank,
-            cp_interleave_size=self._parallel_config.cp_kv_cache_interleave_size,
-            min_split_kv=self._min_split_kv,
-        )
-        if return_lse:
-            o, lse = kernel_out
-            # DCP ranks with no local KV may return undefined outputs (e.g.,
-            # NaNs). The downstream DCP combine path must mask empty
-            # shards and ignore their outputs when merging partial attention.
-            lse = lse.view(-1, lse.shape[-1])
-        else:
-            o, lse = kernel_out, None
-
-        o = o.view(-1, o.shape[-2], o.shape[-1])
-        return o, lse

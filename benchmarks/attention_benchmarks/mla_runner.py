@@ -98,7 +98,7 @@ def _ensure_single_rank_model_parallel() -> None:
 def _add_mock_methods_to_model_config(model_config: ModelConfig) -> None:
     """Add mock methods for layer-specific queries to ModelConfig.
 
-    These methods are needed by metadata builders but aren't normally
+    These methods are needed by attention backends but aren't normally
     present on ModelConfig when used in benchmark contexts.
     """
     import types
@@ -322,7 +322,7 @@ def _get_backend_config(backend: str) -> dict:
     """Get backend configuration from AttentionBackendEnum.
 
     Uses the registry to get the backend class and extract configuration
-    from its methods (get_impl_cls, get_builder_cls, is_sparse, etc.).
+    from its methods (get_impl_cls, is_sparse, etc.).
 
     Args:
         backend: Backend name matching AttentionBackendEnum exactly
@@ -362,7 +362,6 @@ def _get_backend_config(backend: str) -> dict:
     return {
         "backend_class": backend_class,
         "impl_class": backend_class.get_impl_cls(),
-        "builder_class": backend_class.get_builder_cls(),
         "query_format": props.get("query_format", "tuple"),
         "block_size": block_size,
         "is_sparse": is_sparse,
@@ -378,18 +377,18 @@ def _build_attention_metadata(
     requests: list,
     block_size: int,
     device: torch.device,
-    builder_instance,
-) -> tuple:
-    """Build attention metadata from batch requests.
+    backend,
+) -> int:
+    """Prepare the backend instance for the batch requests.
 
     Args:
         requests: List of BatchRequest objects
         block_size: KV cache block size
         device: Target device
-        builder_instance: Metadata builder instance
+        backend: Attention backend instance
 
     Returns:
-        Tuple of (metadata, kv_cache_num_blocks)
+        Number of KV cache blocks the batch uses
 
     """
     q_lens = [r.q_len for r in requests]
@@ -452,14 +451,8 @@ def _build_attention_metadata(
         dcp_local_seq_lens=None,
     )
 
-    # Use the production build() method
-    metadata = builder_instance.build(
-        common_prefix_len=0,
-        common_attn_metadata=common_attn_metadata,
-        fast_build=False,
-    )
-
-    return metadata, current_block
+    backend.prepare(common_attn_metadata)
+    return current_block
 
 
 def _create_input_tensors(
@@ -592,12 +585,11 @@ def _create_backend_impl(
         kv_cache_dtype: KV cache dtype, e.g. "auto" or "fp8"
 
     Returns:
-        Tuple of (impl, layer, builder_instance, indexer)
+        Tuple of (impl, layer, backend, indexer)
 
     """
     # Get classes from backend config (already resolved by _get_backend_config)
     impl_class = backend_cfg["impl_class"]
-    builder_class = backend_cfg["builder_class"]
 
     # Calculate scale
     scale = 1.0 / np.sqrt(mla_dims["qk_nope_head_dim"] + mla_dims["qk_rope_head_dim"])
@@ -665,9 +657,14 @@ def _create_backend_impl(
         kv_cache_spec=kv_cache_spec,
         attn_backend=backend_cfg["backend_class"],
     )
+    layer.q_lora_rank = None
+    layer.kv_lora_rank = mla_dims["kv_lora_rank"]
+    layer.qk_nope_head_dim = mla_dims["qk_nope_head_dim"]
+    layer.qk_rope_head_dim = mla_dims["qk_rope_head_dim"]
+    layer.v_head_dim = mla_dims["v_head_dim"]
 
-    # Attach a prefill backend (MLAAttention does this in __init__; the metadata
-    # builder reads layer.prefill_backend from static_forward_context).
+    # Attach a prefill backend (MLAAttention does this in __init__; the backend
+    # reads layer.prefill_backend from static_forward_context).
     from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
 
     prefill_backend_cls = get_mla_prefill_backend(vllm_config)
@@ -681,21 +678,14 @@ def _create_backend_impl(
         vllm_config=vllm_config,
     )
 
-    # Create builder instance if needed
-    builder_instance = None
-    if builder_class:
-        # Populate static_forward_context so builder can find the layer
-        # MockLayer inherits from AttentionLayerBase, so isinstance checks pass
-        vllm_config.compilation_config.static_forward_context = {"placeholder": layer}
+    # Populate static_forward_context so the backend can find the layer.
+    # MockLayer inherits from AttentionLayerBase, so isinstance checks pass.
+    vllm_config.compilation_config.static_forward_context = {"placeholder": layer}
+    backend = backend_cfg["backend_class"](
+        kv_cache_spec, ["placeholder"], vllm_config, device
+    )
 
-        builder_instance = builder_class(
-            kv_cache_spec=kv_cache_spec,
-            layer_names=["placeholder"],
-            vllm_config=vllm_config,
-            device=device,
-        )
-
-    return impl, layer, builder_instance, indexer
+    return impl, layer, backend, indexer
 
 
 # ============================================================================
@@ -756,7 +746,7 @@ def _run_single_benchmark(
     config,
     impl,
     layer,
-    builder_instance,
+    backend,
     backend_cfg: dict,
     mla_dims: dict,
     device: torch.device,
@@ -771,7 +761,7 @@ def _run_single_benchmark(
         config: BenchmarkConfig instance
         impl: Backend implementation instance
         layer: MockLayer instance
-        builder_instance: Metadata builder instance
+        backend: Attention backend instance
         backend_cfg: Backend configuration dict
         mla_dims: MLA dimension configuration
         device: Target device
@@ -797,10 +787,7 @@ def _run_single_benchmark(
     # Determine block size
     block_size = backend_cfg["block_size"] or config.block_size
 
-    # Build metadata
-    metadata, num_blocks = _build_attention_metadata(
-        requests, block_size, device, builder_instance
-    )
+    num_blocks = _build_attention_metadata(requests, block_size, device, backend)
 
     # Create KV cache
     if kv_cache_dtype is None:
@@ -849,20 +836,20 @@ def _run_single_benchmark(
     if is_sparse:
         if config.sparse_mla_route is not None:
             if (
-                metadata.prefill is None
+                backend.prefill is None
                 and config.sparse_mla_route is not SparseMLAPrefillRoute.SPARSE_MQA
             ):
                 raise RuntimeError("Sparse MLA MHA benchmark requires prefill metadata")
-            if metadata.prefill is not None:
-                metadata.prefill.route = config.sparse_mla_route
+            if backend.prefill is not None:
+                backend.prefill.route = config.sparse_mla_route
         has_prefill = (
-            metadata.prefill is not None
-            and metadata.prefill.route is not SparseMLAPrefillRoute.SPARSE_MQA
+            backend.prefill is not None
+            and backend.prefill.route is not SparseMLAPrefillRoute.SPARSE_MQA
         )
-        has_decode = metadata.num_decode_tokens > 0 or not has_prefill
+        has_decode = backend.num_decode_tokens > 0 or not has_prefill
     else:
-        has_decode = metadata.decode is not None
-        has_prefill = metadata.prefill is not None
+        has_decode = backend.decode is not None
+        has_prefill = backend.prefill is not None
     if not has_decode and not has_prefill:
         raise RuntimeError("Metadata has neither decode nor prefill metadata")
     if output_scale is not None and not has_prefill:
@@ -870,13 +857,13 @@ def _run_single_benchmark(
     actual_route = None
     if is_sparse:
         actual_route = (
-            metadata.prefill.route
-            if metadata.prefill is not None
+            backend.prefill.route
+            if backend.prefill is not None
             else SparseMLAPrefillRoute.SPARSE_MQA
         )
 
     num_decode = (
-        metadata.num_decode_tokens
+        backend.num_decode_tokens
         if (has_decode and has_prefill)
         else total_q
         if has_decode
@@ -942,14 +929,15 @@ def _run_single_benchmark(
     def forward_fn():
         results = []
         if has_decode:
-            results.append(impl.forward_mqa(decode_inputs, kv_cache, metadata, layer))
+            results.append(backend.forward_mqa(layer, impl, decode_inputs, kv_cache))
         if has_prefill:
-            out = impl.forward_mha(
+            out = backend.forward_mha(
+                layer,
+                impl,
                 prefill_inputs["q"],
                 prefill_inputs["k_c_normed"],
                 prefill_inputs["k_pe"],
                 kv_cache,
-                metadata,
                 prefill_inputs["k_scale"],
                 prefill_fp8_output if fused_output else prefill_inputs["output"],
             )
@@ -1103,7 +1091,7 @@ def _run_mla_benchmark_batched(
     if backend.upper() == "FLASHMLA_SPARSE" and kv_cache_dtype == "fp8":
         kv_cache_dtype = "fp8_ds_mla"
 
-    # Compute max total_q across all configs so the metadata builder buffer
+    # Compute max total_q across all configs so the backend buffers
     # and scheduler config are large enough for all batch specs.
     max_total_q = max(
         sum(r.q_len for r in parse_batch_spec(cfg.batch_spec))
@@ -1131,7 +1119,7 @@ def _run_mla_benchmark_batched(
 
     results = []
 
-    # Initialize workspace manager (needed by metadata builders)
+    # Initialize workspace manager (needed by attention backends)
     from vllm.v1.worker.workspace import (
         init_workspace_manager,
         is_workspace_manager_initialized,
@@ -1143,8 +1131,8 @@ def _run_mla_benchmark_batched(
     with set_current_vllm_config(vllm_config):
         _ensure_single_rank_model_parallel()
 
-        # Create backend impl, layer, builder, and indexer (reused across benchmarks)
-        impl, layer, builder_instance, indexer = _create_backend_impl(
+        # Create backend impl, layer, backend, and indexer (reused across benchmarks)
+        impl, layer, backend, indexer = _create_backend_impl(
             backend_cfg,
             mla_dims,
             vllm_config,
@@ -1214,10 +1202,10 @@ def _run_mla_benchmark_batched(
                     mask_shape[0] * mask_shape[1] * mask_shape[2],
                 )
                 if (
-                    builder_instance.topk_mask_workspace is None
-                    or builder_instance.topk_mask_workspace.numel() != mask_words
+                    backend.topk_mask_workspace is None
+                    or backend.topk_mask_workspace.numel() != mask_words
                 ):
-                    builder_instance.topk_mask_workspace = torch.zeros(
+                    backend.topk_mask_workspace = torch.zeros(
                         mask_words,
                         dtype=torch.int32,
                         device=device,
@@ -1235,9 +1223,9 @@ def _run_mla_benchmark_batched(
                 # impossible threshold so forced MHA benchmarks actually run
                 # the prefill/MHA path, including q_len=1 short extends.
                 effective_threshold = -1
-            if effective_threshold is not None and builder_instance:
-                original_threshold = builder_instance.reorder_batch_threshold
-                builder_instance.reorder_batch_threshold = effective_threshold
+            if effective_threshold is not None:
+                original_threshold = backend.decode_threshold
+                backend.decode_threshold = effective_threshold
 
             # Set num_splits for CUTLASS
             original_num_splits = None
@@ -1250,7 +1238,7 @@ def _run_mla_benchmark_batched(
                     config,
                     impl,
                     layer,
-                    builder_instance,
+                    backend,
                     backend_cfg,
                     mla_dims,
                     device,
@@ -1276,7 +1264,7 @@ def _run_mla_benchmark_batched(
             finally:
                 # Restore original threshold
                 if original_threshold is not None:
-                    builder_instance.reorder_batch_threshold = original_threshold
+                    backend.decode_threshold = original_threshold
 
                 # Restore original num_splits
                 if original_num_splits is not None:

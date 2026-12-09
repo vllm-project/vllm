@@ -9,8 +9,11 @@ Known Issues:
 """
 
 import sys
+from collections.abc import Callable
+from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from typing import Any, Literal
+from unittest import mock
 
 import pytest
 import regex as re
@@ -20,7 +23,6 @@ from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
     create_vllm_config,
-    try_get_attention_backend,
 )
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode
@@ -28,8 +30,9 @@ from vllm.config.vllm import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import mla_attention as mla_attention_module
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
+    MLACommonBackend,
     MLACommonBaseImpl,
-    MLACommonMetadataBuilder,
+    MLACommonDecodeMetadata,
     QueryLenSupport,
     _DecodeConcatQuantFP8,
     build_mla_chunked_context_metadata,
@@ -39,7 +42,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, set_random_seed
-from vllm.v1.attention.backend import CommonAttentionMetadata, MLAAttentionImpl
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionType,
+    CommonAttentionMetadata,
+    MLAAttentionImpl,
+    MLALayerConfig,
+)
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 from vllm.v1.attention.backends.mla import flashmla as flashmla_module
 from vllm.v1.attention.backends.mla import tokenspeed_mla as tokenspeed_mla_module
@@ -47,7 +56,10 @@ from vllm.v1.attention.backends.mla.prefill import (
     MLAPrefillBackendEnum,
     get_mla_prefill_backend,
 )
-from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
+from vllm.v1.attention.backends.mla.prefill.base import (
+    MLADimensions,
+    MLAPrefillBackend,
+)
 from vllm.v1.attention.backends.mla.prefill.selector import (
     MLAPrefillSelectorConfig,
 )
@@ -79,6 +91,14 @@ if current_platform.is_rocm():
     ]
 
 DEVICE_TYPE = current_platform.device_type
+
+
+def _backend_state(backend_cls: type[MLACommonBackend], **state: Any) -> Any:
+    """A `backend_cls` instance holding only `state`, as `prepare` would set it."""
+    backend = object.__new__(backend_cls)
+    for name, value in state.items():
+        setattr(backend, name, value)
+    return backend
 
 
 @pytest.mark.parametrize(
@@ -384,6 +404,29 @@ if AttentionBackendEnum.TOKENSPEED_MLA in BACKENDS_TO_TEST:
         BACKENDS_TO_TEST.remove(AttentionBackendEnum.TOKENSPEED_MLA)
 
 
+def _mla_layer_config(
+    num_heads: int,
+    qk_nope_head_dim: int,
+    qk_rope_head_dim: int,
+    v_head_dim: int,
+    kv_lora_rank: int,
+) -> MLALayerConfig:
+    return MLALayerConfig(
+        num_heads=num_heads,
+        num_kv_heads=1,
+        head_size=kv_lora_rank + qk_rope_head_dim,
+        head_size_v=kv_lora_rank,
+        scale=1.0,
+        attn_type=AttentionType.DECODER,
+        kv_cache_dtype="auto",
+        q_lora_rank=None,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+    )
+
+
 def _bare_mla_layer(
     monkeypatch,
     kv_b_weight: torch.Tensor,
@@ -395,10 +438,9 @@ def _bare_mla_layer(
     _v_up_proj use, around an unquantized kv_b_proj weight [N*(P+V), L]."""
     layer = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(layer)
-    layer.kv_lora_rank = kv_b_weight.shape[1]
-    layer.num_heads = num_heads
-    layer.qk_nope_head_dim = qk_nope_head_dim
-    layer.v_head_dim = v_head_dim
+    layer.layer_config = _mla_layer_config(
+        num_heads, qk_nope_head_dim, 64, v_head_dim, kv_b_weight.shape[1]
+    )
     layer.kv_b_proj = torch.nn.Module()
     layer.kv_b_proj.weight = torch.nn.Parameter(kv_b_weight)
     layer.kv_b_proj.quant_method = None
@@ -662,11 +704,9 @@ def _prefill_backend_dimension_params():
 
 SPEC_DECODE_BACKENDS = []
 for backend in BACKENDS_TO_TEST:
-    builder_cls, _ = try_get_attention_backend(backend)
-    query_len_support = getattr(
-        builder_cls, "query_len_support", QueryLenSupport.SINGLE_ONLY
-    )
-    if query_len_support != QueryLenSupport.SINGLE_ONLY:
+    backend_cls = backend.get_class()
+    assert issubclass(backend_cls, MLACommonBackend)
+    if backend_cls.query_len_support != QueryLenSupport.SINGLE_ONLY:
         SPEC_DECODE_BACKENDS.append(backend)
 
 # Backends whose decode pipeline replays device-trimmed verify batches.
@@ -917,6 +957,9 @@ class MockSparseMLAAttentionLayer:
     not the impl. This mock layer accepts these weight matrices directly.
     """
 
+    prefill_backend: MLAPrefillBackend | None
+    get_attn_backend: Callable[[], type[AttentionBackend]]
+
     def __init__(
         self,
         impl,
@@ -1065,13 +1108,9 @@ class MockMLAAttentionLayer(MLAAttention):
     ):
         torch.nn.Module.__init__(self)
         self.impl = impl
-        self.num_heads = num_heads
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
-        self.q_lora_rank = None
-        self.kv_lora_rank = kv_lora_rank
-        self.sliding_window = None
+        self.layer_config = _mla_layer_config(
+            num_heads, qk_nope_head_dim, qk_rope_head_dim, v_head_dim, kv_lora_rank
+        )
 
         # Compute weight matrices from kv_b_proj (like MLAAttention does)
         # This replicates MLAAttention.process_weights_after_loading logic
@@ -1115,7 +1154,7 @@ class MockMLAAttentionLayer(MLAAttention):
         kv_c: torch.Tensor,
         k_pe: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata,
+        backend,
         output: torch.Tensor,
     ) -> torch.Tensor:
         """Replicates MLAAttention.forward_impl logic for testing."""
@@ -1131,7 +1170,7 @@ class MockMLAAttentionLayer(MLAAttention):
                 kv_c,
                 k_pe.squeeze(1),
                 kv_cache,
-                attn_metadata.slot_mapping.flatten(),
+                backend.slot_mapping.flatten(),
                 kv_cache_dtype=kv_cache_dtype,
                 scale=self._k_scale,
             )
@@ -1140,21 +1179,22 @@ class MockMLAAttentionLayer(MLAAttention):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         # Determine decode vs prefill split
-        num_decode_tokens = attn_metadata.num_decode_tokens or 0
-        has_decode = (attn_metadata.num_decodes or 0) > 0
-        has_prefill = (attn_metadata.num_prefills or 0) > 0
+        num_decode_tokens = backend.num_decode_tokens or 0
+        has_decode = (backend.num_decodes or 0) > 0
+        has_prefill = (backend.num_prefills or 0) > 0
 
         # Run prefill with forward_mha
         if has_prefill:
             prefill_q = q[num_decode_tokens:]
             prefill_k_pe = k_pe[num_decode_tokens:]
             prefill_k_c = kv_c[num_decode_tokens:]
-            self.impl.forward_mha(
+            backend.forward_mha(
+                self,
+                self.impl,
                 prefill_q,
                 prefill_k_c,
                 prefill_k_pe,
                 kv_cache,
-                attn_metadata,
                 self._k_scale,
                 output=output[num_decode_tokens:],
             )
@@ -1190,7 +1230,7 @@ class MockMLAAttentionLayer(MLAAttention):
                     mqa_q = torch.cat(mqa_q, dim=-1)
                 mqa_q = mla_attention_module.get_dcp_group().all_gather(mqa_q, dim=1)
 
-            attn_out, _ = self.impl.forward_mqa(mqa_q, kv_cache, attn_metadata, self)
+            attn_out, _ = backend.forward_mqa(self, self.impl, mqa_q, kv_cache)
 
             # v_up projection: multiply by W_UV
             # attn_out shape: (B, N, L) where L = kv_lora_rank
@@ -1235,12 +1275,15 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
             self.kv_cache_dtype = "fp8"
             self.supports_quant_query_input = True
             self.dcp_world_size = 2
-            self.forward_q = None
 
-        def forward_mha(self, *args, **kwargs):
-            return None
+    class _AttnMeta:
+        num_decode_tokens = num_tokens
+        num_decodes = 1
+        num_prefills = 0
+        slot_mapping = torch.empty(0, dtype=torch.long, device=device)
+        forward_q = None
 
-        def forward_mqa(self, q, kv_cache, attn_metadata, layer):
+        def forward_mqa(self, layer, impl, q, kv_cache):
             self.forward_q = q
             assert isinstance(q, torch.Tensor)
             bsz, _, _ = q.shape
@@ -1301,13 +1344,8 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
         num_tokens, num_heads * v_head_dim, device=device, dtype=torch.float32
     )
 
-    class _AttnMeta:
-        num_decode_tokens = num_tokens
-        num_decodes = 1
-        num_prefills = 0
-        slot_mapping = torch.empty(0, dtype=torch.long, device=device)
-
-    layer.forward_impl(q, kv_c, k_pe, kv_cache, _AttnMeta(), output)
+    backend = _AttnMeta()
+    layer.forward_impl(q, kv_c, k_pe, kv_cache, backend, output)
 
     assert fake_group.calls == 1
     assert fake_group.input_dtype == current_platform.fp8_dtype()
@@ -1316,8 +1354,8 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
         num_heads,
         kv_lora_rank + qk_rope_head_dim,
     )
-    assert isinstance(impl.forward_q, torch.Tensor)
-    assert tuple(impl.forward_q.shape) == (
+    assert isinstance(backend.forward_q, torch.Tensor)
+    assert tuple(backend.forward_q.shape) == (
         num_tokens,
         num_heads * impl.dcp_world_size,
         kv_lora_rank + qk_rope_head_dim,
@@ -1325,10 +1363,10 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
 
 
 def test_tokenspeed_mla_noncausal_capability():
-    builder = tokenspeed_mla_module.TokenspeedMLAMetadataBuilder
-    assert builder.supports_non_causal_multi_token_decode
-    assert builder.supports_non_causal_multi_token_dcp
-    assert tokenspeed_mla_module.TokenspeedMLABackend.supports_non_causal()
+    backend = tokenspeed_mla_module.TokenspeedMLABackend
+    assert backend.supports_non_causal_multi_token_decode
+    assert backend.supports_non_causal_multi_token_dcp
+    assert backend.supports_non_causal()
 
 
 def test_flashinfer_mla_dspark_dcp_supports_target_and_draft(monkeypatch):
@@ -1347,7 +1385,6 @@ def test_flashinfer_mla_dspark_dcp_supports_target_and_draft(monkeypatch):
     )
 
     backend = flashinfer_mla_module.FlashInferMLABackend
-    builder = flashinfer_mla_module.FlashInferMLAMetadataBuilder
     reason = backend.supports_combination(
         head_size=576,
         dtype=torch.bfloat16,
@@ -1362,7 +1399,7 @@ def test_flashinfer_mla_dspark_dcp_supports_target_and_draft(monkeypatch):
 
     assert reason is None
     assert backend.supports_non_causal()
-    assert builder.supports_non_causal_multi_token_decode
+    assert backend.supports_non_causal_multi_token_decode
     assert backend.supports_non_causal_dcp()
 
 
@@ -1433,12 +1470,13 @@ def test_tokenspeed_mla_decode_contract(
         tokenspeed_mla_module, "_get_workspace", lambda *args: workspace
     )
 
-    metadata = SimpleNamespace(
+    metadata = _backend_state(
+        tokenspeed_mla_module.TokenspeedMLABackend,
         num_decodes=num_decodes,
         num_decode_tokens=num_decode_tokens,
         max_seq_len=max_seq_len,
         causal=causal,
-        decode=SimpleNamespace(
+        decode=MLACommonDecodeMetadata(
             block_table=torch.empty((num_decodes, 1), dtype=torch.int32),
             seq_lens=torch.tensor([16, max_seq_len], dtype=torch.int32),
             dcp_tot_seq_lens=torch.tensor([16, max_seq_len], dtype=torch.int32),
@@ -1454,11 +1492,11 @@ def test_tokenspeed_mla_decode_contract(
 
     # NIXL may resolve the interleave size after the implementation is created.
     impl._parallel_config.cp_kv_cache_interleave_size = cp_interleave_size
-    out, lse = impl.forward_mqa(
+    out, lse = metadata.forward_mqa(
+        SimpleNamespace(_q_scale_float=2.0, _k_scale_float=3.0),
+        impl,
         q,
         kv_cache,
-        metadata,
-        SimpleNamespace(_q_scale_float=2.0, _k_scale_float=3.0),
     )
 
     assert out.shape == (num_decode_tokens, num_heads, kv_lora_rank)
@@ -1597,22 +1635,23 @@ def test_tokenspeed_mla_dcp_matches_unsharded_decode(
         impl.output_scale = None
         impl._min_split_kv = 1
         impl._max_decode_tokens = query.shape[1]
-        metadata = SimpleNamespace(
+        metadata = _backend_state(
+            tokenspeed_mla_module.TokenspeedMLABackend,
             num_decodes=1,
             num_decode_tokens=query.shape[1],
             max_seq_len=max_local_seq_len,
             causal=True,
-            decode=SimpleNamespace(
+            decode=MLACommonDecodeMetadata(
                 block_table=local_block_table,
                 seq_lens=local_seq_len,
                 dcp_tot_seq_lens=global_seq_len,
             ),
         )
-        output, lse = impl.forward_mqa(
+        output, lse = metadata.forward_mqa(
+            SimpleNamespace(_q_scale_float=1.0, _k_scale_float=1.0),
+            impl,
             query.view(-1, num_heads, head_size),
             local_cache,
-            metadata,
-            SimpleNamespace(_q_scale_float=1.0, _k_scale_float=1.0),
         )
         assert lse is not None
         # Empty-shard normalization belongs to the downstream DCP combine path.
@@ -1684,26 +1723,19 @@ def test_flashmla_dcp_decode_metadata_uses_gathered_query_heads(
         fake_get_mla_metadata_dense_fp8,
     )
 
-    builder = object.__new__(flashmla_module.FlashMLAMetadataBuilder)
-    builder.num_q_heads = 4
-    builder.dcp_world_size = 2
-    builder.is_fp8_kvcache = is_fp8_kvcache
-    builder.compilation_config = type(
-        "_CompilationConfig",
-        (),
-        {
-            "cudagraph_mode": type(
-                "_CudaGraphMode",
-                (),
-                {"has_full_cudagraphs": lambda self: False},
-            )()
-        },
-    )()
+    backend = _backend_state(
+        flashmla_module.FlashMLABackend,
+        num_q_heads=4,
+        dcp_world_size=2,
+        is_fp8_kvcache=is_fp8_kvcache,
+        _tile_scheduler_metadata_buf=None,
+        _num_splits_buf=None,
+    )
 
     seq_lens = torch.tensor([16, 24], dtype=torch.int32)
     query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
 
-    metadata = builder._build_decode(
+    metadata = backend._build_decode(
         block_table_tensor=torch.empty((2, 1), dtype=torch.int32),
         seq_lens_device=seq_lens,
         max_seq_len=24,
@@ -1744,8 +1776,8 @@ def test_flash_attn_mla_eager_decode_batch_allocates_no_split_accumulator(
     short prefills over a cached prefix, which OOMed an extensible KV cache."""
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.v1.attention.backends.mla.flashattn_mla import (
+        FlashAttnMLABackend,
         FlashAttnMLAImpl,
-        FlashAttnMLAMetadataBuilder,
     )
 
     num_heads, kv_lora_rank, qk_rope_head_dim = 16, 512, 64
@@ -1787,18 +1819,17 @@ def test_flash_attn_mla_eager_decode_batch_allocates_no_split_accumulator(
             prefix="model.layers.0.self_attn.attn",
             attn_backend=AttentionBackendEnum.FLASH_ATTN_MLA.get_class(),
         )
-        builder = FlashAttnMLAMetadataBuilder(
+        backend = FlashAttnMLABackend(
             kv_cache_spec, [layer.layer_name], vllm_config, device
         )
-    assert builder.max_cudagraph_size is not None
-    assert builder.max_cudagraph_size < num_tokens
-    metadata = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=create_common_attn_metadata(
+    assert backend.max_cudagraph_size is not None
+    assert backend.max_cudagraph_size < num_tokens
+    backend.prepare(
+        create_common_attn_metadata(
             batch_spec, block_size, device, arange_block_indices=True
-        ),
+        )
     )
-    assert metadata.num_decode_tokens == num_tokens
+    assert backend.num_decode_tokens == num_tokens
     impl = layer.impl
     assert isinstance(impl, FlashAttnMLAImpl)
 
@@ -1818,7 +1849,7 @@ def test_flash_attn_mla_eager_decode_batch_allocates_no_split_accumulator(
     torch.accelerator.synchronize()
     torch.accelerator.reset_peak_memory_stats(device)
     allocated = torch.accelerator.memory_allocated(device)
-    out, _ = impl.forward_mqa(q, kv_cache, metadata, layer)
+    out, _ = backend.forward_mqa(layer, impl, q, kv_cache)
     torch.accelerator.synchronize()
     transient = torch.accelerator.max_memory_allocated(device) - allocated - out.nbytes
     # One split's fp32 accumulator; FA3 planned ten for this batch.
@@ -1848,7 +1879,9 @@ def run_attention_backend(
     chunked_prefill_workspace_size: int | None = None,
 ) -> torch.Tensor:
     """Run attention computation using the specified backend's AttentionImpl."""
-    builder_cls, impl_cls = try_get_attention_backend(backend)
+    backend_cls = backend.get_class()
+    assert issubclass(backend_cls, MLACommonBackend)
+    impl_cls = backend_cls.get_impl_cls()
     # Every MLA backend's impl derives from MLAAttentionImpl.
     assert issubclass(impl_cls, MLAAttentionImpl)
 
@@ -1934,20 +1967,18 @@ def run_attention_backend(
                 mock_layer
             )
 
-        # Build metadata
-        builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
-        if chunked_prefill_workspace_size is not None:
-            assert isinstance(builder, MLACommonMetadataBuilder)
-            builder.chunked_prefill_workspace_size = chunked_prefill_workspace_size
-            builder.chunked_prefill_workspace = (
-                builder.chunked_prefill_workspace.new_empty(
-                    chunked_prefill_workspace_size, head_size
-                )
+        # Build the step state
+        with (
+            mock.patch.object(
+                backend_cls,
+                "determine_chunked_prefill_workspace_size",
+                staticmethod(lambda _: chunked_prefill_workspace_size),
             )
-        attn_metadata = builder.build(
-            common_prefix_len=0,
-            common_attn_metadata=common_attn_metadata,
-        )
+            if chunked_prefill_workspace_size is not None
+            else nullcontext()
+        ):
+            mla_backend = backend_cls(kv_cache_spec, layer_names, vllm_config, device)
+        mla_backend.prepare(common_attn_metadata)
 
         # Create output buffer
         num_tokens = query.shape[0]
@@ -1957,7 +1988,7 @@ def run_attention_backend(
 
         # Run forward pass
         output = mock_layer.forward_impl(
-            query, kv_c, k_pe, kv_cache, attn_metadata, output
+            query, kv_c, k_pe, kv_cache, mla_backend, output
         )
 
         return output
@@ -2215,19 +2246,15 @@ def _run_backend_correctness(
         # matches each backend's actual decode/prefill pipeline path.
         is_decode = []
         for backend in backends_to_test:
-            builder_cls, _ = try_get_attention_backend(backend)
+            backend_cls = backend.get_class()
+            assert issubclass(backend_cls, MLACommonBackend)
+            query_len_support = backend_cls.query_len_support
             if is_spec_decode_test:
-                query_len_support = getattr(
-                    builder_cls, "query_len_support", QueryLenSupport.SINGLE_ONLY
-                )
                 supports_spec = query_len_support != QueryLenSupport.SINGLE_ONLY
                 is_decode.append(supports_spec)
             else:
-                threshold = getattr(builder_cls, "reorder_batch_threshold", None)
-                query_len_support = getattr(
-                    builder_cls, "query_len_support", QueryLenSupport.SINGLE_ONLY
-                )
-                within_threshold = q_len <= threshold if threshold else False
+                threshold = backend_cls.base_decode_threshold
+                within_threshold = q_len <= threshold
                 if (
                     within_threshold
                     and query_len_support == QueryLenSupport.UNIFORM
