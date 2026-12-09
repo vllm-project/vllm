@@ -134,6 +134,9 @@ class KVConnectorChannelSender:
                 )
             self._socket.recv_multipart()
 
+    def close(self) -> None:
+        self._socket.close()
+
 
 class KVConnectorChannelReceiver:
     """Engine-core end. A background thread receives the reports; the engine
@@ -162,8 +165,13 @@ class KVConnectorChannelReceiver:
             try:
                 report = KVReport(*pickle.loads(socket.recv(copy=False).buffer))
             except zmq.ContextTerminated:
+                socket.close()
                 return
             self._incoming.put(report)
+
+    def close(self) -> None:
+        """Stop the receiver thread and close its socket."""
+        self._ctx.term()
 
     def take(self, fence: dict[int, int] | None = None) -> list[KVConnectorOutput]:
         """Reports to apply with a step output whose fence is `fence`, waiting

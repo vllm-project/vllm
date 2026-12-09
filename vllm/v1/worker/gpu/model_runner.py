@@ -2574,6 +2574,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # https://github.com/ROCm/rocm-systems/issues/13018
             CUDAGraphWrapper.clear_all_graphs()
             BreakableCUDAGraphWrapper.clear_all_graphs()
+        self.kv_connector.close()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
         set_offloader(None)

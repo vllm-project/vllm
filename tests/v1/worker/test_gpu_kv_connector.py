@@ -255,6 +255,22 @@ def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
     stranger.close(linger=0)
 
 
+def test_close_ends_the_receiver_thread(monkeypatch: pytest.MonkeyPatch):
+    """Shutdown ends the engine core's receiver thread, so an engine run
+    in-process leaves no thread behind."""
+    connector = _make_connector(monkeypatch, [])
+    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
+    assert address is not None
+    threads = set(threading.enumerate())
+    channel = KVConnectorChannelReceiver([address], _ENGINE_ID)
+    (receiver_thread,) = set(threading.enumerate()) - threads
+
+    channel.close()
+    connector.close()
+    receiver_thread.join(timeout=10)
+    assert not receiver_thread.is_alive()
+
+
 def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch):
     """A connector may also report a load's completion in its worker metadata
     (e.g. OffloadingConnector's completed_jobs); the scheduler needs it in the

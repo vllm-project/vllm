@@ -91,6 +91,9 @@ class KVConnector:
         returns the address of this worker's end."""
         return None
 
+    def close(self) -> None:
+        pass
+
     def output_poller(self) -> Callable[[ModelRunnerOutput], None] | None:
         """A function for an output to call once its step's GPU work is done."""
         return None
@@ -284,6 +287,10 @@ class ActiveKVConnector(KVConnector):
     def init_channel(self, rank: int, engine_id: bytes) -> str | None:
         self._channel = KVConnectorChannelSender(self.vllm_config, rank, engine_id)
         return self._channel.address
+
+    def close(self) -> None:
+        if self._channel is not None:
+            self._channel.close()
 
     def next_poll_time(self) -> float | None:
         if (
