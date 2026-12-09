@@ -110,9 +110,11 @@ class Rank:
         self.stream_in = rn(S, HID, dtype=torch.float32)
         self.part_in = rn(S, DM, scale=0.5)  # HM's output, HB's input
         self.kv_cache = torch.zeros(64, 16 // W, 16, 128, dtype=torch.bfloat16)
-        # k / v scale pointers of the launch signature; the bf16 cache ignores them
-        self.kv_scales = torch.ones(2, dtype=torch.float32, device=dev)
         self.kv_cache = self.kv_cache.to(dev)
+        # e4m3 cache (uint8 storage) and its k / v scales (powers of two: the
+        # insert's reciprocal is exact); the bf16 cache ignores the scales
+        self.kv_cache8 = torch.zeros_like(self.kv_cache, dtype=torch.uint8)
+        self.kv_scales = torch.tensor([0.5, 2.0], device=dev)
         self.slots = (torch.arange(S, device=dev) * 3 + 5).to(torch.int64)
         self.pos = (torch.arange(S, device=dev) + 1000).to(torch.int64)
         ang = torch.rand(4096, 32, device=dev, generator=g) * 6.28
@@ -137,10 +139,16 @@ class Rank:
                 tagged[off // 4 : (off + nbytes) // 4] = True
         self.tagged = tagged
         self.odd = (torch.arange(nw, device=dev) % 2) == 1
-        self.launchers = {fp8: self._build(fp8) for fp8 in (False, True)}
+        self.launchers = {
+            (fp8, kv8): self._build(fp8, kv8)
+            for fp8 in (False, True)
+            for kv8 in (False, True)
+        }
 
-    def _build(self, fp8: bool):
-        key = self.mod.build_vllm(S=self.S, W=W, next_rope=self.next_rope, fp8=fp8)
+    def _build(self, fp8: bool, kv_fp8: bool):
+        key = self.mod.build_vllm(
+            S=self.S, W=W, next_rope=self.next_rope, fp8=fp8, kv_fp8=kv_fp8
+        )
         return self.mod.build(key)
 
     def _prefill(self, own: torch.Tensor | None) -> torch.Tensor:
@@ -163,12 +171,15 @@ class Rank:
         self.peer.copy_(words)
         return words
 
-    def launch(self, fp8: bool, own: torch.Tensor | None = None) -> dict:
+    def launch(
+        self, fp8: bool, own: torch.Tensor | None = None, kv_fp8: bool = False
+    ) -> dict:
         S, dev = self.S, "cuda"
         before = self._prefill(own)
         self.scratch.zero_()
         self.health.zero_()
-        self.kv_cache.zero_()
+        cache = self.kv_cache8 if kv_fp8 else self.kv_cache
+        cache.zero_()
         wpre, wpp, wq = (self.dense[n][0 if fp8 else 2] for n in ("pre", "pp", "qkvg"))
         scales = (
             tuple(self.dense[n][1].data_ptr() for n in ("pre", "pp", "qkvg"))
@@ -177,8 +188,8 @@ class Rank:
         )
         peers = [self.peer[r].data_ptr() for r in range(W)]
         kv = (
-            self.kv_cache.data_ptr(),
-            self.kv_cache.stride(0),
+            cache.data_ptr(),
+            cache.stride(0),
             self.slots.data_ptr(),
             self.cos_sin.data_ptr(),
             self.pos.data_ptr(),
@@ -204,7 +215,7 @@ class Rank:
         hb_w = (wpp, self.w_pff, self.alpha, self.beta, self.w_in, wq)
         ptr = lambda ts: tuple(t.data_ptr() for t in ts)  # noqa: E731
         stream = torch.cuda.current_stream()
-        launcher = self.launchers[fp8]
+        launcher = self.launchers[fp8, kv_fp8]
         bf16, f32 = torch.bfloat16, torch.float32
         if self.kind == "k3":
             out = {
@@ -272,7 +283,7 @@ class Rank:
                 stream=stream,
             )
         torch.accelerator.synchronize()
-        out["kv"] = self.kv_cache.clone()
+        out["kv"] = cache.clone()
         out["peer"] = self.peer.clone()
         out["before"] = before
         out["timed_out"] = int(self.health[0])
@@ -331,3 +342,36 @@ def test_fp8_dense_launch_matches_bf16_on_dequantized_weights(S, next_rope) -> N
         moved = r.launch(True, own)
         rows.div_(2.0)
         assert _rel(moved[out], ref[out]) > 1e-2, target
+
+
+# Powers of two (the reciprocal is exact); the second pair saturates some of the
+# keys and values at +-448.
+KV_SCALES = [(0.5, 2.0), (2.0**-9, 2.0**-7)]
+
+
+@pytest.mark.parametrize("k_scale, v_scale", KV_SCALES)
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16-dense", "fp8-dense"])
+@pytest.mark.parametrize("next_rope", [True, False])
+@pytest.mark.parametrize("S", built_buckets(K5_ROWS[-1], fp8=True))
+def test_fp8_kv_insert_matches_the_stock_insert(
+    S, next_rope, fp8, k_scale, v_scale
+) -> None:
+    """The e4m3 pages a build stores hold a reference of vLLM's FP8 insert of
+    the keys and values the bf16 build stores: bf16(x) * (1 / scale), saturated
+    to +-448, rounded to nearest even e4m3 (the K and V halves of a token have
+    their own scales)."""
+    kind = "k3" if S in K3_ROWS else "k5"
+    r = Rank(kind, S, 3 * S // 8 % W, next_rope)
+    r.kv_scales.copy_(torch.tensor([k_scale, v_scale]))
+    own = r.own_slots(r.launch(fp8)) | r.own_slots(r.launch(fp8, kv_fp8=True))
+    ref, got = r.launch(fp8, own), r.launch(fp8, own, kv_fp8=True)
+    assert ref["timed_out"] == 0 and got["timed_out"] == 0
+    assert ref["kv"].float().norm() > 0
+
+    kv = ref["kv"].float()
+    scaled = torch.cat([kv[..., :64] * (1 / k_scale), kv[..., 64:] * (1 / v_scale)], -1)
+    expected = scaled.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    if k_scale < 0.01:  # the clamp is exercised
+        assert (scaled.abs() > 448).any()
+    assert got["kv"].dtype == torch.uint8
+    assert torch.equal(got["kv"], expected)
