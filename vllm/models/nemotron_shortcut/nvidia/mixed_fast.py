@@ -16,8 +16,9 @@ each is bit-identical to the plain path it replaces:
   are computed once instead of once per layer.
 * SDSA core: the trtllm-gen token-sparse decode kernel is launched with the
   argument list FlashInfer's Python wrapper builds for SDSA's calls, built
-  once per layer call instead of once per launch (checked against the wrapper
-  on the first launch of the process; any mismatch falls back to the wrapper).
+  once per layer call instead of once per launch (checked against the
+  wrapper's output on the process's first launch; any difference falls back
+  to the wrapper).
 * GDP prefill gates (decay -> g, b -> beta) in one Triton kernel that replays
   PyTorch's eager per-op rounding (`gdp_gates`); the key and query rows
   L2-normalised in one `l2norm_fwd` launch over one buffer; the state
@@ -49,12 +50,13 @@ logger = init_logger(__name__)
 _FMHA_CHECK: dict[str, Any] = {"state": None}  # None: unchecked, True/False
 # device -> (SM count, PDL support, the trtllm-gen decode entry point)
 _DEVICE_INFO: dict[Any, tuple] = {}
+# Integer views of 1-, 2- and 4-byte elements, to compare outputs bit for bit.
+_BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32}
 
 
-def _same_arg(a: Any, b: Any) -> bool:
-    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
-        return a is b
-    return type(a) is type(b) and a == b
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    bits = _BITS[a.element_size()]
+    return a.dtype == b.dtype and torch.equal(a.view(bits), b.view(bits))
 
 
 class SparseDecodeLauncher:
@@ -69,9 +71,10 @@ class SparseDecodeLauncher:
     backend="trtllm-gen", uses_shared_paged_kv_idx=False,
     multi_ctas_kv_counter_buffer=counters, sparse_top_k=top_k)` issues: the
     same kernel, the same arguments. Only the wrapper's per-call validation and
-    argument assembly are skipped. The first launch of the process goes through
-    the wrapper and is compared with this argument list; on any difference the
-    wrapper is used from then on.
+    argument assembly are skipped. The process's first launch outside a CUDA
+    graph capture goes through the wrapper, then once more with this argument
+    list into a copy of its output; unless the two outputs are bit-identical,
+    the wrapper is used from then on.
     """
 
     def __init__(
@@ -197,56 +200,32 @@ class SparseDecodeLauncher:
         )
 
     def _checked_launch(self, query, out, tables, lengths) -> None:
-        """The process's first launch: through the wrapper, recording the
-        arguments it hands the kernel, then compared with ours."""
-        fdec = self.fdec
-        real_get = fdec.get_trtllm_gen_fmha_module
-        recorded: list = []
-
-        class _Recorder:
-            def __init__(self, module):
-                self._module = module
-
-            def __getattr__(self, name):
-                attr = getattr(self._module, name)
-                if name != "trtllm_paged_attention_decode":
-                    return attr
-
-                def run(*args):
-                    recorded.append(args)
-                    return attr(*args)
-
-                return run
-
-        fdec.get_trtllm_gen_fmha_module = lambda: _Recorder(real_get())
-        try:
+        """The process's first launch outside a CUDA graph capture: through the
+        wrapper into `out`, then with this launcher's argument list into a copy
+        of `out` made before it; the direct launches are used from then on only
+        if both outputs are bit-identical. Under a capture the wrapper runs and
+        the check waits for an eager launch (it reads the outputs)."""
+        if torch.cuda.is_current_stream_capturing():
             self._wrapper(query, out, tables, lengths)
-        finally:
-            fdec.get_trtllm_gen_fmha_module = real_get
-        ours = self.args(query, out, tables, lengths)
-        ok = len(recorded) == 1 and len(recorded[0]) == len(ours)
-        bad = []
-        if ok:
-            bad = [
-                i
-                for i, (a, b) in enumerate(zip(recorded[0], ours))
-                if not _same_arg(a, b)
-            ]
-            ok = not bad
+            return
+        mine = out.clone()  # rows the kernel does not write stay alike
+        self._wrapper(query, out, tables, lengths)
+        try:
+            self.run_func(*self.args(query, mine, tables, lengths))
+            ok, why = _same_bits(out, mine), "their outputs differ"
+        except Exception as e:  # e.g. an argument the kernel's binding rejects
+            ok, why = False, repr(e)
         _FMHA_CHECK["state"] = ok
         if ok:
             logger.info(
-                "mixed fast: direct SDSA FMHA launches match the FlashInfer "
-                "wrapper's arguments (%d args); using them",
-                len(ours),
+                "mixed fast: direct SDSA FMHA launches give the FlashInfer "
+                "wrapper's output bit for bit; using them"
             )
         else:
             logger.warning(
-                "mixed fast: direct SDSA FMHA launch arguments differ from "
-                "the wrapper's (calls %d, mismatching positions %s); falling back "
-                "to the wrapper",
-                len(recorded),
-                bad,
+                "mixed fast: direct SDSA FMHA launch does not match the "
+                "wrapper (%s); falling back to the wrapper",
+                why,
             )
 
     def __call__(self, query, out, tables, lengths) -> None:
@@ -264,40 +243,28 @@ class SparseDecodeLauncher:
 # ---------------------------------------------------------------------------
 
 
-def _tensor_desc(t: torch.Tensor) -> tuple:
-    return (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype, t.device)
-
-
-def _same_value(a: Any, b: Any) -> bool:
-    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
-        return (
-            isinstance(a, torch.Tensor)
-            and isinstance(b, torch.Tensor)
-            and _tensor_desc(a) == _tensor_desc(b)
-        )
-    return type(a) is type(b) and a == b
-
-
 class CakeMtpLauncher:
     """Drop-in for `flashinfer.cake_gdp.cake_gated_delta_product_mtp` as the
-    GDP spec branch calls it (keyword arguments; BF16 activations, FP32
-    A_log / dt_bias, int32 slot indices, a BF16 output buffer, per-token
-    scatter slots, state updates on).
+    GDP spec branch calls it (keyword arguments; BF16 activations, an FP32
+    state pool, FP32 A_log / dt_bias, int32 slot indices, a BF16 output
+    buffer, per-token scatter slots, state updates on).
 
     The wrapper validates every input and, for such inputs, passes them on
     unchanged (q / k / v / a / b / output / indices / A_log / dt_bias are used
     as given; k, v, b flattened over (T, householder)) to
     `cake_jit.run_module(name, values, batch=B, heads=HV, device_index)`,
     which orders them by the module's argument plan and calls its FFI entry
-    under `tvm_ffi.use_torch_stream()`. This launcher keys a call on
-    everything those checks and the module choice read (shapes, strides,
-    dtypes, device, use_qk_l2norm) plus the alignment bits the wrapper tests
-    on base addresses; the first call of a key goes through the wrapper with
-    `run_module` recorded, and the key's entry is kept only if this
-    launcher's values for that call equal the recorded ones (tensors by
-    address, shape, strides, dtype). Later calls of the key build the same
-    values and arguments and call the same FFI entry: the same kernel, the
-    same arguments. Any other call goes through the wrapper.
+    under `tvm_ffi.use_torch_stream()`. This launcher builds the same launch
+    from the loader's public helpers: the module FlashInfer's own
+    `selected_module` picks for the call, its argument plan and launch grid,
+    and its FFI entry. It keys a call on everything the wrapper's checks and
+    the module choice read (shapes, strides, dtypes, device, use_qk_l2norm)
+    plus the alignment bits the wrapper tests on base addresses. On the first
+    call of a key its launch runs once with no state writes into a copy of
+    the output, then the wrapper's call runs; the key keeps the direct launch
+    only if both outputs are bit-identical. Later calls of the key make that
+    launch: the same kernel, the same arguments. Any other call goes through
+    the wrapper.
     """
 
     def __init__(self) -> None:
@@ -307,7 +274,6 @@ class CakeMtpLauncher:
 
         self.wrapper = cake_gdp.cake_gated_delta_product_mtp
         self.loader = cake_jit
-        self.use_torch_stream = tvm_ffi.use_torch_stream
         # What use_torch_stream() does around the call
         # (set TVM-FFI's CUDA stream of the current device to torch's current
         # stream, restore it after), from the raw current-stream handle.
@@ -375,7 +341,7 @@ class CakeMtpLauncher:
             use_qk_l2norm=use_qk_l2norm,
             output_state_indices=output_state_indices,
         )
-        bf16 = torch.bfloat16
+        bf16, fp32, i32 = torch.bfloat16, torch.float32, torch.int32
         if (
             output is None
             or scale is not None
@@ -387,6 +353,14 @@ class CakeMtpLauncher:
             or q.shape[1] == 0
             or q.dtype is not bf16
             or output.dtype is not bf16
+            # the inputs the wrapper passes on as they are: an FP32 pool (an
+            # FP16 one takes stochastic-rounding values), FP32 vectors and
+            # int32 indices
+            or initial_state.dtype is not fp32
+            or A_log.dtype is not fp32
+            or dt_bias.dtype is not fp32
+            or initial_state_indices.dtype is not i32
+            or ssm_state_indices.dtype is not i32
             # the wrapper's base-address alignment tests (q / k / output in
             # 8-byte pieces, the state pool 16-byte aligned)
             or q.data_ptr() % 8
@@ -419,7 +393,6 @@ class CakeMtpLauncher:
             return self._checked(key, kwargs)
         if entry is False:
             return self.wrapper(**kwargs)
-        fn, plan, grid = entry
         values = self._values(
             q,
             k,
@@ -433,84 +406,87 @@ class CakeMtpLauncher:
             initial_state_indices,
             ssm_state_indices,
         )
+        self._launch(entry, values, q.device.index)
+        return output, initial_state
+
+    def _launch(self, entry, values, device_index) -> None:
+        """The module's FFI entry over `values` on torch's current stream of
+        `device_index` (the current device, checked by the caller)."""
+        fn, plan, grid = entry
         args = [grid[x] if is_grid else values[x] for is_grid, x in plan]
-        # q is on the current device (checked above): torch's current
-        # stream there is torch.cuda.current_stream().cuda_stream.
-        dev, set_stream = q.device.index, self.env_set_stream
-        prev = set_stream(self.cuda_dl_type, dev, self.raw_stream(dev))
+        set_stream = self.env_set_stream
+        prev = set_stream(
+            self.cuda_dl_type, device_index, self.raw_stream(device_index)
+        )
         try:
             fn(*args)
         finally:
-            set_stream(self.cuda_dl_type, dev, prev)
-        return output, initial_state
+            set_stream(self.cuda_dl_type, device_index, prev)
+
+    def _entry(self, kwargs):
+        """(FFI entry, argument plan, grid values) of the module the wrapper
+        launches for this call, from the loader's public helpers, with the
+        host values the wrapper passes them (an FP32 pool's launch class:
+        no rounding, per-token snapshots)."""
+        loader = self.loader
+        q, v = kwargs["q"], kwargs["v"]
+        batch, tokens = int(q.shape[0]), int(q.shape[1])
+        heads, device = int(v.shape[3]), q.device.index
+        arch = loader.device_arch(device)
+        name = loader.selected_module(
+            arch,
+            int(kwargs["k"].shape[2]),
+            tokens,
+            batch * heads,
+            sm_count=loader.sm_count(device),
+            use_qk_l2norm=bool(kwargs["use_qk_l2norm"]),
+            state_dtype=kwargs["initial_state"].dtype,
+            philox_rounds=0,
+            use_ssm_state_indices=True,
+        )
+        record = loader.MODULES[name]
+        grid = loader.launch_grid(record, batch, heads)
+        logical = record["logical"]
+        plan = [
+            (True, key) if kind == "grid" else (False, logical[key])
+            for kind, key in record["arg_plan"]
+        ]
+        fn = getattr(loader.load(name, arch), record["ffi_entry"])
+        return fn, plan, dict(zip(("grid_x", "grid_y", "grid_z"), grid))
 
     def _checked(self, key, kwargs):
-        loader = self.loader
-        real = loader.run_module
-        recorded: list = []
-
-        def recorder(name, values, **kw):
-            recorded.append((name, dict(values), kw))
-            return real(name, values, **kw)
-
-        loader.run_module = recorder
+        """The first call of a key, outside a CUDA graph capture: this
+        launcher's launch with no state writes into a copy of the output, then
+        the wrapper's call (the one that counts); the key keeps the direct
+        launch only if both outputs are bit-identical."""
+        output = kwargs["output"]
+        entry: Any = False
+        mine: torch.Tensor | None = None
         try:
-            result = self.wrapper(**kwargs)
-        finally:
-            loader.run_module = real
-        entry = False
-        try:
-            if len(recorded) == 1 and result[0] is kwargs["output"]:
-                name, rec_values, kw = recorded[0]
-                ours = self._values(
-                    kwargs["q"],
-                    kwargs["k"],
-                    kwargs["v"],
-                    kwargs["initial_state"],
-                    kwargs["A_log"],
-                    kwargs["a"],
-                    kwargs["dt_bias"],
-                    kwargs["b"],
-                    kwargs["output"],
-                    kwargs["initial_state_indices"],
-                    kwargs["ssm_state_indices"],
-                )
-                # k and v are not viewable over (T, householder), so both
-                # flattens copy: compare those copies by layout; everything
-                # else by address too.
-                copies = ("k", "v", "b")
-                same = set(kw) == {"batch", "heads", "device_index"} and set(
-                    ours
-                ) == set(rec_values)
-                for n in ours if same else ():
-                    x, y = ours[n], rec_values[n]
-                    if n in copies and isinstance(x, torch.Tensor):
-                        same = isinstance(y, torch.Tensor) and (
-                            _tensor_desc(x)[1:] == _tensor_desc(y)[1:]
-                        )
-                    else:
-                        same = _same_value(x, y)
-                    if not same:
-                        break
-                if same:
-                    record = loader.MODULES[name]
-                    grid = loader.launch_grid(record, kw["batch"], kw["heads"])
-                    grid_values = {
-                        "grid_x": grid[0],
-                        "grid_y": grid[1],
-                        "grid_z": grid[2],
-                    }
-                    logical = record["logical"]
-                    plan = []
-                    for kind, k in record["arg_plan"]:
-                        if kind == "grid":
-                            plan.append((True, k))
-                        else:
-                            plan.append((False, logical[k]))
-                    module = loader.load(name, loader.device_arch(kw["device_index"]))
-                    fn = getattr(module, record["ffi_entry"])
-                    entry = (fn, plan, grid_values)  # type: ignore[assignment]
-        except Exception:
+            entry = self._entry(kwargs)
+            mine = output.clone()  # rows the kernel skips stay alike
+            values = self._values(
+                kwargs["q"],
+                kwargs["k"],
+                kwargs["v"],
+                kwargs["initial_state"],
+                kwargs["A_log"],
+                kwargs["a"],
+                kwargs["dt_bias"],
+                kwargs["b"],
+                mine,
+                kwargs["initial_state_indices"],
+                kwargs["ssm_state_indices"],
+            )
+            # Read the pool, write nothing to it: the wrapper's call then
+            # reads the same states.
+            values["disable_state_update"] = 1
+            values["use_ssm_state_indices"] = 0
+            self._launch(entry, values, kwargs["q"].device.index)
+        except Exception:  # a module or an argument the loader refuses
+            entry = False
+        result = self.wrapper(**kwargs)
+        if not (mine is not None and result[0] is output and _same_bits(output, mine)):
             entry = False
         self.entries[key] = entry
         if not entry:

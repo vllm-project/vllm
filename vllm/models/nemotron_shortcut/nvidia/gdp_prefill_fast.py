@@ -18,6 +18,12 @@ regions: the launches are those of the FlashInfer call (bit-identical). Any
 layout the recording cannot map (an argument it does not recognize, q/k
 normalization in the kernel, a stream capture) stays on the FlashInfer call.
 
+cuDNN assembles that call's arguments inside its compiled plan, so the
+recording wraps cuDNN's plan functions for the length of one FlashInfer call:
+one recording at a time, only the recording thread's call is recorded (other
+threads' calls pass straight through), and each wrapped function is put back
+unless something else replaced it meanwhile.
+
 The contract is `chunk_gated_delta_product(q, k, v, g, beta,
 num_householder, initial_state=..., output_final_state=True, cu_seqlens=...,
 use_qk_l2norm_in_kernel=False, output=...)` with a linear-space `g` and a
@@ -26,12 +32,16 @@ post-sigmoid `beta`, as the GDP prefill calls it.
 
 from __future__ import annotations
 
+import threading
+
 import torch
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# One recording at a time: each wraps cuDNN's shared plan functions.
+_RECORD_LOCK = threading.Lock()
 # Layout key -> _Replay, or None for a layout that stays on the FlashInfer call.
 _REPLAYS: dict = {}
 # Layouts seen once (the first call builds the cuDNN graph and plan).
@@ -89,67 +99,91 @@ def _flashinfer_call(
 
 def _record(q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output):
     """Run the FlashInfer call while recording its final DSL call; return the
-    call's result and the replay (None when the call cannot be mapped)."""
+    call's result and the replay (None when the call cannot be mapped). Only
+    this thread's call is recorded; every function the recording wraps is put
+    back afterwards if it is still the recording's."""
     from cudnn.linear_attention.frost.engine import FrostLaPlan
 
     rec: dict = {}
-    plan_execute = FrostLaPlan.execute
+    thread = threading.get_ident()
+    # Cleared when the call ends: a wrapper that something else kept installed
+    # then passes every call straight through, this thread's too.
+    window = {"open": True}
 
-    def execute(plan, graph, variant_pack, ctx):
-        c = plan.compiled
-        rec["executes"] = rec.get("executes", 0) + 1
-        if "plan" in rec or not hasattr(c, "warmup_launch"):
-            return plan_execute(plan, graph, variant_pack, ctx)
-        rec["plan"] = c
-        run = type(c).run
+    def recording() -> bool:
+        return window["open"] and threading.get_ident() == thread
 
-        def recording_run(views, workspace, stream):
-            rec["views"] = views
-            if getattr(c, "use_qk_l2norm", True):
-                return run(c, views, workspace, stream)
-            if c.chain:
-                launch = c.chain_launch
-                if launch is None:
+    def record_launch(launch, args) -> None:
+        if recording():
+            rec["fn"], rec["args"] = launch, args
+            rec["launches"] = rec.get("launches", 0) + 1
+
+    with _RECORD_LOCK:
+        plan_execute = FrostLaPlan.execute
+
+        def execute(plan, graph, variant_pack, ctx):
+            c = plan.compiled
+            if not recording():
+                return plan_execute(plan, graph, variant_pack, ctx)
+            rec["executes"] = rec.get("executes", 0) + 1
+            if "plan" in rec or not hasattr(c, "warmup_launch"):
+                return plan_execute(plan, graph, variant_pack, ctx)
+            rec["plan"] = c
+            run = type(c).run
+
+            def recording_run(views, workspace, stream, *context):
+                if context or not recording():
+                    return run(c, views, workspace, stream, *context)
+                rec["views"] = views
+                if getattr(c, "use_qk_l2norm", True):
                     return run(c, views, workspace, stream)
+                if c.chain:
+                    launch = c.chain_launch
+                    if launch is None:
+                        return run(c, views, workspace, stream)
 
-                def chain(*args):
-                    rec["fn"], rec["args"] = launch, args
-                    rec["launches"] = rec.get("launches", 0) + 1
+                    def chain(*args):
+                        record_launch(launch, args)
+                        return launch(*args)
+
+                    c.chain_launch = chain
+                    try:
+                        return run(c, views, workspace, stream)
+                    finally:
+                        if c.chain_launch is chain:
+                            c.chain_launch = launch
+                if c.warmup_launch is None:
+                    return run(c, views, workspace, stream)
+                launch, facts = c.warmup_launch
+
+                def warmup(*args):
+                    record_launch(launch, args)
                     return launch(*args)
 
-                c.chain_launch = chain
+                c.warmup_launch = (warmup, facts)
                 try:
                     return run(c, views, workspace, stream)
                 finally:
-                    c.chain_launch = launch
-            if c.warmup_launch is None:
-                return run(c, views, workspace, stream)
-            launch, facts = c.warmup_launch
+                    if c.warmup_launch is not None and c.warmup_launch[0] is warmup:
+                        c.warmup_launch = (launch, facts)
 
-            def warmup(*args):
-                rec["fn"], rec["args"] = launch, args
-                rec["launches"] = rec.get("launches", 0) + 1
-                return launch(*args)
-
-            c.warmup_launch = (warmup, facts)
+            c.run = recording_run
             try:
-                return run(c, views, workspace, stream)
+                return plan_execute(plan, graph, variant_pack, ctx)
             finally:
-                c.warmup_launch = (launch, facts)
+                if vars(c).get("run") is recording_run:
+                    del c.run
 
-        c.run = recording_run
+        # Needed: only cuDNN's compiled plan sees the final launch's arguments.
+        FrostLaPlan.execute = execute
         try:
-            return plan_execute(plan, graph, variant_pack, ctx)
+            result = _flashinfer_call(
+                q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+            )
         finally:
-            del c.run
-
-    FrostLaPlan.execute = execute
-    try:
-        result = _flashinfer_call(
-            q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
-        )
-    finally:
-        FrostLaPlan.execute = plan_execute
+            window["open"] = False
+            if FrostLaPlan.__dict__.get("execute") is execute:
+                FrostLaPlan.execute = plan_execute
     return result, _map(rec)
 
 

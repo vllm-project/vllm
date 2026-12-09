@@ -5,6 +5,8 @@ and the MTP verify's CUDA recurrence in the mixer's argument layout, against the
 recurrence: per token the state decays once, takes `num_householder` beta-gated
 delta steps, and is read out with the query."""
 
+import threading
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -295,6 +297,95 @@ def test_prefill_replay_keeps_devices_apart():
                 assert torch.equal(last, ref_last)
             assert gdp_prefill_fast.STATS["recorded"] == before["recorded"] + 1
             assert gdp_prefill_fast.STATS["fast"] > before["fast"]
+
+
+def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
+    """The prefill replay records a layout by wrapping cuDNN's shared plan
+    functions for one FlashInfer call. Another thread's call of the same layout
+    made inside that window passes straight through the wrappers: it keeps its
+    own bits and is not recorded. Once the recording ends, every function it
+    wrapped is cuDNN's own again, and the replay gives the call's bits."""
+    from cudnn import cpp_launcher
+    from cudnn.linear_attention.frost.engine import FrostLaPlan
+    from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+    monkeypatch.setattr(gdp_prefill_fast, "_REPLAYS", {})
+    monkeypatch.setattr(gdp_prefill_fast, "_SEEN", set())
+    lengths, heads, n = (5, 67), 4, 2
+    tokens, device = sum(lengths), torch.device("cuda")
+
+    def inputs(seed: int) -> tuple:
+        torch.manual_seed(seed)
+        q = _normalize(torch.randn(tokens, heads, KEY, device=device)).bfloat16()
+        k = _normalize(torch.randn(tokens * n, heads, KEY, device=device))
+        v = torch.randn(tokens * n, heads, VALUE, device=device).bfloat16()
+        g = torch.rand(tokens, heads, device=device) * 0.5 + 0.5
+        beta = torch.rand(tokens * n, heads, device=device)
+        initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
+        starts = torch.tensor([0, *lengths], device=device).cumsum(0).int()
+        return q, k.bfloat16(), v, g, beta, n, initial, starts
+
+    def flashinfer_call(x: tuple) -> tuple[torch.Tensor, torch.Tensor]:
+        q, k, v, g, beta, n, initial, starts = x
+        return chunk_gated_delta_product(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            num_householder=n,
+            initial_state=initial,
+            output_final_state=True,
+            cu_seqlens=starts,
+            use_qk_l2norm_in_kernel=False,
+        )
+
+    mine, other = inputs(0), inputs(1)
+    expected_mine, expected_other = flashinfer_call(mine), flashinfer_call(other)
+    execute = FrostLaPlan.__dict__["execute"]
+    recorder, plans, other_results = threading.get_ident(), [], []
+
+    real_map = gdp_prefill_fast._map
+
+    def keep_plan(rec: dict):
+        plans.append(rec.get("plan"))
+        return real_map(rec)
+
+    real_launch = cpp_launcher.launch
+
+    def launch(fn, *args):
+        # The recording thread's launch, every wrapper in place: the other
+        # thread's call of the layout runs to its end now.
+        recording = FrostLaPlan.__dict__["execute"] is not execute
+        if recording and not other_results and threading.get_ident() == recorder:
+            worker = threading.Thread(
+                target=lambda: other_results.append(flashinfer_call(other))
+            )
+            worker.start()
+            worker.join()
+        return real_launch(fn, *args)
+
+    monkeypatch.setattr(gdp_prefill_fast, "_map", keep_plan)
+    monkeypatch.setattr(cpp_launcher, "launch", launch)
+    before = dict(gdp_prefill_fast.STATS)
+    for _ in range(3):  # seen, recorded, replayed
+        out, last = gdp_prefill_fast.gdp_prefill(*mine)
+        torch.accelerator.synchronize()
+        assert torch.equal(out, expected_mine[0])
+        assert torch.equal(last, expected_mine[1])
+    assert len(other_results) == 1, "the other thread's call did not overlap"
+    for actual, expected in zip(other_results[0], expected_other):
+        assert torch.equal(actual, expected)
+    stats = gdp_prefill_fast.STATS
+    assert stats["recorded"] == before["recorded"] + 1
+    assert stats["unmapped"] == before["unmapped"]
+    assert stats["fast"] == before["fast"] + 1
+    assert FrostLaPlan.__dict__["execute"] is execute
+    (plan,) = plans
+    assert "run" not in vars(plan)
+    warmup = plan.warmup_launch[0] if plan.warmup_launch is not None else None
+    for function in (plan.chain_launch, warmup):
+        assert "_record" not in getattr(function, "__qualname__", "")
 
 
 @pytest.mark.skipif(
