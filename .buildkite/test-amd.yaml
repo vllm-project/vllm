@@ -6327,6 +6327,7 @@ steps:
   - tests/models/deepseek_v41/amd/
   - vllm/models/deepseek_v4/amd/
   - vllm/distributed/eplb/initial_placement.py
+  - vllm/distributed/eplb/plans/
   - vllm/models/deepseek_v4/common/
   - vllm/models/deepseek_v41/amd/
   - vllm/model_executor/layers/fused_moe/

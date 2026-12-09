@@ -845,6 +845,7 @@ def test_initial_placement_file_rows(tmp_path):
         initial_placement.load(no_world)
     plan = initial_placement.load(path)
     assert plan.row(7, 4, 6, 2).tolist() == [0, 2, 0, 1, 3, 0]
+    assert plan.num_redundant_experts(4, 2) == 2
     with pytest.raises(ValueError, match="EP size 2"):
         plan.row(5, 4, 6, 4)
     with pytest.raises(ValueError, match="set num_redundant_experts to 2"):

@@ -276,7 +276,7 @@ steps:
       - vllm/models/deepseek_v4/amd/
       - vllm/models/deepseek_v41/amd/expert_counts.py
       - vllm/models/deepseek_v41/amd/expert_placement_plan.py
-      - vllm/models/deepseek_v41/amd/configs/
+      - vllm/distributed/eplb/plans/
       - vllm/distributed/eplb/initial_placement.py
       - vllm/models/deepseek_v4/common/
       - vllm/model_executor/layers/fused_moe/

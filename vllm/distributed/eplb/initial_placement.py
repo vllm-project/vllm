@@ -24,8 +24,11 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Plans shipped with vLLM, found by bare file name.
+PLANS_DIR = os.path.join(os.path.dirname(__file__), "plans")
 
-def resolve(path: str, search_dirs: Sequence[str] = ()) -> str:
+
+def resolve(path: str, search_dirs: Sequence[str] = (PLANS_DIR,)) -> str:
     """`path` if it exists, else the plan of that bare file name in
     `search_dirs`."""
     if not os.path.exists(path) and os.path.basename(path) == path:
@@ -88,17 +91,34 @@ class InitialPlacement:
             len(self.layers),
         )
 
+    def _check_world(self, world: int) -> None:
+        if self.world != world:
+            raise ValueError(
+                f"expert plan {self.path}: made for EP size {self.world}, "
+                f"running EP size {world}"
+            )
+
+    def num_redundant_experts(self, num_logical: int, world: int) -> int:
+        """The redundant expert count the plan's slots make
+        (`world * S - num_logical`), after checking every layer."""
+        self._check_world(world)
+        slots = {
+            len(check_row(r, num_logical, world, f"{self.path} layer {i}"))
+            for i, r in self.layers.items()
+        }
+        if len(slots) != 1:
+            raise ValueError(
+                f"expert plan {self.path}: layers differ in slot count {sorted(slots)}"
+            )
+        return slots.pop() - num_logical
+
     def row(
         self, layer_id: int, num_logical: int, num_physical: int, world: int
     ) -> np.ndarray:
         """The phys2log of one layer. A plan that does not fit the running
         model (EP size, slot count, expert count, a missing layer) raises."""
         what = f"{self.path} layer {layer_id}"
-        if self.world != world:
-            raise ValueError(
-                f"expert plan {self.path}: made for EP size {self.world}, "
-                f"running EP size {world}"
-            )
+        self._check_world(world)
         if layer_id not in self.layers:
             raise ValueError(f"expert plan {what}: missing")
         row = check_row(self.layers[layer_id], num_logical, world, what)

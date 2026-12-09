@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-import os
 import typing
 import weakref
 from collections.abc import Callable, Iterable
@@ -677,15 +676,6 @@ def _validate_aiter_mega_moe_config(
         raise NotImplementedError("AITER MegaMoE only supports fp4 experts.")
 
 
-# Expert placement plans shipped for `EPLBConfig.initial_placement`.
-PLACEMENT_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-    "deepseek_v41",
-    "amd",
-    "configs",
-)
-
-
 def _initial_placement_row(
     parallel_config, prefix: str, num_logical: int, num_physical: int, ep_size: int
 ) -> np.ndarray | None:
@@ -693,9 +683,9 @@ def _initial_placement_row(
     plan = parallel_config.eplb_config.initial_placement
     if not parallel_config.enable_eplb or not plan:
         return None
-    return initial_placement.load(
-        initial_placement.resolve(plan, (PLACEMENT_DIR,))
-    ).row(extract_layer_index(prefix), num_logical, num_physical, ep_size)
+    return initial_placement.load(initial_placement.resolve(plan)).row(
+        extract_layer_index(prefix), num_logical, num_physical, ep_size
+    )
 
 
 class DeepseekV4MoE(nn.Module):

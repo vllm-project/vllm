@@ -15,9 +15,9 @@ import torch
 from vllm.config.parallel import EPLBConfig
 from vllm.distributed.eplb import initial_placement
 from vllm.models.deepseek_v4.amd import mega_moe
-from vllm.models.deepseek_v4.amd.model import PLACEMENT_DIR, _initial_placement_row
+from vllm.models.deepseek_v4.amd.model import _initial_placement_row
 
-SHIPPED = os.path.join(PLACEMENT_DIR, "expert_plan_S49.npz")
+SHIPPED = os.path.join(initial_placement.PLANS_DIR, "expert_plan_S49.npz")
 # the expert load the shipped plan was fitted on, summed over the DP ranks
 COUNTS = os.path.join(
     os.path.dirname(__file__), "data", "expert_counts_agentx_c1024.npz"
@@ -88,9 +88,7 @@ def test_aiter_profile_keyed_on_aiter_slots(
 
 
 def test_shipped_plan_resolves_and_fits():
-    plan = initial_placement.load(
-        initial_placement.resolve("expert_plan_S49.npz", (PLACEMENT_DIR,))
-    )
+    plan = initial_placement.load(initial_placement.resolve("expert_plan_S49.npz"))
     assert plan.path == SHIPPED and plan.world == 8
     # the DSpark draft rows the planner also writes are not loaded
     assert sorted(plan.layers) == list(range(40))
