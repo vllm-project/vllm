@@ -37,6 +37,7 @@ from vllm.tokenizers import (
     deepseek_v32_encoding,
     deepseek_v41_encoding,
 )
+from vllm.v1.engine import input_processor as input_processor_module
 from vllm.v1.engine.input_processor import InputProcessor
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -164,6 +165,160 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
     with pytest.raises(VLLMValidationError):
         processor.process_inputs("rejected", prompt, SamplingParams(), ("generate",))
     assert invalidated == ["a", "b", "c"]
+
+
+def _make_mm_input_processor(
+    *,
+    encoder_cache_size: int = 16384,
+    enable_chunked_prefill: bool = True,
+    is_mm_encoder_only: bool = False,
+) -> InputProcessor:
+    model_config = Mock(
+        max_model_len=65536,
+        max_logprobs=20,
+        logits_processors=None,
+        is_diffusion=False,
+        return_sampling_mask=False,
+        supports_multimodal_inputs=False,
+        runner_type="generate",
+    )
+    model_config.get_vocab_size.return_value = 32
+    model_config.try_get_generation_config.return_value = {}
+    config = Mock(
+        model_config=model_config,
+        scheduler_config=Mock(enable_chunked_prefill=enable_chunked_prefill),
+        speculative_config=None,
+        structured_outputs_config=None,
+        is_mm_encoder_only=is_mm_encoder_only,
+    )
+    renderer = Mock(tokenizer=None)
+    renderer.get_eos_token_id.return_value = None
+    processor = InputProcessor(config, renderer, mm_registry=Mock())
+    processor.supports_mm_inputs = True
+    processor.mm_encoder_cache_size = encoder_cache_size
+    return processor
+
+
+def test_mm_overlapping_video_audio_exceeding_encoder_cache_rejected():
+    """Interleaved video+audio sharing one span must fit encoder cache together
+    even when chunked prefill is enabled."""
+    processor = _make_mm_input_processor(
+        encoder_cache_size=16384, enable_chunked_prefill=True
+    )
+    span_len = 16168 + 780 + 2
+    video_mask = torch.zeros(span_len, dtype=torch.bool)
+    video_mask[1 : 1 + 16168] = True
+    audio_mask = torch.zeros(span_len, dtype=torch.bool)
+    audio_mask[1 + 16168 : 1 + 16168 + 780] = True
+
+    prompt = mm_input(
+        prompt_token_ids=[0] * 32768,
+        mm_kwargs={},
+        mm_hashes={"video": ["vid-1"], "audio": ["aud-1"]},
+        mm_placeholders={
+            "video": [
+                PlaceholderRange(offset=20, length=span_len, is_embed=video_mask)
+            ],
+            "audio": [
+                PlaceholderRange(offset=20, length=span_len, is_embed=audio_mask)
+            ],
+        },
+    )
+    with pytest.raises(
+        VLLMValidationError,
+        match=r"overlapping multimodal items requiring 16948.*16384",
+    ):
+        processor._validate_model_input(prompt, prompt_type="decoder")
+
+
+def test_mm_overlapping_check_short_circuits_when_total_fits(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Requests whose total multimodal embeddings fit skip the overlap sweep."""
+    processor = _make_mm_input_processor(
+        encoder_cache_size=16384, enable_chunked_prefill=True
+    )
+    called = False
+
+    def fail_if_called(items):
+        nonlocal called
+        called = True
+        return 0
+
+    monkeypatch.setattr(
+        input_processor_module, "_max_overlapping_mm_embeds", fail_if_called
+    )
+
+    span_len = 10000 + 780 + 2
+    video_mask = torch.zeros(span_len, dtype=torch.bool)
+    video_mask[1 : 1 + 10000] = True
+    audio_mask = torch.zeros(span_len, dtype=torch.bool)
+    audio_mask[1 + 10000 : 1 + 10000 + 780] = True
+
+    prompt = mm_input(
+        prompt_token_ids=[0] * 32768,
+        mm_kwargs={},
+        mm_hashes={"video": ["vid-1"], "audio": ["aud-1"]},
+        mm_placeholders={
+            "video": [
+                PlaceholderRange(offset=20, length=span_len, is_embed=video_mask)
+            ],
+            "audio": [
+                PlaceholderRange(offset=20, length=span_len, is_embed=audio_mask)
+            ],
+        },
+    )
+    processor._validate_model_input(prompt, prompt_type="decoder")
+    assert not called
+
+
+def test_mm_overlap_boundaries_and_hash_dedup():
+    """Adjacent non-overlapping spans pass under chunked prefill; partial
+    overlaps fail; duplicate overlapping hashes are counted once."""
+    processor = _make_mm_input_processor(
+        encoder_cache_size=16384, enable_chunked_prefill=True
+    )
+
+    adjacent = mm_input(
+        prompt_token_ids=[0] * 32768,
+        mm_kwargs={},
+        mm_hashes={"image": ["img-1", "img-2"]},
+        mm_placeholders={
+            "image": [
+                PlaceholderRange(offset=0, length=10000),
+                PlaceholderRange(offset=10000, length=10000),
+            ]
+        },
+    )
+    processor._validate_model_input(adjacent, prompt_type="decoder")
+
+    partial_overlap = mm_input(
+        prompt_token_ids=[0] * 32768,
+        mm_kwargs={},
+        mm_hashes={"video": ["vid-1"], "audio": ["aud-1"]},
+        mm_placeholders={
+            "video": [PlaceholderRange(offset=0, length=10000)],
+            "audio": [PlaceholderRange(offset=5000, length=8000)],
+        },
+    )
+    with pytest.raises(VLLMValidationError, match=r"requiring 18000.*16384"):
+        processor._validate_model_input(partial_overlap, prompt_type="decoder")
+
+    # Repeated overlapping hash with different lengths must not underflow and
+    # counts once against the encoder cache.
+    colliding_hash = mm_input(
+        prompt_token_ids=[0] * 32768,
+        mm_kwargs={},
+        mm_hashes={"image": ["dup", "dup"], "audio": ["aud-2"]},
+        mm_placeholders={
+            "image": [
+                PlaceholderRange(offset=0, length=9000),
+                PlaceholderRange(offset=1000, length=10000),
+            ],
+            "audio": [PlaceholderRange(offset=20000, length=7000)],
+        },
+    )
+    processor._validate_model_input(colliding_hash, prompt_type="decoder")
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 2, 3, 4, 2**127])

@@ -39,6 +39,39 @@ from vllm.v1.kv_hints import KvHintsEnvelope
 logger = init_logger(__name__)
 
 
+def _max_overlapping_mm_embeds(
+    items: list[tuple[int, int, str, int]],
+) -> int:
+    """Return the peak sum of unique-hash embeddings across overlapping
+    half-open placeholder spans ``[start, end)``."""
+    events: list[tuple[int, int, str, int]] = []
+    for start, end, mm_hash, num_embeds in items:
+        if end <= start or num_embeds <= 0:
+            continue
+        # Process ends (0) before starts (1) at the same position since
+        # half-open intervals [a, b) and [b, c) do not overlap.
+        events.append((start, 1, mm_hash, num_embeds))
+        events.append((end, 0, mm_hash, num_embeds))
+
+    events.sort(key=lambda e: (e[0], e[1]))
+    active_counts: dict[str, int] = {}
+    active_embeds = 0
+    max_embeds = 0
+    for _, kind, mm_hash, num_embeds in events:
+        if kind == 0:
+            active_counts[mm_hash] -= 1
+            if active_counts[mm_hash] == 0:
+                del active_counts[mm_hash]
+                active_embeds -= num_embeds
+        else:
+            if active_counts.get(mm_hash, 0) == 0:
+                active_embeds += num_embeds
+            active_counts[mm_hash] = active_counts.get(mm_hash, 0) + 1
+            if active_embeds > max_embeds:
+                max_embeds = active_embeds
+    return max_embeds
+
+
 def _has_multimodal_data(prompt: object) -> bool:
     """Whether a raw prompt (or either side of an encoder-decoder prompt)
     carries `multi_modal_data`."""
@@ -693,7 +726,9 @@ class InputProcessor:
                     mm_hashes[modality], mm_positions, strict=True
                 ):
                     num_embeds = mm_position.get_num_embeds()
-                    num_embeds_by_hash[mm_hash] = num_embeds
+                    num_embeds_by_hash[mm_hash] = max(
+                        num_embeds_by_hash.get(mm_hash, 0), num_embeds
+                    )
                     if num_embeds > self.mm_encoder_cache_size:
                         raise VLLMValidationError(
                             f"The {prompt_type} prompt contains a(n) {modality} item "
@@ -704,21 +739,47 @@ class InputProcessor:
                             f"by setting --limit-mm-per-prompt at startup."
                         )
 
-            # Without chunked prefill, the scheduler encodes all of a prompt's
-            # items in one step, so they must fit in the encoder cache together.
             total_num_embeds = sum(num_embeds_by_hash.values())
             if (
                 prompt_type == "decoder"
-                and not self.scheduler_config.enable_chunked_prefill
                 and not self.vllm_config.is_mm_encoder_only
                 and total_num_embeds > self.mm_encoder_cache_size
             ):
-                raise VLLMValidationError(
-                    f"The prompt's multimodal items need {total_num_embeds} "
-                    "encoder cache tokens, more than the encoder cache size of "
-                    f"{self.mm_encoder_cache_size}. They must fit together when "
-                    "chunked prefill is disabled."
-                )
+                # Without chunked prefill, the scheduler encodes all of a prompt's
+                # items in one step, so they must fit in the encoder cache together.
+                if not self.scheduler_config.enable_chunked_prefill:
+                    raise VLLMValidationError(
+                        f"The prompt's multimodal items need {total_num_embeds} "
+                        "encoder cache tokens, more than the encoder cache size of "
+                        f"{self.mm_encoder_cache_size}. They must fit together when "
+                        "chunked prefill is disabled."
+                    )
+
+                # With chunked prefill, overlapping spans (e.g. interleaved
+                # video+audio with use_audio_in_video=True) cannot be freed
+                # independently and must fit in the encoder cache together.
+                mm_items = [
+                    (
+                        pos.offset,
+                        pos.offset + pos.length,
+                        mm_hash,
+                        num_embeds_by_hash[mm_hash],
+                    )
+                    for modality, mm_positions in decoder_mm_positions.items()
+                    for mm_hash, pos in zip(
+                        mm_hashes[modality], mm_positions, strict=True
+                    )
+                ]
+                max_overlapping_embeds = _max_overlapping_mm_embeds(mm_items)
+                if max_overlapping_embeds > self.mm_encoder_cache_size:
+                    raise VLLMValidationError(
+                        "The prompt contains overlapping multimodal items "
+                        f"requiring {max_overlapping_embeds} encoder cache "
+                        "tokens simultaneously, more than the encoder cache "
+                        f"size of {self.mm_encoder_cache_size}. Please reduce "
+                        "the input size or increase --encoder-cache-size at "
+                        "startup."
+                    )
 
         # Shared by generate, embedding and pooling requests.
         if prompt_ids:
