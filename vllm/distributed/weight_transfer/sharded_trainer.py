@@ -898,33 +898,6 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         """Fail this sync on every producer."""
         raise NotImplementedError
 
-    # ---------------- the hand-over to the server, over CUDA IPC ----------------
-    # A transport whose server shares the rank's process replaces these.
-
-    def _begin_gather(self, nslots: int) -> None:
-        """Prepare to hand over at most `nslots` unreleased units."""
-        if len(self._export_ring) != nslots:
-            self._export_ring = [None] * nslots
-            self._export_ring_args = [None] * nslots
-        self._slot_of_unit = {}
-        self._exported = {}
-
-    def _publish_unit(
-        self, unit: int, names: list[str], tensors: list[torch.Tensor]
-    ) -> Any:
-        """Hand one gathered unit to the server without waiting; record it in
-        `_inflight`, empty `tensors`, and return a handle `_wait` takes."""
-        entries, refs, ready = self._export(unit, names, tensors)
-        tensors.clear()
-        self._inflight[unit] = (refs, ready)
-        return self._remote("publish_unit", unit, entries)
-
-    def _end_gather(self) -> None:
-        """The gather loop of this sync is over, whether it failed or not."""
-        # the server's IPC base cache is per sync, so the handles are too
-        self._export_ring_args = [None] * len(self._export_ring)
-        self._last_exported = self._exported
-
     # ---------------- construction ----------------
 
     @classmethod
@@ -1160,7 +1133,10 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         `gather_lookahead + 1` unreleased ones. Runs on every rank."""
         assert self.source is not None
         bound = max(0, self._init_info.gather_lookahead)
-        self._begin_gather(bound + 1)
+        if len(self._export_ring) != bound + 1:
+            self._export_ring = [None] * (bound + 1)
+            self._export_ring_args = [None] * (bound + 1)
+        self._slot_of_unit, self._exported = {}, {}
         pending: list = []  # publishes not yet confirmed, at most 2 deep
         units = self._iter_owned_units()
         # seconds waiting for released units, gathering, exporting
@@ -1177,8 +1153,10 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
                 t1 = time.perf_counter()
                 names, tensors = next(units)
                 t2 = time.perf_counter()
-                pending.append(self._publish_unit(unit, names, tensors))
+                entries, refs, ready = self._export(unit, names, tensors)
                 del tensors
+                self._inflight[unit] = (refs, ready)
+                pending.append(self._remote("publish_unit", unit, entries))
                 while len(pending) >= 2:
                     self._wait(pending.pop(0))
                 spent[0] += t1 - t0
@@ -1209,7 +1187,9 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             self._inflight.clear()
             raise
         finally:
-            self._end_gather()
+            # the server's IPC base cache is per sync, so the handles are too
+            self._export_ring_args = [None] * len(self._export_ring)
+            self._last_exported = self._exported
 
     def _iter_owned_units(self) -> Iterator[tuple[list[str], list[torch.Tensor]]]:
         """This rank's units in order, as `(names, tensors)`."""
