@@ -18,6 +18,7 @@ from tests.v1.kv_connector.unit.utils import MockKVConnector
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine import core as engine_core
 from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core_client import EngineCoreClient, SyncMPClient
 from vllm.v1.executor.abstract import Executor
 
 ADD = EngineCoreRequestType.ADD
@@ -311,9 +312,6 @@ def wakeup_config(tmp_path):
 
 
 def test_idle_engine_proc_steps_for_connector_and_shuts_down(wakeup_config):
-    import zmq
-
-    from vllm.v1.engine.core_client import EngineCoreClient, SyncMPClient
 
     client = EngineCoreClient.make_client(
         multiprocess_mode=True,

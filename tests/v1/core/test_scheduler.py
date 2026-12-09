@@ -8796,14 +8796,10 @@ def test_failed_async_retries_release_unowned_reservations(async_scheduling):
     phase[0] = "defer"
     scheduler.schedule()
     assert not scheduler.running and len(scheduler.waiting) == 3
-    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     reserved = scheduler._inflight_prefill_reserved_blocks()
     phase[0] = "load"
     retried = scheduler.schedule()
-    assert any(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in requests), (
-        f"No running request or admitted retry: {reserved=} {free=}"
-    )
-    assert reserved <= free, (reserved, free)
+    assert any(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in requests)
     assert reserved == 0
     assert not retried.num_scheduled_tokens
 

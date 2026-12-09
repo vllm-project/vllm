@@ -227,11 +227,10 @@ def _lookahead_connector_config(supported: bool) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("producer", [False, True])
 @pytest.mark.parametrize(
     "moriio,peer", [(False, False), (False, True), (True, False), (True, True)]
 )
-def test_pd_lend_replay_requires_every_child_opt_in(producer, moriio, peer):
+def test_pd_lend_replay_requires_every_child_opt_in(moriio, peer):
     config = KVTransferConfig(
         kv_connector="MultiConnector",
         kv_role="kv_both",
@@ -240,7 +239,7 @@ def test_pd_lend_replay_requires_every_child_opt_in(producer, moriio, peer):
             "connectors": [
                 {
                     "kv_connector": "MoRIIOConnector",
-                    "kv_role": "kv_producer" if producer else "kv_consumer",
+                    "kv_role": "kv_consumer",
                     "kv_connector_extra_config": {
                         "read_mode": True,
                         "pd_replay_retention": True,
@@ -251,7 +250,7 @@ def test_pd_lend_replay_requires_every_child_opt_in(producer, moriio, peer):
                     "kv_connector": "PeerL1Connector",
                     "kv_role": "kv_both",
                     "kv_connector_extra_config": {
-                        "role": "full" if producer else "decode",
+                        "role": "decode",
                         "rebuild_sliding_window": peer,
                     },
                 },

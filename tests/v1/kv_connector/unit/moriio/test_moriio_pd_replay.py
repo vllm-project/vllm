@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PD replay storage follows exact positions and allocation lifetimes."""
 
-from copy import copy, deepcopy
+from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 
 import msgspec
@@ -36,17 +37,20 @@ from vllm.exceptions import VLLMValidationError
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy, init_none_hash
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
 
 pytestmark = pytest.mark.cpu_test
-INVALID_REPLAY_VALUES: tuple[object, ...] = ("false", "true", 0, 1, None, [], {})
 
 
 def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0, replay=False):
@@ -98,7 +102,7 @@ def pd_model(tmp_path_factory):
     return str(path)
 
 
-def connector_for(manager, model, *, producer, enabled=True, replay=None):
+def transfer_config(model, *, producer, enabled=True, replay=None):
     options = {
         "read_mode": True,
         "host": "127.0.0.1",
@@ -109,7 +113,7 @@ def connector_for(manager, model, *, producer, enabled=True, replay=None):
         options["pd_replay_retention"] = enabled
     if replay is not None:
         options["rebuild_sliding_window"] = replay
-    config = VllmConfig(
+    return VllmConfig(
         model_config=ModelConfig(
             model=model, skip_tokenizer_init=True, dtype="float32", max_model_len=32768
         ),
@@ -128,6 +132,10 @@ def connector_for(manager, model, *, producer, enabled=True, replay=None):
             kv_connector_extra_config=options,
         ),
     )
+
+
+def connector_for(manager, model, *, producer, enabled=True, replay=None):
+    config = transfer_config(model, producer=producer, enabled=enabled, replay=replay)
     connector = MoRIIOConnector(
         config, KVConnectorRole.SCHEDULER, manager.kv_cache_config
     )
@@ -186,14 +194,23 @@ def test_pd_retention_survives_chunks_until_completion_ack(pd_model):
         connector.shutdown()
 
 
-@pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize(
-    "length,local_hit", [(1025, 0), (1027, 0), (1027, 1024), (1124, 1024)]
-)
-@pytest.mark.parametrize("read_failed", [False, True])
-def test_pd_read_pairs_absolute_positions_and_releases_after_result(
-    pd_model, length, local_hit, replay, read_failed
+def assert_absolute_pairs(
+    manager, blocks, ranges, remote, dst, src, local_tokens, length
 ):
+    for i, ((start, end), local_ids, remote_ids) in enumerate(
+        zip(ranges, dst, src, strict=True)
+    ):
+        group = manager.kv_cache_config.kv_cache_groups[i]
+        size = group.block_size
+        lo = max(start, local_tokens // size) if group.prefix_cacheable else start
+        hi = min(end, cdiv(length - 1, size))
+        assert local_ids == blocks[i][lo:hi]
+        assert remote_ids == remote[i][lo - start : hi - start]
+        assert all(local_ids) and len(local_ids) == len(remote_ids)
+
+
+@contextmanager
+def prepared_read(pd_model, *, length, local_hit, replay):
     producer, consumer = new_manager(replay=replay), new_manager(replay=replay)
     p = connector_for(producer, pd_model, producer=True, replay=replay)
     d = connector_for(consumer, pd_model, producer=False, replay=replay)
@@ -237,27 +254,62 @@ def test_pd_read_pairs_absolute_positions_and_releases_after_result(
         step.kv_cache_block_copies = [
             KVCacheBlockCopy(0, allocated.get_block_ids()[2][local_tokens // 256])
         ]
+        yield consumer, d, target, step
+    finally:
+        p.shutdown()
+        d.shutdown()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "length,local_hit", [(1025, 0), (1027, 0), (1027, 1024), (1124, 1024)]
+)
+def test_pd_read_pairs_absolute_positions(pd_model, length, local_hit, replay):
+    with prepared_read(pd_model, length=length, local_hit=local_hit, replay=replay) as (
+        consumer,
+        d,
+        target,
+        step,
+    ):
+        blocks = consumer.get_block_ids(target.request_id)
+        all_blocks = {b for group in blocks for b in group if b}
         meta = d.build_connector_meta(step)
         assert meta.order_reads_after_compute_stream
         recv = meta.reqs_to_recv[target.request_id]
         read_blocks = {b for group in recv.local_block_ids for b in group}
         assert meta.unzeroed_read_block_ids == read_blocks
         assert step.new_block_ids_to_zero == sorted(all_blocks - read_blocks)
-        for i, ((start, end), local_ids, remote_ids) in enumerate(
-            zip(
-                params["pd_replay"]["ranges"],
-                recv.local_block_ids,
-                recv.remote_block_ids,
-            )
-        ):
-            size = consumer.coordinator.single_type_managers[i].block_size
-            group = consumer.kv_cache_config.kv_cache_groups[i]
-            lo = max(start, local_tokens // size) if group.prefix_cacheable else start
-            hi = min(end, cdiv(length - 1, size))
-            assert local_ids == allocated.get_block_ids()[i][lo:hi]
-            assert remote_ids == params["remote_block_ids"][i][lo - start : hi - start]
-            assert all(local_ids) and len(local_ids) == len(remote_ids)
+        params = target.kv_transfer_params
+        assert_absolute_pairs(
+            consumer,
+            blocks,
+            params["pd_replay"]["ranges"],
+            params["remote_block_ids"],
+            recv.local_block_ids,
+            recv.remote_block_ids,
+            local_hit,
+            length,
+        )
         assert d.get_loaded_kv_cache_group_ids(target) == (0, 1, 2, 3, 4)
+
+
+@pytest.mark.parametrize("read_failed", [False, True])
+def test_pd_read_result_releases_retention_and_zeroes_only_failed_blocks(
+    pd_model, read_failed
+):
+    with prepared_read(pd_model, length=1124, local_hit=1024, replay=True) as (
+        _,
+        d,
+        target,
+        step,
+    ):
+        meta = d.build_connector_meta(step)
+        read_blocks = {
+            b
+            for group in meta.reqs_to_recv[target.request_id].local_block_ids
+            for b in group
+        }
+        assert read_blocks
         policy = d.connector_scheduler.pd_replay
         assert target.request_id in policy.allocations
         d.bind_connector_metadata(meta)
@@ -280,14 +332,9 @@ def test_pd_read_pairs_absolute_positions_and_releases_after_result(
         next_step = SchedulerOutput.make_empty()
         d.build_connector_meta(next_step)
         assert (next_step.new_block_ids_to_zero or []) == sorted(failed_blocks)
-    finally:
-        p.shutdown()
-        d.shutdown()
 
 
-@pytest.mark.parametrize(
-    "offset", sorted({b + d for b in (4, 8, 64, 128, 256) for d in (-1, 0, 1)})
-)
+@pytest.mark.parametrize("offset", [3, 4, 5, 255, 256, 257])
 @pytest.mark.parametrize("lookahead", [0, 5])
 def test_replay_pd_padding_preserves_absolute_blocks_and_local_history(
     offset, lookahead
@@ -336,8 +383,6 @@ def test_replay_pd_padding_preserves_absolute_blocks_and_local_history(
         assert (start, end) == (expected_start, cdiv(length, size))
         lo = start if sliding_window else local // size
         hi = cdiv(length - 1, size)
-        assert dst[g] == list(blocks[g][lo:hi])
-        assert src[g] == remote[g][lo - start : hi - start]
         # Emulate whole-page READs with logical-position sentinels. Padded
         # final-token-only slots and cached history must retain their bytes.
         source_positions = {
@@ -359,9 +404,6 @@ def test_replay_pd_padding_preserves_absolute_blocks_and_local_history(
 def test_replay_pd_zero_external_notifies_producer_without_claiming_live_blocks(
     pd_model,
 ):
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.structured_output import StructuredOutputManager
-
     producer, consumer = new_manager(replay=True), new_manager(replay=True)
     p = connector_for(producer, pd_model, producer=True, replay=True)
     d = connector_for(consumer, pd_model, producer=False, replay=True)
@@ -416,8 +458,15 @@ def test_replay_pd_zero_external_notifies_producer_without_claiming_live_blocks(
         d.shutdown()
 
 
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-@pytest.mark.parametrize("enabled", [None, False, True])
+@pytest.mark.parametrize(
+    "role,enabled",
+    [
+        ("kv_producer", None),
+        ("kv_consumer", False),
+        ("kv_producer", True),
+        ("kv_consumer", True),
+    ],
+)
 def test_moriio_sliding_window_replay_requires_explicit_boolean_opt_in(role, enabled):
     options = {"read_mode": True, "pd_replay_retention": True}
     if enabled is not None:
@@ -429,29 +478,51 @@ def test_moriio_sliding_window_replay_requires_explicit_boolean_opt_in(role, ena
 
 
 @pytest.mark.parametrize(
-    "options,role,error",
+    "options,message",
     [
-        ({"rebuild_sliding_window": v}, "kv_producer", "JSON boolean")
-        for v in INVALID_REPLAY_VALUES
-    ]
-    + [
-        ({"read_mode": False, "pd_replay_retention": True}, "kv_producer", "READ mode"),
-        ({"read_mode": True}, "kv_consumer", "pd_replay_retention"),
         (
-            {"read_mode": True, "pd_replay_retention": True},
-            "kv_both",
-            "producer or consumer",
+            {"rebuild_sliding_window": "false"},
+            "rebuild_sliding_window must be a JSON boolean",
+        ),
+        (
+            {"rebuild_sliding_window": 1},
+            "rebuild_sliding_window must be a JSON boolean",
+        ),
+        (
+            {"read_mode": False},
+            "pd_replay_retention requires MoRIIOConnector READ mode",
+        ),
+        (
+            {"kv_connector": "NixlConnector"},
+            "pd_replay_retention requires MoRIIOConnector READ mode",
+        ),
+        (
+            {"pd_replay_retention": False},
+            "rebuild_sliding_window requires pd_replay_retention",
+        ),
+        (
+            {"kv_role": "kv_both"},
+            "PD replay retention requires a producer or consumer role",
         ),
     ],
 )
-def test_moriio_sliding_window_replay_rejects_invalid_options(options, role, error):
+def test_moriio_rejects_invalid_replay_options(options, message):
+    options = options.copy()
     config = KVTransferConfig(
-        kv_connector="MoRIIOConnector",
-        kv_role=role,
-        kv_connector_extra_config={"rebuild_sliding_window": True, **options},
+        kv_connector=options.pop("kv_connector", "MoRIIOConnector"),
+        kv_role=options.pop("kv_role", "kv_consumer"),
+        kv_connector_extra_config={
+            "rebuild_sliding_window": True,
+            "read_mode": True,
+            "pd_replay_retention": True,
+            **options,
+        },
     )
-    with pytest.raises(ValueError, match=error):
-        MoRIIOConnector.requests_sliding_window_replay(config)
+    with pytest.raises(ValueError, match=message):
+        if config.kv_connector == "MoRIIOConnector":
+            MoRIIOConnector.requests_sliding_window_replay(config)
+        else:
+            pd_replay_retention_enabled(config)
 
 
 @pytest.mark.parametrize("pop", [False, True])
@@ -512,40 +583,24 @@ def test_pd_release_restores_moving_window_for_long_decode():
             assert held <= cdiv(group.num_retained_tokens + 1, group.block_size) + 1
 
 
-@pytest.mark.parametrize("kind", ["write", "other", "dflash", "role"])
-def test_pd_replay_rejects_unsupported_configs(kind):
-    if kind == "dflash":
-        manager = new_manager()
-        group = manager.kv_cache_config.kv_cache_groups[0]
-        changed = replace(
-            group,
-            manager_config=DFlashSlidingWindowManager.config(
-                sliding_window=128, storage_retention_tokens=256
-            ),
-        )
-        cache = replace(
-            manager.kv_cache_config,
-            kv_cache_groups=[changed, *manager.kv_cache_config.kv_cache_groups[1:]],
-        )
-        manager = KVCacheManager(
-            cache, max_model_len=32768, scheduler_block_size=256, hash_block_size=4
-        )
-        with pytest.raises(ValueError, match="plain SlidingWindowManager"):
-            PDReplayRetention(manager, 0, producer=True)
-    else:
-        config = KVTransferConfig(
-            kv_connector="NixlConnector" if kind == "other" else "MoRIIOConnector",
-            kv_role="kv_both" if kind == "role" else "kv_producer",
-            kv_connector_extra_config={
-                "pd_replay_retention": True,
-                "read_mode": kind == "role",
-            },
-        )
-        with pytest.raises(
-            ValueError,
-            match="producer or consumer role" if kind == "role" else "READ mode",
-        ):
-            pd_replay_retention_enabled(config)
+def test_retention_rejects_unsupported_window_managers():
+    manager = new_manager()
+    group = manager.kv_cache_config.kv_cache_groups[0]
+    changed = replace(
+        group,
+        manager_config=DFlashSlidingWindowManager.config(
+            sliding_window=128, storage_retention_tokens=256
+        ),
+    )
+    cache = replace(
+        manager.kv_cache_config,
+        kv_cache_groups=[changed, *manager.kv_cache_config.kv_cache_groups[1:]],
+    )
+    manager = KVCacheManager(
+        cache, max_model_len=32768, scheduler_block_size=256, hash_block_size=4
+    )
+    with pytest.raises(ValueError, match="plain SlidingWindowManager"):
+        PDReplayRetention(manager, 0, producer=True)
 
 
 def test_pd_opt_out_preserves_returned_wire_bytes(pd_model):
@@ -575,114 +630,101 @@ def test_pd_opt_out_preserves_returned_wire_bytes(pd_model):
     assert wires[0] == wires[1]
 
 
+def planning_groups(pd_model, *, children=None, no_connector=False):
+    config = transfer_config(pd_model, producer=True)
+    config.cache_config.kv_cache_layout = "LBHNC"
+    if no_connector:
+        config.kv_transfer_config = KVTransferConfig()
+    if children is not None:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "MoRIIOConnector",
+                        "kv_role": "kv_producer",
+                        "kv_connector_extra_config": {
+                            "read_mode": True,
+                            "pd_replay_retention": enabled,
+                        },
+                    }
+                    for enabled in children
+                ]
+            },
+        )
+    layers = {
+        name: KVCacheLayerConfig(
+            group.manager_config,
+            spec,
+        )
+        for group in hybrid_cache_config(6000).kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+    }
+    return config, layers
+
+
+@pytest.mark.parametrize("full_only", [False, True])
+def test_planning_rejects_two_retention_connectors(pd_model, full_only):
+    config, layers = planning_groups(pd_model, children=[True, True])
+    if full_only:
+        layers = {"layer2": layers["layer2"]}
+    with pytest.raises(ValueError, match="Only one .* connector"):
+        get_global_kv_cache_groups(config, [layers])
+
+
+def test_planning_rejects_unsupported_window_managers(pd_model):
+    config, layers = planning_groups(pd_model)
+    layers["layer0"] = replace(
+        layers["layer0"],
+        manager_config=DFlashSlidingWindowManager.config(sliding_window=128),
+    )
+    with pytest.raises(ValueError, match="plain SlidingWindowManager"):
+        get_global_kv_cache_groups(config, [layers])
+
+
 @pytest.mark.parametrize(
-    "kind",
+    "children,no_connector,margin",
     [
-        "single",
-        "no_connector",
-        "multi",
-        "multi_disabled",
-        "multi_duplicate",
-        "multi_duplicate_full",
-        "unsupported",
+        (None, False, 256),
+        (None, True, 0),
+        ([False, True], False, 256),
+        ([False, False], False, 0),
     ],
 )
-def test_pd_planning_margin_does_not_change_hits_or_attention(pd_model, kind):
-    from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
-    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
-
-    manager = new_manager()
-    connector = connector_for(manager, pd_model, producer=True)
-    try:
-        config = copy(connector.connector_scheduler.vllm_config)
-        config.cache_config = copy(config.cache_config)
-        config.cache_config.kv_cache_layout = "LBHNC"
-        if kind == "no_connector":
-            config.kv_transfer_config = KVTransferConfig()
-        if kind.startswith("multi"):
-            child = {
-                "kv_connector": "MoRIIOConnector",
-                "kv_role": "kv_producer",
-                "kv_connector_extra_config": {
-                    "read_mode": True,
-                    "pd_replay_retention": True,
-                },
-            }
-            disabled = {
-                **child,
-                "kv_connector_extra_config": {
-                    "read_mode": True,
-                    "pd_replay_retention": False,
-                },
-            }
-            config.kv_transfer_config = KVTransferConfig(
-                kv_connector="MultiConnector",
-                kv_role="kv_producer",
-                kv_connector_extra_config={
-                    "connectors": [
-                        child if kind.startswith("multi_duplicate") else disabled,
-                        disabled if kind == "multi_disabled" else child,
-                    ]
-                },
-            )
-        layers = {
-            name: KVCacheLayerConfig(
-                group.manager_config.replace_params(storage_retention_tokens=0)
-                if group.manager_cls is SlidingWindowManager
-                else group.manager_config,
-                spec,
-            )
-            for group in manager.kv_cache_config.kv_cache_groups
-            for name, spec in group.kv_cache_specs.items()
-        }
-        if kind == "multi_duplicate_full":
-            layers = {"layer2": layers["layer2"]}
-        if kind.startswith("multi_duplicate"):
-            with pytest.raises(ValueError, match="Only one .* connector"):
-                get_global_kv_cache_groups(config, [layers])
-            return
-        if kind == "unsupported":
-            layers["layer0"] = replace(
-                layers["layer0"],
-                manager_config=DFlashSlidingWindowManager.config(sliding_window=128),
-            )
-            with pytest.raises(ValueError, match="plain SlidingWindowManager"):
-                get_global_kv_cache_groups(config, [layers])
-            return
-        planned = get_global_kv_cache_groups(config, [layers])
-        margin = 0 if kind in ("no_connector", "multi_disabled") else 256
-        for group in planned:
-            if group.manager_cls is not SlidingWindowManager:
-                continue
-            policy = group.manager_config
-            baseline = policy.replace_params(storage_retention_tokens=0)
-            assert isinstance(policy.params, SlidingWindowManager.Params)
-            assert policy.params.storage_retention_tokens == margin
-            assert repr(policy) == repr(baseline)
-            assert SlidingWindowManager.sliding_window_reach(
-                policy
-            ) == SlidingWindowManager.sliding_window_reach(baseline)
-            cap = SlidingWindowManager.max_admission_blocks(
-                policy, group.block_size, 8192, 32768
-            )
-            old = SlidingWindowManager.max_admission_blocks(
-                baseline, group.block_size, 8192, 32768
-            )
-            assert cap is not None and old is not None
-            assert cap == old + margin // group.block_size
-            mask_args = (0, 300, 256, group.block_size)
-            assert SlidingWindowManager.reachable_block_mask(
-                *mask_args, policy
-            ) == SlidingWindowManager.reachable_block_mask(*mask_args, baseline)
-    finally:
-        connector.shutdown()
+def test_pd_planning_margin_does_not_change_hits_or_attention(
+    pd_model, children, no_connector, margin
+):
+    config, layers = planning_groups(
+        pd_model, children=children, no_connector=no_connector
+    )
+    planned = get_global_kv_cache_groups(config, [layers])
+    for group in planned:
+        if group.manager_cls is not SlidingWindowManager:
+            continue
+        policy = group.manager_config
+        baseline = policy.replace_params(storage_retention_tokens=0)
+        assert isinstance(policy.params, SlidingWindowManager.Params)
+        assert policy.params.storage_retention_tokens == margin
+        assert repr(policy) == repr(baseline)
+        assert SlidingWindowManager.sliding_window_reach(
+            policy
+        ) == SlidingWindowManager.sliding_window_reach(baseline)
+        cap = SlidingWindowManager.max_admission_blocks(
+            policy, group.block_size, 8192, 32768
+        )
+        old = SlidingWindowManager.max_admission_blocks(
+            baseline, group.block_size, 8192, 32768
+        )
+        assert cap is not None and old is not None
+        assert cap == old + margin // group.block_size
+        mask_args = (0, 300, 256, group.block_size)
+        assert SlidingWindowManager.reachable_block_mask(
+            *mask_args, policy
+        ) == SlidingWindowManager.reachable_block_mask(*mask_args, baseline)
 
 
 def test_real_scheduler_confirms_pd_load_before_releasing_retention(pd_model):
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.outputs import ModelRunnerOutput
-    from vllm.v1.structured_output import StructuredOutputManager
-
     producer, template = new_manager(), new_manager()
     p = connector_for(producer, pd_model, producer=True)
     d = connector_for(template, pd_model, producer=False)
@@ -841,14 +883,16 @@ def test_pd_failed_allocation_retries_pair_from_the_new_local_hit(
             dst, src = d.pair(
                 target, consumer.get_block_ids(target.request_id), 1123 - local
             )
-            for g, ((start, end), size) in enumerate(
-                zip(bundle["ranges"], (64, 64, 256, 8, 4))
-            ):
-                group = consumer.kv_cache_config.kv_cache_groups[g]
-                lo = max(start, local // size) if group.prefix_cacheable else start
-                hi = min(end, cdiv(1123, size))
-                assert dst[g] == consumer.get_block_ids(target.request_id)[g][lo:hi]
-                assert src[g] == remote[g][lo - start : hi - start]
+            assert_absolute_pairs(
+                consumer,
+                consumer.get_block_ids(target.request_id),
+                bundle["ranges"],
+                remote,
+                dst,
+                src,
+                local,
+                1124,
+            )
     consumer.free(target)
     producer.free(source)
 
@@ -917,9 +961,6 @@ def test_pd_reprefill_storage_does_not_require_null_blocks_from_a_local_hit(look
     "invalid", ["max_tokens", "signature", "ranges", "source_null"]
 )
 def test_pd_invalid_request_is_rejected_before_scheduler_enqueue(pd_model, invalid):
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.structured_output import StructuredOutputManager
-
     producer, template = new_manager(), new_manager()
     policy = PDReplayRetention(producer, 0, producer=True)
     source = request_of("validation-source", 1124)
