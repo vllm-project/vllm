@@ -1,6 +1,6 @@
 # KV Identity
 
-Engines that exchange KV cache blocks, through NIXL disaggregated prefill or a shared offloading tier, must compute the same KV bytes for the same token ids. The KV identity is one value per engine that says so: engines with equal identities compute the same KV for the same token ids, up to floating-point rounding order. This holds as long as the weights are what the identity records: see [Weights](#weights).
+Engines that exchange KV cache blocks, through NIXL disaggregated prefill or a shared offloading tier, must compute the same KV bytes for the same token ids. The KV identity is one value per engine that says so: engines with equal identities compute the same KV for the same token ids, up to floating-point rounding order. This holds as long as the engines run the same vLLM version and the weights are what the identity records: see [Code](#code) and [Weights](#weights).
 
 The identity covers the target model:
 
@@ -8,7 +8,6 @@ The identity covers the target model:
 | - | - |
 | `weights` | Digest of the checkpoint the model was loaded from: its path, resolved commit and load format, and the `tensorizer_uri` when loaded with Tensorizer |
 | `config` | Digest of the model, attention and KV cache configuration that changes the KV: the model's Hugging Face config after `hf_overrides`, the generation config, dtype, quantization, `max_model_len`, `cache_dtype`, `kv_cache_dtype_skip_layers`, the Mamba cache dtypes and the sparse-attention indexer dtypes, among others. It is taken at startup, before memory auto-fit lowers `max_model_len` |
-| `code` | The vLLM version |
 | `libraries` | The Transformers version |
 
 Settings that change only placement or rounding order are not part of it, so engines may still differ in them: tensor parallel size, block size, KV cache layout, the attention backend and its kernel settings, compilation and CUDA graph settings, memory limits, the scheduler, and the speculative decoding configuration. NIXL checks layout, block size and the draft model itself. The offloading tiers keep files apart by block size and canonical pages by format, so engines that share direct pages must use the same KV cache layout. Settings left on `auto`, such as `indexer_kv_dtype`, count as `auto`, even though engines on different hardware can resolve them to different values.
@@ -18,6 +17,10 @@ Settings that change only placement or rounding order are not part of it, so eng
 The weights are identified by the model path, revision and load format, so the `weights_source` component is `path`. A branch such as `main` counts as the commit it resolved to, and a Tensorizer checkpoint as the `tensorizer_uri` it was read from. This cannot tell two checkpoints at the same path apart, nor match the same files served from different paths.
 
 When `model`, `model_weights` or `tensorizer_uri` is a relative local path, the identity uses its absolute path from the launch directory and preserves symlink names.
+
+## Code
+
+The identity does not cover the vLLM code that computes the KV, so engines on different vLLM versions can have equal identities. NixlConnector checks the vLLM version in its handshake as well. The offloading tiers do not: after a vLLM upgrade they keep serving the blocks stored before it, and P2P peers on different vLLM versions connect.
 
 ## Reading the identity
 
@@ -31,7 +34,6 @@ When `model`, `model_weights` or `tensorizer_uri` is a relative local path, the 
     "components": {
       "weights": "9f2a...",
       "config": "77b0...",
-      "code": "vllm==0.20.0",
       "libraries": "transformers==5.18.0",
       "weights_source": "path"
     }
@@ -46,7 +48,7 @@ The engine also logs the identity and its components at startup.
 - **NixlConnector** adds the identity to its handshake compatibility hash, so engines with different identities refuse to pair. `"enforce_handshake_compat": false` in `kv_connector_extra_config` turns off the whole check, the identity included. See [What must match between P and D](nixl_connector_compatibility.md#what-must-match-between-p-and-d).
 - **OffloadingConnector** adds the identity to the storage namespace of its secondary tiers and to the P2P peer fingerprint, so engines with different identities neither read each other's files nor connect as P2P peers.
 
-The identity includes the vLLM and Transformers versions, so upgrading either moves the offloading namespace: blocks stored before are no longer found, and during a rolling upgrade, P2P peers on different versions refuse each other.
+The identity includes the Transformers version, so upgrading it moves the offloading namespace: blocks stored before are no longer found, and during a rolling upgrade, P2P peers on different Transformers versions refuse each other.
 
 The identity errs toward mismatching: configuration fields count unless known not to change the KV, so two engines whose KV is compatible can still have different identities. NIXL and P2P then refuse the connection, rather than only missing the cache.
 

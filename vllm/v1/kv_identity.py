@@ -2,17 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """An engine's KV compatibility identity.
 
-Engines with equal identities compute the same KV bytes for the same token ids,
-up to floating-point rounding order, so they can exchange KV cache blocks. The
-identity covers the target model only: draft model KV is checked by the
-connectors that transfer it.
+Engines with equal identities that run the same vLLM version compute the same KV
+bytes for the same token ids, up to floating-point rounding order, so they can
+exchange KV cache blocks. The identity covers the target model only: draft model
+KV is checked by the connectors that transfer it.
 """
 
 from dataclasses import dataclass
 
 import transformers
 
-from vllm import __version__ as vllm_version
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_factors
 from vllm.model_executor.model_loader.checkpoint_digest import path_checkpoint_digest
@@ -118,8 +117,7 @@ def compute_kv_identity(vllm_config: VllmConfig, config_digest: str) -> KVIdenti
     components = {
         "weights": weights["weights"],
         "config": config_digest,
-        # TODO: hash the files that compute the KV instead of the version.
-        "code": f"vllm=={vllm_version}",
+        # TODO: add a digest of the vLLM code files that compute the KV.
         "libraries": f"transformers=={transformers.__version__}",
     }
     digest_factors: dict[str, object] = dict(components)
