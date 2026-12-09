@@ -81,6 +81,7 @@ class Inkling2Gate(nn.Module):
         super().__init__()
         assert config.use_gate_bias
         num_experts, hidden = config.n_routed_experts, config.hidden_size
+        self.input_size, self.output_size = hidden, num_experts
         self.topk = config.num_experts_per_tok
         self.route_scale = config.route_scale
         self.weight = nn.Parameter(
@@ -408,6 +409,8 @@ class Inkling2MoE(nn.Module):
         assert config.n_shared_experts == 0
         self.gate = Inkling2Gate(config)
         self.experts = Inkling2Experts(config, quant_format, f"{prefix}.experts")
+        # Read by the DeepGEMM MegaMoE warmup: the experts see every token.
+        self.use_sequence_parallel = False
         self.routing_captures = nn.ModuleList(
             Inkling2RoutingCapture(visit) for visit in visit_ids
         )

@@ -13,6 +13,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
     MEGA_MOE_NVFP4,
+    MEGA_MOE_NVFP4_SM90,
 )
 from vllm.model_executor.warmup import deep_gemm_warmup
 
@@ -97,17 +98,19 @@ def test_kernel_registers_itself_as_warmup_provider(is_bmm) -> None:
 
 def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> None:
     """Without the MegaMoE model modules loaded, nothing matches and nothing is
-    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3 and
-    GLM-5.3-Flash MegaMoE layers match."""
+    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3,
+    GLM-5.3-Flash and Inkling2 MegaMoE layers match."""
     name = "vllm.models.deepseek_v4.nvidia.model"
     kimi_name = "vllm.models.kimi_k3.nvidia.model"
     minimax_name = "vllm.models.minimax_m3.nvidia.model"
     glm_name = "vllm.models.glm5next.common.model"
-    for model_module in (name, kimi_name, minimax_name, glm_name):
+    inkling2_name = "vllm.models.inkling2.nvidia.moe"
+    model_modules = {name, kimi_name, minimax_name, glm_name, inkling2_name}
+    for model_module in model_modules:
         monkeypatch.delitem(sys.modules, model_module, raising=False)
     other = SimpleNamespace(use_native_mega_moe=True, use_mega_moe=True)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
-    assert not {name, kimi_name, minimax_name, glm_name} & set(sys.modules)
+    assert not model_modules & set(sys.modules)
 
     moe_cls = type("DeepseekV4MoE", (), {})
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(DeepseekV4MoE=moe_cls))
@@ -140,16 +143,36 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_mega)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_fused)
 
+    inkling2_cls = type("Inkling2MoE", (), {})
+    monkeypatch.setitem(
+        sys.modules, inkling2_name, SimpleNamespace(Inkling2MoE=inkling2_cls)
+    )
+    # Inkling2 MXFP8 and Humming experts build no MegaMoE launch, and custom
+    # experts plugged into Inkling2MoE have no `mega` at all.
+    inkling2_mega, inkling2_other = inkling2_cls(), inkling2_cls()
+    inkling2_custom = inkling2_cls()
+    inkling2_mega.experts = SimpleNamespace(mega=object())
+    inkling2_other.experts = SimpleNamespace(mega=None)
+    inkling2_custom.experts = SimpleNamespace()
+    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(inkling2_mega)
+    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(inkling2_other)
+    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(inkling2_custom)
+
 
 @pytest.mark.parametrize(
     ("weight_format", "expected"),
-    [(MEGA_MOE_MXFP4, [2, 5]), (MEGA_MOE_NVFP4, [1, 2, 3, 5])],
+    [
+        (MEGA_MOE_MXFP4, [2, 5]),
+        (MEGA_MOE_NVFP4, [1, 2, 3, 5]),
+        (MEGA_MOE_NVFP4_SM90, [1, 2, 3, 5]),
+    ],
 )
 def test_mega_moe_m_values_cover_nvfp4_launch_variants(
     monkeypatch, weight_format, expected
 ) -> None:
-    """NVFP4 switches from the decode-shaped to the bulk kernel inside one BLOCK_M,
-    so both ends are warmed; MX kernels depend on BLOCK_M alone."""
+    """NVFP4 switches kernels inside one BLOCK_M (SM100 decode-shaped to bulk,
+    SM90 3 to 2 math warpgroups), so both ends are warmed; MX kernels depend on
+    BLOCK_M alone."""
     monkeypatch.setattr(
         deep_gemm_warmup, "_import_deep_gemm", lambda: SimpleNamespace()
     )

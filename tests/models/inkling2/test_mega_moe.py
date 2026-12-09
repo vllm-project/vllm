@@ -5,6 +5,8 @@
 import contextlib
 import json
 import os
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -266,6 +268,7 @@ def _tensor_parallel_worker(rank: int, world: int, port: int, path: str, queue) 
         initialize_model_parallel,
     )
     from vllm.forward_context import set_forward_context
+    from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 
     torch.accelerator.set_device_index(rank)
     failures = []
@@ -274,11 +277,23 @@ def _tensor_parallel_worker(rank: int, world: int, port: int, path: str, queue) 
     )
     with set_current_vllm_config(VllmConfig()):
         initialize_model_parallel(world, 1)
-    with _open_checkpoint(path) as checkpoint:
+    with (
+        tempfile.TemporaryDirectory() as jit_cache,
+        _open_checkpoint(path) as checkpoint,
+    ):
+        os.environ["DG_JIT_CACHE_DIR"] = jit_cache
+
+        def num_cubins() -> int:
+            return len(list(Path(jit_cache).rglob("*.cubin")))
+
         humming = _layer(checkpoint, "auto")
         mega = _layer(checkpoint, "deep_gemm_mega_moe")
         assert type(mega.experts.mega) is Inkling2LocalMegaMoEExperts
-        for tokens in (1, 8, 128, 1024):
+        deep_gemm_warmup(mega, mega.experts.mega.max_num_tokens)
+        num_warmed = num_cubins()
+        if num_warmed == 0:
+            failures.append("warmup compiled no cubins")
+        for tokens in (1, 8, 32, 128, 1024):
             torch.manual_seed(tokens)
             x = _input(checkpoint, tokens)
             ours, control = mega(x), humming(x)
@@ -310,6 +325,8 @@ def _tensor_parallel_worker(rank: int, world: int, port: int, path: str, queue) 
                     failures.append(f"graph replay {i} differs")
                 if not (captured[real:] == 0).all():
                     failures.append(f"graph replay {i}: padding rows")
+        if num_cubins() != num_warmed:
+            failures.append(f"{num_cubins() - num_warmed} JIT compiles after warmup")
     queue.put((rank, failures))
     cleanup_dist_env_and_memory()
 
@@ -333,5 +350,6 @@ def test_data_parallel_matches_single_rank_humming(checkpoint_path):
 
 def test_tensor_parallel_matches_humming(checkpoint_path):
     """4 TP ranks: each rank's own MegaMoE launch, all-reduced, matches
-    Humming and replays bitwise from a CUDA graph."""
+    Humming and replays bitwise from a CUDA graph, with every kernel compiled
+    by the DeepGEMM warmup."""
     _spawn(_tensor_parallel_worker, checkpoint_path)
