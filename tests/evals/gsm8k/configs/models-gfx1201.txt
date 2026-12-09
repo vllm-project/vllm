@@ -1,2 +1,1 @@
-# GFX1201 (R9700) model configurations for GSM8K evaluation
 gpt-oss-20b-gfx1201.yaml

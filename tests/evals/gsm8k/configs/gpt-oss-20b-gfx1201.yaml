@@ -1,16 +1,7 @@
-# GPT-OSS without --enforce-eager on the Radeon AI PRO R9700 (gfx1201). GPQA
-# always adds --enforce-eager, so this is the run that goes through
-# torch.compile and CUDA graphs. Backends are auto-selected. The AITER step
-# sets VLLM_ROCM_USE_AITER=1 on the command.
 model_name: "openai/gpt-oss-20b"
-# Provisional until measured on gfx1201. gpt-oss scores low on 5-shot
-# completions GSM8K (about 0.30 on MI355), so this catches a broken path, not
-# a small accuracy drift.
-accuracy_threshold: 0.30
+# Measured 0.3215 and 0.3161 (AITER) on gfx1201.
+accuracy_threshold: 0.32
 tolerance: 0.05
 num_questions: 1319
 num_fewshot: 5
-# The default 600 s also counts the time a request waits for a connection.
-rocm_request_timeout_seconds: 1800
-# No --gpu-memory-utilization, as in tests/evals/gpt_oss/configs/gpt-oss-20b-gfx1201.yaml.
 server_args: "--max-model-len 8192"
