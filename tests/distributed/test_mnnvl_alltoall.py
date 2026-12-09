@@ -340,8 +340,8 @@ def _make_forward_context(
 
     Returns a context manager suitable for `with` statements.
     The real DPMetadata (with sp_local_sizes etc.) is created internally
-    by set_forward_context from num_tokens_across_dp; the attn_metadata
-    placeholder just satisfies the "attn_metadata is not None" guard.
+    by set_forward_context from num_tokens_across_dp; the attn_backends
+    placeholder just satisfies the "attn_backends is not None" guard.
     """
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.config.parallel import ParallelConfig
@@ -349,7 +349,7 @@ def _make_forward_context(
 
     class _AttnMeta:
         """Minimal placeholder so set_forward_context's
-        `attn_metadata is not None` guard (forward_context.py:334)
+        `attn_backends is not None` guard in set_forward_context
         is satisfied. The real DPMetadata is built from num_tokens_across_dp."""
 
         dp_metadata = None

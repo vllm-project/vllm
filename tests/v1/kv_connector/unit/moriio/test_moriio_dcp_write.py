@@ -608,7 +608,7 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
     metadata.reqs_to_save["req"] = _req_meta("decode", tp_size=4)
 
     for layer in ("mla0", "mla1", "mla2"):
-        worker.save_kv_layer(metadata, layer, kv_layer=None, attn_metadata=None)
+        worker.save_kv_layer(metadata, layer, kv_layer=None, backend=None)
     # One worker, so this returns after the handshake callbacks.
     worker._handshake_initiation_executor.submit(lambda: None).result()
 
@@ -648,7 +648,7 @@ def test_refused_write_handshake_fails_the_request_on_every_decode_rank(
     assert writer._is_transfer_terminal("t")
     assert not writer.is_unconnected("t")
 
-    worker.save_kv_layer(metadata, "mla3", kv_layer=None, attn_metadata=None)
+    worker.save_kv_layer(metadata, "mla3", kv_layer=None, backend=None)
     worker._handshake_initiation_executor.shutdown()
     assert len(handshakes) == 4
     writer.mark_unconnected("t")

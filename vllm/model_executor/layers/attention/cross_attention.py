@@ -95,7 +95,7 @@ def create_cross_attention_backend(
             common_attn_metadata.encoder_seq_lens_cpu
         )
         underlying_attn_backend.prepare(self, cm, for_cudagraph_capture, **kwargs)
-        self.forward_context_entry.slot_mapping = _get_cross_slot_mapping(
+        self.slot_mapping = _get_cross_slot_mapping(
             encoder_seq_lens_cpu, cm.block_table_tensor, self.kv_cache_spec, self.device
         )
 

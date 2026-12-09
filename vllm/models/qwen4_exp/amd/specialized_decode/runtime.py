@@ -538,7 +538,7 @@ class MonoDecode:
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        md = ctx.attn_metadata
+        md = ctx.attn_backends
         if not isinstance(md, dict):
             return None
         m = cast(
@@ -609,7 +609,7 @@ class MonoDecode:
         from .mono import packing as P
 
         model = self.model
-        md = get_forward_context().attn_metadata
+        md = get_forward_context().attn_backends
         self._bind(md)
         R, S = step.nreq, step.nreq * step.ntok
         for g, i in self._group_layer.items():
@@ -848,7 +848,7 @@ class MonoDecode:
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        md = ctx.attn_metadata
+        md = ctx.attn_backends
         if not isinstance(md, dict):
             return None
         layers = self.model.layers
@@ -1039,7 +1039,7 @@ class MonoDecode:
         from vllm.forward_context import get_forward_context
 
         model = self.model
-        md = get_forward_context().attn_metadata
+        md = get_forward_context().attn_backends
         R, S = step.nreq, step.nreq * step.ntok
         for g, i in self._group_layer.items():
             m = cast("GDNAttentionBackend", md[model.layers[i].linear_attn.prefix])
@@ -1372,7 +1372,7 @@ class MonoDraft:
         ctx = get_forward_context()
         if ctx.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        md = ctx.attn_metadata
+        md = ctx.attn_backends
         if not isinstance(md, dict):
             return None
         attn = self.model.layers[0].self_attn

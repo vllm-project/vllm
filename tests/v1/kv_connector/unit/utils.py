@@ -508,7 +508,7 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_layer_load(self, layer_name):
         pass
 
-    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
+    def save_kv_layer(self, layer_name, kv_layer, backend, **kwargs):
         pass
 
     def wait_for_save(self):
@@ -675,7 +675,7 @@ class MockKVConnector(KVConnectorBase_V1):
     def wait_for_layer_load(self, layer_name):
         pass
 
-    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
+    def save_kv_layer(self, layer_name, kv_layer, backend, **kwargs):
         pass
 
     def wait_for_save(self):

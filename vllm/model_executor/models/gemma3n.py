@@ -958,10 +958,9 @@ class Gemma3nTextModel(nn.Module, SupportsQuant):
             assert isinstance(attn_backends, dict)
             # Last layer is a KV sharing layer
             backend = attn_backends[self.layers[-1].self_attn.attn.layer_name]
-            state = backend.forward_context_entry
-            if isinstance(state, KVSharingFastPrefillMetadata):
-                logits_indices_padded = state.logits_indices_padded
-                num_logits_indices = state.num_logits_indices
+            if isinstance(backend, KVSharingFastPrefillMetadata):
+                logits_indices_padded = backend.logits_indices_padded
+                num_logits_indices = backend.num_logits_indices
 
         # Copy inputs for cudagraph
         batch_size = positions.size(0)

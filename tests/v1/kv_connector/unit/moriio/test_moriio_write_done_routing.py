@@ -504,7 +504,7 @@ def test_fanout_write_retries_handshake_after_one_target_failed():
     metadata = MoRIIOConnectorMetadata()
     metadata.reqs_to_save["req"] = _req_meta(tp_size=2)
 
-    worker.save_kv_layer(metadata, "layer0", kv_layer=None, attn_metadata=None)
+    worker.save_kv_layer(metadata, "layer0", kv_layer=None, backend=None)
 
     assert worker.handshakes == ["req"]
     assert worker.writes == []
@@ -515,7 +515,7 @@ def test_fanout_write_proceeds_once_every_target_session_exists():
     metadata = MoRIIOConnectorMetadata()
     metadata.reqs_to_save["req"] = _req_meta(tp_size=2)
 
-    worker.save_kv_layer(metadata, "layer0", kv_layer=None, attn_metadata=None)
+    worker.save_kv_layer(metadata, "layer0", kv_layer=None, backend=None)
 
     assert worker.handshakes == []
     assert worker.writes == ["req"]
@@ -533,7 +533,7 @@ def test_rank_with_nothing_to_write_does_not_wait_for_a_handshake():
     metadata.reqs_to_save["req"] = _req_meta(tp_size=1)
 
     start = time.monotonic()
-    worker.save_kv_layer(metadata, "layer0", kv_layer=None, attn_metadata=None)
+    worker.save_kv_layer(metadata, "layer0", kv_layer=None, backend=None)
 
     assert time.monotonic() - start < 5
     assert worker.handshakes == []
@@ -555,8 +555,8 @@ def test_save_kv_layer_ignores_layers_outside_the_transfer_groups():
     unconnected = _fanout_save_worker(set())
 
     for layer_name in ("layer0", "layer1"):
-        connected.save_kv_layer(metadata, layer_name, kv_layer=None, attn_metadata=None)
-    unconnected.save_kv_layer(metadata, "layer1", kv_layer=None, attn_metadata=None)
+        connected.save_kv_layer(metadata, layer_name, kv_layer=None, backend=None)
+    unconnected.save_kv_layer(metadata, "layer1", kv_layer=None, backend=None)
 
     assert written_layers == ["layer0"]
     assert unconnected.handshakes == []

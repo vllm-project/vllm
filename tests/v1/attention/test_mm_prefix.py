@@ -833,12 +833,11 @@ def test_composite_shared_cache_across_image_and_causal_steps(
             instance.prepare(common)
             variant = instance.variants[instance.variant]
             assert isinstance(variant, variant_backend)
-            metadata = variant.forward_context_entry
-            if isinstance(metadata, FlashInferBackend):
+            if isinstance(variant, FlashInferBackend):
                 if qlen == 1:
-                    assert isinstance(metadata.decode, FlashInferTrtllmAPIDecode)
+                    assert isinstance(variant.decode, FlashInferTrtllmAPIDecode)
                 else:
-                    assert isinstance(metadata.prefill, TRTLLMPrefill)
+                    assert isinstance(variant.prefill, TRTLLMPrefill)
             query = torch.randn(qlen, 32, head_size, dtype=DTYPE, device=DEVICE)
             if cache_dtype == "fp8_e4m3":
                 query = query.to(torch.float8_e4m3fn).to(DTYPE)

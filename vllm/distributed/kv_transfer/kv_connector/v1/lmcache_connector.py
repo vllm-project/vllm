@@ -18,7 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
 )
 from vllm.logger import init_logger
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -183,7 +183,7 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
         self,
         layer_name: str,
         kv_layer: torch.Tensor,
-        attn_metadata: AttentionMetadata,
+        backend: AttentionBackend,
         **kwargs: Any,
     ) -> None:
         """Start saving the a layer of KV cache from vLLM's paged buffer
@@ -194,13 +194,11 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
             layer_name (str): the name of the layer.
             kv_layer (torch.Tensor): the paged KV buffer of the current
                 layer in vLLM.
-            attn_metadata (AttentionMetadata): the attention metadata.
+            backend (AttentionBackend): the layer's attention backend.
             **kwargs: additional arguments for the save operation.
 
         """
-        self._lmcache_engine.save_kv_layer(
-            layer_name, kv_layer, attn_metadata, **kwargs
-        )
+        self._lmcache_engine.save_kv_layer(layer_name, kv_layer, backend, **kwargs)
 
     def wait_for_save(self):
         """Block until all the save operations is done. This is called
