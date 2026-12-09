@@ -218,8 +218,9 @@ enum KimiK3Mode {
     /// directly, which also ends this channel; a generated `think` open moves
     /// to [`KimiK3Mode::Reasoning`].
     PrefilledReasoning {
-        /// The reasoning emitted by earlier updates. A `response` close here
-        /// means the model skipped the channel and this text was its reply.
+        /// The reasoning emitted so far in this channel. A `response` close
+        /// here means the model skipped the channel and this text was its
+        /// reply.
         reasoning: String,
     },
     /// Inside the `response` channel.
@@ -330,16 +331,23 @@ impl KimiK3UnifiedParser {
     ) -> Result<()> {
         match event {
             KimiK3Event::Text => output.push_text(piece.text),
-            KimiK3Event::Reasoning => output.push_reasoning(piece),
+            KimiK3Event::Reasoning => {
+                if let KimiK3Mode::PrefilledReasoning { reasoning } = &mut self.mode {
+                    reasoning.push_str(&piece.text);
+                }
+                output.push_reasoning(piece);
+            }
             // Marker and noise spans are drained and dropped with their tokens.
             KimiK3Event::Skip => {}
             KimiK3Event::ThinkOpen => self.mode = KimiK3Mode::Reasoning,
             KimiK3Event::ThinkClose => self.mode = KimiK3Mode::Idle,
             KimiK3Event::ResponseOpen => self.mode = KimiK3Mode::Response,
             KimiK3Event::ResponseClose => {
-                // What earlier updates streamed as reasoning cannot be
+                // The channel's text was emitted as reasoning and cannot be
                 // recalled, so a skipped channel's reply is replayed as
-                // content, like Python's streaming path.
+                // content, like Python's streaming path. The output is the
+                // same however the text is chunked, so non-streaming gets
+                // both fields too.
                 if let KimiK3Mode::PrefilledReasoning { reasoning } =
                     std::mem::replace(&mut self.mode, KimiK3Mode::Epilogue)
                 {
@@ -477,10 +485,6 @@ impl UnifiedParser for KimiK3UnifiedParser {
 
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         self.buffer.append(delta);
-        // Reasoning of the prompt-opened `think` channel is held until this
-        // update ends: a `response` close within it shows it was the reply,
-        // which is then emitted only as content.
-        let mut held = DecodedText::default();
 
         while let Some((event, consumed_len)) =
             parse_buffered_event_attributed(&self.buffer, &self.markers, |input| {
@@ -488,24 +492,9 @@ impl UnifiedParser for KimiK3UnifiedParser {
             })?
         {
             let piece = self.buffer.drain_prefix(consumed_len);
-            if let KimiK3Mode::PrefilledReasoning { reasoning } = &mut self.mode {
-                match event {
-                    KimiK3Event::Reasoning => {
-                        held.append(piece);
-                        continue;
-                    }
-                    KimiK3Event::ResponseClose => reasoning.push_str(&held.text),
-                    // Every other event leaves the channel.
-                    _ => output.push_reasoning(std::mem::take(&mut held)),
-                }
-            }
             self.apply_event(event, piece, output)?;
         }
 
-        if let KimiK3Mode::PrefilledReasoning { reasoning } = &mut self.mode {
-            reasoning.push_str(&held.text);
-            output.push_reasoning(held);
-        }
         Ok(())
     }
 
@@ -1213,25 +1202,26 @@ mod tests {
                 parser.initialize(&prompt).unwrap();
                 let output = collect_stream(&mut parser, &chunk_refs);
 
-                // The reply is content, and the closers reach neither field.
-                // What earlier updates streamed as reasoning stays there: a
-                // prefix of the reply, and nothing when it arrives at once.
-                let reasoning = output.reasoning_text();
+                // The reply streams as reasoning and is replayed as content
+                // however it is chunked; the closers reach neither field.
+                assert_eq!(output.reasoning_text(), reply, "{tail:?} chunk size {size}");
                 assert_eq!(output.normal_text(), reply, "{tail:?} chunk size {size}");
-                assert!(reply.starts_with(&reasoning), "{tail:?} chunk size {size}");
-                if size == text.len() {
-                    assert_eq!(reasoning, "", "{tail:?}");
-                }
             }
         }
 
-        // The update that carries the closer emits its own text only as content.
+        // The closing update replays the text earlier updates streamed too.
         let mut parser = test_parser();
         parser.initialize(&prompt).unwrap();
+        let first = parser.parse_chunk("To find it:").unwrap();
+        assert_eq!(first.reasoning_text(), "To find it:");
+        assert_eq!(first.normal_text(), "");
         let closing = format!("\n\n1. **Convert** the coordinates.{RESPONSE_CLOSE}");
-        let output = collect_stream(&mut parser, &["To find it:", &closing]);
-        assert_eq!(output.reasoning_text(), "To find it:");
-        assert_eq!(output.normal_text(), reply);
+        let second = parser.parse_chunk(&closing).unwrap();
+        assert_eq!(
+            second.reasoning_text(),
+            "\n\n1. **Convert** the coordinates."
+        );
+        assert_eq!(second.normal_text(), reply);
     }
 
     #[test]
