@@ -32,6 +32,7 @@ from vllm.config import (
     CUDAGraphMode,
     HiSparseConfig,
     SpeculativeConfig,
+    VllmConfig,
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
@@ -2842,6 +2843,24 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
     assert first.physical_topk_indices.data_ptr() != (
         second.physical_topk_indices.data_ptr()
     )
+
+
+@pytest.mark.parametrize("ubatch_rows", [False, True])
+def test_dbo_requires_ubatch_rows_to_share_topk(ubatch_rows):
+    """Under DBO a later microbatch's top-k overwrites the rows an earlier
+    microbatch's followers still read, unless each keeps its own rows."""
+    builder = SparseMLAIndexGroupBuilder(
+        torch.empty((8, 128), dtype=torch.int32), ubatch_rows=ubatch_rows
+    )
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.enable_dbo = True
+    with set_current_vllm_config(vllm_config):
+        builder.register_layer(True)
+        if ubatch_rows:
+            builder.register_layer(False)
+        else:
+            with pytest.raises(ValueError, match="per-microbatch top-k rows"):
+                builder.register_layer(False)
 
 
 @pytest.mark.parametrize(

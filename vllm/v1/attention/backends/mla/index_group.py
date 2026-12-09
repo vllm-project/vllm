@@ -9,7 +9,7 @@ from typing import Any
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import max_decode_query_len
@@ -353,6 +353,16 @@ class SparseMLAIndexGroupBuilder:
         row_width: int | None = None,
         kv_cache_dtype: str | None = None,
     ) -> tuple[SparseMLAIndexGroup, int]:
+        if (
+            not (is_index_producing_layer or self.ubatch_rows)
+            and get_current_vllm_config().parallel_config.use_ubatching
+        ):
+            raise ValueError(
+                "Dual batch overlap interleaves microbatches between a layer "
+                "that computes sparse top-k indices and the later layers that "
+                "reuse them; this model must keep per-microbatch top-k rows "
+                "(SparseMLAIndexGroupBuilder(ubatch_rows=True))."
+            )
         if is_index_producing_layer or self.current_group is None:
             group_cls = (
                 HiSparseMLAIndexGroup
