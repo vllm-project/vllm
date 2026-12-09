@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -778,21 +779,58 @@ class BlockPool:
         return True
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
-        """Touch a block increases its reference count by 1, and may remove
-        the block from the free queue. This is used when a block is hit by
-        another request with the same prefix.
+        """Touch blocks, increasing their reference counts by one.
 
-        Args:
-            blocks: A list of blocks to touch.
-
+        Cached blocks with no references are removed from the free queue.
         """
+        if not blocks:
+            return
+
+        free_block_queue = self.free_block_queue
+
+        # Blocks freed from the same request are inserted into the free queue in
+        # reverse request order. Detect this common prefix-cache reuse case so the
+        # whole run can be unlinked at once instead of removing each block
+        # individually.
+        fast_path = True
+        for block, next_block in itertools.pairwise(blocks):
+            if (
+                block.is_null
+                or block.ref_cnt != 0
+                or block.prev_free_block is not next_block
+            ):
+                fast_path = False
+                break
+
+        last_block = blocks[-1]
+        if last_block.is_null or last_block.ref_cnt != 0:
+            fast_path = False
+
+        if fast_path:
+            queue_first = last_block
+            queue_last = blocks[0]
+
+            free_block_queue.remove_range(
+                queue_first,
+                queue_last,
+                len(blocks),
+            )
+
+            for block in blocks:
+                block.prev_free_block = None
+                block.next_free_block = None
+                block.ref_cnt = 1
+                if self.metrics_collector:
+                    self.metrics_collector.on_block_accessed(block)
+
+            return
+
+        # General path for shared, null, or non-contiguous blocks.
         for block in blocks:
             if block.is_null:
                 continue
-            # ref_cnt=0 means this block is in the free list (i.e. eviction
-            # candidate), so remove it.
             if block.ref_cnt == 0:
-                self.free_block_queue.remove(block)
+                free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
