@@ -10,28 +10,28 @@ Efficient memory usage is crucial for working with large language models. Quanti
 
 vLLM supports two main quantization strategies for the FP8 KV-cache:
 
-- **Per-tensor quantization:**
+- **Per-tensor quantization:**  
   A single scale is applied for each Q, K, and V tensor individually. (`q/k/v_scale = [1]`)
-- **Per-attention-head quantization:**
+- **Per-attention-head quantization:**  
   Each scale corresponds to an attention head: `q_scale = [num_heads]`, `k/v_scale = [num_kv_heads]`.
 
-> **Note:**
+> **Note:**  
 > Per-attention-head quantization is currently available **only with the Flash Attention backend** and requires the calibration pathway provided by **llm-compressor**.
 
 ### Scale Calibration Approaches
 
 You can configure how the quantization scales are computed in vLLM using three different approaches:
 
-1. **No calibration (default scales):**
-   All quantization scales are set to `1.0`.
-   _Configure with:_
+1. **No calibration (default scales):**  
+   All quantization scales are set to `1.0`.  
+   _Configure with:_  
    ```python
    kv_cache_dtype="fp8"
    ```
 
-2. **[Recommended] Calibration with a dataset (via llm-compressor):**
-   Scales are estimated using a curated calibration dataset for maximum accuracy.
-   This requires the [llm-compressor](https://github.com/vllm-project/llm-compressor) library.
+2. **[Recommended] Calibration with a dataset (via llm-compressor):**  
+   Scales are estimated using a curated calibration dataset for maximum accuracy.  
+   This requires the [llm-compressor](https://github.com/vllm-project/llm-compressor) library.  
    _See example below!_
 
 #### Additional `kv_cache_dtype` Options
