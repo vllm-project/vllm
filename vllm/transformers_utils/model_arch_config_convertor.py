@@ -869,19 +869,6 @@ class MossAudioModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return max_position_embeddings, "language_config.max_position_embeddings"
 
 
-class NomicBertModelArchConfigConvertor(ModelArchConfigConvertorBase):
-    def __init__(
-        self,
-        hf_config: PreTrainedConfig,
-        hf_text_config: PreTrainedConfig,
-        revision: str | None = None,
-    ):
-        # Transformers' NomicBERT has no MoE layers (nomic-embed-text-v2-moe)
-        if getattr(hf_config, "num_experts", None):
-            hf_config.architectures = ["NomicBertMoEModel"]
-        super().__init__(hf_config, hf_text_config, revision)
-
-
 # hf_config.model_type -> convertor class
 MODEL_ARCH_CONFIG_CONVERTORS = {
     "bailing_hybrid_mtp": BailingHybridMTPModelArchConfigConvertor,
@@ -909,7 +896,6 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "mimo_v2_omni_mtp": MimoV2MTPModelArchConfigConvertor,
     "moss_audio": MossAudioModelArchConfigConvertor,
     "nemotron-nas": NemotronNasModelArchConfigConvertor,
-    "nomic_bert": NomicBertModelArchConfigConvertor,
     "bailing_hybrid_v3_mtp": BailingHybridV3MTPModelArchConfigConvertor,
     "pangu_ultra_moe_mtp": PanguUltraMoeMTPModelArchConfigConvertor,
     "qwen3_5": Qwen3_5ModelArchConfigConvertor,

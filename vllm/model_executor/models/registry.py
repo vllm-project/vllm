@@ -231,7 +231,7 @@ _EMBEDDING_MODELS = {
     "Lfm2BidirectionalModel": ("lfm2", "Lfm2BidirectionalModel"),
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
-    "NomicBertMoEModel": ("bert_with_rope", "NomicBertModel"),
+    "NomicBertModel": ("bert_with_rope", "NomicBertModel"),
     "RobertaForMaskedLM": ("roberta", "RobertaEmbeddingModel"),
     "RobertaModel": ("roberta", "RobertaEmbeddingModel"),
     "VoyageQwen3BidirectionalEmbedModel": (
@@ -844,7 +844,6 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "JinaEmbeddingsV3Model": ("transformers", "TransformersEmbeddingModel"),
     "LlamaModel": ("transformers", "TransformersEmbeddingModel"),
     "MistralModel": ("transformers", "TransformersEmbeddingModel"),
-    "NomicBertModel": ("transformers", "TransformersEmbeddingModel"),
     "Qwen2Model": ("transformers", "TransformersEmbeddingModel"),
     # Multimodal models
     "AriaForConditionalGeneration": (
