@@ -111,17 +111,22 @@ def _content_logprobs(
 ) -> list[Logprob]:
     """Keep the logprobs of the tokens after the reasoning, as streaming does.
 
-    Some parsers can't locate the content by token ids: they return `[]`, every
-    id, or only the ids after a repeated end token. So the logprobs are only
-    trimmed when the content ids are a proper suffix of the output and still
-    cover the whole message text.
+    Some parsers can't locate the content by token ids: they raise, return `[]`
+    or every id, or return only the ids after a repeated end token. So the
+    logprobs are only trimmed when the content ids are a proper suffix of the
+    output whose text starts with the message text.
     """
     token_ids = list(token_ids)
-    content_ids = reasoning_parser.extract_content_ids(token_ids) or []
+    try:
+        content_ids = reasoning_parser.extract_content_ids(token_ids) or []
+    except NotImplementedError:
+        return logprobs
     num_content = len(content_ids)
     if not 0 < num_content < len(token_ids) or token_ids[-num_content:] != content_ids:
         return logprobs
-    if content and content.strip() not in tokenizer.decode(content_ids):
+    # Some parsers strip the whitespace before the content.
+    text = tokenizer.decode(content_ids)
+    if content and not (text.startswith(content) or text.lstrip().startswith(content)):
         return logprobs
     return logprobs[-num_content:]
 

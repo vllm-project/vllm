@@ -26,6 +26,7 @@ from openai.types.responses import (
 from openai.types.responses.response_format_text_json_schema_config import (
     ResponseFormatTextJSONSchemaConfig,
 )
+from openai.types.responses.response_output_text import Logprob
 from openai.types.responses.tool import (
     CodeInterpreterContainerCodeInterpreterToolAuto,
     LocalShell,
@@ -40,6 +41,11 @@ from transformers import AutoTokenizer
 
 import vllm.envs as envs
 from tests.entrypoints.openai.chat_completion.test_serving_chat import MockModelConfig
+from tests.parser.test_response_template import (
+    GEMMA4_RESPONSE_TEMPLATE,
+    VOCAB,
+    FakeTokenizer,
+)
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -64,6 +70,7 @@ from vllm.entrypoints.openai.responses.protocol import (
 )
 from vllm.entrypoints.openai.responses.serving import (
     OpenAIServingResponses,
+    _content_logprobs,
     extract_tool_types,
 )
 from vllm.entrypoints.openai.responses.streaming_events import (
@@ -74,6 +81,7 @@ from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
+from vllm.parser.response_template import ResponseTemplateReasoningParser
 from vllm.renderers import TokenizeParams
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
@@ -2463,6 +2471,8 @@ _THINK_THEN_ANSWER = "<think>\nThe user says hi.\n</think>\n\nHi there"
         # A repeated </think> is dropped from the content, but the content ids
         # only cover the text after the last one, so the logprobs are kept.
         ("qwen3", "<think>\nr\n</think>\n\nA</think>B", True, False),
+        ("qwen3", "<think>\nr\n</think>\n\n</think>OK", True, False),
+        ("qwen3", "<think>\nr\n</think>end</think>", True, False),
     ],
 )
 def test_output_text_logprobs_cover_only_content(
@@ -2476,7 +2486,8 @@ def test_output_text_logprobs_cover_only_content(
     parser = serving._make_response_parser(
         request, tokenizer, chat_template_kwargs={"enable_thinking": enable_thinking}
     )
-    token_ids = tokenizer.encode(text)
+    # As in a real output, the stop token is generated but not in the text.
+    token_ids = tokenizer.encode(text) + [tokenizer.convert_tokens_to_ids("<|im_end|>")]
     final_output = CompletionOutput(
         index=0,
         text=text,
@@ -2497,7 +2508,22 @@ def test_output_text_logprobs_cover_only_content(
     message = next(item for item in items if item.type == "message")
     part = message.content[0]
     tokens = "".join(lp.token for lp in part.logprobs)
-    assert tokens == (part.text if trimmed else text)
+    assert tokens == (part.text if trimmed else text) + "<|im_end|>"
+
+
+def test_content_logprobs_kept_when_parser_cannot_locate_content():
+    """`hf` and `beam` don't implement `extract_content_ids`; keep every logprob."""
+    tokenizer = FakeTokenizer(GEMMA4_RESPONSE_TEMPLATE)
+    reasoning_parser = ResponseTemplateReasoningParser(tokenizer)
+    token_ids = [VOCAB["<|channel>"], 101, 102, VOCAB["<channel|>"], 103]
+    logprobs = [
+        Logprob(token=tokenizer.decode([t]), logprob=-0.5, bytes=[], top_logprobs=[])
+        for t in token_ids
+    ]
+
+    kept = _content_logprobs(logprobs, token_ids, reasoning_parser, "answer", tokenizer)
+
+    assert kept == logprobs
 
 
 def _harmony_msg(channel: str, text: str, recipient: str | None = None):
