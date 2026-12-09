@@ -287,7 +287,12 @@ class RMSNormFuser(BaseFuser):
         return True
 
     def fuse(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> nn.Module:
         """Fuse the matched RMSNorm pattern into a vLLM fused RMSNorm CustomOp."""
         weight = getattr(module, "weight", None)

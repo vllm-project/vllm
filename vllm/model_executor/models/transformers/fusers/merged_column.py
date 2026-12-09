@@ -122,7 +122,12 @@ class MergedColumnParallelFuser(StackedFuser):
         )
 
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> None:
         """Replace the module's parallel linears with one merged projection."""
         linear_modules = [module.get_submodule(name) for name in self.linear_names]
@@ -133,6 +138,7 @@ class MergedColumnParallelFuser(StackedFuser):
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, self.merged_name),
             return_bias=False,
+            disable_tp=disable_tp,
         )
         setattr(module, self.merged_name, merged)
         for name in self.linear_names:

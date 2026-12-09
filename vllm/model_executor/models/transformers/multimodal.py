@@ -40,6 +40,7 @@ from vllm.model_executor.models.interfaces import (
     _require_is_multimodal,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.utils import collect_children
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, MultiModalDataParser
@@ -1375,7 +1376,11 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                     "Unable to determine the supported modalities without a "
                     "tokenizer, so no model components will be skipped."
                 )
-            yield
+            # Still record the towers, so that they are replicated
+            targets = tuple(set(encoder_classes.values()))
+            with collect_children(self, targets=targets) as tower_names:
+                yield
+            self._tower_model_names += tuple(tower_names)
             return
 
         # Modalities we don't serve report a limit of 999, which would stop their

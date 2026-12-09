@@ -167,7 +167,12 @@ class QKVFuser(StackedFuser):
         return compatible
 
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> None:
         quant_config = vllm_config.quant_config
         head_size = fused_head_size(module, vllm_config)
@@ -182,6 +187,7 @@ class QKVFuser(StackedFuser):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, self.merged_name),
             return_bias=False,
+            disable_tp=disable_tp,
         )
         logger.debug(
             "%s: %s, %s: %s, %s: %s -> %s: %s",
@@ -202,8 +208,9 @@ class QKVFuser(StackedFuser):
         if self.o_name is not None:
             o_proj_prefix = maybe_prefix(prefix, self.o_name)
             o_proj = module.get_submodule(self.o_name)
+            style = "replicate" if disable_tp else "rowwise"
             new_o = replace_linear_class(
-                o_proj, "rowwise", quant_config, prefix=o_proj_prefix
+                o_proj, style, quant_config, prefix=o_proj_prefix
             )
             setattr(module, self.o_name, new_o)
             log_replacement(o_proj_prefix, o_proj, new_o)

@@ -196,9 +196,14 @@ class GLUFuser(MergedColumnParallelFuser):
         return True
 
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> None:
-        super().update_attrs(module, prefix, vllm_config)
+        super().update_attrs(module, prefix, vllm_config, disable_tp=disable_tp)
         act_fn = self._get_act_and_mul(module.get_submodule(self.act_name))
         if self.fuses_act_quant:
             act_fn = ActAndMulQuant(act_fn)
@@ -207,8 +212,9 @@ class GLUFuser(MergedColumnParallelFuser):
         if self.down_name is not None:
             down_prefix = maybe_prefix(prefix, self.down_name)
             down = module.get_submodule(self.down_name)
+            style = "replicate" if disable_tp else "rowwise"
             new_down = replace_linear_class(
-                down, "rowwise", vllm_config.quant_config, prefix=down_prefix
+                down, style, vllm_config.quant_config, prefix=down_prefix
             )
             setattr(module, self.down_name, new_down)
             log_replacement(down_prefix, down, new_down)

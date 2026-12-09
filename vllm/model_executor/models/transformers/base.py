@@ -649,6 +649,10 @@ class Base(
         - Vocab `nn.Embedding`s with vLLM's `VocabParallelEmbedding`
         - RMSNorm (detected from their dataflow) with vLLM's `RMSNorm`or `GemmaRMSNorm`
         - `nn.LayerNorm` with vLLM's `LayerNorm`
+
+        Tower (multimodal encoder) modules are replicated on every tensor parallel
+        rank: their linears ignore the tensor parallel plan and their fusions are
+        built with tensor parallelism disabled.
         """
         tp_plan = self._tp_plan()
 
@@ -752,12 +756,12 @@ class Base(
         def _replace_tower(tower: nn.Module, prefix: str):
             """Replace a tower, offloading it whole once it is built."""
             for child_name, child_module in tower.named_children():
-                _replace_child(tower, child_name, child_module, prefix)
+                _replace_child(tower, child_name, child_module, prefix, in_tower=True)
             if offloader.supports_tower_offload:
                 towers = (_materialise(t, prefix) for t in [tower])
                 offloader.wrap_modules(towers, prefix=prefix)
 
-        def _recursive_replace(module: nn.Module, prefix: str):
+        def _recursive_replace(module: nn.Module, prefix: str, in_tower: bool = False):
             if module is decoder_layers:
                 _replace_decoder_layers(module, prefix)
                 return
@@ -765,21 +769,27 @@ class Base(
                 _replace_tower(module, prefix)
                 return
             for child_name, child_module in module.named_children():
-                _replace_child(module, child_name, child_module, prefix)
+                _replace_child(module, child_name, child_module, prefix, in_tower)
 
         def _replace_child(
-            module: nn.Module, child_name: str, child_module: nn.Module, prefix: str
+            module: nn.Module,
+            child_name: str,
+            child_module: nn.Module,
+            prefix: str,
+            in_tower: bool = False,
         ):
             new_module = child_module
             qual_name = maybe_prefix(prefix, child_name)
+            in_tower = in_tower or qual_name in self._tower_model_names
             # Replace modules as needed
             if isinstance(child_module, nn.Linear):
                 generator = (p for p in tp_plan if re.match(p, qual_name))
                 pattern = next(generator, None)
                 # Some weight loaders expect all linear layers to inherit
                 # LinearBase, so we set a default style which causes any
-                # unspecified layers to be replaced with ReplicatedLinear
-                style = tp_plan.get(pattern, "replicate")
+                # unspecified layers to be replaced with ReplicatedLinear.
+                # Towers are always replicated.
+                style = "replicate" if in_tower else tp_plan.get(pattern, "replicate")
                 new_module = replace_linear_class(
                     child_module, style, self.quant_config, prefix=qual_name
                 )
@@ -794,13 +804,15 @@ class Base(
             elif child_module_fusers := fusers[child_module]:
                 for fuser in child_module_fusers:
                     register_fusion(fuser, qual_name, child_module)
-                    new_module = fuser.fuse(new_module, qual_name, self.vllm_config)
+                    new_module = fuser.fuse(
+                        new_module, qual_name, self.vllm_config, disable_tp=in_tower
+                    )
                     logger.info_once(fuser.info(child_name))
-                _recursive_replace(new_module, prefix=qual_name)
+                _recursive_replace(new_module, prefix=qual_name, in_tower=in_tower)
             elif not isinstance(child_module, MoERunner):
                 # MoERunner can contain aliases of shared experts and gates,
                 # so we don't want to recurse into it and break weight loading.
-                _recursive_replace(child_module, prefix=qual_name)
+                _recursive_replace(child_module, prefix=qual_name, in_tower=in_tower)
 
             if new_module is not child_module:
                 setattr(module, child_name, new_module)

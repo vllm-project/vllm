@@ -118,7 +118,12 @@ class AttentionFuser(BaseFuser):
         return getattr(config, "_attn_implementation", None) in vllm_attn_impls
 
     def fuse(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> nn.Module:
         if (sinks := self.sinks(module)) is not None:
             assert isinstance(self.s_aux_expr, ast.Attribute)

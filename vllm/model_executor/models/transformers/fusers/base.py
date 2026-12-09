@@ -52,10 +52,18 @@ class BaseFuser(ABC):
 
     @abstractmethod
     def fuse(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> nn.Module:
         """Apply the fusion to an already-validated `module`, returning the
-        module to install in its place (mutated in place, or freshly built)."""
+        module to install in its place (mutated in place, or freshly built).
+
+        With `disable_tp`, the layers it builds are replicated on every tensor
+        parallel rank instead of sharded."""
 
     def orig_to_new_stacked(self, prefix: str) -> dict[str, tuple[str, ShardId]]:
         """`WeightsMapper.orig_to_new_stacked` entries this fuser contributes
@@ -110,17 +118,28 @@ class RewriteFuser(BaseFuser):
 
     @abstractmethod
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> None:
-        """Replace `module`'s submodules with their vLLM equivalents."""
+        """Replace `module`'s submodules with their vLLM equivalents, replicated
+        on every tensor parallel rank if `disable_tp`."""
 
     def fuse(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        disable_tp: bool = False,
     ) -> nn.Module:
         """Fuse an already-validated `module` in place (see `Fusers.__getitem__`).
 
         Builds the merged submodule and binds the compiled forward."""
-        self.update_attrs(module, prefix, vllm_config)
+        self.update_attrs(module, prefix, vllm_config, disable_tp=disable_tp)
         module.forward = types.MethodType(self.fused_forward, module)
         return module
 

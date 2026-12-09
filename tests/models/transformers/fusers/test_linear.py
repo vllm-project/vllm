@@ -19,6 +19,8 @@ from vllm.model_executor.models.transformers.fusers import (
     MergedColumnParallelFuser,
     PackedQKVFuser,
     QKVFuser,
+    glu,
+    merged_column,
     packed_qkv,
     qkv,
 )
@@ -1703,3 +1705,66 @@ def test_validate_accepts_a_layer_the_model_wide_head_size_would_reject():
     # layer's 8.
     fuser = get_fuser(module, QKVFuser)
     assert fuser is not None and fuser.validate(module, vllm_config)
+
+
+def test_recursive_replace_replicates_towers(monkeypatch):
+    """Towers are built replicated, even where the TP plan would shard them, whether
+    they contain fused modules and linears or are one themselves."""
+    from vllm.model_executor.models.transformers import base
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    with torch.device("meta"):
+        model, tower = nn.Module(), nn.Module()
+        model.mlp, model.proj = GLUMLP(), nn.Linear(16, 16)
+        tower.mlp, tower.proj = GLUMLP(), nn.Linear(16, 16)
+        model.tower = tower  # a tower holding fused modules and linears
+        model.glu_tower, model.linear_tower = GLUMLP(), nn.Linear(16, 16)
+    tp_plan = {"proj": "colwise", "tower.proj": "colwise", "linear_tower": "colwise"}
+
+    # Record how each layer is built: "colwise", "rowwise" or "replicate"
+    built = {}
+
+    def fake_merged(*, prefix, disable_tp, **kwargs):
+        built[prefix] = "replicate" if disable_tp else "colwise"
+        return nn.Identity()
+
+    def fake_linear(linear, style, quant_config, *, prefix):
+        built[prefix] = style
+        return nn.Identity()
+
+    monkeypatch.setattr(merged_column, "MergedColumnParallelLinear", fake_merged)
+    monkeypatch.setattr(base, "replace_linear_class", fake_linear)
+    monkeypatch.setattr(glu, "replace_linear_class", fake_linear)
+    monkeypatch.setattr(GLUFuser, "_get_act_and_mul", staticmethod(nn.Identity))
+
+    backend = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=2), quant_config=None
+        ),
+        quant_config=None,
+        tp_group=SimpleNamespace(world_size=2),
+        _tp_plan=lambda: tp_plan,
+        _vocab_embeddings=lambda: [],
+        _offloader=base.NoopOffloader,
+        _decoder_layers=None,
+        _tower_model_names=("model.tower", "model.glu_tower", "model.linear_tower"),
+        fusers={},
+        attention_fusers={},
+        packed_modules_mapping={},
+        hf_to_vllm_mapper=WeightsMapper(),
+    )
+    base.Base.recursive_replace(backend, model, "model")
+
+    assert built == {
+        # Outside towers, the fusions and the plan shard
+        "model.mlp.gate_up_proj": "colwise",
+        "model.mlp.down_proj": "rowwise",
+        "model.proj": "colwise",
+        # Inside towers, everything is replicated
+        "model.tower.mlp.gate_up_proj": "replicate",
+        "model.tower.mlp.down_proj": "replicate",
+        "model.tower.proj": "replicate",
+        "model.glu_tower.gate_up_proj": "replicate",
+        "model.glu_tower.down_proj": "replicate",
+        "model.linear_tower": "replicate",
+    }

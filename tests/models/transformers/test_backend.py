@@ -835,7 +835,7 @@ class MarkingStub(SupportsMultiModal, nn.Module):
 def build_marked_model(
     image_limit: int, video_limit: int = 0, skip_tokenizer_init: bool = False
 ):
-    """Build the HF model inside the marking context and return it."""
+    """Build the HF model inside the marking context and return the stub."""
     model_config = ModelConfig(
         model=MULTIMODAL_MODEL,
         model_impl="transformers",
@@ -850,7 +850,7 @@ def build_marked_model(
     vllm_config = VllmConfig(model_config=model_config)
     with stub._mark_model_components(vllm_config), torch.device("meta"):
         stub.model = AutoModel.from_config(**stub._from_config_kwargs)
-    return stub.model
+    return stub
 
 
 @pytest.mark.parametrize(
@@ -861,17 +861,19 @@ def test_tower_weights_skipped_when_modality_disabled(
     image_limit, video_limit, skipped, tp_init
 ):
     """Only `--limit-mm-per-prompt image=0,video=0` drops the tower they share."""
-    vision_tower = build_marked_model(image_limit, video_limit).vision_tower
+    vision_tower = build_marked_model(image_limit, video_limit).model.vision_tower
     assert isinstance(vision_tower, StageMissingLayer) is skipped
 
 
 def test_marking_skipped_without_tokenizer():
     """Marking needs the HF processor, which needs a tokenizer, so it is skipped.
 
-    The tower is built as normal rather than the model failing to load.
+    The tower is built as normal rather than the model failing to load, and is still
+    recorded as a tower so that it is replicated under tensor parallelism.
     """
-    vision_tower = build_marked_model(0, skip_tokenizer_init=True).vision_tower
-    assert not isinstance(vision_tower, StageMissingLayer)
+    stub = build_marked_model(0, skip_tokenizer_init=True)
+    assert not isinstance(stub.model.vision_tower, StageMissingLayer)
+    assert stub._tower_model_names == ("model.vision_tower",)
 
 
 def test_missing_encoders_are_skipped():
