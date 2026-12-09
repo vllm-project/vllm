@@ -245,9 +245,8 @@ vllm serve MODEL \
 processed distribution with `depth` two-candidate tournament layers (default 30,
 at most 32) and then samples from it with the request's random sampler. The
 g-value of layer `l` is bit `l` of one Philox word for the context and candidate
-token, under a key derived from the configured key, so the g-values differ from
-those of the Hugging Face and DeepMind implementations. Detection counts how many
-of these bits are set across all scored tokens and reports a binomial p-value with
+token, under a key derived from the configured key. Detection counts how many of
+these bits are set across all scored tokens and reports a binomial p-value with
 `SynthIDTextWatermarkDetector(key=42, depth=30)`. SynthID-Text does not support
 speculative decoding, even with `allow_target_only_watermarking`.
 
