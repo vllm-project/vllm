@@ -32,9 +32,10 @@ from vllm.platforms import current_platform
 
 # moe_align_block_size block size the prefill kernel consumes.
 RDNA3_INT4_PREFILL_BLOCK_M = 64
-# Per-layer sweep on gfx1151 (Qwen3.6-35B-A3B fp16 and Qwen3.8-Flash-Next bf16
-# MoE shapes) against the best Triton config: 1.3x from 16 tokens, 1.8x at
-# 1024 and 2.3-6.7x at 4096-8192. Below 16 tokens the Triton kernels are used.
+# Smallest batch the prefill kernel takes; smaller ones use the Triton
+# kernels. Chosen from a per-layer sweep on gfx1151 (Qwen3.6-35B-A3B fp16 and
+# Qwen3.8-Flash-Next bf16 MoE shapes), where the kernel was faster than the
+# best Triton config from 16 tokens.
 RDNA3_INT4_PREFILL_MIN_TOKENS = 16
 
 
@@ -66,28 +67,20 @@ class Rdna3Int4Experts(TritonWNA16Experts):
         w1: torch.Tensor,
         w2: torch.Tensor,
     ) -> bool:
-        if hidden_states.size(0) < RDNA3_INT4_PREFILL_MIN_TOKENS:
+        num_tokens = hidden_states.size(0)
+        if num_tokens < RDNA3_INT4_PREFILL_MIN_TOKENS:
             return False
         if not self.quant_config.use_int4_w4a16 or self.quant_dtype is not None:
             return False
-        if not rdna3_int4_prefill_kernel_available():
+        if self._lora_context is not None or self._uses_post_gemm2_hook(num_tokens):
             return False
-        if self._lora_context is not None:
+        if self.w1_scale is None or self.w2_scale is None or self.block_shape is None:
             return False
-        if self._uses_post_gemm2_hook(hidden_states.size(0)):
-            return False
-        if hidden_states.dtype not in (torch.float16, torch.bfloat16):
-            return False
-        if not hidden_states.is_contiguous():
-            return False
-        if self.w1_scale is None or self.w2_scale is None:
-            return False
-        if (
-            self.w1_scale.dtype != hidden_states.dtype
-            or self.w2_scale.dtype != hidden_states.dtype
+        # The kernel reads x and the scales in one dtype, fp16 or bf16.
+        dtype = hidden_states.dtype
+        if dtype not in (torch.float16, torch.bfloat16) or not (
+            self.w1_scale.dtype == dtype and self.w2_scale.dtype == dtype
         ):
-            return False
-        if self.block_shape is None:
             return False
         # Power-of-two groups of at least 32 values, N a multiple of 64 and K
         # a multiple of the group in both GEMMs.

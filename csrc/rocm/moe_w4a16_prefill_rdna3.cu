@@ -6,9 +6,9 @@
 //
 // It computes what the Triton fused_moe_kernel_gptq_awq (int4_w4a16) computes,
 // on the same tensors and the same moe_align_block_size routing (BLOCK_M = 64):
-//   out[t, :] = x[t / top_k, :] @ W_e^T   (* topk_weights[t] if
-//   mul_routed_weight)
-// for every pair row t in sorted_token_ids, e = expert_ids[t / BLOCK_M].
+//   out[t, :] = x[t / top_k, :] @ W_e^T
+// for every pair row t = sorted_token_ids[i], with e = expert_ids[i / BLOCK_M].
+// With mul_routed_weight the row is also multiplied by topk_weights[t].
 //
 // Layouts (the TritonWNA16Experts tensors, no repack):
 //   x         [*, K]          fp16 / bf16, rows contiguous and 16-byte aligned
@@ -19,10 +19,9 @@
 //
 // Design (tuned on gfx1151):
 //   - One 64-row sorted block x BN columns per workgroup, 4 waves (wave32),
-//   each
-//     a 32 x BN/2 sub-tile of 16x16x16 WMMAs with fp32 accumulators. A 1-D grid
-//     runs the N tiles of one block back to back, so the gathered rows of x and
-//     the expert's weights are reused from L2.
+//     each a 32 x BN/2 sub-tile of 16x16x16 WMMAs with fp32 accumulators. A
+//     1-D grid runs the N tiles of one block back to back, so the gathered
+//     rows of x and the expert's weights are reused from L2.
 //   - K steps of 64: x rows and the dequantized weight tile go to one
 //     XOR-swizzled LDS buffer; the next step is prefetched into registers.
 //   - Dequant is bit-exact with ((float)q - zp) * s rounded once: half2
@@ -30,8 +29,8 @@
 //     multiple of 64) the exact integer q - zp with the scale applied to an
 //     fp32 per-group partial.
 //   - Experts with several sorted blocks (large batches) are processed MB = 2
-//   or
-//     3 blocks per workgroup with BN = 128, dequantizing each weight tile once.
+//     or 3 blocks per workgroup with BN = 128, dequantizing each weight tile
+//     once per workgroup.
 //   - Rows that are all padding skip their WMMAs; blocks of experts owned by
 //     other ranks (expert_ids < 0) zero their rows.
 //
@@ -101,25 +100,23 @@ struct Traits<at::BFloat16> {
 
 #if defined(__HIP__MOE_W4A16_GFX11__) || !defined(__HIP_DEVICE_COMPILE__)
 
-// ---------------------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // Int4 dequant (bit-exact vs ((float)q - zp) * s rounded once to T).
 //
 // Per-group constants are built once per (group, column) by make(); dequant8()
 // turns one packed word (8 codes, k = 0..7 in nibbles 0..7) into 4 packed T
 // pairs in K order.
 //
-// fp16: byte j of w holds (n_{2j}, n_{2j+1}). v_perm copies byte j into bytes 0
-// and 2, so
-//   n_{2j} sits at bits 0-3 and n_{2j+1} at bits 20-23; one v_and_or with
-//   0x54006400 gives half2(1024 + n_{2j}, 64 + n_{2j+1}) exactly.
-//   pk_add(-(1024+zp), -(64+zp)) gives the exact integer (q - zp) and pk_mul(s,
-//   s) rounds the exact product once.
+// fp16: byte j of w holds (n_{2j}, n_{2j+1}). v_perm copies byte j into bytes
+//   0 and 2, so n_{2j} sits at bits 0-3 and n_{2j+1} at bits 20-23; one
+//   v_and_or with 0x54006400 gives half2(1024 + n_{2j}, 64 + n_{2j+1})
+//   exactly. pk_add(-(1024+zp), -(64+zp)) gives the exact integer (q - zp)
+//   and pk_mul(s, s) rounds the exact product once.
 // bf16 (no packed bf16 VALU on gfx11): a nibble at bit p (p in {8,12,16}) OR
-// 0x3F800000 is
-//   1 + q*2^(p-23); fma(a, s*2^(23-p), -(2^(23-p)+zp)*s) = (q-zp)*s exactly in
-//   fp32 (the addend has <= 24 significant bits), then one RNE to bf16. No
-//   int->float converts.
-// ---------------------------------------------------------------------------------------
+//   0x3F800000 is 1 + q*2^(p-23); fma(a, s*2^(23-p), -(2^(23-p)+zp)*s) =
+//   (q-zp)*s exactly in fp32 (the addend has <= 24 significant bits), then
+//   one RNE to bf16. No int->float converts.
+// ---------------------------------------------------------------------------
 typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
 
 template <typename T>
@@ -136,8 +133,8 @@ struct Dequant<at::Half> {
     d.scale = (half2_t){s, s};
     return d;
   }
-  __device__ static inline Dequant make_int(
-      int zp) {  // unscaled exact (q - zp)
+  // Unscaled exact (q - zp).
+  __device__ static inline Dequant make_int(int zp) {
     Dequant d;
     d.neg_off = (half2_t){(_Float16)(-(1024 + zp)), (_Float16)(-(64 + zp))};
     d.scale = (half2_t){(_Float16)1.0f, (_Float16)1.0f};
@@ -159,8 +156,8 @@ struct Dequant<at::Half> {
 
 template <>
 struct Dequant<at::BFloat16> {
-  float mul[3], add[3];  // nibble at bit p = 8 + 4i: mul = s*2^(15-4i), add =
-                         // -(2^(15-4i)+zp)*s
+  // Nibble at bit p = 8 + 4i: mul = s*2^(15-4i), add = -(2^(15-4i)+zp)*s.
+  float mul[3], add[3];
   __device__ static inline Dequant make(uint16_t s_bits, int zp) {
     Dequant d;
     const float s = __uint_as_float(((uint32_t)s_bits) << 16);
@@ -172,8 +169,7 @@ struct Dequant<at::BFloat16> {
     }
     return d;
   }
-  // Unscaled exact (q - zp): small integers, so the fp32 -> bf16 truncation is
-  // exact.
+  // Unscaled exact (q - zp): small integers, exact after fp32 -> bf16.
   __device__ static inline Dequant make_int(int zp) {
     Dequant d;
   #pragma unroll
@@ -218,10 +214,10 @@ struct Dequant<at::BFloat16> {
   }
 };
 
-// Workgroup barrier for LDS hand-off only. __syncthreads() is a release/acquire
-// fence at workgroup scope, which on gfx11 also drains vmcnt (all outstanding
-// global loads), so register-prefetched loads could never stay in flight across
-// it.
+// Workgroup barrier for LDS hand-off only. __syncthreads() is a
+// release/acquire fence at workgroup scope, which on gfx11 also drains vmcnt
+// (all outstanding global loads), so register-prefetched loads could never
+// stay in flight across it.
 __device__ inline void lds_barrier() {
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
@@ -260,22 +256,19 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
     uint16_t* __restrict__ C,            // [num_valid, N]
     int N, int K, int group_size, int num_valid, int top_k, long stride_am) {
 #if defined(__HIP__MOE_W4A16_GFX11__) || !defined(__HIP_DEVICE_COMPILE__)
-  // MB > 1: one workgroup (MB*4 waves) takes up to MB consecutive sorted 64-row
-  // blocks of the SAME expert and dequantizes the shared W tile once for all of
-  // them.
-  constexpr int NT = NUM_THREADS * MB;
-  constexpr int TM = BLOCK_M * MB;  // rows per workgroup tile
-  constexpr int CH =
-      BK / 2;  // K values per loader thread per step (2 threads per row/col)
+  constexpr int NT = NUM_THREADS * MB;  // MB * 4 waves
+  constexpr int TM = BLOCK_M * MB;      // rows per workgroup tile
+  // K values per loader thread per step (2 threads per row / column).
+  constexpr int CH = BK / 2;
   constexpr int NA = CH / 8;  // v4u of A per thread
   static_assert(BK == 64,
                 "loader mapping assumes one 32-wide sub-chunk per thread");
-  constexpr int NTB =
-      BN * 2;  // B-loader threads (first NTB threads; wave-uniform)
+  // B-loader threads (the first NTB threads; wave-uniform).
+  constexpr int NTB = BN * 2;
   static_assert(NTB <= NT, "BN too wide for this MB");
   constexpr int CPR = BK / 8;  // 16-byte chunks per LDS row
-  constexpr int NJ =
-      BN / 32;  // 16-wide B fragments per wave (wave tile 32 x BN/2)
+  // 16-wide B fragments per wave (wave tile 32 x BN/2).
+  constexpr int NJ = BN / 32;
 
   const int num_n_blocks = N / BN;
   const int block_m = blockIdx.x / num_n_blocks;
@@ -285,9 +278,9 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
 
   __shared__ v4u As[TM][CPR];
   __shared__ v4u Bt[BN][CPR];  // dequantized W, [n][k]
-  // Fused tiles keep LDS at exactly (TM + BN) * BK * 2 bytes (MB=2, BN=128: 32
-  // KB -> 4 WG per WGP): the token ids are re-read from sorted_ids and the run
-  // scan borrows As.
+  // Fused tiles keep LDS at exactly (TM + BN) * BK * 2 bytes (MB = 2,
+  // BN = 128: 32 KB -> 4 WG per WGP): the token ids are re-read from
+  // sorted_ids and the run scan borrows As.
   int& s_run = *reinterpret_cast<int*>(&As[0][0]);
   int nmb = 1;  // valid 64-row blocks in this tile
   auto tok = [&](int r) __attribute__((always_inline)) -> int {
@@ -300,8 +293,8 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
   const int tid = threadIdx.x;
   const int expert = expert_ids[block_m];
   if constexpr (MB > 1) {
-    // position of block_m inside its run of equal expert ids (parallel backward
-    // scan)
+    // Position of block_m inside its run of equal expert ids (parallel
+    // backward scan).
     if (tid == 0) s_run = 0x7fffffff;
     __syncthreads();
     for (int base = 0;; base += NT) {
@@ -313,8 +306,8 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
       if (v != 0x7fffffff) break;
     }
     const int pos = s_run;
-    if (pos % MB)
-      return;  // a follower block, handled by its leader (uniform exit)
+    // A follower block is handled by its leader (uniform exit).
+    if (pos % MB) return;
   #pragma unroll
     for (int m = 1; m < MB; m++) {
       const int b = block_m + m;
@@ -341,8 +334,8 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
   const uint8_t* Bze =
       HAS_ZP ? Bz + (long)expert * (N / 2) * num_groups : nullptr;
 
-  // Loader mapping: 2 threads per A row; the first NTB threads also load B, 2
-  // per column.
+  // Loader mapping: 2 threads per A row; the first NTB threads also load B,
+  // 2 per column.
   const int ld_row = tid >> 1;
   const int ld_off = (tid & 1) * CH;
   const int c0 = ld_off / 8;
@@ -369,8 +362,8 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
       (int)((__builtin_amdgcn_ballot_w32(tok(wm + lane) < num_valid) >> 16) !=
             0u));
 
-  // XOR swizzle of the 16-byte chunk index by (row & 7): conflict-free
-  // ds_load_b128.
+  // XOR swizzle of the 16-byte chunk index by (row & 7), so ds_load_b128 is
+  // conflict-free.
   auto swz = [](int row, int ch)
                  __attribute__((always_inline)) { return ch ^ (row & 7); };
 
@@ -424,8 +417,8 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
   #pragma unroll
     for (int i = 0; i < 4; i++) As[ld_row][swz(ld_row, c0 + i)] = ra[i];
     if (b_active) {
-      // K % 32 == 0: sub-chunk all-in or all-out. SACC implies K % BK == 0 (no
-      // tail).
+      // K % 32 == 0: sub-chunk all-in or all-out. SACC implies K % BK == 0
+      // (no tail).
       const bool kv = k0 + ld_off < K;
       int zp = 8;
       if (HAS_ZP) zp = (rz >> z_shift) & 0xF;
@@ -564,7 +557,7 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
     }
   }
 
-  // ---- epilogue
+  // Epilogue: apply the routing weight and store.
   #pragma unroll
   for (int i = 0; i < 2; i++) {
   #pragma unroll
@@ -704,6 +697,7 @@ void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
     TORCH_CHECK(topk_weights.has_value(),
                 "moe_w4a16_prefill_rdna3: mul_routed_weight needs "
                 "topk_weights");
+    // The routers return contiguous float32 weights, for which this is a view.
     w_route = topk_weights->flatten().to(at::kFloat).contiguous();
   }
 

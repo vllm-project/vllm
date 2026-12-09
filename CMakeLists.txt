@@ -1347,9 +1347,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/rdna35_gdn_chunked.cu")
   endif()
 
-  # The W4A8 MoE decode and W4A16 MoE prefill kernels support every gfx11 GPU
-  # (gfx1100-gfx1103, gfx1150, gfx1151), so they do not need gfx1100 in the
-  # target list.
+  # The W4A8 MoE decode kernel supports every gfx11 GPU (gfx1100-gfx1103,
+  # gfx1150, gfx1151), so it does not need gfx1100 in the target list.
+  # The W4A16 MoE prefill kernel is built for the same targets.
   set(VLLM_ROCM_HAS_GFX11 OFF)
   if(VLLM_GPU_ARCHES MATCHES "gfx11[0-9]+")
     set(VLLM_ROCM_HAS_GFX11 ON)
