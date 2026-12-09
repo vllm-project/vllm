@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #pragma once
 #include "wire.h"
+#include "socket.h"
 #include <atomic>
 #include <functional>
 #include <map>
@@ -12,11 +13,11 @@
 namespace vllm::peer_l1 {
 // One native I/O thread owns clients_; callbacks lock the owner's shared state.
 // Destruction joins that thread before freeing client buffers.
-class TcpServer {
+class RpcServer {
  public:
   using Handler = std::function<std::vector<int64_t>(const Request&,
                                                      const std::vector<Key>&)>;
-  TcpServer(const char* endpoint, uint64_t epoch, Handler handler,
+  RpcServer(const char* endpoint, uint64_t epoch, Handler handler,
             const Key& credential, uint64_t pin_cap,
             std::function<void()> maintenance = {})
       : epoch_(epoch),
@@ -26,22 +27,15 @@ class TcpServer {
         maintenance_(std::move(maintenance)) {
     auto addr = address(endpoint);
     family_ = addr.storage.ss_family;
-    fd_ = socket(family_, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd_ < 0) throw std::runtime_error("peer L1 TCP socket failed");
+    fd_ = make_listener(addr);
     try {
-      int one = 1;
-      if ((family_ != AF_UNIX &&
-           setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one))) ||
-          bind(fd_, addr.data(), addr.length) || listen(fd_, 128))
-        throw std::system_error(errno, std::generic_category(),
-                                "peer L1 TCP bind failed");
       thread_ = std::thread([this] { run(); });
     } catch (...) {
       close(fd_);
       throw;
     }
   }
-  ~TcpServer() {
+  ~RpcServer() {
     stop_.store(true);
     thread_.join();
     for (auto& [fd, state] : clients_) close(fd);
@@ -52,34 +46,19 @@ class TcpServer {
 
  private:
   // Confined to the server I/O thread; no per-client mutex is needed.
+  static constexpr auto kRequestTimeout = std::chrono::milliseconds(100);
   struct Client {
     Request request{};
     size_t header = 0, body = 0, sent = 0;
     std::vector<Key> keys;
     std::vector<char> response;
-    Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(100);
+    Clock::time_point deadline = Clock::now() + kRequestTimeout;
   };
-  // Bound per-connection work so a large frame cannot monopolize a poll turn.
-  static constexpr size_t kBudget = 256 * 1024;
-  static constexpr size_t kMaxClients = 1024;
-  bool read_part(int fd, void* data, size_t size, size_t& offset,
-                 size_t& budget) {
-    while (offset < size && budget) {
-      auto n = recv(fd, static_cast<char*>(data) + offset,
-                    std::min(size - offset, budget), MSG_DONTWAIT);
-      if (n < 0 && errno == EINTR) continue;
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
-      if (n <= 0) return false;
-      offset += n;
-      budget -= n;
-    }
-    return true;
-  }
   bool receive(int fd, Client& c) {
-    size_t budget = kBudget;
-    if (c.deadline == Clock::time_point::max())
-      c.deadline = Clock::now() + std::chrono::milliseconds(100);
-    if (!read_part(fd, &c.request, sizeof(Request), c.header, budget))
+    size_t budget = kIoBudgetBytes;
+    if (c.deadline == kNoDeadline) c.deadline = Clock::now() + kRequestTimeout;
+    if (!transfer_part(fd, &c.request, sizeof(Request), c.header, budget,
+                       recv_some))
       return false;
     if (c.header < sizeof(Request)) return true;
     auto& r = c.request;
@@ -110,7 +89,8 @@ class TcpServer {
         r.op == Operation::Hello || r.op == Operation::Members ? 0 : r.n;
     // Authenticate and bound the header before allocating a caller-sized body.
     c.keys.resize(body_keys);
-    if (!read_part(fd, c.keys.data(), body_keys * sizeof(Key), c.body, budget))
+    if (!transfer_part(fd, c.keys.data(), body_keys * sizeof(Key), c.body,
+                       budget, recv_some))
       return false;
     if (c.body < body_keys * sizeof(Key)) return true;
     auto rows = (r.epoch == epoch_ || (r.op == Operation::Members && !r.epoch))
@@ -125,39 +105,16 @@ class TcpServer {
     return true;
   }
   bool send_reply(int fd, Client& c) {
-    size_t budget = kBudget;
-    while (c.sent < c.response.size() && budget) {
-      auto n = send(fd, c.response.data() + c.sent,
-                    std::min(c.response.size() - c.sent, budget),
-                    MSG_NOSIGNAL | MSG_DONTWAIT);
-      if (n < 0 && errno == EINTR) continue;
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
-      if (n <= 0) return false;
-      c.sent += n;
-      budget -= n;
-    }
+    size_t budget = kIoBudgetBytes;
+    if (!transfer_part(fd, c.response.data(), c.response.size(), c.sent, budget,
+                       send_some))
+      return false;
     if (c.sent == c.response.size()) {
       c.header = c.body = c.sent = 0;
       c.response.clear();
-      c.deadline = Clock::time_point::max();
+      c.deadline = kNoDeadline;
     }
     return true;
-  }
-  void accept_clients() {
-    for (size_t i = 0; i < 16; ++i) {
-      int fd = accept4(fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-      if (fd < 0) break;
-      if (clients_.size() >= kMaxClients || !no_delay(fd, family_)) {
-        close(fd);
-        continue;
-      }
-      try {
-        clients_.try_emplace(fd);
-      } catch (...) {
-        close(fd);
-        throw;
-      }
-    }
   }
   void run() noexcept {
     try {
@@ -168,7 +125,7 @@ class TcpServer {
           ready.push_back(
               {fd, static_cast<short>(c.response.empty() ? POLLIN : POLLOUT),
                0});
-        if (poll(ready.data(), ready.size(), 10) < 0) continue;
+        if (poll(ready.data(), ready.size(), kPollIntervalMs) < 0) continue;
         for (size_t i = 1; i < ready.size(); ++i) {
           auto event = ready[i];
           auto& c = clients_.at(event.fd);
@@ -185,7 +142,9 @@ class TcpServer {
             clients_.erase(event.fd);
           }
         }
-        if (ready[0].revents & POLLIN) accept_clients();
+        if (ready[0].revents & POLLIN)
+          accept_batch(fd_, clients_,
+                       [this](int fd) { return no_delay(fd, family_); });
       }
     } catch (...) {
       error_.capture();

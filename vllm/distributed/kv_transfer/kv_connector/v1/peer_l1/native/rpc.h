@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #pragma once
 #include "wire.h"
+#include "socket.h"
 #include <map>
 #include <memory>
 

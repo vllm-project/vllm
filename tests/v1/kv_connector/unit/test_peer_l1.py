@@ -147,13 +147,13 @@ def test_native_build_loads_changed_sources_with_older_mtimes(tmp_path, monkeypa
     exports = set(
         re.findall(
             r"\b(l1_\w+)\(",
-            (Path(native.__file__).with_suffix("") / "owner.cpp").read_text(),
+            (Path(native.__file__).with_suffix("") / "c_api.cpp").read_text(),
         )
     )
     stubs = "\n".join(
         f'extern "C" long long {name}() {{ return 0; }}' for name in sorted(exports)
     )
-    source = sources / "owner.cpp"
+    source = sources / "c_api.cpp"
     header = sources / "version.h"
     source.write_text(
         '#include "version.h"\n'
@@ -2252,7 +2252,7 @@ def test_native_exception_containment(native_allocation_probe, failure):
             assert (
                 "bad_alloc" in error
                 if failure == "bad-alloc"
-                else error == "unknown peer L1 exception"
+                else error == "peer L1: unknown exception"
             )
         finally:
             lib.fail_connection(0)
@@ -2553,7 +2553,7 @@ extern "C" int __wrap_poll(pollfd* fds, nfds_t n, int timeout) {
 """
         )
     target = directory / "probe.so"
-    source = Path(native.__file__).with_suffix("") / "owner.cpp"
+    sources = Path(native.__file__).with_suffix("")
     subprocess.run(
         [
             *shlex.split(get_cxx_compiler()),
@@ -2565,8 +2565,8 @@ extern "C" int __wrap_poll(pollfd* fds, nfds_t n, int timeout) {
             "-U_FORTIFY_SOURCE",
             "-Wl,-Bsymbolic,--wrap=poll",
             "-I",
-            str(source.parent),
-            str(source),
+            str(sources),
+            *map(str, sorted(sources.glob("*.cpp"))),
             str(probe),
             "-o",
             str(target),

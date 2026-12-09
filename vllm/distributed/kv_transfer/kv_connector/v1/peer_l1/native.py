@@ -111,16 +111,16 @@ def library():
         raise RuntimeError("Install ninja to build the PeerL1Connector native library")
     source_dir = Path(__file__).with_suffix("")
     digest = hashlib.sha256()
-    for path in sorted(source_dir.rglob("*")):
-        if path.suffix in (".h", ".cpp"):
-            digest.update(str(path.relative_to(source_dir)).encode() + b"\0")
-            digest.update(path.read_bytes() + b"\0")
+    sources = sorted(source_dir.glob("*.cpp"))
+    for path in sorted([*sources, *source_dir.glob("*.h")]):
+        digest.update(path.name.encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
     name = f"vllm_peer_l1_{digest.hexdigest()[:12]}"
     build_directory = Path(envs.VLLM_CACHE_ROOT) / "peer_l1" / name
     build_directory.mkdir(parents=True, exist_ok=True)
     load(
         name=name,
-        sources=[str(source_dir / "owner.cpp")],
+        sources=[str(path) for path in sources],
         build_directory=str(build_directory),
         extra_cflags=["-std=c++17", "-O3", "-pthread"],
         extra_ldflags=["-pthread"],

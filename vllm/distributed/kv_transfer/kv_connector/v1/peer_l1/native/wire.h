@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #pragma once
-#include "socket.h"
+#include <cstddef>
+#include <cstdint>
 #include <array>
 #include <chrono>
 #include <atomic>
 #include <exception>
-#include <poll.h>
-#include <unistd.h>
 
 namespace vllm::peer_l1 {
-using Clock = std::chrono::steady_clock;
 using Key = std::array<uint64_t, 4>;
 // One background thread captures once on exit; other threads check after the
 // release/acquire flag publishes the exception. No exception pointer is raced.
@@ -27,13 +25,11 @@ class ThreadError {
     if (failed_.load(std::memory_order_acquire)) std::rethrow_exception(error_);
   }
 };
-inline constexpr uint64_t kMaxAcquireKeys = 65536;
-inline constexpr uint64_t kMaxCleanupKeys = 64;
-inline constexpr uint64_t kMaxDescriptionWords = 65536;
-// A subscriber that falls further behind is dropped and resynchronized with a
-// full snapshot. One large load
-// or eviction step can emit tens of thousands of events, so keep room for
-// bursts.
+inline constexpr uint64_t kMaxAcquireKeys = 65536;  // Keys per acquire request.
+inline constexpr uint64_t kMaxCleanupKeys = 64;  // Records per cleanup request.
+inline constexpr uint64_t kMaxDescriptionWords =
+    65536;  // Words per descriptor reply.
+// Subscribers that fall behind the event log need a full snapshot.
 inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
 // A subscription stream with unsent or partly received data is dropped after
 // this long without progress. Both ends serve many streams on one thread, and
@@ -93,26 +89,14 @@ struct Reply {
   uint64_t epoch, n;
 };
 
-inline bool transfer_bytes(int fd, void* data, size_t size, bool send,
-                           Clock::time_point deadline) {
-  auto* p = static_cast<char*>(data);
-  while (size) {
-    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - Clock::now())
-                    .count();
-    if (left <= 0) return false;
-    pollfd descriptor{fd, static_cast<short>(send ? POLLOUT : POLLIN), 0};
-    int ready = poll(&descriptor, 1, left);
-    if (ready < 0 && errno == EINTR) continue;
-    if (ready <= 0) return false;
-    auto n = send ? ::send(fd, p, size, MSG_NOSIGNAL | MSG_DONTWAIT)
-                  : recv(fd, p, size, MSG_DONTWAIT);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-    if (n <= 0) return false;
-    p += n;
-    size -= n;
-  }
-  return true;
-}
+struct Event {
+  uint64_t seq, key, present;
+};
+// Subscription-thread frame, populated from an owner-mutex snapshot.
+struct Frame {
+  // The magic versions this host-endian subscription ABI.
+  uint64_t magic = 0x4c31535542534337ULL;
+  uint64_t epoch, seq, n, snapshot, generation, window, capacity;
+};
 
 }  // namespace vllm::peer_l1

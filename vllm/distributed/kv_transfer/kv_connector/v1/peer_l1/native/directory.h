@@ -4,6 +4,7 @@
 #include "wire.h"
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -24,8 +25,9 @@ struct ShortHash {
   size_t operator()(uint64_t key) const { return mix(key); }
 };
 
+// Linear probing avoids per-entry allocation. Erase shifts entries back across
+// the hole.
 template <class K, class V, class H>
-// No internal locking; callers hold the owner mutex or replica shard lock.
 class FlatMap {
   using Slot = std::optional<std::pair<K, V>>;
   std::vector<Slot> slots_;
@@ -36,7 +38,7 @@ class FlatMap {
     size_t result = 16;
     while (live_keys > result / 2) {
       if (result > std::numeric_limits<size_t>::max() / 2)
-        throw std::length_error("Peer L1 directory capacity overflow");
+        throw std::length_error("peer L1: directory capacity overflow");
       result *= 2;
     }
     return result;
@@ -101,11 +103,4 @@ class FlatMap {
   void clear() { *this = FlatMap{}; }
 };
 
-// Scheduler and RPC threads access row state under Owner::mutex_.
-struct Row {
-  uint64_t pins = 0;
-  bool absorbed = false, withheld = false, window = false, dirty = false;
-  bool budgeted = false, budget_pending = false, served = false;
-  std::vector<Key> aliases;
-};
 }  // namespace vllm::peer_l1
