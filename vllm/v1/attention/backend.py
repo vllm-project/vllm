@@ -315,6 +315,11 @@ class AttentionBackend(ABC):
         use_dcp: bool = False,
         use_rswa: bool = False,
         use_hisparse: bool = False,
+        # Ranking hints from AttentionSelectorConfig, accepted but not checked.
+        use_spec_decode: bool = False,
+        is_hybrid: bool = False,
+        model_has_sliding_window: bool = False,
+        has_padded_kv_blocks: bool = False,
     ) -> list[str]:
         invalid_reasons = []
         if not cls.supports_head_size(head_size):
