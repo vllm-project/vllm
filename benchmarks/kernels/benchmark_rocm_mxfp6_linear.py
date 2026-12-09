@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Benchmark the gfx950 MXFP6 W6A16 linear against the bf16 linear
+"""Benchmark the MXFP6 W6A16 linear (gfx942, gfx950) against the bf16 linear
 vLLM runs on ROCm (`rocm_unquantized_gemm`).
 
 Weights are cycled through copies larger than the last-level cache, and each
@@ -27,6 +27,7 @@ import torch
 
 import vllm.model_executor.kernels.linear.mxfp6.rocm as rn
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+from vllm.triton_utils import triton
 
 # (N, K) of Qwen3.5-9B: gate_up, linear-attn in_proj, full-attn qkv, o / out
 # proj, down.
@@ -89,7 +90,7 @@ def main(args: argparse.Namespace) -> None:
                 f"N={N:6d} K={K:6d} M={M:4d}  bf16 {t_bf16:7.1f} us  "
                 f"mxfp6 {t_mx:7.1f} us  ({t_bf16 / t_mx:4.2f}x)"
             )
-            if args.tune and M <= rn._MFMA_MAX_M:
+            if args.tune and rn._mfma_max_m() >= M:
                 t_best, cfg = tune_mfma(mxfp6_linear, n_copies, M, N, k_pad)
                 line += f"  tuned {t_best:7.1f} us {cfg}"
                 tuned[str(M)] = dict(zip(("BM", "BN", "KW", "WN"), cfg))
@@ -109,7 +110,10 @@ def _sweep(mxfp6_linear, n_copies, cands, M, N, K) -> tuple[float, tuple]:
 
     def time_cfg(cfg, iters):
         rn._mfma_cfg = lambda *_: cfg
-        return bench(mxfp6_linear, n_copies, iters=iters)
+        try:
+            return bench(mxfp6_linear, n_copies, iters=iters)
+        except triton.runtime.errors.OutOfResources:  # e.g. LDS on gfx942
+            return float("inf")
 
     try:
         default = rn._default_mfma_cfg(M, N, K)
