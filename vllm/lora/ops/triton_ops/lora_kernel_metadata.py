@@ -134,11 +134,6 @@ class LoRAKernelMeta:
         self.no_lora_flag_cpu.fill_(False)
         self.num_active_loras_cpu.fill_(0)
 
-    def prepare_no_lora(self) -> None:
-        self._reset()
-        self.token_lora_mapping.fill_(-1)
-        self.no_lora_flag_cpu.fill_(True)
-
     def prepare_tensors(
         self, token_lora_mapping: torch.Tensor, *, no_lora: bool | None = None
     ) -> None:

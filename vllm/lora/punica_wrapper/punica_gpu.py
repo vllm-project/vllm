@@ -51,7 +51,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
 
         self.lora_config = kwargs["lora_config"]
         self.max_loras = self.lora_config.max_loras
-        self._base_only_metadata = False
 
         # Compute captured LoRA counts for cudagraph specialization.
         captured_lora_counts = get_captured_lora_counts(
@@ -89,40 +88,17 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         **kwargs,
     ):
         self.is_prefill = mapping.is_prefill
-        no_token_lora = max(mapping.index_mapping, default=0) <= 0
-        no_prompt_lora = max(mapping.prompt_mapping, default=0) <= 0
-        if no_token_lora and no_prompt_lora:
-            self._update_base_only_metadata(
-                len(mapping.index_mapping), len(mapping.prompt_mapping), max_loras
-            )
-            return
-
-        self._base_only_metadata = False
         self._update_base_metadata(mapping, lora_index_to_id, max_loras)
+
         with gpu_sync_allowed():
             self.full_token_mapping_meta.prepare_tensors(
-                self.token_lora_indices, no_lora=no_token_lora
+                self.token_lora_indices,
+                no_lora=max(mapping.index_mapping, default=0) <= 0,
             )
             self.prompt_mapping_meta.prepare_tensors(
-                self.sampler_indices, no_lora=no_prompt_lora
+                self.sampler_indices,
+                no_lora=max(mapping.prompt_mapping, default=0) <= 0,
             )
-
-    def _update_base_only_metadata(
-        self, num_tokens: int, num_logits: int, max_loras: int
-    ) -> None:
-        if not self._base_only_metadata:
-            self._token_lora_indices.fill_(-1)
-            self._sampler_indices.fill_(-1)
-            self._embeddings_indices.zero_()
-            self.full_token_mapping_meta.prepare_no_lora()
-            self.prompt_mapping_meta.prepare_no_lora()
-            self._base_only_metadata = True
-
-        offset = (max_loras - 1) * num_logits
-        torch.arange(
-            offset, offset + num_logits, out=self._sampler_indices_padded[:num_logits]
-        )
-        self.indices_len[:] = [num_tokens, num_logits, num_logits, num_tokens]
 
     @property
     def token_mapping_meta(self) -> "LoRAKernelMeta":
