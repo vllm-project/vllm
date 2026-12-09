@@ -269,6 +269,8 @@ def test_glimmer_engine_short_context_video(vllm_runner) -> None:
         enforce_eager=True,
         max_model_len=2048,
         max_num_seqs=1,
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=1024,
         limit_mm_per_prompt={"image": 0, "video": 1},
         mm_processor_kwargs={"max_video_frame_tokens": 576},
         hf_overrides=partial(dummy_hf_overrides, model_arch=arch),
