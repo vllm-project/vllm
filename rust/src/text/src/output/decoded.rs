@@ -25,7 +25,9 @@ use crate::error::Error;
 /// Request-neutral options for incremental text decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextDecodeOptions {
-    pub skip_special_tokens: bool,
+    /// `None` takes the model's generation-config default when the request is
+    /// lowered, and `true` without one.
+    pub skip_special_tokens: Option<bool>,
     pub include_stop_str_in_output: bool,
     pub stop_strings: Option<Vec<String>>,
     /// Minimum number of tokens to generate before stop-string checking kicks
@@ -34,14 +36,14 @@ pub struct TextDecodeOptions {
     pub min_tokens: u32,
     /// Whether to detokenize the output. When false, the output is never
     /// decoded: text and logprob token strings stay empty.
-    /// `TextRequest::validate` rejects stop strings in that case.
+    /// [`TextDecodeOptions::validate`] rejects stop strings in that case.
     pub detokenize: bool,
 }
 
 impl Default for TextDecodeOptions {
     fn default() -> Self {
         Self {
-            skip_special_tokens: true,
+            skip_special_tokens: None,
             include_stop_str_in_output: false,
             stop_strings: None,
             min_tokens: 0,
@@ -50,7 +52,41 @@ impl Default for TextDecodeOptions {
     }
 }
 
+const MAX_STOP_STRINGS_ENV: &str = "VLLM_MAX_STOP_STRINGS";
+const DEFAULT_MAX_STOP_STRINGS: usize = 4;
+
+fn max_stop_strings() -> usize {
+    std::env::var(MAX_STOP_STRINGS_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_MAX_STOP_STRINGS)
+}
+
 impl TextDecodeOptions {
+    /// Validate stop-string and detokenize invariants.
+    pub fn validate(&self, request_id: &str) -> crate::Result<()> {
+        if let Some(stops) = self.stop_strings.as_ref() {
+            if stops.iter().any(String::is_empty) {
+                return Err(Error::EmptyStopString {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let max = max_stop_strings();
+            if stops.len() > max {
+                return Err(Error::TooManyStopStrings {
+                    count: stops.len(),
+                    max,
+                });
+            }
+            if !self.detokenize && !stops.is_empty() {
+                return Err(Error::StopStringsRequireDetokenize {
+                    request_id: request_id.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// If we are excluding stop strings from output, we need to buffer
     /// the output so that we don't return the beginning of a stop string
     /// when streaming the outputs.
@@ -97,6 +133,8 @@ pub struct Finished {
 /// updates.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SampledDelta {
+    /// Engine output-batch timestamp, on the same clock as `RequestTimestamps`.
+    pub timestamp: f64,
     /// Token IDs produced by this engine update, after stop-string truncation.
     pub token_ids: Vec<u32>,
     /// Per-position logprobs aligned with `token_ids`, when requested.
@@ -114,6 +152,8 @@ pub enum DecodedTextEvent {
     Start {
         /// The actual prompt token IDs for this request.
         prompt_token_ids: Arc<[u32]>,
+        /// Cache accounting from the first engine output.
+        prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
         ///
         /// The first prompt token is carried separately because it has no left
@@ -212,7 +252,7 @@ pub async fn decoded_text_event_stream(
             let dec = match text_tokenizer {
                 Some(tokenizer) => tokenizer.create_decode_stream(
                     prompt_token_ids,
-                    decode_options.skip_special_tokens,
+                    decode_options.skip_special_tokens.unwrap_or(true),
                     decode_options.min_bytes_to_buffer(),
                 ),
                 None => Box::new(TokenOnlyDecoder),
@@ -221,6 +261,7 @@ pub async fn decoded_text_event_stream(
 
             y.yield_ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.clone(),
+                prompt_cache_usage,
                 prompt_logprobs: output
                     .prompt_logprobs()
                     .map(|logprobs| {
@@ -238,8 +279,13 @@ pub async fn decoded_text_event_stream(
         let spec_decode_metrics = output.spec_decode_metrics.map(|metrics| *metrics);
         let mut finish_reason = output.finish_reason;
         let mut stop_str_matched = false;
-        let suppress_terminal_stop_token = finish_reason.as_ref().is_some_and(|r| r.is_stop())
-            && !decode_options.include_stop_str_in_output;
+        // A backend that matched a stop string itself, such as a remote server
+        // given the stop strings, ends on the token that completes the string,
+        // which stays decodable so that the match below finds it too.
+        let suppress_terminal_stop_token = matches!(
+            finish_reason,
+            Some(FinishReason::Stop(None | Some(StopReason::TokenId(_))))
+        ) && !decode_options.include_stop_str_in_output;
         let decodable_token_ids = if suppress_terminal_stop_token {
             // Match Python V1 token-stop detokenization by keeping the stop token
             // in metadata while excluding it from user-visible text.
@@ -373,6 +419,7 @@ pub async fn decoded_text_event_stream(
             y.yield_ok(DecodedTextEvent::TextDelta {
                 decoded,
                 sampled: SampledDelta {
+                    timestamp: output.timestamps.last_token_ts,
                     token_ids: sampled_token_ids,
                     logprobs: sampled_logprobs,
                     sampling_mask: sampled_sampling_mask,
@@ -400,6 +447,7 @@ pub async fn decoded_text_event_stream(
             y.yield_ok(DecodedTextEvent::TextDelta {
                 decoded,
                 sampled: SampledDelta {
+                    timestamp: output.timestamps.last_token_ts,
                     token_ids: new_token_ids,
                     logprobs: decoded_logprobs,
                     sampling_mask: new_sampling_mask,
@@ -578,6 +626,7 @@ mod tests {
                 attributions: attributions.into_iter().collect(),
             },
             sampled: SampledDelta {
+                timestamp: finished.as_ref().map_or(0.0, |value| value.timestamps.last_token_ts),
                 token_ids: sampled_token_ids,
                 logprobs: None,
                 sampling_mask: None,
@@ -642,6 +691,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },
@@ -687,6 +737,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },
@@ -855,7 +906,7 @@ mod tests {
                 tokenizer,
                 stream::iter([Ok(output)]),
                 TextDecodeOptions {
-                    skip_special_tokens,
+                    skip_special_tokens: Some(skip_special_tokens),
                     ..Default::default()
                 },
                 false,
@@ -1135,6 +1186,35 @@ mod tests {
         .await;
         assert_eq!(output.text, "hell");
         assert!(output.finish_reason.is_stop());
+    }
+
+    /// A backend that matched a stop string itself, like a remote server given
+    /// the stop strings, ends on the token that completes the string. The text
+    /// keeps that token, so it is cut where the backend stopped.
+    #[tokio::test]
+    async fn stream_stop_string_matched_by_the_backend() {
+        let prompt: Arc<[u32]> = Arc::from([]);
+        let stop = FinishReason::Stop(Some(StopReason::Text("ll".to_string())));
+        let raw_stream = stream::iter(vec![Ok(GenerateOutput::for_test(
+            Some(prompt),
+            ascii_tokens("hell"),
+            Some(stop.clone()),
+        ))]);
+        let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
+
+        let output = decoded_text_event_stream(
+            "test".into(),
+            tokenizer,
+            raw_stream,
+            opts(&["ll"], 0),
+            false,
+        )
+        .collect_output()
+        .await
+        .unwrap();
+
+        assert_eq!(output.text, "he");
+        assert_eq!(output.finish_reason, stop);
     }
 
     // --- min_tokens + stop string interaction ---

@@ -91,7 +91,7 @@ def assert_encoder_kv_cache_spec(engine: LLM) -> None:
     assert spec.tokens_per_state == Fraction(1, 4)
     # cdiv(750, 4) == 188 pooled tokens cover the model's window; the extra
     # +1 is an eviction margin (see whisper_causal.py get_kv_cache_config).
-    assert manager_config.sliding_window == cdiv(750, 4) + 1 == 189
+    assert manager_config.params.sliding_window == cdiv(750, 4) + 1 == 189
     assert (
         SlidingWindowManager.max_admission_blocks(
             manager_config,
@@ -182,11 +182,17 @@ def _assert_expected_text(outputs) -> None:
         )
 
 
-def test_voxtral_realtime_forward(audio_assets, tokenizer, vllm_runner, monkeypatch):
+@pytest.mark.parametrize(
+    "attention_backend", [None, "TRITON_ATTN"], ids=["auto", "triton"]
+)
+def test_voxtral_realtime_forward(
+    audio_assets, tokenizer, vllm_runner, monkeypatch, attention_backend
+):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
     vllm_kwargs = {**ENGINE_CONFIG}
     vllm_kwargs["model_name"] = vllm_kwargs.pop("model")
+    vllm_kwargs["attention_config"] = {"backend": attention_backend}
 
     with vllm_runner(**vllm_kwargs) as vllm_model:
         assert_encoder_kv_cache_spec(vllm_model.llm)

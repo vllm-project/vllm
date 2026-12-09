@@ -3,22 +3,27 @@
 
 from collections.abc import Sequence
 from concurrent.futures import Executor
-from typing import Any, Final, cast
+from typing import cast
 
-from vllm import (
-    PoolingParams,
-    PoolingRequestOutput,
-)
+from vllm import PoolingParams, PoolingRequestOutput
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, merge_kwargs
-from vllm.renderers.chat_utils import (
-    ChatTemplateConfig,
+from vllm.renderers import BaseRenderer, ChatParams
+from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
 )
-from vllm.renderers.inputs.preprocess import parse_model_prompt, prompt_to_seq
+from vllm.renderers.hf import resolve_chat_template
+from vllm.renderers.inputs.preprocess import (
+    DictPrompt,
+    EncoderDecoderDictPrompt,
+    parse_model_prompt,
+    prompt_to_seq,
+)
 from vllm.utils.async_utils import make_async
-from vllm.utils.mistral import is_mistral_tokenizer
 
 from ..types import (
     AnyOfflineInputsContext,
@@ -36,6 +41,8 @@ from ..types import (
     ScoringRenderParams,
 )
 
+logger = init_logger(__name__)
+
 
 class PoolingIOProcessor:
     """Processor for handling preprocessing & postprocessing ops for pooling requests.
@@ -50,26 +57,18 @@ class PoolingIOProcessor:
         self,
         vllm_config: VllmConfig,
         renderer: BaseRenderer,
-        chat_template_config: ChatTemplateConfig,
+        chat_template_config: ChatTemplateConfig | None,
     ):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.renderer = renderer
-
-        self.chat_template = chat_template_config.chat_template
-        self.chat_template_content_format: Final = (
-            chat_template_config.chat_template_content_format
-        )
-        self.trust_request_chat_template = (
-            chat_template_config.trust_request_chat_template
-        )
-
-        self.template_kwargs = None
-        self.tool_dicts = None
+        self._chat_template_config_override = chat_template_config
 
         # Shared thread pool executor for preprocessing
         self._executor: Executor = self.renderer._executor
-        self.render_async = make_async(self.render, executor=self._executor)
+        self.render_async = make_async(
+            self._render_with_media_budgets, executor=self._executor
+        )
 
     #######################################
     # online APIs
@@ -81,34 +80,13 @@ class PoolingIOProcessor:
         self, ctx: PoolingServeContext
     ) -> Sequence[AnyRenderParam]:
         request = ctx.request
-        renderer = self.renderer
         requests: Sequence[AnyRenderParam]
 
         if isinstance(request, PoolingChatLikeRequest):
-            self._validate_chat_template(
-                request_chat_template=request.chat_template,
-                chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=self.trust_request_chat_template,
-            )
-
+            chat_params = self._resolve_chat_params(request.build_chat_params())
             num_requests = 1
-            default_template_kwargs = merge_kwargs(
-                self.template_kwargs,
-                dict(
-                    tools=self.tool_dicts,
-                    tokenize=is_mistral_tokenizer(renderer.tokenizer),
-                ),
-            )
-
-            mm_config = self.model_config.multimodal_config
-            tok_params = request.build_tok_params(self.model_config)
-            chat_params = request.build_chat_params(
-                self.chat_template, self.chat_template_content_format
-            ).with_defaults(
-                default_template_kwargs,
-                default_media_io_kwargs=(
-                    mm_config.media_io_kwargs if mm_config else None
-                ),
+            chat_tok_params = request.build_tok_params(
+                self.model_config, self.renderer.default_chat_tok_params
             )
 
             params_seq = self._params_to_seq(ctx.pooling_params, num_requests)
@@ -121,9 +99,8 @@ class PoolingIOProcessor:
                 EncodeChatRenderParams(
                     conversations=request.messages,
                     chat_params=chat_params,
-                    tok_params=tok_params,
+                    tok_params=chat_tok_params,
                     prompt_extras=ctx.prompt_extras,
-                    skip_mm_cache=False,
                     params=params_seq[i],
                     lora_requests=seq_lora_requests[i],
                     priorities=seq_priority[i],
@@ -146,7 +123,9 @@ class PoolingIOProcessor:
                 )
                 for prompt in prompts_seq
             ]
-            tok_params = request.build_tok_params(model_config)
+            cmpl_tok_params = request.build_tok_params(
+                self.model_config, self.renderer.default_cmpl_tok_params
+            )
 
             params_seq = self._params_to_seq(ctx.pooling_params, num_requests)
             seq_lora_requests = self._lora_request_to_seq(
@@ -157,9 +136,8 @@ class PoolingIOProcessor:
             requests = [
                 EncodeCMPLRenderParams(
                     prompts=parsed_prompts[i],
-                    tok_params=tok_params,
+                    tok_params=cmpl_tok_params,
                     prompt_extras=ctx.prompt_extras,
-                    skip_mm_cache=False,
                     params=params_seq[i],
                     lora_requests=seq_lora_requests[i],
                     priorities=seq_priority[i],
@@ -197,15 +175,24 @@ class PoolingIOProcessor:
             )
             for prompt in prompts_seq
         ]
-        tok_params = self.renderer.default_cmpl_tok_params.with_kwargs(
-            **(ctx.tokenization_kwargs or {})
-        )
+
+        cmpl_tok_params = ctx.build_tok_params(self.renderer.default_cmpl_tok_params)
 
         pooling_params: PoolingParams | Sequence[PoolingParams]
         if ctx.pooling_params is None:
             pooling_params = PoolingParams()
         else:
             pooling_params = ctx.pooling_params
+
+        if isinstance(pooling_params, Sequence):
+            logger.warning(
+                "Received a Sequence of PoolingParams; skipping prompt_extras"
+                "construction because per-item pooling params are not supported here."
+            )
+            target_params = None
+        else:
+            target_params = pooling_params
+        prompt_extras = ctx.build_prompt_extras(target_params)
 
         # Clone to avoid modifying the caller's pooling parameters.
         params_seq = [
@@ -230,9 +217,8 @@ class PoolingIOProcessor:
             for i in range(num_requests):
                 yield EncodeCMPLRenderParams(
                     prompts=parsed_prompts[i],
-                    tok_params=tok_params,
-                    prompt_extras=None,
-                    skip_mm_cache=False,
+                    tok_params=cmpl_tok_params,
+                    prompt_extras=prompt_extras,
                     params=params_seq[i],
                     lora_requests=seq_lora_requests[i],
                     priorities=seq_priority[i],
@@ -262,15 +248,18 @@ class PoolingIOProcessor:
                 chat_params=render_params["chat_params"],
                 tok_params=render_params["tok_params"],
                 prompt_extras=render_params["prompt_extras"],
-                skip_mm_cache=render_params["skip_mm_cache"],
             )
         elif "prompts" in render_params:
             render_params = cast(EncodeCMPLRenderParams, render_params)
+            prompt = render_params["prompts"]
+            if isinstance(prompt, dict):
+                prompts = [self._copy_prompt_for_render(prompt)]
+            else:
+                prompts = [prompt]
             engine_input = self.renderer.render_cmpl(
-                prompts=[render_params["prompts"]],
+                prompts=prompts,
                 tok_params=render_params["tok_params"],
                 prompt_extras=render_params["prompt_extras"],
-                skip_mm_cache=render_params["skip_mm_cache"],
             )
         else:
             raise ValueError(
@@ -284,25 +273,62 @@ class PoolingIOProcessor:
             priorities=render_params["priorities"],
         )
 
-    def _validate_chat_template(
-        self,
-        request_chat_template: str | None,
-        chat_template_kwargs: dict[str, Any] | None,
-        trust_request_chat_template: bool,
-    ):
-        if not trust_request_chat_template and (
-            request_chat_template is not None
-            or (
-                chat_template_kwargs
-                and chat_template_kwargs.get("chat_template") is not None
+    def _render_with_media_budgets(
+        self, render_params: AnyRenderParam, budgets: MediaRequestBudgets
+    ) -> PoolingEngineInput:
+        # Executor threads need the request scope installed explicitly.
+        with use_media_request_budgets(budgets):
+            return self.render(render_params)
+
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return (
+            self._chat_template_config_override
+            or self.renderer.chat_template_config
+            or ChatTemplateConfig()
+        )
+
+    @property
+    def has_chat_template(self) -> bool:
+        config = self.chat_template_config
+        return (
+            resolve_chat_template(
+                self.renderer.tokenizer,
+                chat_template=config.chat_template,
+                tools=None,
+                model_config=self.model_config,
             )
-        ):
-            raise VLLMValidationError(
-                "Chat template is passed with request, but "
-                "--trust-request-chat-template is not set. "
-                "Refused request with untrusted chat template."
-            )
-        return None
+            is not None
+        )
+
+    def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
+        renderer = self.renderer
+        config = self.chat_template_config
+        renderer.validate_chat_template(
+            chat_params.chat_template,
+            chat_params.chat_template_kwargs,
+            template_config=config,
+        )
+        renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
+        return renderer.resolve_chat_params(
+            chat_params,
+            template_config=config,
+            template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
+        )
+
+    @staticmethod
+    def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
+        # Copy top-level and nested dicts to avoid mutating caller arguments.
+        if "encoder_prompt" in prompt:
+            enc_dec_prompt = cast(EncoderDecoderDictPrompt, prompt)
+            copied = dict(enc_dec_prompt)
+            copied["encoder_prompt"] = dict(enc_dec_prompt["encoder_prompt"])
+            decoder_prompt = enc_dec_prompt["decoder_prompt"]
+            if decoder_prompt is not None:
+                copied["decoder_prompt"] = dict(decoder_prompt)
+            return copied  # type: ignore[return-value]
+
+        return dict(prompt)  # type: ignore[return-value]
 
     def _params_to_seq(
         self,

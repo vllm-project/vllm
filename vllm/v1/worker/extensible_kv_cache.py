@@ -5,15 +5,23 @@
 import copy
 import gc
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.device_allocator.alloc_conf import (
+    EXPANDABLE_SEGMENTS,
+    alloc_conf_from_env,
+    current_alloc_conf,
+    expandable_segments_enabled,
+    set_alloc_conf,
+    with_conf_flag,
+)
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -25,7 +33,11 @@ from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
 from vllm.utils.extensible_tensor import ExtensibleTensor
 from vllm.utils.math_utils import round_up
-from vllm.utils.mem_utils import device_memory_info, format_gib
+from vllm.utils.mem_utils import (
+    active_peak_tracker,
+    device_memory_info,
+    format_gib,
+)
 from vllm.utils.vmm_driver import (
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
@@ -48,8 +60,9 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # Headroom left after sizing from measured memory, beyond the measured transient
-# peak, for what the allocated peak does not show: the caching allocator's
-# rounding and fragmentation around it, real steps combining shapes warmup
+# peak, for what the measurement does not show: the caching allocator's
+# rounding, fragmentation the sizing steps do not reproduce, real steps
+# combining shapes warmup
 # exercises separately (a prompt-logprobs chunk alongside a live decode, the
 # rejection sampler over a full spec-decode batch), and inputs profiling only
 # approximates (a multimodal encoder batch of a modality other than the one
@@ -60,7 +73,7 @@ logger = init_logger(__name__)
 # the allocator could serve it, and adversarial workloads reached up to 45%.
 # ROCr also maps kernel scratch outside the allocator when a kernel first needs
 # it, so ROCm keeps a larger floor.
-KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
+KV_CACHE_MARGIN_FLOOR_BYTES = (2 if current_platform.is_rocm() else 1) << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
@@ -111,12 +124,16 @@ class ExtensibleKVCache:
         # Memory to keep free while committing before the final sizing, e.g.
         # the profiled activation peak the warmup steps are about to hit.
         self.reserved_headroom_bytes = 0
+        # Largest growth of torch's reservation over a sizing step, which
+        # includes fragmentation the allocated peak does not show.
+        self.torch_reserve_growth_bytes = 0
         # Blocks warmup may commit: the minimum of `committable_blocks()` over
         # ranks when the cache is created.
         self.warmup_committable_blocks = 0
         # Bytes torch's caching allocator may reserve, set once the cache is
         # sized; None leaves it unlimited.
         self.torch_memory_limit: int | None = None
+        self._released_torch_memory_limit: int | None = None
         self.buffer = ExtensibleTensor(
             self.size,
             device=device,
@@ -261,6 +278,21 @@ class ExtensibleKVCache:
                 kv_caches[layer_name] = view
         return kv_caches
 
+    def record_transient_peak(self) -> dict[str, Any]:
+        """Fold the allocated transient since peak tracking last restarted
+        into reserved_headroom_bytes; returns the allocator stats."""
+        torch.accelerator.synchronize()
+        stats = torch.accelerator.memory_stats(self.buffer.device)
+        peak = stats.get("allocated_bytes.all.peak", 0)
+        if (tracker := active_peak_tracker.get()) is not None:
+            # A compile excluded from the window reset the allocator peak.
+            peak = max(peak, tracker.take_excluded_floor())
+        self.reserved_headroom_bytes = max(
+            self.reserved_headroom_bytes,
+            peak - stats.get("allocated_bytes.all.current", 0),
+        )
+        return stats
+
     def committable_blocks(self) -> int:
         """Blocks that can be committed now without eating into the headroom.
 
@@ -349,27 +381,57 @@ class ExtensibleKVCache:
         return committed
 
     def release_physical(self) -> None:
-        """Drop physical pages for sleep; addresses and views stay valid."""
+        """Drop physical pages and lift the allocator cap; addresses and views
+        stay valid."""
         self.buffer.release_physical()
+        if self.torch_memory_limit is not None:
+            self._released_torch_memory_limit = self.torch_memory_limit
+            self.set_torch_memory_limit(None)
 
     def recommit(self) -> None:
-        """Map fresh zeroed pages for the blocks committed before release."""
+        """Map fresh zeroed pages for the blocks committed before release and
+        restore any allocator cap lifted by `release_physical`."""
         num_blocks = self.num_committed_blocks
         self.num_committed_blocks = 0
         self.commit(num_blocks)
+        if (limit := self._released_torch_memory_limit) is not None:
+            self._released_torch_memory_limit = None
+            self.set_torch_memory_limit(limit)
 
     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
         """Cap what torch's caching allocator reserves on this device, or lift
         the cap (None). At the cap it releases cached segments before growing,
-        rather than taking memory other allocations need."""
+        rather than taking memory other allocations need.
+
+        On ROCm, torch allocates from expandable segments while capped, whose
+        free memory it can release in 20 MiB chunks. Otherwise a small tensor
+        placed in a cached block keeps the rest of the block reserved, and a
+        larger request fails at the cap with that memory free. An
+        `expandable_segments` setting in the environment is left alone.
+        """
         self.torch_memory_limit = num_bytes
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
         torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+        if current_platform.is_rocm():
+            self._set_expandable_segments(num_bytes is not None)
+
+    @staticmethod
+    def _set_expandable_segments(enabled: bool) -> None:
+        if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
+            return
+        if expandable_segments_enabled() is (not enabled):
+            if not enabled:
+                # Torch does not reuse cached expandable blocks once it is off.
+                torch.accelerator.empty_cache()
+            set_alloc_conf(
+                with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
+            )
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
+        self._released_torch_memory_limit = None
         if self.torch_memory_limit is not None:
             self.set_torch_memory_limit(None)
         self.buffer.free()
@@ -542,32 +604,29 @@ def extend_kv_cache(
             + getattr(runner.speculator, "attn_groups", [])
             for group in groups
         ]
-        bind_kv_caches(
-            committed,
-            forward_context,
+        # Host-resident layers do not move: they stay bound as at allocation,
+        # and their views resolve the layers sharing their KV.
+        host_resident_layers: set[str] = set()
+        for tensor in runner.kv_cache_config.kv_cache_tensors:
+            if tensor.host_resident:
+                host_resident_layers.update(tensor.layers)
+        layers_to_rebind = {
+            name: layer
+            for name, layer in forward_context.items()
+            if name not in host_resident_layers
+        }
+        runner.kv_caches_by_layer = bind_kv_caches(
+            runner.kv_caches_by_layer | committed,
+            layers_to_rebind,
             runner.kv_cache_config,
             runner.vllm_config,
             attn_groups,
         )
-        runner.kv_caches_by_layer = {
-            name: committed.get(name, view)
-            for name, view in runner.kv_caches_by_layer.items()
-        }
         runner.kv_caches = [
             cache
             for cache in runner.kv_caches_by_layer.values()
             if cache.device == runner.device
         ]
-        if runner.vllm_config.cache_config.use_replayssm:
-            from vllm.v1.worker.replayssm_utils import (
-                get_replayssm_block_copy_tensors,
-                initialize_replayssm_ring_trackers,
-            )
-
-            initialize_replayssm_ring_trackers(runner.kv_cache_config, forward_context)
-            runner.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
-                forward_context
-            )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer
     )
@@ -580,6 +639,7 @@ def measure_kv_cache_bytes(
     committed_bytes: int,
     requested_memory: int,
     transient_peak_bytes: int = 0,
+    torch_reserve_growth_bytes: int = 0,
     margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
     margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
 ) -> int:
@@ -589,15 +649,15 @@ def measure_kv_cache_bytes(
     the cache gets the rest of the budget, capped by the device headroom (free
     memory plus the committed prefix) less a margin of
     `max(margin_floor_bytes, margin_fraction * transient_peak_bytes)`. The
-    measured transient_peak_bytes are then kept free in full. The margin
-    guards physical memory, so it never reduces an explicit budget that already
-    leaves that much free.
+    larger of transient_peak_bytes and torch_reserve_growth_bytes is then kept
+    free in full. The margin guards physical memory, so it never reduces an
+    explicit budget that already leaves that much free.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
     margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
     available = min(requested_memory - non_kv_used, headroom - margin)
-    available -= transient_peak_bytes
+    available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
     return max(available, 0)
 
 
@@ -611,8 +671,8 @@ def measure_kv_cache_blocks(
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
 
-    Keeps free reserved_headroom_bytes, the larger of the profiled peak and
-    warmup's allocated (not reserved) transient peak. Torch's cache is emptied
+    Keeps free the larger of reserved_headroom_bytes (the profiled or warmup
+    allocated peak) and torch_reserve_growth_bytes. Torch's cache is emptied
     first: its blocks may not fit the large workspaces the first real steps
     allocate. Then caps torch's caching allocator to leave
     KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it.
@@ -627,6 +687,7 @@ def measure_kv_cache_blocks(
         free_memory=free_memory,
         committed_bytes=kv_cache.physical_bytes,
         transient_peak_bytes=transient_peak,
+        torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
     utilization = vllm_config.cache_config.gpu_memory_utilization
@@ -674,11 +735,14 @@ def measure_kv_cache_blocks(
     kv_cache.set_torch_memory_limit(torch_memory_limit)
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
-        "%s GiB kept for transient activations; %d KV cache blocks (%s GiB) "
+        "%s GiB kept for transient activations (%s GiB allocated at peak, "
+        "%s GiB of torch reservation growth); %d KV cache blocks (%s GiB) "
         "fit within the requested %s GiB. Torch may reserve up to %s GiB.",
         format_gib(free_memory),
         format_gib(kv_cache.physical_bytes),
+        format_gib(max(transient_peak, kv_cache.torch_reserve_growth_bytes)),
         format_gib(transient_peak),
+        format_gib(kv_cache.torch_reserve_growth_bytes),
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),
         format_gib(requested_memory),
@@ -700,7 +764,7 @@ def kv_cache_lent_for_weight_update(
     *,
     reclaimable: bool,
     fail_if_short: bool,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Make room for a layerwise weight update of model within the context.
 
     Only an extensible KV cache (kv_cache, None for a standard one) leaves
