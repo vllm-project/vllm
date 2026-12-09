@@ -6,6 +6,7 @@ identity must change with what computes the KV and nothing else."""
 import dataclasses
 
 import pytest
+import transformers.configuration_utils
 from huggingface_hub import ResolvedRevision
 from transformers import AutoConfig, GenerationConfig, Llama4TextConfig
 
@@ -74,6 +75,14 @@ def test_settings_outside_kv_keep_identity(kwargs):
 )
 def test_settings_that_change_kv_change_identity(kwargs):
     assert _identity(**kwargs) != _identity()
+
+
+def test_transformers_upgrade_keeps_identity(monkeypatch):
+    """Serialized HF configs record the Transformers version, which must not move
+    the offloading namespace on every upgrade."""
+    identity = _identity()
+    monkeypatch.setattr(transformers.configuration_utils, "__version__", "0.0.0")
+    assert _identity() == identity
 
 
 def test_generation_config_file_changes_llama4_identity(tmp_path, monkeypatch):

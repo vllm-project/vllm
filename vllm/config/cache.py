@@ -364,8 +364,8 @@ class CacheConfig:
     """Token granularity at which prefix-cache hits land: `hash_block_size`
     with partial hash hits, otherwise the scheduler block size."""
     kv_identity: str | None = field(default=None, init=False)
-    """Digest of the weights, configuration and libraries that compute the KV
-    cache. Engines with equal values that run the same vLLM version compute the
+    """Digest of the weights and configuration that compute the KV cache. Engines
+    with equal values that run the same vLLM and Transformers versions compute the
     same KV bytes for the same token ids, up to floating-point rounding order."""
     kv_identity_components: dict[str, str] | None = field(default=None, init=False)
     """The parts `kv_identity` is computed from, to name a mismatch's cause."""

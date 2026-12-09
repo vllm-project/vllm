@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """An engine's KV compatibility identity.
 
-Engines with equal identities that run the same vLLM version compute the same KV
-bytes for the same token ids, up to floating-point rounding order, so they can
-exchange KV cache blocks. The identity covers the target model only: draft model
-KV is checked by the connectors that transfer it.
+Engines with equal identities that run the same vLLM and Transformers versions
+compute the same KV bytes for the same token ids, up to floating-point rounding
+order, so they can exchange KV cache blocks. The identity covers the target model
+only: draft model KV is checked by the connectors that transfer it.
 """
 
+import json
 from dataclasses import dataclass
-
-import transformers
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_factors
@@ -88,10 +88,20 @@ def kv_config_factors(vllm_config: VllmConfig) -> dict[str, object]:
     model_factors = vllm_config.model_config.compile_factors()
     cache_factors = vllm_config.cache_config.compile_factors()
     attention_factors = vllm_config.attention_config.compile_factors()
+    model: dict[str, Any] = {
+        k: v for k, v in model_factors.items() if k not in MODEL_FACTORS_OUTSIDE_KV
+    }
+    # Serialized HF configs record the running Transformers version, which does not
+    # change the KV. They are JSON, or key-value pairs if JSON cannot serialize them.
+    for key in ("hf_config", "hf_text_config"):
+        serialized = model[key]
+        values = (
+            json.loads(serialized) if isinstance(serialized, str) else dict(serialized)
+        )
+        values.pop("transformers_version", None)
+        model[key] = values
     return {
-        "model": {
-            k: v for k, v in model_factors.items() if k not in MODEL_FACTORS_OUTSIDE_KV
-        },
+        "model": model,
         "cache": {
             k: v for k, v in cache_factors.items() if k not in CACHE_FACTORS_OUTSIDE_KV
         },
@@ -117,8 +127,7 @@ def compute_kv_identity(vllm_config: VllmConfig, config_digest: str) -> KVIdenti
     components = {
         "weights": weights["weights"],
         "config": config_digest,
-        # TODO: add a digest of the vLLM code files that compute the KV.
-        "libraries": f"transformers=={transformers.__version__}",
+        # TODO: add a digest of the vLLM and Transformers code that computes the KV.
     }
     digest_factors: dict[str, object] = dict(components)
     digest = hash_factors(digest_factors)
