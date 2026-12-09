@@ -179,9 +179,17 @@ def test_bench_serve_seed_changes_prompts_sent(
 
 
 @pytest.mark.benchmark
-def test_custom_dataset_keeps_numeric_string_prompts(tmp_path: Path) -> None:
-    """All-numeric string prompts must not be inferred as numbers by pandas."""
-    prompts = ["00123", "00456"]
+@pytest.mark.parametrize(
+    ("prompts", "expected"),
+    [
+        (["00123", "00456"], ["00123", "00456"]),
+        ([123, 456], ["123", "456"]),
+    ],
+)
+def test_custom_dataset_tokenizes_numeric_prompts_as_text(
+    tmp_path: Path, prompts: list[str] | list[int], expected: list[str]
+) -> None:
+    """Keep leading zeros in strings and convert JSON numbers to text."""
     jsonl = tmp_path / "data.jsonl"
     jsonl.write_text(
         "".join(json.dumps({"prompt": p, "output_tokens": 4}) + "\n" for p in prompts)
@@ -194,4 +202,4 @@ def test_custom_dataset_keeps_numeric_string_prompts(tmp_path: Path) -> None:
     dataset = CustomDataset(dataset_path=str(jsonl), disable_shuffle=True)
     requests = dataset.sample(tokenizer, num_requests=2, skip_chat_template=True)
 
-    assert [r.prompt for r in requests] == prompts
+    assert [r.prompt for r in requests] == expected

@@ -2522,6 +2522,11 @@ class CustomDataset(BenchmarkDataset):
             if "prompt" not in jsonl_data.columns:
                 raise ValueError("JSONL file must contain a 'prompt' column.")
 
+            # Pooling accepts request objects. Other prompts are consumed as text.
+            prompts = jsonl_data["prompt"]
+            text_mask = prompts.map(lambda prompt: not isinstance(prompt, dict))
+            jsonl_data.loc[text_mask, "prompt"] = prompts[text_mask].astype(str)
+
             # Convert each row to a dictionary and append to self.data
             # This will convert the DataFrame to a list of dictionaries
             # where each dictionary corresponds to a row in the DataFrame.
