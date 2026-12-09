@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the CPU offload runtime factory."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
 import vllm.v1.kv_offload.cpu.platforms.factory as platform_module
@@ -28,8 +30,9 @@ PAGE = 0x100
         (
             PlatformEnum.ROCM,
             RocmRuntime,
-            # CPUOffloadingSpec still checks the amdkfd limit before using it.
-            RuntimeCapabilities(cpu_offload=True, shared_region=True),
+            RuntimeCapabilities(
+                cpu_offload=True, shared_region=True, host_registration_limit=True
+            ),
         ),
         (
             PlatformEnum.XPU,
@@ -84,3 +87,59 @@ def test_descriptor_buffers_use_platform_pointer_dtype() -> None:
     assert src.dtype == engine.ptr_dtype
     assert dst.dtype == engine.ptr_dtype
     assert sizes.dtype == engine.ptr_dtype
+
+
+@pytest.mark.parametrize(
+    ("mem_total", "no_system_mem_limit", "expected"),
+    [
+        # mem - mem/64 - 1.5 GiB.
+        pytest.param(
+            1536 << 30, "N\n", (1536 << 30) - (24 << 30) - (3 << 29), id="large-node"
+        ),
+        # Below twice the reserve the limit is halved instead.
+        pytest.param(2 << 30, "N\n", ((2 << 30) - (32 << 20)) >> 1, id="small-node"),
+        pytest.param(1536 << 30, "Y\n", None, id="limit-disabled"),
+        pytest.param(
+            1536 << 30, None, (1536 << 30) - (24 << 30) - (3 << 29), id="no-amdgpu"
+        ),
+    ],
+)
+def test_rocm_kfd_system_mem_limit(
+    monkeypatch, tmp_path, mem_total, no_system_mem_limit, expected
+):
+    import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
+
+    param = tmp_path / "no_system_mem_limit"
+    if no_system_mem_limit is not None:
+        param.write_text(no_system_mem_limit)
+    monkeypatch.setattr(rocm_platform, "_KFD_NO_SYSTEM_MEM_LIMIT", str(param))
+    monkeypatch.setattr(
+        rocm_platform.psutil, "virtual_memory", lambda: MagicMock(total=mem_total)
+    )
+
+    assert rocm_platform._kfd_system_mem_limit() == expected
+
+
+@pytest.mark.parametrize(
+    ("registered_gib", "expected"),
+    [
+        pytest.param(70, None, id="fits"),
+        pytest.param(71, 70 << 30, id="over"),
+        pytest.param(0, None, id="nothing-registered"),
+    ],
+)
+def test_rocm_host_registration_over_limit(monkeypatch, registered_gib, expected):
+    import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
+
+    # 150 GiB limit, 8 workers x 10 GiB headroom: 70 GiB of registrations fit.
+    monkeypatch.setattr(rocm_platform, "_kfd_system_mem_limit", lambda: 150 << 30)
+    over = RocmRuntime().host_registration_over_limit(registered_gib << 30, 8)
+
+    if expected is None:
+        assert over is None
+    else:
+        assert over is not None
+        assert over.budget_bytes == expected
+        assert "amdkfd system memory limit of 150.0 GiB" in over.reason
+        assert over.remedy == "boot with amdgpu.no_system_mem_limit=1"
+    assert CudaRuntime().host_registration_over_limit(registered_gib << 30, 8) is None

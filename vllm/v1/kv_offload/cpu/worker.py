@@ -178,6 +178,12 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
 
 
+def registers_worker_slots(row_stride: int, slot: int, page: int) -> bool:
+    """Whether registering only a worker's page-rounded slots, rather than whole
+    rows, saves enough per row to be worth the extra registrations."""
+    return row_stride - slot >= max(page, MIN_HOST_REGISTER_SAVED_BYTES)
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -208,7 +214,11 @@ def pin_mmap_region(
     )
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
-    if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
+    if (
+        worker_slot_only
+        and region.rank is not None
+        and registers_worker_slots(stride, slot, page)
+    ):
         # Round each slot out to pages; the worker's next slot is a page away.
         ranges = region.iter_worker_slot_ranges()
     else:
