@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native MXFP6 (OCP MX E2M3 / E3M2) weight linear for AMD CDNA4 (gfx950).
+"""Native MXFP6 (OCP MX E2M3 / E3M2) weight linear for AMD CDNA4 (gfx950) and
+CDNA3 (gfx942).
 
 gfx950 converts one 32-element MXFP6 block (32 packed 6-bit codes in six
 dwords) with its E8M0 scale to bf16 in a single instruction
-(`v_cvt_scalef32_pk32_bf16_{fp6,bf6}`), so the kernels stream the 6-bit
-weight and convert in registers.
+(`v_cvt_scalef32_pk32_bf16_{fp6,bf6}`); gfx942 has no MX conversion and does
+it with VALU ops through fp16 (`_cvt_bf16_cdna3`). Either way the kernels
+stream the 6-bit weight and convert in registers.
 
 Storage keeps each block as the checkpoint's 24 bytes (code i at bits
 6i..6i+5), i.e. three int64, arranged in tiles of 16 rows x 256 k:
@@ -13,8 +15,9 @@ Storage keeps each block as the checkpoint's 24 bytes (code i at bits
 so a wavefront's load of one plane of a tile is a contiguous 1 KB. N is
 padded to a multiple of 64 and K to 256 with zero codes; scales stay raw.
 
-M <= 256 runs an MFMA kernel that converts the weight tile to bf16 in
-registers; larger M dequantizes the weight once and calls the platform GEMM.
+M <= 256 (128 on gfx942) runs an MFMA kernel that converts the weight tile to
+bf16 in registers; larger M dequantizes the weight once and calls the platform
+GEMM.
 """
 
 import torch
@@ -28,7 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-from vllm.triton_utils import gl, gluon, triton
+from vllm.triton_utils import gl, gluon, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -39,6 +42,14 @@ cdna4 = gl.amd.cdna4
 _N_ALIGN = 64
 _K_ALIGN = 256
 _MFMA_MAX_M = 256
+# gfx942 (swept on MI300X): M bucket -> config for N <= 4096, <= 12288, larger.
+# Larger M is faster through the dequantized weight.
+_MFMA_CFG_GFX942 = {
+    16: ((16, 16, 8, 1), (16, 64, 2, 2), (16, 32, 2, 2)),
+    32: ((32, 16, 4, 1), (32, 64, 1, 4), (32, 128, 1, 8)),
+    64: ((32, 32, 4, 2), (64, 64, 2, 4), (64, 128, 1, 8)),
+    128: ((32, 64, 2, 4), (64, 64, 1, 2), (64, 256, 1, 8)),
+}
 
 
 @gluon.jit
@@ -61,6 +72,8 @@ def _cvt_bf16(w0, w1, w2, scale, FMT: gl.constexpr):
     """One block (three int64) -> 16 bf16 pairs times `scale`: output t,
     slot p is element 2t + p. Inputs are broadcast over a trailing dim of 2
     (pack=2)."""
+    if tl.target_info.is_hip_cdna3():
+        return _cvt_bf16_cdna3(w0, w1, w2, scale, FMT)
     if FMT == "e2m3":
         op: gl.constexpr = "v_cvt_scalef32_pk32_bf16_fp6"
     else:
@@ -81,6 +94,71 @@ def _cvt_bf16(w0, w1, w2, scale, FMT: gl.constexpr):
         is_pure=True,
         pack=2,
     )
+
+
+@gluon.jit
+def _bits(d, R: gl.constexpr):
+    """Bits R..R+31 of a block given as six uint32 (zeros below bit 0)."""
+    i: gl.constexpr = max(R, 0) // 32
+    sh: gl.constexpr = max(R, 0) % 32
+    if R < 0:
+        r = d[0] << -R
+    elif sh == 0:
+        r = d[i]
+    elif i == 5:
+        r = d[5] >> sh
+    else:
+        r = (d[i] >> sh) | (d[min(i + 1, 5)] << (32 - sh))
+    return r
+
+
+@gluon.jit
+def _cvt_bf16_cdna3(w0, w1, w2, scale, FMT: gl.constexpr):
+    """`_cvt_bf16` without the gfx950 pk32 conversion. With the two codes of
+    pair t at bits 10..15 of each half, an arithmetic shift and mask give an
+    fp16 pair (FP6 subnormals become fp16 subnormals), the fp16 multiply
+    rebiases it and v_fma_mix applies the fp32 scale into slot p (the -0.0
+    addend keeps -0). Truncating to bf16 is exact: at most 4 significant bits.
+    """
+    d = (
+        w0.to(gl.uint32), (w0 >> 32).to(gl.uint32),
+        w1.to(gl.uint32), (w1 >> 32).to(gl.uint32),
+        w2.to(gl.uint32), (w2 >> 32).to(gl.uint32),
+    )  # fmt: skip
+    # `_scale` gives E8M0 0 (2^-127, an fp32 denormal) as zero and 255 (NaN)
+    # as inf; fix both up as the gfx950 conversion does.
+    sb = scale.to(gl.uint32, bitcast=True)
+    sb = gl.where(sb == 0, 0x400000, gl.where(sb == 0x7F800000, 0x7FC00000, sb))
+    sc = sb.to(gl.float32, bitcast=True)
+    if FMT == "e2m3":
+        sh: gl.constexpr = "3"
+        mask: gl.constexpr = "0x8f808f80"
+        bias: gl.constexpr = 0x74007400  # fp16 2^14 pair
+    else:
+        sh: gl.constexpr = "2"
+        mask: gl.constexpr = "0x9f009f00"
+        bias: gl.constexpr = 0x6C006C00  # fp16 2^12 pair
+    layout: gl.constexpr = w0.type.layout
+    consts = [
+        gl.full(w0.shape, 0x80000000, gl.uint32, layout=layout),  # -0.0
+        gl.full(w0.shape, bias, gl.uint32, layout=layout),
+    ]
+    asm: gl.constexpr = (
+        "v_pk_ashrrev_i16 $1, " + sh + ", $2 op_sel_hi:[0,1]\n"
+        "v_and_b32 $1, " + mask + ", $1\nv_pk_mul_f16 $1, $1, $8\n"
+        "v_fma_mix_f32 $0, $1, $4, $6 op_sel_hi:[1,0,0]\n"
+        "v_fma_mix_f32 $1, $1, $4, $6 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+    )  # fmt: skip
+    out = ()
+    for t in gl.static_range(16):
+        # Code 2t at bits 10..15, code 2t + 1 at bits 26..31.
+        y = (_bits(d, 12 * t - 10) & 0xFFFF) | (_bits(d, 12 * t - 20) & 0xFFFF0000)
+        v = gl.inline_asm_elementwise(
+            asm, "=&v,=&v" + ",v" * 8, [y, sc] + consts, gl.float32, True, 2
+        )
+        v = (v.to(gl.uint32, bitcast=True) >> 16).to(gl.uint16)
+        out += (v.to(gl.bfloat16, bitcast=True),)
+    return out
 
 
 @gluon.jit
@@ -153,8 +231,13 @@ def _mxfp6_mfma_kernel(
 ):
     """KW x WN warps: KW split K (one 256-k step each, batched MFMA over KW,
     reduced at the end), WN split the BN columns and share the A tile."""
+    # CDNA3 bf16 MFMA is 16x16x16; k_width 16 keeps the operand k order.
+    CDNA3: gl.constexpr = tl.target_info.is_hip_cdna3()
     MF: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[KW, 1, WN]
+        version=3 if CDNA3 else 4,
+        instr_shape=[16, 16, 16 if CDNA3 else 32],
+        transposed=True,
+        warps_per_cta=[KW, 1, WN],
     )
     LA: gl.constexpr = gl.DotOperandLayout(0, MF, k_width=16)
     LB: gl.constexpr = gl.DotOperandLayout(1, MF, k_width=16)
@@ -279,8 +362,12 @@ def _mxfp6_dequant_kernel(
 
 
 def _mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
-    """(BM, BN, KW, WN): KW x WN warps split K x BN. Swept on MI350X."""
-    if M > 64:
+    """(BM, BN, KW, WN): KW x WN warps split K x BN. Swept on MI350X; see
+    `_MFMA_CFG_GFX942` for gfx942."""
+    if not current_platform.supports_mx():  # gfx942
+        bucket = next(m for m in _MFMA_CFG_GFX942 if m >= M)
+        cfg = _MFMA_CFG_GFX942[bucket][(N > 4096) + (N > 12288)]
+    elif M > 64:
         if N <= 4096:
             cfg = (32, 64, 2, 4) if M <= 128 else (32, 64, 1, 4)
         else:
@@ -329,7 +416,8 @@ def _rocm_mxfp6_w6a16_linear_impl(
     dtype = x.dtype
     x = x.to(torch.bfloat16)
     M, K = x.shape
-    if M > _MFMA_MAX_M:
+    max_m = _MFMA_MAX_M if current_platform.supports_mx() else max(_MFMA_CFG_GFX942)
+    if max_m < M:
         return torch.nn.functional.linear(x, _dequant(w, w_scale, n, K, fmt)).to(dtype)
     k_pad = w.shape[1] * 32 // 3
     x = torch.nn.functional.pad(x, (0, k_pad - K)) if k_pad != K else x.contiguous()
@@ -400,7 +488,7 @@ def repack_mxfp6_weight(
 
 
 class RocmMxfp6LinearKernel(MxFp6LinearKernel):
-    """MXFP6 weight-only (W6A16) linear for gfx950."""
+    """MXFP6 weight-only (W6A16) linear for gfx942 and gfx950."""
 
     def __init__(self, config: MxFp6LinearLayerConfig) -> None:
         super().__init__(config)
@@ -412,8 +500,10 @@ class RocmMxfp6LinearKernel(MxFp6LinearKernel):
     ) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "not ROCm"
-        if not current_platform.supports_mx():
-            return False, "native MX requires CDNA4 (gfx95x)"
+        from vllm.platforms.rocm import on_gfx942
+
+        if not (current_platform.supports_mx() or on_gfx942()):
+            return False, "native MXFP6 requires gfx942 or gfx95x"
         return True, None
 
     @classmethod
