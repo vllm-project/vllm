@@ -970,12 +970,14 @@ def cpu_attn_get_scheduler_metadata(
     enable_kv_split: bool,
     dynamic_causal: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
+    head_dim_v: int | None = None,
 ) -> torch.Tensor:
     scheduler_metadata = torch.ops._C.get_scheduler_metadata(
         num_reqs,
         num_heads,
         num_kv_heads,
         head_dim,
+        head_dim if head_dim_v is None else head_dim_v,
         seq_lens,
         dtype,
         query_start_loc,

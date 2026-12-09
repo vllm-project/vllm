@@ -39,9 +39,9 @@ bool cpu_attn_has_isa(const std::string& isa) {
 torch::Tensor get_scheduler_metadata(
     const int64_t num_req, const int64_t num_heads_q,
     const int64_t num_heads_kv, const int64_t head_dim,
-    const torch::Tensor& seq_lens, at::ScalarType dtype,
-    const torch::Tensor& query_start_loc, const bool causal,
-    const int64_t window_size, const std::string& isa_hint,
+    const int64_t head_dim_v, const torch::Tensor& seq_lens,
+    at::ScalarType dtype, const torch::Tensor& query_start_loc,
+    const bool causal, const int64_t window_size, const std::string& isa_hint,
     const bool enable_kv_split,
     const std::optional<torch::Tensor>& dynamic_causal,
     const std::string& kv_cache_dtype) {
@@ -71,6 +71,7 @@ torch::Tensor get_scheduler_metadata(
   input.num_heads_q = num_heads_q;
   input.num_heads_kv = num_heads_kv;
   input.head_dim = head_dim;
+  input.head_dim_v = head_dim_v;
   input.query_start_loc = query_start_loc.data_ptr<int32_t>();
   input.seq_lens = seq_lens.data_ptr<int32_t>();
 
@@ -85,7 +86,7 @@ torch::Tensor get_scheduler_metadata(
   const int64_t kv_cache_idx =
       static_cast<int64_t>(parse_fp8_kv_dtype(kv_cache_dtype));
   VLLM_DISPATCH_FLOATING_TYPES(dtype, "get_scheduler_metadata", [&]() {
-    CPU_ATTN_DISPATCH(head_dim, isa, kv_cache_idx, [&]() {
+    CPU_ATTN_DISPATCH(head_dim, head_dim_v, isa, kv_cache_idx, [&]() {
       input.elem_size = sizeof(attn_impl::kv_cache_t);
       input.q_buffer_elem_size = sizeof(attn_impl::q_buffer_t);
       input.logits_buffer_elem_size = sizeof(attn_impl::logits_buffer_t);
@@ -103,11 +104,11 @@ torch::Tensor get_scheduler_metadata(
 
 void cpu_attn_reshape_and_cache(
     const torch::Tensor& key,    // [token_num, head_num, head_size]
-    const torch::Tensor& value,  // [token_num, head_num, head_size]
+    const torch::Tensor& value,  // [token_num, head_num, head_size_v]
     torch::Tensor&
         key_cache,  // [num_blocks, num_kv_heads, block_size, head_size]
     torch::Tensor&
-        value_cache,  // [num_blocks, num_kv_heads, block_size, head_size]
+        value_cache,  // [num_blocks, num_kv_heads, block_size, head_size_v]
     const torch::Tensor& slot_mapping, const std::string& isa,
     const double k_scale = 1.0, const double v_scale = 1.0,
     const std::string& kv_cache_dtype = "auto") {
@@ -117,6 +118,8 @@ void cpu_attn_reshape_and_cache(
   TORCH_CHECK_EQ(value_cache.dim(), 4);
   TORCH_CHECK_EQ(key.stride(2), 1);
   TORCH_CHECK_EQ(value.stride(2), 1);
+  TORCH_CHECK_EQ(key_cache.stride(0), value_cache.stride(0));
+  TORCH_CHECK_EQ(key_cache.stride(1), value_cache.stride(1));
 
   const int64_t kv_cache_idx =
       static_cast<int64_t>(parse_fp8_kv_dtype(kv_cache_dtype));
@@ -137,6 +140,7 @@ void cpu_attn_reshape_and_cache(
   const int64_t token_num = key.size(0);
   const int64_t head_num = key.size(1);
   const int64_t head_dim = key.size(2);
+  const int64_t head_dim_v = value.size(2);
   const int64_t num_blocks = key_cache.size(0);
   const int64_t num_blocks_stride = key_cache.stride(0);
   const int64_t cache_head_num_stride = key_cache.stride(1);
@@ -174,7 +178,7 @@ void cpu_attn_reshape_and_cache(
 
   VLLM_DISPATCH_FLOATING_TYPES(
       key.scalar_type(), "cpu_attn_reshape_and_cache", [&]() {
-        CPU_ATTN_DISPATCH(head_dim, isa_tag, kv_cache_idx, [&]() {
+        CPU_ATTN_DISPATCH(head_dim, head_dim_v, isa_tag, kv_cache_idx, [&]() {
           using kv_t = typename attn_impl::kv_cache_t;
           attn_impl::reshape_and_cache(
               key.data_ptr<scalar_t>(), value.data_ptr<scalar_t>(),
@@ -193,8 +197,8 @@ void cpu_attention_with_kv_cache(
     const torch::Tensor&
         key_cache,  // [num_blocks, num_kv_heads, block_size, head_size]
     const torch::Tensor&
-        value_cache,        // [num_blocks, num_kv_heads, block_size, head_size]
-    torch::Tensor& output,  // [num_tokens, num_heads, head_size]
+        value_cache,  // [num_blocks, num_kv_heads, block_size, head_size_v]
+    torch::Tensor& output,  // [num_tokens, num_heads, head_size_v]
     const torch::Tensor& query_start_loc,  // [num_tokens + 1]
     const torch::Tensor& seq_lens,         // [num_tokens]
     const double scale, const bool causal,
@@ -210,6 +214,10 @@ void cpu_attention_with_kv_cache(
   TORCH_CHECK_EQ(query.stride(2), 1);
   TORCH_CHECK_EQ(key_cache.dim(), 4);
   TORCH_CHECK_EQ(value_cache.dim(), 4);
+  TORCH_CHECK_EQ(key_cache.stride(0), value_cache.stride(0));
+  TORCH_CHECK_EQ(key_cache.stride(1), value_cache.stride(1));
+  const int64_t head_dim_v = value_cache.size(3);
+  TORCH_CHECK(output.is_contiguous() && output.size(2) == head_dim_v);
 
   const int64_t kv_cache_idx =
       static_cast<int64_t>(parse_fp8_kv_dtype(kv_cache_dtype));
@@ -277,7 +285,8 @@ void cpu_attention_with_kv_cache(
   VLLM_DISPATCH_FLOATING_TYPES(
       query.scalar_type(), "cpu_attention_with_kv_cache", [&]() {
         CPU_ATTN_DISPATCH(
-            query.size(2), input.metadata->isa, kv_cache_idx, [&]() {
+            query.size(2), head_dim_v, input.metadata->isa, kv_cache_idx,
+            [&]() {
               TORCH_CHECK_EQ(input.block_size % attn_impl::BlockSizeAlignment,
                              0);
               cpu_attention::AttentionMainLoop<attn_impl> mainloop;

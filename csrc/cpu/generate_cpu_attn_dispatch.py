@@ -11,6 +11,11 @@ HEAD_DIMS_32 = [32, 64, 96, 128, 160, 192, 224, 256, 512]
 # Head dimensions divisible by 16 but not 32 (VEC16 only)
 HEAD_DIMS_16 = [48, 80, 112]
 
+# (head_dim, head_dim_v) pairs with a V head size different from Q/K's
+# (x86 only)
+HEAD_DIM_PAIRS = [(192, 128)]
+ISA_FOR_HEAD_DIM_PAIRS = ["AMX_FP8", "AMX", "VEC", "VEC16"]
+
 # ISA types
 ISA_TYPES = {
     "AMX": 0,
@@ -47,30 +52,38 @@ ISA_FOR_16 = ["VEC16"]
 ISA_FOR_FP8 = ["AMX_FP8", "AMX", "VEC"]
 
 
-def encode_params(head_dim: int, isa_type: str, kv_cache: str = "auto") -> int:
-    """Encode head_dim, ISA type, and KV cache type into a single int64_t."""
+def encode_params(
+    head_dim: int, head_dim_v: int, isa_type: str, kv_cache: str = "auto"
+) -> int:
+    """Encode head dims, ISA type, and KV cache type into a single int64_t."""
     isa_val = ISA_TYPES[isa_type]
     kv_val = KV_CACHE_IDX[kv_cache]
-    # Encoding: (head_dim << 16) | (kv_cache_idx << 8) | isa_type
-    # This allows head_dim up to 2^48 - 1, 256 KV cache types, and 256 ISA types
-    return (head_dim << 16) | (kv_val << 8) | isa_val
+    # Encoding: (head_dim_v << 32) | (head_dim << 16) | (kv_cache_idx << 8) |
+    # isa_type. This allows head dims up to 2^16 - 1, 256 KV cache types, and
+    # 256 ISA types
+    return (head_dim_v << 32) | (head_dim << 16) | (kv_val << 8) | isa_val
 
 
 def _make_case(
-    head_dim: int, isa: str, kv_cache: str = "auto", isa_override: str | None = None
+    head_dim: int,
+    isa: str,
+    kv_cache: str = "auto",
+    isa_override: str | None = None,
+    head_dim_v: int | None = None,
 ) -> str:
     """Generate a single switch case line."""
-    encoded = encode_params(head_dim, isa, kv_cache)
+    encoded = encode_params(head_dim, head_dim_v or head_dim, isa, kv_cache)
     actual_isa = isa_override if isa_override else isa
     cpp_type = KV_CACHE_CPP_TYPES[kv_cache]
+    v_arg = f", {head_dim_v}" if head_dim_v else ""
     native_impl = (
         f"cpu_attention::AttentionImpl<cpu_attention::ISA::{actual_isa}, "
-        f"scalar_t, head_dim, {cpp_type}>"
+        f"scalar_t, head_dim, {cpp_type}{v_arg}>"
     )
     if actual_isa == "AMX_FP8":
         fallback_impl = (
             f"cpu_attention::AttentionImpl<cpu_attention::ISA::AMX, "
-            f"scalar_t, head_dim, {cpp_type}>"
+            f"scalar_t, head_dim, {cpp_type}{v_arg}>"
         )
         attn_impl = (
             "std::conditional_t<std::is_same_v<scalar_t, c10::BFloat16>, "
@@ -78,11 +91,11 @@ def _make_case(
         )
     else:
         attn_impl = native_impl
-    comment = (
-        f"head_dim={head_dim}, isa={isa}"
-        if kv_cache == "auto"
-        else f"head_dim={head_dim}, isa={isa}, kv_cache={kv_cache}"
-    )
+    comment = f"head_dim={head_dim}, isa={isa}"
+    if head_dim_v:
+        comment += f", head_dim_v={head_dim_v}"
+    if kv_cache != "auto":
+        comment += f", kv_cache={kv_cache}"
     return (
         f"""      case {encoded}LL: {{ """
         f"""/* {comment} */ \\"""
@@ -97,7 +110,9 @@ def _make_case(
     )
 
 
-def generate_cases_for_isa_group(isa_list: list[str], include_fp8: bool = False) -> str:
+def generate_cases_for_isa_group(
+    isa_list: list[str], include_fp8: bool = False, head_dim_pairs: bool = False
+) -> str:
     """Generate switch cases for a specific ISA group."""
     cases = []
 
@@ -124,15 +139,35 @@ def generate_cases_for_isa_group(isa_list: list[str], include_fp8: bool = False)
                     isa_override = "AMX" if isa == "AMX_FP8" and head_dim % 64 else None
                     cases.append(_make_case(head_dim, isa, fp8_type, isa_override))
 
+    if head_dim_pairs:
+        kv_caches = ["auto"] + (["fp8_e4m3", "fp8_e5m2"] if include_fp8 else [])
+        for head_dim, head_dim_v in HEAD_DIM_PAIRS:
+            for kv_cache in kv_caches:
+                for isa in isa_list:
+                    if isa not in ISA_FOR_HEAD_DIM_PAIRS or (
+                        kv_cache != "auto" and isa not in ISA_FOR_FP8
+                    ):
+                        continue
+                    isa_override = None
+                    if isa == "AMX_FP8" and (
+                        kv_cache == "auto" or head_dim % 64 or head_dim_v % 64
+                    ):
+                        isa_override = "AMX"
+                    cases.append(
+                        _make_case(head_dim, isa, kv_cache, isa_override, head_dim_v)
+                    )
+
     return "\n".join(cases)
 
 
 def generate_helper_function() -> str:
     """Generate helper function to encode parameters."""
     return """
-inline int64_t encode_cpu_attn_params(int64_t head_dim, cpu_attention::ISA isa,
+inline int64_t encode_cpu_attn_params(int64_t head_dim, int64_t head_dim_v,
+                                      cpu_attention::ISA isa,
                                       int64_t kv_cache_idx = 0) {
-  return (head_dim << 16) | (kv_cache_idx << 8) | static_cast<int64_t>(isa);
+  return (head_dim_v << 32) | (head_dim << 16) | (kv_cache_idx << 8) |
+         static_cast<int64_t>(isa);
 }
 """
 
@@ -188,19 +223,24 @@ def generate_header_file() -> str:
 // in cpu_types_x86.hpp. Non-x86 platforms (#else fallback) have fp8=False.
 """
 
-    def _macro_block(guard: str, isa_list: list[str], fp8: bool) -> str:
+    def _macro_block(
+        guard: str, isa_list: list[str], fp8: bool, head_dim_pairs: bool = False
+    ) -> str:
         """Return one CPU_ATTN_DISPATCH macro block for a given guard."""
         enc = (
             "    int64_t encoded_params = encode_cpu_attn_params("
-            "HEAD_DIM, ISA_TYPE, KV_CACHE_IDX); \\"
+            "HEAD_DIM, HEAD_DIM_V, ISA_TYPE, KV_CACHE_IDX); \\"
         )
-        cases = generate_cases_for_isa_group(isa_list, include_fp8=fp8)
+        cases = generate_cases_for_isa_group(
+            isa_list, include_fp8=fp8, head_dim_pairs=head_dim_pairs
+        )
         tail = (
             "\n"
             "      default: { \\\n"
             "        TORCH_CHECK(false, "
             '"Unsupported CPU attention configuration: head_dim=" + \\\n'
-            '                    std::to_string(HEAD_DIM) + " isa=" + \\\n'
+            '                    std::to_string(HEAD_DIM) + " head_dim_v=" + \\\n'
+            '                    std::to_string(HEAD_DIM_V) + " isa=" + \\\n'
             "                    std::to_string(static_cast<int>(ISA_TYPE))"
             " + \\\n"
             '                    " kv_cache_idx=" + '
@@ -211,7 +251,8 @@ def generate_header_file() -> str:
         )
         return (
             f"{guard}\n"
-            "#define CPU_ATTN_DISPATCH(HEAD_DIM, ISA_TYPE, KV_CACHE_IDX, ...) \\\n"
+            "#define CPU_ATTN_DISPATCH(HEAD_DIM, HEAD_DIM_V, ISA_TYPE, KV_CACHE_IDX, "
+            "...) \\\n"
             "  [&] { \\\n"
             f"{enc}\n"
             "    switch (encoded_params) { \\\n"
@@ -223,11 +264,13 @@ def generate_header_file() -> str:
         "#if defined(CPU_CAPABILITY_AMXFP8)",
         ["AMX_FP8", "AMX", "VEC", "VEC16"],
         fp8=True,
+        head_dim_pairs=True,
     )
     header += _macro_block(
         "#elif defined(CPU_CAPABILITY_AMXBF16)",
         ["AMX", "VEC", "VEC16"],
         fp8=True,
+        head_dim_pairs=True,
     )
     header += _macro_block(
         "#elif defined(__aarch64__)",
@@ -262,11 +305,13 @@ def generate_header_file() -> str:
         "#elif defined(__AVX512F__)",
         ["VEC", "VEC16"],
         fp8=True,
+        head_dim_pairs=True,
     )
     header += _macro_block(
         "#elif defined(__AVX2__)",
         ["VEC", "VEC16"],
         fp8=False,
+        head_dim_pairs=True,
     )
     header += _macro_block(
         "#else",

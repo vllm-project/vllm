@@ -309,9 +309,9 @@ bool cpu_has_amx_fp8();
 torch::Tensor get_scheduler_metadata(
     const int64_t num_req, const int64_t num_heads_q,
     const int64_t num_heads_kv, const int64_t head_dim,
-    const torch::Tensor& seq_lens, at::ScalarType dtype,
-    const torch::Tensor& query_start_loc, const bool casual,
-    const int64_t window_size, const std::string& isa_hint,
+    const int64_t head_dim_v, const torch::Tensor& seq_lens,
+    at::ScalarType dtype, const torch::Tensor& query_start_loc,
+    const bool casual, const int64_t window_size, const std::string& isa_hint,
     const bool enable_kv_split,
     const std::optional<torch::Tensor>& dynamic_causal,
     const std::string& kv_cache_dtype);
@@ -989,8 +989,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("cpu_attn_has_isa(str isa) -> bool", &cpu_attn_has_isa);
   ops.def(
       "get_scheduler_metadata(int num_req, int num_heads_q, int num_heads_kv, "
-      "int head_dim, Tensor seq_lens, ScalarType dtype, Tensor "
-      "query_start_loc, bool casual, int window_size, str isa_hint, bool "
+      "int head_dim, int head_dim_v, Tensor seq_lens, ScalarType dtype, "
+      "Tensor query_start_loc, bool casual, int window_size, str isa_hint, "
+      "bool "
       "enable_kv_split, Tensor? dynamic_causal, "
       "str kv_cache_dtype=\"auto\") -> Tensor",
       &get_scheduler_metadata);
