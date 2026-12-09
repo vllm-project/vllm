@@ -78,20 +78,19 @@ def tp_replicated_group_ids(
 ) -> frozenset[int]:
     """Groups whose blocks are byte-identical on every TP rank.
 
-    Every layer must declare a single TP shard (`max_tp_shards=1`, e.g. MLA
-    latents and sparse indexers); context parallelism shards them, so it opts
-    out.
+    Every layer across PP stages must declare a single TP shard
+    (`max_tp_shards=1`, e.g. MLA latents and sparse indexers); context
+    parallelism shards them, so it opts out.
     """
     if topology.tp_size == 1 or topology.pcp_size > 1 or topology.dcp_size > 1:
         return frozenset()
     return frozenset(
         group_id
-        for group_id, group in enumerate(config.kv_cache_groups)
-        if group.enable_kv_transfer
-        and group.layer_names
+        for group_id in config.prefix_cacheable_group_ids
+        if (group := config.kv_cache_groups[group_id]).distinct_specs
         and all(
             isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
-            for spec in group.kv_cache_specs.values()
+            for spec in group.distinct_specs
         )
     )
 
@@ -123,7 +122,7 @@ def _model_fingerprint(model_config: Any) -> dict[str, Any]:
     }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RankTopology:
     """Model-parallel ranks that participate in one KV object."""
 
@@ -220,7 +219,7 @@ def _engine_may_load_foreign_kv(vllm_config: Any) -> bool:
     return kv_connector_may_load_foreign_kv(engine_config)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UMBPNamespace:
     """Compatibility namespace for objects stored outside the engine."""
 
@@ -303,6 +302,17 @@ class UMBPNamespace:
         ).encode()
         return cls(hashlib.sha256(payload).hexdigest()[:32])
 
+    @classmethod
+    def for_pipeline(cls, stage_namespaces: Sequence[str]) -> UMBPNamespace:
+        """Combine the namespaces derived by each pipeline stage, in stage order.
+
+        A stage derives its namespace from its own layers, so stages disagree.
+        Keys already carry the PP rank; the engine-wide namespace fingerprints
+        every stage's layers and is identical on all stages.
+        """
+        payload = "pp:" + ",".join(stage_namespaces)
+        return cls(hashlib.sha256(payload.encode()).hexdigest()[:32])
+
 
 @dataclass(frozen=True)
 class UMBPHandshakeMetadata(KVConnectorHandshakeMetadata):
@@ -312,7 +322,7 @@ class UMBPHandshakeMetadata(KVConnectorHandshakeMetadata):
     replicated_groups: tuple[int, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BlockIdentityCodec:
     """Build stable rank-local keys from vLLM block hashes.
 
@@ -376,7 +386,7 @@ class BlockIdentityCodec:
         return topology.rank_count
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class KVRegion:
     """One deterministic region in a rank-local KV object."""
 
@@ -406,7 +416,7 @@ class KVRegion:
             )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class KVLayoutDescriptor:
     """Backend-neutral description of one rank-local KV object layout."""
 
@@ -680,7 +690,7 @@ class KVRange(NamedTuple):
     object_offset: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BlockTransferPlan:
     """One complete logical block transfer."""
 
@@ -788,7 +798,7 @@ class BlockStoreBatch(Sequence[BlockTransferPlan]):
         return replace(self, keys=keys)
 
 
-@dataclass
+@dataclass(slots=True)
 class LoadSpec:
     """Scheduler decision for one externally loaded prefix."""
 
@@ -802,7 +812,7 @@ class LoadSpec:
         return max(self.external_tokens - self.local_tokens, 0)
 
 
-@dataclass
+@dataclass(slots=True)
 class RequestTracker:
     """Core request state shared by every runtime mode."""
 
@@ -855,7 +865,7 @@ class TransferJobStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-@dataclass
+@dataclass(slots=True)
 class TransferJobState:
     """Per-key completion state; one failed key does not fail its siblings."""
 
@@ -953,7 +963,7 @@ class UMBPConnectorMetadata(KVConnectorMetadata):
         yield from self.store_requests.values()
 
 
-@dataclass
+@dataclass(slots=True)
 class StoreEventResult:
     """Number of workers that finished one store event."""
 

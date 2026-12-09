@@ -8,7 +8,7 @@ The MiniMax-M3-preview config selects a single set of branches:
     * use_gemma_norm == True  -> Gemma-style RMSNorm everywhere
     * attention_output_gate == False
     * scoring_func == "sigmoid" with a routing-bias correction term
-    * "minimax_m3_sparse" layer_types -> a subset of layers run the extra
+    * "indexed_attention" layer_types -> a subset of layers run the extra
       "index" attention branch.
 """
 
@@ -35,6 +35,9 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
@@ -121,6 +124,7 @@ from vllm.models.minimax_m3.common.mm_preprocess import (
     MiniMaxM3VLProcessingInfo,
 )
 from vllm.models.minimax_m3.common.sparse_attention import (
+    SPARSE_LAYER_TYPES,
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
     minimax_m3_use_flashinfer_msa,
@@ -139,8 +143,12 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from .specialized_decode import specialized_decode_config
+
 if TYPE_CHECKING:
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
+
+    from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
 logger = init_logger(__name__)
 
@@ -188,7 +196,7 @@ def _supports_qkv_fused_epilogue(attn: "MiniMaxM3SparseAttention") -> bool:
 
 def _sparse_attention_layer_ids(config: PreTrainedConfig) -> set[int]:
     """Layer ids whose attention runs the extra sparse "index" branch."""
-    return {i for i, t in enumerate(config.layer_types) if t == "minimax_m3_sparse"}
+    return {i for i, t in enumerate(config.layer_types) if t in SPARSE_LAYER_TYPES}
 
 
 def _is_moe_layer(config: PreTrainedConfig, layer_id: int) -> bool:
@@ -936,7 +944,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.index_k_norm = MiniMAXGemmaRMSNorm(
             self.idx_head_dim, eps=config.rms_norm_eps
         )
-        self.index_rotary_emb = self.rotary_emb
 
         # Attention-backend wiring.
         vllm_config = get_current_vllm_config()
@@ -1203,18 +1210,20 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
 
         output = torch.empty((num_tokens, self.q_size), dtype=dtype, device=device)
-        attn_output = self._run_attention(q, index_q, output)
+        attn_output = self._run_attention(q, index_q, output, self.layer_name)
         if self.use_sequence_parallel:
             return _row_parallel_reduce_scatter(attn_output, self.o_proj, self.gemm_rs)
         output, _ = self.o_proj(attn_output)
         return output
 
     @eager_break_during_capture
+    @maybe_transfer_kv_layer
     def _run_attention(
         self,
         query: torch.Tensor,
         index_query: torch.Tensor,
         output: torch.Tensor,
+        layer_name: str,
     ) -> torch.Tensor:
         # Single eager break around both: their split-K kernels read per-request
         # metadata and can't be captured into a cudagraph. The indexer writes its
@@ -1477,7 +1486,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         else:
             self.norm = PPMissingLayer()
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         # Configure cross-layer all-reduce/RMSNorm fusion: a layer whose FFN output
@@ -1508,6 +1519,11 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         if not supports_fused_moe_finalize(vllm_config):
             return
+        from .specialized_decode import fused_finalize_max_tokens
+
+        max_tokens = fused_finalize_max_tokens(
+            vllm_config, FUSED_MOE_FINALIZE_MAX_TOKENS
+        )
         layers = self.layers[self.start_layer : self.end_layer]
         deferring = [
             layer.block_sparse_moe
@@ -1515,7 +1531,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             if layer.is_moe_layer
             and successor.fuse_input_allreduce
             and get_input_quant_key(successor.self_attn.qkv_proj) == kMxfp8Dynamic
-            and layer.block_sparse_moe.defer_finalize(FUSED_MOE_FINALIZE_MAX_TOKENS)
+            and layer.block_sparse_moe.defer_finalize(max_tokens)
         ]
         if not deferring:
             return
@@ -1526,14 +1542,14 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         )
         init_fused_moe_finalize(
             hidden_size=self.config.hidden_size,
-            max_num_tokens=FUSED_MOE_FINALIZE_MAX_TOKENS,
+            max_num_tokens=max_tokens,
             top_k=self.config.num_experts_per_tok,
             fp32_weights=experts_cls is TrtLlmNvFp4ExpertsModular,
         )
         logger.info_once(
             "MiniMax M3: MoE top-k finalize fused into the next all-reduce + "
             "input norm + MXFP8 quantization for up to %d tokens (%d layers).",
-            FUSED_MOE_FINALIZE_MAX_TOKENS,
+            max_tokens,
             len(deferring),
         )
 
@@ -1546,6 +1562,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
+        decode_step: "DecodeStep | None" = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -1558,7 +1575,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        num_tokens = hidden_states.shape[0]
+        if decode_step is not None:
+            # decode_backend=latency_specialized: the executor runs the layers and the
+            # final norm (no pipeline parallelism, so no remote aux).
+            return decode_step.run(hidden_states, positions)
+
+        num_tokens = positions.shape[0]
         forward_context = None
         if self.use_sequence_parallel:
             # MegaMoE reads the padding mask from the forward context; give it
@@ -1568,11 +1590,11 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 is_padding = forward_context.is_padding
                 forward_context.is_padding = sp_padding_mask(
                     is_padding[:num_tokens] if is_padding is not None else None,
-                    hidden_states,
+                    positions,
                 )
-            hidden_states = sp_shard(hidden_states)
-            if residual is not None:
-                residual = sp_shard(residual)
+            # Later stages receive this TP rank's rows.
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
 
         # Aux hidden state k is the residual stream entering layer k. Under TP
         # it is only complete after layer k's input norm (or the final norm)
@@ -1599,13 +1621,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             self._maybe_add_hidden_state(
                 aux_hidden_states, self.end_layer, hidden_states, residual
             )
-            if self.use_sequence_parallel:
-                # PP transport expects tensors replicated across TP ranks.
-                hidden_size = hidden_states.shape[-1]
-                packed = torch.cat([hidden_states, residual, *aux_hidden_states], -1)
-                packed = sp_all_gather(packed)[:num_tokens]
-                hidden_states, residual, *aux_hidden_states = packed.split(
-                    hidden_size, dim=-1
+            if self.use_sequence_parallel and aux_hidden_states:
+                # The runner hands earlier stages' aux hidden states to the
+                # speculator as received, so they cross stages unsharded.
+                packed = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))
+                aux_hidden_states = list(
+                    packed[:num_tokens].split(hidden_states.shape[-1], dim=-1)
                 )
             return IntermediateTensors(
                 {
@@ -1681,6 +1702,14 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        # decode_backend=latency_specialized: a decode executor over self.model, built
+        # by the model state once the weights are loaded.
+        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        self.specialized_decode: SpecializedDecode | None = None
+        if self.specialized_decode_config is not None:
+            # Only then does the model pick its model state; otherwise the model runner
+            # resolves it as it did before.
+            self.get_model_state_cls = self._specialized_decode_model_state_cls
         self.model = MiniMaxM3Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -1705,6 +1734,23 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def build_specialized_decode(self) -> "SpecializedDecode":
+        from .specialized_decode.runtime.decode import SpecializedDecode
+
+        assert self.specialized_decode_config is not None
+        self.specialized_decode = SpecializedDecode.for_target(
+            self.model, self.specialized_decode_config, self.lm_head
+        )
+        return self.specialized_decode
+
+    @staticmethod
+    def _specialized_decode_model_state_cls():
+        from .specialized_decode.runtime.model_state import (
+            MiniMaxM3SpecializedDecodeModelState,
+        )
+
+        return MiniMaxM3SpecializedDecodeModelState
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1713,7 +1759,17 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
-        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        decode = self.specialized_decode
+        if decode is None:
+            return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        step = decode.plan(positions, intermediate_tensors)
+        return self.model(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            decode_step=step,
+        )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
@@ -1808,6 +1864,9 @@ class MiniMaxM3SparseForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
+        # decode_backend=latency_specialized: the language model's model state.
+        if hasattr(self.language_model, "get_model_state_cls"):
+            self.get_model_state_cls = self.language_model.get_model_state_cls
 
     # Expose language model / lm_head for EAGLE3 spec decode.
     @property
