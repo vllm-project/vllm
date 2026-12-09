@@ -22,6 +22,7 @@ use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::types::VllmXargs;
 use crate::utils::{
     ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params, resolve_session_id,
+    strip_billing_header_line,
 };
 
 pub(in crate::routes) fn prepare_messages_request(
@@ -160,7 +161,7 @@ fn resolve_tool_context(
                 ToolChoiceKind::None => ChatToolChoice::None,
                 ToolChoiceKind::Tool { name } => ChatToolChoice::Function { name },
             }),
-            !choice.disable_parallel_tool_use,
+            !choice.disable_parallel_tool_use.unwrap_or(false),
         ),
         None => (None, true),
     };
@@ -360,22 +361,10 @@ impl From<OutputEffort> for EffortValue {
 impl TextContent {
     /// Strip leading billing header lines and return whether content remains.
     fn strip_billing_headers(&mut self) -> bool {
-        fn strip_leading_billing_header(text: &mut String) -> bool {
-            if text.starts_with("x-anthropic-billing-header:") {
-                if let Some(header_line_end) = text.find('\n') {
-                    text.replace_range(..=header_line_end, "");
-                } else {
-                    text.clear();
-                }
-            }
-            !text.is_empty()
-        }
-
         match self {
-            Self::Text(text) => strip_leading_billing_header(text),
+            Self::Text(text) => strip_billing_header_line(text),
             Self::Blocks(blocks) => {
-                blocks
-                    .retain_mut(|TextBlock::Text { text, .. }| strip_leading_billing_header(text));
+                blocks.retain_mut(|TextBlock::Text { text, .. }| strip_billing_header_line(text));
                 !blocks.is_empty()
             }
         }
