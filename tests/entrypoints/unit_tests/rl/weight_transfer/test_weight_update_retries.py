@@ -43,6 +43,7 @@ def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
     engine = object.__new__(EngineCore)
     engine._weight_version = "default"
     engine._finished_weight_version = None
+    engine._uncommitted_weight_version = None
     worker_calls: list[str] = []
 
     def collective_rpc(method: str) -> list[bool]:
@@ -63,6 +64,49 @@ def test_engine_core_commits_the_version_only_when_asked(monkeypatch):
     engine.set_weight_version("step-1")
     engine.finish_weight_update("step-1")
     assert worker_calls[-1] == "finish_weight_update"
+
+
+def test_a_finished_update_is_incomplete_until_its_version_is_committed(
+    monkeypatch,
+):
+    """Until the version is committed, the old version names the new weights,
+    so the engine must not report them as committed."""
+    engine = object.__new__(EngineCore)
+    engine._weight_version = "default"
+    engine._finished_weight_version = None
+    engine._uncommitted_weight_version = None
+    worker_finish_fails = False
+
+    def collective_rpc(method: str) -> list:
+        if method == "get_weight_update_state":
+            return ["committed"]
+        if method == "finish_weight_update" and worker_finish_fails:
+            raise RuntimeError("finish_weight_update called without a matching")
+        return [False]
+
+    monkeypatch.setattr(engine, "collective_rpc", collective_rpc)
+
+    engine.finish_weight_update("step-1")
+    assert engine.get_weight_info() == ("default", "incomplete")
+    engine.commit_weight_version("step-1")
+    assert engine.get_weight_info() == ("step-1", "committed")
+
+    # Another engine failed its finish, so no commit follows; nor does one
+    # after a retry this engine rejects.
+    engine.finish_weight_update("step-2")
+    worker_finish_fails = True
+    with pytest.raises(RuntimeError, match="without a matching"):
+        engine.finish_weight_update("step-2")
+    assert engine.get_weight_info() == ("step-1", "incomplete")
+
+    # a manual version change names the weights
+    engine.set_weight_version("manual")
+    assert engine.get_weight_info() == ("manual", "committed")
+
+    # a finish without a version commits none
+    worker_finish_fails = False
+    engine.finish_weight_update(None)
+    assert engine.get_weight_info() == ("manual", "committed")
 
 
 @pytest.mark.asyncio
