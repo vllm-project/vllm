@@ -197,6 +197,7 @@ mod tests {
             response_template,
             tool_call_parser,
             reasoning_parser,
+            &crate::registry::builtin(),
         )?;
         DefaultChatOutputProcessor::new(request, &parsers, tool_strict_level)
     }
@@ -628,7 +629,7 @@ mod tests {
     #[test]
     fn explicit_beam_uses_the_model_response_template() {
         let beam = ParserSelection::Explicit("beam".to_string());
-        crate::parser::validate_parser_overrides(&beam, &beam).unwrap();
+        crate::registry::builtin().validate_parser_overrides(&beam, &beam).unwrap();
         assert!(keeps_special_tokens("other-model", &loaded_template(), &beam, &beam).unwrap());
 
         let error =
@@ -647,6 +648,58 @@ mod tests {
         // An unusable template is not consulted unless `hf` is selected.
         assert!(!keeps_special_tokens("other-model", &invalid_template(), &auto, &auto).unwrap());
         keeps_special_tokens("google/gemma-4-27b-it", &invalid_template(), &auto, &auto).unwrap();
+    }
+
+    #[test]
+    fn qwen4_reasoning_keeps_special_tokens() {
+        // Qwen4 marks `<think>` / `</think>` special; skipping them would hide
+        // the end of reasoning from the parser.
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-35B-A3B",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+    }
+
+    #[test]
+    fn auto_selects_qwen4_parsers() {
+        let auto = ParserSelection::Auto;
+        assert_eq!(
+            crate::registry::builtin().resolve_tool_parser(&auto, "Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+        assert_eq!(
+            crate::registry::builtin().resolve_reasoning_parser(&auto, "Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-35B-A3B",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &auto,
+            &auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
     }
 
     #[test]
