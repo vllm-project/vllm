@@ -8,7 +8,6 @@ the whole-layer kernels run the FFN launch on the same steps, from wo_b's
 unreduced output."""
 
 import sys
-from collections import defaultdict
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -108,7 +107,7 @@ def run(monkeypatch):
                 "swa": _swa(),
                 "comp": SimpleNamespace(block_size=128, block_table=None),
             }
-        fc = SimpleNamespace(cudagraph_runtime_mode=mode, attn_metadata=metadata)
+        fc = SimpleNamespace(cudagraph_runtime_mode=mode, attn_backends=metadata)
         runner = _Runner()
         runner.merge = merges
         monkeypatch.setattr(md, "is_forward_context_available", lambda: True)
@@ -1218,10 +1217,10 @@ def test_gfx942_indexer_runs_vllm_op_off_decode_steps(monkeypatch, case, gfx942_
         case, (0, 1)
     )
     meta = SimpleNamespace(num_prefills=prefills, num_decodes=decodes)
-    attn_metadata = None if case == "profiling" else {"idx": meta}
-    monkeypatch.setattr(si, "DeepseekV32IndexerMetadata", SimpleNamespace)
+    attn_backends = None if case == "profiling" else {"idx": meta}
+    monkeypatch.setattr(si, "DeepseekV32IndexerBackend", SimpleNamespace)
     monkeypatch.setattr(
-        si, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata)
+        si, "get_forward_context", lambda: SimpleNamespace(attn_backends=attn_backends)
     )
     monkeypatch.setattr(si, "enabled", lambda: case != "without the flag")
     calls = []
@@ -1373,11 +1372,11 @@ def test_cdna4_monokernel_refuses_requantized_linears(monkeypatch):
 def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
     monkeypatch, cdna, monokernel, taken
 ):
-    """swa_decode_meta builds a decode batch's SWA metadata on CDNA4 (gfx950),
-    and on CDNA3 (gfx942) with --monokernel. Otherwise the builder keeps
-    vLLM's build."""
+    """swa_decode_meta prepares a decode batch's SWA state on CDNA4 (gfx950),
+    and on CDNA3 (gfx942) with --monokernel. Otherwise the backend keeps
+    vLLM's prepare."""
     import vllm.platforms.rocm as rocm_platform
-    from vllm.models.deepseek_v41.amd import ops, rocm
+    from vllm.models.deepseek_v41.amd import ops
     from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
     monkeypatch.setattr(swa_decode_meta, "_ON_GFX950", cdna == 4)
@@ -1390,20 +1389,20 @@ def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
         swa_decode_meta, "launch", lambda *args, noncausal: launches.append(noncausal)
     )
     ints = lambda *shape: torch.zeros(shape, dtype=torch.int32)  # noqa: E731
-    builder = SimpleNamespace(
+    backend = SimpleNamespace(
         decode_threshold=M,
         window_size=md.SWA_WIDTH,
         block_size=128,
-        decode_swa_indices=ints(64, 1, md.SWA_WIDTH),
-        decode_swa_lens=ints(64),
-        is_valid_token=torch.zeros(64, dtype=torch.bool),
-        token_to_req_indices=ints(64),
+        _decode_swa_indices_buf=ints(64, 1, md.SWA_WIDTH),
+        _decode_swa_lens_buf=ints(64),
+        _is_valid_token_buf=torch.zeros(64, dtype=torch.bool),
+        _token_to_req_indices_buf=ints(64),
         no_replay_start=ints(2),
         decode_swa_ragged_indices_buffer=ints(64 * md.SWA_WIDTH),
         decode_swa_ragged_indptr_buffer=ints(65),
+        _prepare_prefill=lambda *args: None,
+        _set_tile_schedulers=lambda rows: None,
         decode_swa_ragged_counts_buffer=ints(64),
-        build_tile_scheduler=lambda rows: defaultdict(lambda: None),
-        _build_deepseek_v4_metadata=lambda *args: {},
         decode_meta_prelaunched=False,
     )
     query_start_loc = torch.tensor([0, M], dtype=torch.int32)
@@ -1420,18 +1419,16 @@ def test_swa_decode_meta_runs_on_gfx950_and_gfx942_with_the_flag(
         block_table_tensor=ints(1, 8),
         token_to_req_indices=lambda buffer: buffer[:M],
     )
-    build = lambda: swa_decode_meta.build(  # noqa: E731
-        builder, 0, cam, False, None, rocm.DeepseekV41ROCMAiterSparseSWAMetadata
-    )
-    out = build()
-    # Already written by the step glue: the metadata, without the launch.
-    builder.decode_meta_prelaunched = True
-    prelaunched = build()
+    prepare = lambda: swa_decode_meta.prepare(backend, cam, None)  # noqa: E731
+    prepared = prepare()
+    # Already written by the step glue: the state, without the launch.
+    backend.decode_meta_prelaunched = True
+    prelaunched = prepare()
     # No later test may see this test's cached gate.
     ops.record_monokernel(_config(monokernel=False))
     assert launches == ([False] if taken else [])
-    assert (out is not None) is taken
-    assert (prelaunched is not None) is taken
+    assert prepared is taken
+    assert prelaunched is taken
 
 
 def test_dspark_speculator_asks_the_draft_model_first():

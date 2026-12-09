@@ -4,6 +4,54 @@ import pytest
 import torch
 
 
+def _swa_state(**step_state):
+    """A sparse SWA backend holding `step_state`, the rest of its step state
+    empty."""
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
+
+    state = object.__new__(DeepseekSparseSWABackend)
+    vars(state).update(
+        dict.fromkeys(
+            (
+                "seq_lens",
+                "query_start_loc",
+                "query_start_loc_cpu",
+                "is_valid_token",
+                "token_to_req_indices",
+                "decode_swa_indices",
+                "decode_swa_lens",
+                "prefill_swa_indices",
+                "prefill_swa_lens",
+                "prefill_left_visible",
+                "prefill_right_visible",
+                "replay_start",
+                "cache_slot_mapping",
+                "cache_positions",
+                "flashinfer_decode_topk_lens",
+                "flashinfer_decode_seq_lens",
+                "prefill_seq_lens",
+                "prefill_seq_lens_cpu",
+                "prefill_gather_lens",
+                "prefill_query_lens_cpu",
+                "tile_sched_swaonly",
+                "tile_sched_c4a",
+                "tile_sched_c128a",
+                "tile_sched_c1a",
+                "tile_sched_c2a",
+            )
+        ),
+        decode_swa_width=0,
+        num_decodes=0,
+        num_prefills=0,
+        num_decode_tokens=0,
+        num_prefill_tokens=0,
+        max_decode_query_len=1,
+        flashinfer_sparse_index_cache={},
+    )
+    vars(state).update(step_state)
+    return state
+
+
 @pytest.mark.parametrize("sm120", [False, True])
 def test_deepseek_v4_c128a_adaptive_width_has_capture_stable_stride(
     monkeypatch: pytest.MonkeyPatch,
@@ -300,18 +348,16 @@ def test_sparse_flashmla_prefill_on_the_kv_cache_at_allocation(
 
 
 def test_deepseek_v4_prefill_chunk_planning_expands_for_short_sequences():
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
-
-    metadata = DeepseekSparseSWAMetadata(
+    metadata = _swa_state(
         block_table=torch.empty(0, dtype=torch.int32),
         slot_mapping=torch.empty(0, dtype=torch.int32),
         block_size=64,
         num_prefills=5,
         prefill_seq_lens_cpu=torch.tensor([80, 96, 112, 128, 144], dtype=torch.int32),
         prefill_query_lens_cpu=torch.tensor([4, 4, 4, 4, 4], dtype=torch.int32),
-        prefill_window_size=64,
-        prefill_max_model_len=1024,
-        prefill_max_num_batched_tokens=128,
+        window_size=64,
+        max_model_len=1024,
+        max_num_batched_tokens=128,
     )
 
     chunk_plan = metadata.get_prefill_chunk_plan(compress_ratio=4, prefill_chunk_size=4)
@@ -322,8 +368,7 @@ def test_deepseek_v4_prefill_chunk_planning_expands_for_short_sequences():
 
 def test_flashinfer_sparse_indices_cache(monkeypatch):
     from vllm.models.deepseek_v4.nvidia import flashinfer_sparse as flashinfer_mod
-    from vllm.models.deepseek_v4.sparse_mla import DeepseekV4FlashMLAMetadata
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm.models.deepseek_v4.sparse_mla import DeepseekV4FlashMLABackend
 
     builder_calls = 0
 
@@ -348,8 +393,8 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         )[:, :topk_width]
         return attn
 
-    def make_swa_metadata():
-        return DeepseekSparseSWAMetadata(
+    def make_swa_backend():
+        return _swa_state(
             block_table=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
             slot_mapping=torch.tensor([0, 1], dtype=torch.int64),
             block_size=64,
@@ -367,8 +412,9 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
             num_prefill_tokens=2,
         )
 
-    def make_flashmla_metadata():
-        return DeepseekV4FlashMLAMetadata(
+    def make_mla_backend():
+        state = object.__new__(DeepseekV4FlashMLABackend)
+        vars(state).update(
             num_reqs=2,
             max_query_len=2,
             max_seq_len=10,
@@ -387,15 +433,16 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
                 [[0, 1], [1, 2]], dtype=torch.int32
             ),
         )
+        return state
 
     swa_attn = make_attn(1, 0)
-    swa_metadata = make_swa_metadata()
+    swa_backend = make_swa_backend()
     _, _, sparse_indices_first, sparse_lens_first = (
         swa_attn._build_sparse_index_metadata(
             kv_cache=None,
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=swa_metadata,
-            attn_metadata=None,
+            swa_backend=swa_backend,
+            mla_backend=None,
             swa_only=True,
         )
     )
@@ -403,8 +450,8 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         swa_attn._build_sparse_index_metadata(
             kv_cache=None,
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=swa_metadata,
-            attn_metadata=None,
+            swa_backend=swa_backend,
+            mla_backend=None,
             swa_only=True,
         )
     )
@@ -413,14 +460,14 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
     assert sparse_lens_first is sparse_lens_second
 
     c128a_attn = make_attn(128, 2)
-    c128a_metadata = make_swa_metadata()
-    c128a_flashmla_md = make_flashmla_metadata()
+    c128a_swa_backend = make_swa_backend()
+    c128a_mla_backend = make_mla_backend()
     _, _, sparse_indices_first, sparse_lens_first = (
         c128a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c128a_metadata,
-            attn_metadata=c128a_flashmla_md,
+            swa_backend=c128a_swa_backend,
+            mla_backend=c128a_mla_backend,
             swa_only=False,
         )
     )
@@ -428,8 +475,8 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         c128a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c128a_metadata,
-            attn_metadata=c128a_flashmla_md,
+            swa_backend=c128a_swa_backend,
+            mla_backend=c128a_mla_backend,
             swa_only=False,
         )
     )
@@ -439,17 +486,17 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
     assert sparse_lens_first is sparse_lens_second
 
     c4a_attn = make_attn(4, 2)
-    c4a_metadata = make_swa_metadata()
-    c4a_flashmla_md = make_flashmla_metadata()
-    c4a_flashmla_md.c128a_global_decode_topk_indices = None
-    c4a_flashmla_md.c128a_decode_topk_lens = None
-    c4a_flashmla_md.c128a_prefill_topk_indices = None
+    c4a_swa_backend = make_swa_backend()
+    c4a_mla_backend = make_mla_backend()
+    c4a_mla_backend.c128a_global_decode_topk_indices = None
+    c4a_mla_backend.c128a_decode_topk_lens = None
+    c4a_mla_backend.c128a_prefill_topk_indices = None
     _, _, sparse_indices_third, sparse_lens_third = (
         c4a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c4a_metadata,
-            attn_metadata=c4a_flashmla_md,
+            swa_backend=c4a_swa_backend,
+            mla_backend=c4a_mla_backend,
             swa_only=False,
         )
     )
@@ -457,8 +504,8 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
         c4a_attn._build_sparse_index_metadata(
             kv_cache=torch.empty((1, 2, 512), dtype=torch.bfloat16),
             swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-            swa_metadata=c4a_metadata,
-            attn_metadata=c4a_flashmla_md,
+            swa_backend=c4a_swa_backend,
+            mla_backend=c4a_mla_backend,
             swa_only=False,
         )
     )
@@ -470,7 +517,6 @@ def test_flashinfer_sparse_indices_cache(monkeypatch):
 
 def test_flashinfer_sparse_index_preserves_logical_window(monkeypatch):
     from vllm.models.deepseek_v4.nvidia import flashinfer_sparse as flashinfer_mod
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     captured_shapes_and_windows: list[tuple[int, int]] = []
 
@@ -496,7 +542,7 @@ def test_flashinfer_sparse_index_preserves_logical_window(monkeypatch):
     wide_width = 8
     wide_indices = torch.full((1, wide_width), -1, dtype=torch.int32)
     wide_indices[0, :2] = torch.tensor([5, 6], dtype=torch.int32)
-    wide_metadata = DeepseekSparseSWAMetadata(
+    wide_backend = _swa_state(
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         slot_mapping=torch.tensor([0], dtype=torch.int64),
         block_size=64,
@@ -516,14 +562,14 @@ def test_flashinfer_sparse_index_preserves_logical_window(monkeypatch):
     attn._build_sparse_index_metadata(
         kv_cache=None,
         swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-        swa_metadata=wide_metadata,
-        attn_metadata=None,
+        swa_backend=wide_backend,
+        mla_backend=None,
         swa_only=True,
     )
     assert captured_shapes_and_windows == [(wide_width, attn.window_size)]
 
     empty_width = 8
-    empty_metadata = DeepseekSparseSWAMetadata(
+    empty_backend = _swa_state(
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         slot_mapping=torch.tensor([0, 1], dtype=torch.int64),
         block_size=64,
@@ -543,8 +589,8 @@ def test_flashinfer_sparse_index_preserves_logical_window(monkeypatch):
     attn._build_sparse_index_metadata(
         kv_cache=None,
         swa_k_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16),
-        swa_metadata=empty_metadata,
-        attn_metadata=None,
+        swa_backend=empty_backend,
+        mla_backend=None,
         swa_only=True,
     )
     assert captured_shapes_and_windows == [
@@ -672,7 +718,6 @@ def test_flashinfer_sparse_forward_reads_packed_kv_rows(model, page_padding):
     import importlib
 
     from vllm.platforms import current_platform
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     if not current_platform.is_device_capability_family(100):
         pytest.skip("Requires FlashInfer TRTLLM sparse MLA on SM100/SM103")
@@ -695,7 +740,7 @@ def test_flashinfer_sparse_forward_reads_packed_kv_rows(model, page_padding):
     decode_indices = torch.full((1, 128), -1, dtype=torch.int32, device=device)
     decode_indices[0, :4] = torch.arange(64, 68, dtype=torch.int32, device=device)
     query_start = torch.tensor([0, 1, 3], dtype=torch.int32)
-    metadata = DeepseekSparseSWAMetadata(
+    metadata = _swa_state(
         block_table=torch.tensor([[1], [2]], dtype=torch.int32, device=device),
         slot_mapping=torch.tensor([67, 130, 131], device=device),
         block_size=block_size,
@@ -791,7 +836,6 @@ def test_flashinfer_rope_quant_matches_unfused_o_proj():
     so both calls run over the full buffer with un-rebased cum_seq_lens_q.
     """
     from vllm.models.deepseek_v4.nvidia import flashinfer_sparse as mod
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     _skip_unless_rope_quant()
     torch.manual_seed(0)
@@ -808,7 +852,7 @@ def test_flashinfer_rope_quant_matches_unfused_o_proj():
             i * block_size, i * block_size + seq_len, device=device
         )
     query_start = torch.tensor([0, 1, 2, 5], dtype=torch.int32)
-    metadata = DeepseekSparseSWAMetadata(
+    metadata = _swa_state(
         block_table=torch.tensor([[0], [1], [2]], dtype=torch.int32, device=device),
         slot_mapping=torch.zeros(num_tokens, dtype=torch.int64, device=device),
         block_size=block_size,
@@ -848,7 +892,6 @@ def test_flashinfer_dspark_noncausal_block_sees_future_tokens(context_len):
     from vllm.v1.attention.backends.mla.compressor_utils import (
         get_dspark_swa_index_width,
     )
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
     _skip_unless_rope_quant()
     torch.manual_seed(0)
@@ -876,7 +919,7 @@ def test_flashinfer_dspark_noncausal_block_sees_future_tokens(context_len):
             positions.append(ctx + k)
     query_start = torch.arange(0, num_tokens + 1, draft, dtype=torch.int32)
     seq_lens = torch.tensor([c + draft for c in contexts], dtype=torch.int32)
-    metadata = DeepseekSparseSWAMetadata(
+    metadata = _swa_state(
         block_table=torch.arange(
             num_reqs * pages, dtype=torch.int32, device=device
         ).view(num_reqs, pages),

@@ -27,7 +27,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
     DeepseekV32IndexerPrefillMetadata,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -1581,14 +1581,11 @@ def rocm_aiter_sparse_attn_indexer(
         max_model_len, dcp_world_size, cp_interleave
     )
 
-    # careful! this will be None in dummy run
     forward_context = get_forward_context()
-    attn_metadata = forward_context.attn_metadata
     from vllm.utils.torch_utils import _resolve_layer_name
 
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
-    # assert isinstance(attn_metadata, dict)
-    if not isinstance(attn_metadata, dict):
+    if forward_context.attn_backends is None:
         # Profiling early-exit: reserve memory to account for runtime
         # allocations. Must be in the real impl, not the fake impl —
         # torch.compile calls the fake impl under FakeTensor mode where
@@ -1670,14 +1667,16 @@ def rocm_aiter_sparse_attn_indexer(
             dcp_world_size=dcp_world_size,
             cp_interleave=cp_interleave,
         )
-    layer_attn_metadata = attn_metadata[k_cache_prefix]
-    assert isinstance(layer_attn_metadata, DeepseekV32IndexerMetadata)
+    attn_backends = get_forward_context().attn_backends
+    assert not isinstance(attn_backends, list)
+    indexer_backend = (attn_backends or {}).get(k_cache_prefix)
+    assert isinstance(indexer_backend, DeepseekV32IndexerBackend)
     assert topk_indices_buffer is not None
     assert scale_fmt is not None
-    slot_mapping = layer_attn_metadata.slot_mapping
-    has_decode = layer_attn_metadata.num_decodes > 0
-    has_prefill = layer_attn_metadata.num_prefills > 0
-    num_decode_tokens = layer_attn_metadata.num_decode_tokens
+    slot_mapping = indexer_backend.slot_mapping
+    has_decode = indexer_backend.num_decodes > 0
+    has_prefill = indexer_backend.num_prefills > 0
+    num_decode_tokens = indexer_backend.num_decode_tokens
     topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
@@ -1715,7 +1714,7 @@ def rocm_aiter_sparse_attn_indexer(
         resolved_cache_layout = "NORMAL"
 
     if has_prefill:
-        prefill_metadata = layer_attn_metadata.prefill
+        prefill_metadata = indexer_backend.prefill
         assert prefill_metadata is not None
 
         workspace_manager = current_workspace_manager()
@@ -1883,7 +1882,7 @@ def rocm_aiter_sparse_attn_indexer(
         )
 
     if has_decode:
-        decode_metadata = layer_attn_metadata.decode
+        decode_metadata = indexer_backend.decode
         assert decode_metadata is not None
         # kv_cache size requirement [num_block, block_size, n_head, head_dim],
         # we only have [num_block, block_size, head_dim],
@@ -1961,7 +1960,7 @@ def rocm_aiter_sparse_attn_indexer(
         if forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
             max_compressed_seq_len = decode_max_model_len
         else:
-            max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
+            max_compressed_seq_len = indexer_backend.max_seq_len // compress_ratio
         if rocm_aiter_ops.is_indexer_top_k_supported(
             is_prefill=False,
             compress_ratio=compress_ratio,

@@ -5,18 +5,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
-from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonBackend,
     SparseMLACommonImpl,
-    SparseMLACommonMetadata,
-    SparseMLACommonMetadataBuilder,
 )
-from vllm.v1.attention.backend import (
-    AttentionBackend,
-    AttentionCGSupport,
-    AttentionLayer,
-)
+from vllm.v1.attention.backend import AttentionLayer
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
@@ -28,7 +22,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
 
 
-class XPUMLASparseBackend(AttentionBackend):
+class XPUMLASparseBackend(SparseMLACommonBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -43,14 +37,6 @@ class XPUMLASparseBackend(AttentionBackend):
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         return align_blocks_to_rows(spec)
-
-    @staticmethod
-    def get_metadata_cls() -> type["XPUMLASparseMetadata"]:
-        return XPUMLASparseMetadata
-
-    @staticmethod
-    def get_builder_cls() -> type["XPUMLASparseMetadataBuilder"]:
-        return XPUMLASparseMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type["XPUMLASparseImpl"]:
@@ -69,26 +55,7 @@ class XPUMLASparseBackend(AttentionBackend):
         return [576]
 
 
-class XPUMLASparseMetadata(SparseMLACommonMetadata):
-    pass
-
-
-class XPUMLASparseMetadataBuilder(SparseMLACommonMetadataBuilder[XPUMLASparseMetadata]):
-    metadata_cls = XPUMLASparseMetadata
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1)
-
-
-class XPUMLASparseImpl(SparseMLACommonImpl[XPUMLASparseMetadata]):
+class XPUMLASparseImpl(SparseMLACommonImpl):
     # No dense-MHA prefill on XPU yet: prefills run the top-k sparse MQA path,
     # like decodes.
     supports_dense_mha_prefill = False

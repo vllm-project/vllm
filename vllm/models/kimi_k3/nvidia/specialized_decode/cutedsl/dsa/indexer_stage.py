@@ -122,12 +122,14 @@ class IndexerStage:
         )
 
         indexer, n = self.indexer, self.local_topk
-        index_md: Any = get_forward_context().attn_metadata[indexer.k_cache.prefix]
-        decode, rows = index_md.decode, index_md.num_decode_tokens
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        indexer_backend: Any = (attn_backends or {}).get(indexer.k_cache.prefix)
+        decode, rows = indexer_backend.decode, indexer_backend.num_decode_tokens
         if (
             decode is None
             or decode.global_seq_lens is None
-            or index_md.num_prefills
+            or indexer_backend.num_prefills
             or not 0 < rows <= batch
             or decode.requires_padding
             or rows % decode.decode_lens.shape[0]

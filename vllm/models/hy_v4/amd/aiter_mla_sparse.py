@@ -13,7 +13,7 @@ without a host sync.
 `HYV4ShardQAiterMLASparseBackend` adds full-head sinks for ShardQ prefill.
 """
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -25,6 +25,9 @@ from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
     ROCMAiterMLASparseImpl,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
 logger = init_logger(__name__)
 
@@ -86,24 +89,8 @@ def pack_live_indices_(indices: torch.Tensor) -> torch.Tensor:
     return counts
 
 
-class HYV4AiterMLASparseImpl(ROCMAiterMLASparseImpl):
-    """Sparse MLA that packs and counts each top-k row before reading it."""
-
-    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
-        assert self.topk_indices_buffer is not None
-        num_tokens = (q[0] if isinstance(q, tuple) else q).shape[0]
-        counts = pack_live_indices_(self.topk_indices_buffer[:num_tokens])
-        indptr = attn_metadata.paged_kv_indptr
-        torch.cumsum(counts, dim=0, out=indptr[1 : num_tokens + 1])
-        tail = indptr[num_tokens + 1 :]
-        tail.copy_(indptr[num_tokens].expand_as(tail))
-        return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
-
-
 class HYV4AiterMLASparseBackend(ROCMAiterMLASparseBackend):
-    @staticmethod
-    def get_impl_cls():
-        return HYV4AiterMLASparseImpl
+    """Sparse MLA that packs and counts each top-k row before reading it."""
 
     @classmethod
     def supports_pcp(cls):
@@ -112,6 +99,22 @@ class HYV4AiterMLASparseBackend(ROCMAiterMLASparseBackend):
     @classmethod
     def supports_dcp(cls):
         return False
+
+    def forward_mqa(
+        self,
+        layer: "MLAAttention",
+        impl: ROCMAiterMLASparseImpl,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert impl.topk_indices_buffer is not None
+        num_tokens = (q[0] if isinstance(q, tuple) else q).shape[0]
+        counts = pack_live_indices_(impl.topk_indices_buffer[:num_tokens])
+        indptr = self.paged_kv_indptr
+        torch.cumsum(counts, dim=0, out=indptr[1 : num_tokens + 1])
+        tail = indptr[num_tokens + 1 :]
+        tail.copy_(indptr[num_tokens].expand_as(tail))
+        return super().forward_mqa(layer, impl, q, kv_c_and_k_pe_cache)
 
 
 class HYV4ShardQAiterMLASparseImpl(ROCMAiterMLASparseImpl):

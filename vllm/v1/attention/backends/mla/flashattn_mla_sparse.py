@@ -2,22 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from dataclasses import dataclass
 from functools import cache
 from typing import Any, ClassVar
 
 import torch
 
-from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonBackend,
     SparseMLACommonImpl,
-    SparseMLACommonMetadata,
-    SparseMLACommonMetadataBuilder,
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     AttentionCGSupport,
     AttentionLayer,
     MLAAttentionImpl,
@@ -27,18 +23,16 @@ from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseImpl,
     FlashInferMLASparseTRTLLMBackend,
-    FlashInferMLASparseTRTLLMMetadataBuilder,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
 )
-from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 
 
-class FlashAttnMLASparseBackend(AttentionBackend):
+class FlashAttnMLASparseBackend(SparseMLACommonBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -61,10 +55,6 @@ class FlashAttnMLASparseBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "FLASH_ATTN_MLA_SPARSE"
-
-    @staticmethod
-    def get_builder_cls() -> type["FlashAttnMLASparseMetadataBuilder"]:
-        return FlashAttnMLASparseMetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[MLAAttentionImpl[Any]]:
@@ -119,49 +109,22 @@ class FlashAttnMLASparseBackend(AttentionBackend):
                 return "FlashAttention MLA Sparse requires model with index_topk"
         return None
 
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
 
-@dataclass
-class FlashAttnMLASparseMetadata(SparseMLACommonMetadata):
-    pass
-
-
-class FlashAttnMLASparseMetadataBuilder(
-    SparseMLACommonMetadataBuilder[FlashAttnMLASparseMetadata]
-):
-    metadata_cls = FlashAttnMLASparseMetadata
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
+    def _decode_threshold(self) -> int:
         num_q_heads = self.model_config.get_num_attention_heads(
-            vllm_config.parallel_config
+            self.vllm_config.parallel_config
         )
         threshold = {16: 128, 32: 128, 64: 256, 128: 256}.get(num_q_heads, 256)
-        self._init_reorder_batch_threshold(threshold, supports_spec_as_decode=True)
-        self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+        return self._spec_decode_threshold(threshold)
 
-    def update_draft_decode_metadata(self, metadata: SparseMLACommonMetadata) -> None:
-        num_tokens = metadata.num_decode_tokens
-        if num_tokens == 0:
-            return
-        # Everything else is a view of runner buffers; the per-token request
-        # map is a builder buffer that build() filled for the captured batch.
-        compute_token_to_req_indices(
-            metadata.query_start_loc,
-            metadata.req_id_per_token,
-            num_tokens,
-            num_tokens,
-        )
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        return self.dcp_world_size == 1
 
 
-class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
+class FlashAttnMLASparseImpl(SparseMLACommonImpl):
     group_conversion_decode_only: ClassVar[bool] = True
     supports_shardq: ClassVar[bool] = True
 
@@ -279,7 +242,12 @@ def _fa4_cute_mla_available() -> str | None:
 
 
 class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
-    """FA4 for is_decode kernel calls; trtllm-gen for the rest."""
+    """FA4 for is_decode kernel calls; trtllm-gen for the rest.
+
+    The trtllm-gen UNIFORM_BATCH support and varlen decode bound also fit FA4,
+    which runs one query row per token and bakes the row count into its varlen
+    scalars.
+    """
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     # The qv kernel asserts every descale is None: BF16 KV cache only.
@@ -292,10 +260,6 @@ class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
     @staticmethod
     def get_name() -> str:
         return "FLASH_ATTN_MLA_SPARSE_FA4"
-
-    @staticmethod
-    def get_builder_cls() -> type["FlashAttnMLASparseFA4MetadataBuilder"]:
-        return FlashAttnMLASparseFA4MetadataBuilder
 
     @staticmethod
     def get_impl_cls() -> type[MLAAttentionImpl[Any]]:
@@ -346,14 +310,6 @@ class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
                     f"got num_heads={num_heads} * dcp_size={dcp_size}"
                 )
         return super().supports_combination(*args, **kwargs)
-
-
-class FlashAttnMLASparseFA4MetadataBuilder(FlashInferMLASparseTRTLLMMetadataBuilder):
-    """The trtllm-gen builder, for the prefill lane's DCP workspace pre-size.
-
-    Its UNIFORM_BATCH support and varlen decode bound also fit FA4, which runs
-    one query row per token and bakes the row count into its varlen scalars.
-    """
 
 
 @cache

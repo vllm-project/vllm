@@ -13,7 +13,7 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_fp8_paged_mqa_logits
 
-from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
+from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolBackend, IndexPoolCache
 from .indexpool_ops import (
     INDEX_DIM,
     expand_groups,
@@ -90,19 +90,19 @@ class FlashCompressedIndexer(nn.Module):
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
         output.fill_(-1)
-        metadata = get_forward_context().attn_metadata
-        if metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return output
-        if not isinstance(metadata, dict):
-            raise TypeError("IndexPool requires per-layer metadata")
-        km = metadata[self.k_cache.prefix]
-        tm = metadata[self.tail_cache.prefix]
-        if not isinstance(km, IndexPoolMetadata) or not isinstance(
-            tm, IndexPoolMetadata
+        if not isinstance(attn_backends, dict):
+            raise TypeError("IndexPool requires per-layer attention backends")
+        k_cache_backend = attn_backends[self.k_cache.prefix]
+        tail_backend = attn_backends[self.tail_cache.prefix]
+        if not isinstance(k_cache_backend, IndexPoolBackend) or not isinstance(
+            tail_backend, IndexPoolBackend
         ):
-            raise TypeError("IndexPool cache metadata has an incompatible type")
-        tokens = km.num_actual_tokens
-        if tokens == 0 or km.seq_lens.numel() == 0:
+            raise TypeError("IndexPool cache backend has an incompatible type")
+        tokens = k_cache_backend.num_actual_tokens
+        if tokens == 0 or k_cache_backend.seq_lens.numel() == 0:
             return output
         keys = self.token_key_norm(
             self.token_key_projection(hidden_states)[0]
@@ -122,9 +122,9 @@ class FlashCompressedIndexer(nn.Module):
             keys,
             positions,
             tail,
-            tm.block_table,
-            km.query_start_loc,
-            km.seq_lens,
+            tail_backend.block_table,
+            k_cache_backend.query_start_loc,
+            k_cache_backend.seq_lens,
             tokens,
             self.ratio,
         )
@@ -144,10 +144,21 @@ class FlashCompressedIndexer(nn.Module):
                 )
             )
             write_pool(
-                cache, km.block_table, group_owner, groups, group_live, quant, scales
+                cache,
+                k_cache_backend.block_table,
+                group_owner,
+                groups,
+                group_live,
+                quant,
+                scales,
             )
         write_tails(
-            keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens
+            keys,
+            positions,
+            tail,
+            tail_backend.block_table,
+            k_cache_backend.query_start_loc,
+            k_cache_backend.seq_lens,
         )
         query = self.query_projection(q_c)[0][:tokens].reshape(
             tokens, self.num_heads, INDEX_DIM
@@ -178,7 +189,7 @@ class FlashCompressedIndexer(nn.Module):
         max_seq_len = (
             self.max_model_len
             if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
-            else km.max_seq_len
+            else k_cache_backend.max_seq_len
         )
         width = max(
             POOL_PAGE_SIZE,
@@ -191,7 +202,7 @@ class FlashCompressedIndexer(nn.Module):
             end = min(tokens, begin + chunk)
             bounds = upper[begin:end]
             lengths = bounds.clamp_min(1).int()[:, None].contiguous()
-            table = km.block_table[owner[begin:end]].contiguous()
+            table = k_cache_backend.block_table[owner[begin:end]].contiguous()
             logits = rocm_fp8_paged_mqa_logits(
                 quant_q[begin:end].contiguous(),
                 cache.unsqueeze(2),

@@ -56,8 +56,8 @@ from vllm.v1.worker.workspace import (
 if TYPE_CHECKING:
     from vllm.v1.attention.ops.rocm_octave_rdna4.hip import HipOctave
 
-from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
-from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
+from ..common.qsa import Qwen4ExpQSACommonBackend
+from ..common.qsa_indexer import QSAIndexerBackend, qsa_kv_cache_dtype
 from . import model
 from .qsa_indexer import QSAIndexer
 
@@ -110,48 +110,6 @@ _OCTAVE_WINDOW_ENTRIES = 16384
 _OCTAVE_SINK_ENTRIES = 2048
 
 
-class Qwen4ExpROCmQSAMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
-    """Reserve the Octave workspace for ROCm QSA."""
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # Layers run one after another, so they share one set of Octave
-        # split-KV partials; reserve it before the workspace is locked.
-        if kv_cache_spec.kv_quant_mode.is_octave and is_workspace_manager_initialized():
-            num_heads = vllm_config.model_config.get_num_attention_heads(
-                vllm_config.parallel_config
-            )
-            rdna4 = _on_rdna4()
-            wmma = rdna4 and _rdna4_sparse_wmma_geometry(
-                kv_cache_spec.head_size,
-                rocm_octave.registered_rope_dim(kv_cache_spec.head_size),
-                num_heads,
-                kv_cache_spec.num_kv_heads,
-            )
-            numel = (
-                _octave_mid_o_capacity(vllm_config, wmma=wmma)
-                * num_heads
-                * (kv_cache_spec.head_size + 2)
-            )
-            if rdna4:
-                output_shape = (
-                    vllm_config.scheduler_config.max_num_batched_tokens,
-                    num_heads,
-                    kv_cache_spec.head_size,
-                )
-                current_workspace_manager().get_simultaneous(
-                    ((numel,), torch.float32), (output_shape, torch.float32)
-                )
-            else:
-                current_workspace_manager().get_simultaneous(((numel,), torch.float32))
-
-
 _OCTAVE_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "octave_k3v4",
     "octave_k3v3",
@@ -168,7 +126,7 @@ _QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
 )
 
 
-class Qwen4ExpQSABackend(AttentionBackend):
+class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
     """Full-attention backend used by the merged QSA owner.
 
     With an Octave `kv_cache_dtype` the main K/V cache holds one packed
@@ -204,10 +162,6 @@ class Qwen4ExpQSABackend(AttentionBackend):
     def get_impl_cls() -> type[Qwen4ExpQSAImpl]:
         return Qwen4ExpQSAImpl
 
-    @staticmethod
-    def get_builder_cls() -> type[Qwen4ExpROCmQSAMetadataBuilder]:
-        return Qwen4ExpROCmQSAMetadataBuilder
-
     @classmethod
     def is_sparse(cls) -> bool:
         return True
@@ -218,8 +172,150 @@ class Qwen4ExpQSABackend(AttentionBackend):
         # matches the GPU prefix cache; see test_gsm8k_offloading.py.
         return True
 
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Layers run one after another, so they share one set of Octave
+        # split-KV partials; reserve it before the workspace is locked.
+        if kv_cache_spec.kv_quant_mode.is_octave and is_workspace_manager_initialized():
+            num_heads = vllm_config.model_config.get_num_attention_heads(
+                vllm_config.parallel_config
+            )
+            rdna4 = _on_rdna4()
+            wmma = rdna4 and _rdna4_sparse_wmma_geometry(
+                kv_cache_spec.head_size,
+                rocm_octave.registered_rope_dim(kv_cache_spec.head_size),
+                num_heads,
+                kv_cache_spec.num_kv_heads,
+            )
+            numel = (
+                _octave_mid_o_capacity(vllm_config, wmma=wmma)
+                * num_heads
+                * (kv_cache_spec.head_size + 2)
+            )
+            if rdna4:
+                output_shape = (
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    num_heads,
+                    kv_cache_spec.head_size,
+                )
+                current_workspace_manager().get_simultaneous(
+                    ((numel,), torch.float32), (output_shape, torch.float32)
+                )
+            else:
+                current_workspace_manager().get_simultaneous(((numel,), torch.float32))
 
-class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+    def forward_qsa(
+        self,
+        layer: Qwen4ExpQSAAttention,
+        impl: Qwen4ExpQSAImpl,
+        query: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        token_to_req: torch.Tensor,
+    ) -> None:
+        """Run sparse attention over the owner's indexer-selected K/V rows."""
+        num_tokens = self.num_actual_tokens
+        output.zero_()
+        if num_tokens == 0:
+            return
+
+        topk_buffer = getattr(layer, "topk_indices_buffer", None)
+        if topk_buffer is None:
+            raise RuntimeError("QSA owner did not provide its top-k buffer")
+        logical_indices = topk_buffer[:num_tokens]
+        token_to_req = token_to_req[:num_tokens]
+        if impl.octave_fmt is not None:
+            assert impl._octave_positions is not None
+            signs = impl._octave_sign_bits(query.device)
+            mid_o, splits, fp32_output = impl._octave_buffers(num_tokens, query.device)
+            if impl._octave_rdna4 is not None:
+                assert fp32_output is not None
+                impl._octave_rdna4.decode_sparse(
+                    query[:num_tokens],
+                    layer.kv_cache,
+                    self.block_table,
+                    token_to_req,
+                    logical_indices,
+                    signs,
+                    impl.kv_cache_dtype,
+                    positions=impl._octave_positions[:num_tokens],
+                    wtab=impl._wtab,
+                    wtags=impl._wtags,
+                    stab=impl._stab,
+                    stags=impl._stags,
+                    scale=impl.scale,
+                    splits=splits,
+                    out=fp32_output,
+                    scratch=mid_o,
+                )
+                output[:num_tokens].copy_(fp32_output)
+                return
+            assert mid_o is not None
+            torch.ops._C.octave_decode_sparse(
+                output[:num_tokens],
+                query[:num_tokens],
+                layer.kv_cache,
+                self.block_table,
+                token_to_req,
+                logical_indices,
+                mid_o,
+                signs,
+                signs,
+                impl.scale,
+                splits,
+                impl.octave_fmt.kernel_code,
+                impl._octave_positions[:num_tokens],
+                impl._wtab,
+                impl._wtags,
+                impl._stab,
+                impl._stags,
+            )
+            return
+        key_cache, value_cache = layer.kv_cache.transpose(1, 2).split(
+            impl.head_size, dim=-1
+        )
+        key_cache = canonicalize_singleton_dim_strides(key_cache)
+        value_cache = canonicalize_singleton_dim_strides(value_cache)
+        if impl.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            assert key_cache.dtype == torch.uint8, (
+                "fp8 KV cache must be uint8 storage; a config mismatch would "
+                "silently double the view's shape"
+            )
+            fp8_dtype = current_platform.fp8_dtype()
+            key_cache = key_cache.view(fp8_dtype)
+            value_cache = value_cache.view(fp8_dtype)
+        if query.dtype not in _QSA_DTYPES:
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16 queries")
+        if key_cache.dtype not in _QSA_DTYPES and (
+            layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
+        ):
+            raise NotImplementedError(
+                "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
+                "the AMD path (the NVIDIA port's host-side dequant fold is "
+                "not yet ported here). Use bf16 KV caches or unit scales."
+            )
+
+        from .ops.qsa import qsa_sparse_paged_attention
+
+        qsa_sparse_paged_attention(
+            query[:num_tokens],
+            key_cache,
+            value_cache,
+            logical_indices,
+            self.block_table,
+            token_to_req,
+            output[:num_tokens],
+        )
+
+
+class Qwen4ExpQSAImpl(AttentionImplBase):
     """Run paged sparse GQA with Triton or native Octave HIP kernels."""
 
     def __init__(
@@ -411,109 +507,6 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             self._slocks,
         )
 
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: Qwen4ExpQSAMetadata,
-        output: torch.Tensor,
-        *,
-        token_to_req: torch.Tensor,
-    ) -> torch.Tensor:
-        """Run sparse attention over the owner's indexer-selected K/V rows."""
-        num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
-        if num_tokens == 0:
-            return output
-
-        topk_buffer = getattr(layer, "topk_indices_buffer", None)
-        if topk_buffer is None:
-            raise RuntimeError("QSA owner did not provide its top-k buffer")
-        logical_indices = topk_buffer[:num_tokens]
-        token_to_req = token_to_req[:num_tokens]
-        if self.octave_fmt is not None:
-            assert self._octave_positions is not None
-            signs = self._octave_sign_bits(query.device)
-            mid_o, splits, fp32_output = self._octave_buffers(num_tokens, query.device)
-            if self._octave_rdna4 is not None:
-                assert fp32_output is not None
-                self._octave_rdna4.decode_sparse(
-                    query[:num_tokens],
-                    kv_cache,
-                    attn_metadata.block_table,
-                    token_to_req,
-                    logical_indices,
-                    signs,
-                    self.kv_cache_dtype,
-                    positions=self._octave_positions[:num_tokens],
-                    wtab=self._wtab,
-                    wtags=self._wtags,
-                    stab=self._stab,
-                    stags=self._stags,
-                    scale=self.scale,
-                    splits=splits,
-                    out=fp32_output,
-                    scratch=mid_o,
-                )
-                output[:num_tokens].copy_(fp32_output)
-                return output
-            assert mid_o is not None
-            torch.ops._C.octave_decode_sparse(
-                output[:num_tokens],
-                query[:num_tokens],
-                kv_cache,
-                attn_metadata.block_table,
-                token_to_req,
-                logical_indices,
-                mid_o,
-                signs,
-                signs,
-                self.scale,
-                splits,
-                self.octave_fmt.kernel_code,
-                self._octave_positions[:num_tokens],
-                self._wtab,
-                self._wtags,
-                self._stab,
-                self._stags,
-            )
-            return output
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        key_cache = canonicalize_singleton_dim_strides(key_cache)
-        value_cache = canonicalize_singleton_dim_strides(value_cache)
-        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            assert key_cache.dtype == torch.uint8, (
-                "fp8 KV cache must be uint8 storage; a config mismatch would "
-                "silently double the view's shape"
-            )
-            fp8_dtype = current_platform.fp8_dtype()
-            key_cache = key_cache.view(fp8_dtype)
-            value_cache = value_cache.view(fp8_dtype)
-        if query.dtype not in _QSA_DTYPES:
-            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16 queries")
-        if key_cache.dtype not in _QSA_DTYPES and (
-            layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
-        ):
-            raise NotImplementedError(
-                "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
-                "the AMD path (the NVIDIA port's host-side dequant fold is "
-                "not yet ported here). Use bf16 KV caches or unit scales."
-            )
-
-        from .ops.qsa import qsa_sparse_paged_attention
-
-        qsa_sparse_paged_attention(
-            query[:num_tokens],
-            key_cache,
-            value_cache,
-            logical_indices,
-            attn_metadata.block_table,
-            token_to_req,
-            output[:num_tokens],
-        )
-        return output
-
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA indexer branch."""
@@ -625,7 +618,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16, FP16, FP8-e4m3, or Octave main KV cache"
             )
-        self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
 
@@ -700,22 +692,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> None:
         # query/key/value are None when the fused prepare runs inside the
         # indexer launch, which then writes the gate into ``gate``.
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if isinstance(attn_backends, list):
+            attn_backends = attn_backends[0]
+        if attn_backends is None:
             output.zero_()
             if gate is not None:
                 gate.zero_()
             return
-        main_metadata = cast(Qwen4ExpQSAMetadata, metadata[self.layer_name])
+        backend = cast(Qwen4ExpQSABackend, attn_backends[self.layer_name])
         if self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
-        num_tokens = main_metadata.num_actual_tokens
-        indexer_metadata = cast(
-            QSAIndexerMetadata,
-            metadata[self.indexer.raw_key_cache.prefix],
+        num_tokens = backend.num_actual_tokens
+        indexer_backend = cast(
+            QSAIndexerBackend,
+            attn_backends[self.indexer.raw_key_cache.prefix],
         )
         selected, main_outputs = self.indexer(
             hidden_states,
@@ -723,7 +715,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.topk_indices_buffer[:num_tokens],
             attn=self,
             qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
+            slot_mapping=backend.slot_mapping,
             gate_out=gate,
         )
         if selected.shape != (
@@ -741,8 +733,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 key,
                 value,
                 self.kv_cache,
-                main_metadata.slot_mapping,
-                positions=indexer_metadata.logical_positions,
+                backend.slot_mapping,
+                positions=indexer_backend.logical_positions,
             )
         else:
             query, _ = main_outputs
@@ -751,13 +743,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             assert gate is not None
             gate[num_tokens:].zero_()
         assert query is not None
-        impl.forward(
-            self,
-            query,
-            self.kv_cache,
-            main_metadata,
-            output,
-            token_to_req=indexer_metadata.token_to_req,
+        backend.forward_qsa(
+            self, impl, query, output, token_to_req=indexer_backend.token_to_req
         )
 
     def attend_gated(

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -42,7 +41,10 @@ def _rocm_sink_check(layer, rank, world, device):
     local heads and, from a graph captured once, the reloaded full sinks to
     ShardQ's all-head query."""
     from vllm import _custom_ops as ops
-    from vllm.models.hy_v4.amd.aiter_mla_sparse import HYV4ShardQAiterMLASparseImpl
+    from vllm.models.hy_v4.amd.aiter_mla_sparse import (
+        HYV4ShardQAiterMLASparseBackend,
+        HYV4ShardQAiterMLASparseImpl,
+    )
 
     impl = layer.mla_attn.impl
     assert isinstance(impl, HYV4ShardQAiterMLASparseImpl)
@@ -75,7 +77,8 @@ def _rocm_sink_check(layer, rank, world, device):
     for i, count in enumerate(live_counts):
         topk[i, :count] = torch.randperm(num_slots, device=device)[:count]
     live = [topk[i, :count].long() for i, count in enumerate(live_counts)]
-    metadata = SimpleNamespace(
+    metadata = HYV4ShardQAiterMLASparseBackend.__new__(HYV4ShardQAiterMLASparseBackend)
+    metadata.__dict__.update(
         num_actual_tokens=num_tokens,
         num_prefills=0,
         topk_start=0,
@@ -114,13 +117,13 @@ def _rocm_sink_check(layer, rank, world, device):
         assert full is not None
         torch.testing.assert_close(full, checkpoint_sinks)
         with torch.no_grad():
-            out, _ = impl.forward_mqa(local_q, cache, metadata, layer.mla_attn)
+            out, _ = metadata.forward_mqa(layer.mla_attn, impl, local_q, cache)
             if graph is None:
-                impl.forward_mqa(full_q, cache, metadata, layer.mla_attn)
+                metadata.forward_mqa(layer.mla_attn, impl, full_q, cache)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    graph_out, _ = impl.forward_mqa(
-                        full_q, cache, metadata, layer.mla_attn
+                    graph_out, _ = metadata.forward_mqa(
+                        layer.mla_attn, impl, full_q, cache
                     )
             graph.replay()
         tol = dict(atol=2e-2, rtol=2e-2)

@@ -62,7 +62,7 @@ class SparseMLAIndexGroup:
             return
         self.logical_topk_ready.record(self._current_stream())
 
-    def prepare_for_batch(self, layer_index: int, attn_metadata: Any | None) -> None:
+    def prepare_for_batch(self, layer_index: int, backend: Any | None) -> None:
         pass
 
     def gather_fp8_prefill(
@@ -73,7 +73,7 @@ class SparseMLAIndexGroup:
         block_table: torch.Tensor,
         workspace_starts: torch.Tensor,
         batch_size: int,
-        attn_metadata: Any,
+        backend: Any,
         request_start: int,
     ) -> torch.Event | None:
         ops.cp_gather_and_upconvert_fp8_kv_cache(
@@ -89,7 +89,7 @@ class SparseMLAIndexGroup:
         self,
         layer_index: int,
         logical_topk_indices: torch.Tensor,
-        attn_metadata: Any,
+        backend: Any,
         *,
         block_stride_rows: int | None,
         return_valid_counts: bool,
@@ -98,9 +98,9 @@ class SparseMLAIndexGroup:
         return self._convert_once(
             layer_index,
             logical_topk_indices,
-            attn_metadata.req_id_per_token[: logical_topk_indices.shape[0]],
-            attn_metadata.block_table,
-            attn_metadata.block_size,
+            backend.req_id_per_token[: logical_topk_indices.shape[0]],
+            backend.block_table,
+            backend.block_size,
             block_stride_rows=block_stride_rows,
             return_valid_counts=return_valid_counts,
         )
@@ -215,22 +215,22 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         cache = self.cache(layer_index)
         return cache.runtime.hot.attention_cache
 
-    def prepare_for_batch(self, layer_index: int, attn_metadata: Any | None) -> None:
+    def prepare_for_batch(self, layer_index: int, backend: Any | None) -> None:
         if layer_index == 0:
-            self.cache(0).prepare_group_for_batch(attn_metadata)
+            self.cache(0).prepare_group_for_batch(backend)
 
     def convert_logical_to_physical_topk(
         self,
         layer_index: int,
         logical_topk_indices: torch.Tensor,
-        attn_metadata: Any,
+        backend: Any,
         *,
         block_stride_rows: int | None,
         return_valid_counts: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         cache = self.cache(layer_index)
         num_tokens = logical_topk_indices.shape[0]
-        req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
+        req_id_per_token = backend.req_id_per_token[:num_tokens]
         if num_tokens > cache.runtime.max_swap_rows or (
             cache.all_context_pages_resident
             and cache.num_decode_tokens < cache.num_actual_tokens
@@ -256,29 +256,29 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             req_id_per_token,
             block_table=source_block_table,
             logical_topk_indices=logical_topk_indices,
-            block_size=attn_metadata.block_size,
+            block_size=backend.block_size,
             return_valid_counts=return_valid_counts,
-            num_valid_rows=attn_metadata.query_start_loc[-1:],
+            num_valid_rows=backend.query_start_loc[-1:],
         )
 
     def stage_prefill_rows(
-        self, layer_index: int, kv_cache: torch.Tensor, attn_metadata: Any
+        self, layer_index: int, kv_cache: torch.Tensor, backend: Any
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cache = self.cache(layer_index)
-        prefill = attn_metadata.prefill
+        prefill = backend.prefill
         staging_plan = prefill.host_staging_plan if prefill is not None else None
         assert staging_plan is not None
         staged_cache = cache.stage_prefill_rows(kv_cache, staging_plan)
-        req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
+        req_ids = backend.req_id_per_token[backend.num_decode_tokens :]
         if staging_plan.first_request > 0:
             req_ids = req_ids - staging_plan.first_request
         return staged_cache, staging_plan.block_table, req_ids
 
     def _prefill_gather_plan(
-        self, layer_index: int, attn_metadata: Any
+        self, layer_index: int, backend: Any
     ) -> HiSparsePrefillStagingPlan:
         cache = self.cache(layer_index)
-        prefill = attn_metadata.prefill
+        prefill = backend.prefill
         plan = prefill.host_staging_plan if prefill is not None else None
         assert plan is not None
         cache.ensure_prefill_gpu_sources(plan)
@@ -293,11 +293,11 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         block_table: torch.Tensor,
         workspace_starts: torch.Tensor,
         batch_size: int,
-        attn_metadata: Any,
+        backend: Any,
         request_start: int,
     ) -> torch.Event | None:
         cache = self.cache(layer_index)
-        plan = self._prefill_gather_plan(layer_index, attn_metadata)
+        plan = self._prefill_gather_plan(layer_index, backend)
         assert cache.view is not None and plan.gpu_row_ids is not None
         row_width = source_cache.shape[-1]
         prefill_stream = self.prefill_stream

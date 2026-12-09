@@ -21,7 +21,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     _select_candidate_blocks,
 )
 from vllm.models.deepseek_v41.amd.ops import enabled, topk
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _apply_candidate_mask_strided,
@@ -103,14 +103,14 @@ def gfx942_sparse_attn_indexer(
     Like vLLM's op, this is a break of a breakable CUDA graph capture. Its
     Python runs again at every replay, so the choice between the two paths
     is made for each step and not once at capture."""
-    attn_metadata = get_forward_context().attn_metadata
-    meta = (
-        attn_metadata.get(k_cache_prefix) if isinstance(attn_metadata, dict) else None
+    attn_backends = get_forward_context().attn_backends
+    indexer_backend = (
+        attn_backends.get(k_cache_prefix) if isinstance(attn_backends, dict) else None
     )
     if (
-        not isinstance(meta, DeepseekV32IndexerMetadata)
-        or meta.num_prefills > 0
-        or meta.num_decodes == 0
+        not isinstance(indexer_backend, DeepseekV32IndexerBackend)
+        or indexer_backend.num_prefills > 0
+        or indexer_backend.num_decodes == 0
         or not skip_k_cache_insert
         or not enabled()
     ):
@@ -135,7 +135,7 @@ def gfx942_sparse_attn_indexer(
             candidate_write=candidate_write,
         )
     return _decode_step(
-        meta,
+        indexer_backend,
         hidden_states.shape[0],
         kv_cache,
         q_fp8,
@@ -151,7 +151,7 @@ def gfx942_sparse_attn_indexer(
 
 
 def _decode_step(
-    meta: DeepseekV32IndexerMetadata,
+    indexer_backend: DeepseekV32IndexerBackend,
     num_tokens: int,
     kv_cache: torch.Tensor,
     q_fp8: torch.Tensor,
@@ -169,9 +169,9 @@ def _decode_step(
     launches of topk.py in front of vLLM's ops."""
     from vllm._aiter_ops import rocm_aiter_ops
 
-    decode = meta.decode
+    decode = indexer_backend.decode
     assert decode is not None
-    num_decode_tokens = meta.num_decode_tokens
+    num_decode_tokens = indexer_backend.num_decode_tokens
     # A step whose decode rows are not padded skips vLLM's -1 fill, because
     # the decode top-k below then writes every entry of every row
     # (topk.skip_decode_fill). This saves one launch on each index layer.
@@ -287,7 +287,7 @@ def _decode_step(
     if not candidates_done:
         _decode_top_k(
             logits,
-            meta,
+            indexer_backend,
             next_n,
             topk_indices,
             topk_tokens,
@@ -320,7 +320,7 @@ def _row_bounds(
 
 def _decode_top_k(
     logits: torch.Tensor,
-    meta: DeepseekV32IndexerMetadata,
+    indexer_backend: DeepseekV32IndexerBackend,
     next_n: int,
     topk_indices: torch.Tensor,
     topk_tokens: int,
@@ -332,7 +332,7 @@ def _decode_top_k(
     that returns False, vLLM's top_k_per_row_decode."""
     from vllm._aiter_ops import rocm_aiter_ops
 
-    decode = meta.decode
+    decode = indexer_backend.decode
     assert decode is not None
     num_rows = logits.shape[0]
     # FULL graphs are not keyed by context length, so the choice of the
@@ -340,7 +340,7 @@ def _decode_top_k(
     if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL:
         max_compressed_seq_len = max_model_len
     else:
-        max_compressed_seq_len = meta.max_seq_len // compress_ratio
+        max_compressed_seq_len = indexer_backend.max_seq_len // compress_ratio
     if rocm_aiter_ops.is_indexer_top_k_supported(
         is_prefill=False,
         compress_ratio=compress_ratio,

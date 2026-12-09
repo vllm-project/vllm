@@ -10,7 +10,6 @@ import pytest
 import torch
 
 from tests.kernels.quantization.nvfp4_utils import dequant_nvfp4_kv_cache
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm import _custom_ops as ops
 from vllm.config import AttentionConfig, CUDAGraphMode
 from vllm.forward_context import ForwardContext, override_forward_context
@@ -19,8 +18,6 @@ from vllm.models.minimax_m3.common.ops.sparse_attn import (
 )
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
-    MiniMaxM3SparseMetadata,
-    MiniMaxM3SparseMetadataBuilder,
     MiniMaxM3SparsePrefillMetadata,
     MiniMaxM3SparseTritonImpl,
     select_main_backend_and_impl_cls,
@@ -42,7 +39,6 @@ from vllm.models.minimax_m3.nvidia.sparse_attention_msa import (
     MiniMaxM3SparseMSABackend,
     MiniMaxM3SparseMSADecodeMetadata,
     MiniMaxM3SparseMSAImpl,
-    MiniMaxM3SparseMSAMetadataBuilder,
     MiniMaxM3SparseMSANvfp4Backend,
     MiniMaxM3SparseMSANvfp4Impl,
 )
@@ -59,6 +55,17 @@ if not current_platform.is_device_capability_family(100):
 HEAD_DIM = 128
 BLOCK_SIZE = 128
 TOPK = 16
+
+
+def _sparse_state(**step_state) -> MiniMaxM3SparseMSABackend:
+    """An MSA backend instance holding `step_state`, without its buffers."""
+    state = object.__new__(MiniMaxM3SparseMSABackend)
+    vars(state).update(
+        dict(page16_slot_mapping=None, prefill=None, decode=None) | step_state
+    )
+    return state
+
+
 DEFAULT_QUERY_LEN = 4
 SM_SCALE = HEAD_DIM**-0.5
 
@@ -267,7 +274,7 @@ def test_msa_attention_backend_alias(
     assert config.minimax_m3_msa_decode_backend == expected
 
 
-def test_msa_backend_owns_msa_metadata_builder(
+def test_msa_selects_msa_backend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend_cls, impl_cls = select_main_backend_and_impl_cls(
@@ -292,26 +299,23 @@ def test_msa_backend_owns_msa_metadata_builder(
     assert impl_cls is MiniMaxM3SparseTritonImpl
 
 
-def test_msa_metadata_builder_prepares_cutlass_for_regular_decode(
+def test_msa_backend_prepares_cutlass_for_regular_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     batch = 16
     block_table = torch.zeros(batch, 3, dtype=torch.int32, device="cuda")
     seq_lens = torch.full((batch,), 257, dtype=torch.int32, device="cuda")
-    base_metadata = SimpleNamespace(
-        num_decodes=batch,
-        prefill=None,
-        decode=SimpleNamespace(
+
+    def base_prepare(state, *args, **kwargs) -> None:
+        state.num_decodes = batch
+        state.prefill = None
+        state.decode = SimpleNamespace(
             block_table=block_table,
             seq_lens=seq_lens,
             decode_query_len=1,
-        ),
-    )
-    monkeypatch.setattr(
-        MiniMaxM3SparseMetadataBuilder,
-        "build",
-        lambda *args, **kwargs: base_metadata,
-    )
+        )
+
+    monkeypatch.setattr(MiniMaxM3SparseBackend, "prepare", base_prepare)
     expected_metadata = object()
     monkeypatch.setattr(
         sparse_attention_msa_module,
@@ -319,27 +323,27 @@ def test_msa_metadata_builder_prepares_cutlass_for_regular_decode(
         lambda *args, **kwargs: expected_metadata,
     )
 
-    builder = object.__new__(MiniMaxM3SparseMSAMetadataBuilder)
-    builder.num_q_heads = 64
-    builder.num_kv_heads = 4
-    builder.topk_blocks = TOPK
-    builder.kv_cache_spec = SimpleNamespace(num_kv_heads=4)
-    builder.kv_cache_dtype = "fp8_e4m3"
-    builder.decode_backend = "cutlass"
-    builder.q8kv4_decode = False
-    builder.msa_cutlass_plan_cache = object()
-    builder.msa_cutlass_min_batch_size = None
-
-    metadata = builder.build(
-        0,
-        SimpleNamespace(
-            seq_lens_cpu_upper_bound=torch.full((batch,), 257, dtype=torch.int32)
-        ),
+    state = _sparse_state(
+        num_q_heads=64,
+        num_kv_heads=4,
+        topk_blocks=TOPK,
+        kv_cache_spec=SimpleNamespace(num_kv_heads=4),
+        kv_cache_dtype="fp8_e4m3",
+        decode_backend="cutlass",
+        q8kv4_decode=False,
+        msa_cutlass_plan_cache=object(),
+        msa_cutlass_min_batch_size=None,
     )
 
-    assert isinstance(metadata.decode, MiniMaxM3SparseMSADecodeMetadata)
-    assert metadata.decode.decode_query_len == 1
-    assert metadata.decode.msa_cutlass is expected_metadata
+    state.prepare(
+        SimpleNamespace(
+            seq_lens_cpu_upper_bound=torch.full((batch,), 257, dtype=torch.int32)
+        )
+    )
+
+    assert isinstance(state.decode, MiniMaxM3SparseMSADecodeMetadata)
+    assert state.decode.decode_query_len == 1
+    assert state.decode.msa_cutlass is expected_metadata
 
 
 def test_msa_nvfp4_impls_share_one_reserved_prefill_workspace(
@@ -462,7 +466,7 @@ def test_query_stays_valid_when_cutlass_plan_appears_on_replay(
         decode_query_len=1,
         msa_cutlass=None,
     )
-    metadata = MiniMaxM3SparseMetadata(
+    metadata = _sparse_state(
         seq_lens=seq_lens,
         max_seq_len=257,
         slot_mapping=slot_mapping,
@@ -475,7 +479,7 @@ def test_query_stays_valid_when_cutlass_plan_appears_on_replay(
     )
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_backends=legacy_attn_backends({layer_name: metadata}),
+        attn_backends={layer_name: metadata},
         slot_mapping={},
         cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
     )
@@ -1056,8 +1060,8 @@ def _make_prefill_metadata(
     seq_lens_list: list[int],
     block_table: torch.Tensor,
     num_kv_heads: int,
-) -> tuple[MiniMaxM3SparseMetadata, torch.Tensor]:
-    """Prefill-only metadata (chunks over cached context) and a top-k selecting
+) -> tuple[MiniMaxM3SparseMSABackend, torch.Tensor]:
+    """Prefill-only state (chunks over cached context) and a top-k selecting
     every causally visible page (<= TOPK per query), ending with the local one."""
     total_q = sum(q_lens)
     seq_lens = torch.tensor(seq_lens_list, dtype=torch.int32, device="cuda")
@@ -1076,7 +1080,7 @@ def _make_prefill_metadata(
         max_seq_len=max(seq_lens_list),
         total_kv_blocks=sum(math.ceil(n / BLOCK_SIZE) for n in seq_lens_list),
     )
-    metadata = MiniMaxM3SparseMetadata(
+    metadata = _sparse_state(
         seq_lens=seq_lens,
         max_seq_len=max(seq_lens_list),
         slot_mapping=torch.empty(total_q, dtype=torch.int64, device="cuda"),
@@ -1165,7 +1169,7 @@ def test_msa_prefill_nvfp4_matches_triton_on_dequantized_cache(
     )
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_backends=legacy_attn_backends({layer_name: metadata}),
+        attn_backends={layer_name: metadata},
         slot_mapping={},
     )
     with override_forward_context(forward_context):
@@ -1238,7 +1242,7 @@ def test_msa_prefill_reads_the_e4m3_query_over_an_fp8_cache(
     query_dtypes = _record_query_dtypes(monkeypatch, "sparse_atten_func")
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_backends=legacy_attn_backends({layer_name: metadata}),
+        attn_backends={layer_name: metadata},
         slot_mapping={},
     )
     with override_forward_context(forward_context):
@@ -1319,7 +1323,7 @@ def test_msa_triton_decode_fallback_reads_dequantized_query_fp8() -> None:
         * 0.25
     ).to(torch.float8_e4m3fn)
     num_tokens = len(seq_lens_list)
-    metadata = MiniMaxM3SparseMetadata(
+    metadata = _sparse_state(
         seq_lens=seq_lens,
         max_seq_len=max(seq_lens_list),
         slot_mapping=torch.empty(num_tokens, dtype=torch.int64, device="cuda"),
@@ -1358,7 +1362,7 @@ def test_msa_triton_decode_fallback_reads_dequantized_query_fp8() -> None:
     assert impl.use_cutlass_decode
     forward_context = ForwardContext(
         no_compile_layers={},
-        attn_backends=legacy_attn_backends({layer_name: metadata}),
+        attn_backends={layer_name: metadata},
         slot_mapping={},
     )
     with override_forward_context(forward_context):

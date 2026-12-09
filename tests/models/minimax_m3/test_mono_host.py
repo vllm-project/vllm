@@ -342,7 +342,7 @@ def _fwd(n: int, q: int = 1, reqs: int | None = None, prefills: int = 0):
     md = SimpleNamespace(decode=decode, num_prefills=prefills)
     return SimpleNamespace(
         ubatch_slices=None,
-        attn_metadata={"attn": md},
+        attn_backends={"attn": md},
         slot_mapping={"attn": torch.zeros(n, dtype=torch.int64)},
     )
 
@@ -367,7 +367,7 @@ def test_step_refusal_rejects_what_the_kernels_cannot_serve():
     assert "shorter" in _step_reason(_fwd(4, reqs=2), 4, pos)
     assert "positions" in _step_reason(_fwd(4), 4, pos.to(torch.int32))
     fwd = _fwd(4)
-    fwd.attn_metadata["attn"].decode.block_table = fwd.attn_metadata[
+    fwd.attn_backends["attn"].decode.block_table = fwd.attn_backends[
         "attn"
     ].decode.block_table.t()
     assert "contiguous" in _step_reason(fwd, 4, pos)

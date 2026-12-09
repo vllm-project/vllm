@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which deployments record the attention metadata builds of FULL decode steps
-on SM80 and SM90, and that every metadata builder of their layers is one the
-recording accepts."""
+on SM80 and SM90, and that every backend of their layers is one the recording
+accepts."""
 
 from types import SimpleNamespace
 
@@ -22,7 +22,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.attention import 
     DeepseekV41HopperAttention,
 )
 from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime.metadata_graphs import (  # noqa: E501
-    _recordable_builders,
+    _recordable_backends,
 )
 from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
 
@@ -73,5 +73,5 @@ def test_other_deployments_build_eagerly(monkeypatch, config):
         CompressorBackend,
     ],
 )
-def test_sm80_and_sm90_builders_are_recordable(backend):
-    assert backend.get_builder_cls() in _recordable_builders()
+def test_sm80_and_sm90_backends_are_recordable(backend):
+    assert backend in _recordable_backends()

@@ -152,8 +152,8 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
 these to the model state's methods. Off gfx950, or without `--monokernel`,
 every override defers to the parent.
 
-- `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
-  one launch (`swa_group_meta.py`) in place of the builders' own launches.
+- `_prepare_attn_backends` writes the decode SWA state of every SWA group in
+  one launch (`swa_group_meta.py`) in place of the backends' own launches.
 - `custom_sampler` / `compute_sample_logits`: the fused LM head. On a decode
   step it runs vLLM's local-shard GEMM, `lm_head/kernels.local_pick` (greedy
   pick, vLLM's keyed Gumbel draw, or R draws for the top-p rejection test), one

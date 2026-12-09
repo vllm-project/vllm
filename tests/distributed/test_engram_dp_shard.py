@@ -25,7 +25,6 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import (
     EngramConfig,
     VllmConfig,
@@ -1033,7 +1032,7 @@ def _check_dummy_hash_model_forward(
             model_ops, "mhc_post_tilelang", lambda hidden, *args: hidden, raising=False
         )
         with set_forward_context(
-            legacy_attn_backends(metadata),
+            metadata,
             vllm_config,
             num_tokens=tokens,
             num_tokens_across_dp=torch.full(

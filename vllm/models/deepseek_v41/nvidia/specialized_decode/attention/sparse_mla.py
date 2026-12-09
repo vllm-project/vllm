@@ -25,13 +25,16 @@ TRTLLM-gen: it spreads a token's columns over one CTA per 128 instead of at most
 
 import inspect
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import torch
 
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4SparseMLABackend,
+    DeepseekV41SparseSWABackend,
+)
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 
 from ...flashinfer_sparse import (
@@ -45,9 +48,6 @@ from .sparse_mla_cute import (
 )
 
 logger = init_logger(__name__)
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
 # (sparse_indices, sparse_topk_lens) of one step, SWA group and key.
 SparseIndexTable = tuple[torch.Tensor, torch.Tensor]
@@ -224,30 +224,30 @@ class SparseIndexTables:
         attn: DeepseekV4FlashInferMLAAttention,
         kv_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_backend: DeepseekV41SparseSWABackend,
+        mla_backend: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """`attn._build_sparse_index_metadata`, on the step's shared tables."""
         key = self.keys[attn]
-        table = self._tables.get((id(swa_metadata), key))
+        table = self._tables.get((id(swa_backend), key))
         if table is None:
             compressed_kv_cache, seq_lens, indices, lens = (
                 attn._build_sparse_index_metadata(
-                    kv_cache, swa_k_cache, swa_metadata, attn_metadata, swa_only
+                    kv_cache, swa_k_cache, swa_backend, mla_backend, swa_only
                 )
             )
-            self._store(swa_metadata, key, (indices, lens))
-            self._fork(attn, key, kv_cache, swa_metadata, attn_metadata, swa_only)
+            self._store(swa_backend, key, (indices, lens))
+            self._fork(attn, key, kv_cache, swa_backend, mla_backend, swa_only)
             return compressed_kv_cache, seq_lens, indices, lens
-        event = self._pending.get((id(swa_metadata), key))
+        event = self._pending.get((id(swa_backend), key))
         if event is not None:
             torch.cuda.current_stream().wait_event(event)
-        assert swa_metadata.seq_lens is not None
-        num_reqs = swa_metadata.num_decodes + swa_metadata.num_prefills
+        assert swa_backend.seq_lens is not None
+        num_reqs = swa_backend.num_decodes + swa_backend.num_prefills
         compressed_kv_cache = swa_k_cache if swa_only else kv_cache
         assert compressed_kv_cache is not None
-        return compressed_kv_cache, swa_metadata.seq_lens[:num_reqs], *table
+        return compressed_kv_cache, swa_backend.seq_lens[:num_reqs], *table
 
     def join(self) -> None:
         """Make the current stream wait for every build since the last join."""
@@ -258,11 +258,11 @@ class SparseIndexTables:
 
     def _store(
         self,
-        swa_metadata: "DeepseekSparseSWAMetadata",
+        swa_backend: DeepseekV41SparseSWABackend,
         key: str,
         table: SparseIndexTable,
     ) -> None:
-        group = id(swa_metadata)
+        group = id(swa_backend)
         if key != "swa_only":
             # Runs of a key are consecutive, so a new key ends the group's
             # previous one; drop its table to bound memory.
@@ -276,30 +276,30 @@ class SparseIndexTables:
         attn: DeepseekV4FlashInferMLAAttention,
         key: str,
         kv_cache: torch.Tensor | None,
-        swa_metadata: "DeepseekSparseSWAMetadata",
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_backend: DeepseekV41SparseSWABackend,
+        mla_backend: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
     ) -> None:
         """Build, on `stream`, the tables of the other KV-cache groups whose
         later layers of the run look `key` up: for each group, the build its
         first such layer would run on a miss. The key fixes the compressed
         cache and its metadata, so these are `attn`'s."""
-        by_layer = get_forward_context().attn_metadata
-        assert isinstance(by_layer, dict)
+        attn_backends = get_forward_context().attn_backends
+        assert isinstance(attn_backends, dict)
         builds: list[
-            tuple[DeepseekV4FlashInferMLAAttention, DeepseekSparseSWAMetadata]
+            tuple[DeepseekV4FlashInferMLAAttention, DeepseekV41SparseSWABackend]
         ] = []
-        seen = {id(swa_metadata)}
+        seen = {id(swa_backend)}
         for follower in self.followers[attn]:
-            metadata = cast(
-                "DeepseekSparseSWAMetadata | None",
-                by_layer.get(follower.swa_cache_layer.prefix),
+            follower_backend = cast(
+                DeepseekV41SparseSWABackend | None,
+                attn_backends.get(follower.swa_cache_layer.prefix),
             )
-            if metadata is None or id(metadata) in seen:
+            if follower_backend is None or id(follower_backend) in seen:
                 continue
-            seen.add(id(metadata))
-            if (id(metadata), key) not in self._tables:
-                builds.append((follower, metadata))
+            seen.add(id(follower_backend))
+            if (id(follower_backend), key) not in self._tables:
+                builds.append((follower, follower_backend))
         if not builds:
             return
         main = torch.cuda.current_stream()
@@ -307,19 +307,19 @@ class SparseIndexTables:
         self._forked = True
         try:
             with torch.cuda.stream(self.stream):
-                for event, (follower, metadata) in zip(self._events, builds):
+                for event, (follower, follower_backend) in zip(self._events, builds):
                     *_, indices, lens = follower._build_sparse_index_metadata(
                         kv_cache,
                         follower.swa_cache_layer.kv_cache,
-                        metadata,
-                        attn_metadata,
+                        follower_backend,
+                        mla_backend,
                         swa_only,
                     )
                     event.record(self.stream)
                     indices.record_stream(main)
                     lens.record_stream(main)
-                    self._store(metadata, key, (indices, lens))
-                    self._pending[(id(metadata), key)] = event
+                    self._store(follower_backend, key, (indices, lens))
+                    self._pending[(id(follower_backend), key)] = event
         except BaseException:
             # Rejoin so that a capture reports this error, not unjoined work.
             self.join()
@@ -339,20 +339,20 @@ class SparseMlaDecode:
     ) -> None:
         """Write `attn`'s sparse MLA of `q` into `out`."""
         assert attn.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
-        by_layer = get_forward_context().attn_metadata
-        assert isinstance(by_layer, dict)
-        attn_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None,
-            by_layer.get(attn.compressed_cache_prefix)
+        attn_backends = get_forward_context().attn_backends
+        assert isinstance(attn_backends, dict)
+        mla_backend = cast(
+            DeepseekV4SparseMLABackend | None,
+            attn_backends.get(attn.compressed_cache_prefix)
             if attn.compressed_cache_prefix is not None
             else None,
         )
-        swa_metadata = cast(
-            "DeepseekSparseSWAMetadata", by_layer[attn.swa_cache_layer.prefix]
+        swa_backend = cast(
+            DeepseekV41SparseSWABackend, attn_backends[attn.swa_cache_layer.prefix]
         )
-        assert swa_metadata.num_prefills == 0
-        num_decodes = swa_metadata.num_decodes
-        num_tokens = swa_metadata.num_decode_tokens
+        assert swa_backend.num_prefills == 0
+        num_decodes = swa_backend.num_decodes
+        num_tokens = swa_backend.num_decode_tokens
         if num_tokens == 0:
             return
         swa_only = attn.compress_ratio == 0
@@ -362,8 +362,8 @@ class SparseMlaDecode:
                 attn,
                 None if swa_only else attn._compressed_kv_cache(),
                 swa_k_cache,
-                swa_metadata,
-                attn_metadata,
+                swa_backend,
+                mla_backend,
                 swa_only,
             )
         )
@@ -389,19 +389,19 @@ class SparseMlaDecode:
             padded_query[:, : query.shape[1], :] = query
             query = padded_query
 
-        query_start_loc = swa_metadata.query_start_loc
+        query_start_loc = swa_backend.query_start_loc
         assert query_start_loc is not None
         decode_cu: torch.Tensor | None = query_start_loc[: num_decodes + 1]
         decode_seq_lens = seq_lens[:num_decodes]
         decode_topk_lens = sparse_topk_lens[:num_tokens]
-        max_decode_query_len = swa_metadata.max_decode_query_len
-        if swa_metadata.decode_swa_width > attn.window_size:
+        max_decode_query_len = swa_backend.max_decode_query_len
+        if swa_backend.decode_swa_width > attn.window_size:
             # DSpark's non-causal window, as in the stock decode.
             assert swa_only
-            assert swa_metadata.flashinfer_decode_topk_lens is not None
-            assert swa_metadata.flashinfer_decode_seq_lens is not None
-            decode_topk_lens = swa_metadata.flashinfer_decode_topk_lens
-            decode_seq_lens = swa_metadata.flashinfer_decode_seq_lens
+            assert swa_backend.flashinfer_decode_topk_lens is not None
+            assert swa_backend.flashinfer_decode_seq_lens is not None
+            decode_topk_lens = swa_backend.flashinfer_decode_topk_lens
+            decode_seq_lens = swa_backend.flashinfer_decode_seq_lens
             query = query.unsqueeze(1)
             output = output.unsqueeze(1)
             decode_cu = None
@@ -410,7 +410,7 @@ class SparseMlaDecode:
         # The CuTe kernel reads the first SWA_COLUMNS columns from the SWA pool.
         if (
             attn.window_size == SWA_COLUMNS
-            and swa_metadata.decode_swa_width == SWA_COLUMNS
+            and swa_backend.decode_swa_width == SWA_COLUMNS
             and supports_sparse_mla_cute(
                 query,
                 swa_k_cache,

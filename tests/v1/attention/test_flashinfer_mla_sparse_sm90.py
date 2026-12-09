@@ -3,7 +3,7 @@
 """Tests for the FlashInfer SM90 sparse MLA backend wiring and index packing.
 
 The FlashInfer wrapper and top-k conversion are replaced by CPU recorders;
-the tests pin the contract between the impl and the kernel API: page_size=1
+the tests pin the contract between the backend and the kernel API: page_size=1
 varlen rows, reserved-buffer refresh, plan parameters (dims, NoPE/rope scale,
 causality), ckv/kpe cache splitting, and the backend's model-shape gates.
 """
@@ -19,10 +19,12 @@ import vllm.utils.gpu_sync_debug as gsd
 
 # isort: off
 import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 as sm90_mod
+from vllm.model_executor.layers.attention.sparse_mla_attention import (
+    SparseMLACommonBackend,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 import (
     FlashInferMLASparseSM90Backend,
-    FlashInferMLASparseSM90Builder,
     FlashInferMLASparseSM90Impl,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
@@ -109,6 +111,16 @@ def make_impl(qk_rope, kv_dtype="fp8_e4m3", num_heads=2, topk_width=TOPK):
     return impl, rows
 
 
+def make_backend(state, prefill_state=None, shardq_state=None):
+    backend: Any = object.__new__(FlashInferMLASparseSM90Backend)
+    backend._adaptive_verification = False
+    backend._sm90_state = state
+    backend._sm90_prefill_state = prefill_state
+    backend._sm90_shardq_state = shardq_state
+    backend.shardq = None
+    return backend
+
+
 def make_batch(rows, topk_rows, own_blocks):
     req_id = torch.tensor([0] * rows, dtype=torch.int32)
     block_table = torch.zeros(1, 16, dtype=torch.int32)
@@ -149,13 +161,13 @@ def test_forward_wiring(monkeypatch, qk_rope, kv_dtype):
     dtype = torch.uint8 if impl.use_fp8_kv_cache else torch.bfloat16
     cache = torch.zeros(8, 2, BLOCK_SIZE, impl.head_size, dtype=dtype)[:, 0]
 
-    out, lse = impl.forward_mqa(
-        (q_nope, q_rope), cache, meta, SimpleNamespace(_k_scale_float=0.5)
+    out, lse = FlashInferMLASparseSM90Backend.forward_mqa(
+        meta, SimpleNamespace(_k_scale_float=0.5), impl, (q_nope, q_rope), cache
     )
     assert lse is None and out.shape == (rows, impl.num_heads, HEAD)
 
     # Reserved buffers carry this step's slots; lengths are NOT refreshed
-    # here (the builder plans them host-side before capture/replay).
+    # here (prepare plans them host-side before capture/replay).
     ref_slots, ref_counts = ref_convert(
         meta.req_id_per_token,
         meta.block_table,
@@ -184,24 +196,13 @@ def test_forward_wiring(monkeypatch, qk_rope, kv_dtype):
 
 @pytest.mark.parametrize("route", list(SparseMLAPrefillRoute))
 @pytest.mark.parametrize("num_decodes", [0, 1])
-def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decodes):
+def test_prepare_plans_only_rows_dispatched_to_mqa(route, num_decodes):
     """MHA prefill rows must not make the MQA kernel read beyond its query."""
-    builder = object.__new__(FlashInferMLASparseSM90Builder)
-    builder._adaptive_verification = False
     state = FakeState(TOPK)
-    builder.state = state
-    builder.prefill_state = None
-    metadata = object.__new__(sm90_mod.FlashInferMLASparseSM90Metadata)
-    metadata.prefill = SimpleNamespace(route=route)
-    metadata.state = None
-    metadata.req_id_per_token = None
-    metadata.num_prefills = 1
-    metadata.num_decode_tokens = num_decodes
-    monkeypatch.setattr(
-        sm90_mod.FlashInferMLASparseMetadataBuilder,
-        "build",
-        lambda *_args, **_kwargs: metadata,
-    )
+    backend = make_backend(state)
+    backend.prefill = SimpleNamespace(route=route)
+    backend.req_id_per_token = None
+    backend.num_decode_tokens = num_decodes
     cam = SimpleNamespace(
         num_reqs=num_decodes + 1,
         query_start_loc_cpu=torch.tensor(
@@ -213,9 +214,9 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
         positions=None,
     )
 
-    result = builder.build(0, cam)
+    backend._prepare_kernel_state(cam)
 
-    assert result.state is builder.state
+    assert backend.state is state
     expected_lens = [1402] if num_decodes else []
     if route is SparseMLAPrefillRoute.SPARSE_MQA:
         expected_lens += [1, 2, 3, 4, 5]
@@ -281,7 +282,9 @@ def test_hisparse_forward_reads_physical_caches(
     q_nope = torch.randn(num_tokens, impl.num_heads, HEAD)
     q_rope = q_nope[..., :0]
 
-    out, _ = impl.forward_mqa((q_nope, q_rope), paged, meta, SimpleNamespace())
+    out, _ = FlashInferMLASparseSM90Backend.forward_mqa(
+        meta, SimpleNamespace(), impl, (q_nope, q_rope), paged
+    )
 
     assert out.shape == (num_tokens, impl.num_heads, HEAD)
     expected_runs = []
@@ -312,61 +315,51 @@ def test_hisparse_forward_reads_physical_caches(
     [(2, 5), (0, 5)],
     ids=["mixed", "prefill"],
 )
-def test_builder_plans_hisparse_prefill_rows_separately(
+def test_prepare_plans_hisparse_prefill_rows_separately(
     monkeypatch, num_decodes, num_tokens
 ):
     """HiSparse runs staged prefill rows of a mixed batch as a second kernel
     call over another cache, so they need their own plan whose device clamp
     addresses batch rows from the first prefill row."""
-    builder = object.__new__(FlashInferMLASparseSM90Builder)
-    builder._adaptive_verification = False
     state, prefill_state = FakeState(TOPK), FakeState(TOPK)
-    builder.state = state
-    builder.prefill_state = prefill_state
-    builder._batch_rows = torch.arange(16, dtype=torch.int32)
-    metadata = object.__new__(sm90_mod.FlashInferMLASparseSM90Metadata)
-    metadata.prefill = (
+    backend = make_backend(state, prefill_state)
+    backend._batch_rows = torch.arange(16, dtype=torch.int32)
+    backend.prefill = (
         SimpleNamespace(route=SparseMLAPrefillRoute.SPARSE_MQA)
         if num_decodes < num_tokens
         else None
     )
-    metadata.req_id_per_token = None
-    metadata.num_prefills = int(num_decodes < num_tokens)
-    metadata.num_decode_tokens = num_decodes
-    monkeypatch.setattr(
-        sm90_mod.FlashInferMLASparseMetadataBuilder,
-        "build",
-        lambda *_args, **_kwargs: metadata,
-    )
+    backend.req_id_per_token = None
+    backend.num_decode_tokens = num_decodes
     lens = list(range(10, 10 + num_tokens))
     cam = SimpleNamespace(num_reqs=num_tokens, query_start_loc_cpu=None)
     monkeypatch.setattr(
-        builder,
+        backend,
         "_kv_lens_host",
         lambda _: (num_tokens, torch.tensor(lens, dtype=torch.int32), False),
     )
 
-    result = builder.build(0, cam)
+    backend._prepare_kernel_state(cam)
 
     split = 0 < num_decodes < num_tokens
     first = lens[:num_decodes] if split else lens
     assert [c[1].tolist() for c in state.plan_calls] == [first]
     assert state.row_ids is None
-    assert result.state is state
+    assert backend.state is state
     if split:
         assert [c[1].tolist() for c in prefill_state.plan_calls] == [lens[num_decodes:]]
         assert prefill_state.row_ids[: num_tokens - num_decodes].tolist() == list(
             range(num_decodes, num_tokens)
         )
-        assert result.prefill_state is prefill_state
+        assert backend.prefill_state is prefill_state
     else:
         assert prefill_state.plan_calls == []
-        assert result.prefill_state is state
+        assert backend.prefill_state is state
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_plan_uses_state_params(monkeypatch, kv_dtype):
-    """The NoPE/rope dims and scale live on the builder state, not the layer.
+    """The NoPE/rope dims and scale live on the backend state, not the layer.
 
     Without a device batch layout plan() takes exact per-row KV lengths and
     rebuilds the schedule on every call; the indptrs are always full-size
@@ -454,9 +447,8 @@ def test_kv_lens_host_formula(adaptive):
     Exact (synced) without a host upper bound; with one, a sync-free bound
     capped at the largest valid count, which the plan clamps on device.
     """
-    builder = object.__new__(FlashInferMLASparseSM90Builder)
-    builder.state = FakeState(TOPK)
-    builder._adaptive_verification = adaptive
+    backend = make_backend(FakeState(TOPK))
+    backend._adaptive_verification = adaptive
     seq_lens = torch.tensor([100, 9, 3000], dtype=torch.int32)
     cam = SimpleNamespace(
         num_reqs=3,
@@ -464,7 +456,7 @@ def test_kv_lens_host_formula(adaptive):
         seq_lens=seq_lens,
         seq_lens_cpu_upper_bound=None,
     )
-    num_rows, lens, exact = builder._kv_lens_host(cam)
+    num_rows, lens, exact = backend._kv_lens_host(cam)
     assert num_rows == 10 and exact
     # req0: positions 95..99 -> ctx 96..100 (all <= 2048: full context)
     # req1: positions 7,8 -> ctx 8,9
@@ -472,7 +464,7 @@ def test_kv_lens_host_formula(adaptive):
     assert lens.tolist() == [96, 97, 98, 99, 100, 8, 9, 2050, 2051, 2048]
 
     cam.seq_lens_cpu_upper_bound = seq_lens
-    num_rows, lens, exact = builder._kv_lens_host(cam)
+    num_rows, lens, exact = backend._kv_lens_host(cam)
     assert num_rows == 10 and not exact
     if adaptive:
         # Host query split may differ from the device one: batch-wide bound.
@@ -482,13 +474,13 @@ def test_kv_lens_host_formula(adaptive):
 
 
 def test_kv_lens_host_empty():
-    builder = object.__new__(FlashInferMLASparseSM90Builder)
+    backend = object.__new__(FlashInferMLASparseSM90Backend)
     cam = SimpleNamespace(
         num_reqs=0,
         query_start_loc_cpu=torch.tensor([0], dtype=torch.int32),
         seq_lens=torch.zeros(0, dtype=torch.int32),
     )
-    num_rows, lens, _ = builder._kv_lens_host(cam)
+    num_rows, lens, _ = backend._kv_lens_host(cam)
     assert num_rows == 0 and lens.numel() == 0
 
 
@@ -512,16 +504,14 @@ _NO_KPOOL = object()
     ],
     ids=["kpool4", "kpool_none", "no_kpool_attr"],
 )
-def test_builder_kpool_from_model_config(
+def test_backend_kpool_from_model_config(
     monkeypatch, index_kpool, prefill_lens, spec_dtype, expected_kv_dtype
 ):
-    """The builder took kpool from the KV cache spec, whose tokens_per_state is
-    1, so the tail pool was never read. The state plans the cache's logical
-    dtype: uint8 fp8 storage becomes float8_e4m3fn."""
+    """The kpool comes from the model config, not the KV cache spec, whose
+    tokens_per_state is 1, so the tail pool would never be read. The state
+    plans the cache's logical dtype: uint8 fp8 storage becomes float8_e4m3fn."""
     monkeypatch.setattr(
-        sm90_mod.FlashInferMLASparseMetadataBuilder,
-        "__init__",
-        lambda *_args, **_kwargs: None,
+        SparseMLACommonBackend, "__init__", lambda *_args, **_kwargs: None
     )
 
     class _RecordingState:
@@ -547,13 +537,14 @@ def test_builder_kpool_from_model_config(
             max_num_batched_tokens=64, async_scheduling=False
         ),
         model_config=SimpleNamespace(hf_text_config=hf_config),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
         attention_config=SimpleNamespace(hisparse_config=None),
         speculative_config=None,
     )
-    builder = FlashInferMLASparseSM90Builder(
+    backend = FlashInferMLASparseSM90Backend(
         spec, ["attn"], vllm_config, torch.device("cpu")
     )
-    assert builder.state.kv_dtype == expected_kv_dtype
+    assert backend._sm90_state.kv_dtype == expected_kv_dtype
     # req0: prefill chunk ending at context 42295; req1: context <= topk.
     cam = SimpleNamespace(
         num_reqs=2,
@@ -561,7 +552,7 @@ def test_builder_kpool_from_model_config(
         seq_lens=torch.tensor([42295, 100], dtype=torch.int32),
         seq_lens_cpu_upper_bound=None,
     )
-    num_rows, lens, exact = builder._kv_lens_host(cam)
+    num_rows, lens, exact = backend._kv_lens_host(cam)
     assert num_rows == 6 and exact
     assert lens.tolist() == prefill_lens + [99, 100]
 
@@ -817,7 +808,9 @@ def test_shardq_reads_rank_local_topk_after_decodes(monkeypatch):
     meta.state.kv_indptr[1:3] = torch.tensor([1, 2])
     q = torch.randn(2, 8, HEAD, dtype=torch.bfloat16)
     cache = torch.zeros(4, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)
-    out, _ = impl.forward_mqa(q, cache, meta, SimpleNamespace())
+    out, _ = FlashInferMLASparseSM90Backend.forward_mqa(
+        meta, SimpleNamespace(), impl, q, cache
+    )
     assert out.shape == q.shape
     assert meta.state.wrapper.run_args[1].shape == (2, 8, 0)
     assert meta.state.kv_indices[:2].tolist() == [
@@ -827,48 +820,39 @@ def test_shardq_reads_rank_local_topk_after_decodes(monkeypatch):
 
 
 @pytest.mark.parametrize("num_decode", [0, 1])
-def test_shardq_plans_rank_local_rows_and_preserves_decode(monkeypatch, num_decode):
+def test_shardq_plans_rank_local_rows_and_preserves_decode(num_decode):
     """Rank-local host bounds and device row IDs refer to the same original queries."""
-    builder = object.__new__(FlashInferMLASparseSM90Builder)
     decode_state = FakeState(TOPK)
-    builder.state = decode_state
-    builder.prefill_state = None
-    builder._adaptive_verification = False
     plan_calls = []
-    builder.shardq_state = SimpleNamespace(plan=lambda *args: plan_calls.append(args))
-    meta_cls = sm90_mod.FlashInferMLASparseSM90Metadata
-    meta = object.__new__(meta_cls)
-    local = object.__new__(meta_cls)
+    shardq_state = SimpleNamespace(plan=lambda *args: plan_calls.append(args))
+    backend = make_backend(decode_state, shardq_state=shardq_state)
     rows = torch.tensor([0, 2, 5], dtype=torch.int64)
-    meta.shardq = SimpleNamespace(
+    backend.shardq = SimpleNamespace(
         num_decode_tokens=num_decode,
         local_token_ids=rows,
         local_token_ids_cpu=rows.numpy(),
-        attn_metadata=local,
+        gathered_context=None,
     )
-    meta.prefill = None
-    meta.req_id_per_token = torch.tensor(
+    backend.prefill = None
+    backend.num_decode_tokens = num_decode
+    backend.req_id_per_token = torch.tensor(
         ([0] if num_decode else []) + [num_decode] * 3 + [num_decode + 1] * 3
-    )
-    monkeypatch.setattr(
-        sm90_mod.FlashInferMLASparseMetadataBuilder, "build", lambda *_: meta
     )
     cam = SimpleNamespace(
         num_reqs=2 + num_decode,
         query_start_loc_cpu=torch.tensor([0, 1, 4, 7] if num_decode else [0, 3, 6]),
         seq_lens_cpu_upper_bound=torch.tensor(([1] if num_decode else []) + [10, 20]),
     )
-    result = builder.build(0, cam)
+    backend._prepare_kernel_state(cam)
     ((n, lens, original, reqs, positions),) = plan_calls
-    assert result.shardq is not None
-    assert result.shardq.attn_metadata is local
-    assert local.state is builder.shardq_state
     assert n == 3 and lens.tolist() == [8, 10, 20]
-    assert original is cam and reqs is meta.req_id_per_token
+    assert original is cam and reqs is backend.req_id_per_token
     assert torch.equal(positions, rows + num_decode)
     assert len(decode_state.plan_calls) == num_decode
     if num_decode:
         assert decode_state.plan_calls[0][1].tolist() == [1]
+    local = backend._shardq_state(backend.shardq, cam)
+    assert local.state is shardq_state and local.prefill_state is shardq_state
 
 
 @pytest.mark.skipif(

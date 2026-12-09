@@ -4,6 +4,7 @@
 import contextlib
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -141,7 +142,7 @@ def _cpu_token_to_req(metadata):
 
 
 def _make_builder(max_num_batched_tokens: int = 8):
-    builder = object.__new__(sparse_mod.ROCMAiterMLASparseMetadataBuilder)
+    builder: Any = object.__new__(sparse_mod.ROCMAiterMLASparseBackend)
     topk_tokens = 4
 
     builder.device = torch.device("cpu")
@@ -150,33 +151,37 @@ def _make_builder(max_num_batched_tokens: int = 8):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     builder.kv_cache_spec = SimpleNamespace(block_size=1)
-    builder.model_dtype = torch.bfloat16
+    builder.attn_out_dtype = torch.bfloat16
     builder.kv_cache_dtype = "fp8"
     builder.mla_dims = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
     builder.topk_tokens = topk_tokens
-    # SparseMLACommonMetadataBuilder state consumed by its build() method.
+    # SparseMLACommonBackend state consumed by its prepare() method.
+    builder.decode_threshold = 1
     builder.cp_kv_cache_interleave_size = 1
     builder.use_pcp = False
     builder.use_shardq = False
     builder.dcp_shardq = None
     builder._prefill_backend = None
+    builder._dcp = False
+    builder.shardq = None
 
-    builder._build_req_id_per_token = _cpu_token_to_req  # type: ignore[method-assign]
+    builder._build_req_id_per_token = _cpu_token_to_req
     builder.req_id_per_token_buffer = torch.zeros(
         max_num_batched_tokens, dtype=torch.int32, device="cpu"
     )
-    builder.qo_indptr = torch.arange(
+    builder._qo_indptr_buf = torch.arange(
         max_num_batched_tokens + 1, dtype=torch.int32, device="cpu"
     )
-    builder.paged_kv_last_page_len = torch.ones(
+    builder._paged_kv_last_page_len_buf = torch.ones(
         max_num_batched_tokens, dtype=torch.int32, device="cpu"
     )
-    builder.paged_kv_indices = torch.zeros(
+    builder._paged_kv_indices_buf = torch.zeros(
         max_num_batched_tokens * topk_tokens, dtype=torch.int32, device="cpu"
     )
-    builder.paged_kv_indptr = torch.zeros(
+    builder._paged_kv_indptr_buf = torch.zeros(
         max_num_batched_tokens + 1, dtype=torch.int32, device="cpu"
     )
+    builder._shardq_kv_indptr_buf = None
     builder._use_persistent_metadata = True
     builder._num_attention_heads = 16
     builder._num_compute_units = current_platform.num_compute_units()
@@ -192,6 +197,27 @@ def _make_builder(max_num_batched_tokens: int = 8):
     builder._prev_indices_extent = 0
     builder._prev_metadata_key = None
     return builder
+
+
+def _prepare(backend, common_metadata):
+    backend.prepare(common_metadata)
+    return backend
+
+
+def _backend_state(**step_state):
+    """A backend instance holding only the given step state."""
+    backend = object.__new__(sparse_mod.ROCMAiterMLASparseBackend)
+    for name, value in step_state.items():
+        setattr(backend, name, value)
+    return backend
+
+
+def _prepare_kernel_state(backend, common_metadata, **step_state):
+    """Run the backend's own step preparation on the given common step state."""
+    for name, value in step_state.items():
+        setattr(backend, name, value)
+    backend._prepare_kernel_state(common_metadata)
+    return backend
 
 
 def _make_common_metadata():
@@ -259,9 +285,7 @@ def test_build_populates_decode_only_split_fields(monkeypatch):
     builder = _make_builder()
     _patch_build_deps(monkeypatch)
 
-    md = builder.build(
-        common_prefix_len=0, common_attn_metadata=_make_common_metadata()
-    )
+    md = _prepare(builder, _make_common_metadata())
 
     assert md.num_decodes == 2
     assert md.num_prefills == 0
@@ -276,9 +300,7 @@ def test_build_populates_mixed_split_fields(monkeypatch):
     builder = _make_builder()
     _patch_build_deps(monkeypatch)
 
-    md = builder.build(
-        common_prefix_len=0, common_attn_metadata=_make_mixed_common_metadata()
-    )
+    md = _prepare(builder, _make_mixed_common_metadata())
 
     assert md.num_decodes == 1
     assert md.num_prefills == 1
@@ -288,7 +310,7 @@ def test_build_populates_mixed_split_fields(monkeypatch):
 
 
 def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
-    """Drive the real builder __init__ with a stubbed vllm_config and a fake
+    """Drive the real backend __init__ with a stubbed vllm_config and a fake
     aiter module, so the production persistent-metadata selection runs."""
     hf_text_config = SimpleNamespace(
         index_topk=4,
@@ -303,6 +325,7 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
         hf_text_config=hf_text_config,
         max_model_len=64,
         get_num_attention_heads=lambda parallel_config: 16,
+        get_head_size=lambda: 576,
         model_arch_config=SimpleNamespace(total_num_attention_heads=16),
     )
     # Real default configs for everything but the model and the layer.
@@ -321,6 +344,11 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
                 "layers.0": SimpleNamespace(
                     impl=impl,
                     prefill_backend=None,
+                    q_lora_rank=None,
+                    kv_lora_rank=512,
+                    qk_nope_head_dim=448,
+                    qk_rope_head_dim=64,
+                    v_head_dim=512,
                     get_attn_backend=lambda: sparse_mod.ROCMAiterMLASparseBackend,
                 )
             }
@@ -336,8 +364,8 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
         return_value=tuple((1, torch.int32) for _ in range(6))
     )
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
-    return sparse_mod.ROCMAiterMLASparseMetadataBuilder(
-        SimpleNamespace(block_size=1),
+    return sparse_mod.ROCMAiterMLASparseBackend(
+        SimpleNamespace(block_size=1, dcp_sharded=False),
         ["layers.0"],
         vllm_config,
         torch.device("cpu"),
@@ -375,9 +403,7 @@ def test_fp8_ds_mla_build_skips_persistent_planner_and_sync(monkeypatch):
     fake_aiter = _patch_build_deps(monkeypatch, events)
     builder._build_req_id_per_token = _cpu_token_to_req  # type: ignore[method-assign]
 
-    md = builder.build(
-        common_prefix_len=0, common_attn_metadata=_make_common_metadata()
-    )
+    md = _prepare(builder, _make_common_metadata())
 
     fake_aiter.get_mla_metadata_v1.assert_not_called()
     assert events == []
@@ -393,14 +419,12 @@ def test_build_fills_paged_kv_indptr_tail(monkeypatch):
         "generate_sparse_seqlen_triton",
         lambda *args, **kwargs: torch.tensor([3, 5], dtype=torch.int32),
     )
-    builder.paged_kv_indptr[1:].fill_(-1)
+    builder._paged_kv_indptr_buf[1:].fill_(-1)
 
-    md = builder.build(
-        common_prefix_len=0, common_attn_metadata=_make_common_metadata()
-    )
+    md = _prepare(builder, _make_common_metadata())
 
     assert md.paged_kv_indptr.tolist() == [0, 3, 8]
-    assert builder.paged_kv_indptr.tolist() == [0, 3, 8, 8, 8, 8, 8, 8, 8]
+    assert builder._paged_kv_indptr_buf.tolist() == [0, 3, 8, 8, 8, 8, 8, 8, 8]
 
 
 def test_sink_build_skips_persistent_metadata(monkeypatch):
@@ -408,9 +432,7 @@ def test_sink_build_skips_persistent_metadata(monkeypatch):
     builder._use_persistent_metadata = False
     fake_aiter = _patch_build_deps(monkeypatch)
 
-    md = builder.build(
-        common_prefix_len=0, common_attn_metadata=_make_common_metadata()
-    )
+    md = _prepare(builder, _make_common_metadata())
 
     fake_aiter.get_mla_metadata_v1.assert_not_called()
     assert md.work_meta_data is None
@@ -448,7 +470,7 @@ def test_sparse_persistent_metadata_recomputes_without_host_sync(monkeypatch):
         lambda device=None: SimpleNamespace(synchronize=lambda: events.append("sync")),
     )
 
-    builder.build(common_prefix_len=0, common_attn_metadata=common_metadata)
+    _prepare(builder, common_metadata)
 
     assert events == ["metadata"]
     assert fake_get_mla_metadata_v1_mock.call_count == 1
@@ -458,7 +480,7 @@ def test_sparse_persistent_metadata_recomputes_without_host_sync(monkeypatch):
 
     events.clear()
 
-    builder.build(common_prefix_len=0, common_attn_metadata=common_metadata)
+    _prepare(builder, common_metadata)
 
     assert events == []
     assert fake_get_mla_metadata_v1_mock.call_count == 1
@@ -505,7 +527,7 @@ def test_build_skips_metadata_aiter_ignores(monkeypatch, offset):
         slot_mapping=torch.arange(num_tokens, dtype=torch.int64),
     )
 
-    md = builder.build(common_prefix_len=0, common_attn_metadata=common_metadata)
+    md = _prepare(builder, common_metadata)
 
     uses_persistent = num_tokens < max_batch
     assert fake_aiter.get_mla_metadata_v1.called == uses_persistent
@@ -537,29 +559,7 @@ def test_dense_prefill_builds_sparse_metadata_for_decode_subset(monkeypatch):
         max_query_len=4,
         max_seq_len=16,
     )
-    metadata = sparse_mod.ROCMAiterMLASparseMetadata(
-        num_reqs=2,
-        max_query_len=4,
-        max_seq_len=16,
-        num_actual_tokens=5,
-        query_start_loc=query_start_loc,
-        slot_mapping=torch.arange(5),
-        block_table=torch.arange(16, dtype=torch.int32).view(2, 8),
-        req_id_per_token=torch.tensor([0, 1, 1, 1, 1], dtype=torch.int32),
-        topk_tokens=4,
-        num_decodes=1,
-        num_prefills=1,
-        num_decode_tokens=1,
-        seq_lens=seq_lens,
-        prefill_max_seq_len=4,
-        prefill=SimpleNamespace(route=SparseMLAPrefillRoute.DENSE_MHA),
-    )
-
-    monkeypatch.setattr(
-        sparse_mod.SparseMLACommonMetadataBuilder,
-        "build",
-        lambda *args, **kwargs: metadata,
-    )
+    prefill = SimpleNamespace(route=SparseMLAPrefillRoute.DENSE_MHA)
     sparse_call: dict[str, torch.Tensor] = {}
 
     def fake_generate_sparse_seqlen(
@@ -585,9 +585,19 @@ def test_dense_prefill_builds_sparse_metadata_for_decode_subset(monkeypatch):
         lambda device=None: SimpleNamespace(synchronize=lambda: None),
     )
 
-    result = builder.build(0, common_metadata)
+    result = _prepare_kernel_state(
+        builder,
+        common_metadata,
+        num_reqs=2,
+        num_decodes=1,
+        num_prefills=1,
+        num_decode_tokens=1,
+        prefill_max_seq_len=4,
+        prefill=prefill,
+        req_id_per_token=torch.tensor([0, 1, 1, 1, 1], dtype=torch.int32),
+    )
 
-    assert result.prefill is metadata.prefill
+    assert result.prefill is prefill
     assert result.num_prefills == 1
     assert result.req_id_per_token.tolist() == [0]
     assert result.qo_indptr.numel() == 2
@@ -624,29 +634,6 @@ def test_long_prefill_shares_full_sparse_metadata_with_decode(monkeypatch):
         max_query_len=5,
         max_seq_len=16,
     )
-    metadata = sparse_mod.ROCMAiterMLASparseMetadata(
-        num_reqs=2,
-        max_query_len=5,
-        max_seq_len=16,
-        num_actual_tokens=6,
-        query_start_loc=query_start_loc,
-        slot_mapping=torch.arange(6),
-        block_table=torch.arange(16, dtype=torch.int32).view(2, 8),
-        req_id_per_token=torch.tensor([0, 1, 1, 1, 1, 1], dtype=torch.int32),
-        topk_tokens=4,
-        num_decodes=1,
-        num_prefills=1,
-        num_decode_tokens=1,
-        seq_lens=seq_lens,
-        prefill_max_seq_len=5,
-        prefill=SimpleNamespace(route=SparseMLAPrefillRoute.SPARSE_MQA),
-    )
-
-    monkeypatch.setattr(
-        sparse_mod.SparseMLACommonMetadataBuilder,
-        "build",
-        lambda *args, **kwargs: metadata,
-    )
     sparse_call: dict[str, torch.Tensor] = {}
 
     def fake_generate_sparse_seqlen(
@@ -673,7 +660,17 @@ def test_long_prefill_shares_full_sparse_metadata_with_decode(monkeypatch):
         lambda device=None: SimpleNamespace(synchronize=lambda: None),
     )
 
-    result = builder.build(0, common_metadata)
+    result = _prepare_kernel_state(
+        builder,
+        common_metadata,
+        num_reqs=2,
+        num_decodes=1,
+        num_prefills=1,
+        num_decode_tokens=1,
+        prefill_max_seq_len=5,
+        prefill=SimpleNamespace(route=SparseMLAPrefillRoute.SPARSE_MQA),
+        req_id_per_token=torch.tensor([0, 1, 1, 1, 1, 1], dtype=torch.int32),
+    )
 
     assert result.num_decodes == 1
     assert result.num_prefills == 1
@@ -709,7 +706,7 @@ def test_forward_mqa_slices_full_batch_metadata_to_query_tokens(monkeypatch):
     forward_mla = Mock(return_value=(expected_output, None))
     monkeypatch.setattr(impl, "_forward_mla", forward_mla)
 
-    metadata = SimpleNamespace(
+    metadata = _backend_state(
         req_id_per_token=torch.tensor([0, 1] + [2] * 5 + [3] * 5, dtype=torch.int32),
         block_table=torch.arange(40, dtype=torch.int32).view(4, 10),
         paged_kv_indptr=torch.arange(3, dtype=torch.int32),
@@ -732,11 +729,11 @@ def test_forward_mqa_slices_full_batch_metadata_to_query_tokens(monkeypatch):
         sparse_mod.AiterMLAHelper, "get_mla_padded_q", lambda num_heads, q: q
     )
 
-    output, lse = impl.forward_mqa(
+    output, lse = metadata.forward_mqa(
+        SimpleNamespace(),
+        impl,
         query,
         torch.zeros(1, 1, 576, dtype=torch.bfloat16),
-        metadata,
-        SimpleNamespace(),
     )
 
     assert output is expected_output
@@ -760,7 +757,7 @@ def test_forward_mqa_slices_decode_subset_for_bf16_and_fp8(monkeypatch, kv_cache
     forward_mla = Mock(return_value=(expected_output, None))
     monkeypatch.setattr(impl, "_forward_mla", forward_mla)
 
-    metadata = SimpleNamespace(
+    metadata = _backend_state(
         req_id_per_token=torch.tensor([0, 1] + [2] * 5 + [3] * 5, dtype=torch.int32),
         block_table=torch.arange(40, dtype=torch.int32).view(4, 10),
         paged_kv_indptr=torch.arange(3, dtype=torch.int32),
@@ -791,11 +788,11 @@ def test_forward_mqa_slices_decode_subset_for_bf16_and_fp8(monkeypatch, kv_cache
             lambda q, scale: (q.to(fp8_dtype), None),
         )
 
-    output, lse = impl.forward_mqa(
+    output, lse = metadata.forward_mqa(
+        SimpleNamespace(_q_scale=torch.tensor(1.0)),
+        impl,
         query,
         kv_cache,
-        metadata,
-        SimpleNamespace(_q_scale=torch.tensor(1.0)),
     )
 
     assert output is expected_output
@@ -859,41 +856,6 @@ def test_sparse_metadata_workload_length_dtype_matrix(
         max_query_len=max(query_lens),
         max_seq_len=max(seq_lens_list),
     )
-    metadata = sparse_mod.ROCMAiterMLASparseMetadata(
-        num_reqs=len(query_lens),
-        max_query_len=max(query_lens),
-        max_seq_len=max(seq_lens_list),
-        num_actual_tokens=num_tokens,
-        query_start_loc=query_start_loc,
-        slot_mapping=torch.arange(num_tokens),
-        block_table=torch.arange(len(query_lens) * 8, dtype=torch.int32).view(
-            len(query_lens), 8
-        ),
-        req_id_per_token=torch.repeat_interleave(
-            torch.arange(len(query_lens), dtype=torch.int32),
-            torch.tensor(query_lens),
-        ),
-        topk_tokens=4,
-        num_decodes=num_decodes,
-        num_prefills=num_prefills,
-        num_decode_tokens=num_decodes,
-        seq_lens=seq_lens,
-        prefill_max_seq_len=prefill_len if num_prefills else 0,
-        prefill=(
-            SimpleNamespace(
-                route=SparseMLAPrefillRoute.SPARSE_MQA
-                if is_long
-                else SparseMLAPrefillRoute.DENSE_MHA
-            )
-            if num_prefills
-            else None
-        ),
-    )
-    monkeypatch.setattr(
-        sparse_mod.SparseMLACommonMetadataBuilder,
-        "build",
-        lambda *args, **kwargs: metadata,
-    )
     monkeypatch.setattr(
         sparse_mod,
         "generate_sparse_seqlen_triton",
@@ -909,7 +871,28 @@ def test_sparse_metadata_workload_length_dtype_matrix(
         lambda device=None: SimpleNamespace(synchronize=lambda: None),
     )
 
-    result = builder.build(0, common_metadata)
+    result = _prepare_kernel_state(
+        builder,
+        common_metadata,
+        num_reqs=len(query_lens),
+        num_decodes=num_decodes,
+        num_prefills=num_prefills,
+        num_decode_tokens=num_decodes,
+        prefill_max_seq_len=prefill_len if num_prefills else 0,
+        prefill=(
+            SimpleNamespace(
+                route=SparseMLAPrefillRoute.SPARSE_MQA
+                if is_long
+                else SparseMLAPrefillRoute.DENSE_MHA
+            )
+            if num_prefills
+            else None
+        ),
+        req_id_per_token=torch.repeat_interleave(
+            torch.arange(len(query_lens), dtype=torch.int32),
+            torch.tensor(query_lens),
+        ),
+    )
 
     uses_dense_prefill = workload in ("prefill", "mixed") and not is_long
     expected_sparse_tokens = num_decodes if uses_dense_prefill else num_tokens

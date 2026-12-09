@@ -20,7 +20,7 @@ same path at every layer (the kernels wait on each other's pushes): the
 conditions read only metadata every rank holds alike.
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -48,6 +48,7 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.models.deepseek_v4.amd.model import DeepseekV4DecoderLayer
+    from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 
 logger = init_logger(__name__)
 
@@ -332,18 +333,22 @@ class MonoDecodeLayer:
         if not is_forward_context_available():
             return "no forward context", None, None
         fc = get_forward_context()
-        md = fc.attn_metadata
+        attn_backends = fc.attn_backends
         attn = layer.attn
         swa: Any = None
-        comp: Any = None
-        if isinstance(md, dict):
-            swa = md.get(attn.swa_cache_layer.prefix)
-            comp = md.get(attn.prefix)
+        comp: DeepseekV4SparseMLABackend | None = None
+        if isinstance(attn_backends, dict):
+            swa = attn_backends.get(attn.swa_cache_layer.prefix)
+            comp = cast(
+                "DeepseekV4SparseMLABackend | None", attn_backends.get(attn.prefix)
+            )
         why = None
         if fc.cudagraph_runtime_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
             # a PIECEWISE (breakable) capture is replayed for mixed batches too
             why = f"{fc.cudagraph_runtime_mode} step"
-        elif not isinstance(md, dict):  # a profile / dummy run, or DBO ubatches
+        elif not isinstance(
+            attn_backends, dict
+        ):  # a profile / dummy run, or DBO ubatches
             why = "no attention metadata"
         elif swa is None or comp is None:
             why = "layer metadata missing"
@@ -360,8 +365,7 @@ class MonoDecodeLayer:
         ):
             why = "SWA decode metadata missing"
         elif (
-            attn.compress_ratio == HCA
-            and getattr(comp, "c128a_global_decode_topk_indices", None) is None
+            attn.compress_ratio == HCA and comp.c128a_global_decode_topk_indices is None
         ):
             why = "C128A decode metadata missing"
         return why, swa, comp
@@ -405,6 +409,7 @@ class MonoDecodeLayer:
             assert input_ids is not None
             route = layer.ffn.gate.tid2eid[input_ids[:M]].contiguous()
         if attn.compress_ratio == HCA:
+            assert comp.c128a_global_decode_topk_indices is not None
             topk = comp.c128a_global_decode_topk_indices[:M, 0]
             kw: dict[str, Any] = dict(topk=self.hca_width, global_keys=True)
         else:

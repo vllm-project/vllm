@@ -20,7 +20,6 @@ import vllm.v1.hisparse.binding as attn_utils_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.attention.utils import (
     BatchSpec,
-    backend_instance,
     create_common_attn_metadata,
     dense_kv_cache_views,
 )
@@ -534,8 +533,9 @@ def test_flashinfer_sparse_full_graphs_exclude_prefill_keep_varlen_decode(
         block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
     group = AttentionGroup(backend, ["target"], spec, 0)
-    builder = object.__new__(backend.get_builder_cls())
-    group.instances = [backend_instance(backend, builder, spec, config)]
+    instance: Any = object.__new__(backend)
+    instance.vllm_config = config
+    group.instances = [instance]
     groups = [[group]]
     support = get_attn_cg_support(groups, config)
     compilation = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL)
@@ -595,8 +595,9 @@ def test_dsv41_sparse_backends_keep_varlen_decode_graphs_only(
         block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
     group = AttentionGroup(backend, ["target"], spec, 0)
-    builder = object.__new__(backend.get_builder_cls())
-    group.instances = [backend_instance(backend, builder, spec, config)]
+    instance: Any = object.__new__(backend)
+    instance.vllm_config = config
+    group.instances = [instance]
     groups = [[group]]
 
     support = get_attn_cg_support(groups, config)

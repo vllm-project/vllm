@@ -3,6 +3,7 @@
 """MSA AITER block-sparse attend for MiniMax M3."""
 
 from dataclasses import dataclass
+from typing import Any, Final
 
 import torch
 
@@ -12,8 +13,6 @@ from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseDecodeMetadata,
     MiniMaxM3SparseImpl,
-    MiniMaxM3SparseMetadata,
-    MiniMaxM3SparseMetadataBuilder,
     MiniMaxM3SparsePrefillMetadata,
 )
 from vllm.utils.math_utils import cdiv
@@ -24,18 +23,10 @@ from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 
-class MiniMaxM3SparseAiterPABackend(MiniMaxM3SparseBackend):
-    """MiniMax M3 backend carrying the AITER page-16 block-table rebase."""
-
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3SparseAiterPAMetadataBuilder"]:
-        return MiniMaxM3SparseAiterPAMetadataBuilder
-
-
 @dataclass
 class MiniMaxM3SparseAiterPAPrefillMetadata(MiniMaxM3SparsePrefillMetadata):
     # ``block_table`` rebased onto AITER's page-16 numbering; see
-    # ``MiniMaxM3SparseAiterPAMetadataBuilder.build``.
+    # ``MiniMaxM3SparseAiterPABackend.prepare``.
     page16_block_table: torch.Tensor | None = None
 
 
@@ -44,8 +35,9 @@ class MiniMaxM3SparseAiterPADecodeMetadata(MiniMaxM3SparseDecodeMetadata):
     page16_block_table: torch.Tensor | None = None
 
 
-class MiniMaxM3SparseAiterPAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
-    """Adds the page-16 rebase of the block table the indexer's top-k needs.
+class MiniMaxM3SparseAiterPABackend(MiniMaxM3SparseBackend):
+    """MiniMax M3 backend carrying the AITER page-16 block-table rebase the
+    indexer's top-k needs.
 
     The AITER indexer's top-k emits the attend's page table, expanding a
     selected block into a compile-time number of pages -- one side's worth,
@@ -61,11 +53,12 @@ class MiniMaxM3SparseAiterPAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int | None = None,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Stable address for the same reason as the base's own buffers: a
         # captured decode replay writes through the address it captured.
-        self.page16_block_table_buffer = torch.empty(
+        self.page16_block_table_buffer: Final = torch.empty(
             (
                 vllm_config.scheduler_config.max_num_seqs,
                 cdiv(vllm_config.model_config.max_model_len, kv_cache_spec.block_size),
@@ -74,17 +67,17 @@ class MiniMaxM3SparseAiterPAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
             device=device,
         )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3SparseMetadata:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         from vllm.models.minimax_m3.amd.ops.sparse_pa import (
             minimax_m3_rebase_block_table_to_page16,
         )
 
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        super().prepare(common_attn_metadata, for_cudagraph_capture)
         block_table = common_attn_metadata.block_table_tensor
         num_reqs, cols = block_table.shape
         assert (
@@ -102,18 +95,17 @@ class MiniMaxM3SparseAiterPAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         # Decode-first batch, so each side takes the rows its own block table
         # was sliced from. Reconstructed from the base's fields rather than
         # listed out, so a field added there does not silently drop here.
-        nd = metadata.num_decodes
-        if metadata.decode is not None:
-            metadata.decode = MiniMaxM3SparseAiterPADecodeMetadata(
-                **vars(metadata.decode),
+        nd = self.num_decodes
+        if self.decode is not None:
+            self.decode = MiniMaxM3SparseAiterPADecodeMetadata(
+                **vars(self.decode),
                 page16_block_table=page16[:nd],
             )
-        if metadata.prefill is not None:
-            metadata.prefill = MiniMaxM3SparseAiterPAPrefillMetadata(
-                **vars(metadata.prefill),
+        if self.prefill is not None:
+            self.prefill = MiniMaxM3SparseAiterPAPrefillMetadata(
+                **vars(self.prefill),
                 page16_block_table=page16[nd:],
             )
-        return metadata
 
 
 class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
@@ -136,14 +128,15 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
             minimax_m3_sparse_block_page_stride,
         )
 
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        backend = (attn_backends or {}).get(layer.layer_name)
+        if backend is None:
             return output
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         # Set only when the layer's indexer emitted the page table alongside its
@@ -166,7 +159,7 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
         v_scale = getattr(layer, "_v_scale", None) if self.use_fp8_kv else None
 
         if sparse_bt_buf is not None:
-            # An emitted table was scaled by the metadata builder, which reads
+            # An emitted table was scaled by the backend's prepare, which reads
             # the packing off the layout rather than off these tensors. The two
             # only disagree if the resolved layout gives each side its own
             # plane, and a silent disagreement reads unrelated pages.
@@ -180,8 +173,8 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
                     "rebase assumes both K/V sides share a block."
                 )
 
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert d is not None
             prepared_decode_table = decode_sparse_table
             if sparse_bt_buf is not None:
@@ -215,8 +208,8 @@ class MiniMaxM3SparseAiterPAImpl(MiniMaxM3SparseImpl):
                 ),
             )
 
-        if main_md.num_prefills > 0:
-            p = main_md.prefill
+        if backend.num_prefills > 0:
+            p = backend.prefill
             assert p is not None
             assert p.query_req_id is not None and p.query_abs_pos is not None
             minimax_m3_sparse_attn_prefill_aiter(

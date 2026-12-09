@@ -236,17 +236,19 @@ class Attention:
 
     def run_dsa(self, projected, local, caches, metadata, slot_mapping, q):
         from vllm.forward_context import get_forward_context
-        from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+        from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 
         attention = self.layer.self_attn
         slots = slot_mapping[attention.mla_attn.mla_attn.layer_name]
         # The packed indexer splits into kernel pages; its metadata builder
         # derives the write slots from their block table.
-        indexer = get_forward_context().attn_metadata[
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        indexer_backend = (attn_backends or {}).get(
             attention.dsa_indexer.k_cache.prefix
-        ]
-        assert isinstance(indexer, DeepseekV32IndexerMetadata)
-        index_slots = indexer.slot_mapping
+        )
+        assert isinstance(indexer_backend, DeepseekV32IndexerBackend)
+        index_slots = indexer_backend.slot_mapping
         self.core.run(
             projected,
             local,

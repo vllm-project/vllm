@@ -26,7 +26,7 @@ from vllm.models.deepseek_v4.common.ops.cache_utils import (
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.sparse_swa import (
-    DeepseekSparseSWAMetadataBuilder,
+    DeepseekSparseSWABackend,
     _compute_image_visibility_kernel,
     _compute_swa_indices_and_lens_kernel,
 )
@@ -269,7 +269,7 @@ def test_swa_indices_kernel_without_image_unchanged(case):
 
 @requires_accelerator
 def test_image_visibility_kernel():
-    """The builder's visibility kernel must match get_image_visible."""
+    """The backend's visibility kernel must match get_image_visible."""
     device = torch.device(DEVICE_TYPE)
     seq_lens = [30, 12]
     query_lens = [30, 12]
@@ -327,7 +327,7 @@ def combine_case(
     ).cumsum(0)
     num_tokens = int(query_start_loc[-1])
     seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=device)
-    # The builder's gather covers only the context above the replay start.
+    # The backend's gather covers only the context above the replay start.
     gather_lens = torch.tensor(
         [
             q + min(max(s - q - r, 0), WINDOW - 1)
@@ -532,17 +532,15 @@ def test_flashinfer_mixed_sparse_indices_with_image_spans():
     assert actual == exp_rows[1:]
 
 
-def make_builder(
+def make_backend(
     vision: bool,
     window: int = WINDOW,
     max_image_tokens: int = MAX_IMG,
     max_num_batched_tokens: int = 64,
     model_name: str = "Qwen/Qwen3-0.6B",
-    builder_cls: type[
-        DeepseekSparseSWAMetadataBuilder
-    ] = DeepseekSparseSWAMetadataBuilder,
+    backend_cls: type[DeepseekSparseSWABackend] = DeepseekSparseSWABackend,
     deepseek_v4_config: bool = True,
-) -> DeepseekSparseSWAMetadataBuilder:
+) -> DeepseekSparseSWABackend:
     vision_fields = dict(vision_n_layers=2, vision_max_n_token=max_image_tokens)
     vllm_config = create_vllm_config(
         model_name=model_name,
@@ -568,7 +566,7 @@ def make_builder(
         cache_dtype_str="auto",
         model_version="deepseek_v4",
     )
-    return builder_cls(
+    return backend_cls(
         kv_cache_spec=spec,
         layer_names=["layer0"],
         vllm_config=vllm_config,
@@ -577,7 +575,7 @@ def make_builder(
 
 
 def build_metadata(
-    builder: DeepseekSparseSWAMetadataBuilder,
+    backend: DeepseekSparseSWABackend,
     seq_lens: list[int],
     query_lens: list[int],
     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None,
@@ -592,8 +590,7 @@ def build_metadata(
         if replay_starts is None
         else torch.tensor(replay_starts, dtype=torch.int32, device=device)
     )
-    return builder.build(
-        0,
+    backend.prepare(
         CommonAttentionMetadata(
             query_start_loc=query_start_loc,
             query_start_loc_cpu=query_start_loc.cpu(),
@@ -610,6 +607,7 @@ def build_metadata(
         ),
         replay_start=replay_start,
     )
+    return backend
 
 
 @requires_accelerator
@@ -617,8 +615,8 @@ def test_builder_in_image_visibility():
     seq_lens = [30, 12]
     query_lens = [30, 12]
     spans = [[(4, 12), (20, 24)], []]
-    builder = make_builder(vision=True)
-    md = build_metadata(builder, seq_lens, query_lens, {0: spans[0], 1: spans[1]})
+    backend = make_backend(vision=True)
+    md = build_metadata(backend, seq_lens, query_lens, {0: spans[0], 1: spans[1]})
     assert md.num_prefills == 2
     assert md.num_decode_tokens == 0
     assert md.prefill_swa_indices.shape[-1] == WIDTH
@@ -644,8 +642,8 @@ def test_builder_no_image_spans_fast_path():
     """Vision model, image-free batch: no visibility tensors, plain window."""
     seq_lens = [30, 12]
     query_lens = [30, 12]
-    builder = make_builder(vision=True)
-    md = build_metadata(builder, seq_lens, query_lens, {0: [], 1: []})
+    backend = make_backend(vision=True)
+    md = build_metadata(backend, seq_lens, query_lens, {0: [], 1: []})
     assert md.prefill_left_visible is None
     assert md.prefill_right_visible is None
 
@@ -664,9 +662,9 @@ def test_builder_text_model_unchanged():
     """Text-only model: buffers stay window-sized and spans are ignored."""
     seq_lens = [30, 12]
     query_lens = [30, 12]
-    builder = make_builder(vision=False)
-    assert builder.max_image_tokens == 0
-    md = build_metadata(builder, seq_lens, query_lens, None)
+    backend = make_backend(vision=False)
+    assert backend.max_image_tokens == 0
+    md = build_metadata(backend, seq_lens, query_lens, None)
     assert md.prefill_swa_indices.shape[-1] == WINDOW
     assert md.prefill_left_visible is None
 
@@ -688,20 +686,20 @@ def test_v41_image_prefill_uses_causal_swa(compress_ratio, query_len):
     from vllm.models.deepseek_v41.common.ops.cache_utils import (
         combine_topk_swa_indices as combine_v41,
     )
-    from vllm.models.deepseek_v41.sparse_mla import DeepseekV41SparseSWAMetadataBuilder
+    from vllm.models.deepseek_v41.sparse_mla import DeepseekV41SparseSWABackend
 
     seq_len, window, max_image_tokens = 4000, 128, 2048
     spans = [(1900, 3947)]
-    builder = make_builder(
+    backend = make_backend(
         True,
         window,
         max_image_tokens,
         query_len,
-        builder_cls=DeepseekV41SparseSWAMetadataBuilder,
+        backend_cls=DeepseekV41SparseSWABackend,
         deepseek_v4_config=False,
     )
-    assert builder.max_image_tokens == 0
-    md = build_metadata(builder, [seq_len], [query_len], {0: spans})
+    assert backend.max_image_tokens == 0
+    md = build_metadata(backend, [seq_len], [query_len], {0: spans})
     assert md.prefill_left_visible is None
     assert md.prefill_right_visible is None
     assert md.prefill_swa_indices.shape[-1] == window
@@ -747,8 +745,8 @@ def test_builder_replay_start_bounds_prefill_window_and_gather():
     seq_lens = [40, 12, 30]
     query_lens = [24, 12, 10]
     replay_starts = [12, 0, 0]
-    builder = make_builder(vision=False)
-    md = build_metadata(builder, seq_lens, query_lens, None, replay_starts)
+    backend = make_backend(vision=False)
+    md = build_metadata(backend, seq_lens, query_lens, None, replay_starts)
     assert md.replay_start is not None
     assert md.replay_start.cpu().tolist() == replay_starts
 
@@ -783,8 +781,8 @@ def test_builder_replay_start_bounds_prefill_window_and_gather():
 def test_builder_replaying_group_builds_without_replay_start():
     """Graph captures build without model-specific kwargs: a replaying group's
     metadata then bounds nothing."""
-    builder = make_builder(vision=False)
-    md = build_metadata(builder, [40, 12], [24, 12], None)
+    backend = make_backend(vision=False)
+    md = build_metadata(backend, [40, 12], [24, 12], None)
     assert not md.replay_start.any()
     assert md.prefill_swa_lens[0].item() == WINDOW
 
@@ -857,38 +855,42 @@ def _on_gfx950() -> bool:
 @pytest.mark.parametrize("rocm", [False, True])
 def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
     """A DSpark draft graph refreshes its non-causal SWA metadata in place
-    instead of rebuilding it, so the refresh must match a fresh build. The ROCm
-    builder also refreshes the ragged form its decode kernel reads."""
+    instead of rebuilding it, so the refresh must match a fresh prepare. The
+    ROCm backend also refreshes the ragged form its decode kernel reads."""
     from vllm.v1.attention.backends.mla.compressor_utils import (
         get_dspark_swa_index_width,
     )
 
     if rocm and not _on_gfx950():
-        pytest.skip("the ROCm builder updates draft metadata in place on gfx950")
-    builder_cls = DeepseekSparseSWAMetadataBuilder
+        pytest.skip("the ROCm backend updates draft state in place on gfx950")
+    backend_cls = DeepseekSparseSWABackend
     if rocm:
         from vllm.models.deepseek_v41.amd.rocm import (
-            DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
+            DeepseekV41ROCMAiterSparseSWABackend,
         )
 
-        builder_cls = DeepseekV41ROCMAiterSparseSWAMetadataBuilder
+        backend_cls = DeepseekV41ROCMAiterSparseSWABackend
     num_spec = 4
     query_lens = [num_spec] * 3
 
-    def make_dspark_builder():
-        builder = make_builder(vision=False, builder_cls=builder_cls)
-        builder.is_dspark = True
-        builder.noncausal_index_width = get_dspark_swa_index_width(WINDOW, num_spec)
-        builder.decode_threshold = num_spec
-        if rocm and isinstance(builder, DeepseekV41ROCMAiterSparseSWAMetadataBuilder):
+    def make_dspark_backend():
+        backend = make_backend(vision=False, backend_cls=backend_cls)
+        width = get_dspark_swa_index_width(WINDOW, num_spec)
+        vars(backend).update(
+            is_dspark=True,
+            noncausal_index_width=width,
+            decode_threshold=num_spec,
+            _decode_swa_indices_noncausal_buf=torch.zeros(
+                64, 1, width, dtype=torch.int32, device=DEVICE_TYPE
+            ),
+        )
+        if rocm:
             # Sized in __init__ from a DSpark spec config, which this config lacks.
-            max_tokens = builder.vllm_config.scheduler_config.max_num_batched_tokens
-            builder.decode_swa_ragged_indices_buffer = torch.empty(
-                max_tokens * builder.noncausal_index_width,
-                dtype=torch.int32,
-                device=builder.device,
+            max_tokens = backend.vllm_config.scheduler_config.max_num_batched_tokens
+            vars(backend)["decode_swa_ragged_indices_buffer"] = torch.empty(
+                max_tokens * width, dtype=torch.int32, device=DEVICE_TYPE
             )
-        return builder
+        return backend
 
     def common_metadata(seq_lens):
         query_start_loc, seq_lens_t, _, slot_mapping, block_table = make_batch(
@@ -910,18 +912,19 @@ def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
 
     captured_seq_lens = [6, 40, 130]
     replay_seq_lens = [130, 9, 90]
-    builder = make_dspark_builder()
+    md = make_dspark_backend()
     captured = common_metadata(captured_seq_lens)
-    md = builder.build(0, captured)
+    md.prepare(captured)
     replay = common_metadata(replay_seq_lens)
-    expected = make_dspark_builder().build(0, replay)
+    expected = make_dspark_backend()
+    expected.prepare(replay)
 
     # A replay sees new inputs through the same device buffers.
     captured.seq_lens.copy_(replay.seq_lens)
     captured.block_table_tensor.copy_(replay.block_table_tensor)
-    builder.update_draft_decode_metadata(md)
+    md.update_draft_decode()
 
-    assert md.decode_swa_width == builder.noncausal_index_width
+    assert md.decode_swa_width == md.noncausal_index_width
     torch.testing.assert_close(md.decode_swa_lens, expected.decode_swa_lens)
     torch.testing.assert_close(md.decode_swa_indices, expected.decode_swa_indices)
     if rocm:
@@ -942,6 +945,7 @@ class _StubLinear(torch.nn.Module):
 
 def _prefix_replay_attention_cls():
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+    from vllm.models.deepseek_v41.sparse_mla import DeepseekV41SparseSWABackend
 
     class _Backend:
         @staticmethod
@@ -950,6 +954,7 @@ def _prefix_replay_attention_cls():
 
     class Layer(DeepseekV4Attention):
         backend_cls = _Backend
+        swa_backend_cls = DeepseekV41SparseSWABackend
 
         @classmethod
         def get_padded_num_q_heads(cls, num_heads: int) -> int:

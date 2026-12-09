@@ -23,7 +23,6 @@ import pytest
 import torch
 
 from tests.kernels.models.amd import dsv41_largestep_reference as R
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 
 E, TOPK, HID = R.EXPERTS, R.TOPK, R.HIDDEN
@@ -456,9 +455,9 @@ def test_quant_h_matches_reference_bytes(tp: int, picks: int):
 @needs_gfx942
 def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
     """`LargeStepHook.takes` takes decode-only steps of 43 to 256 rows and
-    nothing else, by the same attention-metadata check as the mono decode layer
+    nothing else, by the same attention-backend check as the mono decode layer
     (`MonoDecodeLayer.decode_step`). The hook's block is not built and the
-    forward context carries only the layer's SWA metadata, so no kernel runs.
+    forward context carries only the layer's SWA backend, so no kernel runs.
     The test still carries the gfx942 mark, because importing the hook imports
     the FlyDSL kernel modules, and only the gfx942 images are sure to have
     FlyDSL."""
@@ -479,7 +478,7 @@ def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
     hook = LargeStepHook.__new__(LargeStepHook)
     hook._layer = lambda: layer
     fc = ForwardContext.__new__(ForwardContext)
-    fc.attn_backends = legacy_attn_backends({"l.swa": swa})  # type: ignore[dict-item]
+    fc.attn_backends = {"l.swa": swa}  # type: ignore[dict-item]
     fc.cudagraph_runtime_mode = CUDAGraphMode.FULL
     x = torch.empty(rows, 8, dtype=torch.bfloat16)
     with override_forward_context(fc):

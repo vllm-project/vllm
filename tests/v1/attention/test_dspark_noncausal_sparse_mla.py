@@ -27,6 +27,7 @@ the index construction differs.
 
 import math
 from types import MethodType, SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -327,32 +328,6 @@ def _run_sparse_backend_vs_sdpa(
         scale=kv_cache_scale,
     )
 
-    # The sparse builder clones the layer's dense-MHA prefill backend from
-    # static_forward_context; register a mock layer carrying one.
-    from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
-
-    prefill_backend = get_mla_prefill_backend(vllm_config)(
-        num_heads=num_heads,
-        scale=scale,
-        kv_lora_rank=kv_lora_rank,
-        qk_nope_head_dim=qk_nope_head_dim,
-        qk_rope_head_dim=qk_rope_head_dim,
-        v_head_dim=v_head_dim,
-        vllm_config=vllm_config,
-    )
-    vllm_config.compilation_config.static_forward_context["placeholder"] = (
-        SimpleNamespace(
-            prefill_backend=prefill_backend, get_attn_backend=lambda: backend_cls
-        )
-    )
-
-    builder = backend_cls.get_builder_cls()(
-        kv_cache_spec, ["placeholder"], vllm_config, device
-    )
-    metadata = builder.build(
-        common_prefix_len=0, common_attn_metadata=common_attn_metadata
-    )
-
     mock_indexer = SimpleNamespace(topk_indices_buffer=sparse_indices)
 
     kv_b_proj_weight = torch.cat([W_UK, W_UV], dim=-1).view(
@@ -401,6 +376,25 @@ def _run_sparse_backend_vs_sdpa(
             k_scale=1.0,
         )
 
+    # The backend instance reads its group's layer from static_forward_context:
+    # the MLA dims, the backend, and the dense-MHA prefill backend it clones.
+    from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
+
+    mock_layer.prefill_backend = get_mla_prefill_backend(vllm_config)(
+        num_heads=num_heads,
+        scale=scale,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        vllm_config=vllm_config,
+    )
+    mock_layer.get_attn_backend = lambda: backend_cls
+    vllm_config.compilation_config.static_forward_context["placeholder"] = mock_layer
+
+    metadata = backend_cls(kv_cache_spec, ["placeholder"], vllm_config, device)
+    metadata.prepare(common_attn_metadata)
+
     out_buffer = torch.empty(
         metadata.num_actual_tokens, num_heads * v_head_dim, dtype=dtype, device=device
     )
@@ -414,7 +408,7 @@ def _run_sparse_backend_vs_sdpa(
             common_attn_metadata.query_start_loc.copy_(
                 common_attn_metadata.query_start_loc_cpu
             )
-            metadata = builder.build(0, common_attn_metadata)
+            metadata.prepare(common_attn_metadata)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 impl.record_logical_topk_ready()
@@ -422,7 +416,7 @@ def _run_sparse_backend_vs_sdpa(
                     query_vllm, kv_c_vllm, k_pe_vllm, kv_cache, metadata, out_buffer
                 )
             common_attn_metadata.query_start_loc.copy_(device_boundaries)
-            builder.build(0, common_attn_metadata)
+            metadata.prepare(common_attn_metadata)
             graph.replay()
     return backend_output, sdpa_reference, causal_reference
 
@@ -647,11 +641,8 @@ def test_dsv41_flashinfer_dspark_window_matches_reference(
     if not current_platform.is_device_capability_family(100):
         pytest.skip("DSV4 TRTLLM sparse attention requires SM100")
     from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
-        DeepseekSparseSWAFlashInferMetadataBuilder,
+        DeepseekSparseSWAFlashInferBackend,
         DeepseekV4FlashInferMLAAttention,
-    )
-    from vllm.models.deepseek_v41.sparse_mla import (
-        DeepseekV41SparseSWAMetadataBuilder,
     )
 
     torch.manual_seed(123)
@@ -678,7 +669,12 @@ def test_dsv41_flashinfer_dspark_window_matches_reference(
     for token, visible in enumerate(visible_indices):
         indices[token, : visible.numel()] = visible.to(torch.int32)
     query_start_loc = torch.tensor([0, 5, 8, 9], dtype=torch.int32)
-    metadata = SimpleNamespace(
+    # Exercise FlashInfer preparation without constructing a model/config.
+    metadata: Any = object.__new__(DeepseekSparseSWAFlashInferBackend)
+    vars(metadata).update(
+        window_size=128,
+        _decode_topk_lens_buf=torch.empty(num_tokens, device=device, dtype=torch.int32),
+        _decode_seq_lens_buf=torch.empty(num_tokens, device=device, dtype=torch.int32),
         num_decodes=3,
         num_prefills=0,
         num_decode_tokens=num_tokens,
@@ -704,22 +700,7 @@ def test_dsv41_flashinfer_dspark_window_matches_reference(
         flashinfer_sparse_index_cache={},
         max_decode_query_len=5,
     )
-
-    # Exercise FlashInfer preparation without constructing a model/config.
-    def init_parent(builder):
-        builder._max_tokens = num_tokens
-        builder.device = device
-        builder.window_size = 128
-
-    monkeypatch.setattr(DeepseekV41SparseSWAMetadataBuilder, "__init__", init_parent)
-    monkeypatch.setattr(
-        DeepseekV41SparseSWAMetadataBuilder,
-        "build",
-        lambda *args: metadata,
-    )
-    builder = DeepseekSparseSWAFlashInferMetadataBuilder()
-    common_metadata = SimpleNamespace(causal=False)
-    builder.build(0, common_metadata)
+    metadata._fill_noncausal_decode_lens()
     prepared = (
         metadata.flashinfer_decode_topk_lens,
         metadata.flashinfer_decode_seq_lens,
@@ -777,7 +758,7 @@ def test_dsv41_flashinfer_dspark_window_matches_reference(
     for token, visible in enumerate(visible_indices):
         indices[token, visible.numel() - 1] = -1
         visible_indices[token] = visible[:-1]
-    builder.build(0, common_metadata)
+    metadata._fill_noncausal_decode_lens()
     assert metadata.flashinfer_decode_topk_lens.data_ptr() == prepared[0].data_ptr()
     assert metadata.flashinfer_decode_seq_lens.data_ptr() == prepared[1].data_ptr()
     torch.testing.assert_close(prepared[0], metadata.decode_swa_lens.clamp_min(128))

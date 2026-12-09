@@ -51,7 +51,10 @@ from vllm.v1.attention.ops.shardq import shard_q, unshard_out
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+    from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonBackend,
+    )
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
@@ -302,18 +305,18 @@ class DeepseekV32Attention(MLAAttention):
     def uses_fused_sp_shardq(self) -> bool:
         if not self.use_sp_shardq:
             return False
-        metadata, _, _, _ = get_attention_context(self.layer_name)
-        shardq = getattr(metadata, "shardq", None)
+        backend, _, _, _ = get_attention_context(self.layer_name)
+        shardq = getattr(backend, "shardq", None)
         return shardq is not None and shardq.sequence_parallel
 
     def _should_prepare_mqa_query(
         self,
-        attn_metadata: "MLACommonMetadata | None",
+        backend: "MLACommonBackend | None",
         cudagraph_runtime_mode: CUDAGraphMode,
     ) -> bool:
         return (
-            attn_metadata is None
-            or not self._use_sparse_mha(attn_metadata)
+            backend is None
+            or not self._use_sparse_mha(backend)
             or cudagraph_runtime_mode == CUDAGraphMode.FULL
             or torch.cuda.is_current_stream_capturing()
         )
@@ -402,11 +405,13 @@ class DeepseekV32Attention(MLAAttention):
             else None
         )
         hisparse_cache = self.hisparse_cache
-        layer_attn_metadata, _, _, _ = get_attention_context(self.layer_name)
-        self.impl.prepare_for_batch(layer_attn_metadata)
+        backend = cast(
+            "MLACommonBackend | None", get_attention_context(self.layer_name)[0]
+        )
+        self.impl.prepare_for_batch(backend)
 
         prepare_mqa_query = sequence_parallel or self._should_prepare_mqa_query(
-            layer_attn_metadata, forward_context.cudagraph_runtime_mode
+            backend, forward_context.cudagraph_runtime_mode
         )
         if self.indexer is not None and not self.skip_topk:
             has_indexer = True
@@ -431,7 +436,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_softmax_scale = 0.0
             indexer_n_head_scale = 0.0
 
-        if forward_context.attn_metadata is None or self.use_pcp:
+        if forward_context.attn_backends is None or self.use_pcp:
             mla_kv_cache = None
             mla_k_scale = None
             indexer_k_cache = None
@@ -480,7 +485,7 @@ class DeepseekV32Attention(MLAAttention):
                 k_pe_out,
                 self.kv_cache,
                 mla_slot,
-                layer_attn_metadata,
+                backend,
                 self.kv_cache_dtype,
                 self._k_scale,
             )
@@ -553,10 +558,10 @@ class DeepseekV32Attention(MLAAttention):
         output: torch.Tensor,
         layer_name: str,
     ) -> None:
-        attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
+        backend, _, kv_cache, layer_slot_mapping = get_attention_context(
             self.layer_name
         )
-        shardq = getattr(attn_metadata, "shardq", None)
+        shardq = getattr(backend, "shardq", None)
         sequence_parallel = shardq is not None and shardq.sequence_parallel
         if self.indexer is not None and not self.skip_topk:
             assert index_q_fp8 is not None
@@ -599,14 +604,12 @@ class DeepseekV32Attention(MLAAttention):
             )
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
-        attn_metadata, _, kv_cache, layer_slot_mapping = get_attention_context(
-            layer_name
-        )
-        if attn_metadata is None:
+        backend, _, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
+        if backend is None:
             output.zero_()
             return
-        attn_metadata = cast("MLACommonMetadata", attn_metadata)
-        self.impl.prepare_for_batch(attn_metadata)
+        backend = cast("MLACommonBackend", backend)
+        self.impl.prepare_for_batch(backend)
 
         if self.use_pcp:
             assert kv_c is not None and k_pe is not None
@@ -615,7 +618,7 @@ class DeepseekV32Attention(MLAAttention):
                     kv_c,
                     k_pe.unsqueeze(1),
                     layer_slot_mapping,
-                    attn_metadata.num_decode_tokens,
+                    backend.num_decode_tokens,
                     True,
                     pcp_shard_decode_requests=self.pcp_shard_decode_requests,
                 )
@@ -631,12 +634,12 @@ class DeepseekV32Attention(MLAAttention):
                 and self.kv_cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"),
             )
 
-        num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
+        num_actual = backend.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
             output.zero_()
             return
 
-        if not sequence_parallel and self._use_sparse_mha(attn_metadata):
+        if not sequence_parallel and self._use_sparse_mha(backend):
             assert kv_c is not None and k_pe is not None
             mha_q_pe = (
                 self.rotary_emb(positions, q_pe)[0]
@@ -649,7 +652,7 @@ class DeepseekV32Attention(MLAAttention):
                 kv_c,
                 k_pe.unsqueeze(1),
                 kv_cache,
-                attn_metadata,
+                backend,
                 output,
             )
             return
@@ -669,7 +672,7 @@ class DeepseekV32Attention(MLAAttention):
         else:
             mqa_q_arg = (ql_nope[:num_query_tokens], mqa_q[:num_query_tokens])
 
-        attn_out = self._forward_sparse_mqa(mqa_q_arg, kv_cache, attn_metadata)
+        attn_out = self._forward_sparse_mqa(mqa_q_arg, kv_cache, backend)
 
         # NOTE(woosuk): While the below does not need to be in the eager region,
         # we put it here to avoid copying the attention output. Move this back to the
@@ -690,12 +693,12 @@ class DeepseekV32Attention(MLAAttention):
         self,
         mqa_q_arg: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
+        backend: "MLACommonBackend",
     ) -> torch.Tensor:
         """Run sparse MQA, merging the context-parallel partial outputs."""
-        shardq = attn_metadata.shardq
+        shardq = backend.shardq
         sequence_parallel = shardq is not None and shardq.sequence_parallel
-        mqa_metadata = attn_metadata
+        mqa_backend = backend
         if self.use_pcp and self.impl.dcp_world_size > self.impl.pcp_world_size:
             if isinstance(mqa_q_arg, tuple):
                 mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
@@ -715,13 +718,9 @@ class DeepseekV32Attention(MLAAttention):
                 decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
                 if decode_q.shape[0]:
                     # Decode tokens attend head-sharded.
-                    decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                        decode_q, kv_cache, attn_metadata, self
-                    )
-            mqa_metadata = shardq.attn_metadata
-        attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            mqa_q_arg, kv_cache, mqa_metadata, self
-        )
+                    decode_out, _ = self._forward_mqa(decode_q, kv_cache, backend)
+            mqa_backend = shardq.backend
+        attn_out, lse = self._forward_mqa(mqa_q_arg, kv_cache, mqa_backend)
         if shardq is not None:
             attn_out = unshard_out(attn_out, shardq, decode_out)
 
@@ -730,18 +729,13 @@ class DeepseekV32Attention(MLAAttention):
             seq_lens: torch.Tensor | None
             query_start_loc: torch.Tensor | None
             if self.use_pcp:
-                decode_metadata = getattr(attn_metadata, "decode", None)
+                decode_metadata = getattr(backend, "decode", None)
                 if decode_metadata is not None:
                     seq_lens = decode_metadata.seq_lens
                 else:
-                    all_seq_lens = cast(
-                        torch.Tensor,
-                        attn_metadata.seq_lens,  # type: ignore[attr-defined]
-                    )
-                    seq_lens = all_seq_lens[: attn_metadata.num_decodes]
-                query_start_loc = attn_metadata.query_start_loc[
-                    : attn_metadata.num_decodes + 1
-                ]
+                    all_seq_lens = cast("SparseMLACommonBackend", backend).seq_lens
+                    seq_lens = all_seq_lens[: backend.num_decodes]
+                query_start_loc = backend.query_start_loc[: backend.num_decodes + 1]
             else:
                 # The backend emits (0, -inf) for empty local shards, so no
                 # PCP-only empty-shard metadata is needed.

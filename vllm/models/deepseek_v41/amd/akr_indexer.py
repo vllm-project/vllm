@@ -86,17 +86,17 @@ def dispatch(layer, index_q, index_q_scale, index_weights) -> bool:
     ):
         return True
     op.skip_decode = True
-    md: Any = get_forward_context().attn_metadata
-    return md[layer.indexer.k_cache.prefix].prefill is not None
+    backends: Any = get_forward_context().attn_backends
+    return backends[layer.indexer.k_cache.prefix].prefill is not None
 
 
 def _run_decode(layer, st: IndexerState, q, q_scale, weights) -> bool:
     from amd_kernels.indexer import mxfp4_indexer_ragged
 
-    md: Any = get_forward_context().attn_metadata
-    if not isinstance(md, dict):
+    backends: Any = get_forward_context().attn_backends
+    if not isinstance(backends, dict):
         return False
-    imeta = md[layer.indexer.k_cache.prefix]
+    imeta = backends[layer.indexer.k_cache.prefix]
     native = imeta.decode_native
     row_ends = imeta.decode_row_lens
     if imeta.decode is None or row_ends is None or native is None:
@@ -112,8 +112,8 @@ def _run_decode(layer, st: IndexerState, q, q_scale, weights) -> bool:
         or not covered(st.topk.op, st.topk.blocker(q[:rows]))
     ):
         return False
-    swa = md.get(layer.swa_cache_layer.prefix)
-    comp = md.get(layer.compressed_cache_prefix)
+    swa = backends.get(layer.swa_cache_layer.prefix)
+    comp = backends.get(layer.compressed_cache_prefix)
     if (
         swa is None
         or comp is None
@@ -161,13 +161,13 @@ def _run_decode(layer, st: IndexerState, q, q_scale, weights) -> bool:
     return True
 
 
-def _is_valid_i32(swa_metadata, rows: int) -> torch.Tensor:
+def _is_valid_i32(swa_backend, rows: int) -> torch.Tensor:
     """One int32 copy of the step's valid-token mask, shared by the layers."""
     held = get_forward_context().additional_kwargs
     key = f"akr_is_valid_i32_{rows}"
     valid = held.get(key)
     if valid is None:
-        valid = swa_metadata.is_valid_token[:rows].to(torch.int32)
+        valid = swa_backend.is_valid_token[:rows].to(torch.int32)
         held[key] = valid
     return valid
 

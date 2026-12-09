@@ -9,7 +9,6 @@ the TP1 policies (prims_ts at 96 heads, the split query's overlap modes)."""
 import pytest
 import torch
 
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import _prims_ts_row_buckets
 
@@ -325,7 +324,7 @@ def dep_layer_step(core, batch, q, contexts):
         DepAttention,
     )
     from vllm.v1.attention.backends.mla.indexer import (
-        DeepseekV32IndexerMetadataBuilder,
+        DeepseekV32IndexerBackend,
     )
     from vllm.v1.kv_cache_interface import get_block_table_width
 
@@ -340,12 +339,10 @@ def dep_layer_step(core, batch, q, contexts):
         attn = dsa_layer(config, topk_buffer, HEADS)
         layer, indexer = attn.mla_attn.mla_attn, attn.dsa_indexer
         spec = layer.get_kv_cache_config(config).spec
-        builder = layer.attn_backend.get_builder_cls()(
-            spec, [layer.layer_name], config, dev
-        )
+        backend = layer.attn_backend(spec, [layer.layer_name], config, dev)
         index_config = indexer.k_cache.get_kv_cache_config(config)
         index_spec = index_config.spec
-        index_builder = DeepseekV32IndexerMetadataBuilder(
+        index_backend = DeepseekV32IndexerBackend(
             index_spec,
             [indexer.k_cache.prefix],
             config,
@@ -394,12 +391,12 @@ def dep_layer_step(core, batch, q, contexts):
 
         def step(mla_cache, index_cache):
             layer.kv_cache, indexer.k_cache.kv_cache = mla_cache, index_cache
-            md = builder.build(0, common_metadata(contexts, q, mla_table, new_mla))
-            index_md = index_builder.build(
-                0, common_metadata(contexts, q, index_table, new_index)
-            )
+            backend.prepare(common_metadata(contexts, q, mla_table, new_mla))
+            md = backend
+            index_backend.prepare(common_metadata(contexts, q, index_table, new_index))
+            index_md = index_backend
             context = create_forward_context(
-                legacy_attn_backends(dict(zip(names, (md, index_md)))),
+                dict(zip(names, (md, index_md))),
                 config,
                 slot_mapping=dict(zip(names, (new_mla, index_md.slot_mapping))),
             )

@@ -230,9 +230,9 @@ class IndexScoreStage(Stage):
         index cache.
 
         Returns the scores [rows, index_heads, max_k_tiles] FP32: the indexer
-        metadata's `unified_scores` (pre-filled with -inf by the metadata
-        build), with every causally valid block's tile written. The page top-k
-        reads it next."""
+        backend's `unified_scores` (pre-filled with -inf by its `prepare`),
+        with every causally valid block's tile written. The page top-k reads it
+        next."""
 
 
 class PageTopKStage(Stage):
