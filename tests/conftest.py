@@ -91,7 +91,7 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.multimodal.media import MediaWithBytes
 from vllm.multimodal.utils import fetch_image
-from vllm.outputs import RequestOutput
+from vllm.outputs import EmbeddingOutput, RequestOutput
 from vllm.platforms import current_platform
 from vllm.sampling_params import BeamSearchParams
 from vllm.transformers_utils.repo_utils import with_retry
@@ -331,8 +331,7 @@ def workspace_init():
     reset_workspace_manager()
 
 
-@pytest.fixture
-def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+def narrow_dummy_fp8_init(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep dummy FP8 weights within +-1, as before full-range dummy FP8 codes.
 
     For tests that compare dummy-weight outputs of paths that are not bitwise
@@ -355,6 +354,11 @@ def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(dummy_loader, "initialize_single_dummy_weight", initialize)
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+
+@pytest.fixture
+def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    narrow_dummy_fp8_init(monkeypatch)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -606,6 +610,11 @@ class HfRunner:
                         "cuda", torch.accelerator.current_device_index()
                     ),
                 }
+
+            # aiter-rope launches on the wrong GPU when the model is split across
+            # devices: https://github.com/huggingface/kernels-community/pull/1406
+            if current_platform.is_rocm() and model_kwargs.get("device_map") == "auto":
+                model_kwargs = {**model_kwargs, "use_kernels": False}
 
             model = cast(
                 nn.Module,
@@ -1223,9 +1232,10 @@ class VllmRunner:
         for req_output in req_outputs:
             prompt_str = req_output.prompt
             prompt_ids = req_output.prompt_token_ids
+            assert prompt_ids is not None
             req_sample_output_ids: list[list[int]] = []
             req_sample_output_strs: list[str] = []
-            req_logprobs = []
+            req_logprobs: list[dict[int, Logprob] | None] = []
             if req_output.prompt_logprobs:
                 req_logprobs.extend(req_output.prompt_logprobs)
             for sample in req_output.outputs:
@@ -1407,7 +1417,10 @@ class VllmRunner:
         returned_outputs = []
         for output in outputs:
             token_ids = [x.tokens for x in output.sequences]
-            texts = [x.text for x in output.sequences]
+            texts: list[str] = []
+            for x in output.sequences:
+                assert x.text is not None
+                texts.append(x.text)
             returned_outputs.append((token_ids, texts))
         return returned_outputs
 
@@ -1427,7 +1440,11 @@ class VllmRunner:
         inputs = self.get_inputs(prompts, images=images, videos=videos, audios=audios)
 
         req_outputs = self.llm.embed(inputs, *args, **kwargs)
-        return [req_output.outputs.embedding for req_output in req_outputs]
+        embeddings: list[list[float]] = []
+        for req_output in req_outputs:
+            assert isinstance(req_output.outputs, EmbeddingOutput)
+            embeddings.append(req_output.outputs.embedding)
+        return embeddings
 
     def token_embed(self, prompts: list[str]) -> list[list[float]]:
         req_outputs = self.llm.encode(prompts, pooling_task="token_embed")
@@ -1788,6 +1805,31 @@ def _find_free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+@pytest.fixture
+def reserve_ports():
+    """Return a function that holds free ports until teardown.
+
+    Releasing a probe socket before the engine binds lets any other
+    ephemeral bind or connect (NIXL/UCX, torch.distributed, another engine)
+    take the port. The held sockets bind the wildcard address, set
+    `SO_REUSEADDR` and never listen, so the kernel skips their ports for
+    ephemeral allocation on any local address while libzmq, which also sets
+    `SO_REUSEADDR`, can still bind them.
+    """
+    with contextlib.ExitStack() as stack:
+
+        def reserve(count: int) -> list[int]:
+            ports = []
+            for _ in range(count):
+                sock = stack.enter_context(socket.socket())
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("", 0))
+                ports.append(sock.getsockname()[1])
+            return ports
+
+        yield reserve
 
 
 class LocalAssetServer:
