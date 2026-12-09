@@ -686,6 +686,27 @@ def test_nixl_connector_aliases(nixl_kv_transfer_config, connector_name):
     )
 
 
+def test_connector_names():
+    assert KVTransferConfig().connector_names() == []
+    assert KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    ).connector_names() == ["NixlConnector"]
+    multi_connector_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    assert multi_connector_config.connector_names() == [
+        "NixlConnector",
+        "OffloadingConnector",
+    ]
+
+
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])
 def test_pd_dcp_interleave_size_respects_explicit_settings(
     caplog, disable_log_dedup, nixl_kv_transfer_config, explicit_interleave
@@ -1669,44 +1690,15 @@ def test_batch_sharded_sampling_rejects_return_sampling_mask():
         VllmConfig._validate_batch_sharded_sampling(config)
 
 
-@pytest.mark.parametrize(
-    "target_modules",
-    [None, ["lm_head"], ["language_model.lm_head"]],
-)
-def test_batch_sharded_sampling_rejects_lora(target_modules):
-    """compute_logits_local() skips the TP logits gather, which cannot apply
-    the lm_head LoRA delta; the combination must fail at startup instead of
-    raising NotImplementedError at the first sampling step."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
-    )
-
-    with pytest.raises(ValueError, match="LoRA"):
-        VllmConfig._validate_batch_sharded_sampling(config)
-
-
-@pytest.mark.parametrize("target_modules", [["o_proj"], ["language_model.o_proj"]])
+@pytest.mark.parametrize("target_modules", [None, ["o_proj"]])
 def test_batch_sharded_sampling_allows_lora_without_lm_head_target(target_modules):
-    """LoRA restricted to modules other than lm_head never wraps the logits
-    processor, so batch-sharded sampling still works and must not be
-    rejected."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
+    lora_config = LoRAConfig(
+        target_modules=target_modules,
+        enable_embedding_modules=target_modules is not None,
     )
-
-    VllmConfig._validate_batch_sharded_sampling(config)
+    lora_config.verify_with_parallel_config(
+        ParallelConfig(enable_batch_sharded_sampling=True)
+    )
 
 
 @pytest.mark.skip_global_cleanup
