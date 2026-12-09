@@ -1321,25 +1321,116 @@ def test_arena_pickler_excludes_tensor_subclasses(monkeypatch):
 
 
 def test_arena_unregisters_pinned_memory_on_del(monkeypatch):
-    """A reader that cudaHostRegister-ed its mapping must cudaHostUnregister
-    the same pointer before the mapping is closed; an unpinned arena must not
-    unregister memory it never registered."""
-    writer, (reader,) = _make_arena(n_reader=1)
+    """A reader that cudaHostRegister-ed slots must cudaHostUnregister every
+    registered slot before closing, continuing even if one call fails; an
+    unpinned arena must not unregister memory it never registered."""
+    writer, (reader,) = _make_arena(n_reader=1, n_slots=3)
     cudart = mock.MagicMock()
+    monkeypatch.setattr(shm_tensor_arena, "CudaRTLibrary", lambda: cudart)
     cudart.cudaHostRegister.return_value = 0
-    cudart.cudaHostUnregister.return_value = 0
+    cudart.cudaHostUnregister.side_effect = [1, 0]
+    cudart.cudaGetLastError.return_value = 0
     monkeypatch.setattr(
-        shm_tensor_arena,
-        "current_platform",
-        SimpleNamespace(is_cuda_alike=lambda: True, cudart=lambda: cudart),
+        shm_tensor_arena.current_platform, "is_cuda_alike", lambda: True
     )
-    reader._ensure_pinned()
+    reader._ensure_pinned(0, 1)
+    reader._ensure_pinned(2, 1)
     assert reader._pinned
-    ptr = cudart.cudaHostRegister.call_args.args[0]
+    ptrs = [call.args[0] for call in cudart.cudaHostRegister.call_args_list]
     del reader
-    cudart.cudaHostUnregister.assert_called_once_with(ptr)
+    assert [call.args[0] for call in cudart.cudaHostUnregister.call_args_list] == ptrs
+    cudart.cudaGetLastError.assert_called_once()
     del writer  # never pinned -> no unregister
-    cudart.cudaHostUnregister.assert_called_once()
+    assert cudart.cudaHostUnregister.call_count == 2
+
+
+def _pin_both_slots(writer: ShmTensorArena, reader: ShmTensorArena) -> None:
+    """Give both slots of a two-slot arena a registered prefix, then free them."""
+    tiny = torch.ones(1, dtype=torch.uint8)
+    views = [_get_view(reader, writer.write_tensor(tiny), tiny) for _ in range(2)]
+    assert all(view.is_pinned() for view in views)
+    views.clear()
+    _drain(reader)
+
+
+def _fail_cudart(operation: str):
+    """Patch `operation` to fail and leave a real CUDA runtime error pending."""
+    original = getattr(shm_tensor_arena.CudaRTLibrary(), operation)
+
+    def reject(*args):
+        error = original(0, 0, 0) if operation == "cudaHostRegister" else original(0)
+        assert error != 0
+        return error
+
+    return mock.patch.object(
+        shm_tensor_arena.CudaRTLibrary, operation, side_effect=reject
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_arena_register_failure_demotes_to_pageable_views():
+    """A failed prefix growth clears the runtime error, and every slot whose
+    prefix is too small afterwards demotes to a zero-copy pageable view."""
+    writer, (reader,) = _make_arena(n_reader=1, slot_bytes=16 << 20, n_slots=2)
+    _pin_both_slots(writer, reader)
+    larger = torch.full((9 << 20,), 7, dtype=torch.uint8)
+    with _fail_cudart("cudaHostRegister") as failure:
+        grown = _get_view(reader, writer.write_tensor(larger), larger)
+    failure.assert_called_once()
+    assert shm_tensor_arena.CudaRTLibrary().cudaGetLastError() == 0
+    sibling = _get_view(reader, writer.write_tensor(larger), larger)
+    for view in (grown, sibling):
+        assert not view.is_pinned()
+        assert torch.equal(view.to("cuda").cpu(), larger)
+    # Zero-copy views hold their slots until they are freed.
+    assert writer.write_tensor(larger) is None
+    del grown, sibling
+    _drain(reader)
+    assert writer.write_tensor(larger) is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_arena_unregister_failure_returns_owned_copy():
+    """A prefix that cannot be unregistered must not back an H2D past its end,
+    so the reader returns an owned copy and releases the slot immediately."""
+    writer, (reader,) = _make_arena(n_reader=1, slot_bytes=16 << 20, n_slots=2)
+    _pin_both_slots(writer, reader)
+    larger = torch.full((9 << 20,), 7, dtype=torch.uint8)
+    with _fail_cudart("cudaHostUnregister") as failure:
+        owned = _get_view(reader, writer.write_tensor(larger), larger)
+    failure.assert_called_once()
+    assert shm_tensor_arena.CudaRTLibrary().cudaGetLastError() == 0
+    assert not owned.is_pinned()
+    assert torch.equal(owned.to("cuda").cpu(), larger)
+    # Both slots are writable without a drain; overwriting them keeps the copy.
+    tiny = torch.ones(1, dtype=torch.uint8)
+    assert writer.write_tensor(tiny) is not None
+    assert writer.write_tensor(tiny) is not None
+    assert torch.equal(owned, larger)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_arena_best_fit_and_growing_prefix_h2d():
+    """Reuse fitted slots instead of pinning all slots; growth preserves H2D."""
+    writer, (reader,) = _make_arena(n_reader=1, slot_bytes=128 << 20, n_slots=4)
+    # Sequential requests at concurrency 1 should stay on slot 0.
+    for size, expected_pinned in (
+        (9 << 20, 16 << 20),
+        (17 << 20, 24 << 20),
+        (33 << 20, 40 << 20),
+        (65 << 20, 72 << 20),
+        (9 << 20, 72 << 20),
+    ):
+        src = torch.arange(size, dtype=torch.uint8)
+        idx = writer.write_tensor(src)
+        assert idx == 0
+        view = _get_view(reader, idx, src)
+        assert reader._pinned_sizes == [expected_pinned, 0, 0, 0]
+        assert view.is_pinned()
+        dev = view.to("cuda", non_blocking=True)
+        del view
+        _drain(reader)
+        assert torch.equal(dev.cpu(), src)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -1351,7 +1442,7 @@ def test_arena_event_gated_release():
     needed as the H2D source, while the GPU tensor is what's retained for the
     rest of the step."""
     writer, (reader,) = _make_arena(n_reader=1)
-    reader._ensure_pinned()
+    reader._ensure_pinned(0, 2 << 20)
     if not reader._pinned:
         pytest.skip("cudaHostRegister unavailable in this environment")
     src = torch.randn(512, 1024)
