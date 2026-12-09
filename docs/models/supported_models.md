@@ -776,6 +776,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     - Gemma 4 assistant checkpoints for speculative decoding use vLLM’s Gemma
       4 MTP path, not generic draft-model speculative decoding. See the
       [Gemma 4 assistant model MTP example](../features/speculative_decoding/mtp.md#gemma-4-assistant-models).
+    - Checkpoints without a vision tower (`vision_config: null`, e.g. text-only
+      fine-tunes) cannot be loaded with this architecture. Load their text model with
+      `--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`.
 
 !!! note
     For `Gemma4UnifiedForConditionalGeneration`:
@@ -881,6 +884,7 @@ Speech2Text models trained specifically for Automatic Speech Recognition.
 | ------------ | ------ | ----------------- | -------------------- | ------------------------- |
 | `CanaryForConditionalGeneration` | Canary | `nvidia/canary-1b-v2` | | |
 | `CohereAsrForConditionalGeneration` | Cohere-Transcribe | `CohereLabs/cohere-transcribe-03-2026` | | |
+| `CohereAsrV2ForConditionalGeneration` | Cohere Transcribe 2 | `CohereLabs/cohere-transcribe-2.0-vllm`, `CohereLabs/cohere-transcribe-2.0-nano-vllm` | | |
 | `FireRedASR2ForConditionalGeneration` | FireRedASR2 | `allendou/FireRedASR2-LLM-vllm`, etc. | | |
 | `FunASRForConditionalGeneration` | FunASR | `FunAudioLLM/Fun-ASR-Nano-2512-vllm`, etc. | | |
 | `Gemma3nForConditionalGeneration` | Gemma3n | `google/gemma-3n-E2B-it`, `google/gemma-3n-E4B-it`, etc. | | |

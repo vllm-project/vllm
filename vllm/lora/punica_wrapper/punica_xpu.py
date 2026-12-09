@@ -107,7 +107,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         **kwargs,
     ):
         self.is_prefill = mapping.is_prefill
-        self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+        self._update_base_metadata(mapping, lora_index_to_id, max_loras)
 
         # Use the per-token mapping: a chunked-prefill step need not sample, so
         # the prompt mapping can miss a request's adapter.
