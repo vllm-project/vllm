@@ -129,7 +129,6 @@ class Gemma4MTPAttention(nn.Module):
             is_neox_style=True,
         )
 
-        self.is_kv_shared_layer = True
         self.attn = Attention(
             self.num_heads,
             self.head_dim,

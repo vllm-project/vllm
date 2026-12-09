@@ -157,9 +157,11 @@ _OCTAVE_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "octave_k3v3",
     "octave_k3v3_compact",
 )
+_QSA_DTYPES = (torch.bfloat16, torch.float16)
 _QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "auto",
     "bfloat16",
+    "float16",
     "fp8",
     "fp8_e4m3",
     *_OCTAVE_CACHE_DTYPES,
@@ -174,7 +176,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
     sparse decode kernel over the selected positions.
     """
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = list(_QSA_DTYPES)
     # fp8/fp8_e4m3: uint8 storage read by the QSA Triton kernel.
     # octave_*: packed slots handled by the Octave kernels.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = list(_QSA_CACHE_DTYPES)
@@ -488,9 +490,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             fp8_dtype = current_platform.fp8_dtype()
             key_cache = key_cache.view(fp8_dtype)
             value_cache = value_cache.view(fp8_dtype)
-        if query.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA requires BF16 queries")
-        if key_cache.dtype != torch.bfloat16 and (
+        if query.dtype not in _QSA_DTYPES:
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16 queries")
+        if key_cache.dtype not in _QSA_DTYPES and (
             layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
         ):
             raise NotImplementedError(
@@ -533,8 +535,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         model_config = vllm_config.model_config
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
-        if model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if model_config.dtype not in _QSA_DTYPES:
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
         cache_dtype = qsa_kv_cache_dtype(cache_config, prefix)
         if cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
@@ -618,10 +620,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if (
             self.kv_cache_dtype not in _QSA_CACHE_DTYPES
-            and self.kv_cache_torch_dtype != torch.bfloat16
+            and self.kv_cache_torch_dtype not in _QSA_DTYPES
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3, or Octave main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP16, FP8-e4m3, or Octave main KV cache"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -758,40 +760,53 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             token_to_req=indexer_metadata.token_to_req,
         )
 
+    def attend_gated(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fused-prepare path up to the output gate: (attention output, gate
+        logits), both [tokens, heads * head_dim]; forward applies
+        o_proj(output * sigmoid(gate))."""
+        assert self.use_fused_qsa_prepare
+        qkv, _ = self.qkv_proj(hidden_states)
+        num_tokens = hidden_states.shape[0]
+        encoded_layer_name = _encode_layer_name(self.layer_name)
+        # Norm/RoPE/gate and the K/V cache write happen inside the op.
+        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        gate = torch.empty_like(attn_output)
+        if current_platform.opaque_attention_op():
+            torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
+                hidden_states,
+                positions,
+                qkv,
+                attn_output,
+                gate,
+                encoded_layer_name,
+            )
+        else:
+            qwen4_exp_qsa_prepare_with_output(
+                hidden_states,
+                positions,
+                qkv,
+                attn_output,
+                gate,
+                encoded_layer_name,
+            )
+        return attn_output.view(num_tokens, -1), gate.view(num_tokens, -1)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        if self.use_fused_qsa_prepare:
+            flat_output, gate = self.attend_gated(positions, hidden_states)
+            output, _ = self.o_proj(flat_output * torch.sigmoid(gate))
+            return output
         qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
         encoded_layer_name = _encode_layer_name(self.layer_name)
-        if self.use_fused_qsa_prepare:
-            # Norm/RoPE/gate and the K/V cache write happen inside the op.
-            attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
-            gate = torch.empty_like(attn_output)
-            if current_platform.opaque_attention_op():
-                torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
-                    hidden_states,
-                    positions,
-                    qkv,
-                    attn_output,
-                    gate,
-                    encoded_layer_name,
-                )
-            else:
-                qwen4_exp_qsa_prepare_with_output(
-                    hidden_states,
-                    positions,
-                    qkv,
-                    attn_output,
-                    gate,
-                    encoded_layer_name,
-                )
-            flat_output = attn_output.view(num_tokens, -1)
-            flat_output = flat_output * torch.sigmoid(gate.view(num_tokens, -1))
-            output, _ = self.o_proj(flat_output)
-            return output
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)

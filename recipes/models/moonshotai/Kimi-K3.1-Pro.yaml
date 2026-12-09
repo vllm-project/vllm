@@ -359,7 +359,6 @@ presets:
       VLLM_ROCM_USE_AITER: '1'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_ROCM_USE_AITER_MOE_SITUV2: '1'
-      AITER_BF16_FP8_MOE_BOUND: '0'
       VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: '1'
       VLLM_SSM_CONV_STATE_LAYOUT: DS
       VLLM_KV_CACHE_LAYOUT: BLHNC
@@ -885,7 +884,6 @@ presets:
       # The K3.1 precision policy keeps MoE combine and all-reduce in BF16.
       AITER_FLYDSL_STAGE2_FP8: "0"
       VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "NONE"
-      AITER_BF16_FP8_MOE_BOUND: "0"
       HSA_NO_SCRATCH_RECLAIM: "1"
       # Keep 8 GiB free for DCP prefill transients the memory profile misses.
       VLLM_ROCM_MEM_HEADROOM_GIB: "8"

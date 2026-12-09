@@ -31,23 +31,32 @@ def _validate_prefix_cache_retention_interval(
     scheduler_block_size: int,
     kv_cache_config: KVCacheConfig,
 ) -> None:
-    if retention_interval is None:
+    if retention_interval is None or retention_interval == 0:
         return
 
-    # Retention sparsifies sliding-window and Mamba (linear-attention)
-    # checkpoints; full-attention and chunked-local groups cache densely and
-    # ignore it (their hit granularity must stay fine).
+    # Mamba models only support dense (None) or semantic-boundary (0)
+    # retention; positive periodic intervals apply only to sliding-window
+    # attention.
+    if any(
+        issubclass(g.manager_cls, MambaManager) for g in kv_cache_config.kv_cache_groups
+    ):
+        raise ValueError(
+            f"prefix_cache_retention_interval ({retention_interval}) "
+            "must be 0 or None for models with Mamba KV cache groups."
+        )
+
+    # Positive retention intervals sparsify sliding-window checkpoints;
+    # full-attention and chunked-local groups cache densely and ignore it
+    # (their hit granularity must stay fine).
     if not any(
-        issubclass(g.manager_cls, (SlidingWindowManager, MambaManager))
+        issubclass(g.manager_cls, SlidingWindowManager)
         for g in kv_cache_config.kv_cache_groups
     ):
-        if retention_interval == 0:
-            return
         raise ValueError(
             "prefix_cache_retention_interval is set but this model has "
-            "no sliding-window or Mamba KV cache group, so retention has no "
-            "effect. Set it to 0 (it only applies to sliding-window and Mamba "
-            "attention)."
+            "no sliding-window KV cache group, so retention has no "
+            "effect. Set it to 0 or None (positive values only apply to "
+            "sliding-window attention)."
         )
 
     if retention_interval < 0 or retention_interval % scheduler_block_size != 0:
@@ -107,6 +116,14 @@ class KVCacheCoordinator(ABC):
         )
         self.scheduler_block_size = scheduler_block_size
 
+        # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
+        # Positive intervals apply only to sliding-window attention and must be a
+        # multiple of `scheduler_block_size`.
+        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
+        _validate_prefix_cache_retention_interval(
+            self.retention_interval, self.scheduler_block_size, kv_cache_config
+        )
+
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -127,20 +144,12 @@ class KVCacheCoordinator(ABC):
                 dcp_world_size=dcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
                 needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
-                retention_interval=kv_cache_config.prefix_cache_retention_interval,
+                retention_interval=self.retention_interval,
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
-        )
-
-        # A positive retention interval must be a multiple of the base hit granularity
-        # (``scheduler_block_size``) to land on real cache-hit boundaries.
-        # 0 = keep only the latest replay boundary; None = dense;
-        self.retention_interval = kv_cache_config.prefix_cache_retention_interval
-        _validate_prefix_cache_retention_interval(
-            self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
     def get_num_blocks_to_allocate(
