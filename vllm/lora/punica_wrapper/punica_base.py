@@ -165,6 +165,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
         mapping: "LoRAMapping",
         lora_index_to_id: list[int | None],
         max_loras: int,
+        vocab_size: int,
     ):
         (
             base_indices,
@@ -176,6 +177,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
             mapping,
             lora_index_to_id,
             max_loras,
+            vocab_size,
             self.device,
         )
         self._token_lora_indices[: base_indices.shape[0]].copy_(base_indices)
@@ -279,7 +281,7 @@ class PunicaWrapperBase(PunicaWrapperABC):
         vocab_size: int,
         **kwargs,
     ):
-        self._update_base_metadata(mapping, lora_index_to_id, max_loras)
+        self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
 
         if mapping.is_prefill:
             # Update metadata required for prefill-related operators.
