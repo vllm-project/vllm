@@ -46,7 +46,8 @@ Unsupported deployments fail at startup and list every reason (`runtime.unsuppor
 - a speculative method other than MTP;
 - more than 3 draft tokens;
 - another model's shapes;
-- a GPU other than gfx950.
+- a GPU other than gfx950;
+- a GPU with fewer than 256 CUs (a partition such as DPX).
 
 ## Layout
 
