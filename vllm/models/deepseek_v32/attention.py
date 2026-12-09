@@ -235,7 +235,6 @@ class DeepseekV32Attention(MLAAttention):
         self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
         if indexer is not None:
             indexer.k_cache.use_sp_shardq = self.use_sp_shardq
-        self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
 
