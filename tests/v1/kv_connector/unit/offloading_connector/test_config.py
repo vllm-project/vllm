@@ -64,7 +64,13 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import GPULoadStoreSpec, OffloadingSpec, StoreTrigger
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    OffloadingSpec,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -1867,9 +1873,7 @@ def test_block_outer_replicated_groups_roundtrip(
             spec = CPUOffloadingSpec(offload)
             payloads = [g.page_size_bytes for g in groups]
             row_bytes = (
-                offload.worker_kv_bytes_per_block
-                if all_replicated
-                else max(payloads[0], 2 * payloads[1])
+                offload.worker_kv_bytes_per_block if all_replicated else max(payloads)
             ) * blocks_per_chunk
             assert spec.kv_bytes_per_chunk == round_up(
                 row_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
@@ -1884,6 +1888,14 @@ def test_block_outer_replicated_groups_roundtrip(
             connectors.append(connector)
             caches.append(cache)
 
+        keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
+        store = spec.get_manager().prepare_store(
+            keys, ReqContext("roundtrip"), trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert store is not None and store.keys_to_store == keys
+        cpu_spec = store.store_spec
+        assert isinstance(cpu_spec, CPULoadStoreSpec)
+        rank_chunk_ids = cpu_spec.rank_chunk_ids
         count = blocks_per_chunk + 1
 
         def transfer(rank, group_idx, store):
@@ -1912,7 +1924,14 @@ def test_block_outer_replicated_groups_roundtrip(
             src, dst, lengths = [np.zeros(2 * count, dtype=np.uint64) for _ in range(3)]
             ops, _ = planner._fill_ops(
                 pointers,
-                CPULoadStoreSpec([2 * group_idx, 2 * group_idx + 1]),
+                CPULoadStoreSpec(
+                    cpu_spec.block_ids[2 * group_idx : 2 * group_idx + 2].tolist(),
+                    rank_chunk_ids=(
+                        rank_chunk_ids[:, 2 * group_idx : 2 * group_idx + 2].tolist()
+                        if rank_chunk_ids is not None
+                        else None
+                    ),
+                ),
                 src,
                 dst,
                 lengths,

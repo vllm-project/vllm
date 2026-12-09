@@ -18,11 +18,15 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
     CopyRun,
     GPULoadStoreSpec,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint, pin_mmap_region
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.rows import TensorRows
@@ -282,14 +286,26 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
 
 
 @pytest.mark.parametrize("blocks_per_chunk", [1, 2, 3])
-def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk):
-    """Shared device tensors must map to separate replicated and split CPU rows."""
+@pytest.mark.parametrize("split_page_size", [8, 16])
+def test_per_group_copy_descriptors_roundtrip_on_cpu(
+    tmp_path, blocks_per_chunk, split_page_size
+):
+    """Each rank must reload exact bytes from its own slots or one shared copy."""
     groups = (
         OffloadingGroupConfig(
             2, ("replicated",), 0, kv_bytes_per_block=32, replicated_layout=True
         ),
-        OffloadingGroupConfig(2, ("split",), 1, kv_bytes_per_block=32),
+        OffloadingGroupConfig(2, ("split",), 1, kv_bytes_per_block=2 * split_page_size),
     )
+    manager = CPUOffloadingManager(6, group_slot_counts={0: 1, 1: 2})
+    ctx = ReqContext("roundtrip")
+    keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
+    store = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert store is not None and store.keys_to_store == keys
+    cpu_spec = store.store_spec
+    assert isinstance(cpu_spec, CPULoadStoreSpec)
+    rank_chunk_ids = cpu_spec.rank_chunk_ids
+    assert rank_chunk_ids is not None
     workers = []
     caches = []
     regions = []
@@ -297,7 +313,7 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk)
         for rank in range(2):
             region = SharedOffloadRegion(
                 engine_id="group-test",
-                num_chunks=4,
+                num_chunks=6,
                 rank=0,
                 kv_bytes_per_chunk=mmap.PAGESIZE,
                 cpu_page_size=mmap.PAGESIZE,
@@ -312,8 +328,8 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk)
             cache = CanonicalKVCaches(
                 [CanonicalKVCacheTensor(tensor, 16) for tensor in tensors],
                 [
-                    [CanonicalKVCacheRef(0, 16), CanonicalKVCacheRef(1, 16)]
-                    for _ in groups
+                    [CanonicalKVCacheRef(0, size), CanonicalKVCacheRef(1, size)]
+                    for size in (16, split_page_size)
                 ],
             )
             caches.append(cache)
@@ -324,7 +340,7 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk)
                     endpoint=LocalCPUEndpoint(
                         cache,
                         blocks_per_chunk,
-                        4,
+                        6,
                         region,
                         groups=groups,
                         rank=rank,
@@ -352,7 +368,12 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk)
             src, dst, lengths = [np.zeros(2 * count, dtype=np.uint64) for _ in range(3)]
             count, _ = planner._fill_ops(
                 pointers,
-                CPULoadStoreSpec([2 * group_idx, 2 * group_idx + 1]),
+                CPULoadStoreSpec(
+                    cpu_spec.block_ids[2 * group_idx : 2 * group_idx + 2].tolist(),
+                    rank_chunk_ids=rank_chunk_ids[
+                        :, 2 * group_idx : 2 * group_idx + 2
+                    ].tolist(),
+                ),
                 src,
                 dst,
                 lengths,
@@ -373,7 +394,16 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk)
                 assert transfer(rank, group_idx, False) == 2 * (blocks_per_chunk + 1)
                 for index, tensor in enumerate(caches[rank].tensors):
                     expected = (11 if group_idx == 0 else 20 + rank) + 30 * index
-                    assert torch.all(tensor.tensor[: blocks_per_chunk + 1] == expected)
+                    size = 16 if group_idx == 0 else split_page_size
+                    assert torch.all(
+                        tensor.tensor[: blocks_per_chunk + 1, :size] == expected
+                    )
+                    assert (
+                        torch.count_nonzero(
+                            tensor.tensor[: blocks_per_chunk + 1, size:]
+                        )
+                        == 0
+                    )
     finally:
         for worker in workers:
             worker.shutdown()

@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
@@ -157,6 +158,7 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        rank: int = 0,
     ):
         """Initialize a CopyPlanner.
 
@@ -168,10 +170,12 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
+            rank: worker index selecting this rank's CPU slot IDs.
 
         """
         assert len(cpu_rows) > 0
 
+        self.rank = rank
         self.cpu_rows = cpu_rows
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
@@ -371,7 +375,12 @@ class CopyPlanner:
         """Fill the copy descriptors of one transfer.
 
         Returns (number of descriptors filled, bytes they copy)."""
-        cpu_blocks = cpu_spec.block_ids
+        cpu_blocks = (
+            cpu_spec.rank_chunk_ids[self.rank]
+            if isinstance(cpu_spec, CPULoadStoreSpec)
+            and cpu_spec.rank_chunk_ids is not None
+            else cpu_spec.block_ids
+        )
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
 
@@ -419,6 +428,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        rank: int = 0,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -432,6 +442,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
             engine: copy engine for this direction.
+            rank: worker index selecting this rank's CPU slot IDs.
 
         """
         super().__init__(
@@ -440,6 +451,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            rank,
         )
         self._engine = engine
 
@@ -717,6 +729,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                 ),
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
+                rank=endpoint.rank,
                 engine=endpoint.create_engine(device_to_cpu),
             )
 

@@ -164,7 +164,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         and pin_pace paces its pinning (see pin_mmap_region)."""
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
-        self._layer_refs = kv_caches.group_data_refs
+        self._rank = rank
         self._pin_memory = PIN_MEMORY
         self._canonical_layout = canonical_layout
         self._worker_slot_only = not canonical_layout
@@ -211,11 +211,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                     assert (
                         sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
                     )
-                    offset = (
-                        (0 if group.replicated_layout else rank)
-                        * group.kv_bytes_per_block
-                        * blocks_per_chunk
-                    )
+                    offset = 0
                     group_refs = []
                     for ref in refs:
                         group_refs.append(
@@ -284,6 +280,10 @@ class LocalCPUEndpoint(CPUEndpoint):
     @property
     def canonical_layout(self) -> bool:
         return self._canonical_layout
+
+    @property
+    def rank(self) -> int:
+        return self._rank
 
     @property
     def blocks_per_chunk(self) -> int:

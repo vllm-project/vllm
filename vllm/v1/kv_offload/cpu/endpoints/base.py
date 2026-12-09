@@ -33,6 +33,11 @@ class CPUEndpoint(ABC):
 
     @property
     @abstractmethod
+    def rank(self) -> int:
+        """Worker index selecting this worker's CPU slot IDs."""
+
+    @property
+    @abstractmethod
     def blocks_per_chunk(self) -> int:
         """Device blocks per CPU chunk the rows were built for."""
 
