@@ -7202,15 +7202,15 @@ def test_estimate_cached_tokens_tracks_hashed_prefix_of_each_group():
 class _ExternalLeases:
     """External reader used to exercise the pool's lease contract."""
 
-    def __init__(self, window: int):
-        self.window = window
+    def __init__(self, pin_window: int):
+        self.pin_window = pin_window
         self.pins: set[int] = set()
         self.withheld: list[KVCacheBlock] = []
         self.cached: list[tuple[int, bytes, int | None]] = []
         self.frozen = False
 
-    def on_cached(self, block, key, *, num_tokens):
-        self.cached.append((block.block_id, key, num_tokens))
+    def on_cached(self, block, block_hash, *, num_tokens):
+        self.cached.append((block.block_id, block_hash, num_tokens))
 
     def on_uncached(self, block):
         pinned = block.block_id in self.pins
@@ -7223,8 +7223,8 @@ class _ExternalLeases:
 
     def admission_reserve(self, max_reserve):
         if max_reserve is not None and max_reserve >= 0:
-            self.window = min(self.window, max_reserve + len(self.withheld))
-        return self.window - len(self.withheld)
+            self.pin_window = min(self.pin_window, max_reserve + len(self.withheld))
+        return self.pin_window - len(self.withheld)
 
     @contextmanager
     def reset_scope(self):
@@ -7237,7 +7237,7 @@ class _ExternalLeases:
 
 def test_external_leases_withhold_pinned_blocks_on_reuse():
     pool = BlockPool(4, enable_caching=True, hash_block_size=4)
-    leases = _ExternalLeases(window=1)
+    leases = _ExternalLeases(pin_window=1)
     pool.lease_guard = leases
     blocks = pool.get_new_blocks(2)
     request = make_request("lease", list(range(8)), 4, sha256)
@@ -7255,7 +7255,7 @@ def test_external_leases_withhold_pinned_blocks_on_reuse():
 
 def test_external_leases_reset_scope():
     pool = BlockPool(4, enable_caching=True, hash_block_size=4)
-    leases = _ExternalLeases(window=10)
+    leases = _ExternalLeases(pin_window=10)
     pool.lease_guard = leases
     leases.pins.add(1)
     assert not pool.reset_prefix_cache()
@@ -7266,9 +7266,9 @@ def test_external_leases_reset_scope():
 
 
 def test_external_leases_evict_pinned_free_block():
-    """Explicit eviction withholds a pinned free row exactly once."""
+    """Explicit eviction withholds a pinned free block exactly once."""
     pool = BlockPool(5, enable_caching=True, hash_block_size=4)
-    leases = _ExternalLeases(window=1)
+    leases = _ExternalLeases(pin_window=1)
     pool.lease_guard = leases
     block = pool.get_new_blocks(1)[0]
     request = make_request("evict-free", list(range(4)), 4, sha256)

@@ -20,7 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import ByteRanges
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
-    peer_key,
+    make_peer_key,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
     IpcCopier,
@@ -33,10 +33,10 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
     torch.accelerator.set_device_index(device)
     world = 3
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world)
-    rows = torch.arange(32, dtype=torch.int64, device=f"cuda:{device}")[:, None]
-    row_bytes = max(group_bytes)
-    columns = torch.arange(row_bytes // 8, dtype=torch.int64, device=f"cuda:{device}")
-    source = ((rank << 50) + (rows << 32) + columns).contiguous()
+    block_ids = torch.arange(32, dtype=torch.int64, device=f"cuda:{device}")[:, None]
+    block_bytes = max(group_bytes)
+    columns = torch.arange(block_bytes // 8, dtype=torch.int64, device=f"cuda:{device}")
+    source = ((rank << 50) + (block_ids << 32) + columns).contiguous()
     torch.accelerator.synchronize()
     storage = source.untyped_storage()
     local = PeerMemory(
@@ -54,7 +54,7 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
     )
     cleanup = CleanupQueue(credential=handshake.credential)
     owner = NativeOwner(
-        local.endpoint, local.epoch, 32, window=16, credential=handshake.credential
+        local.endpoint, local.epoch, 32, pin_window=16, credential=handshake.credential
     )
     peers = [(rank + offset) % world for offset in (1, 2)]
     imported = [
@@ -65,14 +65,14 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
     ]
     stream = torch.cuda.Stream(priority=-1)
     mover = IpcCopier(cleanup, stream)
-    keys = [peer_key(bytes([i])) for i in range(1, 9)]
-    owner.publish(keys, list(range(1, 9)))
+    peer_keys = [make_peer_key(bytes([i])) for i in range(1, 9)]
+    owner.publish(peer_keys, list(range(1, 9)))
     outsider = CleanupQueue()
     try:
         assert (
             NativeOwnerChannel(
                 owner.endpoint, owner.epoch, 999, outsider
-            ).acquire_exact(keys[:1])
+            ).acquire_exact(peer_keys[:1])
             is None
         )
         assert owner.refs == 0
@@ -84,30 +84,31 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         for peer in peers
     ]
     try:
-        first = channels[0].acquire_exact(keys[:4])
-        second = channels[1].acquire_exact(keys[4:])
+        first = channels[0].acquire_exact(peer_keys[:4])
+        second = channels[1].acquire_exact(peer_keys[4:])
         assert first is not None and second is not None
         grants = [first, second]
         source[17:25].fill_(-1)
         transfer = mover.submit(
             grants,
-            ByteRanges.from_rows(
+            ByteRanges.from_ranges(
                 [
                     (
-                        imported[(row - 1) // 4].data_ptr() + row * row_bytes,
-                        storage.data_ptr() + (row + 16) * row_bytes,
-                        group_bytes[row % len(group_bytes)],
+                        imported[(block_id - 1) // 4].data_ptr()
+                        + block_id * block_bytes,
+                        storage.data_ptr() + (block_id + 16) * block_bytes,
+                        group_bytes[block_id % len(group_bytes)],
                     )
-                    for row in range(1, 9)
+                    for block_id in range(1, 9)
                 ]
             ),
         )
-        for row in range(1, 9):
-            peer = peers[(row - 1) // 4]
-            words = group_bytes[row % len(group_bytes)] // 8
-            expected = (peer << 50) + (row << 32) + columns[:words]
-            assert torch.equal(source[row + 16, :words], expected)
-            assert torch.all(source[row + 16, words:] == -1)
+        for block_id in range(1, 9):
+            peer = peers[(block_id - 1) // 4]
+            words = group_bytes[block_id % len(group_bytes)] // 8
+            expected = (peer << 50) + (block_id << 32) + columns[:words]
+            assert torch.equal(source[block_id + 16, :words], expected)
+            assert torch.all(source[block_id + 16, words:] == -1)
         deadline = time.monotonic() + 5
         while not transfer.query() or owner.refs or cleanup.pending:
             assert time.monotonic() < deadline
@@ -141,14 +142,14 @@ def _descriptor_rank(rank):
     credential = secrets.token_bytes(32)
     cleanup = CleanupQueue(credential=credential)
     owner = NativeOwner(
-        f"vllm-peer-l1/chunks/{uuid4().hex}", 1, 8, window=4, credential=credential
+        f"vllm-peer-l1/chunks/{uuid4().hex}", 1, 8, pin_window=4, credential=credential
     )
     stream = torch.cuda.Stream(priority=-1)
     try:
-        key = peer_key(b"chunked")
-        owner.publish([key], [1])
+        peer_key = make_peer_key(b"chunked")
+        owner.publish([peer_key], [1])
         channel = NativeOwnerChannel(owner.endpoint, 1, 42, cleanup)
-        grant = channel.acquire_exact([key])
+        grant = channel.acquire_exact([peer_key])
         assert grant is not None
         assert owner.absorb()[0] == [1]
         source = torch.arange(8193, device="cuda", dtype=torch.int64)
@@ -156,7 +157,7 @@ def _descriptor_rank(rank):
         mover = IpcCopier(cleanup, stream)
         transfer = mover.submit(
             [grant],
-            ByteRanges.from_rows(
+            ByteRanges.from_ranges(
                 [
                     (source.data_ptr() + i * 8, target.data_ptr() + i * 8, 8)
                     for i in range(source.numel())

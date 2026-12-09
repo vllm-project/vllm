@@ -14,8 +14,8 @@ class SubscriptionServer {
   ThreadError error_;
   std::thread thread_;
   static constexpr int kSubscriptionPollMs = 2;
-  // Socket progress is confined to the subscription thread; owner data is
-  // copied separately under owner_.mutex_ when preparing each frame.
+  // Only the subscription thread updates client progress. It copies owner data
+  // under the owner mutex before writing to the socket.
   using Payload = std::shared_ptr<const std::vector<Event>>;
   using EventChunks = std::vector<std::shared_ptr<const Owner::EventChunk>>;
   struct Snapshot {
@@ -25,7 +25,7 @@ class SubscriptionServer {
   struct SnapshotScan {
     uint64_t start;
     std::optional<uint64_t> last;
-    std::vector<Event> keys;
+    std::vector<Event> snapshot_entries;
   };
   struct Subscriber {
     Request request{};
@@ -40,7 +40,7 @@ class SubscriptionServer {
   bool retains_locked(uint64_t base) const;
   EventChunks chunks_after_locked(uint64_t sequence) const;
   static const Event& event_at(const EventChunks& chunks, uint64_t after,
-                               uint64_t seq);
+                               uint64_t sequence);
   Snapshot exact_snapshot_locked();
   void scan_snapshot(Snapshot& snapshot, std::optional<SnapshotScan>& scan,
                      unsigned& retries);

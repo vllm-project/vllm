@@ -22,7 +22,7 @@ class Replica {
   // Socket and frame progress belong exclusively to the subscription thread.
   struct Peer {
     std::string endpoint;
-    uint64_t epoch, key_cap, sequence = 0;
+    uint64_t epoch, peer_key_limit, sequence = 0;
     int fd = -1;
     Request request{};
     Frame frame{};
@@ -38,7 +38,7 @@ class Replica {
   std::shared_mutex snapshot_mutex_;
   std::vector<Peer> peers_;
   struct PeerStatus {
-    std::atomic<uint64_t> generation{0}, window{0}, capacity{0};
+    std::atomic<uint64_t> generation{0}, pin_window{0}, capacity{0};
     std::atomic<bool> ready{false};
   };
   std::unique_ptr<PeerStatus[]> status_;
@@ -49,7 +49,7 @@ class Replica {
   // Larger groups store peer indices because they do not fit in a bitmask.
   bool use_bitmap() const { return peers_.size() <= kMaxBitmapPeers; }
   inline uint64_t ready_bitmap() const;
-  inline bool set(uint64_t key, size_t peer, bool present);
+  inline bool set(uint64_t peer_key_prefix, size_t peer, bool present);
   void clear(size_t peer);
   bool apply(Peer& peer, size_t id);
   void disconnect(Peer& peer);
@@ -59,14 +59,15 @@ class Replica {
  public:
   void check_error() const { error_.check(); }
   Replica(const char* const* endpoints, const uint64_t* epochs,
-          const uint64_t* key_caps, size_t n, const Key* credential);
+          const uint64_t* peer_key_limits, size_t n,
+          const Credential* credential);
   ~Replica();
   uint64_t generation(size_t peer) const;
-  uint64_t window(size_t peer) const;
-  void first_misses(const uint64_t* keys, const int64_t* starts, size_t n,
-                    uint64_t alive, int64_t* out);
-  void query(const uint64_t* keys, size_t n, uint8_t* out);
-  bool try_query_any(const uint64_t* keys, size_t n, uint8_t* out);
+  uint64_t pin_window(size_t peer) const;
+  void first_misses(const uint64_t* peer_key_prefixes, const int64_t* starts,
+                    size_t n, uint64_t alive, int64_t* out);
+  void query(const uint64_t* peer_key_prefixes, size_t n, uint8_t* out);
+  bool try_query_any(const uint64_t* peer_key_prefixes, size_t n, uint8_t* out);
   uint64_t capacity(size_t peer) const;
 };
 }  // namespace vllm::peer_l1

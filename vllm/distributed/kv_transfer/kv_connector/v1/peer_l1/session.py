@@ -18,13 +18,13 @@ from .native import (
     Operation,
     RpcResult,
     credential_array,
-    key_array,
     library,
+    peer_key_array,
 )
 
 
-def peer_key(identity: bytes) -> bytes:
-    return hashlib.sha256(identity).digest()
+def make_peer_key(block_hash: bytes) -> bytes:
+    return hashlib.sha256(block_hash).digest()
 
 
 @dataclass(frozen=True)
@@ -35,9 +35,13 @@ class Grant:
     epoch: int
     reader: int
     sequence: int
-    rows: tuple[int, ...]
+    rows: tuple[int, ...]  # Serialized field in scheduler-to-worker copy jobs.
     acquired_before: float
     lease_s: float | None = None
+
+    @property
+    def block_ids(self) -> tuple[int, ...]:
+        return self.rows
 
 
 def _enqueue_release(
@@ -75,10 +79,10 @@ def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) ->
 
 
 class OwnerBusy(Exception):
-    def __init__(self, generation: int, window: int):
+    def __init__(self, generation: int, pin_window: int):
         self.generation = generation
-        self.window = window
-        super().__init__(generation, window)
+        self.pin_window = pin_window
+        super().__init__(generation, pin_window)
 
 
 class OwnerDeferred(Exception):
@@ -124,19 +128,19 @@ class NativeOwnerChannel:
         self._credential = credential_array(cleanup.credential)
 
     def _rpc(
-        self, op: Operation, seq: int, keys: list[bytes], timeout_ms: int
+        self, op: Operation, sequence: int, peer_keys: list[bytes], timeout_ms: int
     ) -> tuple[int, np.ndarray]:
-        identities = key_array(keys)
-        out = np.empty(max(CONTROL_REPLY_WORDS, len(keys)), dtype=np.int64)
+        peer_key_words = peer_key_array(peer_keys)
+        out = np.empty(max(CONTROL_REPLY_WORDS, len(peer_keys)), dtype=np.int64)
         result = self._lib.l1_owner_rpc(
             self.endpoint.encode(),
             op,
             self.epoch,
             self.reader,
-            seq,
-            identities.ctypes.data,
+            sequence,
+            peer_key_words.ctypes.data,
             out.ctypes.data,
-            len(keys),
+            len(peer_keys),
             timeout_ms,
             self._credential.ctypes.data,
         )
@@ -144,7 +148,7 @@ class NativeOwnerChannel:
 
     def acquire_exact(
         self,
-        keys: list[bytes],
+        peer_keys: list[bytes],
         *,
         defer: bool = False,
         sequence: int | None = None,
@@ -172,7 +176,10 @@ class NativeOwnerChannel:
                 else Operation.ACQUIRE_EXACT
             )
         n, out = self._rpc(
-            op, sequence, keys, self.timeout_ms if timeout_ms is None else timeout_ms
+            op,
+            sequence,
+            peer_keys,
+            self.timeout_ms if timeout_ms is None else timeout_ms,
         )
         if n == CONTROL_REPLY_WORDS and out[0] <= CONTROL_REPLY_BASE:
             generation = CONTROL_REPLY_BASE - int(out[0])
@@ -181,7 +188,7 @@ class NativeOwnerChannel:
             if out[1] == GRANT_QUEUED:
                 raise OwnerDeferred(generation, sequence, started)
             raise OwnerBusy(generation, int(out[1]))
-        if n != len(keys):
+        if n != len(peer_keys):
             if n == RpcResult.FAILED:
                 self.cancel_unsubmitted(sequence)
             if n in (RpcResult.FAILED, RpcResult.EPOCH_CHANGED):
@@ -192,12 +199,12 @@ class NativeOwnerChannel:
             epoch=self.epoch,
             reader=self.reader,
             sequence=sequence,
-            rows=tuple(int(row) for row in out[:n]),
+            rows=tuple(int(block_id) for block_id in out[:n]),
             acquired_before=started,
             lease_s=self.lease_s,
         )
 
-    def cancel_unsubmitted(self, seq: int) -> None:
+    def cancel_unsubmitted(self, sequence: int) -> None:
         _enqueue_release(
-            self.cleanup, self.endpoint, self.epoch, self.reader, seq, self.lease_s
+            self.cleanup, self.endpoint, self.epoch, self.reader, sequence, self.lease_s
         )

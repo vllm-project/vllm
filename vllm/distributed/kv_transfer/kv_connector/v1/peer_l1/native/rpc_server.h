@@ -15,14 +15,14 @@ namespace vllm::peer_l1 {
 // Destruction joins that thread before freeing client buffers.
 class RpcServer {
  public:
-  using Handler = std::function<std::vector<int64_t>(const Request&,
-                                                     const std::vector<Key>&)>;
+  using Handler = std::function<std::vector<int64_t>(
+      const Request&, const std::vector<WireRecord>&)>;
   RpcServer(const char* endpoint, uint64_t epoch, Handler handler,
-            const Key& credential, uint64_t pin_cap,
+            const Credential& credential, uint64_t max_acquire_keys,
             std::function<void()> maintenance = {})
       : epoch_(epoch),
         credential_(credential),
-        key_cap_(std::min(pin_cap, kMaxAcquireKeys)),
+        max_acquire_keys_(std::min(max_acquire_keys, kMaxAcquireKeys)),
         handler_(std::move(handler)),
         maintenance_(std::move(maintenance)) {
     auto addr = address(endpoint);
@@ -49,7 +49,7 @@ class RpcServer {
   struct Client {
     Request request{};
     size_t header = 0, body = 0, sent = 0;
-    std::vector<Key> keys;
+    std::vector<WireRecord> records;
     std::vector<char> response;
     Clock::time_point deadline = Clock::now() + kRequestTimeout;
   };
@@ -68,14 +68,14 @@ class RpcServer {
       case Operation::AcquireLeased:
       case Operation::AcquireDeferred:
       case Operation::AcquireDeferredLeased:
-        limit = key_cap_;
+        limit = max_acquire_keys_;
         break;
       case Operation::Cleanups:
-        limit = kMaxCleanupKeys;
+        limit = kMaxCleanupRecords;
         break;
       case Operation::Hello:
       case Operation::Members:
-        limit = kMaxDescriptionWords;
+        limit = kMaxDescriptorWords;
         break;
       case Operation::Release:
       case Operation::Cancel:
@@ -84,23 +84,24 @@ class RpcServer {
         return false;
     }
     if (r.n > limit) return false;
-    size_t body_keys =
+    size_t num_records =
         r.op == Operation::Hello || r.op == Operation::Members ? 0 : r.n;
     // Authenticate and bound the header before allocating a caller-sized body.
-    c.keys.resize(body_keys);
-    if (!transfer_part(fd, c.keys.data(), body_keys * sizeof(Key), c.body,
-                       budget, recv_some))
+    c.records.resize(num_records);
+    if (!transfer_part(fd, c.records.data(), num_records * sizeof(WireRecord),
+                       c.body, budget, recv_some))
       return false;
-    if (c.body < body_keys * sizeof(Key)) return true;
-    auto rows = (r.epoch == epoch_ || (r.op == Operation::Members && !r.epoch))
-                    ? handler_(r, c.keys)
-                    : std::vector<int64_t>{};
-    Reply reply{epoch_, rows.size()};
-    c.response.resize(sizeof(reply) + rows.size() * sizeof(int64_t));
+    if (c.body < num_records * sizeof(WireRecord)) return true;
+    auto reply_words =
+        (r.epoch == epoch_ || (r.op == Operation::Members && !r.epoch))
+            ? handler_(r, c.records)
+            : std::vector<int64_t>{};
+    Reply reply{epoch_, reply_words.size()};
+    c.response.resize(sizeof(reply) + reply_words.size() * sizeof(int64_t));
     memcpy(c.response.data(), &reply, sizeof(reply));
-    if (!rows.empty())
-      memcpy(c.response.data() + sizeof(reply), rows.data(),
-             rows.size() * sizeof(int64_t));
+    if (!reply_words.empty())
+      memcpy(c.response.data() + sizeof(reply), reply_words.data(),
+             reply_words.size() * sizeof(int64_t));
     return true;
   }
   bool send_reply(int fd, Client& c) {
@@ -151,8 +152,8 @@ class RpcServer {
   }
   int fd_, family_;
   uint64_t epoch_;
-  Key credential_;
-  uint64_t key_cap_;
+  Credential credential_;
+  uint64_t max_acquire_keys_;
   Handler handler_;
   std::function<void()> maintenance_;
   ThreadError error_;

@@ -9,8 +9,8 @@
 #include <vector>
 
 namespace vllm::peer_l1 {
-struct KeyHash {
-  size_t operator()(const Key& key) const { return key[0]; }
+struct PeerKeyHash {
+  size_t operator()(const PeerKey& peer_key) const { return peer_key[0]; }
 };
 inline uint64_t mix(uint64_t x) {
   x ^= x >> 30;
@@ -20,7 +20,7 @@ inline uint64_t mix(uint64_t x) {
   return x ^ (x >> 31);
 }
 struct ShortHash {
-  size_t operator()(uint64_t key) const { return mix(key); }
+  size_t operator()(uint64_t peer_key) const { return mix(peer_key); }
 };
 
 // Linear probing avoids per-entry allocation. Erase shifts entries back across

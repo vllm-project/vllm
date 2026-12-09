@@ -4,40 +4,42 @@
 
 namespace vllm::peer_l1 {
 bool SubscriptionServer::retains_locked(uint64_t base) const {
-  return base <= owner_.sequence_ &&
-         owner_.sequence_ - base <= owner_.log_capacity_;
+  return base <= owner_.event_sequence_ &&
+         owner_.event_sequence_ - base <= owner_.log_capacity_;
 }
 
 SubscriptionServer::EventChunks SubscriptionServer::chunks_after_locked(
     uint64_t sequence) const {
-  if (sequence == owner_.sequence_) return {};
+  if (sequence == owner_.event_sequence_) return {};
   return {owner_.events_.begin() +
               (sequence / Owner::kEventChunkSize - owner_.first_chunk_),
           owner_.events_.end()};
 }
 
 const Event& SubscriptionServer::event_at(const EventChunks& chunks,
-                                          uint64_t after, uint64_t seq) {
-  return chunks[(seq - 1) / Owner::kEventChunkSize -
+                                          uint64_t after, uint64_t sequence) {
+  return chunks[(sequence - 1) / Owner::kEventChunkSize -
                 after / Owner::kEventChunkSize]
-      ->at((seq - 1) % Owner::kEventChunkSize);
+      ->at((sequence - 1) % Owner::kEventChunkSize);
 }
 
 SubscriptionServer::Snapshot SubscriptionServer::exact_snapshot_locked() {
-  auto keys = std::make_shared<std::vector<Event>>();
-  keys->reserve(owner_.short_keys_.size());
-  for (const auto& item : owner_.short_keys_)
-    keys->push_back({owner_.sequence_, item.first, 1});
+  auto snapshot_entries = std::make_shared<std::vector<Event>>();
+  snapshot_entries->reserve(owner_.peer_key_prefix_counts_.size());
+  for (const auto& item : owner_.peer_key_prefix_counts_)
+    snapshot_entries->push_back({owner_.event_sequence_, item.first, 1});
   ++owner_.stats_[owner_snapshot_builds];
-  return {owner_.sequence_, std::move(keys)};
+  return {owner_.event_sequence_, std::move(snapshot_entries)};
 }
 
 void SubscriptionServer::scan_snapshot(Snapshot& snapshot,
                                        std::optional<SnapshotScan>& scan,
                                        unsigned& retries) {
   constexpr size_t chunk_size = 2048;
-  if (scan && scan->keys.capacity() - scan->keys.size() < chunk_size)
-    scan->keys.reserve(2 * scan->keys.capacity());
+  if (scan &&
+      scan->snapshot_entries.capacity() - scan->snapshot_entries.size() <
+          chunk_size)
+    scan->snapshot_entries.reserve(2 * scan->snapshot_entries.capacity());
   EventChunks chunks;
   uint64_t end;
   {
@@ -51,64 +53,72 @@ void SubscriptionServer::scan_snapshot(Snapshot& snapshot,
       }
     }
     if (!scan) {
-      scan.emplace(SnapshotScan{owner_.sequence_, std::nullopt, {}});
-      scan->keys.reserve(chunk_size);
+      scan.emplace(SnapshotScan{owner_.event_sequence_, std::nullopt, {}});
+      scan->snapshot_entries.reserve(chunk_size);
       ++owner_.stats_[owner_snapshot_scans];
     }
-    auto it = scan->last ? owner_.short_keys_.upper_bound(*scan->last)
-                         : owner_.short_keys_.begin();
-    auto begin = scan->keys.size();
-    for (; it != owner_.short_keys_.end() &&
-           scan->keys.size() - begin < chunk_size;
+    auto it = scan->last
+                  ? owner_.peer_key_prefix_counts_.upper_bound(*scan->last)
+                  : owner_.peer_key_prefix_counts_.begin();
+    auto begin = scan->snapshot_entries.size();
+    for (; it != owner_.peer_key_prefix_counts_.end() &&
+           scan->snapshot_entries.size() - begin < chunk_size;
          ++it)
-      scan->keys.push_back({0, it->first, 1});
-    if (it != owner_.short_keys_.end()) {
-      scan->last = scan->keys.back().key;
+      scan->snapshot_entries.push_back({0, it->first, 1});
+    if (it != owner_.peer_key_prefix_counts_.end()) {
+      scan->last = scan->snapshot_entries.back().peer_key_prefix;
       return;
     }
-    end = owner_.sequence_;
+    end = owner_.event_sequence_;
     chunks = chunks_after_locked(scan->start);
   }
   // Entries through end are immutable, even if their chunks rotate out.
   // Reconcile the unlocked walk with the last assignment for each changed
   // key.
-  auto keys = std::make_shared<std::vector<Event>>();
+  auto snapshot_entries = std::make_shared<std::vector<Event>>();
   if (chunks.empty()) {
-    keys->swap(scan->keys);
-    for (auto& key : *keys) key.seq = end;
+    snapshot_entries->swap(scan->snapshot_entries);
+    for (auto& entry : *snapshot_entries) entry.sequence = end;
   } else {
     std::vector<Event> changes;
     changes.reserve(end - scan->start);
-    for (auto seq = scan->start + 1; seq <= end; ++seq)
-      changes.push_back(event_at(chunks, scan->start, seq));
+    for (auto sequence = scan->start + 1; sequence <= end; ++sequence)
+      changes.push_back(event_at(chunks, scan->start, sequence));
     std::sort(changes.begin(), changes.end(),
               [](const Event& a, const Event& b) {
-                return a.key == b.key ? a.seq > b.seq : a.key < b.key;
+                return a.peer_key_prefix == b.peer_key_prefix
+                           ? a.sequence > b.sequence
+                           : a.peer_key_prefix < b.peer_key_prefix;
               });
     changes.erase(std::unique(changes.begin(), changes.end(),
                               [](const Event& a, const Event& b) {
-                                return a.key == b.key;
+                                return a.peer_key_prefix == b.peer_key_prefix;
                               }),
                   changes.end());
-    keys->reserve(scan->keys.size());
+    snapshot_entries->reserve(scan->snapshot_entries.size());
     auto change = changes.begin();
-    for (const auto& item : scan->keys) {
-      while (change != changes.end() && change->key < item.key) {
-        if (change->present) keys->push_back({end, change->key, 1});
+    for (const auto& item : scan->snapshot_entries) {
+      while (change != changes.end() &&
+             change->peer_key_prefix < item.peer_key_prefix) {
+        if (change->present)
+          snapshot_entries->push_back({end, change->peer_key_prefix, 1});
         ++change;
       }
-      if (change != changes.end() && change->key == item.key) {
-        if (change->present) keys->push_back({end, item.key, 1});
+      if (change != changes.end() &&
+          change->peer_key_prefix == item.peer_key_prefix) {
+        if (change->present)
+          snapshot_entries->push_back({end, item.peer_key_prefix, 1});
         ++change;
       } else {
-        keys->push_back({end, item.key, 1});
+        snapshot_entries->push_back({end, item.peer_key_prefix, 1});
       }
     }
     for (; change != changes.end(); ++change)
-      if (change->present) keys->push_back({end, change->key, 1});
+      if (change->present)
+        snapshot_entries->push_back({end, change->peer_key_prefix, 1});
   }
-  keys->shrink_to_fit();
-  snapshot = {end, std::move(keys)};
+  snapshot_entries->shrink_to_fit();
+  snapshot = {end, std::move(snapshot_entries)};
   scan.reset();
   retries = 0;
   std::lock_guard<std::mutex> lock(owner_.mutex_);
@@ -128,14 +138,14 @@ bool SubscriptionServer::prepare(Subscriber& client, Snapshot& snapshot,
       client.initialized = true;
       ++owner_.stats_[owner_subscriptions];
       if (client.request.reader && client.request.epoch == owner_.epoch_ &&
-          retains_locked(client.request.seq)) {
+          retains_locked(client.request.sequence)) {
         client.has_base = true;
-        client.sequence = client.request.seq;
+        client.sequence = client.request.sequence;
       }
     }
     if (client.has_base && client.request.epoch != owner_.epoch_) return true;
     if (snapshot.payload && !retains_locked(snapshot.sequence)) snapshot = {};
-    frame.seq = owner_.sequence_;
+    frame.sequence = owner_.event_sequence_;
     frame.snapshot = !client.has_base;
     if (client.request.epoch == owner_.epoch_) {
       if (!client.has_base) {
@@ -144,34 +154,35 @@ bool SubscriptionServer::prepare(Subscriber& client, Snapshot& snapshot,
           return true;
         }
         payload = snapshot.payload;
-        frame.seq = snapshot.sequence;
+        frame.sequence = snapshot.sequence;
       } else {
         if (!retains_locked(client.sequence)) return false;
         chunks = chunks_after_locked(client.sequence);
       }
     }
     frame.generation = owner_.generation_;
-    frame.window = owner_.window_;
-    frame.capacity =
-        owner_.gate_open_
-            ? (owner_.budget_enabled()
-                   ? std::min(owner_.protected_cap_ - owner_.budget_rows_,
-                              owner_.cap_ - owner_.refs_)
-                   : owner_.cap_)
-            : 0;
+    frame.pin_window = owner_.pin_window_;
+    frame.capacity = owner_.gate_open_
+                         ? (owner_.has_protected_cap()
+                                ? std::min(owner_.protected_cap_ -
+                                               owner_.num_protected_blocks_,
+                                           owner_.pin_cap_ - owner_.refs_)
+                                : owner_.pin_cap_)
+                         : 0;
   }
   if (!chunks.empty()) {
     auto batch = std::make_shared<std::vector<Event>>();
-    batch->reserve(frame.seq - client.sequence);
-    for (auto seq = client.sequence + 1; seq <= frame.seq; ++seq)
-      batch->push_back(event_at(chunks, client.sequence, seq));
+    batch->reserve(frame.sequence - client.sequence);
+    for (auto sequence = client.sequence + 1; sequence <= frame.sequence;
+         ++sequence)
+      batch->push_back(event_at(chunks, client.sequence, sequence));
     payload = std::move(batch);
   }
   if (!frame.snapshot && !payload && client.generation == frame.generation &&
       client.capacity == frame.capacity)
     return true;
   frame.n = payload ? payload->size() : 0;
-  client.sequence = frame.seq;
+  client.sequence = frame.sequence;
   client.generation = frame.generation;
   client.capacity = frame.capacity;
   client.has_base = client.sending = true;
@@ -246,7 +257,7 @@ void SubscriptionServer::run() noexcept {
               keep = client.request.magic == Request{}.magic &&
                      client.request.op == Operation::Subscribe &&
                      !client.request.n && client.request.reader <= 1 &&
-                     (client.request.reader || !client.request.seq);
+                     (client.request.reader || !client.request.sequence);
           }
           if (keep && client.received == sizeof(Request)) {
             if (!client.sending)

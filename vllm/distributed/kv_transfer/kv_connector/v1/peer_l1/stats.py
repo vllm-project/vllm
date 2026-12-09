@@ -37,11 +37,14 @@ TRANSPORT_LABELS: dict[str, tuple[str, ...]] = {
 COUNTERS: Definitions = {
     "reader_lookups": ("Peer prefix lookups, including retries.", {}),
     "reader_tokens": ("Selected peer prefix tokens.", TRANSPORT_LABELS),
-    "reader_granted_rows": ("Row positions in selected grants, including aliases.", {}),
+    "reader_granted_blocks": (
+        "Blocks in selected grants, including repeated block IDs.",
+        {},
+    ),
     "reader_truncations": (
-        "Candidate plans shortened by a row limit.",
+        "Candidate plans shortened by a block limit.",
         {
-            "reason": ("window", "pin_cap", "protected_cap"),
+            "reason": ("pin_window", "pin_cap", "protected_cap"),
         },
     ),
     "reader_deadline_fallbacks": ("Requests falling back at the busy deadline.", {}),
@@ -58,30 +61,33 @@ COUNTERS: Definitions = {
         "Owner authorization rejections.",
         {
             "reason": (
-                "window",
-                "cap",
+                "pin_window",
+                "pin_cap",
                 "protected_cap",
                 "gate",
                 "frozen",
                 "lease_expiry",
-                "missing_key",
+                "missing_peer_key",
                 "budget",
             ),
             "stage": ("immediate", "deferred"),
         },
     ),
-    "decode_order_rows": (
-        "Decode eviction-order maintenance rows.",
+    "decode_order_blocks": (
+        "Blocks examined or moved by decode eviction ordering.",
         {
             "action": ("front", "retired", "scanned"),
         },
     ),
 }
 GAUGES: Definitions = {
-    "reader_quarantine_refs": ("Target row references held for uncertain DMA.", {}),
+    "reader_quarantine_refs": ("Target block references held for uncertain DMA.", {}),
     "reader_rdma_quarantine_disabled": ("RDMA selection disabled by quarantine.", {}),
-    "owner_protected_blocks": ("Protected rows plus admission reserve.", {}),
-    "owner_protected_high_water": ("Lifetime maximum protected rows plus reserve.", {}),
+    "owner_protected_blocks": ("Protected blocks plus admission reserve.", {}),
+    "owner_protected_high_water": (
+        "Lifetime maximum protected blocks plus reserve.",
+        {},
+    ),
     "decode_gate_open": ("Whether decode load gates allow new acquires.", {}),
 }
 

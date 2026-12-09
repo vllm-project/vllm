@@ -37,7 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
-    peer_key,
+    make_peer_key,
     release_grant,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transport import (
@@ -52,17 +52,17 @@ PLUGIN = __name__ + ":FakeTransport"
 class Batch:
     def __init__(self):
         self.result = ReadState.PENDING
-        self.drained = threading.Event()
+        self.drain_event = threading.Event()
         self.lock = threading.Lock()
 
     def state(self):
         return self.result
 
-    def quiesced(self):
+    def drained(self):
         if not self.lock.acquire(blocking=False):
             return False
         try:
-            return self.drained.is_set()
+            return self.drain_event.is_set()
         finally:
             self.lock.release()
 
@@ -111,7 +111,7 @@ class FakeTransport(PeerReadTransport):
             raise RuntimeError("partial post")
         if self.mode == "success":
             batch.result = ReadState.SUCCEEDED
-            batch.drained.set()
+            batch.drain_event.set()
         elif self.mode == "failed":
             batch.result = ReadState.FAILED
 
@@ -162,17 +162,17 @@ def test_mori_transport_registers_whole_storage_and_reuses_owned_reads(
     session = backend.open(backend.advertisement())
     backend.tensor.copy_(torch.arange(128, dtype=torch.uint8))
     expected = backend.tensor[8:24].clone()
-    batch = session.prepare(ByteRanges.from_rows([(8, 4, 16)]))
+    batch = session.prepare(ByteRanges.from_ranges([(8, 4, 16)]))
     assert batch.state() is ReadState.PENDING
     assert not backend.engine.posted.is_set()
     session.post(batch)
     assert torch.equal(backend.tensor[4:20], expected)
-    assert batch.state() is ReadState.SUCCEEDED and batch.quiesced()
+    assert batch.state() is ReadState.SUCCEEDED and batch.drained()
     backend.engine.statuses[0].result = "failed"
-    assert batch.state() is ReadState.FAILED and not batch.quiesced()
+    assert batch.state() is ReadState.FAILED and not batch.drained()
     source = MoRITransport(torch.UntypedStorage(32), "127.0.0.1")
     session = backend.open(source.advertisement())
-    partial_batch = session.prepare(ByteRanges.from_rows([(8, 4, 16)]))
+    partial_batch = session.prepare(ByteRanges.from_ranges([(8, 4, 16)]))
 
     def partial_post(*arguments):
         assert arguments[5][0] is partial_batch.status
@@ -205,9 +205,9 @@ def receive(tcp_members, monkeypatch, request):
     channel = NativeOwnerChannel(
         member.endpoint, member.epoch, 88, tcp_members[2], lease_s=30
     )
-    key = peer_key(b"transport")
-    owner.publish([key], [1])
-    grant = channel.acquire_exact([key])
+    peer_key = make_peer_key(b"transport")
+    owner.publish([peer_key], [1])
+    grant = channel.acquire_exact([peer_key])
     assert grant is not None
     now = [grant.acquired_before]
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
@@ -217,7 +217,7 @@ def receive(tcp_members, monkeypatch, request):
 
 
 @pytest.mark.parametrize("mode", ["success", "failed", "late", "raise_post", "before"])
-def test_generic_executor_keeps_failure_separate_from_quiescence(receive, mode):
+def test_generic_executor_keeps_failure_separate_from_drain(receive, mode):
     owner, member, credential, receives, read, now = receive
     assert owner.absorb()[0] == [1]
     backend = FakeTransport(torch.UntypedStorage(128), "host", mode)
@@ -254,7 +254,7 @@ def test_generic_executor_keeps_failure_separate_from_quiescence(receive, mode):
     if unsafe:
         assert owner.refs == 1
         backend.batch.result = ReadState.SUCCEEDED
-        backend.batch.drained.set()
+        backend.batch.drain_event.set()
         output = receives.poll()
         assert not output.finished_recving
         assert bool(receives.metadata(0).drained) == (mode != "raise_post")
@@ -281,14 +281,14 @@ def test_worker_drain_query_does_not_wait_for_a_transport_lock(receive):
     _, _, _, receives, read, _ = receive
     batch = Batch()
     assert read.begin(1)
-    read.complete(False, drained=False, drain_query=batch.quiesced)
+    read.complete(False, drained=False, drain_query=batch.drained)
     held, release, queried = threading.Event(), threading.Event(), threading.Event()
 
     def post():
         with batch.lock:
             held.set()
             assert release.wait(10)
-            batch.drained.set()
+            batch.drain_event.set()
 
     def poll():
         receives.poll()
@@ -393,7 +393,7 @@ def test_rdma_pipeline_tracks_each_post_and_lease(receive, mode):
     def finish(index):
         batch = backend.batches[index]
         batch.result = ReadState.SUCCEEDED
-        batch.drained.set()
+        batch.drain_event.set()
 
     try:
         wait_until(lambda: backend.post_count == 2)
@@ -490,7 +490,7 @@ def test_rdma_poll_backoff_grows_to_cap_and_resets_on_completion(receive):
             if len(self.delays) >= 6:
                 batch = backend.batches[-1]
                 batch.result = ReadState.SUCCEEDED
-                batch.drained.set()
+                batch.drain_event.set()
             return False
 
     stop = PollWait()

@@ -37,7 +37,7 @@ class MoRIBatch:
             return ReadState.FAILED
         return ReadState.PENDING
 
-    def quiesced(self) -> bool:
+    def drained(self) -> bool:
         return self.status.Succeeded()
 
 

@@ -36,8 +36,9 @@ inline TcpConnection& connection(const char* endpoint) {
 
 // Return the reply size in words or an RPC failure code. Connect, send and
 // receive share a single deadline.
-inline int64_t rpc(const char* endpoint, Request request, const Key* keys,
-                   int64_t* out, int timeout_ms, bool* owner_absent = nullptr) {
+inline int64_t rpc(const char* endpoint, Request request,
+                   const WireRecord* records, int64_t* out, int timeout_ms,
+                   bool* owner_absent = nullptr) {
   SocketAddress addr;
   try {
     addr = address(endpoint);
@@ -68,10 +69,10 @@ inline int64_t rpc(const char* endpoint, Request request, const Key* keys,
     Reply reply{};
     if (transfer_bytes(fd, &request, sizeof(request), true, deadline) &&
         transfer_bytes(
-            fd, const_cast<Key*>(keys),
+            fd, const_cast<WireRecord*>(records),
             (request.op == Operation::Hello || request.op == Operation::Members
                  ? 0
-                 : request.n * sizeof(Key)),
+                 : request.n * sizeof(WireRecord)),
             true, deadline) &&
         transfer_bytes(fd, &reply, sizeof(reply), false, deadline)) {
       if (reply.epoch != request.epoch &&

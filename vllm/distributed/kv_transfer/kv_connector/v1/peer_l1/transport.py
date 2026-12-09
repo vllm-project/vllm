@@ -25,7 +25,7 @@ class ReadBatch(Protocol):
         """A failed batch may have DMA in flight. A successful batch has drained."""
         ...
 
-    def quiesced(self) -> bool:
+    def drained(self) -> bool:
         """Return whether DMA has finished accessing the batch."""
         ...
 

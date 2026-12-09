@@ -42,7 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.decode import DecodeCacheOrder
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
-    RETIRE_ALIASES_ONLY,
+    RETIRE_UNPUBLISH_ONLY,
     CleanupQueue,
     NativeOwner,
 )
@@ -52,7 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
     OwnerDeferred,
     OwnerGated,
-    peer_key,
+    make_peer_key,
     release_grant,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.stats import PeerL1Stats
@@ -76,13 +76,16 @@ class HintSource:
         self.lock = threading.Lock()
         self.queries: list[list[bytes]] = []
 
-    def query(self, keys):
-        self.queries.append(list(keys))
+    def query(self, peer_keys):
+        self.queries.append(list(peer_keys))
         if not self.lock.acquire(blocking=False):
             return None
         try:
             return np.asarray(
-                [any(key in owner for owner in self.owners) for key in keys],
+                [
+                    any(peer_key in owner for owner in self.owners)
+                    for peer_key in peer_keys
+                ],
                 dtype=np.uint8,
             )
         finally:
@@ -96,7 +99,7 @@ def order_pool(scan=2, num_blocks=9):
     request = make_request("order", list(range(32)), 4, sha256)
     pool.cache_full_blocks(request, blocks, 0, 8, 4, 0)
     source, stats = HintSource(), PeerL1Stats()
-    source.owners[0].update(peer_key(b.block_hash) for b in blocks)
+    source.owners[0].update(make_peer_key(b.block_hash) for b in blocks)
     order = DecodeCacheOrder(pool, source.query, stats, scan)
     pool.eviction_order_policy = order
     order.finish_step()
@@ -137,7 +140,7 @@ def test_decode_order_only_promotes_releases_after_pressure_begins():
     assert cached(pool) == blocks
 
 
-def test_decode_pressure_gate_closes_when_empty_rows_return_within_a_step():
+def test_decode_pressure_gate_closes_when_empty_blocks_return_within_a_step():
     pool, blocks, _, order, _ = order_pool(scan=256, num_blocks=600)
     empty = pool.get_new_blocks(591)
     order.finish_step()
@@ -205,8 +208,8 @@ def test_retirement_aggregates_owners_and_preserves_the_cursor_on_unknown_hints(
     source.owners[1].update(source.owners[0])
     pool.free_blocks(blocks[::-1])
     expected = cached(pool)
-    key = peer_key(blocks[-1].block_hash)
-    source.owners[0].remove(key)
+    peer_key = make_peer_key(blocks[-1].block_hash)
+    source.owners[0].remove(peer_key)
     order.finish_step()
     assert cached(pool) == expected
     if unknown:
@@ -218,11 +221,11 @@ def test_retirement_aggregates_owners_and_preserves_the_cursor_on_unknown_hints(
         order.finish_step()
         assert cached(pool) == expected[:2] + expected[4:] + expected[2:4]
         return
-    source.owners[1].remove(key)
+    source.owners[1].remove(peer_key)
     for _ in range(4):
-        before = stats.data.get("counters", {}).get("decode_order_rows,scanned", 0)
+        before = stats.data.get("counters", {}).get("decode_order_blocks,scanned", 0)
         order.finish_step()
-        after = stats.data["counters"]["decode_order_rows,scanned"]
+        after = stats.data["counters"]["decode_order_blocks,scanned"]
         assert 0 < after - before <= 2
     expected.remove(blocks[-1])
     expected.append(blocks[-1])
@@ -236,7 +239,7 @@ def test_retirement_candidates_survive_reuse_keep_last_and_invalidation():
     pool, blocks, source, order, _ = order_pool(scan=1)
     pool.free_blocks(blocks[::-1])
     order.finish_step()
-    # Reinserted same-key rows must not reuse an earlier free lifetime.
+    # Reinserted blocks with the same hash must not reuse an earlier free lifetime.
     pool.touch([blocks[-1]])
     pool.unpin_blocks([blocks[-1]], lambda block: None)
     source.owners[0].clear()
@@ -284,7 +287,7 @@ def test_classification_contention_falls_back_without_waiting():
         worker.join(timeout=5)
     assert len(source.queries) == 1
     order.finish_step()
-    assert stats.data["counters"].get("decode_order_rows,scanned", 0) == 0
+    assert stats.data["counters"].get("decode_order_blocks,scanned", 0) == 0
 
 
 @pytest.mark.parametrize("cap", [0, 5, 100])
@@ -294,7 +297,7 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
             f"vllm-peer-l1/budget/{uuid4().hex}",
             7,
             1024,
-            window=16,
+            pin_window=16,
             pin_cap=256,
             protected_cap=cap,
         )
@@ -302,15 +305,15 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
         cleanup = CleanupQueue()
         stack.callback(cleanup.close)
         channel = NativeOwnerChannel(owner.endpoint, 7, 91, cleanup)
-        keys = [peer_key(str(i).encode()) for i in range(201)]
-        owner.publish(keys, list(range(1, 202)))
+        peer_keys = [make_peer_key(str(i).encode()) for i in range(201)]
+        owner.publish(peer_keys, list(range(1, 202)))
         demand = max(1, min(cap, 20))
         with pytest.raises(OwnerDeferred) as queued:
-            channel.acquire_exact(keys[:demand], defer=True)
-        owner.deferred_rows()
-        touched, _, _, _ = owner.absorb(free_blocks=1000)
+            channel.acquire_exact(peer_keys[:demand], defer=True)
+        owner.deferred_block_ids()
+        touched, _, _, _ = owner.absorb(num_free_blocks=1000)
         grant = channel.acquire_exact(
-            keys[:demand],
+            peer_keys[:demand],
             defer=True,
             sequence=queued.value.sequence,
             acquired_before=queued.value.acquired_before,
@@ -320,12 +323,12 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
             assert grant is None and not touched
             return
         assert grant is not None
-        assert grant.rows == tuple(range(1, demand + 1))
+        assert grant.block_ids == tuple(range(1, demand + 1))
         assert len(touched) == demand
         owner.complete_absorb(1000 - demand)
         channel.cancel_unsubmitted(grant.sequence)
         wait_until(lambda: not channel.cleanup.pending)
-        _, freed, _, _ = owner.absorb(free_blocks=1000 - demand)
+        _, freed, _, _ = owner.absorb(num_free_blocks=1000 - demand)
         assert len(freed) == demand
         # Pool references still exist until the scheduler acknowledges its actions.
         assert not owner.freeze()
@@ -336,12 +339,12 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
         owner.thaw()
         assert owner.absorb_stats()["owner_protected_high_water"] <= cap
         with pytest.raises(OwnerDeferred) as too_large:
-            channel.acquire_exact(keys[: cap + 1], defer=True)
-        owner.deferred_rows()
-        owner.absorb(free_blocks=1000)
+            channel.acquire_exact(peer_keys[: cap + 1], defer=True)
+        owner.deferred_block_ids()
+        owner.absorb(num_free_blocks=1000)
         assert (
             channel.acquire_exact(
-                keys[: cap + 1],
+                peer_keys[: cap + 1],
                 defer=True,
                 sequence=too_large.value.sequence,
                 acquired_before=too_large.value.acquired_before,
@@ -351,19 +354,19 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
         assert owner.absorb_stats()["owner_deferred_reject_budget"] > 0
 
 
-@pytest.mark.parametrize("free,window,cap", [(90, 10, 20)])
+@pytest.mark.parametrize("free,pin_window,cap", [(90, 10, 20)])
 @pytest.mark.parametrize("absorb_before_alloc", [False, True])
-def test_decode_admission_loss_stays_bounded_across_window_recomputation(
-    adaptive_peer, free, window, cap, absorb_before_alloc
+def test_decode_admission_loss_stays_bounded_across_pin_window_recomputation(
+    adaptive_peer, free, pin_window, cap, absorb_before_alloc
 ):
     peer, manager, channel = adaptive_peer(
-        free, window, role="decode", protected_cap_blocks=cap
+        free, pin_window, role="decode", protected_cap_blocks=cap
     )
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(peer, pool, free - window)
+    blocks, peer_keys = _publish_blocks(peer, pool, free - pin_window)
     pool.free_blocks(blocks)
     peer.build()
-    grant = channel.acquire_exact(keys[:window])
+    grant = channel.acquire_exact(peer_keys[:pin_window])
     assert grant is not None
     if absorb_before_alloc:
         peer.build()
@@ -401,15 +404,15 @@ def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_p
         100, 10, role="decode", protected_cap_blocks=20
     )
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(peer, pool, 1)
+    blocks, peer_keys = _publish_blocks(peer, pool, 1)
     pool.free_blocks(blocks)
     request = make_request("gate", list(range(17)), 16, sha256)
     peer.new_request(request)
     with pytest.raises(OwnerGated):
-        channel.acquire_exact(keys)
+        channel.acquire_exact(peer_keys)
     request.status = RequestStatus.RUNNING
     peer.build()
-    grant = channel.acquire_exact(keys)
+    grant = channel.acquire_exact(peer_keys)
     assert grant is not None
     another = make_request("gate-2", list(range(17)), 16, sha256)
     another.status = RequestStatus.RUNNING
@@ -418,8 +421,11 @@ def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_p
     third.status = RequestStatus.RUNNING
     peer.new_request(third)
     with pytest.raises(OwnerGated):
-        channel.acquire_exact(keys)
-    assert channel.acquire_exact(keys, sequence=grant.sequence).rows == grant.rows
+        channel.acquire_exact(peer_keys)
+    assert (
+        channel.acquire_exact(peer_keys, sequence=grant.sequence).block_ids
+        == grant.block_ids
+    )
     channel.cancel_unsubmitted(grant.sequence)
     assert peer.match(request, 0) == (0, False)
     assert peer.get_stats().data["gauges"]["decode_gate_open"] == 0
@@ -438,31 +444,31 @@ def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_p
     peer.new_request(pd)
     pd.status = RequestStatus.WAITING_FOR_REMOTE_KVS
     peer.build()
-    grant = channel.acquire_exact(keys)
+    grant = channel.acquire_exact(peer_keys)
     assert grant is not None
     channel.cancel_unsubmitted(grant.sequence)
 
 
-def test_shared_rows_charge_once_and_gated_deferred_plans_are_rejected():
+def test_shared_blocks_charge_once_and_gated_deferred_plans_are_rejected():
     with ExitStack() as stack:
         owner = NativeOwner(
             f"vllm-peer-l1/shared-budget/{uuid4().hex}",
             7,
             128,
-            window=10,
+            pin_window=10,
             protected_cap=10,
         )
         stack.callback(owner.close)
         cleanup = CleanupQueue()
         stack.callback(cleanup.close)
         channel = NativeOwnerChannel(owner.endpoint, 7, 91, cleanup)
-        keys = [peer_key(str(i).encode()) for i in range(12)]
-        owner.publish(keys, [1, 1, *range(2, 12)])
-        first = channel.acquire_exact(keys[:2])
-        second = channel.acquire_exact(keys[1:2])
+        peer_keys = [make_peer_key(str(i).encode()) for i in range(12)]
+        owner.publish(peer_keys, [1, 1, *range(2, 12)])
+        first = channel.acquire_exact(peer_keys[:2])
+        second = channel.acquire_exact(peer_keys[1:2])
         assert first is not None and second is not None
-        assert first.rows == (1, 1) and second.rows == (1,)
-        touched, _, _, _ = owner.absorb(free_blocks=100)
+        assert first.block_ids == (1, 1) and second.block_ids == (1,)
+        touched, _, _, _ = owner.absorb(num_free_blocks=100)
         assert touched == [1]
         owner.complete_absorb(99)
         assert (
@@ -472,19 +478,19 @@ def test_shared_rows_charge_once_and_gated_deferred_plans_are_rejected():
         release_grant(cleanup, first)
         channel.cancel_unsubmitted(second.sequence)
         wait_until(lambda: not channel.cleanup.pending)
-        assert owner.absorb(free_blocks=99) == ([], [], [], [1])
+        assert owner.absorb(num_free_blocks=99) == ([], [], [], [1])
         assert not owner.freeze()
         owner.thaw()
         owner.complete_absorb(100)
         with pytest.raises(OwnerDeferred) as queued:
-            channel.acquire_exact(keys[2:10], defer=True)
+            channel.acquire_exact(peer_keys[2:10], defer=True)
         owner.set_gate(False)
-        owner.deferred_rows()
-        owner.absorb(free_blocks=100)
+        owner.deferred_block_ids()
+        owner.absorb(num_free_blocks=100)
         assert owner.absorb_stats()["owner_deferred_reject_gate"] > 0
         assert (
             channel.acquire_exact(
-                keys[2:10],
+                peer_keys[2:10],
                 defer=True,
                 sequence=queued.value.sequence,
                 acquired_before=queued.value.acquired_before,
@@ -531,8 +537,8 @@ def decode_prefill_peer(scheduler_resources, tcp_members, monkeypatch, request):
     base, _, _ = scheduler_resources
     cache = replace(base.kv_cache_config, num_blocks=getattr(request, "param", 32))
     create, publish, _, _, replace_member = tcp_members
-    source, member = create(window=512)
-    reserved, local = create(epoch=991, window=512)
+    source, member = create(pin_window=512)
+    reserved, local = create(epoch=991, pin_window=512)
     reserved.close()
     local = replace_member(local, instance_id="decode", role="decode")
     config = deepcopy(base.vllm_config)
@@ -559,7 +565,7 @@ def decode_prefill_peer(scheduler_resources, tcp_members, monkeypatch, request):
 
 
 @pytest.mark.parametrize("decode_prefill_peer", [20000], indirect=True)
-def test_decode_scheduler_keeps_lendable_rows_with_empty_capacity(
+def test_decode_scheduler_keeps_lendable_blocks_with_empty_capacity(
     decode_prefill_peer, tcp_members
 ):
     """Redundant decode KV stays hittable while unused pool capacity remains."""
@@ -569,12 +575,12 @@ def test_decode_scheduler_keeps_lendable_rows_with_empty_capacity(
     request = make_request("spare-capacity", list(range(64)), 4, sha256)
     pool.cache_full_blocks(request, blocks, 0, 4, 16, 0)
     hashes = [b.block_hash for b in blocks]
-    keys = [peer_key(key) for key in hashes]
-    source.publish(keys, [1, 2, 3, 4])
+    peer_keys = [make_peer_key(block_hash) for block_hash in hashes]
+    source.publish(peer_keys, [1, 2, 3, 4])
 
     def ready():
         peer.build()
-        result = peer._prefill_copies(keys)
+        result = peer._prefill_copies(peer_keys)
         return result is not None and result.all()
 
     wait_until(ready)
@@ -585,7 +591,7 @@ def test_decode_scheduler_keeps_lendable_rows_with_empty_capacity(
     channel = NativeOwnerChannel(
         local.endpoint, local.epoch, member.epoch, tcp_members[2]
     )
-    grant = channel.acquire_exact(keys[:1])
+    grant = channel.acquire_exact(peer_keys[:1])
     assert grant is not None
     peer.build()
     assert blocks[0].ref_cnt == 1
@@ -595,8 +601,8 @@ def test_decode_scheduler_keeps_lendable_rows_with_empty_capacity(
     assert cached(pool) == blocks[1:] + blocks[:1]
     pool.get_new_blocks(8)
     assert [b.block_hash for b in blocks] == hashes
-    for block, key in zip(blocks, hashes):
-        assert pool.get_cached_block(get_block_hash(key), [0]) == [block]
+    for block, peer_key in zip(blocks, hashes):
+        assert pool.get_cached_block(get_block_hash(peer_key), [0]) == [block]
 
 
 def test_decode_role_only_subscribes_prefill_members(decode_prefill_peer):
@@ -606,12 +612,12 @@ def test_decode_role_only_subscribes_prefill_members(decode_prefill_peer):
     blocks = [
         b for group in manager.get_blocks(request.request_id).blocks for b in group
     ]
-    keys = [peer_key(b.block_hash) for b in blocks]
-    source.publish(keys, list(range(1, len(keys) + 1)))
+    peer_keys = [make_peer_key(b.block_hash) for b in blocks]
+    source.publish(peer_keys, list(range(1, len(peer_keys) + 1)))
 
     def ready():
         peer.build()
-        result = peer._prefill_copies(keys)
+        result = peer._prefill_copies(peer_keys)
         return result is not None and result.all()
 
     wait_until(ready)
@@ -634,12 +640,12 @@ def test_decode_scheduler_orders_free_periods_and_clears_them_only_on_reset(
     empty = pool.free_block_queue.get_all_free_blocks()
     request = make_request("order-owner", list(range(64)), 4, sha256)
     pool.cache_full_blocks(request, blocks, 0, 4, 16, 0)
-    keys = [peer_key(b.block_hash) for b in blocks]
-    source.publish(keys, [1, 2, 3, 4])
+    peer_keys = [make_peer_key(b.block_hash) for b in blocks]
+    source.publish(peer_keys, [1, 2, 3, 4])
 
     def ready():
         peer.build()
-        result = peer._prefill_copies(keys)
+        result = peer._prefill_copies(peer_keys)
         return result is not None and result.all()
 
     wait_until(ready)
@@ -657,10 +663,12 @@ def test_decode_scheduler_orders_free_periods_and_clears_them_only_on_reset(
     before = pool.free_block_queue.get_all_free_blocks()
     assert not pool.reset_prefix_cache()
     assert pool.free_block_queue.get_all_free_blocks() == before
-    for row in range(1, 5):
-        source.retire(row, RETIRE_ALIASES_ONLY)
+    for block_id in range(1, 5):
+        source.retire(block_id, RETIRE_UNPUBLISH_ONLY)
     wait_until(
-        lambda: (hints := peer._prefill_copies(keys)) is not None and not hints.any()
+        lambda: (
+            (hints := peer._prefill_copies(peer_keys)) is not None and not hints.any()
+        )
     )
     peer.build()
     assert pool.free_block_queue.get_all_free_blocks() == before[3:] + before[:3]
@@ -672,13 +680,13 @@ def test_decode_scheduler_orders_free_periods_and_clears_them_only_on_reset(
     peer.get_stats()
     peer.build()
     assert (
-        peer.get_stats().data.get("counters", {}).get("decode_order_rows,scanned", 0)
+        peer.get_stats().data.get("counters", {}).get("decode_order_blocks,scanned", 0)
         == 0
     )
     assert pool.free_block_queue.get_all_free_blocks() == before
     blocks = pool.get_new_blocks(4)
     pool.cache_full_blocks(request, blocks, 0, 4, 16, 0)
-    source.publish(keys, [1, 2, 3, 4])
+    source.publish(peer_keys, [1, 2, 3, 4])
     wait_until(ready)
     pool.free_blocks(blocks)
     assert pool.free_block_queue.get_all_free_blocks()[-4:] == blocks
@@ -705,7 +713,7 @@ def test_peer_options_reject_unknown_keys_and_invalid_values(adaptive_peer, opti
         adaptive_peer(100, 10, **options)
 
 
-def test_explicit_evict_first_rows_are_not_moved_after_prefill_retires():
+def test_explicit_evict_first_blocks_are_not_moved_after_prefill_retires():
     pool, blocks, source, order, _ = order_pool(scan=8)
     pool.free_blocks(blocks[:4])
     pool.free_blocks(blocks[4:], evict_first=True)
@@ -721,15 +729,15 @@ def test_prefill_placement_is_unknown_until_every_member_has_a_snapshot():
     )
 
     endpoint = f"vllm-peer-l1/no-snapshot/{uuid4().hex}"
-    key = peer_key(b"not-yet-connected")
+    peer_key = make_peer_key(b"not-yet-connected")
     with ExitStack() as stack:
         replica = PlacementReplica([(endpoint, 7, 32)])
         stack.callback(replica.close)
-        assert replica.try_query_any([key]) is None
-        owner = NativeOwner(endpoint, 7, 32, window=10)
+        assert replica.try_query_any([peer_key]) is None
+        owner = NativeOwner(endpoint, 7, 32, pin_window=10)
         stack.callback(owner.close)
-        wait_until(lambda: replica.try_query_any([key]) is not None)
-        placement = replica.try_query_any([key])
+        wait_until(lambda: replica.try_query_any([peer_key]) is not None)
+        placement = replica.try_query_any([peer_key])
         assert placement is not None
         assert not placement.any()
 
@@ -762,15 +770,15 @@ def test_default_decode_capacity_covers_a_long_multigroup_prefix(scheduler_resou
             lambda h, g: True,
             num_request_tokens=request.num_tokens,
         )
-        keys = [
-            peer_key(make_block_hash_with_group_id(h, g))
+        peer_keys = [
+            make_peer_key(make_block_hash_with_group_id(h, g))
             for g, group in enumerate(hashes)
             for h in group
             if h is not None
         ]
-        assert length == 99840 and len(keys) > 400
+        assert length == 99840 and len(peer_keys) > 400
         assert peer.protected_cap is not None
-        assert peer.protected_cap >= 2 * len(keys)
+        assert peer.protected_cap >= 2 * len(peer_keys)
     finally:
         peer.close()
 
@@ -796,7 +804,7 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
 
     base, _, _ = scheduler_resources
     size = 16
-    cap, window, limit = (4, 64, 160) if partial_local else (128, 4096, 32768)
+    cap, sliding_window, limit = (4, 64, 160) if partial_local else (128, 4096, 32768)
     if missing_full:
         cap = 8
     spec = AttentionSpec(
@@ -804,7 +812,8 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
     )
     groups = [
         new_kv_cache_group(
-            ["swa"], SlidingWindowManager.layer_config(spec, sliding_window=window)
+            ["swa"],
+            SlidingWindowManager.layer_config(spec, sliding_window=sliding_window),
         )
     ]
     if partial_local:
@@ -812,14 +821,16 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
     cache = KVCacheConfig(
         4096, [], groups, hash_block_size=size, cache_hit_alignment_tokens=size
     )
-    request = make_request("window-budget", list(range(limit + 1)), size, sha256)
+    request = make_request(
+        "sliding-window-budget", list(range(limit + 1)), size, sha256
+    )
     with ExitStack() as stack:
         auth = base.peer_config.credential
         source = NativeOwner(
             f"window-budget/{uuid4().hex}",
             1,
             cache.num_blocks,
-            window=cap,
+            pin_window=cap,
             protected_cap=cap,
             credential=auth,
         )
@@ -861,23 +872,23 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
                     request, blocks, 0, 4, size, group, block_mask=mask
                 )
             local_tokens = 64
-        keys = [
-            peer_key(make_block_hash_with_group_id(h, group))
+        peer_keys = [
+            make_peer_key(make_block_hash_with_group_id(h, group))
             for group in range(len(groups))
             for h in request.block_hashes[: limit // size]
             if not reader._local(h, group, local_tokens)
         ]
-        source.publish(keys, list(range(1, len(keys) + 1)))
+        source.publish(peer_keys, list(range(1, len(peer_keys) + 1)))
         assert reader._replica is not None
-        wait_until(lambda: reader._replica.query(keys).all())
+        wait_until(lambda: reader._replica.query(peer_keys).all())
 
         expected = 2048
         if partial_local:
-            available = set(keys)
+            available = set(peer_keys)
 
             def present(h, group):
                 return reader._local(h, group, local_tokens) or (
-                    peer_key(make_block_hash_with_group_id(h, group)) in available
+                    make_peer_key(make_block_hash_with_group_id(h, group)) in available
                 )
 
             for boundary in range(limit, local_tokens, -size):
@@ -912,7 +923,7 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
 
         monkeypatch.setattr(ExternalKVCacheLookup, "find_longest_cache_hit", count)
         assert reader.match(request, local_tokens) == (None, False)
-        source.absorb(free_blocks=cache.num_blocks - 1)
+        source.absorb(num_free_blocks=cache.num_blocks - 1)
         wait_until(
             lambda: (
                 reader.match(request, local_tokens) == (expected - local_tokens, False)
@@ -922,8 +933,11 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
         if partial_local:
             read = reader._reads[request.request_id]
             assert read.positions == positions
-            assert read.grant.rows == tuple(
-                keys.index(peer_key(make_block_hash_with_group_id(hashes[g][i], g))) + 1
+            assert read.grant.block_ids == tuple(
+                peer_keys.index(
+                    make_peer_key(make_block_hash_with_group_id(hashes[g][i], g))
+                )
+                + 1
                 for g, i in positions
             )
         assert source.refs == cap
@@ -934,14 +948,14 @@ def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_pe
         90, 10, max_model_len=80 * 16, role="decode", protected_cap_blocks=20
     )
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(peer, pool, 6)
+    blocks, peer_keys = _publish_blocks(peer, pool, 6)
     pool.free_blocks(blocks, evict_first=True)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == 90
     assert peer.admission_reserve() == 10
     # The RPC runs after the reserve observed at absorb. Its six new pins make
-    # trimming to five unsafe even though the raw free list still has 90 rows.
-    raced = channel.acquire_exact(keys)
+    # trimming to five unsafe even though the raw free list still has 90 blocks.
+    raced = channel.acquire_exact(peer_keys)
     assert raced is not None
     request = make_request("trim-racing-pin", list(range(80 * 16)), 16, sha256)
     assert manager.allocate_slots(request, 80 * 16, reserved_blocks=5) is None
@@ -953,8 +967,8 @@ def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_pe
     peer.build()
     head = next(iter(pool.free_block_queue.iter_blocks_after(None)))
     head_index = blocks.index(head)
-    pinned = channel.acquire_exact(keys[head_index : head_index + 1])
-    assert pinned is not None and pinned.rows == (head.block_id,)
+    pinned = channel.acquire_exact(peer_keys[head_index : head_index + 1])
+    assert pinned is not None and pinned.block_ids == (head.block_id,)
     allocated = manager.allocate_slots(request, 80 * 16, reserved_blocks=5)
     assert allocated is not None and len(allocated.blocks[0]) == 80
     assert head not in allocated.blocks[0]

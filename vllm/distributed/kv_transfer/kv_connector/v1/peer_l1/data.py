@@ -62,7 +62,7 @@ class PeerHandshake(KVConnectorHandshakeMetadata):
 class CopyJob:
     peer: int | str
     grant: Grant
-    # (cache group, source row, destination row).
+    # (cache group, source block, destination block).
     blocks: tuple[tuple[int, int, int], ...]
     request_id: str = ""
     memory: PeerMemory | None = None

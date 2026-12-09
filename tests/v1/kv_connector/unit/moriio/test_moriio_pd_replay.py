@@ -289,8 +289,10 @@ def test_pd_read_pairs_absolute_positions_and_releases_after_result(
     "offset", sorted({b + d for b in (4, 8, 64, 128, 256) for d in (-1, 0, 1)})
 )
 @pytest.mark.parametrize("lookahead", [0, 5])
-def test_replay_pd_padding_preserves_absolute_rows_and_local_history(offset, lookahead):
-    """Poisoned private rows below a warm hit must be overwritten by PD READ."""
+def test_replay_pd_padding_preserves_absolute_blocks_and_local_history(
+    offset, lookahead
+):
+    """Poisoned private blocks below a warm hit must be overwritten by PD READ."""
     length = 1024 + offset
     hit = min(1024, (length - max(1, lookahead)) // 256 * 256)
     producer = new_manager(lookahead, replay=True)
@@ -324,33 +326,39 @@ def test_replay_pd_padding_preserves_absolute_rows_and_local_history(offset, loo
     assert d.allocations[target.request_id].ranges == tuple(
         tuple(r) for r in bundle["ranges"]
     )
-    for g, (size, window) in enumerate(
+    for g, (size, sliding_window) in enumerate(
         ((64, 128), (64, 128), (256, 0), (8, 128), (4, 8))
     ):
         start, end = bundle["ranges"][g]
-        expected_start = max(0, (length - window) // size) if window else 0
+        expected_start = (
+            max(0, (length - sliding_window) // size) if sliding_window else 0
+        )
         assert (start, end) == (expected_start, cdiv(length, size))
-        lo = start if window else local // size
+        lo = start if sliding_window else local // size
         hi = cdiv(length - 1, size)
         assert dst[g] == list(blocks[g][lo:hi])
         assert src[g] == remote[g][lo - start : hi - start]
         # Emulate whole-page READs with logical-position sentinels. Padded
         # final-token-only slots and cached history must retain their bytes.
-        source_rows = {row: pos for pos, row in enumerate(remote[g], start)}
-        contents = {row: -1 for row in blocks[g] if row}
+        source_positions = {
+            block_id: pos for pos, block_id in enumerate(remote[g], start)
+        }
+        contents = {block_id: -1 for block_id in blocks[g] if block_id}
         for destination, origin in zip(dst[g], src[g], strict=True):
-            contents[destination] = source_rows[origin]
+            contents[destination] = source_positions[origin]
         assert [contents[blocks[g][pos]] for pos in range(lo, hi)] == list(
             range(lo, hi)
         )
-        assert all(contents[row] == -1 for row in blocks[g][hi:] if row)
-        if not window:
-            assert all(contents[row] == -1 for row in blocks[g][:lo])
+        assert all(contents[block_id] == -1 for block_id in blocks[g][hi:] if block_id)
+        if not sliding_window:
+            assert all(contents[block_id] == -1 for block_id in blocks[g][:lo])
     consumer.free(target)
     producer.free(source)
 
 
-def test_replay_pd_zero_external_notifies_producer_without_claiming_live_rows(pd_model):
+def test_replay_pd_zero_external_notifies_producer_without_claiming_live_blocks(
+    pd_model,
+):
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.structured_output import StructuredOutputManager
 

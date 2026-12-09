@@ -44,11 +44,11 @@ class BlockLeaseGuard(Protocol):
     def on_cached(
         self,
         block: KVCacheBlock,
-        key: BlockHashWithGroupId,
+        block_hash: BlockHashWithGroupId,
         *,
         num_tokens: int | None,
     ) -> None:
-        """Called when `block` is registered in the prefix cache under `key`."""
+        """Called when `block` is registered in the prefix cache under `block_hash`."""
         ...
 
     def on_uncached(self, block: KVCacheBlock) -> bool:

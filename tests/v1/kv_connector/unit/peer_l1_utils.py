@@ -18,7 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
-    peer_key,
+    make_peer_key,
 )
 
 
@@ -216,9 +216,9 @@ def scheduler_resources(tmp_path, request):
             f"vllm-peer-l1/large/{uuid4().hex}",
             rank,
             cache.num_blocks,
-            window=scheduler.pin_window,
+            pin_window=scheduler.pin_window,
             pin_cap=scheduler.pin_cap,
-            credential=peer_key(b"scheduler"),
+            credential=make_peer_key(b"scheduler"),
         )
         owners.append(owner)
         members.append(
@@ -233,8 +233,8 @@ def scheduler_resources(tmp_path, request):
                 {},
             )
         )
-    scheduler.handshake(PeerHandshake(members, credential=peer_key(b"scheduler")))
-    cleanup = CleanupQueue(credential=peer_key(b"scheduler"))
+    scheduler.handshake(PeerHandshake(members, credential=make_peer_key(b"scheduler")))
+    cleanup = CleanupQueue(credential=make_peer_key(b"scheduler"))
     channel = NativeOwnerChannel(endpoint, 101, 9, cleanup)
     try:
         yield scheduler, manager, owners if large else channel
@@ -328,11 +328,11 @@ def _publish_blocks(peer, pool, count):
     peer.update(
         KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.step))
     )
-    keys = [
-        peer_key(make_block_hash_with_group_id(request.block_hashes[i], 0))
+    peer_keys = [
+        make_peer_key(make_block_hash_with_group_id(request.block_hashes[i], 0))
         for i in range(count)
     ]
-    return blocks, keys
+    return blocks, peer_keys
 
 
 @pytest.fixture
@@ -357,7 +357,7 @@ def tcp_members(unused_tcp_port_factory, clock):
             rank=0,
             epoch=19,
             endpoint=None,
-            window=10,
+            pin_window=10,
             lease_ms=1000,
             protected_cap=None,
         ):
@@ -370,7 +370,7 @@ def tcp_members(unused_tcp_port_factory, clock):
                         selected,
                         epoch,
                         128,
-                        window=window,
+                        pin_window=pin_window,
                         credential=auth,
                         lease_ms=lease_ms,
                         clock=clock,
@@ -410,7 +410,7 @@ def tcp_members(unused_tcp_port_factory, clock):
                 1, "source", tuple(member for _, member in entries), len(entries)
             )
             for owner, member in entries:
-                owner.describe(
+                owner.set_descriptors(
                     msgspec.json.encode(member), msgspec.json.encode(manifest)
                 )
 
@@ -463,11 +463,11 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
                     kv_transfer_config=config.kv_transfer_config,
                 )
             remote, member = create(
-                window=512, lease_ms=30000, protected_cap=remote_cap
+                pin_window=512, lease_ms=30000, protected_cap=remote_cap
             )
             member = replace_member(member, role=remote_role)
             publish([(remote, member)])
-            prepared, local = create(epoch=911, window=512, lease_ms=30000)
+            prepared, local = create(epoch=911, pin_window=512, lease_ms=30000)
             prepared.close()
             local = replace_member(local, instance_id="reader", host="reader")
             config.kv_transfer_config.kv_load_failure_policy = "recompute"
@@ -497,7 +497,7 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
             members = [local]
             ipc = None
             if ipc_tokens:
-                ipc, ipc_member = create(rank=1, window=512, lease_ms=30000)
+                ipc, ipc_member = create(rank=1, pin_window=512, lease_ms=30000)
                 members.append(
                     replace_member(ipc_member, instance_id="reader", host="reader")
                 )
@@ -516,23 +516,23 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
             assert policy is not None
 
             def seed(owner, length):
-                keys: list[bytes] = []
+                peer_keys: list[bytes] = []
                 lengths = (length, remote_tokens) if owner is remote else (length,)
                 for span in dict.fromkeys(lengths):
                     _, hashes = policy._lookup.find_longest_cache_hit(
                         request.block_hashes, span, lambda h, g: True
                     )
-                    keys.extend(
-                        peer_key(make_block_hash_with_group_id(h, g))
+                    peer_keys.extend(
+                        make_peer_key(make_block_hash_with_group_id(h, g))
                         for g, group in enumerate(hashes)
                         for h in group
                         if h is not None
                     )
-                keys = list(dict.fromkeys(keys))
-                owner.publish(keys, list(range(1, len(keys) + 1)))
-                return keys
+                peer_keys = list(dict.fromkeys(peer_keys))
+                owner.publish(peer_keys, list(range(1, len(peer_keys) + 1)))
+                return peer_keys
 
-            keys = seed(remote, prompt_tokens)
+            peer_keys = seed(remote, prompt_tokens)
             if ipc is not None:
                 ipc_keys = seed(ipc, ipc_tokens)
                 replica = policy._replica
@@ -545,7 +545,7 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
                 snapshot = resolver.snapshot()
                 return (
                     snapshot is not None
-                    and snapshot.instances[0].replica.query(keys).all()
+                    and snapshot.instances[0].replica.query(peer_keys).all()
                 )
 
             wait_until(remote_ready)
@@ -559,8 +559,8 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
 
             def matched():
                 if remote_cap is not None and remote.pending():
-                    remote.deferred_rows()
-                    remote.absorb(free_blocks=128)
+                    remote.deferred_block_ids()
+                    remote.absorb(num_free_blocks=128)
                 return connector.get_num_new_matched_tokens(request, 0) == expected
 
             wait_until(matched)

@@ -386,7 +386,7 @@ class PDReplayRetention:
             strict=True,
         ):
             read_end = min(end, cdiv(load_end, group.block_size))
-            # Replay groups have no cached rows below the local hit. Restore
+            # Replay groups have no cached blocks below the local hit. Restore
             # their entire backed live range before reporting them as loaded.
             read_start = backed_start
             if group.prefix_cacheable(group.manager_config):

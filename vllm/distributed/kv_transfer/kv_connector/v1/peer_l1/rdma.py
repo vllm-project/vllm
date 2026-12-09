@@ -15,7 +15,7 @@ from vllm.logger import init_logger
 
 from .async_load import AsyncRead
 from .data import PeerMemory
-from .native import description
+from .native import fetch_descriptor
 from .ranges import RangePlan
 from .registry import PeerL1Config
 from .stats import ReadFailure
@@ -28,7 +28,7 @@ from .transport import (
 )
 
 logger = init_logger(__name__)
-# Remote readers and unquiesced batches may outlive connector shutdown.
+# Remote readers and undrained batches may outlive connector shutdown.
 _PROCESS_LIFETIME: list[object] = []
 
 
@@ -77,7 +77,7 @@ class RdmaReadSession:
             # Queueing can span an owner restart. Revalidate its epoch before
             # posting through a cached memory registration into our targets.
             try:
-                hello = description(
+                hello = fetch_descriptor(
                     self.remote.endpoint, self.remote.epoch, credential=self.credential
                 )
             except ConnectionError:
@@ -160,13 +160,13 @@ class RdmaReadSession:
             )
         finally:
 
-            def quiesced() -> bool:
+            def batches_drained() -> bool:
                 try:
-                    return all(batch.quiesced() for batch, _ in outstanding)
+                    return all(batch.drained() for batch, _ in outstanding)
                 except Exception:
                     return False
 
-            query = None if unknown else quiesced
+            query = None if unknown else batches_drained
             drained = not read.submitted or (query is not None and query())
             read.complete(success, drained=drained, drain_query=query, reason=reason)
 

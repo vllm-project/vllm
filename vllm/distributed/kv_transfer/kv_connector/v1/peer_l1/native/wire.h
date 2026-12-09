@@ -9,7 +9,9 @@
 #include <exception>
 
 namespace vllm::peer_l1 {
-using Key = std::array<uint64_t, 4>;
+using WireRecord = std::array<uint64_t, 4>;
+using PeerKey = WireRecord;
+using Credential = WireRecord;
 // The release store publishes the background exception before another thread
 // reads it.
 class ThreadError {
@@ -26,8 +28,9 @@ class ThreadError {
   }
 };
 inline constexpr uint64_t kMaxAcquireKeys = 65536;  // Keys per acquire request.
-inline constexpr uint64_t kMaxCleanupKeys = 64;  // Records per cleanup request.
-inline constexpr uint64_t kMaxDescriptionWords =
+inline constexpr uint64_t kMaxCleanupRecords =
+    64;  // Records per cleanup request.
+inline constexpr uint64_t kMaxDescriptorWords =
     65536;  // Words per descriptor reply.
 // Subscribers that fall behind the event log need a full snapshot.
 inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
@@ -35,20 +38,20 @@ inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
 // stalled stream.
 inline constexpr auto kSubscriptionStall = std::chrono::seconds(5);
 enum class Operation : uint64_t {
-  Release = 3,           // Finish a grant.
-  Cancel = 4,            // Cancel an unsubmitted grant.
-  Cleanups = 6,          // Finish a batch of (reader, seq, consumed) records.
-  AcquireExact = 7,      // Pin all keys or return no rows.
-  Hello = 8,             // Read this owner's memory description.
-  AcquireLeased = 9,     // Pin with a time-limited lease.
-  Subscribe = 10,        // Stream placement changes.
-  AcquireDeferred = 11,  // Allow the owner to queue an acquire.
+  Release = 3,        // Finish a grant.
+  Cancel = 4,         // Cancel an unsubmitted grant.
+  Cleanups = 6,       // Finish a batch of (reader, sequence, consumed) records.
+  AcquireExact = 7,   // Pin all requested blocks or return none.
+  Hello = 8,          // Read this owner's memory descriptor.
+  AcquireLeased = 9,  // Pin with a time-limited lease.
+  Subscribe = 10,     // Stream placement changes.
+  AcquireDeferred = 11,        // Allow the owner to queue an acquire.
   AcquireDeferredLeased = 12,  // Queue a time-limited acquire.
   Members = 13,                // Read the instance membership.
 };
 
 enum class RetireMode : int {
-  AliasesOnly = 0,
+  UnpublishOnly = 0,
   Withhold = 1,
   AdoptReference = 2
 };
@@ -73,26 +76,27 @@ inline int64_t control_reply_head(int64_t generation) {
   return kControlReplyBase - generation;
 }
 
-// Host-endian wire fields. Acquires and cleanups count keys in n; Hello and
-// Members supply reply capacity in words. For Subscribe, reader indicates an
-// applied base at (epoch, seq). For grants, (reader, seq) identifies the grant.
+// Host-endian wire fields. Acquires count peer keys and cleanups count records
+// in n. Hello and Members supply reply capacity in words. For Subscribe, reader
+// indicates an applied base at (epoch, sequence). For grants, (reader,
+// sequence) identifies the grant.
 struct Request {
   uint64_t magic = 0x4c314f574e455233ULL;
   Operation op;
-  uint64_t epoch, reader, seq, n;
-  Key credential{};
+  uint64_t epoch, reader, sequence, n;
+  Credential credential{};
 };
 struct Reply {
   uint64_t epoch, n;
 };
 
 struct Event {
-  uint64_t seq, key, present;
+  uint64_t sequence, peer_key_prefix, present;
 };
 struct Frame {
   // The magic versions this host-endian subscription ABI.
   uint64_t magic = 0x4c31535542534337ULL;
-  uint64_t epoch, seq, n, snapshot, generation, window, capacity;
+  uint64_t epoch, sequence, n, snapshot, generation, pin_window, capacity;
 };
 
 }  // namespace vllm::peer_l1

@@ -4,27 +4,27 @@
 #include <mutex>
 
 namespace vllm::peer_l1 {
-inline bool Replica::set(uint64_t key, size_t peer, bool present) {
-  auto& shard = shards_[mix(key) % shards_.size()];
+inline bool Replica::set(uint64_t peer_key_prefix, size_t peer, bool present) {
+  auto& shard = shards_[mix(peer_key_prefix) % shards_.size()];
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
   if (use_bitmap()) {
-    auto* owners = shard.bitmap.find(key);
+    auto* owners = shard.bitmap.find(peer_key_prefix);
     uint64_t bit = uint64_t{1} << peer;
     if ((owners && (*owners & bit)) == present) return false;
     if (present) {
       if (owners)
         *owners |= bit;
       else
-        shard.bitmap.insert(key, bit);
+        shard.bitmap.insert(peer_key_prefix, bit);
     } else {
       *owners &= ~bit;
-      if (!*owners) shard.bitmap.erase(key);
+      if (!*owners) shard.bitmap.erase(peer_key_prefix);
     }
     return true;
   }
-  auto* owners = shard.table.find(key);
+  auto* owners = shard.table.find(peer_key_prefix);
   if (!owners) {
-    if (present) shard.table.insert(key, {peer});
+    if (present) shard.table.insert(peer_key_prefix, {peer});
     return present;
   }
   auto found = std::find(owners->begin(), owners->end(), peer);
@@ -33,7 +33,7 @@ inline bool Replica::set(uint64_t key, size_t peer, bool present) {
     owners->push_back(peer);
   } else {
     owners->erase(found);
-    if (owners->empty()) shard.table.erase(key);
+    if (owners->empty()) shard.table.erase(peer_key_prefix);
   }
   return true;
 }
@@ -43,21 +43,21 @@ void Replica::clear(size_t peer) {
     std::unique_lock<std::shared_mutex> lock(shard.mutex);
     std::vector<uint64_t> empty;
     if (use_bitmap()) {
-      shard.bitmap.each([&](uint64_t key, auto&) {
-        auto* owners = shard.bitmap.find(key);
+      shard.bitmap.each([&](uint64_t peer_key_prefix, auto&) {
+        auto* owners = shard.bitmap.find(peer_key_prefix);
         *owners &= ~(uint64_t{1} << peer);
-        if (!*owners) empty.push_back(key);
+        if (!*owners) empty.push_back(peer_key_prefix);
       });
-      for (auto key : empty) shard.bitmap.erase(key);
+      for (auto peer_key_prefix : empty) shard.bitmap.erase(peer_key_prefix);
       continue;
     }
-    shard.table.each([&](uint64_t key, const auto&) {
-      auto& owners = *shard.table.find(key);
+    shard.table.each([&](uint64_t peer_key_prefix, const auto&) {
+      auto& owners = *shard.table.find(peer_key_prefix);
       owners.erase(std::remove(owners.begin(), owners.end(), peer),
                    owners.end());
-      if (owners.empty()) empty.push_back(key);
+      if (owners.empty()) empty.push_back(peer_key_prefix);
     });
-    for (auto key : empty) shard.table.erase(key);
+    for (auto peer_key_prefix : empty) shard.table.erase(peer_key_prefix);
   }
 }
 
@@ -71,17 +71,18 @@ bool Replica::apply(Peer& peer, size_t id) {
     if (peer.entries) clear(id);
     peer.entries = 0;
     status_[id].generation.store(0, std::memory_order_release);
-    status_[id].window.store(0, std::memory_order_release);
+    status_[id].pin_window.store(0, std::memory_order_release);
     status_[id].capacity.store(0, std::memory_order_release);
     return false;
   }
-  if (!frame.snapshot && (!peer.has_snapshot || frame.seq < peer.sequence ||
-                          frame.seq - peer.sequence != peer.events.size()))
+  if (!frame.snapshot &&
+      (!peer.has_snapshot || frame.sequence < peer.sequence ||
+       frame.sequence - peer.sequence != peer.events.size()))
     return false;
-  uint64_t seq = peer.sequence;
+  uint64_t sequence = peer.sequence;
   for (const auto& event : peer.events) {
-    if (frame.snapshot ? event.seq != frame.seq || event.present != 1
-                       : event.seq != ++seq || event.present > 1)
+    if (frame.snapshot ? event.sequence != frame.sequence || event.present != 1
+                       : event.sequence != ++sequence || event.present > 1)
       return false;
   }
   // Initial insertion only locks shards. Queries mask this peer until its
@@ -98,17 +99,17 @@ bool Replica::apply(Peer& peer, size_t id) {
     update.lock();
   }
   for (const auto& event : peer.events) {
-    if (set(event.key, id, event.present)) {
+    if (set(event.peer_key_prefix, id, event.present)) {
       if (event.present)
         ++peer.entries;
       else
         --peer.entries;
     }
   }
-  peer.sequence = frame.seq;
+  peer.sequence = frame.sequence;
   peer.has_snapshot = true;
   status_[id].capacity.store(frame.capacity, std::memory_order_release);
-  status_[id].window.store(frame.window, std::memory_order_release);
+  status_[id].pin_window.store(frame.pin_window, std::memory_order_release);
   status_[id].generation.store(frame.generation, std::memory_order_release);
   status_[id].ready.store(true, std::memory_order_release);
   return true;
@@ -120,7 +121,7 @@ void Replica::disconnect(Peer& peer) {
   peer.retry = Clock::now() + std::chrono::milliseconds(50);
   peer.sent = peer.header = peer.body = 0;
   peer.request.reader = peer.has_snapshot;
-  peer.request.seq = peer.has_snapshot ? peer.sequence : 0;
+  peer.request.sequence = peer.has_snapshot ? peer.sequence : 0;
   peer.events.clear();
 }
 
@@ -149,7 +150,7 @@ bool Replica::receive(Peer& peer, size_t id) {
           if (peer.frame.epoch != peer.epoch) return apply(peer, id);
           if (peer.frame.snapshot > 1 ||
               peer.frame.n >
-                  (peer.frame.snapshot ? peer.key_cap : kMaxDeltaEvents))
+                  (peer.frame.snapshot ? peer.peer_key_limit : kMaxDeltaEvents))
             return false;
           peer.events.resize(peer.frame.n);
         }
@@ -223,17 +224,18 @@ void Replica::run() noexcept {
 }
 
 Replica::Replica(const char* const* endpoints, const uint64_t* epochs,
-                 const uint64_t* key_caps, size_t n, const Key* credential)
+                 const uint64_t* peer_key_limits, size_t n,
+                 const Credential* credential)
     : status_(std::make_unique<PeerStatus[]>(n)) {
   for (size_t i = 0; i < n; ++i) {
     Peer peer;
     peer.endpoint = subscription_endpoint(endpoints[i]);
     peer.epoch = epochs[i];
-    peer.key_cap = key_caps[i];
+    peer.peer_key_limit = peer_key_limits[i];
     peer.request.op = Operation::Subscribe;
     if (credential) peer.request.credential = *credential;
     peer.request.epoch = epochs[i];
-    peer.request.reader = peer.request.seq = peer.request.n = 0;
+    peer.request.reader = peer.request.sequence = peer.request.n = 0;
     peers_.push_back(std::move(peer));
   }
   thread_ = std::thread([this] { run(); });
@@ -252,10 +254,10 @@ uint64_t Replica::generation(size_t peer) const {
   return status_[peer].generation.load(std::memory_order_acquire);
 }
 
-uint64_t Replica::window(size_t peer) const {
+uint64_t Replica::pin_window(size_t peer) const {
   if (peer >= peers_.size())
     throw std::out_of_range("peer L1: replica peer index out of range");
-  return status_[peer].window.load(std::memory_order_acquire);
+  return status_[peer].pin_window.load(std::memory_order_acquire);
 }
 
 inline uint64_t Replica::ready_bitmap() const {
@@ -266,8 +268,9 @@ inline uint64_t Replica::ready_bitmap() const {
   return ready;
 }
 
-void Replica::first_misses(const uint64_t* keys, const int64_t* starts,
-                           size_t n, uint64_t alive, int64_t* out) {
+void Replica::first_misses(const uint64_t* peer_key_prefixes,
+                           const int64_t* starts, size_t n, uint64_t alive,
+                           int64_t* out) {
   if (!use_bitmap())
     throw std::logic_error("peer L1: first misses require a bitmap replica");
   if (peers_.size() < kMaxBitmapPeers)
@@ -275,9 +278,9 @@ void Replica::first_misses(const uint64_t* keys, const int64_t* starts,
   std::shared_lock<std::shared_mutex> snapshot(snapshot_mutex_);
   auto ready = ready_bitmap();
   for (size_t i = 0; i < n && alive; ++i) {
-    auto& shard = shards_[mix(keys[i]) % shards_.size()];
+    auto& shard = shards_[mix(peer_key_prefixes[i]) % shards_.size()];
     std::shared_lock<std::shared_mutex> lock(shard.mutex);
-    auto* owners = shard.bitmap.find(keys[i]);
+    auto* owners = shard.bitmap.find(peer_key_prefixes[i]);
     auto next = owners ? alive & *owners & ready : 0;
     for (auto missed = alive ^ next; missed; missed &= missed - 1)
       out[__builtin_ctzll(missed)] = starts[i];
@@ -285,15 +288,15 @@ void Replica::first_misses(const uint64_t* keys, const int64_t* starts,
   }
 }
 
-void Replica::query(const uint64_t* keys, size_t n, uint8_t* out) {
+void Replica::query(const uint64_t* peer_key_prefixes, size_t n, uint8_t* out) {
   std::shared_lock<std::shared_mutex> snapshot(snapshot_mutex_);
   std::fill(out, out + n * peers_.size(), 0);
   auto ready = use_bitmap() ? ready_bitmap() : 0;
   for (size_t i = 0; i < n; ++i) {
-    auto& shard = shards_[mix(keys[i]) % shards_.size()];
+    auto& shard = shards_[mix(peer_key_prefixes[i]) % shards_.size()];
     std::shared_lock<std::shared_mutex> lock(shard.mutex);
     if (use_bitmap()) {
-      auto* owners = shard.bitmap.find(keys[i]);
+      auto* owners = shard.bitmap.find(peer_key_prefixes[i]);
       uint64_t bits = owners ? *owners & ready : 0;
       while (bits) {
         auto peer = __builtin_ctzll(bits);
@@ -302,7 +305,7 @@ void Replica::query(const uint64_t* keys, size_t n, uint8_t* out) {
       }
       continue;
     }
-    auto* owners = shard.table.find(keys[i]);
+    auto* owners = shard.table.find(peer_key_prefixes[i]);
     if (owners)
       for (auto peer : *owners)
         if (status_[peer].ready.load(std::memory_order_acquire))
@@ -310,7 +313,8 @@ void Replica::query(const uint64_t* keys, size_t n, uint8_t* out) {
   }
 }
 
-bool Replica::try_query_any(const uint64_t* keys, size_t n, uint8_t* out) {
+bool Replica::try_query_any(const uint64_t* peer_key_prefixes, size_t n,
+                            uint8_t* out) {
   std::shared_lock<std::shared_mutex> snapshot(snapshot_mutex_,
                                                std::try_to_lock);
   if (!snapshot.owns_lock()) return false;
@@ -318,14 +322,14 @@ bool Replica::try_query_any(const uint64_t* keys, size_t n, uint8_t* out) {
     if (!status_[peer].ready.load(std::memory_order_acquire)) return false;
   std::fill(out, out + n, 0);
   for (size_t i = 0; i < n; ++i) {
-    auto& shard = shards_[mix(keys[i]) % shards_.size()];
+    auto& shard = shards_[mix(peer_key_prefixes[i]) % shards_.size()];
     std::shared_lock<std::shared_mutex> lock(shard.mutex, std::try_to_lock);
     if (!lock.owns_lock()) return false;
     if (use_bitmap()) {
-      auto* owners = shard.bitmap.find(keys[i]);
+      auto* owners = shard.bitmap.find(peer_key_prefixes[i]);
       out[i] = owners && *owners;
     } else {
-      auto* owners = shard.table.find(keys[i]);
+      auto* owners = shard.table.find(peer_key_prefixes[i]);
       out[i] = owners && !owners->empty();
     }
   }

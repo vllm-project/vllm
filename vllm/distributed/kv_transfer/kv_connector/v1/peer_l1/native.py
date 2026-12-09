@@ -39,7 +39,7 @@ class Operation(IntEnum):
 
 
 # Must match RetireMode in native/wire.h.
-RETIRE_ALIASES_ONLY = 0
+RETIRE_UNPUBLISH_ONLY = 0
 RETIRE_WITHHOLD = 1
 RETIRE_ADOPT_REFERENCE = 2
 
@@ -84,7 +84,7 @@ _DEFAULT_LOG_CAPACITY = 1 << 20
 # One native key holds a SHA-256 credential.
 CREDENTIAL_BYTES = 32
 # The HELLO and MEMBERS buffer includes an eight-byte length word.
-_MAX_DESCRIPTION_BYTES = 512 << 10
+_MAX_DESCRIPTOR_BYTES = 512 << 10
 # The native owner uses UINT64_MAX for an unbounded budget.
 _NO_LIMIT = (1 << 64) - 1
 # Converting short batches once costs less than building four NumPy masks.
@@ -92,7 +92,7 @@ _BULK_ABSORB_WORDS = 512
 # The native fast path encodes eligible peers in one uint64.
 _PEER_MASK_BITS = 64
 # Empty absorbs need a valid zero-length range for the native owner.
-_EMPTY_ROWS = np.frombuffer(b"", dtype=np.int64)
+_EMPTY_BLOCK_IDS = np.frombuffer(b"", dtype=np.int64)
 
 
 @lru_cache(maxsize=1)
@@ -146,12 +146,12 @@ def library():
         ],
         "owner_gate": [ptr, integer],
         "owner_stop": [ptr],
-        "owner_describe": [ptr, ptr, size, ptr, size],
+        "owner_set_descriptors": [ptr, ptr, size, ptr, size],
         "owner_publish": [ptr, ptr, ptr, size],
         "owner_retire": [ptr, ctypes.c_int64, integer],
         "owner_retire_popped": [ptr, ptr, size],
         "owner_absorb": [ptr, ptr, size, ptr, u64, ptr, size, u64],
-        "owner_deferred_rows": [ptr, ptr, size],
+        "owner_deferred_block_ids": [ptr, ptr, size],
         "owner_complete_absorb": [ptr, u64, ptr],
         "owner_trim_reserve": [ptr, u64],
         "owner_reserve": [ptr],
@@ -164,7 +164,7 @@ def library():
         "replica_start": [ptr, ptr, ptr, size, ptr],
         "replica_stop": [ptr],
         "replica_generation": [ptr, size],
-        "replica_window": [ptr, size],
+        "replica_pin_window": [ptr, size],
         "replica_capacity": [ptr, size],
         "replica_query": [ptr, ptr, size, ptr],
         "replica_first_misses": [ptr, ptr, ptr, size, u64, ptr],
@@ -196,8 +196,8 @@ def library():
     return lib
 
 
-def key_array(keys: list[bytes]) -> np.ndarray:
-    return np.frombuffer(b"".join(keys), dtype=np.uint64).reshape(-1, 4)
+def peer_key_array(peer_keys: list[bytes]) -> np.ndarray:
+    return np.frombuffer(b"".join(peer_keys), dtype=np.uint64).reshape(-1, 4)
 
 
 def credential_array(credential: bytes) -> np.ndarray:
@@ -206,7 +206,7 @@ def credential_array(credential: bytes) -> np.ndarray:
     return np.frombuffer(credential or bytes(CREDENTIAL_BYTES), dtype=np.uint64)
 
 
-def description(
+def fetch_descriptor(
     endpoint: str,
     epoch: int,
     *,
@@ -214,7 +214,7 @@ def description(
     credential: bytes = b"",
     timeout_ms: int = RPC_TIMEOUT_MS,
 ) -> bytes:
-    out = np.empty(_MAX_DESCRIPTION_BYTES // 8, dtype=np.int64)
+    out = np.empty(_MAX_DESCRIPTOR_BYTES // 8, dtype=np.int64)
     auth = credential_array(credential)
     n = library().l1_owner_rpc(
         endpoint.encode(),
@@ -229,13 +229,13 @@ def description(
         auth.ctypes.data,
     )
     if n <= 0 or not 0 <= out[0] <= (n - 1) * 8:
-        raise ConnectionError("peer L1: description unavailable or unauthorized")
+        raise ConnectionError("peer L1: descriptor unavailable or unauthorized")
     return out[1:n].tobytes()[: int(out[0])]
 
 
 def _blob_words(data: bytes) -> np.ndarray:
-    if len(data) > _MAX_DESCRIPTION_BYTES - 8:
-        raise ValueError("peer L1: description exceeds 512 KiB")
+    if len(data) > _MAX_DESCRIPTOR_BYTES - 8:
+        raise ValueError("peer L1: descriptor exceeds 512 KiB")
     return np.frombuffer(
         struct.pack("<Q", len(data)) + data + bytes(-len(data) % 8), dtype=np.int64
     )
@@ -251,34 +251,34 @@ class NativeOwner:
         self,
         endpoint: str,
         epoch: int,
-        rows: int,
+        num_blocks: int,
         *,
         pin_cap: int = _DEFAULT_PIN_CAP,
-        window: int = _DEFAULT_PIN_WINDOW,
+        pin_window: int = _DEFAULT_PIN_WINDOW,
         lease_ms: int = IPC_LEASE_MS,
         log_capacity: int = _DEFAULT_LOG_CAPACITY,
-        initial_window: int | None = None,
+        initial_pin_window: int | None = None,
         protected_cap: int | None = None,
         credential: bytes = b"",
         clock: Callable[[], float] | None = None,
     ):
-        if min(rows, pin_cap, window, lease_ms, log_capacity) <= 0:
+        if min(num_blocks, pin_cap, pin_window, lease_ms, log_capacity) <= 0:
             raise ValueError("peer L1: owner limits must be positive")
-        if initial_window is not None and not 0 <= initial_window <= window:
+        if initial_pin_window is not None and not 0 <= initial_pin_window <= pin_window:
             raise ValueError(
-                "peer L1: initial window must be between zero and pin_window"
+                "peer L1: initial pin window must be between zero and pin_window"
             )
         if protected_cap is not None and protected_cap < 0:
             raise ValueError("peer L1: protected capacity must be nonnegative")
         self.endpoint = endpoint
         self.epoch = epoch
         self._lib = library()
-        # Per-row publication flags followed by the deferred-grants-queued byte.
-        self._published = bytearray(rows + 1)
-        self._published_buffer = (ctypes.c_uint8 * (rows + 1)).from_buffer(
+        # Per-block publication flags followed by the deferred-grants-queued byte.
+        self._published = bytearray(num_blocks + 1)
+        self._published_buffer = (ctypes.c_uint8 * (num_blocks + 1)).from_buffer(
             self._published
         )
-        self.published_rows = memoryview(self._published)[:rows].toreadonly()
+        self.published_blocks = memoryview(self._published)[:num_blocks].toreadonly()
         auth = credential_array(credential)
         self._clock = (
             ctypes.CFUNCTYPE(ctypes.c_int64)(lambda: int(clock() * 1_000_000_000))
@@ -288,18 +288,18 @@ class NativeOwner:
         self._handle = self._lib.l1_owner_start(
             endpoint.encode(),
             epoch,
-            rows,
+            num_blocks,
             pin_cap,
-            window,
+            pin_window,
             lease_ms,
             log_capacity,
-            window if initial_window is None else initial_window,
+            pin_window if initial_pin_window is None else initial_pin_window,
             ctypes.addressof(self._published_buffer),
             auth.ctypes.data,
             self._clock,
             _NO_LIMIT if protected_cap is None else protected_cap,
         )
-        self._absorbed = np.empty(rows * 2, dtype=np.int64)
+        self._absorbed = np.empty(num_blocks * 2, dtype=np.int64)
         self.stat_schema = [
             line.split(":")
             for line in self._lib.l1_owner_stat_schema().decode().splitlines()
@@ -311,9 +311,9 @@ class NativeOwner:
     def wake_fd(self) -> int:
         return self._lib.l1_owner_wake_fd(self._handle)
 
-    def describe(self, hello: bytes, members: bytes) -> None:
-        h, m = _blob_words(hello), _blob_words(members)
-        self._lib.l1_owner_describe(
+    def set_descriptors(self, descriptor: bytes, members: bytes) -> None:
+        h, m = _blob_words(descriptor), _blob_words(members)
+        self._lib.l1_owner_set_descriptors(
             self._handle, h.ctypes.data, len(h), m.ctypes.data, len(m)
         )
 
@@ -321,47 +321,54 @@ class NativeOwner:
     def refs(self) -> int:
         return self._lib.l1_owner_refs(self._handle)
 
-    def publish(self, keys: list[bytes], rows: list[int]) -> None:
-        if len(keys) != len(rows):
-            raise ValueError("peer L1: each peer key needs one row")
-        identities = key_array(keys)
-        row_ids = np.asarray(rows, dtype=np.int64)
+    def publish(self, peer_keys: list[bytes], block_ids: list[int]) -> None:
+        if len(peer_keys) != len(block_ids):
+            raise ValueError("peer L1: each peer key needs one block ID")
+        peer_key_words = peer_key_array(peer_keys)
+        block_id_array = np.asarray(block_ids, dtype=np.int64)
         self._lib.l1_owner_publish(
-            self._handle, identities.ctypes.data, row_ids.ctypes.data, len(rows)
+            self._handle,
+            peer_key_words.ctypes.data,
+            block_id_array.ctypes.data,
+            len(block_ids),
         )
 
-    def retire(self, row: int, mode: int) -> int:
-        return self._lib.l1_owner_retire(self._handle, row, mode)
+    def retire(self, block_id: int, mode: int) -> int:
+        return self._lib.l1_owner_retire(self._handle, block_id, mode)
 
-    def retire_popped(self, rows: list[int]) -> set[int]:
+    def retire_popped(self, block_ids: list[int]) -> set[int]:
         """Unpublish the popped blocks and return the IDs still pinned by readers."""
-        row_ids = np.asarray(rows, dtype=np.int64)
+        block_id_array = np.asarray(block_ids, dtype=np.int64)
         n = self._lib.l1_owner_retire_popped(
-            self._handle, row_ids.ctypes.data, len(row_ids)
+            self._handle, block_id_array.ctypes.data, len(block_id_array)
         )
-        return set(row_ids[:n].tolist())
+        return set(block_id_array[:n].tolist())
 
     def absorb(
         self,
-        free_blocks: int | None = None,
+        num_free_blocks: int | None = None,
         *,
-        in_use_rows: list[int] | None = None,
+        in_use_block_ids: list[int] | None = None,
     ) -> AbsorbActions:
         """Return the pool actions needed for outstanding pins and releases.
 
         Apply them before allocating again so the deferred snapshot stays valid.
         """
-        if free_blocks is not None and free_blocks < 0:
+        if num_free_blocks is not None and num_free_blocks < 0:
             raise ValueError("peer L1: free block count must be nonnegative")
-        if in_use_rows is None:
-            self.deferred_rows()
-        in_use = np.asarray(in_use_rows, dtype=np.int64) if in_use_rows else _EMPTY_ROWS
+        if in_use_block_ids is None:
+            self.deferred_block_ids()
+        in_use = (
+            np.asarray(in_use_block_ids, dtype=np.int64)
+            if in_use_block_ids
+            else _EMPTY_BLOCK_IDS
+        )
         n = self._lib.l1_owner_absorb(
             self._handle,
             self._absorbed.ctypes.data,
             self._absorbed.size,
             self._stats.ctypes.data,
-            _NO_LIMIT if free_blocks is None else free_blocks,
+            _NO_LIMIT if num_free_blocks is None else num_free_blocks,
             in_use.ctypes.data,
             len(in_use),
             self._deferred_snapshot,
@@ -372,29 +379,29 @@ class NativeOwner:
             if n == 0:
                 return result
             words = iter(self._absorbed[:n].tolist())
-            for action, row in zip(words, words):
-                result[action - ABSORB_TOUCH].append(row)
+            for action, block_id in zip(words, words):
+                result[action - ABSORB_TOUCH].append(block_id)
             return result
         actions = self._absorbed[:n:2]
-        rows = self._absorbed[1:n:2]
+        block_ids = self._absorbed[1:n:2]
         return AbsorbActions(
-            rows[actions == ABSORB_TOUCH].tolist(),
-            rows[actions == ABSORB_FREE].tolist(),
-            rows[actions == ABSORB_RETURN_WITHHELD].tolist(),
-            rows[actions == ABSORB_FREE_SERVED].tolist(),
+            block_ids[actions == ABSORB_TOUCH].tolist(),
+            block_ids[actions == ABSORB_FREE].tolist(),
+            block_ids[actions == ABSORB_RETURN_WITHHELD].tolist(),
+            block_ids[actions == ABSORB_FREE_SERVED].tolist(),
         )
 
     @property
-    def has_deferred_rows(self) -> bool:
+    def has_deferred_blocks(self) -> bool:
         return bool(self._published[-1])
 
-    def deferred_rows(self) -> list[int]:
+    def deferred_block_ids(self) -> list[int]:
         if not self._handle:
             raise RuntimeError("peer L1: handle is closed")
-        if not self.has_deferred_rows:
+        if not self.has_deferred_blocks:
             self._deferred_snapshot = 0
             return []
-        n = self._lib.l1_owner_deferred_rows(
+        n = self._lib.l1_owner_deferred_block_ids(
             self._handle, self._absorbed.ctypes.data, self._absorbed.size
         )
         self._deferred_snapshot = int(self._absorbed[0])
@@ -409,11 +416,11 @@ class NativeOwner:
             )
         )
 
-    def complete_absorb(self, free_blocks: int) -> None:
-        if free_blocks < 0:
+    def complete_absorb(self, num_free_blocks: int) -> None:
+        if num_free_blocks < 0:
             raise ValueError("peer L1: free block count must be nonnegative")
         self._lib.l1_owner_complete_absorb(
-            self._handle, free_blocks, self._stats.ctypes.data
+            self._handle, num_free_blocks, self._stats.ctypes.data
         )
 
     def set_gate(self, open: bool) -> None:
@@ -442,7 +449,7 @@ class NativeOwner:
 class ReplicaPeer(NamedTuple):
     endpoint: str
     epoch: int
-    key_capacity: int
+    peer_key_limit: int
 
 
 class PlacementReplica:
@@ -472,12 +479,12 @@ class PlacementReplica:
             *(endpoint.encode() for endpoint, _, _ in peers)
         )
         epochs = np.asarray([epoch for _, epoch, _ in peers], dtype=np.uint64)
-        key_caps = np.asarray([cap for _, _, cap in peers], dtype=np.uint64)
+        peer_key_limits = np.asarray([limit for _, _, limit in peers], dtype=np.uint64)
         auth = credential_array(credential)
         self._handle = self._lib.l1_replica_start(
             endpoints,
             epochs.ctypes.data,
-            key_caps.ctypes.data,
+            peer_key_limits.ctypes.data,
             len(peers),
             auth.ctypes.data,
         )
@@ -485,57 +492,64 @@ class PlacementReplica:
     def generation(self, peer: int) -> int:
         return self._lib.l1_replica_generation(self._handle, peer)
 
-    def window(self, peer: int) -> int:
-        return self._lib.l1_replica_window(self._handle, peer)
+    def pin_window(self, peer: int) -> int:
+        return self._lib.l1_replica_pin_window(self._handle, peer)
 
     def capacity(self, peer: int) -> int:
         return self._lib.l1_replica_capacity(self._handle, peer)
 
-    def query(self, keys: list[bytes]) -> np.ndarray:
+    def query(self, peer_keys: list[bytes]) -> np.ndarray:
         """Return a boolean presence matrix indexed by peer key and peer."""
-        identities = key_array(keys)
-        short = np.ascontiguousarray(identities[:, 0])
-        result = np.empty((len(keys), self._num_peers), dtype=np.uint8)
+        peer_key_words = peer_key_array(peer_keys)
+        peer_key_prefixes = np.ascontiguousarray(peer_key_words[:, 0])
+        result = np.empty((len(peer_keys), self._num_peers), dtype=np.uint8)
         self._lib.l1_replica_query(
-            self._handle, short.ctypes.data, len(keys), result.ctypes.data
+            self._handle,
+            peer_key_prefixes.ctypes.data,
+            len(peer_keys),
+            result.ctypes.data,
         )
         return result
 
     def first_misses(
-        self, keys: list[bytes], starts: np.ndarray, peers: list[int]
+        self, peer_keys: list[bytes], starts: np.ndarray, peers: list[int]
     ) -> np.ndarray:
         """Return the first missing block start for each eligible peer, or -1 if every
         block is present.
         """
-        if len(keys) != len(starts):
+        if len(peer_keys) != len(starts):
             raise ValueError("peer L1: expected one block start per peer key")
         starts = np.ascontiguousarray(starts, dtype=np.int64)
-        if not keys or not peers:
+        if not peer_keys or not peers:
             return np.full(len(peers), -1, dtype=np.int64)
         if self._num_peers > _PEER_MASK_BITS:
-            missing = self.query(keys)[:, peers] == 0
+            missing = self.query(peer_keys)[:, peers] == 0
             return np.where(missing.any(axis=0), starts[missing.argmax(axis=0)], -1)
-        short = np.ascontiguousarray(key_array(keys)[:, 0])
+        peer_key_prefixes = np.ascontiguousarray(peer_key_array(peer_keys)[:, 0])
         result = np.full(self._num_peers, -1, dtype=np.int64)
         self._lib.l1_replica_first_misses(
             self._handle,
-            short.ctypes.data,
+            peer_key_prefixes.ctypes.data,
             starts.ctypes.data,
-            len(keys),
+            len(peer_keys),
             sum(1 << peer for peer in set(peers)),
             result.ctypes.data,
         )
         return result[peers]
 
-    def try_query_any(self, keys: list[bytes]) -> np.ndarray | None:
-        """Return whether any peer has each key, or None if the snapshot is incomplete
-        or locked.
+    def try_query_any(self, peer_keys: list[bytes]) -> np.ndarray | None:
+        """Check each peer key across all peers.
+
+        Return None when the snapshot is incomplete or locked.
         """
-        identities = key_array(keys)
-        short = np.ascontiguousarray(identities[:, 0])
-        result = np.empty(len(keys), dtype=np.uint8)
+        peer_key_words = peer_key_array(peer_keys)
+        peer_key_prefixes = np.ascontiguousarray(peer_key_words[:, 0])
+        result = np.empty(len(peer_keys), dtype=np.uint8)
         acquired = self._lib.l1_replica_query_any(
-            self._handle, short.ctypes.data, len(keys), result.ctypes.data
+            self._handle,
+            peer_key_prefixes.ctypes.data,
+            len(peer_keys),
+            result.ctypes.data,
         )
         return result if acquired else None
 
@@ -572,7 +586,7 @@ class CleanupQueue:
         endpoint: str,
         epoch: int,
         reader: int,
-        seq: int,
+        sequence: int,
         *,
         consumed: bool = False,
         next_node: int = 0,
@@ -584,7 +598,7 @@ class CleanupQueue:
             Operation.RELEASE if consumed else Operation.CANCEL,
             epoch,
             reader,
-            seq,
+            sequence,
             lease_ms,
             next_node,
             self._credential.ctypes.data,

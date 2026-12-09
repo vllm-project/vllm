@@ -92,9 +92,9 @@ void CleanupQueue::run() noexcept {
         }
         if (!first || Clock::now() < first->retry) continue;
         std::vector<size_t> positions;
-        std::vector<Key> requests;
+        std::vector<WireRecord> requests;
         for (size_t j = i;
-             j < pending_nodes_.size() && positions.size() < kMaxCleanupKeys;
+             j < pending_nodes_.size() && positions.size() < kMaxCleanupRecords;
              ++j) {
           auto* item = pending_nodes_[j].get();
           if (item && item->endpoint == first->endpoint &&
@@ -102,7 +102,7 @@ void CleanupQueue::run() noexcept {
               Clock::now() >= item->retry) {
             positions.push_back(j);
             requests.push_back(
-                {item->request.reader, item->request.seq,
+                {item->request.reader, item->request.sequence,
                  item->request.op == Operation::Release ? kCleanupConsumed : 0,
                  0});
           }

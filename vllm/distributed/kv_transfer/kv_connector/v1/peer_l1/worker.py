@@ -50,7 +50,7 @@ def _digest(*parts: object) -> str:
     return hashlib.sha256(repr(parts).encode()).hexdigest()
 
 
-def memory_description(
+def memory_descriptor(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, peer_config: PeerL1Config
 ) -> PeerMemory:
     transfer = vllm_config.kv_transfer_config
@@ -181,7 +181,7 @@ def exchange_handshake(
     return PeerHandshake(members, secret)
 
 
-class CompletionWatermark:
+class StepEvents:
     """Track the last consecutive step whose GPU writes have completed."""
 
     def __init__(self):
@@ -316,7 +316,7 @@ class PeerWorker:
         self._imported_storages: dict[int, torch.UntypedStorage] = {}
         self._members: dict[int, PeerMemory] = {}
         self._ipc_plans: dict[int, RangePlan] = {}
-        self._watermark = CompletionWatermark()
+        self._step_events = StepEvents()
         self._handshake: PeerHandshake | None = None
         self._stream: torch.cuda.Stream | None = None
         self._storage: torch.UntypedStorage | None = None
@@ -336,7 +336,7 @@ class PeerWorker:
             raise ValueError("peer L1: IPC requires CUDA or ROCm device memory")
         device = torch.accelerator.current_device_index()
         world = self.vllm_config.parallel_config.data_parallel_size
-        local = memory_description(
+        local = memory_descriptor(
             self.vllm_config, self.kv_cache_config, self.peer_config
         )
         if local.backing_bytes > self._storage.nbytes():
@@ -409,7 +409,7 @@ class PeerWorker:
         ipc_jobs = []
         self._async_jobs = []
         for job in meta.jobs:
-            # Leased grants are submitted to RDMA after the step fence.
+            # Leased grants are submitted to RDMA after the step event.
             if job.grant.lease_s is None:
                 ipc_jobs.append(job)
             else:
@@ -440,21 +440,21 @@ class PeerWorker:
 
     def wait_for_save(self, meta: PeerMetadata) -> None:
         # Record after all step writers, including speculative draft writes.
-        event = torch.cuda.Event()
-        event.record(torch.cuda.current_stream())
-        self._watermark.record(meta.step, event.query)
+        step_event = torch.cuda.Event()
+        step_event.record(torch.cuda.current_stream())
+        self._step_events.record(meta.step, step_event.query)
         # A repeated hook for the same step must not resubmit its RDMA jobs.
         if self._async_jobs and meta.step > self._async_step_submitted:
             assert self._rdma is not None
             for job in self._async_jobs:
                 read = self._receives.add(job, self.peer_config.timeout_s)
-                self._rdma.submit(read, event.query)
+                self._rdma.submit(read, step_event.query)
         self._async_jobs.clear()
         self._async_step_submitted = max(self._async_step_submitted, meta.step)
 
     def build_connector_worker_meta(self) -> PeerWorkerMetadata | None:
-        advanced = self._watermark.advance()
-        meta = self._receives.metadata(self._watermark.completed_step)
+        advanced = self._step_events.advance()
+        meta = self._receives.metadata(self._step_events.completed_step)
         if (
             advanced
             or meta.quarantined

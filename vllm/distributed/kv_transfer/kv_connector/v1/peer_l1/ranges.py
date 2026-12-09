@@ -84,14 +84,14 @@ class Run(NamedTuple):
 def expand_geometry(
     groups: tuple[tuple[TensorGeometry, ...], ...],
     layout: KVCacheLayout,
-    rows: int,
+    num_blocks: int,
     backing_bytes: int,
 ) -> tuple[tuple[Run, ...], ...]:
     """Return the contiguous runs of one page for each layer.
 
     Check that every block fits in the backing allocation.
     """
-    if rows <= 0 or not 0 <= backing_bytes <= np.iinfo(np.int64).max:
+    if num_blocks <= 0 or not 0 <= backing_bytes <= np.iinfo(np.int64).max:
         raise ValueError(
             "peer L1: expected a positive block count and a valid int64 backing size"
         )
@@ -111,7 +111,7 @@ def expand_geometry(
                 raise ValueError(
                     "peer L1: invalid layer shape, strides, offset, or page size"
                 )
-            shape = (layers, rows, heads, states, content)
+            shape = (layers, num_blocks, heads, states, content)
             strides = compute_layout_strides_from_shape(
                 shape, layout, (layer_stride, block_stride, None, None, None)
             )
@@ -141,7 +141,7 @@ def expand_geometry(
         intervals = []
         for run in runs:
             end = run.offset + run.size
-            extent = end + (rows - 1) * run.stride
+            extent = end + (num_blocks - 1) * run.stride
             if extent > backing_bytes:
                 raise ValueError("peer L1: KV runs exceed the backing allocation")
             if (end if block_outer else run.size) > run.stride:
@@ -162,13 +162,13 @@ class ByteRanges(NamedTuple):
     sizes: np.ndarray
 
     @classmethod
-    def from_rows(cls, rows: Sequence[tuple[int, int, int]]) -> "ByteRanges":
-        return cls(*np.asarray(rows, dtype=np.int64).reshape(-1, 3).T.copy())
+    def from_ranges(cls, ranges: Sequence[tuple[int, int, int]]) -> "ByteRanges":
+        return cls(*np.asarray(ranges, dtype=np.int64).reshape(-1, 3).T.copy())
 
     @classmethod
     def join(cls, ranges: Sequence["ByteRanges"]) -> "ByteRanges":
         if not ranges:
-            return cls.from_rows(())
+            return cls.from_ranges(())
         if len(ranges) == 1:
             return ranges[0]
         return cls(*(np.concatenate(column) for column in zip(*ranges, strict=True)))
@@ -208,7 +208,7 @@ class ByteRanges(NamedTuple):
         return ByteRanges(source, target, sizes)
 
 
-class _PairedRun(NamedTuple):
+class _PairedRange(NamedTuple):
     source_offset: int
     target_offset: int
     source_stride: int
@@ -226,8 +226,8 @@ class _RangeColumns(NamedTuple):
 
 @dataclass(frozen=True)
 class RangePlan:
-    source_rows: int
-    target_rows: int
+    num_source_blocks: int
+    num_target_blocks: int
     groups: tuple[_RangeColumns, ...]
 
     @classmethod
@@ -260,21 +260,23 @@ class RangePlan:
                         "peer L1: source and target logical KV runs differ"
                     )
                 pairs.append(
-                    _PairedRun(src.offset, dst.offset, src.stride, dst.stride, src.size)
+                    _PairedRange(
+                        src.offset, dst.offset, src.stride, dst.stride, src.size
+                    )
                 )
-            merged: list[_PairedRun] = []
-            for run in sorted(pairs):
+            merged: list[_PairedRange] = []
+            for pair in sorted(pairs):
                 if merged:
                     previous = merged[-1]
                     if (
-                        previous.source_offset + previous.size == run.source_offset
-                        and previous.target_offset + previous.size == run.target_offset
-                        and previous.source_stride == run.source_stride
-                        and previous.target_stride == run.target_stride
+                        previous.source_offset + previous.size == pair.source_offset
+                        and previous.target_offset + previous.size == pair.target_offset
+                        and previous.source_stride == pair.source_stride
+                        and previous.target_stride == pair.target_stride
                     ):
-                        merged[-1] = previous._replace(size=previous.size + run.size)
+                        merged[-1] = previous._replace(size=previous.size + pair.size)
                         continue
-                merged.append(run)
+                merged.append(pair)
             groups.append(
                 _RangeColumns(*np.asarray(merged, dtype=np.int64).reshape(-1, 5).T)
             )
@@ -285,8 +287,8 @@ class RangePlan:
     ) -> ByteRanges:
         group_ids, source, target = np.asarray(blocks, dtype=np.int64).reshape(-1, 3).T
         if (
-            np.any((source <= 0) | (source >= self.source_rows))
-            or np.any((target <= 0) | (target >= self.target_rows))
+            np.any((source <= 0) | (source >= self.num_source_blocks))
+            or np.any((target <= 0) | (target >= self.num_target_blocks))
             or np.any((group_ids < 0) | (group_ids >= len(self.groups)))
         ):
             raise ValueError("peer L1: copy block ID is outside its memory session")

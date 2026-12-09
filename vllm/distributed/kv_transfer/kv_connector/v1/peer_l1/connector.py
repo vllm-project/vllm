@@ -157,13 +157,16 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "peer L1: cross-instance reads need kv_load_failure_policy=recompute"
             )
-        supported = supported_groups(kv_cache_config)
-        self._supported = supported
+        supported_group_ids = supported_groups(kv_cache_config)
+        self._supported_group_ids = supported_group_ids
         self._scheduler: PeerScheduler | None = None
         self._worker: PeerWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             self._scheduler = PeerScheduler(
-                vllm_config, kv_cache_config, supported, peer_config=peer_config
+                vllm_config,
+                kv_cache_config,
+                supported_group_ids,
+                peer_config=peer_config,
             )
         else:
             self._worker = PeerWorker(
@@ -201,7 +204,7 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         return self._scheduler.match(request, num_computed_tokens)
 
     def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
-        return self._supported
+        return self._supported_group_ids
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int

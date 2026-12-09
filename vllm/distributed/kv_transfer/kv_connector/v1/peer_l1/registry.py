@@ -20,7 +20,7 @@ import numpy as np
 from vllm.logger import init_logger
 
 from .data import PeerMemory, PeerRole
-from .native import IPC_LEASE_MS, RPC_TIMEOUT_MS, PlacementReplica, description
+from .native import IPC_LEASE_MS, RPC_TIMEOUT_MS, PlacementReplica, fetch_descriptor
 from .transport import transport_loader
 
 logger = init_logger(__name__)
@@ -273,7 +273,7 @@ class Resolver:
         self._invalidated.put(endpoint)
 
     def _fetch(self, seed: str) -> Manifest:
-        raw = description(
+        raw = fetch_descriptor(
             seed,
             0,
             members=True,
@@ -309,7 +309,7 @@ class Resolver:
             owners.add(member.rank)
             if verified.get(member.endpoint) == member:
                 continue
-            hello = description(
+            hello = fetch_descriptor(
                 member.endpoint,
                 member.epoch,
                 credential=self.peer_config.credential,
@@ -490,13 +490,13 @@ class CandidateReplicas:
         replica, index = self._peers[peer]
         return replica.generation(index)
 
-    def window(self, peer: int) -> int:
+    def pin_window(self, peer: int) -> int:
         replica, index = self._peers[peer]
-        return replica.window(index)
+        return replica.pin_window(index)
 
-    def query(self, keys: list[bytes]) -> np.ndarray:
+    def query(self, peer_keys: list[bytes]) -> np.ndarray:
         return np.concatenate(
-            [replica.query(keys) for replica in self._replicas], axis=1
+            [replica.query(peer_keys) for replica in self._replicas], axis=1
         )
 
     def capacity(self, peer: int) -> int:
@@ -504,7 +504,7 @@ class CandidateReplicas:
         return replica.capacity(index)
 
     def first_misses(
-        self, keys: list[bytes], starts: np.ndarray, peers: list[int]
+        self, peer_keys: list[bytes], starts: np.ndarray, peers: list[int]
     ) -> np.ndarray:
         result = np.empty(len(peers), dtype=np.int64)
         entries = (
@@ -512,13 +512,15 @@ class CandidateReplicas:
         )
         for replica, group in groupby(entries, key=lambda entry: entry[1]):
             positions, _, indices = zip(*group, strict=True)
-            result[list(positions)] = replica.first_misses(keys, starts, list(indices))
+            result[list(positions)] = replica.first_misses(
+                peer_keys, starts, list(indices)
+            )
         return result
 
-    def try_query_any(self, keys: list[bytes]) -> np.ndarray | None:
-        result = np.zeros(len(keys), dtype=np.uint8)
+    def try_query_any(self, peer_keys: list[bytes]) -> np.ndarray | None:
+        result = np.zeros(len(peer_keys), dtype=np.uint8)
         for replica in self._replicas:
-            hits = replica.try_query_any(keys)
+            hits = replica.try_query_any(peer_keys)
             if hits is None:
                 return None
             result |= hits

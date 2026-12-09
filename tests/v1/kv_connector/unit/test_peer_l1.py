@@ -41,7 +41,7 @@ from tests.v1.kv_connector.unit.peer_l1_utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import native
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
-    RETIRE_ALIASES_ONLY,
+    RETIRE_UNPUBLISH_ONLY,
     RETIRE_WITHHOLD,
     CleanupQueue,
     NativeOwner,
@@ -52,7 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
     OwnerBusy,
     OwnerTransportError,
-    peer_key,
+    make_peer_key,
     release_grant,
 )
 
@@ -115,20 +115,26 @@ def test_dsv4_replay_peer_grant_needs_only_compressed_history(scheduler_resource
 
     scheduler, manager, owners = scheduler_resources
     request = make_request("history-only", list(range(1027)), 256, sha256)
-    assert supported_groups(scheduler.kv_cache_config) == scheduler.supported == (2,)
-    keys = [peer_key(make_block_hash_with_group_id(h, 2)) for h in request.block_hashes]
-    owners[0].publish(keys, [1, 2, 3, 4])
-    wait_until(lambda: scheduler._replica.query(keys)[:, 0].all())
+    assert (
+        supported_groups(scheduler.kv_cache_config)
+        == scheduler.supported_group_ids
+        == (2,)
+    )
+    peer_keys = [
+        make_peer_key(make_block_hash_with_group_id(h, 2)) for h in request.block_hashes
+    ]
+    owners[0].publish(peer_keys, [1, 2, 3, 4])
+    wait_until(lambda: scheduler._replica.query(peer_keys)[:, 0].all())
     assert scheduler.match(request, 0) == (1024, False)
     assert owners[0].refs == 4
     blocks = manager.allocate_slots(request, 3, num_external_computed_tokens=1024)
     assert blocks is not None
     scheduler.allocated(request, manager.get_blocks(request.request_id), 1024)
     (job,) = scheduler.build().jobs
-    assert job.grant.rows == (1, 2, 3, 4)
+    assert job.grant.block_ids == (1, 2, 3, 4)
     assert job.blocks == tuple(
-        (2, row, destination)
-        for row, destination in zip(
+        (2, block_id, destination)
+        for block_id, destination in zip(
             (1, 2, 3, 4), manager.get_block_ids(request.request_id)[2]
         )
     )
@@ -186,13 +192,13 @@ def test_native_build_loads_changed_sources_with_older_mtimes(tmp_path, monkeypa
 
 @pytest.fixture
 def owner_resources(clock, request):
-    rows, window, cap = getattr(request, "param", (128, 10, 64))
+    num_blocks, pin_window, cap = getattr(request, "param", (128, 10, 64))
     with ExitStack() as stack:
         owner = NativeOwner(
             f"vllm-peer-l1/test/{uuid4().hex}",
             17,
-            rows,
-            window=window,
+            num_blocks,
+            pin_window=pin_window,
             pin_cap=cap,
             log_capacity=16,
             clock=clock,
@@ -204,35 +210,35 @@ def owner_resources(clock, request):
         yield owner, channel, cleanup
 
 
-def test_group_keys_aliases_and_duplicate_rows(owner_resources):
+def test_multiple_block_hashes_share_one_pin(owner_resources):
     owner, channel, _ = owner_resources
-    a, b = [peer_key(b"x" * 32 + group.to_bytes(4, "little")) for group in (0, 1)]
+    a, b = [make_peer_key(b"x" * 32 + group.to_bytes(4, "little")) for group in (0, 1)]
     assert a != b
     owner.publish([a, b, a], [1, 1, 2])
     grant = channel.acquire_exact([a, b])
-    assert grant.rows == (1, 1)
+    assert grant.block_ids == (1, 1)
     assert owner.refs == 1
     assert owner.absorb() == ([1], [], [], [])
     channel.cancel_unsubmitted(grant.sequence)
     wait_until(lambda: not channel.cleanup.pending)
     assert owner.absorb() == ([], [1], [], [])
-    assert not owner.retire(1, RETIRE_ALIASES_ONLY)
+    assert not owner.retire(1, RETIRE_UNPUBLISH_ONLY)
     assert channel.acquire_exact([a]) is None
     assert channel.acquire_exact([b]) is None
 
 
-def test_window_absorb_release_and_wakeup(owner_resources):
+def test_pin_window_absorb_release_and_wakeup(owner_resources):
     owner, channel, cleanup = owner_resources
-    keys = [peer_key(bytes([i])) for i in range(11)]
-    owner.publish(keys, list(range(1, 12)))
-    grant = channel.acquire_exact(keys[:10])
+    peer_keys = [make_peer_key(bytes([i])) for i in range(11)]
+    owner.publish(peer_keys, list(range(1, 12)))
+    grant = channel.acquire_exact(peer_keys[:10])
     assert select.select([owner.wake_fd], [], [], 1)[0]
     with pytest.raises(OwnerBusy) as busy:
-        channel.acquire_exact(keys[10:])
+        channel.acquire_exact(peer_keys[10:])
     assert busy.value.generation >= 0
-    assert busy.value.window == 10
-    for row in grant.rows:
-        assert owner.retire(row, RETIRE_WITHHOLD)
+    assert busy.value.pin_window == 10
+    for block_id in grant.block_ids:
+        assert owner.retire(block_id, RETIRE_WITHHOLD)
     assert owner.admission_reserve() == 0
     assert owner.absorb() == ([], [], [], [])
     assert not owner.pending()
@@ -241,7 +247,7 @@ def test_window_absorb_release_and_wakeup(owner_resources):
     wait_until(owner.pending)
     touch, free, returned, served = owner.absorb()
     assert touch == free == served == []
-    assert set(returned) == set(grant.rows)
+    assert set(returned) == set(grant.block_ids)
     assert owner.refs == 0
     assert owner.admission_reserve() == 10
 
@@ -250,23 +256,23 @@ def test_window_absorb_release_and_wakeup(owner_resources):
 @pytest.mark.parametrize("owner_resources", [(321, 320, 320)], indirect=True)
 def test_absorb_preserves_order_within_each_action(owner_resources, count):
     owner, channel, _ = owner_resources
-    keys = [peer_key(str(i).encode()) for i in range(count)]
-    owner.publish(keys, list(range(1, count + 1)))
-    batches = [channel.acquire_exact(keys[i::4]) for i in (0, 1)]
+    peer_keys = [make_peer_key(str(i).encode()) for i in range(count)]
+    owner.publish(peer_keys, list(range(1, count + 1)))
+    batches = [channel.acquire_exact(peer_keys[i::4]) for i in (0, 1)]
     owner.absorb()
     served, free = batches
-    withheld = channel.acquire_exact(keys[2::4])
-    assert owner.retire_popped(list(withheld.rows)) == set(withheld.rows)
+    withheld = channel.acquire_exact(peer_keys[2::4])
+    assert owner.retire_popped(list(withheld.block_ids)) == set(withheld.block_ids)
     release_grant(channel.cleanup, served)
     channel.cancel_unsubmitted(free.sequence)
     channel.cancel_unsubmitted(withheld.sequence)
     wait_until(lambda: not channel.cleanup.pending)
-    touch = channel.acquire_exact(keys[3::4])
+    touch = channel.acquire_exact(peer_keys[3::4])
     assert owner.absorb() == (
-        list(touch.rows),
-        list(free.rows),
-        list(withheld.rows),
-        list(served.rows),
+        list(touch.block_ids),
+        list(free.block_ids),
+        list(withheld.block_ids),
+        list(served.block_ids),
     )
     channel.cancel_unsubmitted(touch.sequence)
 
@@ -280,25 +286,25 @@ def test_absorb_preserves_acquires_and_releases(owner_resources, action, before_
     )
 
     owner, channel, _ = owner_resources
-    key = peer_key(b"handoff")
-    owner.publish([key], [1])
+    peer_key = make_peer_key(b"handoff")
+    owner.publish([peer_key], [1])
     if action == "cancel-queued":
-        owner.absorb(free_blocks=0)
+        owner.absorb(num_free_blocks=0)
         with pytest.raises(OwnerDeferred) as queued:
-            channel.acquire_exact([key], defer=True)
+            channel.acquire_exact([peer_key], defer=True)
         sequence = queued.value.sequence
     elif action == "release":
-        sequence = channel.acquire_exact([key]).sequence
+        sequence = channel.acquire_exact([peer_key]).sequence
 
     def rpc():
         if action == "acquire":
-            return channel.acquire_exact([key])
+            return channel.acquire_exact([peer_key])
         channel.cancel_unsubmitted(sequence)
         wait_until(lambda: not channel.cleanup.pending)
 
     if before_absorb:
         grant = rpc()
-    first = owner.absorb(free_blocks=100)
+    first = owner.absorb(num_free_blocks=100)
     if not before_absorb:
         grant = rpc()
     second = owner.absorb()
@@ -316,48 +322,48 @@ def test_absorb_preserves_acquires_and_releases(owner_resources, action, before_
 
 def test_replica_snapshot_deltas_and_authoritative_full_key(owner_resources):
     owner, channel, _ = owner_resources
-    key = peer_key(b"replica")
-    owner.publish([key], [1])
+    peer_key = make_peer_key(b"replica")
+    owner.publish([peer_key], [1])
     replica = PlacementReplica([(owner.endpoint, owner.epoch, 128)])
     try:
-        wait_until(lambda: replica.query([key])[0, 0] == 1)
-        collision = key[:8] + bytes(x ^ 0xFF for x in key[8:])
+        wait_until(lambda: replica.query([peer_key])[0, 0] == 1)
+        collision = peer_key[:8] + bytes(x ^ 0xFF for x in peer_key[8:])
         assert replica.query([collision])[0, 0]
         assert channel.acquire_exact([collision]) is None
-        owner.retire(1, RETIRE_ALIASES_ONLY)
-        wait_until(lambda: replica.query([key])[0, 0] == 0)
-        owner.publish([key], [2])
-        wait_until(lambda: replica.query([key])[0, 0] == 1)
-        grant = channel.acquire_exact([key])
-        assert grant.rows == (2,)
+        owner.retire(1, RETIRE_UNPUBLISH_ONLY)
+        wait_until(lambda: replica.query([peer_key])[0, 0] == 0)
+        owner.publish([peer_key], [2])
+        wait_until(lambda: replica.query([peer_key])[0, 0] == 1)
+        grant = channel.acquire_exact([peer_key])
+        assert grant.block_ids == (2,)
         channel.cancel_unsubmitted(grant.sequence)
     finally:
         replica.close()
 
 
-def test_completion_watermark_waits_for_delayed_drafter_and_survives_empty_output():
+def test_completed_step_waits_for_delayed_drafter_and_survives_empty_output():
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
         PeerWorkerMetadata,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
-        CompletionWatermark,
+        StepEvents,
     )
     from vllm.v1.outputs import KVConnectorOutput
 
-    watermark = CompletionWatermark()
+    step_events = StepEvents()
     first, second = threading.Event(), threading.Event()
-    # post_forward can run before the drafter's final fence even exists.
-    assert not watermark.advance()
-    watermark.record(1, first.is_set)
-    watermark.record(2, second.is_set)
+    # post_forward can run before the drafter's final step event even exists.
+    assert not step_events.advance()
+    step_events.record(1, first.is_set)
+    step_events.record(2, second.is_set)
     second.set()
-    assert not watermark.advance()
+    assert not step_events.advance()
     first.set()
-    assert watermark.advance() and watermark.completed_step == 2
-    meta = PeerWorkerMetadata(watermark.completed_step)
+    assert step_events.advance() and step_events.completed_step == 2
+    meta = PeerWorkerMetadata(step_events.completed_step)
     output = KVConnectorOutput(kv_connector_worker_meta=meta)
     assert not output.is_empty()
-    assert not watermark.advance()
+    assert not step_events.advance()
 
 
 @pytest.mark.parametrize("pd_tokens,busy", [(0, False), (16, False), (16, True)])
@@ -427,7 +433,7 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
             f"composed/{uuid4().hex}",
             7,
             cache.num_blocks,
-            window=10,
+            pin_window=10,
             credential=credential,
         )
         stack.callback(owner.close)
@@ -454,15 +460,16 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
         assert peer._scheduler is not None
         assert peer._scheduler._replica is not None
         request = make_request("composed", list(range(67)), 16, sha256)
-        keys = [
-            peer_key(make_block_hash_with_group_id(h, 0)) for h in request.block_hashes
+        peer_keys = [
+            make_peer_key(make_block_hash_with_group_id(h, 0))
+            for h in request.block_hashes
         ]
-        owner.publish(keys, list(range(1, len(keys) + 1)))
-        wait_until(lambda: peer._scheduler._replica.query(keys)[:, 0].all())
+        owner.publish(peer_keys, list(range(1, len(peer_keys) + 1)))
+        wait_until(lambda: peer._scheduler._replica.query(peer_keys)[:, 0].all())
         held = None
         try:
             if busy:
-                other = [peer_key(f"other-{i}".encode()) for i in range(10)]
+                other = [make_peer_key(f"other-{i}".encode()) for i in range(10)]
                 owner.publish(other, list(range(20, 30)))
                 held = peer._scheduler._channels[0].acquire_exact(other)
             assert connector.get_num_new_matched_tokens(request, 0) == (
@@ -489,7 +496,7 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
             connector.shutdown()
 
 
-def test_publication_waits_for_gpu_watermark_and_ignores_partial_keys(
+def test_publication_waits_for_completed_step_and_ignores_partial_blocks(
     scheduler_resources,
 ):
     from tests.v1.core.test_prefix_caching import make_request
@@ -509,12 +516,12 @@ def test_publication_waits_for_gpu_watermark_and_ignores_partial_keys(
     pool = manager.block_pool
     block = pool.get_new_blocks(1)[0]
     pool.cache_partial_block(request, block, 12, 0, 16)
-    partial = peer_key(make_block_hash_with_group_id(request.block_hashes[2], 0))
+    partial = make_peer_key(make_block_hash_with_group_id(request.block_hashes[2], 0))
     scheduler.build()
     scheduler.update(KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(1)))
     assert channel.acquire_exact([partial]) is None
     pool.cache_full_blocks(request, [block], 0, 1, 16, 0)
-    full = peer_key(make_block_hash_with_group_id(request.block_hashes[3], 0))
+    full = make_peer_key(make_block_hash_with_group_id(request.block_hashes[3], 0))
     scheduler.build()
     scheduler.update(KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(1)))
     assert channel.acquire_exact([partial]) is None
@@ -532,7 +539,7 @@ def test_publication_waits_for_gpu_watermark_and_ignores_partial_keys(
 
 
 @pytest.mark.parametrize("intermediate", [False, True])
-def test_publication_preserves_row_order_across_watermarks(
+def test_publication_preserves_block_order_across_completed_steps(
     scheduler_resources, intermediate
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
@@ -562,11 +569,11 @@ def test_publication_preserves_row_order_across_watermarks(
     peer.build()
     if intermediate:
         complete(1)
-        assert channel.acquire_exact([peer_key(a)]) is None
+        assert channel.acquire_exact([make_peer_key(a)]) is None
     complete(2)
-    assert channel.acquire_exact([peer_key(c)]) is None
-    grant = channel.acquire_exact([peer_key(a), peer_key(b)])
-    assert grant.rows == (
+    assert channel.acquire_exact([make_peer_key(c)]) is None
+    grant = channel.acquire_exact([make_peer_key(a), make_peer_key(b)])
+    assert grant.block_ids == (
         first.block_id,
         second.block_id if intermediate else first.block_id,
     )
@@ -580,7 +587,7 @@ def test_publication_preserves_row_order_across_watermarks(
 def test_peer_copy_ranges_with_unequal_pools(
     layout_name, single_layer, scheduler_resources, monkeypatch
 ):
-    """Copy mapped rows and preserve every other byte in the target allocation."""
+    """Copy mapped blocks and preserve every other byte in the target allocation."""
     import ctypes
     from copy import deepcopy
     from dataclasses import replace
@@ -626,8 +633,8 @@ def test_peer_copy_ranges_with_unequal_pools(
         groups[0].kv_cache_specs["b"] = large
     group = groups[0]
 
-    def allocate(rows, tag):
-        cache = get_kv_cache_config_from_groups(config, groups, rows)
+    def allocate(num_blocks, tag):
+        cache = get_kv_cache_config_from_groups(config, groups, num_blocks)
         cache.kv_cache_layout = layout_name
         size = cache.kv_cache_tensors[0].size
         backing = ((torch.arange(size) % 251 + tag) % 251).to(torch.uint8)
@@ -649,24 +656,24 @@ def test_peer_copy_ranges_with_unequal_pools(
     source, src_backing = allocate(7, 11)
     target, dst_backing = allocate(10, 47)
     expected = dst_backing.clone()
-    rows = ((0, 1, 3), (0, 2, 4), (0, 5, 7))
+    copy_blocks = ((0, 1, 3), (0, 2, 4), (0, 5, 7))
     for src, dst in zip(layers(source, src_backing), layers(target, expected)):
-        for _, src_row, dst_row in rows:
-            dst[dst_row].copy_(src[src_row])
+        for _, src_block_id, dst_block_id in copy_blocks:
+            dst[dst_block_id].copy_(src[src_block_id])
 
     domain = PeerL1Config(
         instance_id="test", kv_compatibility_id="weights", host="127.0.0.1", port=29000
     )
 
-    def describe(cache, rank):
+    def set_descriptors(cache, rank):
         config.parallel_config.data_parallel_rank = rank
         return replace(
-            worker.memory_description(config, cache, domain),
+            worker.memory_descriptor(config, cache, domain),
             rdma=b"test memory",
             rdma_transport="test",
         )
 
-    remote, local = describe(source, 1), describe(target, 0)
+    remote, local = set_descriptors(source, 1), set_descriptors(target, 0)
     assert worker.validated_members([local, remote], rank=0, derive_instance_id=False)
     remote = msgspec.json.decode(msgspec.json.encode(remote), type=PeerMemory)
     assert compatible(local, remote)
@@ -679,7 +686,7 @@ def test_peer_copy_ranges_with_unequal_pools(
 
     monkeypatch.setattr(worker.ops, "swap_blocks_batch", copy)
     plan = RangePlan.pair(remote, local)
-    ipc = plan.ranges(rows)
+    ipc = plan.ranges(copy_blocks)
     worker.IpcCopier.copy(
         ByteRanges(
             ipc.source + src_backing.data_ptr(),
@@ -713,15 +720,15 @@ def test_peer_copy_ranges_with_unequal_pools(
         def state(self):
             return ReadState.SUCCEEDED
 
-        def quiesced(self):
+        def drained(self):
             return True
 
     monkeypatch.setattr(
-        rdma, "description", lambda *args, **kw: msgspec.json.encode(remote)
+        rdma, "fetch_descriptor", lambda *args, **kw: msgspec.json.encode(remote)
     )
     grant = Grant(remote.endpoint, remote.epoch, 1, 1, (), time.monotonic(), 30)
     receives = AsyncReceives(lambda grant, consumed: None)
-    read = receives.add(CopyJob(1, grant, rows, "copy", remote), 1)
+    read = receives.add(CopyJob(1, grant, copy_blocks, "copy", remote), 1)
     session = rdma.RdmaReadSession(
         Provider(),
         plan,
@@ -782,32 +789,32 @@ def test_owner_restart_clears_old_replica_epoch_and_rejects_old_grants(
     )
 
     owner, channel, cleanup = owner_resources
-    key = peer_key(b"incarnation")
-    owner.publish([key], [1])
+    peer_key = make_peer_key(b"incarnation")
+    owner.publish([peer_key], [1])
     replica = PlacementReplica([(owner.endpoint, owner.epoch, 128)])
     try:
-        wait_until(lambda: replica.query([key])[0, 0])
+        wait_until(lambda: replica.query([peer_key])[0, 0])
         if queued:
-            owner.absorb(free_blocks=0)
+            owner.absorb(num_free_blocks=0)
             with pytest.raises(OwnerDeferred) as pending:
-                channel.acquire_exact([key], defer=True)
+                channel.acquire_exact([peer_key], defer=True)
             assert owner.pending() and not owner.refs
         owner.close()
-        replacement = NativeOwner(owner.endpoint, owner.epoch + 1, 128, window=10)
+        replacement = NativeOwner(owner.endpoint, owner.epoch + 1, 128, pin_window=10)
         try:
-            replacement.publish([key], [2])
-            wait_until(lambda: not replica.query([key])[0, 0])
+            replacement.publish([peer_key], [2])
+            wait_until(lambda: not replica.query([peer_key])[0, 0])
             with pytest.raises(OwnerTransportError):
-                channel.acquire_exact([key])
+                channel.acquire_exact([peer_key])
             current = NativeOwnerChannel(
                 replacement.endpoint, replacement.epoch, channel.reader, cleanup
             )
-            grant = current.acquire_exact([key])
+            grant = current.acquire_exact([peer_key])
             assert grant is not None
             if queued:
                 with pytest.raises(OwnerTransportError):
                     channel.acquire_exact(
-                        [key], defer=True, sequence=pending.value.sequence
+                        [peer_key], defer=True, sequence=pending.value.sequence
                     )
                 channel.cancel_unsubmitted(pending.value.sequence)
             assert replacement.refs == 1
@@ -840,10 +847,10 @@ def test_idle_owner_applies_late_cleanup_to_real_pool(scheduler_resources, withh
     scheduler.build()
     scheduler.update(KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(1)))
     pool.free_blocks([block], evict_first=True)
-    key = peer_key(make_block_hash_with_group_id(request.block_hashes[3], 0))
+    peer_key = make_peer_key(make_block_hash_with_group_id(request.block_hashes[3], 0))
     woke = threading.Event()
     scheduler.set_engine_wakeup(woke.set)
-    grant = channel.acquire_exact([key])
+    grant = channel.acquire_exact([peer_key])
     assert woke.wait(timeout=5)
     allocated = []
     if withhold == "evict":
@@ -882,17 +889,17 @@ def test_idle_owner_applies_late_cleanup_to_real_pool(scheduler_resources, withh
         ((False, True), False),
     ],
 )
-def test_peer_release_orders_only_newly_free_source_rows(
+def test_peer_release_orders_only_newly_free_source_blocks(
     adaptive_peer, consumed, local_ref
 ):
     peer, manager, channel = adaptive_peer(32, 2)
     pool = manager.block_pool
-    (block, ordinary), keys = _publish_blocks(peer, pool, 2)
+    (block, ordinary), peer_keys = _publish_blocks(peer, pool, 2)
     empty = pool.free_block_queue.get_all_free_blocks()
     pool.free_blocks([ordinary])
     if not local_ref:
         pool.free_blocks([block])
-    grants = [channel.acquire_exact(keys[:1]) for _ in consumed]
+    grants = [channel.acquire_exact(peer_keys[:1]) for _ in consumed]
     peer.build()
     for grant, copied in zip(grants, consumed, strict=True):
         assert block.ref_cnt == 1 + local_ref
@@ -919,7 +926,7 @@ def test_peer_release_orders_only_newly_free_source_rows(
 @pytest.mark.parametrize("peer_count", [2, 64, 65])
 def test_replica_owner_membership_survives_retirement_and_log_rotation(peer_count):
     """Bitmap bit 63 and list fallback retain other owners of a shared key."""
-    key = peer_key(b"shared")
+    peer_key = make_peer_key(b"shared")
     with ExitStack() as stack:
         owners = []
         for index in range(2):
@@ -927,11 +934,11 @@ def test_replica_owner_membership_survives_retirement_and_log_rotation(peer_coun
                 f"vllm-peer-l1/membership/{uuid4().hex}",
                 index + 1,
                 128,
-                window=10,
+                pin_window=10,
                 log_capacity=16,
             )
             stack.callback(owner.close)
-            owner.publish([key], [1])
+            owner.publish([peer_key], [1])
             owners.append(owner)
         # Repeated subscriptions exercise the highest owner ID with two servers.
         peers = [(owners[0].endpoint, 1, 128)] * (peer_count - 1) + [
@@ -939,17 +946,17 @@ def test_replica_owner_membership_survives_retirement_and_log_rotation(peer_coun
         ]
         replica = PlacementReplica(peers)
         stack.callback(replica.close)
-        wait_until(lambda: replica.query([key]).all())
-        owners[0].retire(1, RETIRE_ALIASES_ONLY)
-        wait_until(lambda: not replica.query([key])[0, :-1].any())
-        assert replica.query([key])[0, -1]
+        wait_until(lambda: replica.query([peer_key]).all())
+        owners[0].retire(1, RETIRE_UNPUBLISH_ONLY)
+        wait_until(lambda: not replica.query([peer_key])[0, :-1].any())
+        assert replica.query([peer_key])[0, -1]
         for index in range(96):
-            owners[1].publish([peer_key(index.to_bytes(4, "little"))], [2])
-            owners[1].retire(2, RETIRE_ALIASES_ONLY)
-        owners[1].retire(1, RETIRE_ALIASES_ONLY)
-        wait_until(lambda: not replica.query([key]).any())
-        owners[1].publish([key], [3])
-        wait_until(lambda: replica.query([key])[0, -1])
+            owners[1].publish([make_peer_key(index.to_bytes(4, "little"))], [2])
+            owners[1].retire(2, RETIRE_UNPUBLISH_ONLY)
+        owners[1].retire(1, RETIRE_UNPUBLISH_ONLY)
+        wait_until(lambda: not replica.query([peer_key]).any())
+        owners[1].publish([peer_key], [3])
+        wait_until(lambda: replica.query([peer_key])[0, -1])
 
 
 @pytest.mark.parametrize("stalled", [False, True])
@@ -982,7 +989,7 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
             f"vllm-peer-l1/fan-in/{uuid4().hex}",
             99,
             512,
-            window=10,
+            pin_window=10,
             credential=base.peer_config.credential,
         )
         stack.callback(owner.close)
@@ -1020,7 +1027,7 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
                 )
             )
             readers.append(reader)
-        pending, keys = [], []
+        pending, peer_keys = [], []
         for index in range(28):
             request = make_request(
                 f"burst-{index}", list(range(index * 100, index * 100 + 33)), 4, sha256
@@ -1028,16 +1035,16 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
             pending.append((readers[index % 7], request))
             for group, size in ((0, 16), (1, 4)):
                 for end in range(size, 33, size):
-                    keys.append(
-                        peer_key(
+                    peer_keys.append(
+                        make_peer_key(
                             make_block_hash_with_group_id(
                                 request.block_hashes[end // 4 - 1], group
                             )
                         )
                     )
-        owner.publish(keys, list(range(1, len(keys) + 1)))
+        owner.publish(peer_keys, list(range(1, len(peer_keys) + 1)))
         for reader in readers:
-            wait_until(lambda r=reader: r._replica.query(keys).all())
+            wait_until(lambda r=reader: r._replica.query(peer_keys).all())
         cleanups = [r._cleanup for r in readers if r._cleanup is not None]
         first_reader, first_request = pending.pop(0)
         assert first_reader.match(first_request, 0) == (32, False)
@@ -1109,7 +1116,7 @@ def test_mtp_lookahead_peer_hit_matches_local_five_group_hit(
     assert manager.allocate_slots(request, prompt_length) is not None
     _, local_tokens, _ = manager.get_computed_blocks(request)
     assert local_tokens == (prompt_length - 2) // 256 * 256
-    keys, rows = [], []
+    peer_keys, block_ids = [], []
     for block in manager.block_pool.blocks:
         if block.block_hash is None or block.block_hash_num_tokens is None:
             continue
@@ -1117,21 +1124,21 @@ def test_mtp_lookahead_peer_hit_matches_local_five_group_hit(
             get_group_id(block.block_hash)
         ]
         if block.block_hash_num_tokens % group.block_size == 0:
-            keys.append(peer_key(block.block_hash))
-            rows.append(block.block_id)
+            peer_keys.append(make_peer_key(block.block_hash))
+            block_ids.append(block.block_id)
     channel = NativeOwnerChannel(
         scheduler._owner.endpoint, scheduler._owner.epoch, 901, scheduler._cleanup
     )
-    assert all(channel.acquire_exact([key]) is None for key in keys)
+    assert all(channel.acquire_exact([peer_key]) is None for peer_key in peer_keys)
     scheduler.build()
     scheduler.update(KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(0)))
-    assert all(channel.acquire_exact([key]) is None for key in keys)
+    assert all(channel.acquire_exact([peer_key]) is None for peer_key in peer_keys)
     scheduler.update(KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(1)))
-    grant = channel.acquire_exact(keys)
+    grant = channel.acquire_exact(peer_keys)
     assert grant is not None
     channel.cancel_unsubmitted(grant.sequence)
-    owners[0].publish(keys, rows)
-    wait_until(lambda: scheduler._replica.query(keys)[:, 0].all())
+    owners[0].publish(peer_keys, block_ids)
+    wait_until(lambda: scheduler._replica.query(peer_keys)[:, 0].all())
     assert scheduler.match(request, 0) == (local_tokens, False)
     scheduler.finished(request.request_id)
     wait_until(lambda: not scheduler._cleanup.pending)
@@ -1199,21 +1206,21 @@ def test_peer_stats_survive_msgpack_and_reach_prometheus():
 @pytest.mark.parametrize(
     "free,maximum,in_use", [(100, 100, False), (100, 100, True), (8, 10, False)]
 )
-def test_adaptive_window_preserves_multigroup_allocation(
+def test_adaptive_pin_window_preserves_multigroup_allocation(
     adaptive_peer, free, maximum, in_use
 ):
     peer, manager, channel = adaptive_peer(free, maximum)
     pool = manager.block_pool
     effective = min(maximum, free // 9)
     assert peer.admission_reserve() == effective
-    # Publish before the test window, then return rows to the queue head.
-    blocks, keys = _publish_blocks(
+    # Publish before measuring eviction, then return blocks to the queue head.
+    blocks, peer_keys = _publish_blocks(
         peer, pool, min(effective, 9) if in_use else effective
     )
     if not in_use:
         pool.free_blocks(blocks, evict_first=True)
     peer.build()
-    grant = channel.acquire_exact(keys) if keys else None
+    grant = channel.acquire_exact(peer_keys) if peer_keys else None
     if grant is not None:
         assert not pool.reset_prefix_cache()
     available = pool.get_num_free_blocks()
@@ -1237,19 +1244,19 @@ def test_adaptive_window_preserves_multigroup_allocation(
         wait_until(lambda: not channel.cleanup.pending)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == free
-    assert peer._owner.absorb_stats()["owner_effective_window"] == min(
+    assert peer._owner.absorb_stats()["owner_effective_pin_window"] == min(
         maximum, free // 9
     )
     assert pool.reset_prefix_cache()
 
 
-def test_batch_eviction_withholds_only_pinned_rows_in_pool_order(adaptive_peer):
+def test_batch_eviction_withholds_only_pinned_blocks_in_pool_order(adaptive_peer):
     peer, manager, channel = adaptive_peer(300, 32)
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(peer, pool, 130)
+    blocks, peer_keys = _publish_blocks(peer, pool, 130)
     pool.free_blocks(blocks, evict_first=True)
     pinned = (0, 64, 129)
-    grant = channel.acquire_exact([keys[i] for i in pinned])
+    grant = channel.acquire_exact([peer_keys[i] for i in pinned])
     reserve = peer.admission_reserve()
     allocated = pool.get_new_blocks(len(blocks))
     reusable = [b for i, b in enumerate(blocks) if i not in pinned]
@@ -1257,7 +1264,7 @@ def test_batch_eviction_withholds_only_pinned_rows_in_pool_order(adaptive_peer):
     assert all(blocks[i] not in allocated for i in pinned)
     assert all(b.block_hash is None for b in blocks)
     assert peer.admission_reserve() == reserve - len(pinned)
-    assert channel.acquire_exact([keys[64]]) is None
+    assert channel.acquire_exact([peer_keys[64]]) is None
     channel.cancel_unsubmitted(grant.sequence)
     wait_until(lambda: not channel.cleanup.pending)
     peer.build()
@@ -1267,9 +1274,9 @@ def test_batch_eviction_withholds_only_pinned_rows_in_pool_order(adaptive_peer):
 def test_pinned_in_use_invalidation_adopts_a_pool_lease(adaptive_peer):
     peer, manager, channel = adaptive_peer(100, 10)
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(peer, pool, 1)
+    blocks, peer_keys = _publish_blocks(peer, pool, 1)
     block = blocks[0]
-    grant = channel.acquire_exact(keys)
+    grant = channel.acquire_exact(peer_keys)
     pool.evict_blocks({block.block_id})
     assert block.ref_cnt == 2
     pool.free_blocks([block], evict_first=True)
@@ -1287,11 +1294,11 @@ def test_pinned_in_use_invalidation_adopts_a_pool_lease(adaptive_peer):
 
 
 @pytest.mark.parametrize(
-    ("free", "maximum", "fast_rows"),
+    ("free", "maximum", "num_immediate_blocks"),
     [(8, 10, 0), (100, 10, 10)],
 )
-def test_deferred_free_rows_keep_half_the_owner_headroom(
-    adaptive_peer, free, maximum, fast_rows
+def test_deferred_free_blocks_keep_half_the_owner_headroom(
+    adaptive_peer, free, maximum, num_immediate_blocks
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
         OwnerDeferred,
@@ -1299,26 +1306,33 @@ def test_deferred_free_rows_keep_half_the_owner_headroom(
 
     source, manager, channel = adaptive_peer(free, maximum)
     pool = manager.block_pool
-    count = (free - fast_rows) // 2
-    blocks, keys = _publish_blocks(source, pool, fast_rows + count + 1)
+    count = (free - num_immediate_blocks) // 2
+    blocks, peer_keys = _publish_blocks(source, pool, num_immediate_blocks + count + 1)
     pool.free_blocks(blocks)
     source.build()
-    immediate = channel.acquire_exact(keys[:fast_rows]) if fast_rows else None
-    keys = keys[fast_rows:]
+    immediate = (
+        channel.acquire_exact(peer_keys[:num_immediate_blocks])
+        if num_immediate_blocks
+        else None
+    )
+    peer_keys = peer_keys[num_immediate_blocks:]
     with pytest.raises(OwnerDeferred) as denied:
-        channel.acquire_exact(keys, defer=True)
+        channel.acquire_exact(peer_keys, defer=True)
     with pytest.raises(OwnerDeferred) as pending:
-        channel.acquire_exact(keys[:count], defer=True)
+        channel.acquire_exact(peer_keys[:count], defer=True)
     source.build()
     grant = channel.acquire_exact(
-        keys[:count], defer=True, sequence=pending.value.sequence
+        peer_keys[:count], defer=True, sequence=pending.value.sequence
     )
-    assert len(grant.rows) == count
+    assert len(grant.block_ids) == count
     assert (
-        channel.acquire_exact(keys, defer=True, sequence=denied.value.sequence) is None
+        channel.acquire_exact(peer_keys, defer=True, sequence=denied.value.sequence)
+        is None
     )
-    assert pool.free_block_queue.num_free_blocks == free - count - fast_rows
-    assert source.admission_reserve() == min(maximum, (free - count - fast_rows) // 9)
+    assert pool.free_block_queue.num_free_blocks == free - count - num_immediate_blocks
+    assert source.admission_reserve() == min(
+        maximum, (free - count - num_immediate_blocks) // 9
+    )
     release_grant(channel.cleanup, grant)
     if immediate is not None:
         release_grant(channel.cleanup, immediate)
@@ -1335,11 +1349,11 @@ def test_deferred_queue_blocks_reset_until_cancelled(adaptive_peer):
 
     source, manager, channel = adaptive_peer(100, 10)
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(source, pool, 11)
+    blocks, peer_keys = _publish_blocks(source, pool, 11)
     pool.free_blocks(blocks)
     source.build()
     with pytest.raises(OwnerDeferred) as pending:
-        channel.acquire_exact(keys, defer=True)
+        channel.acquire_exact(peer_keys, defer=True)
     assert all(block.ref_cnt == 0 for block in blocks)
     assert not pool.reset_prefix_cache()
     assert all(block.block_hash is not None for block in blocks)
@@ -1348,9 +1362,10 @@ def test_deferred_queue_blocks_reset_until_cancelled(adaptive_peer):
     source.build()
     assert pool.reset_prefix_cache()
     assert all(block.block_hash is None for block in blocks)
-    assert channel.acquire_exact(keys) is None
+    assert channel.acquire_exact(peer_keys) is None
     assert (
-        channel.acquire_exact(keys, defer=True, sequence=pending.value.sequence) is None
+        channel.acquire_exact(peer_keys, defer=True, sequence=pending.value.sequence)
+        is None
     )
 
 
@@ -1361,13 +1376,14 @@ def test_deferred_acquire_revalidates_keys_at_absorb(adaptive_peer):
 
     source, manager, channel = adaptive_peer(100, 10)
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(source, pool, 11)
+    blocks, peer_keys = _publish_blocks(source, pool, 11)
     with pytest.raises(OwnerDeferred) as pending:
-        channel.acquire_exact(keys, defer=True)
+        channel.acquire_exact(peer_keys, defer=True)
     pool.evict_blocks([blocks[0].block_id])
     source.build()
     assert (
-        channel.acquire_exact(keys, defer=True, sequence=pending.value.sequence) is None
+        channel.acquire_exact(peer_keys, defer=True, sequence=pending.value.sequence)
+        is None
     )
     assert not source._owner.refs and all(block.ref_cnt == 1 for block in blocks)
 
@@ -1379,22 +1395,24 @@ def test_deferred_enqueue_wakes_and_revalidates_after_snapshot(adaptive_peer):
 
     source, manager, channel = adaptive_peer(100, 10)
     pool = manager.block_pool
-    blocks, keys = _publish_blocks(source, pool, 11)
+    blocks, peer_keys = _publish_blocks(source, pool, 11)
     wake = threading.Event()
     source.set_engine_wakeup(wake.set)
     assert not source.pending()
-    assert source._owner.deferred_rows() == []
+    assert source._owner.deferred_block_ids() == []
     with pytest.raises(OwnerDeferred) as pending:
-        channel.acquire_exact(keys, defer=True)
+        channel.acquire_exact(peer_keys, defer=True)
     assert wake.wait(5)
     # Interleave the RPC after the scheduler snapshot, before its native absorb.
     assert source._owner.absorb(
-        free_blocks=pool.free_block_queue.num_free_blocks, in_use_rows=[]
+        num_free_blocks=pool.free_block_queue.num_free_blocks, in_use_block_ids=[]
     ) == ([], [], [], [])
     assert source._owner.pending() and source._owner.refs == 0
     source.build()
-    grant = channel.acquire_exact(keys, defer=True, sequence=pending.value.sequence)
-    assert len(grant.rows) == 11
+    grant = channel.acquire_exact(
+        peer_keys, defer=True, sequence=pending.value.sequence
+    )
+    assert len(grant.block_ids) == 11
     assert all(block.ref_cnt == 2 for block in blocks)
     assert not source.pending()
     channel.cancel_unsubmitted(grant.sequence)
@@ -1414,9 +1432,9 @@ def test_async_receives_keep_uncertain_dma_targets_and_grants(
 
     owner, _, cleanup = owner_resources
     channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 71, cleanup, lease_s=1.0)
-    key = peer_key(b"async")
-    owner.publish([key], [1])
-    grant = channel.acquire_exact([key])
+    peer_key = make_peer_key(b"async")
+    owner.publish([peer_key], [1])
+    grant = channel.acquire_exact([peer_key])
     now = [time.monotonic()]
     assert grant is not None
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
@@ -1448,7 +1466,7 @@ def test_async_receives_keep_uncertain_dma_targets_and_grants(
     if outcome == "late":
         assert meta.quarantined == {read.identity: (17,)}
         assert owner.refs == 1
-        second = channel.acquire_exact([key])
+        second = channel.acquire_exact([peer_key])
         retry = receives.add(CopyJob(0, second, ((0, 1, 18),), "async-rid"), 1.0)
         assert retry.begin()
         retry.complete(True, drained=True)
@@ -1477,27 +1495,27 @@ def test_deferred_decision_uses_the_original_lease_clock(
         f"vllm-peer-l1/clock/{uuid4().hex}",
         73,
         128,
-        window=10,
-        initial_window=0,
+        pin_window=10,
+        initial_pin_window=0,
         lease_ms=20,
         clock=clock,
     )
     try:
-        key = peer_key(b"pending")
-        owner.publish([key], [1])
+        peer_key = make_peer_key(b"pending")
+        owner.publish([peer_key], [1])
         channel = NativeOwnerChannel(
             owner.endpoint, owner.epoch, 93, cleanup, lease_s=0.02 if leased else None
         )
         with pytest.raises(OwnerDeferred) as queued:
-            channel.acquire_exact([key], defer=True)
+            channel.acquire_exact([peer_key], defer=True)
         if timing != "after":
             clock.advance(0.04)
         assert owner.pending() and owner.refs == 0
         assert not owner.freeze()
         owner.thaw()
-        owner.absorb(free_blocks=100)
+        owner.absorb(num_free_blocks=100)
         grant = channel.acquire_exact(
-            [key],
+            [peer_key],
             defer=True,
             sequence=queued.value.sequence,
             acquired_before=queued.value.acquired_before,
@@ -1506,10 +1524,10 @@ def test_deferred_decision_uses_the_original_lease_clock(
             assert grant is None and owner.refs == 0
         else:
             assert grant is not None
-            assert grant.rows == (1,)
+            assert grant.block_ids == (1,)
             assert grant.acquired_before == queued.value.acquired_before
             clock.advance(10)
-            owner.absorb(free_blocks=100)
+            owner.absorb(num_free_blocks=100)
             if leased:
                 wait_until(lambda: owner.refs == 0)
             else:
@@ -1526,7 +1544,9 @@ def test_deferred_decision_uses_the_original_lease_clock(
 def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members):
     import msgspec
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import description
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
+        fetch_descriptor,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
         PeerL1Config,
         Resolver,
@@ -1536,8 +1556,8 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
     first, a = create()
     second, b = create(rank=1, epoch=20)
     publish([(first, a), (second, b)])
-    key = peer_key(b"remote prefix")
-    first.publish([key], [1])
+    peer_key = make_peer_key(b"remote prefix")
+    first.publish([peer_key], [1])
     local = replace(a, instance_id="reader")
     resolver = Resolver(
         PeerL1Config(instance_id="reader", seeds=(a.endpoint,), credential=auth), local
@@ -1547,27 +1567,27 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
         snapshot = resolver.snapshot()
         assert snapshot is not None
         assert snapshot.members == (a, b)
-        wait_until(lambda: snapshot.instances[0].replica.query([key])[0, 0])
-        assert not snapshot.instances[0].replica.query([key])[0, 1]
+        wait_until(lambda: snapshot.instances[0].replica.query([peer_key])[0, 0])
+        assert not snapshot.instances[0].replica.query([peer_key])[0, 1]
         assert (
-            msgspec.json.decode(description(a.endpoint, a.epoch, credential=auth))[
+            msgspec.json.decode(fetch_descriptor(a.endpoint, a.epoch, credential=auth))[
                 "epoch"
             ]
             == a.epoch
         )
         with pytest.raises(ConnectionError):
-            description(a.endpoint, 0, members=True)
+            fetch_descriptor(a.endpoint, 0, members=True)
         unauthorized = NativeOwnerChannel(a.endpoint, a.epoch, 999, CleanupQueue())
         try:
             with pytest.raises(OwnerTransportError):
-                unauthorized.acquire_exact([key])
+                unauthorized.acquire_exact([peer_key])
         finally:
             unauthorized.cleanup.close()
         grant = NativeOwnerChannel(
             a.endpoint, a.epoch, 7, cleanup, lease_s=1.0
-        ).acquire_exact([key])
+        ).acquire_exact([peer_key])
         assert grant is not None
-        assert grant.rows == (1,) and first.refs == 1
+        assert grant.block_ids == (1,) and first.refs == 1
         cleanup.enqueue(
             cleanup.create(a.endpoint, a.epoch, grant.reader, grant.sequence)
         )
@@ -1599,7 +1619,7 @@ def test_resolver_rejects_incompatible_or_inconsistent_members(tcp_members, diff
     if difference == "sessions":
         member = replace(member, rdma=b"")
     if difference in ("schema", "hello", "partial", "sessions"):
-        owner.describe(
+        owner.set_descriptors(
             msgspec.json.encode(member),
             msgspec.json.encode(
                 Manifest(
@@ -1643,15 +1663,15 @@ def test_resolver_replaces_epoch_without_releasing_the_new_owner_grant(
         resolver.refresh()
         snapshot = resolver.snapshot()
         assert snapshot is not None and snapshot.members == (member,)
-        key = peer_key(b"restart-outstanding")
-        old.publish([key], [1])
+        peer_key = make_peer_key(b"restart-outstanding")
+        old.publish([peer_key], [1])
         old_channel = NativeOwnerChannel(
             member.endpoint, member.epoch, 9, cleanup, lease_s=1.0
         )
-        outstanding = old_channel.acquire_exact([key])
+        outstanding = old_channel.acquire_exact([peer_key])
         old.close()
         new, replacement = create(epoch=member.epoch + 1, endpoint=member.endpoint)
-        new.publish([key], [2])
+        new.publish([peer_key], [2])
         now[0] = 2.0
         resolver.refresh()
         # The first MEMBERS call consumes the old cached TCP connection's
@@ -1669,7 +1689,7 @@ def test_resolver_replaces_epoch_without_releasing_the_new_owner_grant(
         current = NativeOwnerChannel(
             replacement.endpoint, replacement.epoch, 9, cleanup, lease_s=1.0
         )
-        grant = current.acquire_exact([key])
+        grant = current.acquire_exact([peer_key])
         assert grant is not None
         release_grant(cleanup, outstanding)
         wait_until(lambda: not cleanup.pending)
@@ -1693,7 +1713,7 @@ def test_real_hma_scheduler_resumes_async_pro_and_flash(
     from vllm.v1.request import RequestStatus
 
     base, _, _ = scheduler_resources
-    flash = base.supported == (4,)
+    flash = base.supported_group_ids == (4,)
     scheduler, request, scheduled, owner, _ = async_scheduler(flash=flash)
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert scheduler.connector.get_loaded_kv_cache_group_ids(request) == (
@@ -1768,19 +1788,19 @@ def test_real_scheduler_quarantines_late_dma_across_request_lifecycles(
     )
     if finish == "recompute":
         scheduler.schedule()
-        recompute_rows = {
-            row
+        recompute_block_ids = {
+            block_id
             for group in scheduler.kv_cache_manager.get_blocks(
                 request.request_id
             ).get_block_ids()
-            for row in group
+            for block_id in group
         }
-        assert not targets.intersection(recompute_rows)
+        assert not targets.intersection(recompute_block_ids)
     else:
         assert request.request_id not in scheduler.requests
     assert all(
-        scheduler.kv_cache_manager.block_pool.blocks[row].ref_cnt == 1
-        for row in targets
+        scheduler.kv_cache_manager.block_pool.blocks[block_id].ref_cnt == 1
+        for block_id in targets
     )
     assert not released
     late.set_result(True)
@@ -1789,8 +1809,8 @@ def test_real_scheduler_quarantines_late_dma_across_request_lifecycles(
         KVConnectorOutput(kv_connector_worker_meta=receives.metadata(0))
     )
     assert all(
-        scheduler.kv_cache_manager.block_pool.blocks[row].ref_cnt == 0
-        for row in targets
+        scheduler.kv_cache_manager.block_pool.blocks[block_id].ref_cnt == 0
+        for block_id in targets
     )
     assert released == [(job.grant, False)]
 
@@ -1816,7 +1836,7 @@ def test_source_tiering_requires_a_remote_gain(
 
 
 @pytest.mark.parametrize("scheduler_resources", [{"mtp": True}], indirect=True)
-def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
+def test_pro_async_read_starts_transfer_budget_after_the_step_event(
     async_scheduler, tcp_members, monkeypatch, mori_sdk
 ):
     """A five-group MTP load succeeds after a step longer than its read timeout."""
@@ -1835,19 +1855,22 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
     _, publish, cleanup, credential, _ = tcp_members
     job = scheduled.kv_connector_metadata.jobs[0]
     assert {group for group, _, _ in job.blocks} == set(range(5))
-    rows = scheduler.kv_cache_config.num_blocks
+    num_blocks = scheduler.kv_cache_config.num_blocks
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import TensorGeometry
 
     geometry = tuple(
-        (TensorGeometry((0,), group * rows, rows, 1, (1, 1, 1), 1),)
+        (TensorGeometry((0,), group * num_blocks, num_blocks, 1, (1, 1, 1), 1),)
         for group in range(5)
     )
     memory = replace(
-        job.memory, geometry=geometry, num_blocks=rows, backing_bytes=5 * rows
+        job.memory,
+        geometry=geometry,
+        num_blocks=num_blocks,
+        backing_bytes=5 * num_blocks,
     )
     publish([(owner, memory)])
-    source = bytes(i % 251 for i in range(5 * rows))
-    target = bytearray(5 * rows)
+    source = bytes(i % 251 for i in range(5 * num_blocks))
+    target = bytearray(5 * num_blocks)
     engine = mori_sdk.IOEngine()
     wrapper = MoRIIOWrapper(engine)
     wrapper.register_local_tensor(torch.frombuffer(target, dtype=torch.uint8))
@@ -1859,7 +1882,7 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
     receives = async_load.AsyncReceives(partial(release_grant, channel.cleanup))
     now = [job.grant.acquired_before]
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
-    # save() hands this real admission and an incomplete main-stream fence to
+    # save() hands this real admission and an incomplete step event to
     # the receive machinery. CPU time is controlled instead of running a GPU step.
     read = receives.add(replace(job, memory=memory), 1.0)
     ready, queried = threading.Event(), threading.Event()
@@ -1898,7 +1921,7 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
     assert result.finished_recving == {request.request_id} and not result.failed_recving
     assert read.deadline == pytest.approx(job.grant.acquired_before + 3.0)
     for group, src, dst in job.blocks:
-        assert target[group * rows + dst] == source[group * rows + src]
+        assert target[group * num_blocks + dst] == source[group * num_blocks + src]
     scheduler.update_from_output(
         scheduled,
         ModelRunnerOutput(
@@ -1926,7 +1949,7 @@ def test_membership_refresh_keeps_grant_sequences_for_unchanged_owners(
     scheduler, request, scheduled, owner, _ = async_scheduler()
     original = scheduled.kv_connector_metadata.jobs[0]
     create, publish, _, _, _ = tcp_members
-    added, member = create(rank=1, epoch=20, window=512, lease_ms=30000)
+    added, member = create(rank=1, epoch=20, pin_window=512, lease_ms=30000)
     publish([(owner, original.memory), (added, member)])
     scheduler.connector.update_connector_output(
         KVConnectorOutput(
@@ -1951,11 +1974,11 @@ def test_membership_refresh_keeps_grant_sequences_for_unchanged_owners(
     following = scheduler.schedule().kv_connector_metadata.jobs[0]
     assert following.grant.epoch == original.grant.epoch
     assert following.grant.sequence > original.grant.sequence
-    assert owner.refs == 2 * len(set(original.grant.rows))
+    assert owner.refs == 2 * len(set(original.grant.block_ids))
 
 
 @pytest.mark.parametrize("scheduler_resources", [{"mtp": True}], indirect=True)
-def test_failed_rdma_admission_retries_ipc_without_reusing_quarantined_rows(
+def test_failed_rdma_admission_retries_ipc_without_reusing_quarantined_blocks(
     async_scheduler, monkeypatch
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import scheduler as policy
@@ -2147,7 +2170,7 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
         PeerL1Config,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
-        memory_description,
+        memory_descriptor,
         validated_members,
     )
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -2181,7 +2204,7 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
             )
         )
         members.append(
-            memory_description(config, cache, PeerL1Config.from_options(options))
+            memory_descriptor(config, cache, PeerL1Config.from_options(options))
         )
     if field is not None:
         members[1] = replace(
@@ -2290,26 +2313,26 @@ def test_native_exception_containment(native_allocation_probe, failure):
 @pytest.fixture
 def native_control_owner():
     with ExitStack() as stack:
-        auth = peer_key(b"native control plane credential")
+        auth = make_peer_key(b"native control plane credential")
         owner = NativeOwner(
             f"control/{uuid4().hex}",
             37,
             128,
             pin_cap=64,
-            window=10,
+            pin_window=10,
             credential=auth,
         )
         stack.callback(owner.close)
         cleanup = CleanupQueue(credential=auth)
         stack.callback(cleanup.close)
         channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 91, cleanup)
-        owner.describe(b"hello state", b"member state")
-        key = peer_key(b"native-control-row")
-        owner.publish([key], [1])
-        grant = channel.acquire_exact([key])
+        owner.set_descriptors(b"hello state", b"member state")
+        peer_key = make_peer_key(b"native-control-block")
+        owner.publish([peer_key], [1])
+        grant = channel.acquire_exact([peer_key])
         assert grant is not None
         owner.absorb()
-        yield owner, channel, cleanup, key, grant
+        yield owner, channel, cleanup, peer_key, grant
 
 
 def control_header(op, epoch, reader=0, sequence=0, n=0, credential=b"", magic=None):
@@ -2347,9 +2370,9 @@ def assert_control_closed(sock):
 @pytest.mark.parametrize("op", [3, 7, 8, 10])
 def test_native_unauthenticated_operations_disclose_nothing(native_control_owner, op):
     """Neither owner state nor a grant can be read or changed without the secret."""
-    owner, channel, _, key, grant = native_control_owner
+    owner, channel, _, peer_key, grant = native_control_owner
     n = 16 if op in (8, 13) else 0 if op in (3, 4, 10) else 1
-    body = key if op == 7 else b""
+    body = peer_key if op == 7 else b""
     endpoint = owner.endpoint + (".sub" if op == 10 else "")
     with control_socket(endpoint) as sock:
         sock.sendall(
@@ -2359,13 +2382,13 @@ def test_native_unauthenticated_operations_disclose_nothing(native_control_owner
     assert owner.refs == 1
     assert not owner.pending()
     # The authenticated grant survives an attempted forged release/cancel.
-    retry = channel.acquire_exact([key], sequence=grant.sequence)
-    assert retry is not None and retry.rows == grant.rows
+    retry = channel.acquire_exact([peer_key], sequence=grant.sequence)
+    assert retry is not None and retry.block_ids == grant.block_ids
 
 
 @pytest.mark.parametrize("case", ["wrong_magic", "truncated_header", "truncated_body"])
 def test_native_rejects_malformed_or_idle_connections(native_control_owner, case):
-    owner, channel, cleanup, key, grant = native_control_owner
+    owner, channel, cleanup, peer_key, grant = native_control_owner
     n = 2 if case == "truncated_body" else 1
     header = control_header(
         7,
@@ -2376,18 +2399,18 @@ def test_native_rejects_malformed_or_idle_connections(native_control_owner, case
         cleanup.credential,
         magic=0 if case == "wrong_magic" else None,
     )
-    data = header + key
+    data = header + peer_key
     if case == "truncated_header":
         data = header[:17]
     with control_socket(owner.endpoint) as sock:
         sock.sendall(data)
         assert_control_closed(sock)
     assert owner.refs == 1
-    assert channel.acquire_exact([key], sequence=grant.sequence).rows == (1,)
+    assert channel.acquire_exact([peer_key], sequence=grant.sequence).block_ids == (1,)
 
 
 def test_native_accepts_largest_acquire_body_and_cleanup_batch():
-    """The DEP8 pin cap can occupy a whole body, including alias rows."""
+    """An acquire can fill the request body with a repeated peer key."""
     import struct
 
     with ExitStack() as stack:
@@ -2396,19 +2419,19 @@ def test_native_accepts_largest_acquire_body_and_cleanup_batch():
             37,
             128,
             pin_cap=65536,
-            window=16384,
+            pin_window=16384,
             credential=b"a" * 32,
         )
         stack.callback(owner.close)
         cleanup = CleanupQueue(credential=b"a" * 32)
         stack.callback(cleanup.close)
-        key = peer_key(b"largest-request")
-        owner.publish([key], [1])
+        peer_key = make_peer_key(b"largest-request")
+        owner.publish([peer_key], [1])
         channel = NativeOwnerChannel(
             owner.endpoint, owner.epoch, 91, cleanup, timeout_ms=1000
         )
-        grant = channel.acquire_exact([key] * 65536)
-        assert grant is not None and grant.rows == (1,) * 65536
+        grant = channel.acquire_exact([peer_key] * 65536)
+        assert grant is not None and grant.block_ids == (1,) * 65536
         assert owner.refs == 1
         assert owner.absorb()[0] == [1]
         with control_socket(owner.endpoint) as sock:
@@ -2434,8 +2457,8 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
     import struct
 
     endpoint = f"frame/{uuid4().hex}"
-    key = peer_key(b"frame-key")
-    short_key = int.from_bytes(key[:8], "little")
+    peer_key = make_peer_key(b"frame-key")
+    short_key = int.from_bytes(peer_key[:8], "little")
     with ExitStack() as stack:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         stack.callback(listener.close)
@@ -2474,7 +2497,7 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
             peer.sendall(frame + events)
         assert_control_closed(peer)
         assert replica.generation(0) == (0 if snapshot else 1)
-        assert not replica.query([key]).any()
+        assert not replica.query([peer_key]).any()
         # A rejected stream must not prevent a legal boundary snapshot on reconnect.
         peer, _ = listener.accept()
         stack.callback(peer.close)
@@ -2487,7 +2510,7 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
             + struct.pack("<3Q", 0, short_key, 1) * 128
         )
         wait_until(lambda: replica.generation(0) == 3)
-        assert replica.query([key]).all()
+        assert replica.query([peer_key]).all()
 
 
 @pytest.fixture(scope="module")
@@ -2691,20 +2714,20 @@ def native_dp_credential_rank(rank, rendezvous, endpoint_prefix):
                 member.endpoint,
                 member.epoch,
                 128,
-                window=10,
+                pin_window=10,
                 credential=handshake.credential,
             )
             stack.callback(owner.close)
             cleanup = CleanupQueue(credential=handshake.credential)
             stack.callback(cleanup.close)
-            key = peer_key(b"default DP credential")
-            owner.publish([key], [1])
-            owner.describe(msgspec.json.encode(member), b"members")
+            peer_key = make_peer_key(b"default DP credential")
+            owner.publish([peer_key], [1])
+            owner.set_descriptors(msgspec.json.encode(member), b"members")
             dist.barrier()
             remote = handshake.members[1 - rank]
             with pytest.raises(ConnectionError, match="unauthorized"):
-                native.description(remote.endpoint, remote.epoch)
-            public = native.description(
+                native.fetch_descriptor(remote.endpoint, remote.epoch)
+            public = native.fetch_descriptor(
                 remote.endpoint,
                 remote.epoch,
                 credential=handshake.credential,
@@ -2718,8 +2741,8 @@ def native_dp_credential_rank(rank, rendezvous, endpoint_prefix):
                 cleanup,
                 timeout_ms=1000,
             )
-            grant = channel.acquire_exact([key])
-            assert grant is not None and grant.rows == (1,)
+            grant = channel.acquire_exact([peer_key])
+            assert grant is not None and grant.block_ids == (1,)
             dist.barrier()
             channel.cancel_unsubmitted(grant.sequence)
             wait_until(lambda: owner.refs == 0)
@@ -2753,7 +2776,7 @@ def test_native_credential_bootstrap(case, request, tmp_path):
         first = exchange_handshake(member, b"", derive_instance_id=True)
         second = exchange_handshake(member, b"", derive_instance_id=True)
         assert len(first.credential) == 32 and first.credential != second.credential
-        configured = peer_key(b"configured secret")
+        configured = make_peer_key(b"configured secret")
         assert (
             exchange_handshake(member, configured, derive_instance_id=False).credential
             == configured
@@ -2786,7 +2809,7 @@ def test_native_credential_bootstrap(case, request, tmp_path):
         )
         from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
             exchange_handshake,
-            memory_description,
+            memory_descriptor,
         )
         from vllm.v1.core.kv_cache_manager import KVCacheManager
         from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -2802,7 +2825,9 @@ def test_native_credential_bootstrap(case, request, tmp_path):
             scheduler_block_size=block_size,
             hash_block_size=hash_size,
         )
-        peer = PeerScheduler(base.vllm_config, base.kv_cache_config, base.supported)
+        peer = PeerScheduler(
+            base.vllm_config, base.kv_cache_config, base.supported_group_ids
+        )
         peer.bind(manager)
         from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 
@@ -2812,7 +2837,7 @@ def test_native_credential_bootstrap(case, request, tmp_path):
             base.kv_cache_config.kv_cache_groups,
             base.kv_cache_config.num_blocks,
         )
-        local = memory_description(base.vllm_config, cache, PeerL1Config())
+        local = memory_descriptor(base.vllm_config, cache, PeerL1Config())
         try:
             if not with_credential:
                 with pytest.raises(
@@ -2824,8 +2849,8 @@ def test_native_credential_bootstrap(case, request, tmp_path):
             peer.handshake(metadata)
             assert peer.peer_config.credential == metadata.credential
             with pytest.raises(ConnectionError, match="unauthorized"):
-                native.description(local.endpoint, local.epoch, members=True)
-            public = native.description(
+                native.fetch_descriptor(local.endpoint, local.epoch, members=True)
+            public = native.fetch_descriptor(
                 local.endpoint,
                 local.epoch,
                 credential=metadata.credential,
@@ -2834,7 +2859,7 @@ def test_native_credential_bootstrap(case, request, tmp_path):
             # Completion messages must carry the installed credential as well.
             assert peer._cleanup is not None
             assert (
-                native.description(
+                native.fetch_descriptor(
                     local.endpoint, local.epoch, credential=peer._cleanup.credential
                 )
                 == public
@@ -2937,7 +2962,7 @@ def snapshot_poll_probe(native_allocation_probe, monkeypatch):
 
     lib = native_allocation_probe
     real = native.library()
-    for name in ("publish", "retire", "absorb", "deferred_rows"):
+    for name in ("publish", "retire", "absorb", "deferred_block_ids"):
         function = getattr(lib, f"l1_owner_{name}")
         function.argtypes = getattr(real, f"l1_owner_{name}").argtypes
         function.restype = ctypes.c_int64
@@ -2966,7 +2991,7 @@ def test_subscription_resumes_and_shares_reconciled_snapshot_after_gap(
     count = 65536
     with ExitStack() as stack:
         owner = NativeOwner(
-            f"resume/{uuid4().hex}", 37, count + 4, window=10, log_capacity=16
+            f"resume/{uuid4().hex}", 37, count + 4, pin_window=10, log_capacity=16
         )
         stack.callback(owner.close)
         stack.callback(snapshot_poll_probe.snapshot_poll_step, -1)
@@ -2996,15 +3021,17 @@ def test_subscription_resumes_and_shares_reconciled_snapshot_after_gap(
         assert frame(fresh) == (0, 1, [])
         fresh.close()
         fresh_sock.close()
-        key = lambda value: struct.pack("<4Q", value, 0, 0, 0)
-        owner.publish([key(1)], [1])
+        peer_key = lambda value: struct.pack("<4Q", value, 0, 0, 0)
+        owner.publish([peer_key(1)], [1])
         resume_sock, resumed = connect(0)
         assert frame(resumed) == (1, 0, [(1, 1, 1)])
         resumed.close()
         resume_sock.close()
         assert stats()["owner_snapshot_builds"] == 1
 
-        owner.publish([key(i) for i in range(2, count + 1)], list(range(2, count + 1)))
+        owner.publish(
+            [peer_key(i) for i in range(2, count + 1)], list(range(2, count + 1))
+        )
         # Both readers' previous bases are beyond retention. Change one key
         # already scanned and add one below the scan cursor.
         snapshot_poll_probe.snapshot_poll_step(0)
@@ -3012,10 +3039,10 @@ def test_subscription_resumes_and_shares_reconciled_snapshot_after_gap(
         wait_until(lambda: snapshot_poll_probe.snapshot_poll_timeout() >= 0)
         assert snapshot_poll_probe.snapshot_poll_timeout() == 0
         assert stats()["owner_snapshot_scans"] == 2
-        owner.retire(1, RETIRE_ALIASES_ONLY)
-        owner.publish([key(1)], [1])
-        owner.retire(1, RETIRE_ALIASES_ONLY)
-        owner.publish([key(0)], [count + 1])
+        owner.retire(1, RETIRE_UNPUBLISH_ONLY)
+        owner.publish([peer_key(1)], [1])
+        owner.retire(1, RETIRE_UNPUBLISH_ONLY)
+        owner.publish([peer_key(0)], [count + 1])
         _, second = connect(0)
         snapshot_poll_probe.snapshot_poll_step(-1)
         seq, snapshot, payload = frame(first)
@@ -3030,8 +3057,8 @@ def test_replica_resumes_only_fully_applied_delta_frames():
     import struct
 
     endpoint = f"delta/{uuid4().hex}"
-    key = peer_key(b"first key in invalid delta")
-    short = int.from_bytes(key[:8], "little")
+    peer_key = make_peer_key(b"first key in invalid delta")
+    short = int.from_bytes(peer_key[:8], "little")
     with ExitStack() as stack:
         listener = stack.enter_context(
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -3050,10 +3077,10 @@ def test_replica_resumes_only_fully_applied_delta_frames():
 
         peer, request = accept()
         assert request == control_header(10, 37)
-        assert replica.try_query_any([key]) is None
+        assert replica.try_query_any([peer_key]) is None
         magic = 0x4C31535542534337
         peer.sendall(struct.pack("<8Q", magic, 37, 0, 0, 1, 1, 10, 64))
-        wait_until(lambda: replica.try_query_any([key]) is not None)
+        wait_until(lambda: replica.try_query_any([peer_key]) is not None)
         # The first event is legal in isolation. A bad final event must leave
         # the whole sequence-zero base available for resume.
         peer.sendall(
@@ -3063,12 +3090,12 @@ def test_replica_resumes_only_fully_applied_delta_frames():
         assert_control_closed(peer)
         peer, request = accept()
         assert request == control_header(10, 37, reader=1, sequence=0)
-        assert not replica.query([key]).any()
+        assert not replica.query([peer_key]).any()
         peer.sendall(
             struct.pack("<8Q", magic, 37, 1, 1, 0, 3, 10, 64)
             + struct.pack("<3Q", 1, short, 1)
         )
-        wait_until(lambda: replica.query([key]).all())
+        wait_until(lambda: replica.query([peer_key]).all())
 
 
 def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
@@ -3084,7 +3111,7 @@ def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
     first, old = create()
     stable, member = create()
     member = replace(member, instance_id="stable")
-    stable.describe(
+    stable.set_descriptors(
         msgspec.json.encode(member),
         msgspec.json.encode(Manifest(1, "stable", (member,), 1)),
     )
@@ -3095,14 +3122,14 @@ def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
         ),
         local,
     )
-    key = peer_key(b"unchanged placement")
-    stable.publish([key], [1])
+    peer_key = make_peer_key(b"unchanged placement")
+    stable.publish([peer_key], [1])
     try:
         resolver.refresh()
         before = resolver.snapshot()
         assert before is not None and len(before.instances) == 2
         stable_replica = before.instances[1].replica
-        wait_until(lambda: stable_replica.query([key]).all())
+        wait_until(lambda: stable_replica.query([peer_key]).all())
         stable.absorb()
         assert stable.absorb_stats()["owner_subscriptions"] == 1
 
@@ -3122,11 +3149,11 @@ def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
         assert after.instances[1].replica is stable_replica
         resolver.acknowledge(after.version)
         resolver.refresh()
-        assert stable_replica.query([key]).all()
+        assert stable_replica.query([peer_key]).all()
         stable.absorb()
         assert stable.absorb_stats()["owner_subscriptions"] == 1
         with pytest.raises(RuntimeError, match="closed"):
-            before.instances[0].replica.query([key])
+            before.instances[0].replica.query([peer_key])
     finally:
         resolver.close()
 
@@ -3140,13 +3167,13 @@ def test_snapshot_retries_then_falls_back_when_scan_outlives_log(snapshot_poll_p
             f"snapshot-fallback/{uuid4().hex}",
             37,
             count + 1,
-            window=10,
+            pin_window=10,
             log_capacity=1,
         )
         stack.callback(owner.close)
         stack.callback(snapshot_poll_probe.snapshot_poll_step, -1)
-        keys = [struct.pack("<4Q", i, 0, 0, 0) for i in range(1, count + 1)]
-        owner.publish(keys, list(range(1, count + 1)))
+        peer_keys = [struct.pack("<4Q", i, 0, 0, 0) for i in range(1, count + 1)]
+        owner.publish(peer_keys, list(range(1, count + 1)))
         client = stack.enter_context(control_socket(owner.endpoint + ".sub"))
         snapshot_poll_probe.snapshot_poll_step(0)
         client.sendall(control_header(10, owner.epoch))
@@ -3158,8 +3185,8 @@ def test_snapshot_retries_then_falls_back_when_scan_outlives_log(snapshot_poll_p
         for index in range(2):
             wait_until(lambda: snapshot_poll_probe.snapshot_poll_timeout() >= 0)
             assert attempts() == index + 1
-            owner.retire(2 * index + 1, RETIRE_ALIASES_ONLY)
-            owner.retire(2 * index + 2, RETIRE_ALIASES_ONLY)
+            owner.retire(2 * index + 1, RETIRE_UNPUBLISH_ONLY)
+            owner.retire(2 * index + 2, RETIRE_UNPUBLISH_ONLY)
             snapshot_poll_probe.snapshot_poll_step(1 if index == 0 else -1)
         stream = stack.enter_context(client.makefile("rb"))
         _, _, seq, n, snapshot, *_ = struct.unpack("<8Q", stream.read(64))
@@ -3231,19 +3258,19 @@ def test_delayed_cancel_cannot_release_newer_grant(owner_resources):
         assert len(stream.read(80 + 32)) == 112
 
         channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 9, cleanup)
-        keys = [peer_key(b"old grant"), peer_key(b"new grant")]
-        owner.publish(keys, [1, 2])
-        old = channel.acquire_exact(keys[:1])
+        peer_keys = [make_peer_key(b"old grant"), make_peer_key(b"new grant")]
+        owner.publish(peer_keys, [1, 2])
+        old = channel.acquire_exact(peer_keys[:1])
         assert old is not None
         channel.cancel_unsubmitted(old.sequence)
-        new = channel.acquire_exact(keys[1:])
+        new = channel.acquire_exact(peer_keys[1:])
         assert new is not None and new.sequence > old.sequence
         assert owner.refs == 2
         blocked.sendall(struct.pack("<2Q", 1, 0))
         wait_until(lambda: not cleanup.pending)
         assert owner.refs == 1
-        retried = channel.acquire_exact(keys[1:], sequence=new.sequence)
-        assert retried is not None and retried.rows == new.rows
+        retried = channel.acquire_exact(peer_keys[1:], sequence=new.sequence)
+        assert retried is not None and retried.block_ids == new.block_ids
         channel.cancel_unsubmitted(new.sequence)
         cleanup.close(drain=True)
         assert owner.refs == 0
@@ -3253,9 +3280,9 @@ def test_delayed_cancel_cannot_release_newer_grant(owner_resources):
 def test_scheduler_close_drains_cancel_to_live_ipc_owner(scheduler_resources):
     reader, _, (owner,) = scheduler_resources
     channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 9, reader._cleanup)
-    key = peer_key(b"cancel before reader shutdown")
-    owner.publish([key], [1])
-    grant = channel.acquire_exact([key])
+    peer_key = make_peer_key(b"cancel before reader shutdown")
+    owner.publish([peer_key], [1])
+    grant = channel.acquire_exact([peer_key])
     assert grant is not None and owner.refs == 1
     channel.cancel_unsubmitted(grant.sequence)
     reader.close()
@@ -3272,25 +3299,26 @@ def test_first_misses_match_exhaustive_placement_across_group_starts(peers):
             stack.callback(owner.close)
         # Interleave full group starts for 16- and 4-token blocks.
         starts = np.array([0, 0, 4, 8, 12, 16, 16], dtype=np.int64)
-        keys = [
-            peer_key(f"g{i % 2}/{i}/{start}".encode()) for i, start in enumerate(starts)
+        peer_keys = [
+            make_peer_key(f"g{i % 2}/{i}/{start}".encode())
+            for i, start in enumerate(starts)
         ]
-        owners[0].publish(keys[:5], list(range(1, 6)))
-        owners[1].publish(keys, list(range(1, 8)))
+        owners[0].publish(peer_keys[:5], list(range(1, 6)))
+        owners[1].publish(peer_keys, list(range(1, 8)))
         members = [(owners[0].endpoint, 7, 32)] * (peers - 1) + [
             (owners[1].endpoint, 8, 32)
         ]
         replica = PlacementReplica(members)
         stack.callback(replica.close)
-        wait_until(lambda: replica.try_query_any(keys) is not None)
+        wait_until(lambda: replica.try_query_any(peer_keys) is not None)
         selected = [peers - 1, 0]
-        matrix = replica.query(keys)[:, selected]
+        matrix = replica.query(peer_keys)[:, selected]
         expected = [
             next((start for start, hit in zip(starts, col) if not hit), -1)
             for col in matrix.T
         ]
         assert expected == [-1, 16]
-        assert replica.first_misses(keys, starts, selected).tolist() == expected
+        assert replica.first_misses(peer_keys, starts, selected).tolist() == expected
 
 
 @pytest.mark.parametrize("skip", [False, True])
@@ -3325,27 +3353,27 @@ def test_cold_or_bypassed_match_bounds_key_construction(
             num_request_tokens=request.num_tokens,
         )
         assert limit == 1024
-        keys = [
-            peer_key(make_block_hash_with_group_id(h, group))
+        peer_keys = [
+            make_peer_key(make_block_hash_with_group_id(h, group))
             for group, positions in enumerate(hashes)
             for h in positions
             if h is not None
         ]
-        source.publish(keys, list(range(1, len(keys) + 1)))
-        wait_until(lambda: reader._replica.query(keys).all())
+        source.publish(peer_keys, list(range(1, len(peer_keys) + 1)))
+        wait_until(lambda: reader._replica.query(peer_keys).all())
     else:
         wait_until(lambda: reader._replica.try_query_any([]) is not None)
 
     hashed = []
 
-    def count(key):
-        hashed.append(key)
-        return peer_key(key)
+    def count(block_hash):
+        hashed.append(block_hash)
+        return make_peer_key(block_hash)
 
     def unexpected(*args, **kwargs):
         pytest.fail("matching issued an acquire on a cold miss or explicit bypass")
 
-    monkeypatch.setattr(policy, "peer_key", count)
+    monkeypatch.setattr(policy, "make_peer_key", count)
     monkeypatch.setattr(NativeOwnerChannel, "_rpc", unexpected)
     assert reader.match(request, 0) == (0, False)
     assert len(hashed) == (0 if skip else policy.MATCH_CHUNK)
@@ -3372,12 +3400,12 @@ def test_first_miss_walk_starts_at_the_end_of_the_local_prefix(
     _, local_tokens_found, _ = manager.get_computed_blocks(request)
     assert local_tokens_found == local_tokens
     (group,) = reader._full_groups
-    keys = [
-        peer_key(make_block_hash_with_group_id(h, group))
+    peer_keys = [
+        make_peer_key(make_block_hash_with_group_id(h, group))
         for h in request.block_hashes[192:194]
     ]
-    source.publish(keys, [1, 2])
-    wait_until(lambda: reader._replica.query(keys).all())
+    source.publish(peer_keys, [1, 2])
+    wait_until(lambda: reader._replica.query(peer_keys).all())
 
     looked_up = []
     checked_starts = []
@@ -3388,10 +3416,10 @@ def test_first_miss_walk_starts_at_the_end_of_the_local_prefix(
         looked_up.append(block_hash)
         return local(self, block_hash, group, tokens)
 
-    def count_bound(self, keys, starts, peers):
+    def count_bound(self, peer_keys, starts, peers):
         assert not looked_up
         checked_starts.extend(starts.tolist())
-        return first_misses(self, keys, starts, peers)
+        return first_misses(self, peer_keys, starts, peers)
 
     monkeypatch.setattr(PeerScheduler, "_local", count_local)
     monkeypatch.setattr(PlacementReplica, "first_misses", count_bound)
@@ -3461,8 +3489,8 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
         reader.handshake(PeerHandshake(members, credential=auth))
         assert reader._replica is not None
         for i, length in enumerate((32, 128)):
-            keys = [
-                peer_key(
+            peer_keys = [
+                make_peer_key(
                     make_block_hash_with_group_id(
                         request.block_hashes[end // 4 - 1], group
                     )
@@ -3470,8 +3498,12 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
                 for group, size in enumerate((16, 4))
                 for end in range(size, length + 1, size)
             ]
-            sources[i].publish(keys, list(range(1, len(keys) + 1)))
-            wait_until(lambda i=i, keys=keys: reader._replica.query(keys)[:, i].all())
+            sources[i].publish(peer_keys, list(range(1, len(peer_keys) + 1)))
+            wait_until(
+                lambda i=i, peer_keys=peer_keys: reader._replica.query(peer_keys)[
+                    :, i
+                ].all()
+            )
         calls: list[tuple[str, int]] = []
         rpc = NativeOwnerChannel._rpc
         lookup = ExternalKVCacheLookup.find_longest_cache_hit
@@ -3484,10 +3516,10 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
 
         monkeypatch.setattr(ExternalKVCacheLookup, "find_longest_cache_hit", plan)
 
-        def delayed(channel, op, seq, keys, timeout_ms):
+        def delayed(channel, op, seq, peer_keys, timeout_ms):
             calls.append((channel.endpoint, timeout_ms))
-            n, result = rpc(channel, op, seq, keys, max(50, timeout_ms))
-            assert n == len(keys)
+            n, result = rpc(channel, op, seq, peer_keys, max(50, timeout_ms))
+            assert n == len(peer_keys)
             if channel.endpoint == sources[1].endpoint:
                 assert sources[1].refs > 0
                 clock.advance(0.030)
@@ -3509,28 +3541,28 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
 
 
 @pytest.mark.parametrize(
-    "free,maximum,rows,watermark,reserved,full_input,chunk",
+    "free,maximum,num_blocks,watermark,reserved,full_input,chunk",
     [
         (9000, 16384, 8500, 0, 0, True, 1),
         (90, 10, 80, 5, 0, True, 1),
         (90, 10, 80, 0, 5, False, 80),
     ],
 )
-def test_allocate_slots_reclaims_unused_peer_credits(
-    adaptive_peer, free, maximum, rows, watermark, reserved, full_input, chunk
+def test_allocate_slots_reclaims_unused_peer_reserve(
+    adaptive_peer, free, maximum, num_blocks, watermark, reserved, full_input, chunk
 ):
     from tests.v1.core.test_prefix_caching import make_request
     from vllm.utils.hashing import sha256
 
     peer, manager, _ = adaptive_peer(
-        free, maximum, max_model_len=16 * rows, watermark=watermark / (free + 1)
+        free, maximum, max_model_len=16 * num_blocks, watermark=watermark / (free + 1)
     )
     pool = manager.block_pool
     initial = min(maximum, free // 9)
     assert manager.watermark_blocks == watermark
     assert pool.get_num_free_blocks() == free - initial
     assert peer.admission_reserve() == initial
-    request = make_request("trim-reserve", list(range(16 * rows)), 16, sha256)
+    request = make_request("trim-reserve", list(range(16 * num_blocks)), 16, sha256)
     allocated = manager.allocate_slots(
         request,
         chunk * 16,
@@ -3539,7 +3571,7 @@ def test_allocate_slots_reclaims_unused_peer_credits(
     )
     assert allocated is not None
     assert len(allocated.blocks[0]) == chunk
-    assert peer.admission_reserve() == free - rows - watermark - reserved
+    assert peer.admission_reserve() == free - num_blocks - watermark - reserved
     assert peer._owner.admission_reserve() == peer.admission_reserve()
     manager.free(request)
     peer.build()
