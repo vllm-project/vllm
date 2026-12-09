@@ -2953,6 +2953,50 @@ async fn completions_reject_missing_prompt() {
     engine_task.abort_and_join().await;
 }
 
+/// A non-`text` `response_format` together with `structured_outputs` names two
+/// constraints and is a 400 on chat and completions, also when both are of the
+/// same kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_and_completions_reject_response_format_with_structured_outputs() {
+    let response_format = json!({
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "schema": {"type": "integer"}},
+    });
+    let structured_outputs = json!({"json": {"type": "string"}});
+    let mut results = Vec::new();
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "prompt": "hi",
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+    ] {
+        // A fresh app per route: the mock engine answers one request, so an
+        // accepted pair would leave a second request on the same app hanging.
+        let (mut app, engine_task) = test_app().await;
+        let (status, json) = post_json(&mut app, route, body).await;
+        results.push(format!("{route} -> {status} {json}"));
+        engine_task.abort_and_join().await;
+    }
+    expect_test::expect![[r#"
+        /v1/chat/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}
+        /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
+}
+
 /// A request over a queue limit gets a retryable 503 before it reaches the
 /// engine, on both the text and the chat path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3177,6 +3221,87 @@ async fn render_rejects_max_tokens_above_max_model_len() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{json}");
+}
+
+/// Like Python, render rejects beam search: the generate request it returns cannot carry it.
+#[tokio::test]
+async fn render_rejects_beam_search() {
+    let mut app = test_render_app();
+
+    let mut errors = Vec::new();
+    for (uri, body, expected_status) in [
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": true,
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "render-model",
+                "prompt": "hello",
+                "use_beam_search": true,
+                "n": 2,
+                "length_penalty": 0.7,
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "unknown-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": true,
+            }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "unknown-model",
+                "prompt": "hello",
+                "use_beam_search": true,
+            }),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, expected_status, "{uri}: {json}");
+        errors.push(json.to_string());
+    }
+    expect_test::expect![[r#"
+        {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
+        {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
+        {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}
+        {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}"#]].assert_eq(&errors.join("\n"));
+
+    for (uri, body) in [
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": false,
+                "length_penalty": 1.0,
+            }),
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "render-model",
+                "prompt": "hello",
+                "use_beam_search": false,
+                "length_penalty": 1.0,
+            }),
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+    }
 }
 
 /// Render classifies a renderer's errors like the chat route: a refusal of
@@ -8906,6 +9031,55 @@ async fn render_server_health_generate_is_ready_and_validates_its_query() {
         body.expect("json body")["error"]["param"],
         "query.timeout_s"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn render_server_metrics_count_render_requests_by_status() {
+    async fn scrape(app: &mut axum::Router) -> String {
+        let response = app
+            .call(Request::builder().uri("/metrics").body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        String::from_utf8(body.to_vec()).expect("utf8 body")
+    }
+
+    let mut app = test_render_app();
+    let uri = "/v1/chat/completions/render";
+    let before = scrape(&mut app).await;
+    let message = json!([{"role": "user", "content": "hello"}]);
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "render-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "unknown-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+    let after = scrape(&mut app).await;
+
+    let delta = |metric: &str, labels: &str| metric_delta(&before, &after, metric, Some(labels));
+    for (status, expected) in [("2xx", 1.0), ("4xx", 1.0), ("5xx", 0.0)] {
+        let labels = format!("method=\"POST\",status=\"{status}\",handler=\"{uri}\"");
+        assert_eq!(delta("http_requests_total", &labels), expected, "{status}");
+    }
+    assert_eq!(
+        delta(
+            "http_request_duration_seconds_count",
+            &format!("method=\"POST\",handler=\"{uri}\"")
+        ),
+        2.0
+    );
+    // Like Python, scrapes are not counted.
+    assert_eq!(delta("http_requests_total", "handler=\"/metrics\""), 0.0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17752,7 +17926,7 @@ async fn chat_completions_accept_disabled_repetition_detection() {
 mod beam_search {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::{Notify, Semaphore, mpsc};
+    use tokio::sync::{Notify, mpsc};
 
     use super::*;
 
@@ -18426,13 +18600,17 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 
-    /// Holds the requests after the first, the second step's, before they
-    /// submit, when no step request is in flight.
+    /// Holds the requests after the first, the second step's, for good before
+    /// they submit, when no step request is in flight, so only the abort can
+    /// end the search.
+    ///
+    /// The gate signals from inside the search's poll, which may still be
+    /// running on a request runtime worker when the test aborts; a release
+    /// after the abort could let that same poll submit the held step.
     struct SecondStepGate {
         llm: EngineCoreLlm,
         requests: AtomicUsize,
         entered: Arc<Notify>,
-        release: Arc<Semaphore>,
         /// Fail every engine abort.
         fail_abort: bool,
     }
@@ -18462,8 +18640,7 @@ mod beam_search {
         ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
             if self.requests.fetch_add(1, Ordering::SeqCst) >= 1 {
                 self.entered.notify_one();
-                // Passed on to the next held request when dropped.
-                let _permit = self.release.acquire().await;
+                std::future::pending::<()>().await;
             }
             Llm::generate_n(&self.llm, request, n).await
         }
@@ -18495,15 +18672,13 @@ mod beam_search {
 
     async fn abort_between_beam_steps(fail_abort: bool) {
         let entered = Arc::new(Notify::new());
-        let release = Arc::new(Semaphore::new(0));
         let gate = |llm| SecondStepGate {
             llm,
             requests: AtomicUsize::new(0),
             entered: entered.clone(),
-            release: release.clone(),
             fail_abort,
         };
-        let (app, engine_task, mut events) =
+        let (app, engine_task, _events) =
             beam_test_app_with_backend(FakeChatBackend::new(), None, two_step_script, gate).await;
         let mut request_app = app.clone();
         let request = tokio::spawn(async move {
@@ -18524,7 +18699,6 @@ mod beam_search {
         )
         .await;
         assert_eq!(status.is_success(), !fail_abort, "{body}");
-        release.add_permits(1);
 
         let (status, body) = request.await.expect("request task");
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -18532,12 +18706,6 @@ mod beam_search {
             .map(|choice| choice["finish_reason"].clone())
             .collect::<Vec<_>>();
         assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
-        // Only the first step reached the engine.
-        let mut steps = 0;
-        while let Ok(event) = events.try_recv() {
-            steps += matches!(event, EngineEvent::Add(_)) as usize;
-        }
-        assert_eq!(steps, 1);
         engine_task.abort_and_join().await;
     }
 
