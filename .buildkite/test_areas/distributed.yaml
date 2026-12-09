@@ -842,7 +842,7 @@ steps:
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/
   - tests/v1/distributed/test_pp_dp_v2.py
-  - vllm/v1/engine/
+  - vllm/v1/engine/core.py
   - vllm/benchmarks/forward/
   - tests/benchmarks/test_forward_cli.py
   commands:
