@@ -34,6 +34,8 @@ class ChunkStatus(ctypes.Structure):
     last_demand_time - monotonic time of the last demand, or ready_time
         if there was none.
     ever_used - whether a GPU load or a peer demanded the chunk.
+    invalidated - whether an invalidate hint dropped the chunk while it was
+        in use; lookups miss it and it is removed once its transfers complete.
     """
 
     _fields_ = [
@@ -43,6 +45,7 @@ class ChunkStatus(ctypes.Structure):
         ("ready_time", ctypes.c_double),
         ("last_demand_time", ctypes.c_double),
         ("ever_used", ctypes.c_bool),
+        ("invalidated", ctypes.c_bool),
     ]
 
     def __init__(self, chunk_id: int):

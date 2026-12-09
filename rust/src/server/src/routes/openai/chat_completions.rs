@@ -30,7 +30,9 @@ use vllm_text::DecodedLogprobs;
 use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
+use crate::error::{
+    ApiError, bail_invalid_request, bail_server_error, chat_request_error, engine_error,
+};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
@@ -60,12 +62,22 @@ use crate::utils::{
     unix_timestamp,
 };
 
+/// Lower a chat completion request for `/v1/chat/completions/render`.
+///
+/// Render-only: rejects beam search, which a `GenerateRequest` cannot carry.
 pub(crate) fn lower_chat_request(
     request: ChatCompletionRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
-    prepare_chat_request(request, lora_resolution, ctx).map(|prepared| prepared.chat_request)
+    let prepared = prepare_chat_request(request, lora_resolution, ctx)?;
+    if prepared.beam_search.is_some() {
+        bail_invalid_request!(
+            param = "use_beam_search",
+            "Beam search is not supported by the render endpoint"
+        );
+    }
+    Ok(prepared.chat_request)
 }
 
 /// Validate one chat completion request and proxy it into the shared
