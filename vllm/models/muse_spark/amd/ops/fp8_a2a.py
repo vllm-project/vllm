@@ -8,10 +8,10 @@ scales]`, so one all-to-all moves both. `quant_pack` also does the layout change
 front of the exchange (rows of each destination rank contiguous) and
 `dequant_unpack` the one after it.
 
-The copy-engine MoE reduce-scatter (`ulysses_ce`) moves INT8 rows with one FP32
-scale per `group` values in the same row layout (`post_expert_finalize_packed`),
-and its summing kernel waits for the peers' epoch flags itself (`EpochWait`) and
-reads their rows past the caches (`sum_groups`).
+The copy-engine exchanges (`ulysses_ce`) add an `EpochWait` to the consumers: the
+kernel waits for the peers' epoch flags itself and reads their rows past the
+caches. Their MoE reduce-scatter moves INT8 rows with one FP32 scale per `group`
+values in the same row layout (`post_expert_finalize_packed`, `sum_groups`).
 """
 
 from typing import NamedTuple
@@ -71,6 +71,9 @@ def _quant_pack_kernel(
     cols,
     row_bytes,
     total_heads,
+    group_shift,
+    out_groups,
+    out_row0,
     HEAD: tl.constexpr,
     HPP: tl.constexpr,
     FP8_MAX: tl.constexpr,
@@ -88,9 +91,9 @@ def _quant_pack_kernel(
     scale = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12) / FP8_MAX
     q = tl.clamp(x / scale[:, None], -FP8_MAX, FP8_MAX).to(q_ptr.dtype.element_ty)
     heads_per_group = cols // HEAD
-    group = heads // heads_per_group
+    group = (heads // heads_per_group + group_shift) % out_groups
     local = heads % heads_per_group
-    base = (group.to(tl.int64) * rows_per_group + row) * row_bytes
+    base = (group.to(tl.int64) * rows_per_group + out_row0 + row) * row_bytes
     tl.store(
         q_ptr + base[:, None] + local[:, None] * HEAD + dims[None, :],
         q,
@@ -109,8 +112,16 @@ def _dequant_unpack_kernel(
     cols,
     row_bytes,
     total_heads,
+    flag_ptr,
+    epoch,
+    own,
+    world,
+    src_rows,
+    chunk_rows,
     HEAD: tl.constexpr,
     HPP: tl.constexpr,
+    WAIT: tl.constexpr,
+    CACHE: tl.constexpr,
 ):
     row = tl.program_id(0)
     heads = tl.program_id(1) * HPP + tl.arange(0, HPP)
@@ -120,12 +131,26 @@ def _dequant_unpack_kernel(
     group = heads // heads_per_group
     local = heads % heads_per_group
     base = (group.to(tl.int64) * rows_per_group + row) * row_bytes
+    if WAIT:
+        # Wait for the sources of the packed rows this program reads (each sent
+        # `src_rows` consecutive rows, in chunks of `chunk_rows` with a flag each).
+        h0 = tl.program_id(1) * HPP
+        g1 = (tl.minimum(h0 + HPP, total_heads) - 1) // heads_per_group
+        for g in range(h0 // heads_per_group, g1 + 1):
+            packed_row = g * rows_per_group + row
+            src = packed_row // src_rows
+            if src != own:
+                chunk = (packed_row % src_rows) // chunk_rows
+                _wait_epoch(flag_ptr, chunk * world + src, epoch)
     q = tl.load(
         q_ptr + base[:, None] + local[:, None] * HEAD + dims[None, :],
         mask=hmask[:, None],
         other=0.0,
+        cache_modifier=CACHE,
     ).to(tl.float32)
-    s = tl.load(s_ptr + (base + cols) // 4 + local, mask=hmask, other=0.0)
+    s = tl.load(
+        s_ptr + (base + cols) // 4 + local, mask=hmask, other=0.0, cache_modifier=CACHE
+    )
     y = (q * s[:, None]).to(y_ptr.dtype.element_ty)
     tl.store(
         y_ptr + row.to(tl.int64) * y_stride + heads[:, None] * HEAD + dims[None, :],
@@ -135,21 +160,48 @@ def _dequant_unpack_kernel(
 
 
 def quant_pack(
-    x: torch.Tensor, groups: int, rows_per_group: int, head_dim: int
+    x: torch.Tensor,
+    groups: int,
+    rows_per_group: int,
+    head_dim: int,
+    out: torch.Tensor | None = None,
+    group_shift: int = 0,
+    out_row0: int = 0,
+    out_rows: int | None = None,
 ) -> torch.Tensor:
     """Quantize `x` `[num_rows, groups * cols]` per (row, head) into a packed
     `[groups, rows_per_group, row_bytes]` uint8 buffer: column group `g` of row
-    `r` lands at `[g, r]`. Rows past `num_rows` are zero."""
+    `r` lands at `[g, r]`. Rows past `num_rows` are zero.
+
+    `out`: the contiguous `[out_groups, rows_per_group, row_bytes]` buffer to write
+    (`out_groups >= groups`), where group `g` lands at
+    `[(g + group_shift) % out_groups]`. `out_row0` / `out_rows`: write only rows
+    `[out_row0, out_row0 + out_rows)` of each group, from `x`'s rows
+    `[0, out_rows)`."""
     num_rows, width = x.shape
     assert x.stride(-1) == 1 and width % groups == 0
     cols = width // groups
-    assert cols % head_dim == 0 and head_dim % 4 == 0 and num_rows <= rows_per_group
+    if out_rows is None:
+        out_rows = rows_per_group - out_row0
+    assert cols % head_dim == 0 and head_dim % 4 == 0 and num_rows <= out_rows
+    assert out_row0 + out_rows <= rows_per_group
     nbytes = row_bytes(cols, head_dim)
-    out = torch.empty(
-        (groups, rows_per_group, nbytes), dtype=torch.uint8, device=x.device
-    )
+    if out is None:
+        out = torch.empty(
+            (groups, rows_per_group, nbytes), dtype=torch.uint8, device=x.device
+        )
+    if (
+        out.dim() != 3
+        or out.shape[0] < groups
+        or tuple(out.shape[1:]) != (rows_per_group, nbytes)
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            f"quant_pack buffer {tuple(out.shape)}, expected "
+            f"({groups}+, {rows_per_group}, {nbytes}) contiguous."
+        )
     total_heads = width // head_dim
-    grid = (rows_per_group, triton.cdiv(total_heads, _HEADS_PER_PROGRAM))
+    grid = (out_rows, triton.cdiv(total_heads, _HEADS_PER_PROGRAM))
     fp8 = current_platform.fp8_dtype()
     _quant_pack_kernel[grid](
         x,
@@ -161,6 +213,9 @@ def quant_pack(
         cols,
         nbytes,
         total_heads,
+        group_shift,
+        out.shape[0],
+        out_row0,
         HEAD=head_dim,
         HPP=_HEADS_PER_PROGRAM,
         FP8_MAX=torch.finfo(fp8).max,
@@ -175,13 +230,21 @@ def dequant_unpack(
     cols: int,
     head_dim: int,
     dtype: torch.dtype,
+    wait: EpochWait | None = None,
+    chunk_rows: int = 0,
 ) -> torch.Tensor:
     """Inverse of `quant_pack`: `[groups, rows_per_group, row_bytes]` ->
-    `[num_rows, groups * cols]` of `dtype` (group `g` -> columns `g * cols:`)."""
+    `[num_rows, groups * cols]` of `dtype` (group `g` -> columns `g * cols:`).
+    With `wait`, the kernel first waits for the source ranks' flags; with
+    `chunk_rows`, each source sent its rows in chunks of `chunk_rows`, each with
+    its own flag."""
     groups, rows_per_group, nbytes = packed.shape
     assert nbytes == row_bytes(cols, head_dim) and num_rows <= rows_per_group
     total_heads = groups * cols // head_dim
     y = torch.empty((num_rows, groups * cols), dtype=dtype, device=packed.device)
+    if num_rows == 0:
+        return y
+    src_rows = groups * rows_per_group // (wait.world if wait is not None else 1)
     grid = (num_rows, triton.cdiv(total_heads, _HEADS_PER_PROGRAM))
     _dequant_unpack_kernel[grid](
         packed.view(current_platform.fp8_dtype()),
@@ -192,8 +255,13 @@ def dequant_unpack(
         cols,
         nbytes,
         total_heads,
+        *_wait_args(wait, y),
+        src_rows,
+        chunk_rows or src_rows,
         HEAD=head_dim,
         HPP=_HEADS_PER_PROGRAM,
+        WAIT=wait is not None,
+        CACHE=".cv" if wait is not None else "",
         num_warps=_NUM_WARPS,
     )
     return y
@@ -212,9 +280,15 @@ def _dequant_norm_gate_quant_kernel(
     row_bytes,
     total_heads,
     eps,
+    flag_ptr,
+    epoch,
+    own,
+    groups,
     HEAD: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    WAIT: tl.constexpr,
+    CACHE: tl.constexpr,
 ):
     """One token row: dequantize its packed heads, RMS-normalize each head, gate it
     with sigmoid(g) and quantize the row to FP8 with one scale."""
@@ -226,12 +300,20 @@ def _dequant_norm_gate_quant_kernel(
     group = heads // heads_per_group
     local = heads % heads_per_group
     base = (group.to(tl.int64) * rows_per_group + row) * row_bytes
+    if WAIT:
+        for g in range(0, groups):
+            if g != own:
+                _wait_epoch(flag_ptr, g, epoch)
     x = tl.load(
         q_ptr + base[:, None] + local[:, None] * HEAD + dims[None, :],
         mask=hmask[:, None],
         other=0.0,
+        cache_modifier=CACHE,
     ).to(tl.float32)
-    x = x * tl.load(s_ptr + (base + cols) // 4 + local, mask=hmask, other=0.0)[:, None]
+    s = tl.load(
+        s_ptr + (base + cols) // 4 + local, mask=hmask, other=0.0, cache_modifier=CACHE
+    )
+    x = x * s[:, None]
     rstd = tl.rsqrt(tl.sum(x * x, axis=1) / HEAD + eps)
     offs = heads[:, None] * HEAD + dims[None, :]
     g = tl.load(
@@ -262,16 +344,19 @@ def dequant_norm_gate_quant(
     head_dim: int,
     gate: torch.Tensor,
     eps: float,
+    wait: EpochWait | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`dequant_unpack`, per-head RMSNorm (no weight) gated by sigmoid(`gate`) and
     per-token FP8 quantization in one pass, with no intermediate rounding: the FP8
-    rows `[num_rows, groups * cols]` and their `[num_rows, 1]` float32 scales."""
+    rows `[num_rows, groups * cols]` and their `[num_rows, 1]` float32 scales.
+    `wait`: as in `dequant_unpack` (one chunk; group `g` came from rank `g`)."""
     groups, rows_per_group, nbytes = packed.shape
     assert nbytes == row_bytes(cols, head_dim) and num_rows <= rows_per_group
     width = groups * cols
     total_heads = width // head_dim
     assert supports_dequant_norm_gate_quant(total_heads, head_dim)
     assert gate.shape == (num_rows, width) and gate.stride(-1) == 1
+    assert wait is None or wait.world == groups
     fp8 = current_platform.fp8_dtype()
     xq = torch.empty((num_rows, width), dtype=fp8, device=packed.device)
     xs = torch.empty((num_rows, 1), dtype=torch.float32, device=packed.device)
@@ -289,9 +374,13 @@ def dequant_norm_gate_quant(
         nbytes,
         total_heads,
         eps,
+        *_wait_args(wait, xs)[:3],
+        groups,
         HEAD=head_dim,
         BLOCK_HEADS=triton.next_power_of_2(total_heads),
         FP8_MAX=torch.finfo(fp8).max,
+        WAIT=wait is not None,
+        CACHE=".cv" if wait is not None else "",
         num_warps=8,
     )
     return xq, xs
