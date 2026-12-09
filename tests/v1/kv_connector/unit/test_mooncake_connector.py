@@ -1609,8 +1609,11 @@ def test_mooncake_compressed_kernel_split(kernel_block_size, raises):
 
 
 @pytest.mark.asyncio
-async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
-    """P4/D2 must retain KV until both D stages finish, including a no-op pull."""
+@pytest.mark.parametrize("remote_pcp_size", [1, 2])
+async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
+    remote_pcp_size,
+):
+    """Retain KV until every D PP/PCP worker finishes, including no-op pulls."""
     config = _make_worker_vllm_config("kv_producer")
     with (
         set_current_vllm_config(config),
@@ -1641,7 +1644,8 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                 patch.object(worker, "sender_loop", asyncio.get_running_loop()),
                 patch.object(worker, "_send_blocks", return_value=None) as send,
             ):
-                for pp_rank in range(2):
+                for peer in range(2 * remote_pcp_size):
+                    pcp_rank, pp_rank = divmod(peer, 2)
                     metadata = _xfer_meta(
                         [
                             _region(
@@ -1653,8 +1657,10 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                         ],
                         {"d-req": ("transfer", [[2]])},
                         remote_hostname="consumer",
-                        remote_port=1234 + pp_rank,
+                        remote_port=1234 + peer,
                         remote_pp_size=2,
+                        remote_pcp_rank=pcp_rank,
+                        remote_pcp_size=remote_pcp_size,
                     )
                     await worker.send_kv_to_decode(b"consumer", sock, metadata)
                     response = worker._xfer_resp_decoder.decode(
@@ -1662,14 +1668,47 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers():
                     )
                     assert response.status == MooncakeXferResponseStatus.FINISH
                     assert response.ok_reqs == ["d-req"]
-                    assert ("transfer" in worker.reqs_need_send) == (pp_rank == 0)
+                    complete = peer == 2 * remote_pcp_size - 1
+                    assert ("transfer" in worker.reqs_need_send) == (not complete)
                     assert worker.finished_sending_reqs == (
-                        set() if pp_rank == 0 else {"p-req"}
+                        {"p-req"} if complete else set()
                     )
-                send.assert_called_once_with("consumer:1234", [0x1100], [0x2200], [256])
+                assert [call.args for call in send.call_args_list] == [
+                    (f"consumer:{1234 + 2 * rank}", [0x1100], [0x2200], [256])
+                    for rank in range(remote_pcp_size)
+                ]
         finally:
             worker.shutdown()
             worker.is_kv_consumer = True
+
+
+@pytest.mark.cpu_test
+def test_request_pcp_replica_reports_completion_without_pending_sends():
+    """Non-sending replicas finish only after P publishes its handoff blocks."""
+    config = _make_worker_vllm_config("kv_producer")
+    config.parallel_config.prefill_context_parallel_size = 2
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(),
+        patch.object(mooncake_connector, "get_pcp_group") as pcp,
+    ):
+        pcp.return_value.rank_in_group = 1
+        pcp.return_value.broadcast_object.return_value = "pcp-engine"
+        worker = MooncakeConnector(
+            config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert worker is not None
+        try:
+            assert worker.engine_id == "pcp-engine"
+            for blocks, finished in (([], None), ([[1]], {"p-req"})):
+                metadata = MooncakeConnectorMetadata()
+                metadata.reqs_to_send = {"p-req": ("transfer", blocks)}
+                worker.start_load_kv(metadata)
+                assert worker.get_finished() == (finished, None)
+                assert not worker.reqs_need_send
+            assert worker.get_finished() == (None, None)
+        finally:
+            worker.shutdown()
 
 
 @pytest.mark.asyncio
@@ -2032,14 +2071,22 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
 
 
 @pytest.mark.asyncio
-async def test_kv_consumuer(monkeypatch):
+@pytest.mark.parametrize("pcp_size,pcp_rank", [(1, 0), (2, 0), (2, 1)])
+async def test_kv_consumuer(monkeypatch, pcp_size, pcp_rank):
     """Simulates a Consumer Worker (Decoder) initiating a pull from a Producer.
 
     Verifies that MooncakeXferMetadata is correctly serialized and sent via ZMQ.
     """
     vllm_config = _make_worker_vllm_config("kv_consumer")
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
 
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies() as mocks:
+    with (
+        set_current_vllm_config(vllm_config),
+        patch_worker_dependencies() as mocks,
+        patch.object(mooncake_connector, "get_pcp_group") as pcp,
+    ):
+        pcp.return_value.rank_in_group = pcp_rank
+        pcp.return_value.broadcast_object.return_value = "pcp-engine"
         decode_connector = MooncakeConnector(
             vllm_config,
             KVConnectorRole.WORKER,
@@ -2094,6 +2141,8 @@ async def test_kv_consumuer(monkeypatch):
 
         assert sent_meta.remote_hostname == "127.0.0.1"
         assert sent_meta.remote_port == 54321
+        assert sent_meta.remote_pcp_rank == pcp_rank
+        assert sent_meta.remote_pcp_size == pcp_size
         assert sent_meta.req_blocks["d-req-1"] == ("xfer-req-1", [[100, 101]])
         assert sent_meta.kv_caches_base_addr == [0x1000]
         assert sent_meta.block_lens == [4096]

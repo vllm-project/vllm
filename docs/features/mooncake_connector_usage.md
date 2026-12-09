@@ -70,6 +70,20 @@ In both modes, D starts decoding after all required KV transfers finish, and P k
 
 At the start of each step, P can send complete cached-prefix blocks, including blocks from earlier prefill chunks, once D provides its destination buffers. This behavior is enabled by default for layers whose cache regions all use `FullAttentionManager` with one token per state, including ordinary MLA and indexer caches. Incomplete blocks wait for layer computation. Windowed and recurrent/ring states wait until their final state is ready.
 
+### Prefill context parallelism (PCP)
+
+Both `request` (the default) and `layerwise` transfer support
+`--prefill-context-parallel-size` on P and D, including different PCP sizes.
+Use a model and attention backend that support PCP with complete KV-cache
+replicas, and set `--decode-context-parallel-size 1` on both sides.
+This does not support sequence-sharded KV caches.
+
+For each producer TP/PP position, only PCP rank 0 serves transfers. Each
+consumer PCP rank receives its own KV replica, and P retains the source blocks
+until all paired consumer workers finish. PCP does not change the existing
+TP/PP mapping or cache-layout requirements. Configure P requests to generate
+one token so the handoff uses the replicated prefill cache.
+
 ### Layerwise limits
 
 - Per-layer hooks in the AMD DeepSeek V3.2 and MiniMax M3 fused attention paths
