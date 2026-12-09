@@ -1222,7 +1222,9 @@ def _get_prefill_block_m(
         or num_tokens < PREFILL_TILE_MIN_TOKENS
         or num_queries_per_kv > 16
         or not 64 <= head_size <= 128
-        or dtype not in (torch.float16, torch.bfloat16)
+        # fp8 queries only come with an fp8 KV cache, which the caller allows
+        # on sm89 only.
+        or dtype not in (torch.float16, torch.bfloat16, current_platform.fp8_dtype())
         or not current_platform.is_cuda()
         or not (
             current_platform.is_device_capability(80)
@@ -1478,7 +1480,13 @@ def unified_attention(
     # Only plain causal attention was tested with the larger tile.
     if (
         prefill_tile
-        and kv_quant_mode == KVQuantMode.NONE
+        and (
+            kv_quant_mode == KVQuantMode.NONE
+            or (
+                kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                and current_platform.is_device_capability(89)
+            )
+        )
         and not use_td
         and use_causal
         and not use_per_seq_causal
