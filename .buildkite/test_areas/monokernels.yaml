@@ -359,5 +359,7 @@ steps:
   - vllm/models/muse_spark/amd/mono/
   - vllm/v1/attention/ops/flydsl_kernels/
   - tests/models/test_muse_spark_rocm_mono_fp8.py
+  - tests/models/test_muse_spark_rocm_mono_attn_frag.py
   commands:
   - pytest -v -s tests/models/test_muse_spark_rocm_mono_fp8.py
+  - pytest -v -s tests/models/test_muse_spark_rocm_mono_attn_frag.py

@@ -36,18 +36,29 @@ q [8 NR, 16, 64] bf16 (row stride 1024, without the QK scale); out attn_o [8 NR,
 SWA: vLLM's window (2047, 0), keys qpos - key < 2048, and only keys in the window are read
 (vLLM frees the blocks before it: their block-table entries are stale).
 
-Split (every CTA): group = (request, kv head), CPG CTAs a group; CTA j of a group takes tiles
-[lo_t + j tps, +tps) of 64 keys (tps = ceil(n_t / CPG) at run time) for all 64 rows (8 tokens x 8
-heads) of the kv head. 8 waves = 4 row quarters (16 rows) x 2 tile lanes; a step = 2 tiles.
-K / V tiles: global -> VGPR (PD steps ahead; one 64-bit block base a wave, a wave loads the 16
-keys of one block) -> LDS. S^T = K Q^T (16x16x32 bf16 MFMA, a lane holds one q row), online
-softmax (exp2 domain, the -inf -> 0 rule), O^T = V^T P^T (P^T lane-local by a key permutation
-inside the 32-key k block; V^T from LDS with ds_read_b64_tr_b16). The 2 tile lanes merge in LDS;
-the CTA writes (m, l, unnormalized o) for 64 rows (fp32, device scope) + one tagged flag.
+Split: group = (request, kv head), CPG CTAs a group; every split covers all 64 rows (8 tokens x
+8 heads) of its kv head and writes (m, l, unnormalized o) for them (fp32, device scope) + one
+tagged flag a CTA.
+
+SWA: CTA j of a group takes tiles [lo_t + j tps, +tps) of 64 keys (tps = ceil(n_t / CPG) at run
+time). 8 waves = 4 row quarters (16 rows) x 2 tile lanes; a step = 2 tiles. K / V tiles: global
+-> VGPR (PD steps ahead; one 64-bit block base a wave, a wave loads the 16 keys of one block) ->
+LDS. S^T = K Q^T (16x16x32 bf16 MFMA, a lane holds one q row), online softmax (exp2 domain; masks
+on tiles a row does not fully see only), O^T = V^T P^T (P^T lane-local by a key permutation inside
+the 32-key k block; V^T from LDS with ds_read_b64_tr_b16). The 2 tile lanes merge in LDS.
+
+Full: the group's keys in units of 32 (two blocks), split into contiguous runs over all the
+group's waves (balanced to one unit), so a wave never waits for the others inside its run. A
+wave holds its run's block ids one pair a lane, loads K straight into the MFMA A operand (channel
+16 g + 8 c + e <-> k slot 8 g + e of chunk c, q staged in LDS alike) and V into its own LDS slice,
+read back transposed. The reference max of a row moves only when the row's max passes it by
+more than RESCALE_LOG2 (one wave-uniform branch a unit), so acc / l are rarely rescaled. The 8
+waves merge in LDS in a fixed order.
 
 Merge: item = (group, row) -> one output row of 64 d. NR = 1: CTA 2i merges item i with 512
 threads (32 segment lanes x 16 d-quads); NR >= 2: NR / 2 items a CTA. Poll the group's flags,
-load the partials, merge (max trick) per thread, over lanes and over waves, out = o / l -> bf16
+load the partials, merge (max trick; a split without keys for the row has m = -inf) per
+thread, over lanes and over waves, out = o / l -> bf16
 -> attn_o and the same rows as tagged pairs (P_AO), which the consumer (K3 stage O, HA ng)
 polls directly.
 
@@ -59,7 +70,7 @@ fp32 bits, 10 / 11 the layer's K / V scale (fp32 [1]). A fragment's descriptor i
 table of TABLE_ROWS rows.
 
 kv_fp8: the cache holds e4m3 (`[block][2][16][K 64 | V 64]` bytes). A lane loads its 16 K and 16 V
-channels as 2 dwordx4 and widens them to bf16 (exact) when it stores the step to LDS; the K scale
+channels as 2 dwordx4 and widens them to bf16 (exact) before the MFMAs / LDS; the K scale
 multiplies the softmax scale and the V scale the merged output, so the MFMAs are the bf16 ones.
 """
 
@@ -68,8 +79,9 @@ from types import SimpleNamespace
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E
+from flydsl._mlir.dialects import arith, llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr.typing import T
+from flydsl.expr.typing import T, as_ir_value
 
 from .dev import (
     BLOCKS,
@@ -77,8 +89,9 @@ from .dev import (
     CM_NT,
     OOB_BOUND,
     THREADS,
+    WAVES,
+    ballot,
     bf16_pair,
-    e4m3x4_bf16,
     hw_exp2,
     ld_i32,
     ld_i32_if,
@@ -89,6 +102,7 @@ from .dev import (
     mb_put2,
     mfma_bf16,
     permlane_swap,
+    readlane,
     rsrc,
     traced,
     uniform,
@@ -96,6 +110,7 @@ from .dev import (
 )
 
 HKV, QPK, HD, BS, TILE, NQ = 2, 8, 64, 16, 64, 8
+RESCALE_LOG2 = 8.0  # softmax reference-max slack (log2 units)
 NH = HKV * QPK
 WIN_SWA = 2048  # vLLM's window (2047, 0) -> keys qpos - key < 2048
 KP = 72  # LDS row stride of a K / V tile (bf16)
@@ -133,12 +148,16 @@ def make(
     NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None, kv_fp8=False, if_flag=True
 ):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention; kv_fp8 = an e4m3
-    cache. It stages enough page ids a CTA for maxk keys a request (PGN). nq < NQ: nq query rows a
-    request (q / out row nq req + tok; query slots tok >= nq are padding, not stored); qcm / kvcm:
-    the q / K / V load cache policies (a launch that wrote q and the KV itself reads them at device
-    scope). if_flag=False: no P_IF flag a merged row (and no store drain ahead of it), for a
-    consumer that polls the P_AO pairs only. `hooks["pre_merge"]` = (fn, *args), set while the
-    consumer traces, runs at the merge's entry; its result goes to `hooks["early"]`."""
+    cache. It stages enough page ids a CTA for maxk keys a request (PGN); maxk = the most keys a
+    request (full attention: a wave holds its run's block ids, one pair a lane). nq < NQ: nq query
+    rows a request (q / out row nq req + tok; query slots tok >= nq are padding, not stored);
+    qcm / kvcm: the q / K / V load cache policies (a launch that wrote q and the KV itself reads
+    them at device scope). if_flag=False: no P_IF flag a merged row (and no store drain ahead of
+    it), for a consumer that polls the P_AO pairs only. `hooks["pre_merge"]` = (fn, *args), set
+    while the consumer traces, runs at the merge's entry; its result goes to `hooks["early"]`."""
+    assert swa or (nq == NQ and qcm == 0), (
+        "full attention: nq / qcm are SWA-only options"
+    )
     hooks = {}
     # K / V load cache policy: cached for SWA, nontemporal for full
     KCM = (0 if swa else CM_NT) if kvcm is None else kvcm
@@ -162,10 +181,29 @@ def make(
     SPT = -(-CPG // SL)
     assert IPC * TPI == THREADS and WPI >= 1 and NI <= 16 * 128 and PGMAX == THREADS
     WIN = WIN_SWA if swa else 0
-    PGN = PGMAX  # page ids staged a CTA (LDS); full attention: maxk keys a request (PGN // THREADS rounds)
-    if not swa:
-        tiles = -(-(-(-maxk // TILE)) // CPG)  # tiles a CTA at maxk keys
-        PGN = max(PGMAX, -(-tiles * (TILE // BS) // THREADS) * THREADS)
+    PGN = PGMAX  # page ids staged a CTA (LDS)
+
+    # full attention: waves split the keys in units of UK keys, cyclic over the group's waves
+    UK = 2 * BS
+    QRW = HD // 2 + 4  # q row stride in LDS (dwords)
+    HDP = HD + 4  # fp32 row stride of the wave merge (no bank conflicts)
+    NWG = CPG * WAVES  # waves a group
+    UPW = -(
+        -(-(-maxk // UK)) // NWG
+    )  # units a wave at maxk keys (one page pair a lane)
+    PDU = 2  # units in flight a wave
+    # page-pair registers a lane: unit 64 c + lane of the wave's run in chunk c (one chunk up to
+    # 64 units a wave; HA S32 at maxk 1M: 128 units, 2 chunks)
+    NCH = max(1, -(-UPW // 64))
+    assert swa or NCH <= 4, UPW
+
+    @fx.struct
+    class LdsW:
+        # [wave][key][KP bf16]: this wave's V unit (widened), then [wave][row 16][64] fp32 for the wave merge
+        vw: fx.Array[fx.Int32, WAVES * max(UK * KPW, 32 * HDP), 16]
+        ml: fx.Array[fx.Float32, WAVES * 64 * 2, 16]  # [wave][row][m, l]
+        ql: fx.Array[fx.Int32, 64 * QRW, 16]  # the kv head's q rows (bf16, padded)
+        mg2: fx.Array[fx.Float32, 8 * 16 * 6, 16]  # merge: [wave][d quad][M, L, A 4]
 
     @fx.struct
     class Lds:
@@ -224,6 +262,9 @@ def make(
         n_t = hi_t - lo_t
         tps = fx.max((n_t + CPG - 1) // CPG, 1)
         nseg = (n_t + tps - 1) // tps
+        if const_expr(not swa):
+            n_u = (seq_len + UK - 1) // UK
+            nseg = fx.min((n_u + WAVES - 1) // WAVES, CPG)
         return seq_len, ctx, lo_t, hi_t, tps, nseg
 
     def tr16(kvb, byte):
@@ -263,6 +304,79 @@ def make(
             [kv[j][i] for j in range(4) for i in range(4)], fx.Int32
         )
 
+    def fmaxn(a, b):
+        # scores and maxima are never NaN (masked keys are -inf): no canonicalization
+        return fx.maxnumf(a, b, fastmath=arith.FastMathFlags.nnan)
+
+    def ffma(a, b, c):
+        return fx.Float32(
+            llvm.call_intrinsic(
+                T.f32,
+                "llvm.fma.f32",
+                [
+                    fx.Float32(a).ir_value(),
+                    fx.Float32(b).ir_value(),
+                    fx.Float32(c).ir_value(),
+                ],
+                [],
+                [],
+            )
+        )
+
+    def widen(w):
+        """One dword of 4 e4m3 -> 2 bf16 pair words (exact)."""
+        out = []
+        for hi in (False, True):
+            v = fx.Vector(
+                rocdl.cvt_scalef32_pk_bf16_fp8(
+                    T.vec(2, T.bf16),
+                    as_ir_value(fx.Int32(w)),
+                    as_ir_value(fx.Float32(1.0)),
+                    hi,
+                ),
+                (2,),
+                fx.BFloat16,
+            )
+            out.append(v.bitcast(fx.Int32)[0])
+        return out
+
+    @traced
+    def tile_math(d, m, l, acc, raw, edge, kb, tin, qpos, g):
+        xs = raw
+        if edge != 0:
+            ys = []
+            for n in range_constexpr(4):
+                for i in range_constexpr(4):
+                    key = kb + 16 * n + 4 * g + i
+                    ok = tin & (key <= qpos)
+                    if const_expr(swa):
+                        ok = ok & ((qpos - key) < WIN)
+                    ys.append(ok.select(raw[4 * n + i], fx.Float32(NEG)))
+            xs = ys
+        mx = xs[0]
+        for i in range_constexpr(1, 16):
+            mx = fmaxn(mx, xs[i])
+        mx = xred(mx, 16, fmaxn)
+        mx = xred(mx, 32, fmaxn)
+        # scores in the log2 domain: x * qks (qks > 0 keeps the order)
+        mj = fmaxn(m, mx * d.qks)
+        mj = (mj > fx.Float32(NEG)).select(mj, fx.Float32(0.0))
+        nmj = fx.Float32(0.0) - mj
+        ps = [hw_exp2(ffma(x, d.qks, nmj)) for x in xs]
+        alpha = hw_exp2(m - mj)
+        psum = ps[0]
+        for i in range_constexpr(1, 16):
+            psum = psum + ps[i]
+        l = l * alpha + psum
+        if ballot(mj > m) != fx.Int64(0):
+            acc = [
+                fx.Vector.from_elements(
+                    [acc[j][i] * alpha for i in range(4)], fx.Float32
+                )
+                for j in range(4)
+            ]
+        return mj, l, acc, ps
+
     def step(
         d,
         s,
@@ -285,11 +399,13 @@ def make(
         qb,
         kvl,
         kvbase,
+        ctx,
         wlo=None,
+        load=True,
     ):
         """One step (2 tiles): K / V of step s (kvc) -> LDS, the loads of step s + PD issued, then this wave's tile."""
         if const_expr(kv_fp8):
-            kvc = [w for i in range(8) for w in e4m3x4_bf16(kvc[i])]
+            kvc = [w for i in range(8) for w in widen(kvc[i])]
         gpu.barrier()
         for kind in range_constexpr(2):
             words = [kvc[8 * kind + i] for i in range(8)]
@@ -298,14 +414,20 @@ def make(
             fx.ptr_store(fx.Vector.from_elements(words[4:], fx.Int32), kvl + b0 + 4)
         gpu.barrier()
         rocdl.sched_barrier(0)
-        kvn = kv_load(d, t0, t1, seq_len, kvh, s + PD, pgl, ltl, lkey, lch, wlo)
+        kvn = None
+        if const_expr(load):
+            kvn = kv_load(d, t0, t1, seq_len, kvh, s + PD, pgl, ltl, lkey, lch, wlo)
         rocdl.sched_barrier(0)
         tile = t0 + 2 * s + wtl
         kb = tile * TILE
         tin = tile < t1
+        # a tile is interior when every row sees all its keys: no per-score masks
+        edge = (~tin) | (kb + (TILE - 1) > ctx)
+        if const_expr(swa):
+            edge = edge | (kb < ctx + NQ - WIN)
+        edge = uniform(edge.select(fx.Int32(1), fx.Int32(0)))
         # S^T = K Q^T: lane holds q row r16, keys 16 n + 4 g + i
-        xs = []
-        mx = fx.Float32(NEG)
+        raw = []
         for n in range_constexpr(4):
             sv = fx.Vector.filled(4, 0.0, fx.Float32)
             for c in range_constexpr(2):
@@ -318,29 +440,8 @@ def make(
                     )
                 ).bitcast(fx.BFloat16)
                 sv = mfma_bf16(a, qb[c], sv)
-            for i in range_constexpr(4):
-                key = kb + 16 * n + 4 * g + i
-                ok = tin & (key <= qpos)
-                if const_expr(swa):
-                    ok = ok & ((qpos - key) < WIN)
-                x = ok.select(sv[i] * d.qks, fx.Float32(NEG))
-                xs.append(x)
-                mx = fmax(mx, x)
-        mx = xred(mx, 16, fmax)
-        mx = xred(mx, 32, fmax)
-        mj = fmax(m, mx)
-        mj = (mj > fx.Float32(NEG)).select(mj, fx.Float32(0.0))
-        ps = [hw_exp2(x - mj) for x in xs]
-        alpha = hw_exp2(m - mj)
-        psum = fx.Float32(0.0)
-        for x in ps:
-            psum = psum + x
-        l = l * alpha + psum
-        acc = [
-            fx.Vector.from_elements([acc[j][i] * alpha for i in range(4)], fx.Float32)
-            for j in range(4)
-        ]
-        m = mj
+            raw += [sv[i] for i in range(4)]
+        m, l, acc, ps = tile_math(d, m, l, acc, raw, edge, kb, tin, qpos, g)
         # O^T += V^T P^T
         for c in range_constexpr(2):
             pb = fx.Vector.from_elements(
@@ -404,14 +505,6 @@ def make(
                     for c in range(2)
                 ]
                 pgl = L.pg.ptr
-                # full attention past 128 tiles a CTA
-                for r in range_constexpr(1, PGN // THREADS):
-                    tr = tid + r * THREADS
-                    pk = t0 * (TILE // BS) + tr
-                    pok = (tr < (t1 - t0) * (TILE // BS)) & (pk * BS < seq_len)
-                    fx.ptr_store(
-                        ld_i32_if(pok, d.pt, req * d.pts + pk, OOB_BOUND), pgl + tr
-                    )
                 pk = t0 * (TILE // BS) + tid  # page tid of the CTA's range
                 pok = (tid < (t1 - t0) * (TILE // BS)) & (pk * BS < seq_len)
                 if const_expr(swa):
@@ -431,9 +524,11 @@ def make(
                 l = fx.Float32(0.0)
                 acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(4)]
                 s = fx.Int32(0)
-                while s < nst:
+                # whole trips of PD steps, then the remaining steps (a dead step costs nothing)
+                nfull = (nst // PD) * PD
+                while s < nfull:
                     # PD steps a trip with fixed register slots (a rotated list makes LLVM copy the slots at the back
-                    # edge behind a vmcnt wait); steps past nst are fully masked (no loads, no change of m / l / acc)
+                    # edge behind a vmcnt wait)
                     for j in range_constexpr(PD):
                         m, l, acc, kvn = step(
                             d,
@@ -457,10 +552,39 @@ def make(
                             qb,
                             kvl,
                             kvbase,
+                            ctx,
                             wlo,
                         )
                         kvq = kvq[:j] + [kvn] + kvq[j + 1 :]
                     s = s + PD
+                for j in range_constexpr(PD - 1):
+                    if s + j < nst:
+                        m, l, acc, _ = step(
+                            d,
+                            s + j,
+                            kvq[j],
+                            m,
+                            l,
+                            acc,
+                            t0,
+                            t1,
+                            seq_len,
+                            kvh,
+                            pgl,
+                            ltl,
+                            lkey,
+                            lch,
+                            wtl,
+                            r16,
+                            g,
+                            qpos,
+                            qb,
+                            kvl,
+                            kvbase,
+                            ctx,
+                            wlo,
+                            load=False,
+                        )
                 lt = xred(l, 16, fadd)
                 lt = xred(lt, 32, fadd)
                 mrg = L.mrg.ptr
@@ -508,6 +632,404 @@ def make(
                 if tid == 0:
                     mb_put(tag, d.part + fx.Int64(P_SF), grp * CPG + jseg, fx.Int32(1))
 
+    def unit_load(d, nleft, kvh, i, nu, pg0, pg1, r16, g):
+        """Raw K / V of this wave's unit i (nleft = keys from the unit's first key to the end):
+        lane (r16, g) holds key r16 of each of the unit's two pages, channels [16 g, 16 g + 16)
+        of K and of V; keys past the end read as zero (no access)."""
+        ok_u = i < nu
+        if const_expr(NCH == 1):
+            p = [readlane(pg0[0], fx.min(i, 63)), readlane(pg1[0], fx.min(i, 63))]
+        else:
+            li = i & 63
+            p = []
+            for pgs in (pg0, pg1):
+                v = readlane(pgs[0], li)
+                for c in range_constexpr(1, NCH):
+                    v = (i >= 64 * c).select(readlane(pgs[c], li), v)
+                p.append(v)
+        out = []
+        for n in range_constexpr(2):
+            ok = ok_u & (r16 < nleft - (16 * n))
+            if const_expr(kv_fp8):
+                base = (
+                    d.k + fx.Int64(uniform(p[n])) * d.v + fx.Int64(kvh * (BS * 2 * HD))
+                )
+                off = r16 * (HD // 2) + 4 * g
+                out.append(
+                    [
+                        ld_vec_if(ok, base, off + o, 4, OOB_BOUND, CM_NT)
+                        for o in (0, HD // 4)
+                    ]
+                )
+            else:
+                base = d.k + (
+                    fx.Int64(uniform(p[n])) * d.v + fx.Int64(kvh * (BS * 2 * HD))
+                ) * fx.Int64(2)
+                off = r16 * HD + 8 * g
+                out.append(
+                    [
+                        ld_vec_if(ok, base, off + o, 4, OOB_BOUND, CM_NT)
+                        for o in (0, 4, HD // 2, HD // 2 + 4)
+                    ]
+                )
+        return out
+
+    @traced
+    def _grow(ms, ls, accs, mxs):
+        """Move a row block's reference max to max(m, mxs) and rescale it, for every row block,
+        when any row of the wave passes its reference by more than RESCALE_LOG2 (one wave-uniform
+        branch a unit)."""
+        up = mxs[0] > ms[0] + fx.Float32(RESCALE_LOG2)
+        for rb in range_constexpr(1, 4):
+            up = up | (mxs[rb] > ms[rb] + fx.Float32(RESCALE_LOG2))
+        if ballot(up) != fx.Int64(0):
+            nms, nls, naccs = [], [], []
+            for rb in range_constexpr(4):
+                mj = fmaxn(ms[rb], mxs[rb])
+                alpha = (ms[rb] > fx.Float32(NEG)).select(
+                    hw_exp2(ms[rb] - mj), fx.Float32(0.0)
+                )
+                nls.append(ls[rb] * alpha)
+                naccs.append(
+                    [
+                        fx.Vector.from_elements(
+                            [accs[rb][j][i] * alpha for i in range(4)], fx.Float32
+                        )
+                        for j in range(4)
+                    ]
+                )
+                nms.append(mj)
+            ms, ls, accs = nms, nls, naccs
+        return ms, ls, accs
+
+    def unit(d, raw, ms, ls, accs, kb, edge, ctx, qb, vwl, vwb, r16, g):
+        """One unit (UK keys x 64 rows) of this wave. The reference max of a row only moves when
+        the row's max passes it by more than RESCALE_LOG2 (p <= 2^RESCALE_LOG2), so the rescale of
+        acc / l is rare."""
+        if const_expr(kv_fp8):
+            kw = [[w for i in range(4) for w in widen(raw[n][0][i])] for n in range(2)]
+            vv = [[w for i in range(4) for w in widen(raw[n][1][i])] for n in range(2)]
+        else:
+            kw = [[raw[n][h][i] for h in (0, 1) for i in range(4)] for n in range(2)]
+            vv = [[raw[n][h][i] for h in (2, 3) for i in range(4)] for n in range(2)]
+        # The previous unit's transposed V reads (an integer-built LDS pointer the scheduler
+        # cannot alias) stay ahead of this unit's V stores to the same slice.
+        rocdl.sched_barrier(0)
+        # V -> this wave's LDS slice ([key][KP]); LDS keeps a wave's accesses in order
+        for n in range_constexpr(2):
+            b0 = (16 * n + r16) * KPW + 8 * g
+            fx.ptr_store(fx.Vector.from_elements(vv[n][:4], fx.Int32), vwl + b0)
+            fx.ptr_store(fx.Vector.from_elements(vv[n][4:], fx.Int32), vwl + b0 + 4)
+        # K as the MFMA A operand: channel 16 g + 8 c + e <-> k slot 8 g + e of chunk c (Q alike)
+        ka = [
+            [
+                fx.Vector.from_elements(kw[n][4 * c : 4 * c + 4], fx.Int32).bitcast(
+                    fx.BFloat16
+                )
+                for c in range(2)
+            ]
+            for n in range(2)
+        ]
+        # scores: lane (r16, g) holds keys 16 n + 4 g + i of row 16 rb + r16
+        xs = []
+        for rb in range_constexpr(4):
+            raws = []
+            for n in range_constexpr(2):
+                sv = fx.Vector.filled(4, 0.0, fx.Float32)
+                for c in range_constexpr(2):
+                    sv = mfma_bf16(ka[n][c], qb[rb][c], sv)
+                raws += [sv[i] for i in range(4)]
+            if const_expr(edge):
+                qpos = ctx + (16 * rb + r16) // QPK
+                raws = [
+                    ((kb + 16 * (i // 4) + 4 * g + i % 4) <= qpos).select(
+                        raws[i], fx.Float32(NEG)
+                    )
+                    for i in range(8)
+                ]
+            xs.append(raws)
+        # The score MFMAs and their VALU readers stay in separate scheduling regions: a VALU
+        # read interleaved a few slots behind the 16x16x32 MFMA that wrote its operand can
+        # see a stale value.
+        rocdl.sched_barrier(0)
+        mxs = []
+        for rb in range_constexpr(4):
+            mx = xs[rb][0]
+            for i in range_constexpr(1, 8):
+                mx = fmaxn(mx, xs[rb][i])
+            mx = xred(mx, 16, fmaxn)
+            mxs.append(xred(mx, 32, fmaxn) * d.qks)
+        ms, ls, accs = _grow(ms, ls, accs, mxs)
+        va = []
+        for j in range_constexpr(4):
+            row1 = 4 * g + r16 // 4
+            col = 16 * j + 4 * (r16 % 4)
+            vb = vwb + (row1 * KP + col) * 2
+            lo_ = tr16(vwl, vb)
+            hi_ = tr16(vwl, vb + 16 * KP * 2)
+            va.append(lo_.shuffle(hi_, [0, 1, 2, 3, 4, 5, 6, 7]))
+        nls, naccs = [], []
+        for rb in range_constexpr(4):
+            nm = fx.Float32(0.0) - ms[rb]
+            if const_expr(edge):
+                # rows that have seen no key yet (m = -inf) take p = 0
+                nm = (ms[rb] > fx.Float32(NEG)).select(nm, fx.Float32(0.0))
+            ps = [hw_exp2(ffma(x, d.qks, nm)) for x in xs[rb]]
+            psum = ps[0]
+            for i in range_constexpr(1, 8):
+                psum = psum + ps[i]
+            nls.append(ls[rb] + psum)
+            pb = fx.Vector.from_elements(
+                [
+                    bf16_pair(ps[0], ps[1]),
+                    bf16_pair(ps[2], ps[3]),
+                    bf16_pair(ps[4], ps[5]),
+                    bf16_pair(ps[6], ps[7]),
+                ],
+                fx.Int32,
+            ).bitcast(fx.BFloat16)
+            naccs.append([mfma_bf16(va[j], pb, accs[rb][j]) for j in range(4)])
+        return ms, nls, naccs
+
+    @traced
+    def split_w(d, tag, tid, bid, lane, wave, L):
+        grp = bid // CPG
+        jseg = bid % CPG
+        req = grp // HKV
+        kvh = grp % HKV
+        seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, req)
+        if (bid < G * CPG) & (req < d.nreq):
+            if jseg < nseg:
+                r16 = lane % 16
+                g = lane // 16
+                n_u = (seq_len + UK - 1) // UK
+                wg = jseg * WAVES + wave
+                # a contiguous run of units a wave, balanced to one unit
+                nb = n_u // NWG
+                rem = n_u - nb * NWG
+                u0 = uniform(wg * nb + fx.min(wg, rem))
+                nu = uniform(nb + (wg < rem).select(fx.Int32(1), fx.Int32(0)))
+                # page pair of unit i (key UK (u0 + i)) in lane i % 64 of chunk i // 64
+                pg0, pg1 = [], []
+                for c in range_constexpr(NCH):
+                    lu = lane + 64 * c
+                    pu = u0 + lu
+                    pok0 = (lu < nu) & (pu * UK < seq_len)
+                    pok1 = (lu < nu) & (pu * UK + BS < seq_len)
+                    pg0.append(ld_i32_if(pok0, d.pt, req * d.pts + 2 * pu, OOB_BOUND))
+                    pg1.append(
+                        ld_i32_if(pok1, d.pt, req * d.pts + 2 * pu + 1, OOB_BOUND)
+                    )
+                # the kv head's 64 q rows, once a CTA: thread t = (row t // 8, 8 channels)
+                ql = L.ql.ptr
+                qrow = tid // 8
+                qv = ld_vec(
+                    d.q,
+                    (
+                        (NQ * req + qrow // QPK) * (NH * HD)
+                        + (kvh * QPK + qrow % QPK) * HD
+                        + 8 * (tid % 8)
+                    )
+                    // 2,
+                    4,
+                )
+                fx.ptr_store(qv, ql + qrow * QRW + 4 * (tid % 8))
+                gpu.barrier()
+                qb = []
+                for rb in range_constexpr(4):
+                    qb.append(
+                        [
+                            fx.Vector(
+                                fx.ptr_load(
+                                    ql + (16 * rb + r16) * QRW + 8 * g + 4 * c,
+                                    result_type=fx.Vector.make_type(4, fx.Int32),
+                                )
+                            ).bitcast(fx.BFloat16)
+                            for c in range(2)
+                        ]
+                    )
+                vwl = L.vw.ptr + wave * max(UK * KPW, 32 * HDP)
+                vwb = fx.Int32(fx.ptrtoint(vwl))
+                ms = [fx.Float32(NEG) for _ in range(4)]
+                ls = [fx.Float32(0.0) for _ in range(4)]
+                accs = [
+                    [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(4)]
+                    for _ in range(4)
+                ]
+
+                def key0(i):
+                    return (u0 + i) * UK
+
+                # units whose keys every query row sees (no masks): u < (ctx + 1) // UK
+                nint = uniform(fx.min(fx.max((ctx + 1) // UK - u0, 0), nu))
+                kvq = []
+                for j in range_constexpr(PDU):
+                    kvq.append(
+                        unit_load(
+                            d,
+                            seq_len - key0(fx.Int32(j)),
+                            kvh,
+                            fx.Int32(j),
+                            nu,
+                            pg0,
+                            pg1,
+                            r16,
+                            g,
+                        )
+                    )
+                    rocdl.sched_barrier(0)
+                i = fx.Int32(0)
+                nfull = (nint // PDU) * PDU
+                while i < nfull:
+                    for j in range_constexpr(PDU):
+                        cur = kvq[j]
+                        ms, ls, accs = unit(
+                            d,
+                            cur,
+                            ms,
+                            ls,
+                            accs,
+                            key0(i + j),
+                            False,
+                            ctx,
+                            qb,
+                            vwl,
+                            vwb,
+                            r16,
+                            g,
+                        )
+                        kvn = unit_load(
+                            d,
+                            seq_len - key0(i + j + PDU),
+                            kvh,
+                            i + j + PDU,
+                            nu,
+                            pg0,
+                            pg1,
+                            r16,
+                            g,
+                        )
+                        kvq = kvq[:j] + [kvn] + kvq[j + 1 :]
+                    i = i + PDU
+                # the rest (fewer than PDU interior units, then at most two edge units), masked
+                for j in range_constexpr(PDU + 1):
+                    if i + j < nu:
+                        cur = (
+                            kvq[j]
+                            if j < PDU
+                            else unit_load(
+                                d,
+                                seq_len - key0(i + j),
+                                kvh,
+                                i + j,
+                                nu,
+                                pg0,
+                                pg1,
+                                r16,
+                                g,
+                            )
+                        )
+                        ms, ls, accs = unit(
+                            d,
+                            cur,
+                            ms,
+                            ls,
+                            accs,
+                            key0(i + j),
+                            True,
+                            ctx,
+                            qb,
+                            vwl,
+                            vwb,
+                            r16,
+                            g,
+                        )
+                # merge the 8 waves (fixed order): m / l of every row, then 16-row blocks of o
+                lts = []
+                for rb in range_constexpr(4):
+                    lt = xred(ls[rb], 16, fadd)
+                    lts.append(xred(lt, 32, fadd))
+                mlp = L.ml.ptr
+                if g == 0:
+                    for rb in range_constexpr(4):
+                        fx.ptr_store(ms[rb], mlp + (wave * 64 + 16 * rb + r16) * 2)
+                        fx.ptr_store(lts[rb], mlp + (wave * 64 + 16 * rb + r16) * 2 + 1)
+                gpu.barrier()
+                seg = grp * CPG + jseg
+                vw0 = L.vw.ptr
+                Ms = []
+                for rb in range_constexpr(4):
+                    row = 16 * rb + r16
+                    Mr = fx.Float32(NEG)
+                    for w in range_constexpr(WAVES):
+                        Mr = fmaxn(Mr, fx.ptr_load(mlp + (w * 64 + row) * 2))
+                    Ms.append(Mr)
+                    if (wave == 0) & (g == 0):
+                        Lr = fx.Float32(0.0)
+                        for w in range_constexpr(WAVES):
+                            mw = fx.ptr_load(mlp + (w * 64 + row) * 2)
+                            lw = fx.ptr_load(mlp + (w * 64 + row) * 2 + 1)
+                            Lr = (
+                                Lr
+                                + (mw > fx.Float32(NEG)).select(
+                                    hw_exp2(mw - Mr), fx.Float32(0.0)
+                                )
+                                * lw
+                            )
+                        bo.buffer_store(
+                            fx.Vector.from_elements(
+                                [Mr.bitcast(fx.Int32), Lr.bitcast(fx.Int32)], fx.Int32
+                            ),
+                            rsrc(d.part + fx.Int64(P_ML)),
+                            (seg * 64 + row) * 2,
+                            cache_modifier=CM_DEV,
+                        )
+                # two rounds of 32 rows: [wave][row 32][HDP] fp32; lane holds d 16 j + 4 g .. + 4 of row r16
+                for h in range_constexpr(2):
+                    if const_expr(h > 0):
+                        gpu.barrier()
+                    for q in range_constexpr(2):
+                        rb = 2 * h + q
+                        own = (ms[rb] > fx.Float32(NEG)).select(
+                            hw_exp2(ms[rb] - Ms[rb]), fx.Float32(0.0)
+                        )
+                        for j in range_constexpr(4):
+                            fx.ptr_store(
+                                fx.Vector.from_elements(
+                                    [
+                                        (accs[rb][j][e] * own).bitcast(fx.Int32)
+                                        for e in range(4)
+                                    ],
+                                    fx.Int32,
+                                ),
+                                vw0 + (wave * 32 + 16 * q + r16) * HDP + 16 * j + 4 * g,
+                            )
+                    gpu.barrier()
+                    # thread t: row t // 16 of the 32, d quad 4 (t % 16)
+                    rr = tid // 16
+                    dd = 4 * (tid % 16)
+                    o = [fx.Float32(0.0) for _ in range(4)]
+                    for w in range_constexpr(WAVES):
+                        v4 = fx.Vector(
+                            fx.ptr_load(
+                                vw0 + (w * 32 + rr) * HDP + dd,
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
+                        )
+                        o = [o[e] + v4[e].bitcast(fx.Float32) for e in range(4)]
+                    bo.buffer_store(
+                        fx.Vector.from_elements(
+                            [x.bitcast(fx.Int32) for x in o], fx.Int32
+                        ),
+                        rsrc(d.part + fx.Int64(P_O)),
+                        (seg * 64 + 32 * h + rr) * HD + dd,
+                        cache_modifier=CM_DEV,
+                    )
+                rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
+                gpu.barrier()
+                if tid == 0:
+                    mb_put(tag, d.part + fx.Int64(P_SF), seg, fx.Int32(1))
+
     def comb(Ma, La, Aa, Mb, Lb, Ab):
         M = fmax(Ma, Mb)
         wa = (Ma > fx.Float32(NEG)).select(hw_exp2(Ma - M), fx.Float32(0.0))
@@ -542,8 +1064,8 @@ def make(
         else:
             has = bid >= 0
             item = bid * IPC + tid // TPI
-        pre = hooks.get("pre_merge")
-        if const_expr(pre is not None):
+        pre = hooks.get("pre_merge", ())
+        if const_expr(pre):
             # ahead of the segment-flag wait (vmcnt retires in order)
             hooks["early"] = pre[0](*pre[1:])
         if has:
@@ -593,8 +1115,10 @@ def make(
             Ls = fx.Float32(0.0)
             A = [fx.Float32(0.0) for _ in range(4)]
             for k in range_constexpr(SPT):
-                w = oks[k].select(
-                    hw_exp2(mls[k][0].bitcast(fx.Float32) - M), fx.Float32(0.0)
+                mk = mls[k][0].bitcast(fx.Float32)
+                # a segment without keys for this row carries m = -inf
+                w = (oks[k] & (mk > fx.Float32(NEG))).select(
+                    hw_exp2(mk - M), fx.Float32(0.0)
                 )
                 Ls = Ls + w * mls[k][1].bitcast(fx.Float32)
                 A = [A[i] + w * os_[k][i].bitcast(fx.Float32) for i in range(4)]
@@ -653,12 +1177,15 @@ def make(
     def run(dptr, tag, health, tid, bid, lane, wave, L):
         """The whole fragment; returns (the attn_o pointer, the tagged attn_o rows)."""
         d = desc(dptr)
-        split(d, tag, tid, bid, lane, wave, L)
+        if const_expr(swa):
+            split(d, tag, tid, bid, lane, wave, L)
+        else:
+            split_w(d, tag, tid, bid, lane, wave, L)
         merge(d, tag, health, tid, bid, lane, wave, L)
         return d.out, d.part + fx.Int64(P_AO)
 
     return SimpleNamespace(
-        Lds=Lds,
+        Lds=Lds if swa else LdsW,
         run=run,
         hooks=hooks,
         split_ctas=G * CPG,
@@ -666,6 +1193,7 @@ def make(
         + (f"_q{nq}_qc{qcm}" if (nq, qcm) != (NQ, 0) else "")
         + ("_kv8" if kv_fp8 else "")
         + ("" if if_flag else "_noif")
+        + (f"_pc{NCH}" if (not swa and NCH > 1) else "")
         + f"_{_SRC_HASH}",
     )
 
