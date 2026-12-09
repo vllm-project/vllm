@@ -63,12 +63,25 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
     return errno;
   }
 
-  const ssize_t written = write(fd, src, size);
-  if (written < 0 || static_cast<size_t>(written) != size) {
-    const int err = written < 0 ? errno : kShortWrite;
-    close(fd);  // Best-effort cleanup; the real error is already captured.
-    unlink(tmp_path);
-    return err;
+  size_t total_written = 0;
+  while (total_written < size) {
+    const ssize_t written =
+        write(fd, src + total_written, size - total_written);
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      close(fd);  // Best-effort cleanup; the real error is already captured.
+      unlink(tmp_path);
+      return err;
+    }
+    if (written == 0) {
+      close(fd);
+      unlink(tmp_path);
+      return kShortWrite;
+    }
+    total_written += static_cast<size_t>(written);
   }
 
   if (close(fd) != 0) {
@@ -93,11 +106,11 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
 
 // Core single-block load: dst/size are raw pointer + byte count. Returns 0
 // on success, or the errno of the failing step on failure. Removes the source
-// file ONLY on a provable short read (the read completed but returned fewer
-// bytes than requested): stores are atomic, so a too-short file is genuine
-// corruption. Open failures and read errors (bytes_read < 0) are
-// transient/ambiguous and leave the file untouched; a close failure after a
-// full read is harmless and does not fail the load.
+// file ONLY on premature EOF (read(2) returned 0 before size bytes were read):
+// stores are atomic, so a truncated file is genuine corruption. Open failures
+// and read errors (bytes_read < 0) are transient/ambiguous and leave the file
+// untouched; a close failure after a full read is harmless and does not fail
+// the load.
 inline int _load_block(const char* source_path, char* dst, size_t size,
                        bool use_o_direct) {
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
@@ -106,18 +119,25 @@ inline int _load_block(const char* source_path, char* dst, size_t size,
     return errno;
   }
 
-  const ssize_t bytes_read = read(fd, dst, size);
-  if (bytes_read < 0) {
-    // Transient read error: leave the file untouched.
-    const int err = errno;
-    close(fd);
-    return err;
-  }
-  if (static_cast<size_t>(bytes_read) < size) {
-    // Provable short read: the block is genuinely corrupt, so remove it.
-    close(fd);
-    unlink(source_path);
-    return EIO;
+  size_t total_read = 0;
+  while (total_read < size) {
+    const ssize_t bytes_read = read(fd, dst + total_read, size - total_read);
+    if (bytes_read < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      // Transient read error: leave the file untouched.
+      const int err = errno;
+      close(fd);
+      return err;
+    }
+    if (bytes_read == 0) {
+      // Provable premature EOF: the block is genuinely truncated/corrupt.
+      close(fd);
+      unlink(source_path);
+      return EIO;
+    }
+    total_read += static_cast<size_t>(bytes_read);
   }
 
   // A close error after a successful full read is harmless: the data is

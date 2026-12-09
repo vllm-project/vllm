@@ -742,13 +742,8 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("use_c_ext", [True, False])
 def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
-    """A store that runs out of space partway through a block raises an error
-    that says it was a short write and may mean a full filesystem, instead of
-    EIO, which reads as a device error.
-
-    A soft RLIMIT_FSIZE below the block size makes write(2) return a short
-    count, as a nearly full filesystem does. The hard limit is left alone, so
-    the soft limit can be restored afterwards.
+    """A store that hits RLIMIT_FSIZE partway through a block retries after the
+    partial write, surfaces the kernel's EFBIG errno, and removes its temp file.
     """
     resource = pytest.importorskip("resource")
     import vllm.v1.kv_offload.tiering.fs.io as io_mod
@@ -770,13 +765,95 @@ def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
         signal.signal(signal.SIGXFSZ, old_handler)
 
+    assert exc_info.value.errno == errno.EFBIG
+    # Neither the block nor its temp file is left behind.
+    assert os.listdir(tmp_path) == []
+
+
+def test_store_zero_write_names_likely_cause(tmp_path, monkeypatch):
+    """A zero-progress write(2) raises the descriptive short-write OSError."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+    monkeypatch.setattr(os, "write", lambda fd, data: 0)
+
+    block = 4096
+    dest = tmp_path / "block.bin"
+    buf = memoryview(bytearray(block))
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_store_block([str(dest)], buf, [0], block, use_o_direct=False)
+
     assert exc_info.value.errno is None
     assert str(exc_info.value) == (
         f"Encountered short-write error when writing {dest}. This could be a "
         "hardware error or the filesystem may be full (ENOSPC)"
     )
-    # Neither the block nor its temp file is left behind.
     assert os.listdir(tmp_path) == []
+
+
+def test_store_and_load_retry_partial_posix_io(tmp_path, monkeypatch):
+    """Partial POSIX readv/write calls must loop until the full block is
+    transferred instead of failing or unlinking a healthy block file."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    real_write = os.write
+    real_readv = os.readv
+    chunk = 1024
+    write_calls = 0
+    read_calls = 0
+
+    def partial_write(fd, data):
+        nonlocal write_calls
+        write_calls += 1
+        return real_write(fd, memoryview(data)[:chunk])
+
+    def partial_readv(fd, buffers):
+        nonlocal read_calls
+        read_calls += 1
+        return real_readv(fd, [memoryview(buffers[0])[:chunk]])
+
+    monkeypatch.setattr(os, "write", partial_write)
+    monkeypatch.setattr(os, "readv", partial_readv)
+
+    block = 4096
+    dest = tmp_path / "partial_block.bin"
+    payload = bytearray(os.urandom(block))
+    n = io_mod.batch_store_block(
+        [str(dest)], memoryview(payload), [0], block, use_o_direct=False
+    )
+    assert n == 1
+    assert write_calls == 4
+    assert dest.exists()
+
+    out = bytearray(block)
+    io_mod.batch_load_block(
+        [str(dest)], memoryview(out), [0], block, use_o_direct=False
+    )
+    assert read_calls == 4
+    assert dest.exists()
+    assert out == payload
+
+
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_load_truncated_file_unlinks_on_eof(tmp_path, monkeypatch, use_c_ext):
+    """A genuinely truncated file hits EOF (0 bytes read) and is still unlinked."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if use_c_ext and not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+    block = 8192
+    src = tmp_path / "truncated.bin"
+    src.write_bytes(b"x" * 1024)
+    out = bytearray(block)
+    with pytest.raises(OSError):
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert not src.exists()
 
 
 def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
