@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import cast
-
 import numpy as np
 import torch
 from torch import nn
@@ -12,7 +10,7 @@ from vllm.model_executor.layers.activation_monitor import (
     ActivationMonitor,
     load_activation_monitor,
 )
-from vllm.model_executor.models.interfaces import SupportsEagle3, supports_eagle3
+from vllm.model_executor.models.interfaces import supports_eagle3
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -99,7 +97,7 @@ def init_activation_monitor(
         num_hidden_layers=hf_config.num_hidden_layers,
         device=device,
     )
-    cast(SupportsEagle3, model).set_aux_hidden_state_layers(monitor.aux_layers)
+    model.set_aux_hidden_state_layers(monitor.aux_layers)
     logger.info(
         "Loaded activation monitor %s (%s, taps=%s, outputs=%s)",
         config.model,
