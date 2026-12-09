@@ -1187,6 +1187,9 @@ class BaseRenderer(ABC, Generic[_T]):
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
 
+        if skip_mm_cache:
+            mm_inputs["skip_mm_cache"] = True
+
         self.update_mm_cache_stats()
 
         return mm_inputs
