@@ -1,7 +1,8 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
+from argparse import Namespace
 from collections.abc import AsyncIterator, Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -14,7 +15,9 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from openai import OpenAI
+from starlette.datastructures import State
 from starlette.requests import Request
+from vllm.renderers.types import ChatTemplateConfig
 
 from tests.entrypoints.openai.utils import (
     accumulate_streaming_response,
@@ -49,6 +52,7 @@ from vllm.entrypoints.openai.models.serving import (
 )
 from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeCompletionRequest
 from vllm.entrypoints.serve.utils.tool_calls_utils import resolve_finish_reason
 from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
 from vllm.inputs import TokensPrompt
@@ -60,7 +64,6 @@ from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -708,6 +711,105 @@ async def _single_request_output(
 
 
 @pytest.mark.asyncio
+async def test_parser_admission_shared_across_handlers():
+    """A parse in one API must leave one renderer worker free for tokenization."""
+    parse_started = Event()
+    second_parse_started = Event()
+    release_parses = Event()
+
+    model_config = MockModelConfig(renderer_num_workers=2)
+    engine = MagicMock(spec=AsyncLLM)
+    engine.errored = False
+    engine.model_config = model_config
+    engine.input_processor = MagicMock()
+    engine.renderer = _build_renderer(model_config)
+    models = OpenAIServingModels(
+        engine_client=engine, base_model_paths=BASE_MODEL_PATHS
+    )
+    online_renderer = _build_online_renderer(engine, models.registry)
+    state = State()
+    state.openai_serving_models = models
+    state.online_renderer = online_renderer
+    state.tool_server = None
+    args = Namespace(
+        response_role="assistant",
+        return_tokens_as_token_ids=False,
+        enable_auto_tool_choice=False,
+        exclude_tools_when_tool_choice_none=False,
+        tool_call_parser=None,
+        tool_strict_level=None,
+        structured_outputs_config=Namespace(reasoning_parser="qwen3"),
+        enable_prompt_tokens_details=False,
+        enable_force_include_usage=False,
+        enable_per_request_metrics=False,
+        enable_log_outputs=False,
+        enable_log_deltas=True,
+        anthropic_disabled_thinking_effort="auto",
+        max_tokenize_tokens=None,
+        cohere_is_reasoning_model=True,
+        fingerprint_mode="full",
+        fingerprint_value=None,
+    )
+
+    from vllm.entrypoints.generate.api_router import init_generate_state
+
+    await init_generate_state(engine, state, args, None, ("generate",))
+    openai_chat = state.openai_serving_chat
+    anthropic_messages = state.anthropic_serving_messages
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "test"}],
+    )
+
+    class EventControlledParser:
+        def __init__(self, started: Event):
+            self.started = started
+
+        def parse(self, text, request, **kwargs):
+            self.started.set()
+            assert release_parses.wait(10), "Held parser was not released"
+            return None, text, None
+
+        def count_reasoning_tokens(self, token_ids):
+            return 0
+
+    first_parse = asyncio.create_task(
+        openai_chat._parse_full_response_async(
+            EventControlledParser(parse_started), "first", request, [1]
+        )
+    )
+    tokenize = None
+    second_parse = None
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(parse_started.wait), 5)
+        second_parse = asyncio.create_task(
+            anthropic_messages._parse_full_response_async(
+                EventControlledParser(second_parse_started), "second", request, [2]
+            )
+        )
+        tokenize_request = TokenizeCompletionRequest(
+            model=MODEL_NAME, prompt="tokenize while parsing"
+        )
+        tokenize = asyncio.create_task(
+            online_renderer.preprocess_completion(
+                tokenize_request, tokenize_request.prompt, None
+            )
+        )
+        done, _ = await asyncio.wait({tokenize}, timeout=5)
+        assert done, "Tokenization could not use the free renderer worker"
+        assert tokenize.result()
+        assert not second_parse.done()
+        assert not second_parse_started.is_set()
+    finally:
+        release_parses.set()
+        await asyncio.gather(
+            first_parse,
+            *(task for task in (second_parse, tokenize) if task is not None),
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
 async def test_nonstreaming_parser_does_not_block_other_api_operations():
     """A held final parse must leave the event loop free for another request."""
     parse_started = Event()
@@ -1084,7 +1186,6 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
 
 
 @pytest.mark.asyncio
-<<<<<<< HEAD
 async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     prompts: list[list[int] | None] = []
 
@@ -1145,8 +1246,6 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
 
 
 @pytest.mark.asyncio
-=======
->>>>>>> 78bfe70101 ([Bugfix][Frontend] Offload non-streaming chat parsing)
 async def test_chat_streaming_metrics_ride_on_usage_chunk():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=True)
     chunks = await _collect_metrics_stream_chunks(
