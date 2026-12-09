@@ -477,6 +477,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "ModernBertDecoderForCausalLM": _HfExamplesInfo("jhu-clsp/ettin-decoder-17m"),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
+    "NemotronForDecision": _HfExamplesInfo(
+        "",
+        min_transformers_version="5.23.0",
+        is_available_online=False,
+    ),
     "NemotronHForCausalLM": _HfExamplesInfo("nvidia/Nemotron-H-8B-Base-8K"),
     "NemotronHPuzzleForCausalLM": _HfExamplesInfo(
         "",
@@ -705,6 +710,7 @@ _LATE_INTERACTION_EXAMPLE_MODELS = {
     "ColQwen3": _HfExamplesInfo("TomoroAI/tomoro-colqwen3-embed-4b"),
     "OpsColQwen3Model": _HfExamplesInfo("OpenSearch-AI/Ops-Colqwen3-4B"),
     "ColQwen3_5": _HfExamplesInfo("vllm/colqwen3.5-4.5B-v3", max_model_len=4096),
+    "OmniEVIEBackbone": _HfExamplesInfo("tencent/OmniEVIE-4B", max_model_len=4096),
     "Qwen3VLNemotronEmbedModel": _HfExamplesInfo(
         "nvidia/nemotron-colembed-vl-4b-v2",
     ),
@@ -938,9 +944,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         is_available_online=False,
     ),
     "GraniteDoclingForConditionalGeneration": _HfExamplesInfo(
-        "ibm-granite/granite-for-docling-2b",
+        "ibm-granite/granite-docling-v2-500m",
+        extras={"2b": "ibm-granite/granite-docling-v2-2b"},
         min_transformers_version="5.23.0",
-        is_available_online=False,
     ),
     "GraniteVision": _HfExamplesInfo("ibm-granite/granite-vision-3.3-2b"),
     "GraniteSpeechForConditionalGeneration": _HfExamplesInfo(
@@ -1301,16 +1307,16 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "OpenVLAForActionPrediction": _HfExamplesInfo("openvla/openvla-7b"),
     "Ovis": _HfExamplesInfo(
-        "AIDC-AI/Ovis2-1B",
+        "ATH-MaaS/Ovis2-1B",
         max_transformers_version="4.53",
         transformers_version_reason={"hf": "HF model is not compatible"},
         extras={
-            "1.6-llama": "AIDC-AI/Ovis1.6-Llama3.2-3B",
-            "1.6-gemma": "AIDC-AI/Ovis1.6-Gemma2-9B",
+            "1.6-llama": "ATH-MaaS/Ovis1.6-Llama3.2-3B",
+            "1.6-gemma": "ATH-MaaS/Ovis1.6-Gemma2-9B",
         },
     ),
     "Ovis2_5": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.5-2B",
+        "ATH-MaaS/Ovis2.5-2B",
         trust_remote_code=True,
         max_transformers_version="4.57",
         transformers_version_reason={
@@ -1318,11 +1324,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
             "in Transformers v5."
         },
     ),
-    "Ovis2_6ForCausalLM": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.6-2B", is_available_online=False, trust_remote_code=True
-    ),
+    "Ovis2_6ForCausalLM": _HfExamplesInfo("ATH-MaaS/OvisOCR", trust_remote_code=True),
     "Ovis2_6_MoeForCausalLM": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.6-30B-A3B", trust_remote_code=True
+        "ATH-MaaS/Ovis2.6-30B-A3B", trust_remote_code=True
     ),
     "PaddleOCRVLForConditionalGeneration": _HfExamplesInfo("PaddlePaddle/PaddleOCR-VL"),
     "PaliGemmaForConditionalGeneration": _HfExamplesInfo(
