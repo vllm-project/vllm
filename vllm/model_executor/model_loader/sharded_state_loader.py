@@ -27,6 +27,7 @@ from vllm.transformers_utils.runai_utils import (
     is_runai_obj_uri,
     list_safetensors,
 )
+from vllm.utils.math_utils import is_int, is_positive_int
 
 logger = init_logger(__name__)
 
@@ -59,11 +60,7 @@ class ShardedStateLoader(BaseModelLoader):
         if load_config.load_format == "runai_streamer_sharded":
             if "concurrency" in extra_config:
                 concurrency = extra_config.pop("concurrency")
-                if (
-                    isinstance(concurrency, bool)
-                    or not isinstance(concurrency, int)
-                    or concurrency <= 0
-                ):
+                if not is_positive_int(concurrency):
                     raise ValueError(
                         f"concurrency must be a positive integer, got {concurrency!r}"
                     )
@@ -71,11 +68,7 @@ class ShardedStateLoader(BaseModelLoader):
 
             if "memory_limit" in extra_config:
                 memory_limit = extra_config.pop("memory_limit")
-                if (
-                    isinstance(memory_limit, bool)
-                    or not isinstance(memory_limit, int)
-                    or memory_limit < -1
-                ):
+                if not (is_int(memory_limit) and memory_limit >= -1):
                     raise ValueError(
                         f"memory_limit must be an integer >= -1, got {memory_limit!r}"
                     )

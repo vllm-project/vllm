@@ -268,16 +268,48 @@ def test_runai_streamer_sharded_extra_config(monkeypatch):
     assert os.environ["RUNAI_STREAMER_CONCURRENCY"] == "8"
     assert os.environ["RUNAI_STREAMER_MEMORY_LIMIT"] == "1024"
 
-    # Invalid extra config must not partially mutate os.environ.
-    monkeypatch.delenv("RUNAI_STREAMER_CONCURRENCY", raising=False)
-    with pytest.raises(ValueError, match="memory_limit must be an integer >= -1"):
+    # Run:ai accepts -1 (unlimited) and 0 (minimum) as memory_limit sentinels.
+    for sentinel in (-1, 0):
         ShardedStateLoader(
             LoadConfig(
                 load_format="runai_streamer_sharded",
-                model_loader_extra_config={"concurrency": 4, "memory_limit": -5},
+                model_loader_extra_config={"memory_limit": sentinel},
             )
         )
-    assert "RUNAI_STREAMER_CONCURRENCY" not in os.environ
+        assert os.environ["RUNAI_STREAMER_MEMORY_LIMIT"] == str(sentinel)
+
+    # Invalid concurrency/memory_limit values must be rejected without
+    # partially mutating os.environ.
+    for invalid_extra, match in (
+        ({"concurrency": 0}, "concurrency must be a positive integer"),
+        ({"concurrency": True}, "concurrency must be a positive integer"),
+        ({"concurrency": 1.5}, "concurrency must be a positive integer"),
+        (
+            {"concurrency": 4, "memory_limit": -5},
+            "memory_limit must be an integer >= -1",
+        ),
+        (
+            {"concurrency": 4, "memory_limit": True},
+            "memory_limit must be an integer >= -1",
+        ),
+        (
+            {"concurrency": 4, "memory_limit": 1.5},
+            "memory_limit must be an integer >= -1",
+        ),
+        (
+            {"concurrency": 4, "memory_limit": -1.0},
+            "memory_limit must be an integer >= -1",
+        ),
+    ):
+        monkeypatch.delenv("RUNAI_STREAMER_CONCURRENCY", raising=False)
+        with pytest.raises(ValueError, match=match):
+            ShardedStateLoader(
+                LoadConfig(
+                    load_format="runai_streamer_sharded",
+                    model_loader_extra_config=invalid_extra,
+                )
+            )
+        assert "RUNAI_STREAMER_CONCURRENCY" not in os.environ
 
     # Plain sharded_state continues to reject Run:ai-only keys.
     with pytest.raises(ValueError, match="Unexpected extra config keys"):

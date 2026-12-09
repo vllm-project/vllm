@@ -4,6 +4,7 @@
 
 import math
 from bisect import bisect_left
+from typing import TypeGuard
 
 # Approximate value of 1/ln(2), used for log/exp base conversion
 # Best FP32 approximation: 1.4426950216 (hex 0x3FB8AA3B)
@@ -54,3 +55,13 @@ def is_non_negative_number(x: int | float) -> bool:
         and math.isfinite(x)
         and x >= 0
     )
+
+
+def is_int(x: object) -> TypeGuard[int]:
+    """Return whether `x` is an int (excluding bool)."""
+    return not isinstance(x, bool) and isinstance(x, int)
+
+
+def is_positive_int(x: object) -> TypeGuard[int]:
+    """Return whether `x` is a positive int (excluding bool)."""
+    return is_int(x) and x > 0
