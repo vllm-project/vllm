@@ -62,6 +62,15 @@ void moe_q4_wmma_gemm_rdna3(torch::Tensor a, torch::Tensor c, torch::Tensor w,
                             int64_t output_topk, int64_t block_size_m,
                             bool use_v2_format);
 
+std::vector<torch::Tensor> qwen4_hc_combine_mix(
+    const torch::Tensor& h, const torch::Tensor& block_out,
+    const torch::Tensor& inj, const torch::Tensor& norm_w,
+    const torch::Tensor& wd, const torch::Tensor& wu, double eps);
+
+std::vector<torch::Tensor> qwen4_hc_up_mix(const torch::Tensor& dl,
+                                           const torch::Tensor& xn,
+                                           const torch::Tensor& wu);
+
 void moe_w4a8_decode_rdna3(
     at::Tensor& out, const at::Tensor& x, const at::Tensor& topk_ids,
     const at::Tensor& topk_weights, const std::optional<at::Tensor>& expert_map,

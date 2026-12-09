@@ -62,13 +62,15 @@ def _norm_size(shape: Shape, per_branch: bool) -> int:
     return shape.hyper if per_branch else shape.hidden
 
 
-def _randn(*shape: int) -> torch.Tensor:
-    return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+def _randn(*shape: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    return torch.randn(*shape, dtype=dtype, device="cuda")
 
 
-def _injection(shape: Shape, num_tokens: int) -> torch.Tensor:
+def _injection(
+    shape: Shape, num_tokens: int, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
     # A column slice of the merged down+inject output, as in the model.
-    down = _randn(num_tokens, shape.down_n)
+    down = _randn(num_tokens, shape.down_n, dtype=dtype)
     return down[:, shape.lora_rank : shape.lora_rank + HC]
 
 
@@ -78,7 +80,7 @@ def _ref_grouped_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor) -> torch.T
     variance = grouped.square().mean(-1, keepdim=True)
     normed = grouped * torch.rsqrt(variance + EPS)
     weight = weight.float().reshape(-1, hidden)
-    return (normed * (1.0 + weight)).flatten(-2).to(torch.bfloat16)
+    return (normed * (1.0 + weight)).flatten(-2).to(x.dtype)
 
 
 def _ref_hc_combine(
@@ -89,7 +91,7 @@ def _ref_hc_combine(
     expected = expected + block_output.float().unsqueeze(
         -2
     ) * injection_weight.unsqueeze(-1)
-    return expected.flatten(-2).to(torch.bfloat16)
+    return expected.flatten(-2).to(residual.dtype)
 
 
 @pytest.mark.parametrize("per_branch", [False, True])
@@ -186,6 +188,7 @@ def _assert_combine_and_mix_close(
 ) -> None:
     actual_out, actual_input, actual_injection = actual
     hidden, lora_rank = block_output.shape[-1], w_up.shape[-1]
+    dtype = residual.dtype
     expected = _ref_hc_combine(residual, block_output, injection)
     xn = _ref_grouped_gemma_rmsnorm(expected, norm_weight).float()
     down = xn @ w_down_inject.float().T
@@ -195,11 +198,11 @@ def _assert_combine_and_mix_close(
     ).mean(-2)
     torch.testing.assert_close(actual_out, expected)
     torch.testing.assert_close(
-        actual_input, expected_input.to(torch.bfloat16), atol=3e-2, rtol=2e-2
+        actual_input, expected_input.to(dtype), atol=3e-2, rtol=2e-2
     )
     torch.testing.assert_close(
         actual_injection,
-        down[:, lora_rank : lora_rank + HC].to(torch.bfloat16),
+        down[:, lora_rank : lora_rank + HC].to(dtype),
         atol=3e-2,
         rtol=2e-2,
     )
@@ -247,6 +250,51 @@ def test_hc_two_stage_combine_and_mix(
         op(*args), residual, block_output, injection, norm_weight, w_down_inject, w_up
     )
     if num_tokens in (2, 5):
+        opcheck(op, args)
+
+
+# Up to 2 tokens the op runs the fused down and up kernels, up to 32 only the
+# fused up kernel, and 33 the Triton chain.
+@pytest.mark.parametrize("padded_down", [False, True])
+@pytest.mark.parametrize("per_branch", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 32, 33])
+def test_hc_rdna3_combine_and_mix(
+    shape: Shape, num_tokens: int, per_branch: bool, padded_down: bool
+) -> None:
+    if not hyperconnection._hc_rdna3_supported(HC, shape.hidden, shape.lora_rank):
+        pytest.skip("gfx1100 HC kernels are not built here")
+    from vllm.model_executor.layers.utils import (
+        maybe_pad_weight_avoid_cache_aliasing,
+    )
+
+    set_random_seed(0)
+    fp16 = torch.float16
+    residual = _randn(num_tokens, shape.hyper, dtype=fp16)
+    block_output = _randn(num_tokens, shape.hidden, dtype=fp16)
+    injection = _injection(shape, num_tokens, dtype=fp16)
+    norm_weight = _randn(_norm_size(shape, per_branch), dtype=fp16)
+    w_down_inject = _randn(shape.down_n, shape.hyper, dtype=fp16) / shape.hyper**0.5
+    w_up = _randn(shape.hyper, shape.lora_rank, dtype=fp16) / shape.lora_rank**0.5
+    if padded_down:
+        # As loaded on gfx11: the row stride is one cache line wider.
+        w_down_inject = maybe_pad_weight_avoid_cache_aliasing(w_down_inject)
+    args = (
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        w_down_inject,
+        w_up,
+        EPS,
+        HC,
+        shape.lora_rank,
+    )
+    op = torch.ops.vllm.qwen4_exp_hc_rdna3_combine_and_mix
+
+    _assert_combine_and_mix_close(
+        op(*args), residual, block_output, injection, norm_weight, w_down_inject, w_up
+    )
+    if num_tokens in (2, 3, 33) and not padded_down:
         opcheck(op, args)
 
 
