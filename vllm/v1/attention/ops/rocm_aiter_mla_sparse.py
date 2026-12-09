@@ -2517,7 +2517,7 @@ def _validate_dsv4_sparse_dims(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_queries"])
 def _count_valid_row_entries_kernel(
     indices_ptr,
     lengths_ptr,
