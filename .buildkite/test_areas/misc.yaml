@@ -269,7 +269,7 @@ steps:
   - image-build-cpu
   device: cpu-small
   timeout_in_minutes: 20
-  working_dir: /vllm-workspace/tests
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/peer_l1/
   - vllm/v1/core/kv_cache_coordinator.py
@@ -285,7 +285,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    v1/kv_connector/unit/peer_l1/
+    tests/v1/kv_connector/unit/peer_l1/
 
 - label: ":amd: (MI355 DPX) UMBP Connector Integration"
   key: amd-umbp-connector-integration-mi355
