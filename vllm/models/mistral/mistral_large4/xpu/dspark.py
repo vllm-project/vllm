@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/mistral_large4/nvidia/dspark.py (2cbf899168).
+# XPU copy of vllm/models/mistral/mistral_large4/nvidia/dspark.py (2cbf899168),
+# with the draft quantization mapping of vllm-project/vllm#71089.
 """Mistral Large 4 DSpark draft model (dense MLA backbone + Markov head).
 
 Draft layers are non-causal dense MLA blocks with the target's attention
 geometry. Each draft layer caches latent K/V projected from the normalized
 target taps (`combine_hidden_states`) and from its own query block. Draft
-weights are BF16 and the draft RoPE is the target's YaRN without LeRoPE.
+weights are BF16 unless a compressed-tensors config targets them, and the
+draft RoPE is the target's YaRN without LeRoPE.
 Checkpoint options select the trained variant:
 
 * `dspark_head_type="rnn"`: the Markov bias comes from a gated recurrent
@@ -21,7 +23,6 @@ Checkpoint options select the trained variant:
 
 from collections.abc import Iterable
 
-import regex as re
 import torch
 from torch import nn
 
@@ -29,29 +30,35 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
-from vllm.model_executor.models.utils import get_draft_quant_config, maybe_prefix
+from vllm.model_executor.models.utils import (
+    WeightsMapper,
+    get_draft_quant_config,
+    maybe_prefix,
+)
 from vllm.models.mistral.common.layer_spec import MistralLayerSpec
 from vllm.models.mistral.common.rope import MistralRotaryEmbedding
 from vllm.models.mistral.mistral_large4.xpu.model import (
     _STACKED_PARAMS,
     MistralLarge4DecoderLayer,
+    _add_stacked_modules,
     _to_vllm_weight_name,
-    use_ue8m0_activation_scales,
 )
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
-# Mistral DSpark checkpoint name (after the ``mtp_dspark.`` prefix) -> module.
-_DSPARK_NAME_MAP: list[tuple[str, str]] = [
-    (r"^backbone\.target_projection\.", "model.target_projection."),
-    (r"^backbone\.target_norm\.", "model.target_norm."),
-    (r"^backbone\.final_norm\.", "model.final_norm."),
-    (r"^backbone\.mask_embedding$", "model.mask_embedding"),
-    (r"^autoregressive_head\.embedding\.", "model.markov_head.markov_w1."),
-    (r"^autoregressive_head\.output\.", "model.markov_head.markov_w2."),
-    (r"^autoregressive_head\.joint_proj\.", "model.joint_proj."),
-]
+# Mistral DSpark checkpoint module (after the ``mtp_dspark.`` prefix) -> module
+# of `MistralLarge4DSparkModel`.
+_DSPARK_NAME_MAP: dict[str, str] = {
+    "backbone.target_projection": "target_projection",
+    "backbone.target_norm": "target_norm",
+    "backbone.final_norm": "final_norm",
+    "backbone.mask_embedding": "mask_embedding",
+    "autoregressive_head.embedding": "markov_head.markov_w1",
+    "autoregressive_head.output": "markov_head.markov_w2",
+    "autoregressive_head.joint_proj": "joint_proj",
+}
 _DSPARK_PREFIX = "mtp_dspark."
 
 
@@ -59,9 +66,45 @@ def _to_draft_weight_name(ckpt_name: str) -> str:
     name = ckpt_name.removeprefix(_DSPARK_PREFIX)
     if name.startswith("backbone.layers."):
         return _to_vllm_weight_name(name.removeprefix("backbone."))
-    for pattern, repl in _DSPARK_NAME_MAP:
-        name = re.sub(pattern, repl, name)
+    for ckpt_module, module in _DSPARK_NAME_MAP.items():
+        if name == ckpt_module or name.startswith(f"{ckpt_module}."):
+            return f"model.{module}{name.removeprefix(ckpt_module)}"
     return name
+
+
+def _map_draft_quant_config(
+    quant_config: QuantizationConfig, prefix: str, start_layer_id: int, n_layers: int
+) -> None:
+    """Point the checkpoint module names (`mtp_dspark.*`) of a quantization
+    config at the draft modules, whose layers are numbered after the target's.
+
+    Only literal renames are used, so they also apply inside compressed-tensors
+    `re:` patterns. Entries in runtime module names pass through unchanged.
+    """
+    layers = f"{_DSPARK_PREFIX}backbone.layers."
+    prefixes = {
+        f"{layers}{i}.": maybe_prefix(prefix, f"layers.{start_layer_id + i}.")
+        for i in range(n_layers)
+    }
+    prefixes[layers] = maybe_prefix(prefix, "layers.")
+    for ckpt_module, module in _DSPARK_NAME_MAP.items():
+        prefixes[_DSPARK_PREFIX + ckpt_module] = maybe_prefix(prefix, module)
+    quant_config.apply_vllm_mapper(
+        WeightsMapper(
+            orig_to_new_substr={
+                ".attention.": ".self_attn.",
+                ".feed_forward.": ".mlp.",
+            },
+            orig_to_new_prefix=prefixes,
+            orig_to_new_suffix={
+                ".wq": ".q_proj",
+                ".wo": ".o_proj",
+                ".wkv_a_with_mqa": ".kv_a_proj_with_mqa",
+                ".wkv_b": ".kv_b_proj",
+            },
+        )
+    )
+    _add_stacked_modules(quant_config)
 
 
 def draft_attention_windows(config, num_speculative_tokens: int) -> list[int | None]:
@@ -91,6 +134,10 @@ class MistralLarge4DSparkModel(nn.Module):
         config = vllm_config.speculative_config.draft_model_config.hf_config
         self.config = config
         quant_config = get_draft_quant_config(vllm_config)
+        if quant_config is not None:
+            _map_draft_quant_config(
+                quant_config, prefix, start_layer_id, config.num_hidden_layers
+            )
         hidden_size = config.hidden_size
         self.vocab_size = config.vocab_size
         self.block_size = config.dspark_block_size
@@ -296,7 +343,6 @@ class MistralLarge4DSparkForCausalLM(nn.Module):
         )
         # Training soft-caps the base logits only, not the Markov bias.
         self.markov_logits_processor = LogitsProcessor(self.config.vocab_size)
-        use_ue8m0_activation_scales(self, get_draft_quant_config(vllm_config))
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

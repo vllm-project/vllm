@@ -194,16 +194,21 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
                     "unset or use auto or bfloat16."
                 )
             # The compressed-tensors (MXFP4xFP8) checkpoint quantizes the DSpark
-            # draft weights, while the Mistral Large 4 draft is built in bfloat16.
+            # draft weights: the draft must take the checkpoint's config, not be
+            # built in bfloat16 from the quantized weights.
             if (
                 spec_config is not None
                 and spec_config.method == "dspark"
                 and vllm_config.model_config.quantization == "compressed-tensors"
+                and (
+                    spec_config.draft_model_config is None
+                    or spec_config.draft_model_config.quantization is None
+                )
             ):
                 raise ValueError(
-                    "Mistral Large 4 DSpark on XPU does not support "
-                    "compressed-tensors checkpoints yet (their draft weights are "
-                    "quantized; the DSpark draft is built in bfloat16)."
+                    "Mistral Large 4 DSpark on XPU does not support this "
+                    "compressed-tensors checkpoint (its draft weights are "
+                    "quantized, but the DSpark draft would be built in bfloat16)."
                 )
         if cache_config.cache_dtype == "auto" and getattr(
             text_config, "fp8_kv_cache", False
