@@ -787,8 +787,10 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
     import torch
 
     from tests.v1.core.utils import new_kv_cache_group
-    from vllm.distributed.kv_transfer.kv_connector.lookup import ExternalKVCacheLookup
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
+        ExternalKVCacheLookup,
+    )
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 

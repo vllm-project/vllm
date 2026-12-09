@@ -7,7 +7,9 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.distributed.kv_transfer.kv_connector.lookup import ExternalKVCacheLookup
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
+    ExternalKVCacheLookup,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id, init_none_hash
@@ -20,13 +22,20 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.mark.parametrize("flash,lookahead", [(False, 2), (True, 0)])
-def test_external_hit_matches_core_at_sparse_replay_boundaries(flash, lookahead):
+@pytest.mark.parametrize(
+    "sizes,full_group,flash,lookahead",
+    [
+        ([64, 64, 256, 8, 4], 2, False, 2),
+        ([32, 32, 32, 32, 128], 4, True, 0),
+        ([64, 256], 1, False, 2),
+    ],
+)
+def test_external_hit_matches_core_at_sparse_replay_boundaries(
+    sizes, full_group, flash, lookahead
+):
     """Sparse replay tails may exist below the full-attention prefix upper bound."""
     init_none_hash(sha256)
     groups = []
-    sizes = [32, 32, 32, 32, 128] if flash else [64, 64, 256, 8, 4]
-    full_group = 4 if flash else 2
     hash_size = 128 if flash else 4
     for i, size in enumerate(sizes):
         spec = AttentionSpec(
@@ -88,7 +97,7 @@ def test_external_hit_matches_core_at_sparse_replay_boundaries(flash, lookahead)
             b.block_id
             for b in pool.blocks
             if b.block_hash is not None
-            and get_group_id(b.block_hash) != 2
+            and get_group_id(b.block_hash) != full_group
             and not 768 < (b.block_hash_num_tokens or 0) <= 1088
         }
         pool.evict_blocks(to_remove)

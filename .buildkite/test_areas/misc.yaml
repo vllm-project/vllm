@@ -261,12 +261,11 @@ steps:
   working_dir: /vllm-workspace/tests
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/peer_l1/
-  - vllm/distributed/kv_transfer/kv_connector/lookup.py
+  - vllm/v1/core/kv_cache_coordinator.py
   - vllm/v1/core/block_pool.py
   - vllm/v1/core/kv_cache_utils.py
   - vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_engine.py
   - tests/v1/kv_connector/unit/test_peer_l1
-  - tests/v1/kv_connector/unit/test_prefix_lookup.py
   - tests/v1/kv_connector/unit/peer_l1_utils.py
   - tests/v1/kv_connector/unit/utils.py
   - tests/v1/kv_connector/unit/moriio/test_moriio_pd_replay.py
@@ -277,7 +276,6 @@ steps:
   - >-
     pytest -v -s
     v1/kv_connector/unit/test_peer_l1*.py
-    v1/kv_connector/unit/test_prefix_lookup.py
 
 - label: ":amd: (MI355 DPX) UMBP Connector Integration"
   key: amd-umbp-connector-integration-mi355

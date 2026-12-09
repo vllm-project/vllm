@@ -3377,11 +3377,13 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
     scheduler_resources, monkeypatch, clock, authorized, planning_delay
 ):
     from tests.v1.core.test_prefix_caching import make_request
-    from vllm.distributed.kv_transfer.kv_connector.lookup import ExternalKVCacheLookup
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import scheduler as policy
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
         PeerHandshake,
         PeerMemory,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
+        ExternalKVCacheLookup,
     )
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_manager import KVCacheManager

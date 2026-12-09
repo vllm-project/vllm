@@ -16,7 +16,9 @@ import msgspec
 import numpy as np
 
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.lookup import ExternalKVCacheLookup
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
+    ExternalKVCacheLookup,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool

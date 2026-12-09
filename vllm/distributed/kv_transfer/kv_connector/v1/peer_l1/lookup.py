@@ -3,6 +3,7 @@
 """Run core prefix matching over local and external block residency."""
 
 from collections.abc import Callable
+from copy import copy
 from dataclasses import replace
 
 from vllm.v1.core.block_pool import BlockPool
@@ -69,7 +70,6 @@ class ExternalKVCacheLookup:
         max_in_flight_tokens: int,
         scheduler_block_size: int,
         hash_block_size: int,
-        dcp_world_size: int = 1,
         num_hash_lookahead_tokens: int = 0,
     ) -> None:
         self._pool = _PresenceBlockPool(hash_block_size, num_hash_lookahead_tokens)
@@ -79,7 +79,7 @@ class ExternalKVCacheLookup:
             max_in_flight_tokens=max_in_flight_tokens,
             enable_caching=True,
             enable_kv_cache_events=False,
-            dcp_world_size=dcp_world_size,
+            dcp_world_size=1,
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
@@ -96,8 +96,7 @@ class ExternalKVCacheLookup:
         # Only ordinary whole-block lookups can be reconstructed by slicing.
         self._full_groups = (
             full
-            if dcp_world_size == 1
-            and all(
+            if all(
                 groups[i].manager_cls is FullAttentionManager
                 and scheduler_block_size % groups[i].block_size == 0
                 and groups[i].block_size % hash_block_size == 0
@@ -113,6 +112,17 @@ class ExternalKVCacheLookup:
         for manager in self._coordinator.single_type_managers:
             manager.block_pool = self._pool
             manager._null_block = self._pool.null_block
+
+        self._sparse_coordinator = None
+        if self._full_groups and isinstance(
+            self._coordinator, HybridKVCacheCoordinator
+        ):
+            self._sparse_coordinator = copy(self._coordinator)
+            self._sparse_coordinator.attention_groups = [
+                group
+                for group in self._coordinator.attention_groups
+                if not issubclass(group.manager_cls, FullAttentionManager)
+            ]
 
     def find_longest_cache_hit(
         self,
@@ -136,21 +146,15 @@ class ExternalKVCacheLookup:
         )
         self._pool.presence = presence
         try:
-            if full_prefix_verified:
-                # The caller proved the dense groups at full-block granularity.
-                if isinstance(self._coordinator, HybridKVCacheCoordinator):
-                    blocks, length, _ = self._coordinator.find_longest_cache_hit(
-                        block_hashes,
-                        max_length,
-                        num_request_tokens,
-                        full_prefix_verified=True,
-                    )
-                else:
-                    blocks, length = ([],), max_length
-            else:
-                blocks, length, _ = self._coordinator.find_longest_cache_hit(
+            coordinator = (
+                self._sparse_coordinator if full_prefix_verified else self._coordinator
+            )
+            if coordinator is not None:
+                blocks, length, _ = coordinator.find_longest_cache_hit(
                     block_hashes, max_length, num_request_tokens
                 )
+            else:
+                blocks, length = ([],), max_length
             return length, tuple(
                 tuple(block_hashes[stride - 1 : length // self._hash_size : stride])
                 if full_prefix_verified and stride
