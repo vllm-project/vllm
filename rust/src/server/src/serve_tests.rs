@@ -179,6 +179,40 @@ async fn status_over_unix(socket: &Path, method: &str, uri: &str, body: &str) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prebound_http_socket_does_not_accept_connections_before_serving() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let socket = dir.path().join("server.sock");
+    let (llm, _) = TestLlm::tracked();
+    let _server = Server::new(
+        server_config(dir.path(), &socket),
+        LlmSource::Provided(llm),
+        crate::builtin_registry(),
+    )
+    .bind_http_socket()
+    .await
+    .expect("bind HTTP");
+    let error = std::os::unix::net::UnixStream::connect(&socket).expect_err("not listening");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_server_start_releases_prebound_unix_socket() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let socket = dir.path().join("server.sock");
+    let mut config = server_config(dir.path(), &socket);
+    config.max_logprobs = Some(-2);
+    let (llm, _) = TestLlm::tracked();
+    let server = Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+        .bind_http_socket()
+        .await
+        .expect("bind HTTP");
+    let error = server.serve(CancellationToken::new()).await.expect_err("invalid max_logprobs");
+    assert!(format!("{error:#}").contains("max_logprobs"), "{error:#}");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket)
+        .expect("Unix socket path should be reusable after server startup fails");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provided_llm_is_served_and_shut_down() {
     let model_dir = tempfile::tempdir().expect("create temp dir");
     std::fs::write(
@@ -190,10 +224,11 @@ async fn provided_llm_is_served_and_shut_down() {
     let config = server_config(model_dir.path(), &socket);
     let (llm, shut_down) = TestLlm::tracked();
     let shutdown = CancellationToken::new();
-    let server = tokio::spawn(
-        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
-            .serve(shutdown.clone()),
-    );
+    let server = Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+        .bind_http_socket()
+        .await
+        .expect("bind HTTP");
+    let server = tokio::spawn(server.serve(shutdown.clone()));
 
     assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 200);
     // Generation goes through the provided `Llm`, whose unavailability maps to

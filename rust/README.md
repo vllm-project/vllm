@@ -33,6 +33,11 @@ The component is organized as a Cargo workspace with several crates, layered bot
 └─────────────────────────────────┘
 ```
 
+Standalone `vllm-rs serve` binds its HTTP TCP or Unix socket before starting
+the managed engine or waiting for external engines. A bind failure exits without
+starting a local engine. Listening begins only after startup completes.
+`--headless` does not bind an HTTP socket.
+
 `vllm-rs` integrates into Python `vllm` as a Rust frontend subprocess.
 Python owns process startup and launches the Rust API server as a Python-supervised worker, while
 passing the inherited listening socket and transport addresses into `vllm-rs`.
