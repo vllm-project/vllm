@@ -56,10 +56,14 @@ class CutlassW4A8LinearKernel(MPLinearKernel):
             return False, "Only group_size 128 is supported"
 
         in_features, out_features = c.partition_weight_shape
-        if in_features % 128 or out_features % 128:
+        # The CUTLASS weight shuffle requires K % 256 == 0; a K % 256 == 128
+        # shard reads out of bounds (see #73116). N % 128 already implies
+        # the N % 16 the shuffle needs.
+        if in_features % 256 or out_features % 128:
             return (
                 False,
-                f"K and N must be divisible by 128, got {c.partition_weight_shape}",
+                f"K must be divisible by 256 and N must be divisible by 128, "
+                f"got {c.partition_weight_shape}",
             )
 
         if c.out_type != torch.bfloat16:
