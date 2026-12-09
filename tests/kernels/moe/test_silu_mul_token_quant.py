@@ -26,8 +26,8 @@ pytestmark = pytest.mark.skipif(
 
 FP8 = torch.finfo(current_platform.fp8_dtype())
 
-# `TritonExperts` takes the fused kernel on ROCm and on CUDA sm_90+. On sm_89, Triton
-# casts fp32 to FP8 through fp16, which rounds twice and cannot match
+# `TritonExperts` takes the fused kernel on ROCm and, under EP, on CUDA sm_90+. On
+# sm_89, Triton casts fp32 to FP8 through fp16, which rounds twice and cannot match
 # `scaled_fp8_quant` bit for bit.
 fused_platforms_only = pytest.mark.skipif(
     not (
@@ -155,7 +155,8 @@ def test_silu_mul_token_quant_skips_out_of_range_ids():
 def test_triton_experts_takes_fused_path(monkeypatch, use_ep):
     """`TritonExperts.apply` calls the fused kernel for PTPC-FP8 SiLU, with the
     alignment's expert count under EP, and the output matches the unfused
-    `silu_and_mul` + `scaled_fp8_quant` path."""
+    `silu_and_mul` + `scaled_fp8_quant` path. Without EP, CUDA keeps the unfused
+    path."""
     set_random_seed(0)
     m, k, n, topk = 33, 256, 512, 4
     global_experts = 16
@@ -231,6 +232,9 @@ def test_triton_experts_takes_fused_path(monkeypatch, use_ep):
 
     monkeypatch.setattr(triton_moe, "silu_mul_token_quant", fused)
     out_fused = run()
+    if current_platform.is_cuda() and not use_ep:
+        assert calls == []
+        return
     assert len(calls) == 1
     ids, emap, num_experts = calls[0]
     if use_ep:
