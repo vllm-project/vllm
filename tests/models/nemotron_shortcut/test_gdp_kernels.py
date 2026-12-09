@@ -19,7 +19,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur
+from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur, gdp_series
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_prefill,
@@ -506,17 +506,26 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     assert torch.equal(graph_out, out) and torch.equal(graph_pool, pool)
 
 
-# Checkpoint offsets off the after-block series' 64-token cadence, so the split
-# runs as the two kernel calls the scheduler's passes make.
+# The first three cases have a checkpoint off the after-block series' 64-token
+# cadence, so the split runs as the two kernel calls the scheduler's passes
+# make. The last is on the cadence with rows of at least 2,048 tokens (cuDNN's
+# chain threshold), so the split runs as one whole-row call with the series.
 @pytest.mark.parametrize(
     "lengths,offsets",
-    [((300,), (100,)), ((200, 300, 150), (100, 0, 70)), ((90, 260), (0, 130))],
+    [
+        ((300,), (100,)),
+        ((200, 300, 150), (100, 0, 70)),
+        ((90, 260), (0, 130)),
+        ((2100, 2304, 2048), (1024, 0, 1984)),
+    ],
 )
 def test_split_prefill_matches_two_passes(lengths, offsets):
     """A prefill with internal checkpoints in one forward: the recurrence cut
     at each checkpoint gives the outputs, final states and published
     checkpoints (conv window and state) of the two passes the scheduler runs
-    without internal checkpoints, bit for bit."""
+    without internal checkpoints, bit for bit as two calls. The series is
+    another plan, so its outputs and states match within the prefill
+    kernel's tolerance."""
     mixer = _mixer(4, num_householder=3)
     device = mixer.A_log.device
     torch.manual_seed(sum(offsets))
@@ -593,7 +602,9 @@ def test_split_prefill_matches_two_passes(lengths, offsets):
     expected_ssm[slots[tails].long()] = last_b
 
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
-    assert split is not None and split.series_rows is None
+    series = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
+    assert split is not None and (split.series_rows is not None) == series
+    counts = dict(gdp_series._COUNTS)
     actual_ssm, actual_conv = ssm.clone(), conv.clone()
     actual_out = mixer._split_prefill(
         split,
@@ -611,6 +622,17 @@ def test_split_prefill_matches_two_passes(lengths, offsets):
         query_start_loc=cu_seqlens,
         out=None,
     )
-    assert torch.equal(actual_out, expected_out)
-    assert torch.equal(actual_ssm, expected_ssm)
+    # The path the split took, by the series' own count.
+    kind = "series" if series else "off_cadence"
+    after = dict(gdp_series._COUNTS)
+    assert after == {**counts, kind: counts[kind] + 1}, after
+    if series:
+        torch.testing.assert_close(
+            actual_out.float(), expected_out.float(), atol=2e-2, rtol=2e-2
+        )
+        torch.testing.assert_close(actual_ssm, expected_ssm, atol=5e-3, rtol=2e-2)
+    else:
+        assert torch.equal(actual_out, expected_out)
+        assert torch.equal(actual_ssm, expected_ssm)
+    # The conv windows are copies of the input on either path.
     assert torch.equal(actual_conv, expected_conv)
