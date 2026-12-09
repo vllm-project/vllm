@@ -544,24 +544,6 @@ def put_path_in_chain_order(
         ring[slot][:, dst] = ring[slot][:, src]
 
 
-def committed_state(
-    caches: tuple[torch.Tensor, ...], slot: int, A: torch.Tensor
-) -> torch.Tensor:
-    """The fp32 state of `slot`: its checkpoint advanced by the ring rows of
-    its trackers."""
-    x_ring, b_ring, dt_ring, trackers = caches[2:6]
-    ring_start, committed = trackers[slot].tolist()
-    state = caches[1][slot].float()
-    heads_per_group = state.shape[0] // b_ring.shape[1]
-    for i in range(committed):
-        row = (ring_start + i) % x_ring.shape[2]
-        dt = dt_ring[slot, :, row, None, None].float()
-        x = x_ring[slot, :, row, :, None].float()
-        B = b_ring[slot, :, row].float().repeat_interleave(heads_per_group, 0)
-        state = state * torch.exp(A[:, None, None] * dt) + dt * x * B[:, None]
-    return state
-
-
 @pytest.mark.skipif(
     not ssu_dispatch.flashinfer_replayssm_supports_trees(),
     reason="needs a FlashInfer whose checkpointing_ssu takes tree_mask and ring_path",
@@ -685,6 +667,10 @@ def test_tree_steps_with_replayssm_match_the_replayssm_chain(
         state.commit_tree_step()
         assert tree.ring_path_len.tolist() == [len(path)]
         _, chain_caches = mamba.chain_step(chain_before, rows[path], num_accepted)
+        # FlashInfer's chain step of all N rows checkpoints as the tree step
+        # does, and writes the state after the committed rows.
+        if checkpoint:
+            _, flushed = mamba.chain_step(chain_before, rows.clone(), num_accepted)
         ring_trackers.postprocess(
             idx_mapping=None,
             query_metadata=ints([num_nodes]),
@@ -723,12 +709,11 @@ def test_tree_steps_with_replayssm_match_the_replayssm_chain(
             conv_line(caches, live)[:, columns],
             conv_line(chain_caches, live)[:, columns],
         )
-        # A checkpoint leaves the committed state in the slot: the replay of
-        # the ring in chain order (FlashInfer multiplies bf16 operands).
+        # A checkpoint leaves the committed state in the slot, as FlashInfer's
+        # chain step does (the tree mask changes only the rows of the step).
         # Otherwise the slot keeps the checkpoint.
         if checkpoint:
-            expected = committed_state(chain_before, live, layer.A)
-            assert rel_rms(caches[1][live], expected) < 1e-3, step
+            assert torch.equal(caches[1][live], flushed[1][live]), step
         else:
             assert torch.equal(caches[1][live], before[1][live])
     assert checkpoints and checkpoints < 8 and wraps
