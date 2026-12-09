@@ -468,6 +468,20 @@ def _routing_calls(model: torch.nn.Module) -> list[torch.Tensor]:
     return model.routing_calls
 
 
+def _routed_experts_engine_kwargs(looped: bool) -> dict[str, Any]:
+    """The tiny engines' size. XPU needs at least 4 GiB (10% looped), warmup
+    bounded by a 256-token budget, and prefix caching for the capture."""
+    if not _is_xpu:
+        return {"gpu_memory_utilization": 0.035}
+    total_gib = current_platform.get_device_total_memory() / 2**30
+    return {
+        "gpu_memory_utilization": max(0.10 if looped else 0.035, 4 / total_gib),
+        "max_num_batched_tokens": 256,
+        "enable_chunked_prefill": True,
+        "enable_prefix_caching": True,
+    }
+
+
 @pytest.mark.skipif(_is_rocm, reason="routed-experts capture is not supported on ROCm")
 @pytest.mark.parametrize("looped", [False, True])
 @requires_hopper_blackwell_or_xpu
@@ -477,17 +491,6 @@ def test_tiny_model_routed_experts(tmp_path, enable_pickle, looped):
     MoE call routed every prompt token to."""
     config = TINY_LOOP_CONFIG if looped else TINY_CONFIG
     (tmp_path / "config.json").write_text(json.dumps(config))
-    engine_kwargs: dict[str, Any] = {"gpu_memory_utilization": 0.035}
-    if _is_xpu:
-        # The XPU engines' bounds: at least 4 GiB (10% looped), warmup bounded
-        # by a 256-token budget; the aux-output capture needs prefix caching.
-        total_gib = current_platform.get_device_total_memory() / 2**30
-        engine_kwargs = {
-            "gpu_memory_utilization": max(0.10 if looped else 0.035, 4 / total_gib),
-            "max_num_batched_tokens": 256,
-            "enable_chunked_prefill": True,
-            "enable_prefix_caching": True,
-        }
     llm = LLM(
         model=str(tmp_path),
         load_format="dummy",
@@ -498,7 +501,7 @@ def test_tiny_model_routed_experts(tmp_path, enable_pickle, looped):
         enforce_eager=True,
         enable_return_routed_experts=True,
         limit_mm_per_prompt={"image": 0},
-        **engine_kwargs,
+        **_routed_experts_engine_kwargs(looped),
     )
     # Looped: the prelude, 3 passes of the 2 core layers, then the coda.
     num_visits = 8 if looped else 2
@@ -537,11 +540,9 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
         load_format="dummy",
         skip_tokenizer_init=True,
         tokenizer_mode="hf",
-        gpu_memory_utilization=0.035,
         max_model_len=2048,
         max_num_seqs=4,
         enforce_eager=True,
-        enable_prefix_caching=True,
         async_scheduling=async_scheduling,
         aux_output_config={
             "enable_return_routed_experts": True,
@@ -550,6 +551,7 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
             "object_store_extra_config": {"bucket": "b"},
         },
         limit_mm_per_prompt={"image": 0},
+        **{"enable_prefix_caching": True, **_routed_experts_engine_kwargs(True)},
     )
     [store] = DictObjectStore.created
     assert store.extra_config == {"bucket": "b"}
@@ -557,9 +559,6 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
 
 
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
-@pytest.mark.skipif(
-    current_platform.is_xpu(), reason="the routing reference hooks the nvidia/ modules"
-)
 @pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
 def test_tiny_loop_model_routed_experts_objects(
     tmp_path, enable_pickle, monkeypatch, async_scheduling

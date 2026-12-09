@@ -37,7 +37,16 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
   - vllm/models/inkling2/
+  - vllm/models/inkling/
   - vllm/platforms/xpu.py
+  - vllm/v1/worker/xpu_model_runner.py
+  - vllm/v1/worker/gpu/spec_decode/dspark/
+  - vllm/v1/attention/backends/flash_attn.py
+  - vllm/v1/attention/backends/fa_utils.py
+  - vllm/v1/attention/backends/utils.py
+  - vllm/compilation/breakable_cudagraph.py
+  - vllm/triton_utils/
+  - vllm/env_override.py
   - requirements/xpu.txt
   - tests/models/inkling2/
   commands:
