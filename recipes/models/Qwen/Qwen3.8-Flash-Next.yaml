@@ -376,6 +376,33 @@ guide: |
   | TP2 | 0.967 | 801 / 1384 |
   | TP1 | 0.967 | 751 / 1282 |
 
+  For agentic multi-turn traffic, capture prefill CUDA graphs up to 16384
+  tokens. Most turns add a short prefill on top of a cached prefix, and those
+  steps then replay a graph instead of launching each kernel:
+
+  ```bash
+  --compilation-config '{"max_prefill_cudagraph_capture_tokens": 16384}'
+  ```
+
+  Measured on MI355X TP1 with the MXFP4 checkpoint, MTP 3 and
+  `--max-num-seqs 12`, on the InferenceX AgentX trace at concurrency 12, one
+  flag apart on the same node and image:
+
+  | MI355X TP1 | P90 output tok/s per user | output tok/s per GPU | TTFT P50 |
+  | --- | --- | --- | --- |
+  | without | 115.3 | 62,603 | 0.36-0.39 s |
+  | prefill graphs to 16384 | 122.7 (+6.4%) | 65,034 | 0.29-0.31 s |
+
+  GSM8K 5-shot was 0.9765 with the flag and 0.9810 without (stderr 0.004), so
+  the change is accuracy-neutral. Startup takes about 50 s longer and the
+  graphs take about 16 GiB from the KV cache. It does not combine with
+  `--use-replayssm`.
+
+  The same flag was measured on the FP8 4x MI355X configuration below: 108.8 to
+  111.8 P90 output tok/s per user (+2.8%), TTFT P50 0.29 to 0.25 s, GSM8K
+  0.9788 to 0.9795, with all 69 prefill graphs captured. That was one hour per
+  arm, so the TP4 gain is smaller and less certain than the TP1 result.
+
   ### BF16 on MI325X
 
   The BF16 variant sets `VLLM_ROCM_USE_AITER=1` and
