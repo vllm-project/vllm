@@ -1100,6 +1100,7 @@ def test_rocm_segmented_attn_cache_only_reader(
     from types import SimpleNamespace
 
     from vllm.v1.attention.backends.rocm_segmented_attn import (
+        RocmSegmentedAttentionBackend,
         RocmSegmentedAttentionImpl,
     )
     from vllm.v1.attention.ops import segmented_attention as dispatcher
@@ -1141,8 +1142,10 @@ def test_rocm_segmented_attn_cache_only_reader(
         _k_scale=case["k_scale"],
         _v_scale=case["v_scale"],
         _q_scale_float=1.0,
+        kv_cache=cache,
     )
-    metadata = SimpleNamespace(
+    backend = RocmSegmentedAttentionBackend.__new__(RocmSegmentedAttentionBackend)
+    vars(backend).update(
         num_actual_tokens=case["query"].shape[0],
         block_table=case["block_table"],
         query_start_loc=case["starts"],
@@ -1152,13 +1155,11 @@ def test_rocm_segmented_attn_cache_only_reader(
         causal=True,
     )
     expected = torch.empty_like(case["query"])
-    impl.forward(
-        layer, case["query"], case["key"], case["value"], cache, metadata, expected
-    )
+    backend.forward(layer, impl, case["query"], case["key"], case["value"], expected)
     output = torch.empty_like(expected)
 
     def read_cache():
-        impl.forward(layer, case["query"], None, None, cache, metadata, output)
+        backend.forward(layer, impl, case["query"], None, None, output)
 
     read_cache()
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
