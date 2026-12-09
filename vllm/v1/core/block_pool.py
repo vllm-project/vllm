@@ -899,7 +899,7 @@ class BlockPool:
         def take_successor(
             *, allow_eviction_if_oldest: bool = False
         ) -> Sequence[int] | None:
-            if last is None:
+            if last is None or (last.block_id + 1) % k == 0:
                 return None
             return take_block(
                 last.block_id + 1, allow_eviction=allow_eviction_if_oldest

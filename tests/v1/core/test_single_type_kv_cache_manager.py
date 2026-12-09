@@ -1137,6 +1137,18 @@ def test_select_blocks_preserves_hits_until_claimed(sharing, width):
     assert hit.ref_cnt == 2
 
 
+def test_exclusive_successor_stays_in_request_slab():
+    pool = BlockPool(5, True, 16, blocks_per_slab=4)
+    first = pool.get_new_blocks(4)
+    second = pool.get_new_blocks(2)
+    pool.free_blocks(second[:1])
+
+    # The next ID belongs to another request's slab; prefer a fresh slab.
+    assert pool.get_new_blocks(1, first[-1])[0].block_id == 12
+    # Within the request's slab, keep using its free successor.
+    assert pool.get_new_blocks(1, second[-1])[0].block_id == 10
+
+
 def test_get_num_blocks_to_allocate():
     block_size = 2
     sliding_window_spec = SlidingWindowManager.layer_config(
