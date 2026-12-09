@@ -38,10 +38,9 @@ def xpu_first_config(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
         yield
         return
     monkeypatch.setenv("VLLM_TRITON_FORCE_FIRST_CONFIG", "1")
-    installed_here = not force_first_config.is_installed()
-    if installed_here:
+    if not force_first_config.is_installed():
+        # Recorded before the install, so the teardown uninstalls the patch.
+        monkeypatch.setattr(autotuner, "run", autotuner.run)
+        monkeypatch.setattr(force_first_config, "_installed", False)
         force_first_config.install()
     yield
-    if installed_here:
-        autotuner.run = _AUTOTUNER_RUN
-        monkeypatch.setattr(force_first_config, "_installed", False)
