@@ -60,6 +60,9 @@ from vllm.models.qwen4_exp.amd import ple_layer as amd_ple_layer
 from vllm.models.qwen4_exp.amd.ple_layer import (
     Qwen4ExpPLELayer as Qwen4ExpPLELayerAMD,
 )
+from vllm.models.qwen4_exp.common.ngram_embedding import (
+    Qwen4ExpPLESplitHostEmbedding,
+)
 from vllm.models.qwen4_exp.common.ops.ple import ple_conv
 from vllm.models.qwen4_exp.common.ple import (
     PLEShardOverlap,
@@ -1104,6 +1107,104 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
         rtol=0,
         atol=0,
     )
+
+
+def _resident_bytes(start: int, end: int) -> int:
+    """Resident bytes of this process's mappings inside `[start, end)`."""
+    resident, overlaps = 0, False
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            if "-" in line.split()[0] and ":" not in line.split()[0]:
+                low, high = (int(x, 16) for x in line.split()[0].split("-"))
+                overlaps = low < end and start < high
+            elif overlaps and line.startswith("Rss:"):
+                resident += int(line.split()[1]) * 1024
+    return resident
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fp8_checkpoint", [False, True])
+def test_ple_split_embedding_matches_pinned_table(
+    monkeypatch: pytest.MonkeyPatch,
+    fp8_checkpoint: bool,
+) -> None:
+    """`gpu_resident_gib` serves the same rows as the fully pinned table, reads
+    the leading rows from GPU memory, and never touches their host pages."""
+    rank = 1
+    _mock_etp_group(monkeypatch, world_size=2, rank=rank)
+    for module in (embedding_module, parameter_module):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: rank)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
+    vllm_config = SimpleNamespace(
+        engram_config=EngramConfig(gpu_resident_gib=4.5 / 1024)
+    )
+    monkeypatch.setattr(
+        ngram_embedding_module, "get_current_vllm_config", lambda: vllm_config
+    )
+    dtype = torch.float8_e4m3fn if fp8_checkpoint else torch.bfloat16
+    method_cls = (
+        Qwen4ExpPLEFp8EmbeddingMethod
+        if fp8_checkpoint
+        else Qwen4ExpPLEUnquantizedEmbeddingMethod
+    )
+    # 512-byte rows: a 2 MiB host block holds 4096 rows, so 4.5 MiB keeps 8192.
+    dim, rank_rows = 512 // dtype.itemsize, 3 * 4096
+    table = torch.randn(2 * rank_rows, dim).to(dtype)
+    layers = []
+    for cls in (Qwen4ExpPLESplitHostEmbedding, Qwen4ExpPLEPinnedHostEmbedding):
+        with torch.device("cuda:0"):
+            layer = cls(
+                2 * rank_rows,
+                dim,
+                params_dtype=torch.bfloat16,
+                padding_size=1,
+                prefix="test.ple_embedding",
+                embedding_method=method_cls(),
+                num_ngram_heads=2,
+                max_total_tokens=4,
+            )
+        # Checkpoint shards cross both the ETP boundary and the split.
+        for start in range(0, table.shape[0], 5000):
+            layer.weight_loader(
+                layer.weight, table[start : start + 5000], checkpoint_start=start
+            )
+        layers.append(layer)
+    split, pinned = layers
+    assert split._device_rows == 8192
+    assert split._device_weight.device.type == "cuda"
+    host = split.weight.data_ptr()
+    assert _resident_bytes(host, host + 8192 * 512) == 0
+    ids = torch.tensor(
+        [
+            [rank_rows, rank_rows + 8191],
+            [rank_rows + 8192, 2 * rank_rows - 1],
+            [0, rank_rows - 1],
+            [2 * rank_rows + 3, rank_rows + 9000],
+        ],
+        device="cuda:0",
+    )
+    cpu_ids = ids.cpu()
+    expected = table.view(torch.uint8)[cpu_ids.clamp(max=table.shape[0] - 1)]
+    expected[(cpu_ids < rank_rows) | (cpu_ids >= 2 * rank_rows)] = 0
+    for layer in (split, pinned):
+        assert torch.equal(layer._lookup(ids).cpu().view(torch.uint8), expected)
+        layer.start_prefetch(ids)
+        output = layer.finalize_prefetch(total_tokens=ids.shape[0])
+        assert torch.equal(output.cpu().view(torch.uint8), expected.flatten(-2))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"cpu_offload": False},
+        {"disk_offload": True},
+        {"dp_shared_memory": True},
+        {"peer_group_size": 2, "peer_group_store": "/tmp/store"},
+    ],
+)
+def test_engram_gpu_resident_gib_requires_private_pinned_tables(options) -> None:
+    with pytest.raises(ValueError, match="gpu_resident_gib requires cpu_offload"):
+        EngramConfig(gpu_resident_gib=1.0, **options)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
