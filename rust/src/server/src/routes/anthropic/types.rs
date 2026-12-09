@@ -376,13 +376,10 @@ pub(super) struct ErrorDetail {
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "Variant names match the wire values"
-)]
 pub(super) enum ErrorType {
     InvalidRequestError,
     NotFoundError,
+    RequestTooLarge,
     OverloadedError,
     ApiError,
 }
