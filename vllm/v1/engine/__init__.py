@@ -196,6 +196,11 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # The configured KV connectors (`KVTransferConfig.connector_names()`) and
+    # `--kv-cache-metrics`, which decide the metric series a frontend without
+    # a VllmConfig (the Rust frontend) creates at startup, as Python does.
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
 
