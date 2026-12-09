@@ -382,17 +382,6 @@ class OpenAIServingCompletion(GenerateBaseServing):
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
 
-        # When user requests streaming but we don't stream, we still need to
-        # return a streaming response with a single event.
-        if request.stream:
-            response_json = response.model_dump_json()
-
-            async def fake_stream_generator() -> AsyncGenerator[str, None]:
-                yield f"data: {response_json}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return fake_stream_generator()
-
         return response
 
     @staticmethod
