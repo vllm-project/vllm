@@ -199,6 +199,7 @@ impl ChatRequestProcessor {
             .ok_or(Error::UnsupportedMultimodalRenderer)?;
         let multimodal::MultimodalInput { preprocessed, raw } = media;
         let mut features = info.prepare_preprocessed(preprocessed, token_ids.len())?;
+        info.validate_preprocessed_pixels(&features)?;
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             info.append_multimodal(

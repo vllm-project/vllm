@@ -31,14 +31,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, warn};
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
-use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, MmKwargsItem};
+use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
+use vllm_engine_core_client::protocol::multimodal::{
+    MmFeatureSpec, MmFeatures, MmKwargValue, MmKwargsItem,
+};
 use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_tokenizer::parse_checkpoint_json;
 
-use crate::error::{Error, Result, bail_multimodal, multimodal};
+use crate::error::{
+    Error, Result, bail_invalid_preprocessed_multimodal, bail_multimodal, multimodal,
+};
 use crate::renderer::{MediaPartSource, RenderedPrompt};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
 
@@ -1279,6 +1283,45 @@ impl MultimodalModelInfo {
         }
         self.validate_modality_limits(features.iter().map(|feature| feature.modality))?;
         Ok(features)
+    }
+
+    /// Check that preprocessed image and video pixels arrive in the form the
+    /// engine reads: raw `uint8` when it normalizes them on device, floats
+    /// otherwise. Pixels in the other form would be normalized twice or not
+    /// at all.
+    pub(crate) fn validate_preprocessed_pixels(&self, features: &[MmFeatureSpec]) -> Result<()> {
+        for feature in features {
+            let support = match feature.modality {
+                MmModality::Image => self.image.as_ref(),
+                MmModality::Video => self.video.as_ref(),
+                MmModality::Audio => None,
+            };
+            let Some(support) = support else {
+                continue;
+            };
+            let pixels = feature
+                .data
+                .as_ref()
+                .and_then(|data| data.get(support.spec.primary_key()))
+                .and_then(|elem| elem.data.as_ref());
+            let device_do_normalize = support.spec.device_do_normalize();
+            if let Some(MmKwargValue::Tensor(pixels)) = pixels
+                && (pixels.dtype == TensorDtype::U8) != device_do_normalize
+            {
+                bail_invalid_preprocessed_multimodal!(
+                    "{} pixels are {}, but the engine expects {}; the producer's \
+                     mm_device_do_normalize must match the engine's",
+                    feature.modality.as_str(),
+                    pixels.dtype,
+                    if device_do_normalize {
+                        "raw uint8"
+                    } else {
+                        "normalized floats"
+                    },
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Prepare raw media placed after already-expanded `features` and append
