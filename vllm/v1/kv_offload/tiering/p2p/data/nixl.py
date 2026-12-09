@@ -70,10 +70,9 @@ _MAX_CONSECUTIVE_TRANSFER_FAILURES = 3
 #   rc_gda GPU lanes to every peer, and their connect fails after a peer stalls
 #   or is replaced, leaving that peer unreachable until restart.
 # - REG_NONBLOCK_MEM_TYPES= (empty): pin the registered host region. UCX's
-#   ucx.conf turns on non-blocking (on-demand paging) registration of host
-#   memory on NVIDIA Grace and Vera CPUs, so pulls page-fault through the NIC;
-#   that measured 3.7 GB/s vs 90 GB/s pinned on GB200. Empty is already the
-#   default on other CPUs.
+#   ucx.conf turns on on-demand-paging registration of host memory on NVIDIA
+#   Grace and Vera CPUs, so pulls page-fault through the NIC. Empty is already
+#   the default on other CPUs.
 _UCX_ENGINE_CONFIG = "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES="
 
 # NIXL errors that fault the peer's registration at once, even when raised

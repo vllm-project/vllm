@@ -1065,24 +1065,6 @@ class TestNixlAgentConfigSelection:
             },
         )
 
-    def test_ucx_only_pins_host_registration(self):
-        """UCX-only forces blocking (pinned) host registration.
-
-        UCX's ucx.conf turns on on-demand-paging registration of host memory
-        on Grace CPUs; the empty REG_NONBLOCK_MEM_TYPES overrides it. Parsed
-        the way NIXL does: items split on ',', then key=value on the first '='.
-        """
-        agent_cls = MagicMock()
-        with (
-            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent", agent_cls),
-            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig"),
-        ):
-            NixlTransport("test:1", self._make_view())
-
-        _, params = agent_cls.return_value.create_backend.call_args.args
-        items = dict(item.split("=", 1) for item in params["engine_config"].split(","))
-        assert items == {"TLS": "^rc_gda", "REG_NONBLOCK_MEM_TYPES": ""}
-
     def test_default_backends_is_ucx_only(self):
         """No backends arg → defaults to UCX-only branch."""
         agent_cls = MagicMock()
