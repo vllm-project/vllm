@@ -210,13 +210,14 @@ def test_gemma_add_rms_norm_group128_quant_matches_chain(
 )
 @pytest.mark.parametrize("H", [2048, 4096, 5120])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("has_residual", [True, False])
 @torch.inference_mode()
 def test_gemma_add_rms_norm_int8_token_quant_matches_chain(
-    H: int, num_tokens: int, has_residual: bool
+    H: int, num_tokens: int, dtype: torch.dtype, has_residual: bool
 ):
     """W8A8 INT8 checkpoints: dynamic per-token symmetric INT8 matching
-    gemma_(fused_add_)rmsnorm + ops.scaled_int8_quant."""
+    gemma_(fused_add_)rmsnorm + ops.scaled_int8_quant for BF16 and FP16."""
     from flashinfer.norm import gemma_fused_add_rmsnorm, gemma_rmsnorm
 
     from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
@@ -224,10 +225,10 @@ def test_gemma_add_rms_norm_int8_token_quant_matches_chain(
     )
 
     g = torch.Generator(device="cuda").manual_seed(num_tokens)
-    w = (torch.rand(H, generator=g, device="cuda") * 3.5 - 1.0).bfloat16()
+    w = (torch.rand(H, generator=g, device="cuda") * 3.5 - 1.0).to(dtype)
     w[:64] = -0.99609375
-    x = torch.randn(num_tokens, H, generator=g, device="cuda").bfloat16()
-    residual = (torch.randn(num_tokens, H, generator=g, device="cuda") * 4).bfloat16()
+    x = torch.randn(num_tokens, H, generator=g, device="cuda").to(dtype)
+    residual = (torch.randn(num_tokens, H, generator=g, device="cuda") * 4).to(dtype)
     residual[:, 7] *= 50  # outlier channel
 
     ref_res = residual.clone()
@@ -247,7 +248,8 @@ def test_gemma_add_rms_norm_int8_token_quant_matches_chain(
     torch.testing.assert_close(x_in, x, rtol=0, atol=0)
     torch.testing.assert_close(res, ref_res, rtol=0, atol=0)
     assert (y != ref_y).float().mean().item() <= 1e-4
-    torch.testing.assert_close(y, ref_y, rtol=2**-7, atol=0)
+    rtol = 2**-10 if dtype == torch.float16 else 2**-7
+    torch.testing.assert_close(y, ref_y, rtol=rtol, atol=0)
 
     assert q.shape == (num_tokens, H) and q.dtype == torch.int8
     assert sf.shape == (num_tokens, 1) and sf.dtype == torch.float32
@@ -266,15 +268,16 @@ def test_gemma_add_rms_norm_int8_token_quant_matches_chain(
     assert (dist > 0).float().mean().item() <= 1e-4
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @torch.inference_mode()
-def test_gemma_add_rms_norm_int8_token_edge_cases():
+def test_gemma_add_rms_norm_int8_token_edge_cases(dtype: torch.dtype):
     """All-zero rows produce zero codes/scales (no NaN) and M=0 succeeds."""
     from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
         gemma_add_rms_norm_quant,
     )
 
-    w = torch.zeros(2048, dtype=torch.bfloat16, device="cuda")
-    x_zero = torch.zeros(4, 2048, dtype=torch.bfloat16, device="cuda")
+    w = torch.zeros(2048, dtype=dtype, device="cuda")
+    x_zero = torch.zeros(4, 2048, dtype=dtype, device="cuda")
     q, sf, y = gemma_add_rms_norm_quant(
         x_zero, None, w, 1e-6, None, kInt8DynamicTokenSym, write_y=True
     )
@@ -283,7 +286,7 @@ def test_gemma_add_rms_norm_int8_token_edge_cases():
     assert (q == 0).all()
     assert y is not None and (y == 0).all()
 
-    x_empty = torch.empty(0, 2048, dtype=torch.bfloat16, device="cuda")
+    x_empty = torch.empty(0, 2048, dtype=dtype, device="cuda")
     q_empty, sf_empty, _ = gemma_add_rms_norm_quant(
         x_empty, None, w, 1e-6, None, kInt8DynamicTokenSym
     )
@@ -291,9 +294,12 @@ def test_gemma_add_rms_norm_int8_token_edge_cases():
     assert sf_empty.shape == (0, 1) and sf_empty.dtype == torch.float32
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("shape", [(16, 2048), (2, 8, 2048)])
 @torch.inference_mode()
-def test_cutlass_int8_linear_quantized_activation(shape: tuple[int, ...]):
+def test_cutlass_int8_linear_quantized_activation(
+    dtype: torch.dtype, shape: tuple[int, ...]
+):
     """CutlassInt8LinearKernel consumes pre-quantized kInt8DynamicTokenSym
     activations and matches the unquantized input path bitwise."""
     from vllm.model_executor.kernels.linear import (
@@ -343,8 +349,8 @@ def test_cutlass_int8_linear_quantized_activation(shape: tuple[int, ...]):
     kernel.process_weights_after_loading(layer)
 
     g = torch.Generator(device="cuda").manual_seed(0)
-    x = torch.randn(shape, generator=g, dtype=torch.bfloat16, device="cuda")
-    bias = torch.randn(N, generator=g, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(shape, generator=g, dtype=dtype, device="cuda")
+    bias = torch.randn(N, generator=g, dtype=dtype, device="cuda")
 
     ref_out = kernel.apply_weights(layer, x, bias=bias)
 

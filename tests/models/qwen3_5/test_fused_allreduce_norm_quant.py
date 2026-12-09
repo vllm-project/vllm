@@ -8,6 +8,8 @@ All cases run in one 2-rank spawn; spawning per case re-imports vLLM and
 recreates the FlashInfer workspaces, which costs far more than the kernels.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch.multiprocessing import spawn
@@ -17,10 +19,7 @@ from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import set_random_seed
 
-pytestmark = pytest.mark.skipif(
-    not current_platform.has_device_capability(100),
-    reason="Qwen3.5 fused norm + FP8/NVFP4 quant targets SM100+",
-)
+pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 
 WORLD_SIZE = 2
 HIDDEN_SIZE = 5120
@@ -191,6 +190,10 @@ def _worker(local_rank, world_size, port):
     cleanup_dist_env_and_memory()
 
 
+@pytest.mark.skipif(
+    not current_platform.has_device_capability(100),
+    reason="Qwen3.5 fused norm + FP8/NVFP4 quant targets SM100+",
+)
 def test_forward_fused():
     if current_platform.device_count() < WORLD_SIZE:
         pytest.skip(f"Need >= {WORLD_SIZE} GPUs")
@@ -199,4 +202,86 @@ def test_forward_fused():
         args=(WORLD_SIZE, str(get_open_port())),
         nprocs=WORLD_SIZE,
         join=True,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_fused_allreduce_gemma_rms_norm_quant_int8_token(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+):
+    """Verify the dynamic symmetric INT8 branch in
+    `fused_allreduce_gemma_rms_norm_quant` selects `kARResidualRMSNorm` and
+    produces codes/scales bitwise-identical to `ops.scaled_int8_quant`."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kInt8DynamicTokenSym,
+    )
+    from vllm.models.qwen3_5.nvidia.ops import fused_allreduce_norm_quant as mod
+
+    num_tokens, hidden_size = 17, 2048
+    g = torch.Generator(device="cuda").manual_seed(42)
+    hidden_states = torch.randn(
+        num_tokens, hidden_size, generator=g, dtype=dtype, device="cuda"
+    )
+    x_orig = hidden_states.clone()
+    residual = torch.randn(
+        num_tokens, hidden_size, generator=g, dtype=dtype, device="cuda"
+    )
+    weight = (torch.rand(hidden_size, generator=g, device="cuda") * 3.5 - 1.0).to(dtype)
+
+    fake_patterns = SimpleNamespace(
+        kARResidualRMSNorm="kARResidualRMSNorm",
+        kARResidualRMSNormOutFP8Quant="kARResidualRMSNormOutFP8Quant",
+        kARResidualRMSNormOutFP4Quant="kARResidualRMSNormOutFP4Quant",
+    )
+    fake_layout = SimpleNamespace(SWIZZLED_128x4="SWIZZLED_128x4")
+    calls: list[dict] = []
+
+    def fake_allreduce_fusion(**kwargs):
+        calls.append(kwargs)
+        summed = kwargs["input"].float() + kwargs["residual_in"].float()
+        kwargs["residual_out"].copy_(summed.to(kwargs["input"].dtype))
+        var = summed.pow(2).mean(dim=-1, keepdim=True)
+        normed = (
+            summed
+            * torch.rsqrt(var + kwargs["rms_eps"])
+            * (kwargs["weight_bias"] + kwargs["rms_gamma"].float())
+        )
+        kwargs["norm_out"].copy_(normed.to(kwargs["input"].dtype))
+
+    fake_comm = SimpleNamespace(
+        AllReduceFusionPattern=fake_patterns,
+        QuantizationSFLayout=fake_layout,
+        allreduce_fusion=fake_allreduce_fusion,
+    )
+    monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        mod, "_get_workspace", lambda hidden_states, tp_size: object()
+    )
+    monkeypatch.setattr(mod.fi_ar, "flashinfer_comm", fake_comm, raising=False)
+
+    out = mod.fused_allreduce_gemma_rms_norm_quant(
+        hidden_states, residual, weight, 1e-6, None, kInt8DynamicTokenSym
+    )
+    assert out is not None
+    qa, norm_out, res_out = out
+
+    assert len(calls) == 1
+    assert calls[0]["pattern"] == fake_patterns.kARResidualRMSNorm
+    assert calls[0]["quant_out"] is None
+    assert calls[0]["scale_out"] is None
+    assert calls[0]["scale_factor"] is None
+    assert calls[0]["weight_bias"] == 1.0
+
+    ref_q, ref_sf, _ = ops.scaled_int8_quant(norm_out, None, None, symmetric=True)
+    assert isinstance(qa, QuantizedActivation)
+    assert qa.quant_key == kInt8DynamicTokenSym
+    assert qa.orig_dtype == dtype
+    assert qa.orig_shape == (num_tokens, hidden_size)
+    torch.testing.assert_close(qa.data, ref_q, rtol=0, atol=0)
+    torch.testing.assert_close(qa.scale, ref_sf, rtol=0, atol=0)
+    torch.testing.assert_close(
+        res_out, (x_orig.float() + residual.float()).to(dtype), rtol=0, atol=0
     )
