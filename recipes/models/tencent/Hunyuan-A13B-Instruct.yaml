@@ -84,7 +84,7 @@ guide: |
   - **vLLM version:** ROCm build
   - **Python:** 3.12
   - **Hardware:** AMD MI300X / MI325X / MI355X
-  - **ROCm:** 7.0+, glibc >= 2.35 (or use Docker)
+  - **ROCm:** 10.1, glibc >= 2.39 (or use Docker)
 
   ### Install vLLM (ROCm)
 

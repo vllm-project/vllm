@@ -321,6 +321,7 @@ ENV ROCPROFILER_QUEUE_INTERPOSITION=0
 ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=2
 # On Ubuntu 24.04, Python's build flags include -fcf-protection, which hipcc rejects for GPU code.
 # Turning it off lets packages built with hipcc, such as LMCache and DeepEP, compile.
+# Steps that set this variable must append to it, not replace it.
 ENV HIPCC_COMPILE_FLAGS_APPEND="-fcf-protection=none"
 
 COPY --from=build_rocm_runtime /staging/lib/ ${SDK_DEV}/lib/

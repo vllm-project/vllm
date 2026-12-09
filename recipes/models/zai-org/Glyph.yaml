@@ -97,7 +97,7 @@ guide: |
   uv pip install vllm --extra-index-url https://wheels.vllm.ai/rocm
   ```
 
-  ROCm wheel requires Python 3.12, ROCm 7.0, glibc >= 2.35.
+  ROCm wheel requires Python 3.14, ROCm 10.1, glibc >= 2.39.
 
   ## Launching the Server
 

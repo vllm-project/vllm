@@ -265,8 +265,10 @@ ARG NIC_BACKEND=all
 # The default version has been tested with ionic-dkms=26.03.3.001
 # (libionic1=54.0-187-1), required for MoRI-EP/NIXL on Pollara/AINIC.
 ARG AINIC_VERSION=1.117.5-a-77
-ARG UBUNTU_CODENAME=noble
+# The NIC apt repos use the base image's Ubuntu codename unless this is set.
+ARG UBUNTU_CODENAME=
 RUN --mount=type=cache,target=/root/.cache/pip /bin/bash -lc 'set -euo pipefail; \
+ UBUNTU_CODENAME="${UBUNTU_CODENAME:-$(. /etc/os-release && echo "$VERSION_CODENAME")}"; \
  \
  install_ainic() { \
    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg apt-transport-https; \
