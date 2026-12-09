@@ -31,7 +31,18 @@ def test_no_false_positive(server):
     assert statuses and set(statuses) == {200}
 
 
-@pytest.mark.parametrize("fault", ["fault_ima_now", "fault_ima_on_next_forward"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param(
+            "fault_ima_now",
+            marks=pytest.mark.skip_rust_frontend(
+                "/health_generate does not answer 503 after an idle CUDA fault"
+            ),
+        ),
+        "fault_ima_on_next_forward",
+    ],
+)
 def test_cuda_error_while_idle(fault: str):
     """An async CUDA fault that nothing has synchronized on yet, raised before
     or during the probe's own forward pass, fails that same `/health_generate` call."""

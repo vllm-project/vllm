@@ -21,6 +21,8 @@ from vllm.multimodal.utils import encode_image_url
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.serial_utils import tensor2base64
 
+pytestmark = pytest.mark.skip_rust_frontend("does not support --enable-prompt-embeds")
+
 MODEL_NAME = "Qwen/Qwen2-VL-2B-Instruct"
 
 # Use the model's native dtype to skip the implicit cast inside

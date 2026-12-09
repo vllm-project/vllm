@@ -13,8 +13,6 @@ from tests.parser.test_response_template import QWEN3_6_RESPONSE_TEMPLATE
 from tests.utils import RemoteOpenAIServer
 from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
-
 MODEL_NAME = "Qwen/Qwen3.5-0.8B"
 MESSAGES = [{"role": "user", "content": "What is 1+1? Be concise."}]
 

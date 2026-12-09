@@ -8,8 +8,6 @@ from openai import OpenAI
 from tests.utils import RemoteOpenAIServer
 from vllm._aiter_ops import is_aiter_found_and_supported
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
-
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
 GPT_OSS_SPECULATOR_NAME = "RedHatAI/gpt-oss-20b-speculator.eagle3"
 
@@ -25,7 +23,15 @@ def monkeypatch_module():
 
 @pytest.fixture(
     scope="module",
-    params=[True, False],
+    params=[
+        True,
+        pytest.param(
+            False,
+            marks=pytest.mark.skip_rust_frontend(
+                "requires the gpt-oss tool and reasoning parsers to be set together"
+            ),
+        ),
+    ],
     ids=["with_tool_parser", "without_tool_parser"],
 )
 def with_tool_parser(request) -> bool:
@@ -240,6 +246,7 @@ class TestGPTOSSChat:
             second_msg.tool_calls is not None and len(second_msg.tool_calls) > 0
         )
 
+    @pytest.mark.skip_rust_frontend("requires tool_call_id on tool messages")
     @pytest.mark.asyncio
     async def test_gpt_oss_tool_message_array_content(
         self, gptoss_client: OpenAI, with_tool_parser: bool
