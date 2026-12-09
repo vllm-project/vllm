@@ -563,7 +563,14 @@ def _symm_mem_agmm() -> SymmMemAGMMKernel:
     return object.__new__(SymmMemAGMMKernel)
 
 
+def _patch_cuda_platform(monkeypatch):
+    monkeypatch.setattr(
+        agmm_module, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+
+
 def test_symm_mem_agmm_can_implement_requires_unquantized_bf16(monkeypatch):
+    _patch_cuda_platform(monkeypatch)
     monkeypatch.setattr(agmm_module, "has_fused_all_gather_matmul", lambda: True)
     weight = torch.empty(4, 4, dtype=torch.bfloat16)
     unquantized = SimpleNamespace(quant_method=UnquantizedLinearMethod(), weight=weight)
@@ -579,6 +586,7 @@ def test_symm_mem_agmm_can_implement_requires_unquantized_bf16(monkeypatch):
 
 
 def test_symm_mem_agmm_can_implement_requires_symm_mem_op(monkeypatch):
+    _patch_cuda_platform(monkeypatch)
     monkeypatch.setattr(agmm_module, "has_fused_all_gather_matmul", lambda: False)
     layer = SimpleNamespace(
         quant_method=UnquantizedLinearMethod(),
@@ -586,6 +594,33 @@ def test_symm_mem_agmm_can_implement_requires_symm_mem_op(monkeypatch):
     )
 
     assert not SymmMemAGMMKernel.can_implement(layer, _vllm_config())
+
+
+def test_symm_mem_agmm_can_implement_requires_cuda(monkeypatch):
+    monkeypatch.setattr(
+        agmm_module, "current_platform", SimpleNamespace(is_cuda=lambda: False)
+    )
+    monkeypatch.setattr(agmm_module, "has_fused_all_gather_matmul", lambda: True)
+    layer = SimpleNamespace(
+        quant_method=UnquantizedLinearMethod(),
+        weight=torch.empty(4, 4, dtype=torch.bfloat16),
+    )
+
+    assert not SymmMemAGMMKernel.can_implement(layer, _vllm_config())
+
+
+def test_ctor_bypass_keeps_unfused_defaults():
+    """Downstream layers that bypass __init__ (platform plugins with custom
+    ctors) read the class-level defaults: no kernel, no fused path."""
+    row = object.__new__(RowParallelLinear)
+    assert row.fused_gemm_comms is False
+    assert row._mmrs_kernel is None
+    assert row.try_fused_gemm_comm(torch.zeros(4, 1), None) is None
+
+    column = object.__new__(ColumnParallelLinear)
+    assert column.fused_gemm_comms is False
+    assert column._agmm_kernel is None
+    assert column.try_fused_gemm_comm(torch.zeros(4, 2), None) is None
 
 
 def test_symm_mem_agmm_should_run_token_threshold(monkeypatch):

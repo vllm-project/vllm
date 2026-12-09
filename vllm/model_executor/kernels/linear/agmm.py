@@ -19,6 +19,7 @@ from vllm.model_executor.kernels.linear.collective import (
     CollectiveLinearFactory,
     CollectiveLinearKernel,
 )
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -102,7 +103,8 @@ class SymmMemAGMMKernel(AGMMKernel):
 
         weight = getattr(layer, "weight", None)
         return (
-            has_fused_all_gather_matmul()
+            current_platform.is_cuda()
+            and has_fused_all_gather_matmul()
             and isinstance(layer.quant_method, UnquantizedLinearMethod)
             and weight is not None
             and weight.ndim == 2

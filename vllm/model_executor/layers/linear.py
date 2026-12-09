@@ -535,6 +535,12 @@ class ColumnParallelLinear(LinearBase):
 
     # --8<-- [end:column_parallel_linear]
 
+    # Class-level defaults for subclasses whose __init__ bypasses this
+    # constructor (downstream platform plugins with their own ctors, e.g.
+    # for custom communication groups); they keep the unfused path.
+    fused_gemm_comms: bool = False
+    _agmm_kernel: AGMMKernel | None = None
+
     def __init__(
         self,
         input_size: int,
@@ -631,11 +637,25 @@ class ColumnParallelLinear(LinearBase):
         self.update_param_tp_status()
 
         self.fused_gemm_comms = fused_gemm_comms
-        self._agmm_kernel: AGMMKernel | None = None
-        if fused_gemm_comms and self.tp_size > 1:
+        self.init_fused_gemm_comms()
+
+    def init_fused_gemm_comms(
+        self, vllm_config: "VllmConfig | None" = None
+    ) -> None:
+        """Bind the factory-selected AGMM kernel to this layer.
+
+        `__init__` calls this; downstream layers that skip this constructor
+        (platform plugins with their own ctors, e.g. for custom
+        communication groups) can call it once `fused_gemm_comms` and the
+        TP size are set to opt in after construction.
+        """
+        self._agmm_kernel = None
+        if not self.fused_gemm_comms or self.tp_size == 1:
+            return
+        if vllm_config is None:
             vllm_config = get_current_vllm_config_or_none()
-            if vllm_config is not None:
-                self._agmm_kernel = AGMMFactory.create(self, vllm_config)
+        if vllm_config is not None:
+            self._agmm_kernel = AGMMFactory.create(self, vllm_config)
 
     def _maybe_allow_fp8_block_shape_mismatch(self) -> None:
         quant_config = getattr(self, "quant_config", None)
@@ -1902,6 +1922,12 @@ class RowParallelLinear(LinearBase):
 
     # --8<-- [end:row_parallel_linear]
 
+    # Class-level defaults for subclasses whose __init__ bypasses this
+    # constructor (downstream platform plugins with their own ctors, e.g.
+    # for custom communication groups); they keep the unfused path.
+    fused_gemm_comms: bool = False
+    _mmrs_kernel: MMRSKernel | None = None
+
     def __init__(
         self,
         input_size: int,
@@ -1986,11 +2012,26 @@ class RowParallelLinear(LinearBase):
         self.update_param_tp_status()
 
         self.fused_gemm_comms = fused_gemm_comms
-        self._mmrs_kernel: MMRSKernel | None = None
-        if fused_gemm_comms and not self.reduce_results and self.tp_size > 1:
+        self.init_fused_gemm_comms()
+
+    def init_fused_gemm_comms(
+        self, vllm_config: "VllmConfig | None" = None
+    ) -> None:
+        """Bind the factory-selected MMRS kernel to this layer.
+
+        `__init__` calls this; downstream layers that skip this constructor
+        (platform plugins with their own ctors, e.g. for custom
+        communication groups) can call it once `fused_gemm_comms`,
+        `reduce_results` and the TP size are set to opt in after
+        construction.
+        """
+        self._mmrs_kernel = None
+        if not self.fused_gemm_comms or self.reduce_results or self.tp_size == 1:
+            return
+        if vllm_config is None:
             vllm_config = get_current_vllm_config_or_none()
-            if vllm_config is not None:
-                self._mmrs_kernel = MMRSFactory.create(self, vllm_config)
+        if vllm_config is not None:
+            self._mmrs_kernel = MMRSFactory.create(self, vllm_config)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         input_dim = getattr(param, "input_dim", None)
