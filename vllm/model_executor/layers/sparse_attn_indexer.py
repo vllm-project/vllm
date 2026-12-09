@@ -84,6 +84,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -1399,8 +1400,12 @@ class SparseAttnIndexer(CustomOp):
         candidate_write: bool = False,
         cache_layout: str | None = None,
         skip_topk_buffer_clear: bool = False,
+        ubatch_rows: bool = False,
     ):
         super().__init__()
+        # Whether each DBO microbatch reads and writes only its own rows of the
+        # token-indexed buffers. Only for callers whose forward runs eagerly.
+        self.ubatch_rows = ubatch_rows
         self.k_cache = k_cache
         self.quant_block_size = quant_block_size
         self.scale_fmt = scale_fmt
@@ -1505,6 +1510,26 @@ class SparseAttnIndexer(CustomOp):
 
                 _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
                 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor:
+        buffer = self._topk_indices_buffer
+        return dbo_ubatch_rows(buffer) if self.ubatch_rows else buffer
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor) -> None:
+        self._topk_indices_buffer = buffer
+
+    @property
+    def candidate_blocks(self) -> torch.Tensor | None:
+        blocks = self._candidate_blocks
+        if blocks is None or not self.ubatch_rows:
+            return blocks
+        return dbo_ubatch_rows(blocks)
+
+    @candidate_blocks.setter
+    def candidate_blocks(self, blocks: torch.Tensor | None) -> None:
+        self._candidate_blocks = blocks
 
     def forward_native(
         self,
