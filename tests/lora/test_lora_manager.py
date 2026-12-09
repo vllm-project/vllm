@@ -318,6 +318,7 @@ def test_dedup_shared_module_across_paths(
     the forward path through the alias silently bypasses LoRA
     (vllm-project/vllm#70628).
     """
+    from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
     # Holds the SAME gate instance under another path, mirroring how
@@ -326,6 +327,7 @@ def test_dedup_shared_module_across_paths(
     class _Runner(nn.Module):
         def __init__(self, g):
             super().__init__()
+            self.moe_config = make_dummy_moe_config()
             setattr(self, alias_name, g)
 
     class AliasContainer(nn.Module):

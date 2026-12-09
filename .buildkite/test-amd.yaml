@@ -578,6 +578,8 @@ steps:
   - "pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k 'inductor_partition and +rms_norm and +quant_fp8 and qwen3'"
   # DeepSeek-Coder uses the portable static-FP8 MLA fusion path on ROCm.
   - "pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k 'inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-Coder and TRITON_MLA and not True'"
+  # DeepSeek-V3 block FP8: MLA + group quant fusion via native (TRITON_MLA) and AITER (ROCM_AITER_MLA) quant.
+  - "pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k 'inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3'"
 
 - label: ":amd: (MI300) PyTorch Compilation Passes" # TBD
   timeout_in_minutes: 80
@@ -1378,6 +1380,21 @@ steps:
   optional: true
   commands:
   - pytest -v -s tests/kernels/core/test_minimax_reduce_rms.py
+
+- label: ":amd: (MI300 DPX) Step5 CSA Indexer"
+  timeout_in_minutes: 20
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
+  dind: false
+  agent_pool: mi300_dpx
+  optional: true
+  working_dir: "/vllm-workspace/tests"
+  source_file_dependencies:
+  - vllm/models/step5/amd/ops/indexer_scores.py
+  - vllm/platforms/rocm.py
+  - tests/models/step5/test_amd_csa_indexer_scores.py
+  commands:
+  # MI355 runs this test in the Step5 step; this step covers the gfx942 fnuz path.
+  - pytest -v -s models/step5/test_amd_csa_indexer_scores.py
 
 - label: ":amd: (MI300 DPX) Kimi K3" # TBD
   timeout_in_minutes: 65
@@ -5369,12 +5386,12 @@ steps:
 
 #-------------------------------------------------------  mi355 · quantization  --------------------------------------------------------#
 
-- label: ":amd: (MI355 DPX) Quantization Shard %N"
+- label: ":amd: (MI355) Quantization Shard %N"
   timeout_in_minutes: 115
   parallelism: 4
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
-  agent_pool: mi355_dpx
+  agent_pool: mi355_1
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - csrc/
@@ -6459,7 +6476,7 @@ steps:
   - vllm/platforms/rocm.py
   - tests/evals/gpt_oss/
   commands:
-  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
 
 - label: ":amd: (R9700) GPQA Eval (GPT-OSS) (AITER)"
   timeout_in_minutes: 90
@@ -6480,4 +6497,4 @@ steps:
   - vllm/platforms/rocm.py
   - tests/evals/gpt_oss/
   commands:
-  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
