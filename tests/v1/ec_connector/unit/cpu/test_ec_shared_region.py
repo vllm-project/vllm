@@ -395,3 +395,25 @@ def test_pin_memory_noop_without_cuda(region):
 def test_cleanup_is_idempotent(region):
     region.cleanup()
     region.cleanup()  # fixture calls a third time — must not raise
+
+
+def test_cleanup_keep_mapping_retains_mmap_across_gc():
+    import gc
+    import weakref
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region as esr
+
+    r = _make_region()
+    path = r._mmap_path
+    mmap_ref = weakref.ref(r._mmap_obj)
+    try:
+        r.cleanup(keep_mapping=True)
+        assert not os.path.exists(path)
+        del r
+        gc.collect()
+        assert mmap_ref() is not None
+    finally:
+        for kept in list(esr._KEPT_MAPPINGS):
+            if mmap_ref() is not None and kept._mmap_obj is mmap_ref():
+                esr._KEPT_MAPPINGS.remove(kept)
+                kept.cleanup(keep_mapping=False)

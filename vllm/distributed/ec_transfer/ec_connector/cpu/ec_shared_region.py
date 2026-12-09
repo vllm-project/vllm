@@ -21,6 +21,11 @@ logger = init_logger(__name__)
 
 # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+# Regions kept mapped until process exit because an unabortable RDMA transfer
+# may still write into them after shutdown. Holding the ECSharedRegion here
+# keeps its mmap object, tensor view, and fd alive even after the scheduler is
+# garbage-collected.
+_KEPT_MAPPINGS: list["ECSharedRegion"] = []
 
 
 def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
@@ -178,6 +183,8 @@ class ECSharedRegion:
                 )
             self._is_creator = False
         if keep_mapping:
+            if self not in _KEPT_MAPPINGS:
+                _KEPT_MAPPINGS.append(self)
             logger.warning(
                 "Keeping EC region %s mapped until exit: a transfer into it "
                 "may still be in flight",
