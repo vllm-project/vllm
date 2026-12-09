@@ -20,7 +20,10 @@ import types
 
 import numpy as np
 import pytest
+import torch
+from PIL import Image
 
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.llava_onevision2 import (
     _CODEC_VIDEO_MARKER,
     LlavaOnevision2VideoBackend,
@@ -29,7 +32,10 @@ from vllm.model_executor.models.llava_onevision2 import (
     _validate_video_source,
     prepare_codec_video_input,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.video import VideoSourceMetadata, VideoTargetMetadata
+
+from ...utils import build_model_context
 
 
 def _model_config(local: str = "", domains=None):
@@ -300,3 +306,43 @@ def test_backend_target_fps_controls_sampling_when_below_cap():
     # fps-derived nframes (2) is below the 128 cap, so fps wins.
     assert len(idx) <= 8
     assert len(idx) % 2 == 0
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mm_device_do_normalize():
+    """Raw pixels normalised on device must match the CPU processor output."""
+    ctx = build_model_context(
+        "lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct",
+        dtype="float32",
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    )
+    assert ctx.model_config.multimodal_config.mm_device_do_normalize
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    input_norm = build_mm_input_norm(ctx.model_config)
+
+    rng = np.random.RandomState(0)
+    frames = rng.randint(0, 256, (4, 112, 168, 3), dtype=np.uint8)
+    mm_data = {
+        "image": [Image.fromarray(rng.randint(0, 256, (470, 310, 3), dtype=np.uint8))],
+        "video": [(frames, {"fps": 1.0, "frames_indices": list(range(4))})],
+    }
+
+    def run(device_normalize: bool) -> dict[str, torch.Tensor]:
+        ctx.model_config.multimodal_config.mm_device_do_normalize = device_normalize
+        out = processor(
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            "<|vision_start|><|video_pad|><|vision_end|>",
+            mm_items=processor.info.parse_mm_data(mm_data),
+            hf_processor_mm_kwargs={},
+        )
+        return out["mm_kwargs"].get_data()
+
+    raw = run(True)
+    normalized = run(False)
+
+    for key in ("pixel_values", "pixel_values_videos"):
+        assert raw[key].dtype == torch.uint8
+        torch.testing.assert_close(
+            input_norm.forward_native(raw[key], normalized[key].dtype),
+            normalized[key],
+        )
