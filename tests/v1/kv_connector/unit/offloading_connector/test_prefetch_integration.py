@@ -27,6 +27,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
     PREFETCH_REQ_ID,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    GroupOffloadConfig,
+)
 from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
@@ -409,3 +412,57 @@ def test_a_hint_is_opened_and_closed_with_the_manager(request_runner):
     assert names.count("on_request_finished") == 1, (
         "closing it twice would drop the references of a hint still in flight"
     )
+
+
+def disagreeing_groups(connector) -> dict[int, GroupOffloadConfig]:
+    """A second group whose chunks and blocks are twice the first group's."""
+    base = connector._group_configs_by_id[0]
+    return {
+        0: base,
+        1: base._replace(
+            group_idx=1,
+            hashes_per_chunk=base.hashes_per_chunk * 2,
+            tokens_per_block=base.tokens_per_block * 2,
+        ),
+    }
+
+
+def test_a_hint_is_declined_when_its_groups_disagree(request_runner):
+    """One stride and one block size for every group, or nothing at all.
+
+    A hint is planned once and reserved once for all groups, so a group with a
+    different chunk stride or block size would be keyed, pinned and published
+    with the first group's numbers. Declining reserves nothing and opens no
+    manager context for a hint that can never settle.
+    """
+    runner = make_runner(request_runner)
+    calls = record_loads(runner)
+    hashes = warm_and_offload(runner, calls)
+    tier_with(runner, hashes)
+    connector = runner.connector_scheduler
+    agreeing = connector._group_configs_by_id
+    connector._group_configs_by_id = disagreeing_groups(connector)
+    before = free_blocks(runner)
+
+    connector._pending_prefetch_hints.append(tuple(hashes))
+    connector._drain_prefetch_hints()
+
+    assert calls == [], "a hint its groups disagree on loads nothing"
+    assert connector._prefetch_jobs == {}
+    assert free_blocks(runner) == before, "and reserves nothing"
+    assert not [
+        entry
+        for entry in runner.manager.mock_calls
+        if entry[1]
+        and isinstance(entry[1][-1], ReqContext)
+        and entry[1][-1].req_id.startswith(f"{PREFETCH_REQ_ID}-")
+    ], "and opens no manager context for it"
+
+    # The same hint is planned once the groups agree again, so the decline
+    # above is the mismatch and not the harness.
+    connector._group_configs_by_id = agreeing
+    connector._pending_prefetch_hints.append(tuple(hashes))
+    connector._drain_prefetch_hints()
+    assert [call for call in calls if call[0] == PREFETCH_REQ_ID] == [
+        (PREFETCH_REQ_ID, NUM_WARM_BLOCKS)
+    ]

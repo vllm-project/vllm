@@ -1972,6 +1972,33 @@ class OffloadingConnectorScheduler:
         if not group_ids:
             return
         first_group = self._group_configs_by_id[group_ids[0]]
+        # One plan and one reservation serve every group, so they are sized by
+        # the first group's stride and block size. A group that differs would
+        # be keyed, pinned and published with numbers that are not its own.
+        group_strides = {
+            group_id: (
+                self._group_configs_by_id[group_id].hashes_per_chunk,
+                self._group_configs_by_id[group_id].tokens_per_block,
+            )
+            for group_id in group_ids
+        }
+        first_stride = group_strides[group_ids[0]]
+        mismatching = {
+            group_id: stride
+            for group_id, stride in group_strides.items()
+            if stride != first_stride
+        }
+        if mismatching:
+            logger.warning_once(
+                "Prefetch declined: KV cache group(s) %s use "
+                "hashes_per_chunk/tokens_per_block %s while group %d uses %s; "
+                "a hint is planned and reserved once for every group",
+                tuple(sorted(mismatching)),
+                tuple(sorted(mismatching.items())),
+                group_ids[0],
+                first_stride,
+            )
+            return
         for hashes in hints:
             plan = plan_prefetch(
                 hashes,
