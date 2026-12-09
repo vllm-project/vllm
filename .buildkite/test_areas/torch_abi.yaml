@@ -14,3 +14,21 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - python3 /vllm-workspace/.buildkite/check-torch-abi.py
+  mirror:
+    amd:
+      label: ":amd: (MI300 DPX) Torch Stable ABI Audit"
+      dind: false
+      device: mi300_dpx
+      timeout_in_minutes: 10
+      depends_on:
+      - image-build-amd
+      no_gpu: true
+      working_dir: /vllm-workspace/
+      source_file_dependencies:
+      - .buildkite/check-torch-abi.py
+      - csrc/
+      - cmake/
+      - setup.py
+      - vllm/platforms/rocm.py
+      commands:
+      - python3 /vllm-workspace/.buildkite/check-torch-abi.py

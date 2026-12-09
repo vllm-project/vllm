@@ -37,6 +37,15 @@ steps:
     tests/test_vllm_port.py
     tests/jit_monitor/test_hooks.py
     tests/jit_monitor/test_hooks_gpu.py
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) Engine Core"
+      dind: false
+      automatic_shard: true
+      device: mi355_dpx
+      timeout_in_minutes: 40
+      depends_on:
+      - image-build-amd
 
 - label: ":nvidia: (L4) V1 Engine"
   key: engine-1-gpu
@@ -56,9 +65,43 @@ steps:
       tests/v1/engine
       --ignore tests/v1/engine/test_preprocess_error_handling.py
     - pytest -v -s tests/v1/test_tensor_ipc_queue.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI250) V1 Engine"
+      dind: false
+      device: mi250_1
+      timeout_in_minutes: 45
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -v -s
+        tests/v1/engine
+        --ignore tests/v1/engine/test_preprocess_error_handling.py
+      - pytest -v -s tests/v1/test_tensor_ipc_queue.py
+      - pytest -v -s tests/config/test_mp_reducer.py
 
 # Split from the engine-1-gpu AMD mirror: this test needs a forked EngineCore,
 # which the ROCm kernel recorder flags, so the recorder can skip it by key.
+- label: ":amd: (MI250) V1 Engine Preprocess Error Handling"
+  key: engine-preprocess-error-handling
+  dind: false
+  device: mi250_1
+  timeout_in_minutes: 45
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/v1/engine/
+  - tests/v1/engine/
+  - vllm/platforms/rocm.py
+  - docker/Dockerfile.rocm_base
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -v -s tests/v1/engine/test_preprocess_error_handling.py
+
 - label: ":nvidia: (H200 MIG 18GB) E2E Scheduling"
   key: e2e-scheduling-1-gpu
   automatic_shard: true
@@ -70,6 +113,17 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/general/test_async_scheduling.py
+  mirror:
+    amd:
+      label: ":amd: (MI250) E2E Scheduling"
+      automatic_shard: true
+      dind: false
+      device: mi250_1
+      timeout_in_minutes: 55
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 18GB) E2E Scheduling Accuracy"
   key: e2e-scheduling-accuracy-1-gpu
@@ -82,6 +136,17 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/general/test_async_scheduling_accuracy.py
+  mirror:
+    amd:
+      label: ":amd: (MI250) E2E Scheduling Accuracy"
+      automatic_shard: true
+      dind: false
+      device: mi250_1
+      timeout_in_minutes: 55
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 18GB) E2E Core"
   device: h200_18gb
@@ -100,6 +165,27 @@ steps:
       --ignore tests/v1/e2e/general/test_async_scheduling_accuracy.py
       --ignore tests/v1/e2e/general/test_kv_sharing_fast_prefill.py
       -k "not test_mamba_prefix_cache_mrv2 and not test_mamba_mid_block_resume_exports_into_resumed_block"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI250) E2E Core"
+      dind: false
+      commands:
+      - >-
+        pytest -v -s
+        tests/v1/e2e/general
+        --ignore tests/v1/e2e/general/test_async_scheduling.py
+        --ignore tests/v1/e2e/general/test_async_scheduling_accuracy.py
+        --ignore tests/v1/e2e/general/test_kv_sharing_fast_prefill.py
+        -k "not test_mamba_prefix_cache_mrv2 and not test_mamba_mid_block_resume_exports_into_resumed_block"
+      device: mi250_1
+      timeout_in_minutes: 50
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/
+      - tests/v1/e2e/general/
+      - vllm/platforms/rocm.py
 
 # Keep the large Gemma-3n and Mamba MRV2 warmup allocations on 35GB slices.
 - label: ":nvidia: (H200 MIG 35GB) E2E Core Large Memory"
@@ -121,6 +207,29 @@ steps:
       tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async
       tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async_flashinfer
       tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_mid_block_resume_exports_into_resumed_block
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) E2E Core Large Memory"
+      dind: false
+      device: mi355_dpx
+      num_devices: 1
+      timeout_in_minutes: 65
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/
+      - vllm/model_executor/layers/mamba/gdn/
+      - vllm/third_party/flash_linear_attention/ops/
+      - tests/v1/e2e/general/
+      - vllm/platforms/rocm.py
+      commands:
+      - pytest -v -s tests/v1/e2e/general/test_kv_sharing_fast_prefill.py
+      - >-
+        pytest -v -s
+        tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2
+        tests/v1/e2e/general/test_mamba_prefix_cache.py::test_mamba_prefix_cache_mrv2_async
 
 - label: ":nvidia: (H100) ReplaySSM E2E"
   device: h100
@@ -159,6 +268,23 @@ steps:
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
       -k "matches_baseline and not prefix_cache and not tp2"
     - VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1 pytest -v tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_materializes_only_accepted_boundary_with_compacted_rows tests/kernels/mamba/test_ssu_dispatch.py::test_replayssm_postprocess_commits_staged_transition
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) ReplaySSM E2E"
+      dind: false
+      device: mi355_1
+      num_devices: 1
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -k "matches_baseline and not prefix_cache and not tp2"
 
 - label: ":nvidia: (H100) ReplaySSM E2E TP2"
   device: h100
@@ -196,6 +322,23 @@ steps:
       VLLM_TEST_REQUIRE_REPLAYSSM=1
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
       -k "decode_matches_baseline_tp2"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) ReplaySSM E2E TP2"
+      dind: false
+      device: mi355_2
+      num_devices: 2
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -k "decode_matches_baseline_tp2"
 
 # Single-GPU nightly ReplaySSM prefix-cache and MTP tests (9 of 12 active cases
 # are TP=1) run on 1x H100 instead of idling a second H100.
@@ -237,6 +380,24 @@ steps:
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
       -m "not distributed"
       -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP (1 GPU)"
+      dind: false
+      device: mi355_1
+      num_devices: 1
+      timeout_in_minutes: 60
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -m "not distributed"
+        -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
 
 - label: ":nvidia: (H100) [Nightly] ReplaySSM E2E Prefix Cache and MTP (TP2)"
   device: h100
@@ -276,6 +437,24 @@ steps:
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
       -m distributed
       -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP (TP2)"
+      dind: false
+      device: mi355_2
+      num_devices: 2
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -m distributed
+        -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
 
 - label: ":nvidia: (L4) [Nightly] V1 E2E"
   key: v1-e2e-2-gpus
@@ -313,6 +492,15 @@ steps:
       tests/v1/e2e/spec_decode/draft_model/test_draft_model.py::test_draft_model_pipeline_parallelism
       tests/v1/e2e/spec_decode/draft_model/test_draft_model.py::test_draft_model_engine_args_tensor_parallelism
       tests/v1/e2e/spec_decode/draft_model/test_structured_output_pp.py::test_specdec_pp_structured_output
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI300) V1 E2E"
+      dind: false
+      device: mi300_2
+      timeout_in_minutes: 30
+      depends_on:
+      - image-build-amd
 
 - label: ":nvidia: (B200) [Nightly] V1 E2E Hybrid Chunked Prefill"
   key: v1-e2e-hybrid-chunked-prefill-b200
@@ -328,5 +516,39 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/test_hybrid_chunked_prefill.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) V1 E2E Hybrid Chunked Prefill"
+      dind: false
+      device: mi355_dpx
+      timeout_in_minutes: 35
+      depends_on:
+      - image-build-amd
 
 # HiSparse on ROCm needs gfx950; the MI250 E2E Core mirror skips these tests.
+- label: ":amd: (MI355) HiSparse E2E"
+  key: amd-hisparse-e2e-mi355
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - csrc/hisparse_kernels.cu
+  - csrc/core/cuda_compat.h
+  - vllm/v1/hisparse/
+  - vllm/distributed/kv_transfer/kv_connector/v1/hisparse/
+  - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+  - vllm/v1/attention/backends/mla/index_group.py
+  - vllm/model_executor/layers/attention/sparse_mla_attention.py
+  - vllm/models/deepseek_v32/
+  - vllm/platforms/rocm.py
+  - tests/v1/e2e/general/test_hisparse.py
+  - tests/v1/kv_connector/unit/test_hisparse_connector.py
+  - tests/v1/kv_connector/unit/test_hisparse_stats.py
+  commands:
+  - pytest -v -s tests/v1/kv_connector/unit/test_hisparse_connector.py tests/v1/kv_connector/unit/test_hisparse_stats.py
+  - pytest -v -s tests/v1/e2e/general/test_hisparse.py

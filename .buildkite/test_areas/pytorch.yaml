@@ -38,6 +38,18 @@ steps:
   commands:
   # Unit tests directly under compile/; subdirectories run in their own steps.
   - pytest -s -v tests/compile/ --ignore-glob='tests/compile/*/*'
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI300 DPX) PyTorch Compilation"
+      dind: false
+      device: mi300_dpx
+      timeout_in_minutes: 45
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - csrc/
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) PyTorch Compilation / Dynamic Shapes"
   device: h200_35gb
@@ -48,6 +60,18 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -s -v tests/compile/dynamic_shapes/
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI300) PyTorch Compilation / Dynamic Shapes"
+      dind: false
+      device: mi300_1
+      timeout_in_minutes: 45
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - csrc/
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 18GB) PyTorch Compilation H100 Cases"
   key: pytorch-compilation-unit-tests-h100
@@ -84,6 +108,21 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - "find tests/compile/h100/ -name 'test_*.py' -print0 | xargs -0 -n1 -I{} pytest -s -v '{}'"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) PyTorch Compilation H100 Cases"
+      dind: false
+      device: mi355_dpx
+      timeout_in_minutes: 45
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - tests/utils.py
+      - csrc/
+      commands:
+      - pytest -v -s tests/compile/h100/test_startup.py
 
 - label: ":nvidia: (L4) PyTorch Compilation Passes"
   key: pytorch-compilation-passes-unit-tests
@@ -124,6 +163,25 @@ steps:
     pytest -s -v
     tests/compile/passes
     --ignore tests/compile/passes/distributed
+  mirror:
+    amd:
+      label: ':amd: (MI300) PyTorch Compilation Passes'
+      dind: false
+      automatic_shard: true
+      device: mi300_1
+      timeout_in_minutes: 80
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/
+      - tests/compile/passes
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -s -v
+        tests/compile/passes
+        --ignore tests/compile/passes/distributed
 
 - label: ":nvidia: (H200 MIG 35GB) PyTorch Fullgraph"
   device: h200_35gb
@@ -162,6 +220,19 @@ steps:
   commands:
   # The heavy cudagraph test is covered in other steps.
   - pytest -v -s tests/compile/fullgraph --ignore=tests/compile/fullgraph/test_full_cudagraph.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) PyTorch Fullgraph"
+      dind: false
+      device: mi355_dpx
+      timeout_in_minutes: 90
+      # Remove once the ROCm Triton pin includes triton-lang/triton#11567.
+      # Avoid overlapping LLVM codegen/LLD by disabling background precompilation.
+      env:
+        TORCHINDUCTOR_PRECOMPILATION_TIMEOUT_SECONDS: "0"
+      depends_on:
+      - image-build-amd
 
 # Hopper-only DeepSeek-V2-Lite cases in this file require two 29.3-GiB model
 # instances and cannot fit a 35GB MIG slice. L4 retains the original coverage:
@@ -202,6 +273,26 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -s -v tests/compile/fullgraph/test_full_cudagraph.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ':amd: (MI250) PyTorch Fullgraph CUDAGraph Compatibility'
+      dind: false
+      device: mi250_1
+      timeout_in_minutes: 65
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/compilation/
+      - vllm/model_executor/
+      - vllm/v1/attention/
+      - vllm/config/compilation.py
+      - csrc/
+      - tests/compile
+      - vllm/platforms/rocm.py
+      commands:
+      - pytest -s -v tests/compile/fullgraph/test_full_cudagraph.py
 
 - label: ":nvidia: (H200 MIG 18GB) PyTorch Nightly Dependency Override Check"
   key: pytorch-nightly-dependency-override-check
@@ -216,3 +307,15 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - bash tests/standalone_tests/pytorch_nightly_dependency.sh
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI300 DPX) PyTorch Nightly Dependency Override Check"
+      dind: false
+      device: mi300_dpx
+      timeout_in_minutes: 30
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - requirements/test/nightly-torch.txt
+      - vllm/platforms/rocm.py

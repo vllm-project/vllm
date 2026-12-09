@@ -23,6 +23,15 @@ steps:
     # Exercise the active Beam backend without downloading a checkpoint.
     - pytest -v -s tests/models/test_beam_construction.py tests/models/test_beam_weight_mapping.py tests/models/test_beam_numerics.py
     - pytest -v -s tests/v1/spec_decode/test_dflash2.py -k "beam_conv_residual_norm or grouped_conv_triton_matches_reference or beam_fused_candidate_edges"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) Basic Models (Initialization)"
+      dind: false
+      device: mi355_dpx
+      timeout_in_minutes: 30
+      depends_on:
+      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Basic Models (Extra Initialization)"
   device: h200_35gb
@@ -39,6 +48,25 @@ steps:
     # subset of supported models (the complement of the small subset in the above
     # test.) Also run if model initialization test file is modified
     - pytest -v -s tests/models/test_initialization.py -k 'not test_can_initialize_small_subset'
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) Basic Models (Extra Initialization)"
+      automatic_shard: true
+      dind: false
+      device: mi355_dpx
+      timeout_in_minutes: 60
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/models/
+      - vllm/model_executor/layers/
+      - tests/models/test_initialization.py
+      - tests/models/registry.py
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      - vllm/models/hy_v4/
+      - vllm/models/hy_v4_flash/
 
 - label: ":nvidia: (H200 MIG 35GB) Basic Models (Other)"
   device: h200_35gb
@@ -103,6 +131,123 @@ steps:
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
       tests/models/ergo/test_strict_thinking.py
+  mirror:
+    amd:
+      label: ":amd: (MI355) Basic Models (Other)"
+      dind: false
+      automatic_shard: true
+      device: mi355_1
+      timeout_in_minutes: 65
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/models/deepseek_v4/
+      - vllm/models/deepseek_v41/
+      - tests/models/test_deepseek_v4_vl_rocm.py
+      - tests/models/test_deepseek_v4_vl.py
+      - tests/models/test_hyv4_rocm.py
+      - vllm/models/hy_v4/
+      - vllm/models/hy_v4_flash/
+      - vllm/v1/worker/gpu/spec_decode/dfly/
+      - vllm/config/
+      - tests/models/transformers/test_layer_registry_e2e.py
+      - tests/models/test_deepseek_v41_replay_start.py
+      - tests/models/test_deepseek_v41_decoder_replay_layers.py
+      - tests/models/test_deepseek_v41_replay_batch.py
+      - tests/models/test_deepseek_v41_pcp.py
+      - tests/models/test_deepseek_v41_amd_replay_forward.py
+      - tests/models/test_deepseek_v4_dspark_rocm.py
+      - tests/models/test_deepseek_dspark_packed_mapping.py
+      - tests/models/test_dspark_mla.py
+      - tests/models/test_deepseek_v4_rocm_wo_a.py
+      - tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
+      - tests/models/test_dsv41_mono_decode.py
+      - tests/models/test_muse_spark_rocm_loading.py
+      - tests/models/test_muse_spark_nvidia_shared_rope.py
+      - tests/models/test_dsv4_mono_decode.py
+      - tests/models/test_utils.py
+      - tests/models/hy_v4/test_triton_ihc.py
+      - tests/models/hy_v4/test_dfly_config.py
+      - tests/models/hy_v4/test_rocm_aiter_mla_sparse.py
+      - tests/models/hy_v4/test_hy_v4_mrope.py
+      - vllm/models/hy_v4_flash/
+      - tests/models/hy_v4_flash/
+      - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+      - vllm/_aiter_ops.py
+      - tests/kernels/test_hy_v4_flash_kernels.py
+      - tests/models/hy_v4/test_flash_decode_bench_config.py
+      - tests/models/hy_v4/test_flash_dp_config.py
+      - vllm/models/muse_spark/
+      - vllm/model_executor/layers/quantization/online/fp8.py
+      - vllm/model_executor/layers/quantization/online/lm_head.py
+      - vllm/model_executor/kernels/linear/__init__.py
+      - vllm/model_executor/kernels/linear/fp8/
+      - vllm/model_executor/kernels/linear/int8/
+      - vllm/model_executor/layers/vocab_parallel_embedding.py
+      - vllm/model_executor/model_loader/utils.py
+      - vllm/model_executor/models/qwen3_dflash.py
+      - vllm/model_executor/models/qwen3_dspark.py
+      - vllm/model_executor/models/utils.py
+      - vllm/v1/worker/gpu/spec_decode/dspark/
+      - vllm/v1/worker/gpu/sample/gumbel.py
+      - vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+      - vllm/v1/worker/gpu/spec_decode/draft_logits.py
+      - vllm/v1/worker/gpu/sample/greedy_argmax.py
+      - vllm/model_executor/layers/quantization/online/
+      - vllm/model_executor/layers/vocab_parallel_embedding.py
+      - tests/models/test_muse_spark_logits_local.py
+      - tests/models/test_muse_spark_rocm_shared_rope.py
+      - tests/models/test_muse_spark_rocm_fused_markov_sampling.py
+      - tests/models/test_muse_spark_rocm_mono.py
+      - tests/models/test_muse_spark_fp32_rope.py
+      - tests/kernels/models/amd/test_muse_spark_fused_markov.py
+      - tests/models/test_muse_spark_rocm_drafter.py
+      - tests/models/test_muse_spark_rocm_ulysses_sp.py
+      - tests/models/test_muse_spark_rocm_fp8_dense.py
+      - tests/models/test_muse_spark_rocm_draft_fp8.py
+      commands:
+      - >-
+        pytest -v -s
+        tests/models/test_terratorch.py
+        tests/models/transformers/test_backend.py
+        tests/models/test_registry.py
+        tests/models/test_deepseek_v4_vl_rocm.py
+        tests/models/test_deepseek_v4_vl.py
+        tests/models/transformers/test_layer_registry_e2e.py
+        tests/models/test_deepseek_v41_replay_start.py
+        tests/models/test_deepseek_v41_decoder_replay_layers.py
+        tests/models/test_deepseek_v41_replay_batch.py
+        tests/models/test_deepseek_v41_pcp.py
+        tests/models/test_deepseek_v41_amd_replay_forward.py
+        tests/models/test_deepseek_v4_dspark_rocm.py
+        tests/models/test_deepseek_dspark_packed_mapping.py
+        tests/models/test_dspark_mla.py
+        tests/models/test_deepseek_v4_rocm_wo_a.py
+        tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
+        tests/models/test_dsv41_mono_decode.py
+        tests/models/test_muse_spark_rocm_loading.py
+        tests/models/test_muse_spark_nvidia_shared_rope.py
+        tests/models/test_muse_spark_logits_local.py
+        tests/models/test_muse_spark_rocm_shared_rope.py
+        tests/models/test_muse_spark_rocm_fused_markov_sampling.py
+        tests/models/test_muse_spark_rocm_mono.py
+        tests/models/test_muse_spark_fp32_rope.py
+        tests/kernels/models/amd/test_muse_spark_fused_markov.py
+        tests/models/test_muse_spark_rocm_drafter.py
+        tests/models/test_muse_spark_rocm_ulysses_sp.py
+        tests/models/test_muse_spark_rocm_fp8_dense.py
+        tests/models/test_muse_spark_rocm_draft_fp8.py
+        tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
+      - pytest -v -s tests/models/hy_v4/test_triton_ihc.py
+      - pytest -v -s tests/models/hy_v4/test_dfly_config.py
+      - pytest -v -s tests/models/hy_v4/test_rocm_aiter_mla_sparse.py
+      - pytest -v -s tests/models/hy_v4/test_hy_v4_mrope.py
+      - pytest -v -s tests/models/hy_v4_flash/test_rocm_sparse_indices.py
+      - pytest -v -s tests/models/hy_v4_flash/test_rocm_modules.py
+      - pytest -v -s tests/models/hy_v4/test_flash_decode_bench_config.py
+      - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
+      - pytest -v -s tests/models/test_dsv4_mono_decode.py
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
@@ -123,6 +268,25 @@ steps:
       pytest -v -s
       tests/models/inkling
       tests/models/inkling2
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) Inkling"
+      dind: false
+      device: mi355_1
+      timeout_in_minutes: 65
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/models/inkling/
+      - vllm/cute_utils/
+      - cmake/external_projects/tml_fa4.cmake
+      - tests/models/inkling/
+      - vllm/platforms/rocm.py
+      commands:
+      - pytest -v -s tests/models/inkling/rocm
+      - pytest -v -s tests/models/inkling/test_mm_towers.py tests/models/inkling/test_moe_weight_layout.py tests/models/inkling/test_qkvr_prep.py
 
 - label: ":nvidia: (DGX Spark) Inkling 2 SM12"
   key: inkling2-sm12-tests
@@ -145,6 +309,40 @@ steps:
       tests/models/inkling2/test_moe.py
       tests/models/inkling2/test_model.py
       -k 'humming or sm12x or loop_norm or conv_mix'
+
+- label: ":amd: (MI355) Inkling 2"
+  key: inkling2-unit-tests-mi355
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: mi355_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/platforms/rocm.py
+  - tests/models/inkling2/
+  commands:
+  - pytest -v -s tests/models/inkling2
+
+- label: ":amd: (MI300) Inkling 2"
+  key: inkling2-unit-tests-mi300
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: mi300_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/platforms/rocm.py
+  - tests/models/inkling2/
+  commands:
+  - pytest -v -s tests/models/inkling2
 
 # Disabled until the gguf installation is locked.
 # - label: ":nvidia: (B200) Flint"
@@ -181,6 +379,36 @@ steps:
       --ignore=tests/models/kimi_k3/test_prefix_cache.py
       --ignore=tests/models/kimi_k3/amd_specialized_decode
       tests/kernels/attention/test_kimi_k3_mla_fused_epilogue.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) Kimi K3"
+      dind: false
+      device: mi355_1
+      num_devices: 1
+      timeout_in_minutes: 60
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/models/kimi_k3/
+      - vllm/model_executor/layers/mamba/gdn/kimi_gdn_linear_attn.py
+      - vllm/model_executor/layers/mamba/ops/gather_initial_states.py
+      - tests/models/kimi_k3/
+      - vllm/platforms/rocm.py
+      commands:
+      # The ROCm KDA/AttnRes kernels are gated on gfx950, so this has to be MI355.
+      # The kernels/ file the NVIDIA job adds is CUDA-only (it imports
+      # cuda.bindings.driver), so it is deliberately left out here.
+      # amd_specialized_decode/ needs 8 GPUs for its numerics and fault cases;
+      # on this 1-GPU agent only the CPU-side runtime tests and the six
+      # single-GPU numerics cases run, and the dedicated mi355_8 step
+      # :amd: (MI355) Kimi-K3 Specialized Decode already runs all of them.
+      - >-
+        pytest -v -s
+        tests/models/kimi_k3
+        --ignore=tests/models/kimi_k3/test_prefix_cache.py
+        --ignore=tests/models/kimi_k3/amd_specialized_decode
 
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
@@ -210,6 +438,22 @@ steps:
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - pytest -v -s tests/models/kimi_k3/test_prefix_cache.py
+  mirror:
+    amd:
+      label: ":amd: (MI355) Kimi K3 Prefix Cache"
+      automatic_shard: true
+      dind: false
+      device: mi355_4
+      timeout_in_minutes: 60
+      working_dir: "/vllm-workspace/"
+      env:
+        VLLM_ROCM_USE_AITER: "1"
+        MOONCAKE_PROTOCOL: "tcp"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      - requirements/test/rocm.txt
 
 - label: ":nvidia: (H200) Step5"
   key: step5-unit-tests
@@ -223,9 +467,54 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/step5
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) Step5"
+      dind: false
+      device: mi355_dpx
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/models/step5/
+      - tests/models/step5/
+      - vllm/model_executor/models/step3p7.py
+      - vllm/model_executor/models/step3_vl.py
+      - vllm/model_executor/models/step_vl.py
+      - vllm/config/compilation.py
+      - vllm/model_executor/layers/indexer_topk.py
+      - vllm/transformers_utils/configs/step5.py
+      - vllm/model_executor/warmup/step5_dsa_warmup.py
+      - vllm/v1/attention/backends/rocm_aiter_unified_attn.py
+      - vllm/triton_utils/
+      - vllm/platforms/rocm.py
+      - tests/v1/attention/utils.py
+      - tests/models/test_initialization.py
+      - tests/models/registry.py
+      commands:
+        - pytest -v -s tests/models/step5
+        - pytest -v -s tests/models/test_initialization.py -k Step5ForConditionalGeneration
 
 # gfx942 is the only fnuz GPU, so only MI300 compiles the fnuz branch of this
 # kernel. The MI355 Step5 mirror above runs the same test on e4m3fn.
+- label: ":amd: (MI300 DPX) Step5 CSA Indexer"
+  key: amd-step5-csa-indexer-mi300
+  dind: false
+  device: mi300_dpx
+  num_devices: 1
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/step5/amd/ops/indexer_scores.py
+  - vllm/platforms/rocm.py
+  - tests/models/step5/test_amd_csa_indexer_scores.py
+  commands:
+  - pytest -v -s models/step5/test_amd_csa_indexer_scores.py
+
 - label: ":nvidia: (H200) GLM5Next"
   key: glm5next-unit-tests
   automatic_shard: true
@@ -239,6 +528,18 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/glm5next
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) GLM5Next"
+      dind: false
+      device: mi355_dpx
+      timeout_in_minutes: 35
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200) Qwen4 Exp"
   key: qwen4-exp-unit-tests
@@ -263,6 +564,22 @@ steps:
       tests/models/qwen4_exp/test_qsa_prepare.py
       tests/models/qwen4_exp/test_qsa_reference.py
     - pytest -v -s tests/models/qwen4_exp/test_ple.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) Qwen4 Exp"
+      dind: false
+      device: mi355_dpx
+      depends_on:
+      - image-build-amd
+      commands:
+      - >-
+        pytest -v -s
+        tests/models/qwen4_exp/test_qsa_amd.py
+        tests/models/qwen4_exp/test_qsa_prepare_amd.py
+      # PLE and QSA import conflicting HC registrations in a shared process.
+      - pytest -v -s tests/models/qwen4_exp/test_ple.py
+      - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
 
 - label: ":nvidia: (B200) Qwen4 Exp Kernels"
   key: qwen4-exp-kernels-b200
@@ -282,6 +599,22 @@ steps:
     - pytest -v -s tests/models/qwen4_exp/test_hc_ops.py
     - pytest -v -s tests/models/qwen4_exp/test_mega_moe.py
     - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+  mirror:
+    amd:
+      label: ":amd: (MI355) Qwen4 Exp HC Kernels"
+      automatic_shard: true
+      dind: false
+      device: mi355_1
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      - vllm/models/qwen4_exp/amd/hyperconnection.py
+      - vllm/models/qwen4_exp/amd/ops/hc.py
+      - tests/models/qwen4_exp/test_hc_ops_amd.py
+      commands:
+      - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
 
 - label: ":nvidia: (DGX Spark) Qwen4 Exp NVFP4 KV SM12"
   key: qwen4-exp-nvfp4-sm12
@@ -300,6 +633,28 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py -k nvfp4_triton
+
+- label: ":amd: (MI300) Qwen4 Exp"
+  key: qwen4-exp-unit-tests-mi300
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: mi300_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/_aiter_ops.py
+  - vllm/models/qwen4_exp/
+  - vllm/config/compilation.py
+  - vllm/v1/attention/backends/short_conv_attn.py
+  - vllm/model_executor/layers/mamba/checkpoint.py
+  - tests/models/qwen4_exp/
+  commands:
+  - pytest -v -s tests/models/qwen4_exp/test_qsa_amd.py tests/models/qwen4_exp/test_qsa_prepare_amd.py
+  # PLE and QSA import conflicting HC registrations in a shared process.
+  - pytest -v -s tests/models/qwen4_exp/test_ple.py
+  - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
 
 - label: ":computer: (CPU) Qwen4 Exp"
   key: qwen4-exp-unit-tests-cpu
@@ -337,6 +692,30 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/models/qwen3_5/
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) Qwen3.5"
+      dind: false
+      device: mi355_2
+      timeout_in_minutes: 30
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
+      - vllm/model_executor/layers/fused_qk_norm_rope.py
+      - vllm/model_executor/layers/mamba/gdn
+      - vllm/models/minimax_m3/amd/ops/gemma_rmsnorm.py
+      - vllm/models/qwen3_5/
+      - vllm/model_executor/models/qwen3_next.py
+      - vllm/config/vllm.py
+      - vllm/_aiter_ops.py
+      - vllm/distributed/device_communicators/aiter_custom_all_reduce.py
+      - vllm/platforms/rocm.py
+      - tests/models/qwen3_5/
+      - tests/kernels/mamba/test_gdn_output_projection.py
+      commands:
+      - pytest -v -s tests/models/qwen3_5/ tests/kernels/mamba/test_gdn_output_projection.py
 
 - label: ":nvidia: (B200) Nemotron Shortcut"
   key: nemotron-shortcut-unit-tests-b200
@@ -570,3 +949,20 @@ steps:
   - >-
     pytest -v -s tests/models/mistral
     --ignore=tests/models/mistral/mistral_large4/amd_specialized_decode
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) Mistral Large 4"
+      dind: false
+      device: mi355_1
+      num_devices: 1
+      timeout_in_minutes: 45
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/models/mistral/
+      - tests/models/mistral/
+      - vllm/platforms/rocm.py
+      commands:
+      - pytest -v -s tests/models/mistral
