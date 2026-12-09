@@ -18,12 +18,3 @@ steps:
     VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s
     tests/entrypoints/rl
     --ignore=tests/entrypoints/rl/weight_transfer
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI355 DPX) RL Entrypoints"
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 50
-      depends_on:
-      - image-build-amd

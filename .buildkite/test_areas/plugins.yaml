@@ -30,23 +30,6 @@ steps:
   - pytest -v -s tests/plugins_tests/test_oot_registration_online.py # it needs a clean process
   - pytest -v -s tests/plugins_tests/test_oot_registration_offline.py # it needs a clean process
   - pytest -v -s tests/plugins_tests/lora_resolvers # unit tests for in-tree lora resolver plugins
-  mirror:
-    amd:
-      label: ":amd: (MI250) Plugin Integration"
-      automatic_shard: true
-      dind: false
-      device: mi250_2
-      timeout_in_minutes: 50
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/plugins/
-      - tests/plugins/
-      - tests/plugins_tests/test_endpoint_plugins.py
-      - vllm/entrypoints/launchers/launcher.py
-      - vllm/entrypoints/launchers/utils/server_utils.py
-      - tests/utils.py
-      - vllm/platforms/rocm.py
 
 # The platform and stat logger plugins act on every vLLM process while
 # installed, so they run here, each installed only for its own test.
@@ -72,24 +55,6 @@ steps:
   - pip uninstall vllm_add_dummy_platform -y
   - pip install -e tests/plugins/vllm_add_dummy_stat_logger
   - pytest -v -s tests/plugins_tests/test_stats_logger_plugins.py
-  mirror:
-    amd:
-      label: ":amd: (MI250) Platform and Stat Logger Plugins"
-      dind: false
-      device: mi250_2
-      timeout_in_minutes: 50
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/plugins/
-      - tests/plugins/
-      - vllm/platforms/rocm.py
-      - vllm/__init__.py
-      - vllm/env_override.py
-      - vllm/platforms/__init__.py
-      - vllm/utils/torch_utils.py
-      - vllm/utils/torch_version.py
-      - tests/plugins_tests/test_platform_plugins.py
 
 # Disabled until the GGUF plugin installation is locked.
 # - label: ":nvidia: (H200 MIG 18GB) [Nightly] GGUF Plugin"

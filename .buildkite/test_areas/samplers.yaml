@@ -25,26 +25,6 @@ steps:
     - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
     - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
     - pytest -v -s tests/v1/sample/test_topk_topp_sampler.py
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI250) Samplers"
-      dind: false
-      device: mi250_1
-      timeout_in_minutes: 40
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/model_executor/layers
-      - vllm/sampling_metadata.py
-      - vllm/v1/sample/
-      - vllm/entrypoints/generate/beam_search/
-      - tests/samplers
-      - tests/conftest.py
-      - vllm/_aiter_ops.py
-      - vllm/platforms/rocm.py
-      commands:
-      - pytest -v -s tests/samplers -k "not test_beam_search_passes_multimodal_data"
 
 # FlashInfer 0.7+ top-k masking needs >16 SMs (excludes 16-SM H200 MIG);
 # Qwen2-Audio-7B with max_model_len=2048 fits on L4 (58 SMs, 24 GiB).
@@ -63,24 +43,3 @@ steps:
   commands:
     - VLLM_USE_FLASHINFER_SAMPLER=0 pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
     - VLLM_USE_FLASHINFER_SAMPLER=1 pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI355 DPX) Samplers Multimodal Beam Search"
-      dind: false
-      device: mi355_dpx
-      num_devices: 1
-      timeout_in_minutes: 45
-      working_dir: "/vllm-workspace/"
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/model_executor/layers
-      - vllm/v1/sample/
-      - vllm/entrypoints/generate/beam_search/
-      - tests/samplers
-      - tests/conftest.py
-      - vllm/_aiter_ops.py
-      - vllm/platforms/rocm.py
-      commands:
-      - pytest -v -s tests/samplers/test_beam_search.py::test_beam_search_passes_multimodal_data

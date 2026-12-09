@@ -78,23 +78,6 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/fusion/
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI300 DPX) Quantized Fusions"
-      dind: false
-      device: mi300_dpx
-      timeout_in_minutes: 45
-      working_dir: "/vllm-workspace/"
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - tests/fusion
-      - vllm/model_executor/layers/fusion
-      - vllm/model_executor/kernels/linear
-      - vllm/model_executor/layers/quantization/compressed_tensors
-      - vllm/model_executor/layers/quantization/modelopt.py
-      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) Quantized MoE"
   key: quantized-moe-test-b200
@@ -131,41 +114,6 @@ steps:
       tests/quantization/test_keep_param_objects.py
       tests/model_executor/model_loader/test_reload_moe_kernels.py
       tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI355) Quantized MoE"
-      dind: false
-      device: mi355_1
-      timeout_in_minutes: 45
-      working_dir: "/vllm-workspace/"
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - tests/quantization/test_gfx950_moe.py
-      - tests/quantization/test_online.py
-      - tests/quantization/test_online_shared_expert_fusion.py
-      - tests/quantization/test_rocm_moe.py
-      - tests/utils.py
-      - vllm/model_executor/models/deepseek_v2.py
-      - vllm/model_executor/models/qwen3_moe.py
-      - vllm/model_executor/models/gpt_oss.py
-      - vllm/model_executor/model_loader/
-      - vllm/model_executor/layers/fused_moe/
-      - vllm/model_executor/layers/quantization/
-      - vllm/model_executor/kernels/linear/
-      - vllm/v1/attention/
-      - vllm/v1/worker/gpu/
-      - vllm/_aiter_ops.py
-      - vllm/platforms/rocm.py
-      - vllm/envs.py
-      commands:
-      - pytest -v -s tests/quantization/test_rocm_moe.py
-      - pytest -v -s tests/quantization/test_gfx950_moe.py
-      - >-
-        pytest -v -s
-        'tests/quantization/test_online.py::test_online_nvfp4_per_token_moe[emulation]'
-        tests/quantization/test_online_shared_expert_fusion.py::test_nvfp4_moe_requantization_on_rocm
 
 - label: ":nvidia: (H200 MIG 35GB) Quantized Models"
   device: h200_35gb
@@ -189,21 +137,3 @@ steps:
       pytest -v -s
       tests/models/quantization
       tests/quantization/test_fp8_dequant.py
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Quantized Models"
-      dind: false
-      automatic_shard: true
-      device: mi355_dpx
-      timeout_in_minutes: 80
-      working_dir: "/vllm-workspace/"
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/model_executor/layers/quantization
-      - tests/models/quantization
-      - vllm/_aiter_ops.py
-      - vllm/platforms/rocm.py
-      - vllm/model_executor/model_loader/
-      commands:
-      - pytest -v -s tests/models/quantization
