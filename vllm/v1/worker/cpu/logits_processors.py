@@ -281,6 +281,25 @@ class CPUPenalties(_CPULogitsProcessor):
             return logits
 
         vocab_size = logits.shape[1]
+        if not torch.any(repetition_by_row[active_rows] != 1.0):
+            output_ids = []
+            req_indices_list = req_indices.tolist()
+            for row in active_rows.tolist():
+                req_idx = req_indices_list[row]
+                output_ids.append(
+                    self._output_tokens(req_idx, row, ctx) + row * vocab_size
+                )
+
+            flat_logits = logits.view(-1)
+            output_ids_flat, counts = torch.unique(
+                torch.cat(output_ids).long(), return_counts=True
+            )
+            output_rows = output_ids_flat // vocab_size
+            frequency = frequency_by_row[output_rows]
+            presence = presence_by_row[output_rows]
+            flat_logits[output_ids_flat] -= frequency * counts + presence
+            return logits
+
         prompt_ids = []
         output_ids = []
         req_indices_list = req_indices.tolist()

@@ -15,6 +15,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.platforms import current_platform
 
 from .base import BaseLayerWithLoRA
+from .utils import _get_lora_device
 
 
 class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
@@ -28,6 +29,7 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
         lora_config: LoRAConfig,
         model_config: PreTrainedConfig | None = None,
     ) -> None:
+        device = _get_lora_device(self.base_layer)
         self.lora_a_stacked = torch.zeros(
             (
                 max_loras,
@@ -35,7 +37,7 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
                 lora_config.max_lora_rank,
             ),
             dtype=lora_config.lora_dtype,
-            device=self.base_layer.weight.device,
+            device=device,
         )
         self.lora_b_stacked = torch.zeros(
             (
@@ -45,7 +47,7 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
                 lora_config.max_lora_rank,
             ),
             dtype=lora_config.lora_dtype,
-            device=self.base_layer.weight.device,
+            device=device,
         )
         self.lora_a_stacked_2d = self.lora_a_stacked.view(
             self.lora_a_stacked.shape[0] * self.lora_a_stacked.shape[1],
@@ -83,11 +85,11 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # NB: Don't use torch.narrow here. torch.narrow triggers some
         # Dynamic Shape specialization in torch.compile
-        num_tokens = x.shape[0]
+        num_tokens = x.numel()
         embeddings_indices = self.punica_wrapper._embeddings_indices[:num_tokens]
 
         full_lora_a_embeddings = F.embedding(
-            x + embeddings_indices,
+            x + embeddings_indices.view_as(x),
             self.lora_a_stacked_2d,
         )
         full_output = self.base_layer.forward(x)

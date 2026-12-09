@@ -98,6 +98,19 @@ vllm serve <model> --ec-transfer-config '{
 - **Producer restart recovery**: the `XferAck` carries the producer's NIXL agent metadata, so a consumer can recover a READ against a restarted producer without a fresh handshake round-trip.
 - **Timeouts**: consumer XferAck wait 2s; NIXL read 20s (then quarantined — not evicted — for up to 60s to let an unabortable DMA settle); the producer releases an unclaimed pinned grant after a 30s pin lease.
 
+A dedicated encoder-only `ECCPUConnector` P2P producer can reuse a ready CPU entry
+when the same encoding has been evicted from its GPU cache. It publishes the
+existing entry without running the encoder or copying the embedding back to the
+GPU. The producer pins the entry through descriptor construction unless saving
+another embedding needs the space. This includes saves from the GPU encoder
+cache. If the entry is evicted, the producer leaves the original media available
+for the consumer. Its row count still applies to UUID validation for outstanding
+requests that reused the entry. A remote READ is protected by its own grant.
+
+An encoder-cache reset invalidates existing CPU entries and releases publication
+pins. In-flight transfers retain their blocks until completion. A fresh
+encoding can be reused after its CPU save completes.
+
 ## Configuration
 
 EC transfer is configured via `--ec-transfer-config` (CLI) or the `ec_transfer_config` field of `VllmConfig` (`ECTransferConfig`, `vllm/config/ec_transfer.py`):
