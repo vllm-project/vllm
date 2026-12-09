@@ -191,7 +191,7 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
     )
     embed = Mock(side_effect=lambda ids: ids[:, None].float())
     run_layers = Mock(
-        side_effect=lambda layer_ids, hidden, *args: (
+        side_effect=lambda layer_ids, hidden, *args, **kwargs: (
             (hidden, None, None, None, hidden, [], None, False)
             if is_amd
             else (hidden, None, None, None, hidden)
