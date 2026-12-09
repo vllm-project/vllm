@@ -763,6 +763,15 @@ class ParallelConfig:
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
+            if (
+                self.eplb_config.initial_placement is not None
+                and self.expert_placement_strategy != "linear"
+            ):
+                raise ValueError(
+                    "EPLB initial_placement sets the expert placement; it "
+                    "cannot be combined with expert_placement_strategy="
+                    f"{self.expert_placement_strategy!r}."
+                )
 
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):

@@ -18,6 +18,7 @@ from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import (
+    EplbLayerState,
     EplbModelState,
     EplbState,
 )
@@ -715,6 +716,9 @@ class _PlannedEplbTestModel(_EplbTestModel):
         self.expert_weights = [
             [torch.zeros(self.num_local_physical_experts, 1)] for _ in range(2)
         ]
+        self.moe_layers = [
+            SimpleNamespace(eplb_state=EplbLayerState()) for _ in range(2)
+        ]
         self._initial = initial
 
     def initial_physical_to_logical_map(self) -> torch.Tensor | None:
@@ -816,13 +820,16 @@ def test_static_placement_never_records_or_moves(monkeypatch):
     state, model_state = _add_planned_model(monkeypatch, initial, rebalance=False)
     assert model_state.expert_buffer == []
     assert not state.is_async
+    # only rearrangement reads the load window: one step is kept
+    assert model_state.expert_load_window.shape[0] == 1
     rearranged = []
     monkeypatch.setattr(state, "rearrange", lambda **kw: rearranged.append(kw))
     state.step(is_profile=True)
     for _ in range(3 * state.expert_rearrangement_step_interval):
         state.step()
     assert rearranged == []
-    assert state.should_record_tensor is None or not bool(state.should_record_tensor)
+    assert state.should_record_tensor is not None
+    assert not bool(state.should_record_tensor)
     assert torch.equal(model_state.physical_to_logical_map, initial)
 
 
@@ -832,6 +839,10 @@ def test_initial_placement_file_rows(tmp_path):
     path = str(tmp_path / "plan.npz")
     p2l = np.array([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
     np.savez(path, phys2log=p2l, layer_ids=np.array([5, 7]), world_size=2)
+    no_world = str(tmp_path / "no_world.npz")
+    np.savez(no_world, phys2log=p2l, layer_ids=np.array([5, 7]))
+    with pytest.raises(ValueError, match="no 'world_size'"):
+        initial_placement.load(no_world)
     plan = initial_placement.load(path)
     assert plan.row(7, 4, 6, 2).tolist() == [0, 2, 0, 1, 3, 0]
     with pytest.raises(ValueError, match="EP size 2"):
@@ -844,3 +855,15 @@ def test_initial_placement_file_rows(tmp_path):
         plan.row(5, 3, 6, 2)
     assert initial_placement.resolve("plan.npz", (str(tmp_path),)) == path
     assert initial_placement.resolve("other.npz", (str(tmp_path),)) == "other.npz"
+
+
+def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
+    """A plan file the user points at wins over a shipped plan of that name."""
+    from vllm.distributed.eplb import initial_placement
+
+    shipped = tmp_path / "shipped"
+    shipped.mkdir()
+    np.savez(shipped / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
+    monkeypatch.chdir(tmp_path)
+    np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
+    assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"

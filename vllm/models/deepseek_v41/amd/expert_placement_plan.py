@@ -7,7 +7,8 @@ Input: the routed-expert counts of a serving run, `expert_counts_dp<r>.npz` of
 every DP rank (`VLLM_DSV41_EXPERT_COUNTS=<dir>`, `expert_counts`) or any npz
 with the same `counts_decode`, `counts_prefill`, `layer_ids` (and `draft_*`)
 arrays; several files are summed. Output: a plan file that
-`vllm.distributed.eplb.initial_placement` loads.
+`vllm.distributed.eplb.initial_placement` loads (the `draft_*` arrays are
+written for the DSpark draft but not loaded yet).
 
 Per layer, with `V[k, e]` the normalised load of logical expert `e` under
 objective `k` (`2d`: decode-only and prefill-carrying steps as two objectives,
@@ -41,7 +42,7 @@ import os
 
 import numpy as np
 
-from vllm.distributed.eplb.initial_placement import InitialPlacement
+from vllm.distributed.eplb.initial_placement import InitialPlacement, check_row
 
 TARGET_EXPERTS = 384
 DRAFT_EXPERTS = 128
@@ -297,10 +298,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     np.savez(args.out, note=np.str_(note), **plan)
     loaded = InitialPlacement(args.out)
-    for pre, rows in loaded.layers.items():
-        for i, row in rows.items():
-            n = TARGET_EXPERTS if not pre else DRAFT_EXPERTS
-            loaded.row(i, n, len(row), RANKS, draft=bool(pre))
+    for i, row in loaded.layers.items():
+        loaded.row(i, TARGET_EXPERTS, len(row), RANKS)
+    for i, row in zip(plan.get("draft_layer_ids", ()), plan.get("draft_phys2log", ())):
+        check_row(row, DRAFT_EXPERTS, RANKS, f"{args.out} draft layer {i}")
     print(f"wrote {args.out} (sha256 {loaded.sha})")
     for line in report(counts, plan, args.sim_steps, args.sim_tokens, args.seed):
         print(line)

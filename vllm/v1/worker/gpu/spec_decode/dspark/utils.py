@@ -55,10 +55,15 @@ def _get_dspark_parallel_config(
         )
 
     if enable_draft_eplb:
+        eplb_config = parallel_config.eplb_config
+        # The target's EPLB initial placement never applies to the draft.
+        if eplb_config.initial_placement is not None:
+            eplb_config = replace(eplb_config, initial_placement=None)
         return replace(
             parallel_config,
             pipeline_parallel_size=1,
             tensor_parallel_size=tensor_parallel_size,
+            eplb_config=eplb_config,
             enable_elastic_ep=False,
         )
 

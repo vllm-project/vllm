@@ -8,9 +8,9 @@ slots per rank, the physical numbering EPLB uses. A logical expert may hold
 several slots (replicas). Keys:
 
     phys2log [L, world_size * S] int, layer_ids [L]: the model's MoE layers
-    draft_phys2log, draft_layer_ids: the layers of a speculative draft
-        model, optional
-    world_size: the EP size the plan was made for (default 8)
+    world_size: the EP size the plan was made for
+
+Other arrays (e.g. a draft model's `draft_phys2log`) are ignored.
 """
 
 import functools
@@ -26,8 +26,9 @@ logger = init_logger(__name__)
 
 
 def resolve(path: str, search_dirs: Sequence[str] = ()) -> str:
-    """`path`, or the plan of that bare file name in `search_dirs`."""
-    if os.path.basename(path) == path:
+    """`path` if it exists, else the plan of that bare file name in
+    `search_dirs`."""
+    if not os.path.exists(path) and os.path.basename(path) == path:
         for d in search_dirs:
             shipped = os.path.join(d, path)
             if os.path.exists(shipped):
@@ -57,60 +58,50 @@ def check_row(row: np.ndarray, num_logical: int, world: int, what: str) -> np.nd
 
 
 class InitialPlacement:
-    """A plan file: `layers[prefix][layer_id] = phys2log`, `prefix` being ""
-    for the model and "draft_" for its draft."""
+    """A plan file: `layers[layer_id] = phys2log`."""
 
     def __init__(self, path: str) -> None:
         self.path = path
         with open(path, "rb") as f:
             self.sha = hashlib.sha256(f.read()).hexdigest()
         with np.load(path, allow_pickle=False) as z:
-            self.world = int(z["world_size"]) if "world_size" in z else 8
-            self.layers: dict[str, dict[int, np.ndarray]] = {}
-            for pre in ("", "draft_"):
-                if pre + "phys2log" not in z:
-                    if not pre:
-                        raise ValueError(f"expert plan {path}: no 'phys2log' array")
-                    continue
-                p2l, ids = z[pre + "phys2log"], z[pre + "layer_ids"]
-                if (
-                    p2l.ndim != 2
-                    or ids.shape != (p2l.shape[0],)
-                    or len(set(ids.tolist())) != len(ids)
-                ):
-                    raise ValueError(
-                        f"expert plan {path}: bad {pre}phys2log {p2l.shape} / "
-                        f"layer_ids {ids.shape}"
-                    )
-                self.layers[pre] = {int(i): np.asarray(r) for i, r in zip(ids, p2l)}
+            for key in ("phys2log", "layer_ids", "world_size"):
+                if key not in z:
+                    raise ValueError(f"expert plan {path}: no {key!r} array")
+            self.world = int(z["world_size"])
+            p2l, ids = z["phys2log"], z["layer_ids"]
+            if (
+                p2l.ndim != 2
+                or ids.shape != (p2l.shape[0],)
+                or len(set(ids.tolist())) != len(ids)
+            ):
+                raise ValueError(
+                    f"expert plan {path}: bad phys2log {p2l.shape} / "
+                    f"layer_ids {ids.shape}"
+                )
+            self.layers = {int(i): np.asarray(r) for i, r in zip(ids, p2l)}
         logger.info(
-            "EPLB initial placement %s sha256=%s: world %d, layers %s",
+            "EPLB initial placement %s sha256=%s: world %d, %d layers",
             path,
             self.sha[:16],
             self.world,
-            {pre or "model": len(rows) for pre, rows in self.layers.items()},
+            len(self.layers),
         )
 
     def row(
-        self,
-        layer_id: int,
-        num_logical: int,
-        num_physical: int,
-        world: int,
-        draft: bool = False,
+        self, layer_id: int, num_logical: int, num_physical: int, world: int
     ) -> np.ndarray:
         """The phys2log of one layer. A plan that does not fit the running
         model (EP size, slot count, expert count, a missing layer) raises."""
-        what = f"{self.path} {'draft ' if draft else ''}layer {layer_id}"
+        what = f"{self.path} layer {layer_id}"
         if self.world != world:
             raise ValueError(
                 f"expert plan {self.path}: made for EP size {self.world}, "
                 f"running EP size {world}"
             )
-        rows = self.layers.get("draft_" if draft else "")
-        if rows is None or layer_id not in rows:
+        if layer_id not in self.layers:
             raise ValueError(f"expert plan {what}: missing")
-        row = check_row(rows[layer_id], num_logical, world, what)
+        row = check_row(self.layers[layer_id], num_logical, world, what)
         if len(row) != num_physical:
             raise ValueError(
                 f"expert plan {what}: {len(row)} slots, but the model has "

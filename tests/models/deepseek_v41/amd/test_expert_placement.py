@@ -24,14 +24,26 @@ COUNTS = os.path.join(
 )
 
 
-def _experts(monkeypatch, plan: str | None, rank: int, redundant: int = 0):
-    """One MegaMoE layer (layer 7) of EP rank `rank` of 8."""
+def _experts(
+    monkeypatch,
+    plan: str | None,
+    rank: int,
+    redundant: int = 0,
+    fuse_shared: bool = False,
+    registered: list[int] | None = None,
+):
+    """One MegaMoE layer (layer 7) of EP rank `rank` of 8; `registered`
+    collects the experts-per-rank the AITER profile registration was asked
+    for."""
     monkeypatch.setattr(
         mega_moe,
         "get_ep_group",
         lambda: types.SimpleNamespace(rank_in_group=rank, world_size=8),
     )
-    monkeypatch.setattr(mega_moe, "_register_aiter_profile", lambda *a: False)
+    calls = registered if registered is not None else []
+    monkeypatch.setattr(
+        mega_moe, "_register_aiter_profile", lambda epr, *a: calls.append(epr)
+    )
     parallel_config = types.SimpleNamespace(
         enable_eplb=plan is not None or redundant > 0,
         eplb_config=EPLBConfig(initial_placement=plan),
@@ -51,8 +63,28 @@ def _experts(monkeypatch, plan: str | None, rank: int, redundant: int = 0):
         hidden_size=64,
         intermediate_size=64,
         swiglu_limit=10.0,
+        fuse_shared_expert=fuse_shared,
         prefix=prefix,
     )
+
+
+@pytest.mark.parametrize(
+    ("plan", "redundant", "fuse_shared", "expected"),
+    [
+        (None, 0, False, []),
+        ("expert_plan_S49.npz", 8, False, [49]),
+        (None, 0, True, [49]),
+        ("expert_plan_S49.npz", 8, True, [50]),
+    ],
+)
+def test_aiter_profile_keyed_on_aiter_slots(
+    monkeypatch, plan, redundant, fuse_shared, expected
+):
+    """The profile registration asks for the experts per rank AITER sees,
+    the fused shared expert's slot included."""
+    registered: list[int] = []
+    _experts(monkeypatch, plan, 0, redundant, fuse_shared, registered)
+    assert registered == expected
 
 
 def test_shipped_plan_resolves_and_fits():
@@ -60,8 +92,8 @@ def test_shipped_plan_resolves_and_fits():
         initial_placement.resolve("expert_plan_S49.npz", (PLACEMENT_DIR,))
     )
     assert plan.path == SHIPPED and plan.world == 8
-    assert sorted(plan.layers[""]) == list(range(40))
-    assert sorted(plan.layers["draft_"]) == [40, 41, 42]
+    # the DSpark draft rows the planner also writes are not loaded
+    assert sorted(plan.layers) == list(range(40))
     for layer in range(40):
         assert len(plan.row(layer, 384, 392, 8)) == 392
     with pytest.raises(ValueError, match="set num_redundant_experts to 8"):
@@ -213,8 +245,8 @@ def test_expert_counts_opt_in(monkeypatch):
     """`VLLM_DSV41_EXPERT_COUNTS` picks the counting model state and the
     MegaMoE count hook; unset, neither runs."""
     from vllm.models.deepseek_v41.amd.model import DeepseekV41LLMForCausalLM
-    from vllm.models.deepseek_v41.amd.vl_model import DeepseekV41ForCausalLM
     from vllm.models.deepseek_v41.amd.model_state import DeepseekV41RocmModelState
+    from vllm.models.deepseek_v41.amd.vl_model import DeepseekV41ForCausalLM
 
     monkeypatch.delenv("VLLM_DSV41_EXPERT_COUNTS", raising=False)
     rocm_state = DeepseekV41RocmModelState

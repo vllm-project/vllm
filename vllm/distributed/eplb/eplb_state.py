@@ -639,7 +639,12 @@ class EplbState:
             device=self.device,
         )
         expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
-        self.expert_load_window_size = self.parallel_config.eplb_config.window_size
+        # Only rearrangement reads the window; a static placement keeps one step.
+        self.expert_load_window_size = (
+            self.parallel_config.eplb_config.window_size
+            if self.parallel_config.eplb_config.rebalance
+            else 1
+        )
         expert_load_window = torch.zeros(
             (
                 self.expert_load_window_size,

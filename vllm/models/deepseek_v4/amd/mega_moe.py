@@ -126,13 +126,14 @@ def _eplb_place_experts_kernel(
 
 
 # AITER's tuned MegaMoE profile for DeepSeek-V4.1-Flash on EP8 is keyed on 48
-# experts per rank; one replica slot per rank (49) runs the same tuning.
+# experts per rank; one replica slot per rank (49, or 50 with the fused shared
+# expert slot) runs the same tuning.
 _AITER_PROFILE = "v41_flash_ep8"
-_AITER_PROFILE_EPR = (49,)
+_AITER_PROFILE_EPR = (49, 50)
 
 
 def _register_aiter_profile(experts_per_rank: int, hidden: int, inter: int) -> bool:
-    """Give MegaMoE's replica-slot geometry (49 experts per rank) AITER's
+    """Give MegaMoE's replica-slot geometry (49 or 50 experts per rank) AITER's
     tuned EP8 profile of DeepSeek-V4.1-Flash, which AITER keys on 48 experts
     per rank only. Runs before the MegaMoE runtimes are built; a no-op for
     other geometries or an AITER that already matches (ROCm/aiter#8453 adds
@@ -225,9 +226,10 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         self.prefix = prefix
         self.eplb_state = EplbLayerState()
         self.phys2log = phys2log
-        if self.num_routed_local_experts != self.num_logical_experts // self.ep_size:
+        # Keyed on the slots AITER sees, the fused shared expert's included.
+        if self.num_local_experts != self.num_logical_experts // self.ep_size:
             _register_aiter_profile(
-                self.num_routed_local_experts, hidden_size, intermediate_size
+                self.num_local_experts, hidden_size, intermediate_size
             )
         self._count_experts = bool(envs.VLLM_DSV41_EXPERT_COUNTS)
 

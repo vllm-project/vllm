@@ -112,6 +112,29 @@ def test_dspark_parallel_config_can_disable_draft_eplb():
     assert target_config.eplb_config.initial_placement == "p.npz"
 
 
+def test_dspark_parallel_config_drops_initial_placement_with_draft_eplb(monkeypatch):
+    """A DSpark draft that registers with EPLB keeps the target's EPLB
+    settings but never loads the target's placement plan."""
+    import vllm.v1.worker.gpu.spec_decode.dspark.utils as dspark_utils
+
+    monkeypatch.setattr(dspark_utils, "dspark_draft_supports_eplb", lambda _: True)
+    target_config = _FakeParallelConfig(
+        eplb_config=_FakeEPLBConfig(num_redundant_experts=32, initial_placement="p.npz")
+    )
+    draft_config = _get_dspark_parallel_config(
+        target_config,
+        tensor_parallel_size=4,
+        draft_model_config=_FakeModelConfig(
+            hf_config=_FakeHFConfig(model_type="deepseek_v41")
+        ),
+    )
+
+    assert draft_config.enable_eplb
+    assert draft_config.eplb_config.num_redundant_experts == 32
+    assert draft_config.eplb_config.initial_placement is None
+    assert target_config.eplb_config.initial_placement == "p.npz"
+
+
 @pytest.mark.parametrize("pcp_size", [1, 4])
 @pytest.mark.parametrize("dcp_size", [1, 4])
 @pytest.mark.parametrize("use_mla", [False, True])
