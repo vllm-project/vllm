@@ -38,7 +38,6 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
 )
 from vllm.platforms import current_platform
-from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
@@ -68,19 +67,16 @@ from vllm.v1.worker.workspace import current_workspace_manager
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_flashinfer import (
-    GROUP_SIZE,
-    _zero_partial_tail_kernel,
-    get_workspace_size,
+    QSAPrimTSMetadata,
+    build_qsa_primts_metadata,
     is_flashinfer_qsa_supported,
-    qsa_sparse_paged_prefill,
+    qsa_primts_workspace_size,
+    run_qsa_primts,
+    zero_partial_tail,
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
-    QSAPrimTSMetadata,
-    build_qsa_nvfp4_primts_metadata,
-    qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
-    qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
 from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
@@ -160,20 +156,6 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
 
 
 @dataclass
-class Qwen4ExpQSAFlashInferPrefillMetadata:
-    """FlashInfer inputs for the prefill rows."""
-
-    # [num_prefills]
-    seq_lens: torch.Tensor
-    # Offsets of the routes over the prefill rows.
-    qo_indptr: torch.Tensor
-    block_size: int
-    max_seq_len_kv: int
-    # The largest step's, so the caching allocator reuses one block.
-    workspace_size: int
-
-
-@dataclass
 class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     num_actual_tokens: int
     max_query_len: int
@@ -182,8 +164,8 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     # Decode requests lead the batch.
     num_decodes: int
     num_decode_tokens: int
-    flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
-    nvfp4_primts: QSAPrimTSMetadata | None = None
+    # The step's PrimTS plan: every row for NVFP4, the prefill rows otherwise.
+    primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
 
 
@@ -212,15 +194,22 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             vllm_config.parallel_config
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
-        self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
-            kv_cache_spec.dtype,
-            self.block_size,
-            block_topk,
-            kv_cache_spec.head_size,
-            num_heads,
-            kv_cache_spec.num_kv_heads,
+        # SM100 runs NVFP4 on PrimTS (SM89-90 use FlashInfer's default paged
+        # kernel, SM11x-12x the Triton split-K kernel); BF16/FP8 run prefill
+        # rows on PrimTS where it supports the geometry.
+        self.use_primts = (
+            current_platform.is_device_capability_family(100)
+            if self.is_nvfp4
+            else is_flashinfer_qsa_supported(
+                kv_cache_spec.dtype,
+                self.block_size,
+                block_topk,
+                kv_cache_spec.head_size,
+                num_heads,
+                kv_cache_spec.num_kv_heads,
+            )
         )
-        if not self.use_flashinfer and not self.is_nvfp4:
+        if not self.use_primts:
             return
         page_size = kv_cache_spec.block_size
         self.max_seq_len_kv = (
@@ -230,47 +219,42 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self.num_heads = num_heads
         self.block_topk = block_topk
         self.max_decode_query_len = 1 + vllm_config.num_speculative_tokens
-        if self.is_nvfp4:
-            if not current_platform.is_device_capability_family(100):
-                return
-            # Eager plans are bounded separately from CUDA Graph-owned plans.
-            num_layers = len(self.layer_names)
-            self.eager_plan_limit = 2 * num_layers
-            self.prefill_plan_limit = 4 * num_layers
-            max_bytes = qsa_nvfp4_max_workspace_size(
-                scheduler_config.max_num_batched_tokens,
-                scheduler_config.max_num_seqs,
-                self.max_decode_query_len,
-                vllm_config.compilation_config.cudagraph_capture_sizes or [],
-                num_heads,
-                kv_cache_spec.num_kv_heads,
-                kv_cache_spec.head_size,
-                page_size,
-                self.max_seq_len_kv,
-                block_topk,
-                self.block_size,
-                device,
-            )
-            self._primts_ws_bytes = max_bytes
-            current_workspace_manager().get_persistent(
-                "qsa_nvfp4_primts_workspace",
-                (max_bytes,),
-                torch.uint8,
-                zero_init=True,
-            )
-            return
-        self.workspace_size = get_workspace_size(
+        # NVFP4 rows are uint8; an FP8 cache is uint8 storage of e4m3 bytes.
+        self.kv_dtype = (
+            torch.uint8
+            if self.is_nvfp4
+            else torch.float8_e4m3fn
+            if kv_cache_spec.dtype == torch.uint8
+            else kv_cache_spec.dtype
+        )
+        self.max_capture_rows = max(
+            vllm_config.compilation_config.cudagraph_capture_sizes or [0]
+        )
+        self.primts_workspace_bytes = qsa_primts_workspace_size(
             scheduler_config.max_num_batched_tokens,
             scheduler_config.max_num_seqs,
+            self.max_decode_query_len,
+            vllm_config.compilation_config.cudagraph_capture_sizes or [],
             num_heads,
             kv_cache_spec.num_kv_heads,
             kv_cache_spec.head_size,
             page_size,
             self.max_seq_len_kv,
-            self.block_size,
             block_topk,
-            kv_cache_spec.dtype,
+            self.block_size,
+            self.kv_dtype,
             device,
+        )
+        self._primts_workspace()
+
+    def _primts_workspace(self) -> torch.Tensor:
+        # Keyed by size: KV cache groups with different shapes or dtypes size
+        # their own buffer; groups of equal size share one.
+        return current_workspace_manager().get_persistent(
+            ("qsa_primts_workspace", self.primts_workspace_bytes),
+            (self.primts_workspace_bytes,),
+            torch.uint8,
+            zero_init=True,
         )
 
     def build(
@@ -293,66 +277,40 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             slot_mapping=cm.slot_mapping,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
-            flashinfer_prefill=None,
             seq_lens=cm.seq_lens[: cm.num_reqs],
         )
-        if self.is_nvfp4 and cm.num_actual_tokens:
-            spec = cast(AttentionSpec, self.kv_cache_spec)
+        if not self.use_primts or not cm.num_actual_tokens:
+            return metadata
+        if self.is_nvfp4:
+            query_offsets = cm.query_start_loc_cpu[: cm.num_reqs + 1].tolist()
+            rows = cm.num_actual_tokens
             is_prefill = cm.max_query_len > self.max_decode_query_len
-            # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel
-            # and SM11x-12x the Triton split-K kernel.
-            if not current_platform.is_device_capability_family(100):
+        else:  # prefill rows only
+            if fast_build or num_prefills == 0:
                 return metadata
-            metadata.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
-                cm.query_start_loc_cpu[: cm.num_reqs + 1].tolist(),
-                self.num_heads,
-                spec.num_kv_heads,
-                spec.head_size,
-                spec.block_size,
-                min(
-                    cm.block_table_tensor.shape[1] * spec.block_size,
-                    self.max_seq_len_kv,
-                ),
-                self.block_topk,
-                self.block_size,
-                self.device,
-                is_prefill,
-                self.eager_plan_limit,
-                self.prefill_plan_limit,
-                num_tokens=cm.num_actual_tokens,
-                cache_group=tuple(self.layer_names),
-                workspace_buffer=current_workspace_manager().get_persistent(
-                    "qsa_nvfp4_primts_workspace",
-                    (self._primts_ws_bytes,),
-                    torch.uint8,
-                    zero_init=True,
-                ),
-            )
-            return metadata
-        if not self.use_flashinfer or fast_build or num_prefills == 0:
-            return metadata
-        query_start_loc = cm.query_start_loc_cpu[num_decodes : cm.num_reqs + 1]
-        from flashinfer.attention.prims_ts import make_q_token_kv_block_sparse_qo_indptr
-
-        qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
-            query_start_loc - num_decode_tokens,
-            num_prefill_tokens,
-            group_size=GROUP_SIZE,
-            device="cpu",
-        )
-        # A fresh pinned tensor per step: async scheduling builds the next step
-        # while this copy may still be in flight.
-        qo_indptr = qo_indptr.pin_memory().to(self.device, non_blocking=True)
-        return replace(
-            metadata,
-            flashinfer_prefill=Qwen4ExpQSAFlashInferPrefillMetadata(
-                seq_lens=cm.seq_lens[num_decodes : cm.num_reqs],
-                qo_indptr=qo_indptr,
-                block_size=self.block_size,
-                max_seq_len_kv=self.max_seq_len_kv,
-                workspace_size=self.workspace_size,
+            query_start_loc = cm.query_start_loc_cpu[num_decodes : cm.num_reqs + 1]
+            query_offsets = (query_start_loc - num_decode_tokens).tolist()
+            rows = num_prefill_tokens
+            is_prefill = True
+        spec = cast(AttentionSpec, self.kv_cache_spec)
+        metadata.primts = build_qsa_primts_metadata(
+            query_offsets,
+            rows,
+            is_prefill,
+            num_heads=self.num_heads,
+            num_kv_heads=spec.num_kv_heads,
+            head_dim=spec.head_size,
+            page_size=spec.block_size,
+            max_seq_len=min(
+                cm.block_table_tensor.shape[1] * spec.block_size, self.max_seq_len_kv
             ),
+            block_topk=self.block_topk,
+            block_size=self.block_size,
+            kv_dtype=self.kv_dtype,
+            workspace_buffer=self._primts_workspace(),
+            max_capture_rows=self.max_capture_rows,
         )
+        return metadata
 
     def update_block_table(
         self,
@@ -537,40 +495,38 @@ class Qwen4ExpQSAImpl(
                     output_gate,
                 )
                 return output
-            primts_meta = nvidia_metadata.nvfp4_primts
+            primts_meta = nvidia_metadata.primts
             if primts_meta is not None:
                 assert nvidia_metadata.seq_lens is not None
                 # Clear K/V together using the written extent, not an MTP
                 # reused position.
-                _zero_partial_tail_kernel[(nvidia_metadata.seq_lens.numel(),)](
+                zero_partial_tail(
                     kv_cache,
                     attn_metadata.block_table,
                     nvidia_metadata.seq_lens,
-                    kv_cache.stride(0),
-                    kv_cache.stride(1),
-                    kv_cache.stride(2),
-                    attn_metadata.block_table.stride(0),
-                    PAGE_SIZE=kv_cache.shape[2],
-                    NUM_KV_HEADS=kv_cache.shape[1],
-                    ROW=kv_cache.shape[-1],
-                    ROW_BLOCK=triton.next_power_of_2(kv_cache.shape[-1]),
-                    KV_BLOCK=layer.indexer.compress_ratio,
-                    launch_pdl=current_platform.is_arch_support_pdl(),
+                    layer.indexer.compress_ratio,
                 )
-                qsa_nvfp4_primts_attention(
+                # skip_topk layers attend one query per route.
+                if layer.indexer.skip_topk:
+                    wrapper = primts_meta.single_query_wrapper
+                    qo_indptr = primts_meta.single_query_qo_indptr
+                    assert qo_indptr is not None
+                else:
+                    wrapper, qo_indptr = primts_meta.wrapper, primts_meta.qo_indptr
+                k_cache, v_cache = kv_cache.split(self.cache_head_size, dim=-1)
+                run_qsa_primts(
+                    wrapper,
+                    qo_indptr,
                     query,
-                    key_cache,
-                    value_cache,
-                    block_indices,
+                    k_cache,
+                    v_cache,
                     attn_metadata.block_table,
+                    block_indices,
                     token_to_req,
                     positions,
-                    primts_meta,
-                    layer.indexer.compress_ratio,
-                    use_prefill_config,
                     out,
                     output_gate,
-                    force_single_query=layer.indexer.skip_topk,
+                    sm_scale=self.scale,
                 )
                 return output
             qsa_nvfp4_paged_attention(
@@ -605,8 +561,8 @@ class Qwen4ExpQSAImpl(
             if num_decode_tokens == num_tokens:
                 return output
             prefill_rows = slice(num_decode_tokens, num_tokens)
-            flashinfer_prefill = nvidia_metadata.flashinfer_prefill
-            if flashinfer_prefill is None:
+            primts_meta = nvidia_metadata.primts
+            if primts_meta is None:
                 self.attend(
                     layer,
                     query[prefill_rows],
@@ -620,27 +576,37 @@ class Qwen4ExpQSAImpl(
                     positions=positions[prefill_rows],
                 )
             else:
+                assert nvidia_metadata.seq_lens is not None
+                block_table = nvidia_metadata.block_table
+                num_decodes = nvidia_metadata.num_decodes
+                zero_partial_tail(
+                    kv_cache,
+                    block_table[num_decodes:],
+                    nvidia_metadata.seq_lens[num_decodes:],
+                    layer.indexer.compress_ratio,
+                )
                 k_scale = v_scale = 1.0
                 if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
                     k_scale = cast(float, layer._k_scale_float)
                     v_scale = cast(float, layer._v_scale_float)
-                qsa_sparse_paged_prefill(
+                if kv_cache.dtype == torch.uint8:
+                    kv_cache = kv_cache.view(torch.float8_e4m3fn)
+                k_cache, v_cache = kv_cache.split(kv_cache.shape[-1] // 2, dim=-1)
+                run_qsa_primts(
+                    primts_meta.wrapper,
+                    primts_meta.qo_indptr,
                     query[prefill_rows],
-                    kv_cache,
-                    nvidia_metadata.block_table,
-                    nvidia_metadata.num_decodes,
-                    flashinfer_prefill.seq_lens,
+                    k_cache,
+                    v_cache,
+                    block_table,
                     block_indices[prefill_rows],
                     token_to_req[prefill_rows],
                     positions[prefill_rows],
-                    flashinfer_prefill.qo_indptr,
-                    flashinfer_prefill.block_size,
-                    flashinfer_prefill.max_seq_len_kv,
-                    flashinfer_prefill.workspace_size,
-                    self.scale,
-                    output_gate[prefill_rows],
                     out[prefill_rows],
-                    k_scale=k_scale,
+                    output_gate[prefill_rows],
+                    # Per-tensor K/V dequantization: K folds into the softmax
+                    # scale, V scales the output. Both are 1 for a BF16 cache.
+                    sm_scale=self.scale * k_scale,
                     v_scale=v_scale,
                 )
             return output
@@ -1032,17 +998,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
                 if self.flashinfer_qsa_supported:
-                    logits_bytes += get_workspace_size(
+                    # BF16/FP8 Q matches the cache's dtype.
+                    logits_bytes += qsa_primts_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
                         cfg.scheduler_config.max_num_seqs,
+                        1,
+                        [],
                         self.num_heads,
                         self.num_kv_heads,
                         self.head_dim,
                         block_size,
                         cdiv(cfg.model_config.max_model_len, block_size) * block_size,
-                        self.indexer.compress_ratio,
                         self.block_topk,
-                        self.kv_cache_torch_dtype,
+                        self.indexer.compress_ratio,
+                        self.q_dtype,
                         output.device,
                     )
             _ = torch.empty(

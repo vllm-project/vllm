@@ -4,7 +4,6 @@
 import dataclasses
 import itertools
 import math
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +24,11 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
+from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
+    build_qsa_primts_metadata,
+    qsa_primts_workspace_size,
+    run_qsa_primts,
+)
 from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -531,7 +535,7 @@ def nvfp4_reader_inputs():
     logical = _expand_qsa_indices_reference(blocks, positions, positions + 1, 4, 16)
     packed = torch.cat((logical, (logical >= 0).sum(-1, keepdim=True).int()), dim=1)
     workspace = torch.zeros(
-        qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
+        qsa_primts_workspace_size(
             max_num_batched_tokens=8,
             max_num_seqs=2,
             max_decode_query_len=5,
@@ -542,7 +546,8 @@ def nvfp4_reader_inputs():
             page_size=16,
             max_seq_len=48,
             block_topk=4,
-            compress_ratio=4,
+            block_size=4,
+            kv_dtype=torch.uint8,
             device=k.device,
         ),
         dtype=torch.uint8,
@@ -563,6 +568,24 @@ def nvfp4_reader_inputs():
         blocks=blocks,
         logical=logical,
         packed=packed,
+    )
+
+
+def _nvfp4_primts_metadata(offsets, rows, is_prefill, **kwargs):
+    """Plan the reader fixture's geometry: 4/2 heads, D256, page 16, 48 tokens."""
+    return build_qsa_primts_metadata(
+        offsets,
+        rows,
+        is_prefill,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=256,
+        page_size=16,
+        max_seq_len=48,
+        block_topk=4,
+        block_size=4,
+        kv_dtype=torch.uint8,
+        **kwargs,
     )
 
 
@@ -588,74 +611,45 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
     out = torch.empty_like(data["q"])
 
     def build_metadata(offsets):
-        return qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+        return _nvfp4_primts_metadata(
             offsets,
-            4,
-            data["k"].shape[2],
-            256,
-            data["k"].shape[1],
-            data["table"].shape[1] * data["k"].shape[1],
-            4,
-            4,
-            data["q"].device,
+            offsets[-1],
             is_prefill,
-            8,
-            2,
             workspace_buffer=data["workspace"],
         )
 
     metadata = build_metadata([0, 5, 8])
-    plans_before = len(qsa_nvfp4_ops._primts_plans)
 
     def run():
-        qsa_nvfp4_ops.qsa_nvfp4_primts_attention(
+        run_qsa_primts(
+            metadata.wrapper,
+            metadata.qo_indptr,
             data["q"],
-            data["k"],
-            data["v"],
-            data["blocks"],
+            data["k"].transpose(1, 2),
+            data["v"].transpose(1, 2),
             data["table"],
+            data["blocks"],
             data["token_to_req"],
             data["positions"],
-            metadata,
-            4,
-            is_prefill,
             out,
             data["gate"],
+            sm_scale=256**-0.5,
         )
 
     run()
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+    # The step's wrapper serves every layer: each passes its own K/V.
+    prepared = metadata.wrapper.prepared_plan
+    for _ in range(4):
+        k = data["k"]
+        data["k"] = torch.empty_strided(
+            k.shape, k.stride(), dtype=k.dtype, device=k.device
+        ).copy_(k)
+        run()
+    assert metadata.wrapper.prepared_plan is prepared
     if is_prefill:
-        prefills_after = len(qsa_nvfp4_ops._primts_prefill_plans)
-        misses = qsa_nvfp4_ops.qsa_nvfp4_workspace_size.cache_info().misses
-        for _ in range(128):
-            metadata = build_metadata([0, 5, 8])
-            run()
-            assert metadata._qo_indptr is None
-        assert len(qsa_nvfp4_ops._primts_prefill_plans) == prefills_after
-        assert qsa_nvfp4_ops.qsa_nvfp4_workspace_size.cache_info().misses == misses
-        # Different layer bindings must obey the prefill limit without evicting decode.
-        for _ in range(4):
-            data["k"] = data["k"].clone()
-            run()
-        assert len(qsa_nvfp4_ops._primts_prefill_plans) <= metadata.prefill_plan_limit
-        assert len(qsa_nvfp4_ops._primts_plans) == plans_before
-        retained = set(qsa_nvfp4_ops._primts_prefill_plans)
-        metadata = build_metadata([0, 5, 8])
-        metadata.cache_group = ("other-cache-group",)
-        for _ in range(4):
-            data["k"] = data["k"].clone()
-            run()
-        assert retained <= qsa_nvfp4_ops._primts_prefill_plans.keys()
-        assert (
-            sum(
-                key[0] == metadata.cache_group
-                for key in qsa_nvfp4_ops._primts_prefill_plans
-            )
-            <= metadata.prefill_plan_limit
-        )
         data["q"].mul_(0.5)
         data["gate"].neg_()
         run()
@@ -663,12 +657,6 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
             out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
         )
         return
-    plans_after = len(qsa_nvfp4_ops._primts_plans)
-    for _ in range(128):
-        metadata = build_metadata([0, 5, 8])
-        run()
-        assert metadata._qo_indptr is None
-    assert len(qsa_nvfp4_ops._primts_plans) == plans_after
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -835,8 +823,7 @@ def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_
         slot_mapping=empty,
         num_decodes=0,
         num_decode_tokens=0,
-        flashinfer_prefill=None,
-        nvfp4_primts=primts_metadata,
+        primts=primts_metadata,
         seq_lens=seq_lens,
     )
 
@@ -900,25 +887,14 @@ def test_qsa_nvfp4_dirty_tail_and_padding(
     data["blocks"][active_rows:] = -1
     data["token_to_req"][active_rows:] = 0
     seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
-    metadata = qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+    metadata = _nvfp4_primts_metadata(
         offsets,
-        4,
-        2,
-        256,
-        16,
-        48,
-        4,
-        4,
-        data["q"].device,
+        8,
         is_prefill,
-        2,
-        4,
-        num_tokens=8,
-        cache_group=("dirty-tail", batch, str(is_prefill)),
         workspace_buffer=data["workspace"],
     )
     if batch != "normal":
-        assert metadata.group == 1 and metadata.routes == 8
+        assert metadata.group == 1
     out = torch.empty_like(data["q"])
 
     run = _nvfp4_owner_runner(data, metadata, seq_lens, is_prefill, out, nvfp4_owner)
@@ -961,30 +937,15 @@ def test_qsa_nvfp4_grouped_graph_padding(nvfp4_reader_inputs, nvfp4_owner):
     """Replay a grouped graph after requests become padding, without new offsets."""
     data = nvfp4_reader_inputs
     device = data["q"].device
-    metadata = qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+    metadata = _nvfp4_primts_metadata(
         [0, 5, 8],
-        4,
-        2,
-        256,
-        16,
-        48,
-        4,
-        4,
-        device,
+        8,
         False,
-        2,
-        4,
-        cache_group=("grouped-padding",),
         workspace_buffer=data["workspace"],
+        group_size=2,
     )
-    offsets = (0, 2, 4, 5, 7, 8)
-    metadata = replace(
-        metadata,
-        group=2,
-        routes=5,
-        offsets=offsets,
-        query_layout=offsets,
-    )
+    assert metadata.qo_indptr is not None
+    assert metadata.qo_indptr.tolist() == [0, 2, 4, 5, 7, 8]
     seq_lens = torch.tensor([7, 34], dtype=torch.int32, device=device)
     out = torch.empty_like(data["q"])
 
@@ -1064,13 +1025,11 @@ def test_qsa_primts_mtp_reuses_compacted_selection(
             config,
             torch.device("cuda"),
         )
-        assert builder.eager_plan_limit == 2
-        assert builder.prefill_plan_limit == 4
         metadata = builder.build(0, common)
     finally:
         if not was_init:
             reset_workspace_manager()
-    assert metadata.nvfp4_primts is not None
+    assert metadata.primts is not None
     owner.topk_indices_buffer[:8].copy_(data["blocks"])
     owner.topk_positions_buffer[:8].copy_(data["positions"])
     out = torch.empty_like(data["q"])
@@ -1101,21 +1060,11 @@ def test_qsa_primts_mtp_reuses_compacted_selection(
         slot_mapping=empty,
         num_decodes=3,
         num_decode_tokens=3,
-        flashinfer_prefill=None,
         seq_lens=common.seq_lens,
-        nvfp4_primts=qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+        primts=_nvfp4_primts_metadata(
             [0, 1, 2, 3],
-            4,
-            data["k"].shape[2],
-            256,
-            data["k"].shape[1],
-            data["table"].shape[1] * data["k"].shape[1],
-            4,
-            4,
-            data["q"].device,
+            3,
             False,
-            8,
-            2,
             workspace_buffer=data["workspace"],
         ),
     )
@@ -2214,13 +2163,7 @@ def test_qsa_flashinfer_prefill_correctness(
     """FlashInfer prefill matches the dense reference. Slots past each sequence
     hold NaN, like stale bytes of another cache group. The FP8 case takes FP8
     Q over an FP8 cache with non-unit K/V scales."""
-    from flashinfer.attention.prims_ts import make_q_token_kv_block_sparse_qo_indptr
-
-    from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import (
-        GROUP_SIZE,
-        get_workspace_size,
-        qsa_sparse_paged_prefill,
-    )
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import zero_partial_tail
 
     generator = torch.Generator(device="cuda").manual_seed(0)
     head_dim, page_size, budget, ratio, pages = 256, 1600, 2048, 4, 4
@@ -2313,43 +2256,52 @@ def test_qsa_flashinfer_prefill_correctness(
         v_scale,
     ) * torch.sigmoid(output_gate.float())
 
-    qo_indptr = make_q_token_kv_block_sparse_qo_indptr(
-        torch.tensor([0, *itertools.accumulate(query_lens)]),
-        num_rows,
-        group_size=GROUP_SIZE,
+    fp8_dtype = torch.float8_e4m3fn
+    kv_dtype = fp8_dtype if fp8 else torch.bfloat16
+    geometry = dict(
+        num_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        max_seq_len=max_seq_len_kv,
+        block_topk=budget // ratio,
+        block_size=ratio,
+        kv_dtype=kv_dtype,
+    )
+    workspace = torch.zeros(
+        qsa_primts_workspace_size(
+            num_rows, len(requests), 1, [], **geometry, device=torch.device("cuda")
+        ),
+        dtype=torch.uint8,
         device="cuda",
     )
+    metadata = build_qsa_primts_metadata(
+        [0, *itertools.accumulate(query_lens)],
+        num_rows,
+        True,
+        **geometry,
+        workspace_buffer=workspace,
+    )
+    # The serving cache stores FP8 as uint8; the tail is zeroed in place.
+    kv_cache = (kv_rows.view(torch.uint8) if fp8 else kv_rows).transpose(1, 2)
+    zero_partial_tail(kv_cache, block_table[num_decodes:], seq_lens, ratio)
+    if fp8:
+        kv_cache = kv_cache.view(fp8_dtype)
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
     actual = torch.full_like(output_gate, torch.nan)
-    qsa_sparse_paged_prefill(
+    run_qsa_primts(
+        metadata.wrapper,
+        metadata.qo_indptr,
         q,
-        # The serving cache stores FP8 as uint8.
-        (kv_rows.view(torch.uint8) if fp8 else kv_rows).transpose(1, 2),
+        k_cache,
+        v_cache,
         block_table,
-        num_decodes,
-        seq_lens,
         block_indices,
         token_to_req,
         positions,
-        qo_indptr,
-        ratio,
-        max_seq_len_kv,
-        get_workspace_size(
-            num_rows,
-            len(requests),
-            heads,
-            kv_heads,
-            head_dim,
-            page_size,
-            max_seq_len_kv,
-            ratio,
-            budget // ratio,
-            torch.uint8 if fp8 else torch.bfloat16,
-            torch.device("cuda"),
-        ),
-        scale,
-        output_gate,
         actual,
-        k_scale=k_scale,
+        output_gate,
+        sm_scale=scale * k_scale,
         v_scale=v_scale,
     )
     # FP8 MMAs round beyond the FP8 inputs the reference sees.
