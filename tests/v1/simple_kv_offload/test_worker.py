@@ -21,7 +21,6 @@ from vllm.platforms import current_platform
 if not current_platform.is_cuda_alike():
     pytest.skip("Requires CUDA or ROCm", allow_module_level=True)
 
-from tests.v1.attention.utils import dense_kv_cache_tensor, dense_kv_cache_views
 from tests.v1.core.utils import (
     get_kv_cache_configs,
     new_kv_cache_layer,
@@ -52,9 +51,11 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    KVCaches,
     KVCacheSpec,
     KVCacheTensor,
     MLAAttentionSpec,
+    compute_layout_strides,
 )
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
@@ -98,6 +99,53 @@ def _make_worker(
     return SimpleCPUOffloadWorker(None, kv_cache_config, cpu_capacity_bytes)
 
 
+def _allocate_pages(
+    names: list[str], num_blocks: int, padding: int = 0
+) -> tuple[KVCacheConfig, KVCaches]:
+    """`names` in one cache group, back to back, one BLOCK_BYTES page per
+    block each; `padding` spare bytes follow the last layer."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    assert spec.page_size_bytes == BLOCK_BYTES
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(names) * num_blocks * BLOCK_BYTES + padding,
+                layers=names,
+                layer_stride=num_blocks * BLOCK_BYTES,
+                block_stride=BLOCK_BYTES,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group_from_specs(dict.fromkeys(names, spec))],
+    )
+    return config, allocate_kv_cache(config, torch.device("cuda"), KVCacheLayout.LBNHC)
+
+
+def _allocate_dense(
+    spec: KVCacheSpec, num_blocks: int, num_layers: int, layout: KVCacheLayout
+) -> tuple[KVCacheConfig, KVCaches]:
+    """`num_layers` layers of `spec` in one dense allocation, laid out by `layout`."""
+    names = [f"layer.{i}" for i in range(num_layers)]
+    layer_stride, block_stride, *_ = compute_layout_strides(
+        spec, num_blocks, num_layers, layout
+    )
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=num_layers * num_blocks * spec.page_size_bytes,
+                layers=names,
+                layer_stride=layer_stride,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group_from_specs(dict.fromkeys(names, spec))],
+    )
+    return config, allocate_kv_cache(config, torch.device("cuda"), layout)
+
+
 def _make_backend() -> tuple[DmaCopyBackend, torch.Tensor, torch.Tensor]:
     gpu = {"k": torch.zeros((NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cuda")}
     cpu = {
@@ -129,28 +177,18 @@ def active_cpu_offload_connector(dist_init):
             },
         ),
     )
-    gpu = torch.zeros((NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cuda")
-    cache_config = KVCacheConfig(
-        num_blocks=NUM_BLOCKS,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=gpu.nbytes,
-                layers=["k"],
-                layer_stride=gpu.nbytes,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    )
+    cache_config, kv_caches = _allocate_pages(["k"], NUM_BLOCKS)
+    gpu = kv_caches.pools[0].view(NUM_BLOCKS, BLOCK_BYTES)
     ensure_kv_transfer_initialized(config, cache_config)
     connector = get_kv_transfer_group()
     assert isinstance(connector, SimpleCPUOffloadConnector)
     worker = connector.worker_handler
     assert worker is not None
     try:
-        active = ActiveKVConnector(config, {"k": gpu})
+        active = ActiveKVConnector(config, kv_caches)
         assert worker.cpu_kv_caches is not None
-        yield active, connector, gpu, worker.cpu_kv_caches["k"]
+        (cpu,) = worker.cpu_kv_caches.values()
+        yield active, connector, gpu, cpu
     finally:
         ensure_kv_transfer_shutdown()
 
@@ -386,31 +424,15 @@ def test_register_shared_kv_cache_storage(monkeypatch, layout: KVCacheLayout):
         head_size=2,
         dtype=torch.float16,
     )
-    raw = torch.zeros(
-        num_blocks * num_layers * spec.page_size_bytes,
-        dtype=torch.int8,
-        device="cuda",
-    )
-    caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
-    layer_names = [f"layer.{i}" for i in range(num_layers)]
-    cache_config = MagicMock(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            dense_kv_cache_tensor(
-                raw, spec, num_blocks, num_layers, layout, layer_names
-            )
-        ],
-    )
+    kv_cache_config, kv_caches = _allocate_dense(spec, num_blocks, num_layers, layout)
     worker = _make_worker(
-        kv_cache_config=cache_config,
-        cpu_capacity_bytes=raw.nbytes,
+        kv_cache_config=kv_cache_config,
+        cpu_capacity_bytes=kv_caches.pools[0].nbytes,
     )
     worker._backend = MagicMock()
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
 
-    worker.register_kv_caches(
-        {f"layer.{layer_idx}": cache for layer_idx, cache in enumerate(caches)}
-    )
+    worker.register_kv_caches(kv_caches)
 
     assert worker.gpu_kv_caches is not None
     if layout.is_layer_compact and not layout.is_block_compact:
@@ -433,22 +455,7 @@ def test_explicit_cpu_blocks_bound_live_worker_allocation(monkeypatch, num_layer
     """Different live KV strides must honor the same explicit CPU pool size."""
     num_blocks = 4
     names = [f"layer.{i}" for i in range(num_layers)]
-    raw = torch.zeros(
-        num_layers * num_blocks * BLOCK_BYTES, dtype=torch.int8, device="cuda"
-    )
-    config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=raw.nbytes,
-                layers=names,
-                layer_stride=num_blocks * BLOCK_BYTES,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    )
-    caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
+    config, caches = _allocate_pages(names, num_blocks)
     worker = SimpleCPUOffloadWorker(None, config, 8 * BLOCK_BYTES, num_cpu_blocks=4)
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
     try:
@@ -475,22 +482,8 @@ def test_explicit_cpu_blocks_reject_heavier_worker_before_allocation(
     capacity_bytes, count, local_capacity
 ):
     """A count that fits the scheduler's stage must fail on a smaller worker."""
-    names = ["layer.0", "layer.1"]
-    raw = torch.zeros(2 * 4 * BLOCK_BYTES, dtype=torch.int8, device="cuda")
-    config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=raw.nbytes,
-                layers=names,
-                layer_stride=4 * BLOCK_BYTES,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    )
+    config, caches = _allocate_pages(["layer.0", "layer.1"], num_blocks=4)
     worker = SimpleCPUOffloadWorker(None, config, capacity_bytes, num_cpu_blocks=count)
-    caches = dict(zip(names, raw.view(2, 4, BLOCK_BYTES)))
     with pytest.raises(ValueError, match=f"local offload capacity {local_capacity}"):
         worker.register_kv_caches(caches)
     assert worker.cpu_kv_caches is None
@@ -498,32 +491,19 @@ def test_explicit_cpu_blocks_reject_heavier_worker_before_allocation(
 
 def test_register_kv_cache_storage_with_trailing_padding(monkeypatch):
     num_blocks = 4
-    block_bytes = 32
-    cache_bytes = num_blocks * block_bytes
-    raw = torch.zeros(4096, dtype=torch.int8, device="cuda")
-    cache = raw[:cache_bytes].view(num_blocks, block_bytes)
+    config, kv_caches = _allocate_pages(["layer.0"], num_blocks, padding=100)
     worker = _make_worker(
-        kv_cache_config=MagicMock(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=cache_bytes,
-                    layers=["layer.0"],
-                    layer_stride=cache_bytes,
-                    block_stride=block_bytes,
-                )
-            ],
-        ),
-        cpu_capacity_bytes=cache_bytes,
+        kv_cache_config=config, cpu_capacity_bytes=num_blocks * BLOCK_BYTES
     )
     worker._backend = MagicMock()
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
 
-    worker.register_kv_caches({"layer.0": cache})
+    worker.register_kv_caches(kv_caches)
 
     assert worker.gpu_kv_caches is not None
-    assert list(worker.gpu_kv_caches) == ["layer.0"]
-    assert worker.gpu_kv_caches["layer.0"].shape == (num_blocks, block_bytes)
+    (region,) = worker.gpu_kv_caches.values()
+    assert region.shape == (num_blocks, BLOCK_BYTES)
+    assert region.data_ptr() == kv_caches["layer.0"].data_ptr()
 
 
 def test_register_separate_kv_head_groups(monkeypatch):
@@ -540,30 +520,15 @@ def test_register_separate_kv_head_groups(monkeypatch):
         num_head_slots=2,
         state_content_bytes=2 * 2 * 2,
     )
-    raw = torch.zeros(
-        num_blocks * num_layers * spec.page_size_bytes,
-        dtype=torch.int8,
-        device="cuda",
-    )
-    caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
-    layer_names = [f"layer.{i}" for i in range(num_layers)]
+    kv_cache_config, kv_caches = _allocate_dense(spec, num_blocks, num_layers, layout)
     worker = _make_worker(
-        kv_cache_config=MagicMock(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[
-                dense_kv_cache_tensor(
-                    raw, spec, num_blocks, num_layers, layout, layer_names
-                )
-            ],
-        ),
-        cpu_capacity_bytes=raw.nbytes,
+        kv_cache_config=kv_cache_config,
+        cpu_capacity_bytes=kv_caches.pools[0].nbytes,
     )
     worker._backend = MagicMock()
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
 
-    worker.register_kv_caches(
-        {f"layer.{layer_idx}": cache for layer_idx, cache in enumerate(caches)}
-    )
+    worker.register_kv_caches(kv_caches)
 
     assert worker.gpu_kv_caches is not None
     assert len(worker.gpu_kv_caches) == num_layers * spec.num_heads
@@ -699,19 +664,22 @@ def test_register_mixed_page_sizes_in_one_cache_group(monkeypatch):
     worker.register_kv_caches(kv_caches)
 
     assert worker.gpu_kv_caches is not None
-    # One region per layer, each with that layer's own page as its block stride.
-    assert sorted(worker.gpu_kv_caches) == sorted(specs)
-    assert {name: cache.shape[1] for name, cache in worker.gpu_kv_caches.items()} == {
-        name: spec.page_size_bytes for name, spec in specs.items()
+    # One region per layer, each with that layer's own page as its block stride,
+    # aliasing the bytes the model writes through, or offloaded blocks would be
+    # copied from the wrong place.
+    regions = {
+        (cache.data_ptr(), cache.shape, cache.stride(0))
+        for cache in worker.gpu_kv_caches.values()
     }
-    assert all(cache.shape[0] == num_blocks for cache in worker.gpu_kv_caches.values())
-
-    # Every registered region must alias the bytes the model writes through, or
-    # offloaded blocks would be copied from the wrong place.
-    for name, cache in kv_caches.items():
-        region = worker.gpu_kv_caches[name]
-        assert region.data_ptr() == cache.data_ptr()
-        assert region.stride(0) == specs[name].page_size_bytes
+    assert len(regions) == len(worker.gpu_kv_caches) == len(specs)
+    assert regions == {
+        (
+            cache.data_ptr(),
+            (num_blocks, specs[name].page_size_bytes),
+            specs[name].page_size_bytes,
+        )
+        for name, cache in kv_caches.items()
+    }
 
 
 @pytest.mark.parametrize("rank_blocks", [1, 5])
@@ -751,9 +719,9 @@ def test_register_mixed_page_sizes_odd_block_counts(monkeypatch, rank_blocks):
     worker.register_kv_caches(kv_caches)
 
     assert worker.gpu_kv_caches is not None
-    assert {n: c.shape for n, c in worker.gpu_kv_caches.items()} == {
-        name: (rank_blocks, spec.page_size_bytes) for name, spec in specs.items()
-    }
+    assert sorted(c.shape for c in worker.gpu_kv_caches.values()) == sorted(
+        (rank_blocks, spec.page_size_bytes) for spec in specs.values()
+    )
     assert worker.num_cpu_blocks == rank_blocks
 
 
@@ -854,23 +822,11 @@ def test_disk_backend_alignment_only_required_for_direct_io(
 def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_free):
     """Store then load returns the same bytes on ordinary or HugeTLB pages."""
     num_layers, num_blocks = 2, 4
-    names = [f"layer.{i}" for i in range(num_layers)]
-    raw = (torch.arange(num_layers * num_blocks * BLOCK_BYTES, device="cuda") % 127).to(
-        torch.int8
+    config, caches = _allocate_pages(
+        [f"layer.{i}" for i in range(num_layers)], num_blocks
     )
-    config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=raw.nbytes,
-                layers=names,
-                layer_stride=num_blocks * BLOCK_BYTES,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    )
-    caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
+    (raw,) = caches.pools
+    raw.copy_(torch.arange(raw.numel(), device="cuda") % 127)
     page = hugepage_with_free(1) if hugepages else None
     worker = SimpleCPUOffloadWorker(None, config, raw.nbytes, cpu_hugepage_size=page)
     blocks = list(range(num_blocks))

@@ -38,11 +38,13 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCaches,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
     create_kv_cache_views,
+    get_kv_cache_placement,
 )
 from vllm.v1.worker.utils import allocate_kv_cache, select_common_block_size
 
@@ -177,7 +179,7 @@ def allocate_hisparse_kv_caches(
     kernel_block_sizes: list[int],
     host_pool: HiSparseHostPool,
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, torch.Tensor]:
+) -> KVCaches:
     """Allocate the host pool separately from the shared device backing."""
     device_config = copy(kv_cache_config)
     device_config.kv_cache_tensors = [
@@ -185,9 +187,10 @@ def allocate_hisparse_kv_caches(
         for tensor in kv_cache_config.kv_cache_tensors
         if not tensor.host_resident
     ]
-    kv_caches = allocate_kv_cache(
+    device_caches = allocate_kv_cache(
         device_config, device, layout, kernel_block_sizes, allocate=allocate
     )
+    kv_caches = dict(device_caches)
     host_tensors = [
         tensor for tensor in kv_cache_config.kv_cache_tensors if tensor.host_resident
     ]
@@ -206,7 +209,15 @@ def allocate_hisparse_kv_caches(
             kernel_block_size=kernel_block_sizes[host_group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
-    return kv_caches
+    (device_pool,) = device_caches.pools
+    assert host_pool.registered is not None
+    return KVCaches(
+        kv_caches,
+        pools=(device_pool, backing),
+        backing=(device_pool, host_pool.registered),
+        placement=get_kv_cache_placement(kv_cache_config, layout),
+        kernel_block_sizes=device_caches.kernel_block_sizes,
+    )
 
 
 def init_hisparse_kv_cache(
@@ -217,7 +228,7 @@ def init_hisparse_kv_cache(
     forward_context: dict[str, Any],
     block_tables: "BlockTables",
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, Any]:
+) -> KVCaches:
     """Allocate and bind HiSparse caches within the caller's allocation context."""
     backend = get_hisparse_backend()
     backend.validate_kv_cache_config(kv_cache_config)

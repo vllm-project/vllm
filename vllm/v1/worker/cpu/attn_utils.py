@@ -22,6 +22,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
+    KVCaches,
     KVCacheSpec,
     MambaSpec,
 )
@@ -214,7 +215,7 @@ def init_kv_cache(
     kv_cache_allocation_context: AbstractContextManager | None = None,
     *,
     attn_groups: Iterable[AttentionGroup] = (),
-) -> dict[str, Any]:
+) -> KVCaches:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         kv_caches = allocate_kv_cache(

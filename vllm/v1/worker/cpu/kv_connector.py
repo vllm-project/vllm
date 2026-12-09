@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING, Any
 
-import torch
-
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
@@ -16,6 +14,7 @@ from vllm.forward_context import (
     is_forward_context_available,
     set_forward_context,
 )
+from vllm.v1.kv_cache_interface import KVCaches
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     KVConnectorOutput,
@@ -55,13 +54,11 @@ class KVConnector:
 
 
 class ActiveKVConnector(KVConnector):
-    def __init__(
-        self, vllm_config: VllmConfig, kv_caches_dict: dict[str, torch.Tensor]
-    ):
+    def __init__(self, vllm_config: VllmConfig, kv_caches: KVCaches):
         self.vllm_config = vllm_config
         self.kv_connector = get_kv_transfer_group()
         # Register kv caches with KV Connector if applicable.
-        self.kv_connector.register_kv_caches(kv_caches_dict)
+        self.kv_connector.register_kv_caches(kv_caches)
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
 
         self._pending_load_kwargs: dict[str, Any] | None = None
@@ -166,11 +163,9 @@ class ActiveKVConnector(KVConnector):
 NO_OP_KV_CONNECTOR = KVConnector()
 
 
-def get_kv_connector(
-    vllm_config: VllmConfig, kv_caches_dict: dict[str, torch.Tensor]
-) -> KVConnector:
+def get_kv_connector(vllm_config: VllmConfig, kv_caches: KVCaches) -> KVConnector:
     if not has_kv_transfer_group():
         # No-op connector.
         return NO_OP_KV_CONNECTOR
 
-    return ActiveKVConnector(vllm_config, kv_caches_dict)
+    return ActiveKVConnector(vllm_config, kv_caches)
