@@ -8,7 +8,19 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .native import CleanupQueue, Operation, credential_array, key_array, library
+from .native import (
+    CONTROL_REPLY_BASE,
+    CONTROL_REPLY_WORDS,
+    GRANT_GATED,
+    GRANT_QUEUED,
+    RPC_TIMEOUT_MS,
+    CleanupQueue,
+    Operation,
+    RpcResult,
+    credential_array,
+    key_array,
+    library,
+)
 
 
 def peer_key(identity: bytes) -> bytes:
@@ -71,9 +83,10 @@ class OwnerBusy(Exception):
         super().__init__(generation, window)
 
 
-class OwnerDeferred(OwnerBusy):
+class OwnerDeferred(Exception):
     def __init__(self, generation: int, sequence: int, acquired_before: float):
-        super().__init__(generation, -1)
+        super().__init__(generation, sequence)
+        self.generation = generation
         self.sequence = sequence
         self.acquired_before = acquired_before
 
@@ -102,7 +115,7 @@ class NativeOwnerChannel:
         epoch: int,
         reader: int,
         cleanup: CleanupQueue,
-        timeout_ms: int = 50,
+        timeout_ms: int = RPC_TIMEOUT_MS,
         *,
         lease_s: float | None = None,
     ):
@@ -117,7 +130,7 @@ class NativeOwnerChannel:
         self, op: Operation, seq: int, keys: list[bytes], timeout_ms: int
     ) -> tuple[int, np.ndarray]:
         identities = key_array(keys)
-        out = np.empty(max(2, len(keys)), dtype=np.int64)
+        out = np.empty(max(CONTROL_REPLY_WORDS, len(keys)), dtype=np.int64)
         result = self._lib.l1_owner_rpc(
             self.endpoint.encode(),
             op,
@@ -167,28 +180,27 @@ class NativeOwnerChannel:
         n, out = self._rpc(
             op, seq, keys, self.timeout_ms if timeout_ms is None else timeout_ms
         )
-        # ABI: [-3 - generation, detail]; detail -2 = gated, -1 = queued,
-        # nonnegative = busy with the advertised immediate window.
-        if n == 2 and out[0] <= -3:
-            if out[1] == -2:
+        if n == CONTROL_REPLY_WORDS and out[0] <= CONTROL_REPLY_BASE:
+            generation = CONTROL_REPLY_BASE - int(out[0])
+            if out[1] == GRANT_GATED:
                 raise OwnerGated()
-            if out[1] == -1:
-                raise OwnerDeferred(-3 - int(out[0]), seq, started)
-            raise OwnerBusy(-3 - int(out[0]), int(out[1]))
+            if out[1] == GRANT_QUEUED:
+                raise OwnerDeferred(generation, seq, started)
+            raise OwnerBusy(generation, int(out[1]))
         if n != len(keys):
-            if n == -1:
+            if n == RpcResult.FAILED:
                 self.cancel_unsubmitted(seq)
-            if n in (-1, -2):
-                raise OwnerTransportError(epoch_changed=n == -2)
+            if n in (RpcResult.FAILED, RpcResult.EPOCH_CHANGED):
+                raise OwnerTransportError(epoch_changed=n == RpcResult.EPOCH_CHANGED)
             return None
         return Grant(
-            self.endpoint,
-            self.epoch,
-            self.reader,
-            seq,
-            tuple(int(row) for row in out[:n]),
-            started,
-            self.lease_s,
+            endpoint=self.endpoint,
+            epoch=self.epoch,
+            reader=self.reader,
+            sequence=seq,
+            rows=tuple(int(row) for row in out[:n]),
+            acquired_before=started,
+            lease_s=self.lease_s,
         )
 
     def cancel_unsubmitted(self, seq: int) -> None:

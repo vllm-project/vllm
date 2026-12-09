@@ -3,7 +3,7 @@
 """Serializable peer memory descriptions and scheduler/worker messages."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
@@ -12,6 +12,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 
 from .session import Grant
+
+if TYPE_CHECKING:
+    PeerRole = Literal["full", "decode"]
+else:
+    # Discovery filters unsupported roles per member after decoding the manifest.
+    PeerRole = str
 
 
 @dataclass(frozen=True)
@@ -41,7 +47,7 @@ class PeerMemory:
     rdma: bytes = field(default=b"", repr=False)
     rdma_transport: str = ""
     lease_s: float = 1.0
-    role: str = "full"
+    role: PeerRole = "full"
     layout: str = "LBNHC"
     backing_bytes: int = 0
 
@@ -80,11 +86,11 @@ class PeerWorkerMetadata(KVConnectorWorkerMetadata):
         if not isinstance(other, PeerWorkerMetadata):
             raise TypeError("Incompatible peer L1 worker metadata")
         return PeerWorkerMetadata(
-            min(self.completed_step, other.completed_step),
-            {**self.quarantined, **other.quarantined},
-            self.drained | other.drained,
-            self.failed_peers | other.failed_peers,
-            {
+            completed_step=min(self.completed_step, other.completed_step),
+            quarantined={**self.quarantined, **other.quarantined},
+            drained=self.drained | other.drained,
+            failed_peers=self.failed_peers | other.failed_peers,
+            successful_peers={
                 key: max(
                     self.successful_peers.get(key, float("-inf")),
                     other.successful_peers.get(key, float("-inf")),

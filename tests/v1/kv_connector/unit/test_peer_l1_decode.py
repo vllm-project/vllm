@@ -42,6 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.decode import DecodeCacheOrder
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
+    RETIRE_ALIASES_ONLY,
     CleanupQueue,
     NativeOwner,
 )
@@ -657,7 +658,7 @@ def test_decode_scheduler_orders_free_periods_and_clears_them_only_on_reset(
     assert not pool.reset_prefix_cache()
     assert pool.free_block_queue.get_all_free_blocks() == before
     for row in range(1, 5):
-        source.retire(row, withhold=False)
+        source.retire(row, RETIRE_ALIASES_ONLY)
     wait_until(
         lambda: (hints := peer._prefill_copies(keys)) is not None and not hints.any()
     )

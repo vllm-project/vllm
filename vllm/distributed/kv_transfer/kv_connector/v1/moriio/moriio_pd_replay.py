@@ -27,6 +27,10 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
+# Identify the replay metadata exchanged by producer and consumer.
+_PD_REPLAY_VERSION = 1
+
+
 def supports_pd_replay(manager_cls: type[SingleTypeKVCacheManager]) -> bool:
     return manager_cls in (FullAttentionManager, SlidingWindowManager)
 
@@ -196,7 +200,7 @@ class PDReplayRetention:
     def source(self, request: "Request") -> dict[str, Any]:
         params = request.kv_transfer_params or {}
         source = params.get("pd_replay")
-        if not isinstance(source, dict) or source.get("version") != 1:
+        if not isinstance(source, dict) or source.get("version") != _PD_REPLAY_VERSION:
             raise VLLMValidationError("Enable pd_replay_retention on both PD instances")
         if source.get("signature") != self.signature():
             raise VLLMValidationError(
@@ -343,7 +347,7 @@ class PDReplayRetention:
                 )
             selected.append(chosen)
         return selected, dict(
-            version=1,
+            version=_PD_REPLAY_VERSION,
             prompt_tokens=request.num_prompt_tokens,
             computed_tokens=computed,
             local_tokens=local,

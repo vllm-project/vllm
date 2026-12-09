@@ -65,8 +65,11 @@ int64_t l1_owner_publish(void* owner, const Key* keys, const int64_t* rows,
     return 0;
   });
 }
-int64_t l1_owner_retire(void* owner, int64_t row, int withhold) noexcept {
-  return checked([&] { return handle<Owner>(owner)->retire(row, withhold); });
+int64_t l1_owner_retire(void* owner, int64_t row, int mode) noexcept {
+  return checked([&] {
+    return static_cast<int>(
+        handle<Owner>(owner)->retire(row, static_cast<RetireMode>(mode)));
+  });
 }
 int64_t l1_owner_retire_popped(void* owner, int64_t* rows, size_t n) noexcept {
   return checked([&] { return handle<Owner>(owner)->retire_popped(rows, n); });
@@ -164,7 +167,7 @@ int64_t l1_owner_rpc(const char* endpoint, uint64_t op, uint64_t epoch,
                      int timeout_ms, const Key* credential) noexcept {
   return checked([&] {
     vllm::peer_l1::Request request;
-    request.op = op;
+    request.op = static_cast<Operation>(op);
     request.epoch = epoch;
     request.reader = reader;
     request.seq = seq;
@@ -197,7 +200,7 @@ int64_t l1_cleanup_create(void* queue, const char* endpoint, uint64_t op,
                           const Key* credential) noexcept {
   return checked([&] {
     vllm::peer_l1::Request request;
-    request.op = op;
+    request.op = static_cast<Operation>(op);
     request.epoch = epoch;
     request.reader = reader;
     request.seq = seq;

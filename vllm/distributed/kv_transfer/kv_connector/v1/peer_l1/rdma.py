@@ -13,7 +13,7 @@ import torch
 
 from vllm.logger import init_logger
 
-from .async_load import AsyncRead
+from .async_load import AsyncRead, ReadFailure
 from .data import PeerMemory
 from .native import description
 from .ranges import RangePlan
@@ -23,6 +23,16 @@ from .transport import ReadBatch, ReadState, RemoteSession, get_transport
 logger = init_logger(__name__)
 # Remote readers and unquiesced batches may outlive connector shutdown.
 _PROCESS_LIFETIME: list[object] = []
+
+
+# Poll promptly after a batch makes progress.
+_MIN_POLL_S = 0.00005
+# Bound the delay checking target fences and outstanding batches.
+_MAX_POLL_S = 0.001
+# Bound the number of model-thread reads awaiting submission.
+_WORK_QUEUE_SIZE = 128
+# Bound shutdown when a provider call stalls.
+_CLOSE_TIMEOUT_S = 0.1
 
 
 class RdmaReadSession:
@@ -75,9 +85,9 @@ class RdmaReadSession:
         outstanding: list[tuple[ReadBatch, int]] = []
         unknown = False
         success = False
-        reason = "exception"
+        reason = ReadFailure.EXCEPTION
         try:
-            if read.snapshot()[0]:
+            if read.snapshot().terminal:
                 return
             segments = self.plan.ranges(
                 read.job.blocks, min(self.max_range_bytes, self.max_bytes_per_post)
@@ -91,25 +101,25 @@ class RdmaReadSession:
                     self.remote.endpoint, self.remote.epoch, credential=self.credential
                 )
             except ConnectionError:
-                reason = "owner_changed"
+                reason = ReadFailure.OWNER_CHANGED
                 raise
             if msgspec.json.decode(hello, type=PeerMemory) != self.remote:
-                reason = "owner_changed"
+                reason = ReadFailure.OWNER_CHANGED
                 raise ValueError("RDMA owner epoch or description changed")
             while not ready():
-                if stop.is_set() or read.snapshot()[0]:
-                    reason = "cancelled"
+                if stop.is_set() or read.snapshot().terminal:
+                    reason = ReadFailure.CANCELLED
                     return
-                stop.wait(0.001)
+                stop.wait(_MAX_POLL_S)
 
             # Prefix sums allow both provider caps to bound a batch without
             # walking the ranges again when polling outstanding statuses.
             ends = np.r_[0, segments.sizes.cumsum()]
             start, in_flight = 0, 0
-            poll_delay = 0.00005
+            poll_delay = _MIN_POLL_S
             while start < len(segments.sizes) or outstanding:
-                if stop.is_set() or read.snapshot()[0]:
-                    reason = "cancelled"
+                if stop.is_set() or read.snapshot().terminal:
+                    reason = ReadFailure.CANCELLED
                     return
                 while (
                     start < len(segments.sizes)
@@ -130,7 +140,7 @@ class RdmaReadSession:
                     batch = self.session.prepare(segments.slice(start, end))
                     read.resources.append((self, batch))
                     if stop.is_set():
-                        reason = "cancelled"
+                        reason = ReadFailure.CANCELLED
                         return
                     if not read.begin(size):
                         return
@@ -146,7 +156,7 @@ class RdmaReadSession:
                 for batch, size in outstanding:
                     state = batch.state()
                     if state is ReadState.FAILED:
-                        reason = "status_failed"
+                        reason = ReadFailure.STATUS_FAILED
                         return
                     if state is ReadState.SUCCEEDED:
                         in_flight -= size
@@ -157,10 +167,10 @@ class RdmaReadSession:
                     read.resources[:] = [(self, batch) for batch, _ in pending]
                     if not read.progress():
                         return
-                    poll_delay = 0.00005
+                    poll_delay = _MIN_POLL_S
                 else:
                     stop.wait(poll_delay)
-                    poll_delay = min(0.001, poll_delay * 2)
+                    poll_delay = min(_MAX_POLL_S, poll_delay * 2)
             success = True
         except Exception:
             logger.debug(
@@ -205,7 +215,7 @@ class RdmaReadMover:
         self._reads: dict[str, AsyncRead] = {}
         self._stop = threading.Event()
         self._work: queue.Queue[tuple[AsyncRead, Callable[[], bool]] | None] = (
-            queue.Queue(maxsize=128)
+            queue.Queue(maxsize=_WORK_QUEUE_SIZE)
         )
         self._thread = threading.Thread(target=self._run, daemon=True, name="peer-rdma")
         self._thread.start()
@@ -235,7 +245,7 @@ class RdmaReadMover:
         try:
             self._work.put_nowait((read, ready))
         except queue.Full:
-            read.cancel_unsubmitted("queue_full")
+            read.cancel_unsubmitted(ReadFailure.QUEUE_FULL)
 
     def retire(self, identity: str) -> None:
         """Drop a read keep-alive only after the caller has proved DMA is drained."""
@@ -253,7 +263,7 @@ class RdmaReadMover:
             if self._stop.is_set():
                 read.cancel_unsubmitted()
                 continue
-            if read.snapshot()[0]:
+            if read.snapshot().terminal:
                 continue
             try:
                 if read.job.memory is None:
@@ -275,5 +285,5 @@ class RdmaReadMover:
             self._work.put_nowait(None)
         # Posting to a failed queue pair can block inside the provider forever.
         # Bound the join; process-lifetime ownership keeps DMA memory valid.
-        self._thread.join(timeout=0.1)
+        self._thread.join(timeout=_CLOSE_TIMEOUT_S)
         self.transport.close()

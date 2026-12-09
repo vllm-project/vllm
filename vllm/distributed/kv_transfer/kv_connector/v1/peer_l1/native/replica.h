@@ -266,7 +266,7 @@ class Replica {
       peer.endpoint = subscription_endpoint(endpoints[i]);
       peer.epoch = epochs[i];
       peer.key_cap = key_caps[i];
-      peer.request.op = Subscribe;
+      peer.request.op = Operation::Subscribe;
       if (credential) peer.request.credential = *credential;
       peer.request.epoch = epochs[i];
       peer.request.reader = peer.request.seq = peer.request.n = 0;

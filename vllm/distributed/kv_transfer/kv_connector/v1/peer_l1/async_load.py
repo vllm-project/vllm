@@ -5,8 +5,9 @@
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import init_logger
@@ -15,7 +16,38 @@ from .data import CopyJob, PeerWorkerMetadata
 from .session import Grant
 from .stats import PeerL1Stats
 
+if TYPE_CHECKING:
+    from .rdma import RdmaReadSession
+    from .transport import ReadBatch
+
 logger = init_logger(__name__)
+
+
+# Rate-limit repeated failures for one owner and reason.
+_FAILURE_LOG_INTERVAL_S = 60
+
+
+class ReadFailure(StrEnum):
+    EXCEPTION = "exception"
+    OWNER_CHANGED = "owner_changed"
+    CANCELLED = "cancelled"
+    QUEUE_FULL = "queue_full"
+    DEADLINE_BEFORE_POST = "deadline_before_post"
+    DEADLINE_AFTER_POST = "deadline_after_post"
+    STATUS_FAILED = "status_failed"
+
+
+_LOCAL_FAILURES = {
+    ReadFailure.QUEUE_FULL,
+    ReadFailure.CANCELLED,
+    ReadFailure.DEADLINE_BEFORE_POST,
+}
+
+
+class ReadStatus(NamedTuple):
+    terminal: bool
+    failed: bool
+    drained: bool
 
 
 @dataclass
@@ -39,8 +71,8 @@ class AsyncRead:
     quarantined: bool = False
     released: bool = False
     num_bytes: int = 0
-    failure_reason: str | None = None
-    resources: list[Any] = field(default_factory=list)
+    failure_reason: ReadFailure | None = None
+    resources: list[tuple["RdmaReadSession", "ReadBatch"]] = field(default_factory=list)
     drain_query: Callable[[], bool] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -90,7 +122,7 @@ class AsyncRead:
         *,
         drained: bool,
         drain_query: Callable[[], bool] | None = None,
-        reason: str = "exception",
+        reason: ReadFailure = ReadFailure.EXCEPTION,
     ) -> None:
         """Record I/O-thread completion under the lock, preserving prior failure."""
         with self._lock:
@@ -107,16 +139,18 @@ class AsyncRead:
     def _fail_deadline(self) -> None:
         self.terminal = self.failed = True
         self.failure_reason = (
-            "deadline_after_post" if self.submitted else "deadline_before_post"
+            ReadFailure.DEADLINE_AFTER_POST
+            if self.submitted
+            else ReadFailure.DEADLINE_BEFORE_POST
         )
 
-    def cancel_unsubmitted(self, reason: str = "cancelled") -> None:
+    def cancel_unsubmitted(self, reason: ReadFailure = ReadFailure.CANCELLED) -> None:
         with self._lock:
             if not self.submitted and not self.terminal:
                 self.terminal = self.failed = self.drained = True
                 self.failure_reason = reason
 
-    def snapshot(self) -> tuple[bool, bool, bool]:
+    def snapshot(self) -> ReadStatus:
         """Poll state and drain proof under the lock on the model thread."""
         with self._lock:
             if not self.terminal and monotonic() >= self.deadline:
@@ -127,7 +161,7 @@ class AsyncRead:
                     self.drained = self.drain_query()
                 except Exception:
                     self.drained = False
-            return self.terminal, self.failed, self.drained
+            return ReadStatus(self.terminal, self.failed, self.drained)
 
 
 class AsyncReceives:
@@ -160,7 +194,11 @@ class AsyncReceives:
             raise ValueError("Async receives require a request ID and leased grant")
         # Queue/setup/step-fence time uses the grant budget. Only the first
         # possible post starts the transfer timeout, without extending the lease.
-        read = AsyncRead(job, grant.acquired_before + grant.lease_s / 2, timeout)
+        read = AsyncRead(
+            job=job,
+            deadline=grant.acquired_before + grant.lease_s / 2,
+            timeout_s=timeout,
+        )
         if read.identity in self.reads:
             raise ValueError("Duplicate async receive")
         if any(
@@ -191,16 +229,15 @@ class AsyncReceives:
                 result.finished_recving.add(read.job.request_id)
                 if failed:
                     result.failed_recving.add(read.job.request_id)
-                    reason = read.failure_reason or "exception"
-                    if reason not in (
-                        "queue_full",
-                        "cancelled",
-                        "deadline_before_post",
-                    ):
+                    reason = read.failure_reason or ReadFailure.EXCEPTION
+                    if reason not in _LOCAL_FAILURES:
                         self.failed_peers.add(read.job.grant.endpoint)
                     key = read.job.grant.endpoint, reason
                     now = monotonic()
-                    if now - self._failure_logs.get(key, float("-inf")) >= 60:
+                    if (
+                        now - self._failure_logs.get(key, float("-inf"))
+                        >= _FAILURE_LOG_INTERVAL_S
+                    ):
                         logger.info(
                             "Peer L1 RDMA receive failed owner=%s reason=%s; "
                             "recomputing request",
@@ -248,11 +285,11 @@ class AsyncReceives:
     def metadata(self, step: int) -> PeerWorkerMetadata:
         """Consume transfer-scoped quarantine and drain updates for the scheduler."""
         result = PeerWorkerMetadata(
-            step,
-            self.quarantined,
-            self.drained,
-            self.failed_peers,
-            self.successful_peers,
+            completed_step=step,
+            quarantined=self.quarantined,
+            drained=self.drained,
+            failed_peers=self.failed_peers,
+            successful_peers=self.successful_peers,
         )
         self.quarantined, self.drained, self.failed_peers = {}, set(), set()
         self.successful_peers = {}

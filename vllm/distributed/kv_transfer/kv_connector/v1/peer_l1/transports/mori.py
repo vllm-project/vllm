@@ -13,6 +13,9 @@ import torch
 from ..ranges import ByteRanges
 from ..transport import PeerReadTransport, ReadBatch, ReadState
 
+# Identify the MoRI registration metadata format.
+_ADVERTISEMENT_VERSION = 1
+
 
 @dataclass(frozen=True)
 class Advertisement:
@@ -110,7 +113,9 @@ class MoRITransport(PeerReadTransport):
         self.wrapper.set_backend_type(BackendType.RDMA)
         memory = self.wrapper.register_local_tensor(self.tensor)
         self._advertisement = msgspec.json.encode(
-            Advertisement(1, self.wrapper.get_agent_metadata(), memory)
+            Advertisement(
+                _ADVERTISEMENT_VERSION, self.wrapper.get_agent_metadata(), memory
+            )
         )
 
     def advertisement(self) -> bytes:
@@ -118,7 +123,7 @@ class MoRITransport(PeerReadTransport):
 
     def open(self, advertisement: bytes) -> MoRISession:
         advertised = msgspec.json.decode(advertisement, type=Advertisement)
-        if advertised.version != 1:
+        if advertised.version != _ADVERTISEMENT_VERSION:
             raise ValueError("Unsupported MoRI peer advertisement version")
         self.wrapper.register_remote_engine(advertised.engine)
         memory = self.wrapper.get_unpack_memory_metadata(advertised.memory)

@@ -86,33 +86,34 @@ class TcpServer {
     if (r.magic != Request{}.magic || r.credential != credential_) return false;
     uint64_t limit = 0;
     switch (r.op) {
-      case AcquireExact:
-      case AcquireLeased:
-      case AcquireDeferred:
-      case AcquireDeferredLeased:
+      case Operation::AcquireExact:
+      case Operation::AcquireLeased:
+      case Operation::AcquireDeferred:
+      case Operation::AcquireDeferredLeased:
         limit = key_cap_;
         break;
-      case Cleanups:
+      case Operation::Cleanups:
         limit = kMaxCleanupKeys;
         break;
-      case Hello:
-      case Members:
+      case Operation::Hello:
+      case Operation::Members:
         limit = kMaxDescriptionWords;
         break;
-      case Release:
-      case Cancel:
+      case Operation::Release:
+      case Operation::Cancel:
         break;
       default:
         return false;
     }
     if (r.n > limit) return false;
-    size_t body_keys = r.op == Hello || r.op == Members ? 0 : r.n;
+    size_t body_keys =
+        r.op == Operation::Hello || r.op == Operation::Members ? 0 : r.n;
     // Authenticate and bound the header before allocating a caller-sized body.
     c.keys.resize(body_keys);
     if (!read_part(fd, c.keys.data(), body_keys * sizeof(Key), c.body, budget))
       return false;
     if (c.body < body_keys * sizeof(Key)) return true;
-    auto rows = (r.epoch == epoch_ || (r.op == Members && !r.epoch))
+    auto rows = (r.epoch == epoch_ || (r.op == Operation::Members && !r.epoch))
                     ? handler_(r, c.keys)
                     : std::vector<int64_t>{};
     Reply reply{epoch_, rows.size()};

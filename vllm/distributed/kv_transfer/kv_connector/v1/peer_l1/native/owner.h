@@ -99,6 +99,7 @@ class Owner {
   uint64_t protected_cap_, budget_rows_ = 0;
   std::vector<int64_t> budget_releases_;
   bool gate_open_ = true;
+  // Per-row publication flags followed by the deferred-grants-queued byte.
   uint8_t* published_;
   uint64_t sequence_ = 0, refs_ = 0;
   int64_t generation_ = 0;
@@ -176,12 +177,13 @@ class Owner {
       ++first_chunk_;
     }
   }
+  uint8_t& deferred_pending_flag() { return published_[rows_.size()]; }
   void finish(Identity id, bool consumed = false) {
     auto saved = grants_.find(id);
     if (saved != grants_.end()) {
       auto& grant = saved->second;
       queued_keys_ -= grant.pending_keys.size();
-      published_[rows_.size()] = queued_keys_ != 0;
+      deferred_pending_flag() = queued_keys_ != 0;
       if (grant.leased)
         expirations_.erase(
             {grant.created + std::chrono::milliseconds(lease_ms_), id});
@@ -212,17 +214,18 @@ class Owner {
   std::vector<int64_t> dispatch(const Request& request,
                                 const std::vector<Key>& keys) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (request.op == Hello)
+    if (request.op == Operation::Hello)
       return description_.size() <= request.n ? description_
                                               : std::vector<int64_t>{};
-    if (request.op == Members)
+    if (request.op == Operation::Members)
       return members_.size() <= request.n ? members_ : std::vector<int64_t>{};
     Identity id{request.reader, request.seq};
-    if (request.op == Cleanups) {
-      for (auto& key : keys) finish({key[0], key[1]}, key[2] == 1);
+    if (request.op == Operation::Cleanups) {
+      for (auto& key : keys)
+        finish({key[0], key[1]}, key[2] == kCleanupConsumed);
       return {};
     }
-    if (request.op == Release || request.op == Cancel) {
+    if (request.op == Operation::Release || request.op == Operation::Cancel) {
       finish(id);
       return {};
     }
@@ -231,13 +234,14 @@ class Owner {
     if (saved != grants_.end())
       return saved->second.pending_keys.empty()
                  ? saved->second.rows
-                 : std::vector<int64_t>{-3 - generation_, -1};
+                 : std::vector<int64_t>{control_reply_head(generation_),
+                                        kGrantQueued};
     if (frozen_ || request.seq <= completed_[request.reader] || keys.empty() ||
         keys.size() > cap_)
       return {};
     if (!gate_open_) {
       ++stats_[owner_busy_gate];
-      return {-3 - generation_, -2};
+      return {control_reply_head(generation_), kGrantGated};
     }
     std::set<int64_t> unique;
     for (auto& key : keys) {
@@ -250,41 +254,40 @@ class Owner {
     size_t extra_budget = 0;
     for (auto row : unique) extra += !rows_[row].absorbed && !rows_[row].window;
     for (auto row : unique) extra_budget += !rows_[row].budgeted;
-    if ((request.op == AcquireDeferred ||
-         request.op == AcquireDeferredLeased) &&
+    if ((request.op == Operation::AcquireDeferred ||
+         request.op == Operation::AcquireDeferredLeased) &&
         (new_pins_ + extra > window_ || refs_ + unique.size() > cap_ ||
          !budget_fits(extra_budget, window_ - withheld_))) {
       if (queued_keys_ + keys.size() > cap_) {
         ++stats_[owner_busy_cap];
-        return {-3 - generation_, static_cast<int64_t>(window_)};
+        return {control_reply_head(generation_), static_cast<int64_t>(window_)};
       }
       auto created = lease_now();
-      grants_.emplace(id, Grant{{},
-                                {},
-                                created,
-                                false,
-                                keys,
-                                ++deferred_serial_,
-                                request.op == AcquireDeferredLeased});
+      grants_.emplace(id,
+                      Grant{{},
+                            {},
+                            created,
+                            false,
+                            keys,
+                            ++deferred_serial_,
+                            request.op == Operation::AcquireDeferredLeased});
       queued_keys_ += keys.size();
-      published_[rows_.size()] = 1;
+      deferred_pending_flag() = 1;
       wake();
-      return {-3 - generation_, -1};
+      return {control_reply_head(generation_), kGrantQueued};
     }
-    // ABI control reply: [-3 - generation, window]; -1 detail means queued,
-    // -2 means gated. Nonnegative rows are reserved for successful grants.
     if (new_pins_ + extra > window_ || refs_ + unique.size() > cap_) {
       ++stats_[new_pins_ + extra > window_ ? owner_busy_window
                                            : owner_busy_cap];
-      return {-3 - generation_, static_cast<int64_t>(window_)};
+      return {control_reply_head(generation_), static_cast<int64_t>(window_)};
     }
     if (!budget_fits(extra_budget, window_ - withheld_)) {
       ++stats_[owner_busy_protected_cap];
-      return {-3 - generation_, static_cast<int64_t>(window_)};
+      return {control_reply_head(generation_), static_cast<int64_t>(window_)};
     }
     auto created = lease_now();
-    bool leased =
-        request.op == AcquireLeased || request.op == AcquireDeferredLeased;
+    bool leased = request.op == Operation::AcquireLeased ||
+                  request.op == Operation::AcquireDeferredLeased;
     auto inserted = grants_.emplace(
         id, Grant{result, {unique.begin(), unique.end()}, created, leased, {}});
     try {
@@ -573,8 +576,8 @@ class Owner {
                 keep = false;
               if (client.received == sizeof(Request))
                 keep = client.request.magic == Request{}.magic &&
-                       client.request.op == Subscribe && !client.request.n &&
-                       client.request.reader <= 1 &&
+                       client.request.op == Operation::Subscribe &&
+                       !client.request.n && client.request.reader <= 1 &&
                        (client.request.reader || !client.request.seq);
             }
             if (keep && client.received == sizeof(Request)) {
@@ -608,7 +611,7 @@ class Owner {
     for (auto& [fd, client] : clients) close(fd);
   }
 
-  int retire_locked(int64_t row_id, int mode) {
+  RetireResult retire_locked(int64_t row_id, RetireMode mode) {
     auto& row = rows_.at(row_id);
     for (const auto& key : row.aliases) {
       directory_.erase(key);
@@ -617,8 +620,7 @@ class Owner {
     row.aliases.clear();
     row.served = false;
     published_[row_id] = 0;
-    // ABI retirement modes: 0 = aliases only, 1 = withhold, 2 = adopt pool ref.
-    if (row.pins && mode == 1 && !row.withheld) {
+    if (row.pins && mode == RetireMode::Withhold && !row.withheld) {
       row.withheld = true;
       ++withheld_;
       if (withheld_ > window_)
@@ -626,12 +628,12 @@ class Owner {
       changed(row_id);
       budget_stats();
     }
-    if (row.pins && mode == 2 && !row.absorbed) {
+    if (row.pins && mode == RetireMode::AdoptReference && !row.absorbed) {
       // Protect an in-use row before its local reference can be freed.
       row.absorbed = true;
-      return 2;
+      return RetireResult::TakeReference;
     }
-    return row.pins != 0;
+    return row.pins ? RetireResult::Pinned : RetireResult::Free;
   }
 
  public:
@@ -721,7 +723,7 @@ class Owner {
       }
     }
   }
-  int retire(int64_t row_id, int mode) {
+  RetireResult retire(int64_t row_id, RetireMode mode) {
     std::lock_guard<std::mutex> lock(mutex_);
     return retire_locked(row_id, mode);
   }
@@ -732,7 +734,8 @@ class Owner {
     for (size_t start = 0; start < n; start += chunk) {
       std::lock_guard<std::mutex> lock(mutex_);
       for (size_t i = start; i < std::min(start + chunk, n); ++i) {
-        if (retire_locked(rows[i], 1)) rows[withheld++] = rows[i];
+        if (retire_locked(rows[i], RetireMode::Withhold) != RetireResult::Free)
+          rows[withheld++] = rows[i];
       }
     }
     return withheld;
@@ -820,37 +823,34 @@ class Owner {
         changed(row);
       }
     }
-    published_[rows_.size()] = queued_keys_ != 0;
+    deferred_pending_flag() = queued_keys_ != 0;
     size_t n = 0;
     uint64_t touches = 0;
     for (auto id : dirty_) {
       auto& row = rows_[id];
       row.dirty = false;
-      // ABI actions consumed by Python: 1 = touch, 2 = free, 3 = return
-      // withheld, 4 = free served rows. Without a pool policy, newly free
-      // served rows are deprioritized: after uncached rows, before other cached
-      // rows.
-      int action = 0;
+      AbsorbAction action = AbsorbAction::None;
       if (row.withheld) {
         if (!row.pins) {
           row.withheld = false;
-          action = 3;
+          action = AbsorbAction::ReturnWithheld;
         }
       } else if (row.pins && !row.absorbed) {
         row.absorbed = true;
         ++touches;
-        action = 1;
+        action = AbsorbAction::Touch;
       } else if (!row.pins && row.absorbed) {
         row.absorbed = false;
-        action = row.served ? 4 : 2;
+        action = row.served ? AbsorbAction::FreeServed : AbsorbAction::Free;
         row.served = false;
       }
-      if (action) {
-        if (budget_enabled() && action != 1 && !row.budget_pending) {
+      if (action != AbsorbAction::None) {
+        if (budget_enabled() && action != AbsorbAction::Touch &&
+            !row.budget_pending) {
           row.budget_pending = true;
           budget_releases_.push_back(id);
         }
-        out[n++] = action;
+        out[n++] = static_cast<int64_t>(action);
         out[n++] = id;
       }
     }
@@ -1058,11 +1058,14 @@ class CleanupQueue {
                 Clock::now() >= item->retry) {
               positions.push_back(j);
               requests.push_back({item->request.reader, item->request.seq,
-                                  item->request.op == Release, 0});
+                                  item->request.op == Operation::Release
+                                      ? kCleanupConsumed
+                                      : 0,
+                                  0});
             }
           }
           Request request = first->request;
-          request.op = Cleanups;
+          request.op = Operation::Cleanups;
           request.n = requests.size();
           bool owner_absent = false;
           time_left = drain_timeout();
@@ -1075,7 +1078,7 @@ class CleanupQueue {
             auto* item = pending[position];
             // A missing IPC listener during shutdown has left the shared
             // failure domain. A live listener can still be slow, so retry it.
-            if (result == 0 || result == -2 ||
+            if (result == 0 || result == kRpcEpochChanged ||
                 (owner_absent && drain_timeout() >= 0)) {
               delete item;
               pending[position] = nullptr;

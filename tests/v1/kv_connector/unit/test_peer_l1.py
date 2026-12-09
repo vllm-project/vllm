@@ -41,6 +41,8 @@ from tests.v1.kv_connector.unit.peer_l1_utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import native
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
+    RETIRE_ALIASES_ONLY,
+    RETIRE_WITHHOLD,
     CleanupQueue,
     NativeOwner,
     PlacementReplica,
@@ -210,7 +212,7 @@ def test_group_keys_aliases_and_duplicate_rows(owner_resources):
     channel.cancel_unsubmitted(grant.sequence)
     wait_until(lambda: not channel.cleanup.pending)
     assert owner.absorb() == ([], [1], [], [])
-    assert not owner.retire(1, withhold=False)
+    assert not owner.retire(1, RETIRE_ALIASES_ONLY)
     assert channel.acquire_exact([a]) is None
     assert channel.acquire_exact([b]) is None
 
@@ -226,7 +228,7 @@ def test_window_absorb_release_and_wakeup(owner_resources):
     assert busy.value.generation >= 0
     assert busy.value.window == 10
     for row in grant.rows:
-        assert owner.retire(row, withhold=True)
+        assert owner.retire(row, RETIRE_WITHHOLD)
     assert owner.admission_reserve() == 0
     assert owner.absorb() == ([], [], [], [])
     assert not owner.pending()
@@ -318,7 +320,7 @@ def test_replica_snapshot_deltas_and_authoritative_full_key(owner_resources):
         collision = key[:8] + bytes(x ^ 0xFF for x in key[8:])
         assert replica.query([collision])[0, 0]
         assert channel.acquire_exact([collision]) is None
-        owner.retire(1, withhold=False)
+        owner.retire(1, RETIRE_ALIASES_ONLY)
         wait_until(lambda: replica.query([key])[0, 0] == 0)
         owner.publish([key], [2])
         wait_until(lambda: replica.query([key])[0, 0] == 1)
@@ -757,7 +759,7 @@ def test_group_byte_regions_exclude_overlaid_group_padding(block_first):
     )
     with pytest.raises(ValueError, match="backing allocation"):
         expand_geometry(geometry, layout, 8, page)
-    with pytest.raises(ValueError, match="ambiguous geometry"):
+    with pytest.raises(ValueError, match="layer ordinals must be dense and unique"):
         expand_geometry(((geometry[0][0], geometry[0][0]),), layout, 8, page * 24)
 
 
@@ -928,13 +930,13 @@ def test_replica_owner_membership_survives_retirement_and_log_rotation(peer_coun
         replica = PlacementReplica(peers)
         stack.callback(replica.close)
         wait_until(lambda: replica.query([key]).all())
-        owners[0].retire(1, withhold=False)
+        owners[0].retire(1, RETIRE_ALIASES_ONLY)
         wait_until(lambda: not replica.query([key])[0, :-1].any())
         assert replica.query([key])[0, -1]
         for index in range(96):
             owners[1].publish([peer_key(index.to_bytes(4, "little"))], [2])
-            owners[1].retire(2, withhold=False)
-        owners[1].retire(1, withhold=False)
+            owners[1].retire(2, RETIRE_ALIASES_ONLY)
+        owners[1].retire(1, RETIRE_ALIASES_ONLY)
         wait_until(lambda: not replica.query([key]).any())
         owners[1].publish([key], [3])
         wait_until(lambda: replica.query([key])[0, -1])
@@ -2982,9 +2984,9 @@ def test_subscription_resumes_and_shares_reconciled_snapshot_after_gap(
         wait_until(lambda: snapshot_poll_probe.snapshot_poll_timeout() >= 0)
         assert snapshot_poll_probe.snapshot_poll_timeout() == 0
         assert stats()["owner_snapshot_scans"] == 2
-        owner.retire(1, withhold=False)
+        owner.retire(1, RETIRE_ALIASES_ONLY)
         owner.publish([key(1)], [1])
-        owner.retire(1, withhold=False)
+        owner.retire(1, RETIRE_ALIASES_ONLY)
         owner.publish([key(0)], [count + 1])
         _, second = connect(0)
         snapshot_poll_probe.snapshot_poll_step(-1)
@@ -3128,8 +3130,8 @@ def test_snapshot_retries_then_falls_back_when_scan_outlives_log(snapshot_poll_p
         for index in range(2):
             wait_until(lambda: snapshot_poll_probe.snapshot_poll_timeout() >= 0)
             assert attempts() == index + 1
-            owner.retire(2 * index + 1, withhold=False)
-            owner.retire(2 * index + 2, withhold=False)
+            owner.retire(2 * index + 1, RETIRE_ALIASES_ONLY)
+            owner.retire(2 * index + 2, RETIRE_ALIASES_ONLY)
             snapshot_poll_probe.snapshot_poll_step(1 if index == 0 else -1)
         stream = stack.enter_context(client.makefile("rb"))
         _, _, seq, n, snapshot, *_ = struct.unpack("<8Q", stream.read(64))

@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import accumulate, islice, repeat
 from time import monotonic
+from typing import NamedTuple
 
 import msgspec
 import numpy as np
@@ -39,8 +40,24 @@ from vllm.v1.request import Request, RequestStatus
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
 from .decode import DecodeCacheOrder
 from .lookup import ExternalKVCacheLookup
-from .native import CleanupQueue, NativeOwner, PlacementReplica
-from .registry import MIN_GAIN_BLOCKS, CandidateReplicas, Domain, Manifest, Resolver
+from .native import (
+    CREDENTIAL_BYTES,
+    RETIRE_ADOPT_REFERENCE,
+    RETIRE_TAKE_REFERENCE,
+    RETIRE_WITHHOLD,
+    RPC_TIMEOUT_MS,
+    CleanupQueue,
+    NativeOwner,
+    PlacementReplica,
+)
+from .registry import (
+    MANIFEST_VERSION,
+    MIN_GAIN_BLOCKS,
+    CandidateReplicas,
+    Domain,
+    Manifest,
+    Resolver,
+)
 from .session import (
     Grant,
     NativeOwnerChannel,
@@ -56,7 +73,6 @@ logger = init_logger(__name__)
 
 PIN_WINDOW = 16384
 PIN_CAP = 65536
-RPC_TIMEOUT_MS = 50
 CONTROL_BACKOFF_S = 0.05
 MATCH_CHUNK = 128
 BUSY_TIMEOUT_S = 1.0
@@ -64,6 +80,34 @@ RDMA_COOLDOWN_S = 1.0
 RDMA_COOLDOWN_MAX_S = 30.0
 RDMA_QUARANTINE_FRACTION = 1 / 16
 ORDER_SCAN_BLOCKS = 256
+
+
+# Keep reserve at or below one eighth of the remaining allocatable blocks.
+_RESERVE_DIVISOR = 9
+# Amortize native batch setup for larger pops.
+_MIN_BATCH_RETIRE = 8
+# Keep one percent of the pool free before admitting decode readers.
+_DECODE_FREE_DIVISOR = 100
+# Cap decode headroom on large pools.
+_MAX_DECODE_MIN_FREE = 256
+# Bound shutdown latency while the watcher waits for an event.
+_WAKE_POLL_S = 0.1
+# Bound exponentiation after repeated transport failures.
+_MAX_BACKOFF_EXPONENT = 30
+
+
+class _Selected(NamedTuple):
+    length: int
+    peer: int
+    positions: tuple[tuple[int, int], ...]
+    grant: Grant
+
+
+class _SlidingCounts(NamedTuple):
+    block_size: int
+    num_blocks: int
+    first: int
+    prefix_counts: list[int]
 
 
 @dataclass
@@ -159,7 +203,9 @@ class PeerScheduler:
             if self.decode_only
             else None
         )
-        self.decode_min_free = max(1, min(256, cache.num_blocks // 100))
+        self.decode_min_free = max(
+            1, min(_MAX_DECODE_MIN_FREE, cache.num_blocks // _DECODE_FREE_DIVISOR)
+        )
         self._decode_requests: dict[str, Request] = {}
         self._decode_maintenance = False
         self._engine_wakeup: Callable[[], None] | None = None
@@ -283,7 +329,7 @@ class PeerScheduler:
         if self._owner is not None:
             raise RuntimeError("Peer L1 cannot replace a live memory session")
         credential = self.domain.credential or metadata.credential
-        if len(credential) != 32 or (
+        if len(credential) != CREDENTIAL_BYTES or (
             metadata.credential and metadata.credential != credential
         ):
             raise ValueError(
@@ -294,7 +340,7 @@ class PeerScheduler:
         local = next(member for member in metadata.members if member.rank == self.rank)
         assert self._pool is not None
         self._reserve = min(
-            self.window, self._pool.free_block_queue.num_free_blocks // 9
+            self.window, self._pool.free_block_queue.num_free_blocks // _RESERVE_DIVISOR
         )
         if self.protected_cap is not None:
             self._reserve = min(self._reserve, self.protected_cap // 2)
@@ -318,12 +364,8 @@ class PeerScheduler:
         ]
         self._ranks = [member.rank for member in peers]
         self._local_count = len(peers)
-        self._local_replica = PlacementReplica(
-            [
-                (m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
-                for m in peers
-            ],
-            credential=self.domain.credential,
+        self._local_replica = PlacementReplica.for_members(
+            peers, self.domain.credential
         )
         self._replica = self._local_replica
         self._members = peers
@@ -342,7 +384,10 @@ class PeerScheduler:
             msgspec.json.encode(local),
             msgspec.json.encode(
                 Manifest(
-                    1, local.instance_id, tuple(metadata.members), len(metadata.members)
+                    schema_version=MANIFEST_VERSION,
+                    instance_id=local.instance_id,
+                    members=tuple(metadata.members),
+                    world_size=len(metadata.members),
                 )
             ),
         )
@@ -405,7 +450,7 @@ class PeerScheduler:
 
         def watch():
             while not self._wake_stop.is_set():
-                if select.select([fd], [], [], 0.1)[0]:
+                if select.select([fd], [], [], _WAKE_POLL_S)[0]:
                     try:
                         os.eventfd_read(fd)
                     except BlockingIOError:
@@ -463,11 +508,11 @@ class PeerScheduler:
             or not self._published[block.block_id]
         ):
             return False
-        result = self._owner.retire_for_pool(
-            block.block_id, withhold=block.ref_cnt == 0
+        result = self._owner.retire(
+            block.block_id,
+            RETIRE_WITHHOLD if block.ref_cnt == 0 else RETIRE_ADOPT_REFERENCE,
         )
-        # ABI result 2 transfers an unabsorbed owner pin into a pool reference.
-        if result == 2:
+        if result == RETIRE_TAKE_REFERENCE:
             assert self._pool is not None
             self._pool.touch([block])
         pinned = bool(result)
@@ -478,7 +523,7 @@ class PeerScheduler:
 
     def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
         """Retire cached rows already popped from the free queue."""
-        if len(blocks) < 8:
+        if len(blocks) < _MIN_BATCH_RETIRE:
             return {b.block_id for b in blocks if self.on_uncached(b)}
         for block in blocks:
             if self._decode_order is not None:
@@ -568,7 +613,7 @@ class PeerScheduler:
         self._busy.pop(request.request_id, None)
         self._round_robin = peer + 1
         self._reads[request.request_id] = _Read(
-            peer, grant, length - local_tokens, positions
+            peer=peer, grant=grant, tokens=length - local_tokens, positions=positions
         )
         return length - local_tokens, grant.lease_s is not None
 
@@ -669,7 +714,7 @@ class PeerScheduler:
         request: Request,
         local_tokens: int,
         is_local: Callable[[BlockHash, int], bool],
-    ) -> list[tuple[int, int, int, list[int]]]:
+    ) -> list[_SlidingCounts]:
         windows = []
         for group, (size, width) in self._window_groups.items():
             end = local_tokens // size
@@ -688,7 +733,7 @@ class PeerScheduler:
                     initial=0,
                 )
             )
-            windows.append((size, width, first, counts))
+            windows.append(_SlidingCounts(size, width, first, counts))
         return windows
 
     def _full_budget(
@@ -696,7 +741,7 @@ class PeerScheduler:
         length: int,
         local_tokens: int,
         budget: int,
-        windows: list[tuple[int, int, int, list[int]]],
+        windows: list[_SlidingCounts],
     ) -> int:
         """Bound aligned ends by the full rows and transferable window tails."""
         low, high = local_tokens // self.alignment, length // self.alignment
@@ -1029,18 +1074,20 @@ class PeerScheduler:
                     break
                 except OwnerDeferred as deferred:
                     if waiting is None:
-                        waiting = _Busy(monotonic() + BUSY_TIMEOUT_S, {})
+                        waiting = _Busy(
+                            deadline=monotonic() + BUSY_TIMEOUT_S, generations={}
+                        )
                         self._busy[request.request_id] = waiting
                     waiting.generations[peer] = deferred.generation
                     waiting.positions = max(waiting.positions, len(positions))
                     waiting.queued = _Queued(
-                        peer,
-                        deferred.sequence,
-                        keys,
-                        length,
-                        local_tokens,
-                        positions,
-                        deferred.acquired_before,
+                        peer=peer,
+                        sequence=deferred.sequence,
+                        keys=keys,
+                        tokens=length,
+                        local_tokens=local_tokens,
+                        positions=positions,
+                        acquired_before=deferred.acquired_before,
                     )
                     return None, False
                 except OwnerGated:
@@ -1048,7 +1095,9 @@ class PeerScheduler:
                     continue
                 except OwnerBusy as busy:
                     if waiting is None:
-                        waiting = _Busy(monotonic() + BUSY_TIMEOUT_S, {})
+                        waiting = _Busy(
+                            deadline=monotonic() + BUSY_TIMEOUT_S, generations={}
+                        )
                         self._busy[request.request_id] = waiting
                     # A reply can reveal a smaller window than a stale replica.
                     # Retry once that generation (and its budget) is visible.
@@ -1059,12 +1108,11 @@ class PeerScheduler:
                     continue
                 if grant is not None:
                     if selected is not None:
-                        _, previous_peer, _, previous_grant = selected
-                        self._channels[previous_peer].cancel_unsubmitted(
-                            previous_grant.sequence
+                        self._channels[selected.peer].cancel_unsubmitted(
+                            selected.grant.sequence
                         )
                     best = length
-                    selected = (length, peer, positions, grant)
+                    selected = _Selected(length, peer, positions, grant)
                 else:
                     fallback_reason = "authorization"
         if expired:
@@ -1105,11 +1153,11 @@ class PeerScheduler:
             raise RuntimeError("Peer L1 required a null destination block")
         identity = self._ranks[read.peer]
         read.job = CopyJob(
-            identity,
-            read.grant,
-            plan,
-            request.request_id,
-            self._members[read.peer] if read.grant.lease_s is not None else None,
+            peer=identity,
+            grant=read.grant,
+            blocks=plan,
+            request_id=request.request_id,
+            memory=self._members[read.peer] if read.grant.lease_s is not None else None,
         )
         if read.grant.lease_s is not None:
             self._rdma_admissions.setdefault(request.request_id, False)
@@ -1152,7 +1200,7 @@ class PeerScheduler:
             owner_stats = self._owner.absorb_stats()
             if (
                 self.decode_only
-                or min(self.window, physical_free // 9)
+                or min(self.window, physical_free // _RESERVE_DIVISOR)
                 > owner_stats["owner_effective_window"]
             ):
                 self._owner.complete_absorb(physical_free)
@@ -1199,7 +1247,8 @@ class PeerScheduler:
             previous = self._cooldowns.get(endpoint)
             failures = 1 if previous is None else previous.failures + 1
             delay = min(
-                RDMA_COOLDOWN_MAX_S, RDMA_COOLDOWN_S * 2 ** min(failures - 1, 30)
+                RDMA_COOLDOWN_MAX_S,
+                RDMA_COOLDOWN_S * 2 ** min(failures - 1, _MAX_BACKOFF_EXPONENT),
             )
             self._cooldowns[endpoint] = _Cooldown(failures, monotonic() + delay)
         assert self._pool is not None

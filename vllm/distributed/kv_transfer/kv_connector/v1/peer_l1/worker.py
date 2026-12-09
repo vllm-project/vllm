@@ -27,7 +27,7 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import _resolve_max_batch_descriptor
 
 from .async_load import AsyncReceives
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
-from .native import CleanupQueue
+from .native import CREDENTIAL_BYTES, CleanupQueue
 from .ranges import (
     GEOMETRY_VERSION,
     ByteRanges,
@@ -69,20 +69,22 @@ def memory_description(
             layout.name,
             [(g.manager_config, g.kv_cache_specs) for g in cache.kv_cache_groups],
             GEOMETRY_VERSION,
-            tuple(tuple((r.layer, r.run, r.size) for r in group) for group in runs),
+            tuple(
+                tuple((r.layer, r.run_index, r.size) for r in group) for group in runs
+            ),
         )
     )
     return PeerMemory(
-        rank,
-        domain.endpoint(rank)
+        rank=rank,
+        endpoint=domain.endpoint(rank)
         if domain.instance_id
         else f"vllm-peer-l1/{instance}/{rank}",
-        secrets.randbits(63) + 1,
-        socket.gethostname(),
-        hashlib.sha256(signature.encode()).hexdigest(),
-        cache.num_blocks,
-        geometry,
-        {},
+        epoch=secrets.randbits(63) + 1,
+        host=socket.gethostname(),
+        compatibility=hashlib.sha256(signature.encode()).hexdigest(),
+        num_blocks=cache.num_blocks,
+        geometry=geometry,
+        handles={},
         instance_id=domain.instance_id or instance,
         kv_compatibility_id=domain.compatibility_id,
         role=domain.role,
@@ -153,7 +155,9 @@ def exchange_handshake(
     group: dist.ProcessGroup | None = None,
 ) -> PeerHandshake:
     """Exchange a credential only on the trusted memory-handle bootstrap."""
-    proposed = credential or (secrets.token_bytes(32) if local.rank == 0 else b"")
+    proposed = credential or (
+        secrets.token_bytes(CREDENTIAL_BYTES) if local.rank == 0 else b""
+    )
     world = dist.get_world_size(group) if group is not None else 1
     gathered: list[tuple[PeerMemory, bytes] | None] = [None] * world
     if world > 1:
@@ -167,7 +171,9 @@ def exchange_handshake(
         [member for member, _ in entries], rank=local.rank, implicit=implicit
     )
     secret = next(value for member, value in entries if member.rank == 0)
-    if len(secret) != 32 or any(value and value != secret for _, value in entries):
+    if len(secret) != CREDENTIAL_BYTES or any(
+        value and value != secret for _, value in entries
+    ):
         raise ValueError("Peer L1 credentials differ across DP ranks")
     return PeerHandshake(members, secret)
 
@@ -192,7 +198,7 @@ class CompletionWatermark:
             self._completed = self._events.popleft()[0]
         if self._completed > self._reported:
             self._reported = self._completed
-            return PeerWorkerMetadata(self._completed)
+            return PeerWorkerMetadata(completed_step=self._completed)
         return None
 
 

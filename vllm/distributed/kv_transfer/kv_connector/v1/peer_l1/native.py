@@ -7,28 +7,99 @@ import hashlib
 import shlex
 import shutil
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from enum import IntEnum
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
 from vllm import envs
 from vllm.logger import init_logger
 
+if TYPE_CHECKING:
+    from .data import PeerMemory
+
 logger = init_logger(__name__)
 
 
+# Must match Operation in native/wire.h.
 class Operation(IntEnum):
     RELEASE = 3
     CANCEL = 4
+    CLEANUPS = 6
     ACQUIRE_EXACT = 7
     HELLO = 8
     ACQUIRE_LEASED = 9
+    SUBSCRIBE = 10
     ACQUIRE_DEFERRED = 11
     ACQUIRE_DEFERRED_LEASED = 12
     MEMBERS = 13
+
+
+# Must match RetireMode in native/wire.h.
+RETIRE_ALIASES_ONLY = 0
+RETIRE_WITHHOLD = 1
+RETIRE_ADOPT_REFERENCE = 2
+
+# Must match RetireResult in native/wire.h.
+RETIRE_FREE = 0
+RETIRE_PINNED = 1
+RETIRE_TAKE_REFERENCE = 2
+
+
+# Must match AbsorbAction in native/wire.h.
+class AbsorbAction(IntEnum):
+    TOUCH = 1
+    FREE = 2
+    RETURN_WITHHELD = 3
+    FREE_SERVED = 4
+
+
+# The four result lists follow consecutive native codes starting at TOUCH.
+_FIRST_ABSORB_ACTION = AbsorbAction.TOUCH.value
+
+# Control reply format in native/wire.h (kControlReplyWords through kGrantGated).
+CONTROL_REPLY_WORDS = 2
+CONTROL_REPLY_BASE = -3
+GRANT_QUEUED = -1
+GRANT_GATED = -2
+
+
+# Must match kRpcFailed and kRpcEpochChanged in native/wire.h.
+class RpcResult(IntEnum):
+    FAILED = -1
+    EPOCH_CHANGED = -2
+
+
+class AbsorbActions(NamedTuple):
+    touch: list[int]
+    free: list[int]
+    return_withheld: list[int]
+    free_served: list[int]
+
+
+# Bound synchronous control RPCs on the scheduler thread.
+RPC_TIMEOUT_MS = 50
+# Retain IPC pins long enough for a reader to finish its local copy.
+IPC_LEASE_MS = 1000
+# Bound native owner references when constructed without scheduler settings.
+_DEFAULT_PIN_CAP = 4096
+# Limit immediate pins between absorb steps for a standalone owner.
+_DEFAULT_PIN_WINDOW = 512
+# Retain a bounded history of placement deltas for subscribers.
+_DEFAULT_LOG_CAPACITY = 1 << 20
+# One native key holds a SHA-256 credential.
+CREDENTIAL_BYTES = 32
+# The HELLO and MEMBERS buffer includes an eight-byte length word.
+_MAX_DESCRIPTION_BYTES = 512 << 10
+# The native owner uses UINT64_MAX for an unbounded budget.
+_NO_LIMIT = (1 << 64) - 1
+# Converting short batches once costs less than building four NumPy masks.
+_BULK_ABSORB_WORDS = 512
+# The native fast path encodes eligible peers in one uint64.
+_PEER_MASK_BITS = 64
 
 
 @lru_cache(maxsize=1)
@@ -87,16 +158,11 @@ def library():
         "owner_deferred_rows": [ptr, ptr, size],
         "owner_complete_absorb": [ptr, u64, ptr],
         "owner_trim_reserve": [ptr, u64],
-        **{
-            f"owner_{name}": [ptr]
-            for name in (
-                "reserve",
-                "pending",
-                "refs",
-                "wake_fd",
-                "freeze",
-            )
-        },
+        "owner_reserve": [ptr],
+        "owner_pending": [ptr],
+        "owner_refs": [ptr],
+        "owner_wake_fd": [ptr],
+        "owner_freeze": [ptr],
         "owner_thaw": [ptr, integer],
         "owner_rpc": [string, u64, u64, u64, u64, ptr, ptr, size, integer, ptr],
         "replica_start": [ptr, ptr, ptr, size, ptr],
@@ -126,6 +192,7 @@ def library():
         function = getattr(lib, f"l1_{name}")
         function.argtypes = args
         function.restype = ctypes.c_int64
+        # RPC callers distinguish transport failure from an epoch change.
         if name != "owner_rpc":
             function.errcheck = check
     lib.l1_cleanup_enqueue.argtypes = [ptr]
@@ -138,9 +205,9 @@ def key_array(keys: list[bytes]) -> np.ndarray:
 
 
 def credential_array(credential: bytes) -> np.ndarray:
-    if credential and len(credential) != 32:
+    if credential and len(credential) != CREDENTIAL_BYTES:
         raise ValueError("Peer credential must contain 32 bytes")
-    return np.frombuffer(credential or bytes(32), dtype=np.uint64)
+    return np.frombuffer(credential or bytes(CREDENTIAL_BYTES), dtype=np.uint64)
 
 
 def description(
@@ -149,10 +216,10 @@ def description(
     *,
     members: bool = False,
     credential: bytes = b"",
-    timeout_ms: int = 50,
+    timeout_ms: int = RPC_TIMEOUT_MS,
 ) -> bytes:
     """Fetch HELLO or MEMBERS synchronously, bounded by `timeout_ms`."""
-    out = np.empty(65536, dtype=np.int64)
+    out = np.empty(_MAX_DESCRIPTION_BYTES // 8, dtype=np.int64)
     auth = credential_array(credential)
     n = library().l1_owner_rpc(
         endpoint.encode(),
@@ -172,7 +239,7 @@ def description(
 
 
 def _blob_words(data: bytes) -> np.ndarray:
-    if len(data) > 524280:
+    if len(data) > _MAX_DESCRIPTION_BYTES - 8:
         raise ValueError("Peer description exceeds 512 KiB")
     return np.frombuffer(
         struct.pack("<Q", len(data)) + data + bytes(-len(data) % 8), dtype=np.int64
@@ -192,10 +259,10 @@ class NativeOwner:
         epoch: int,
         rows: int,
         *,
-        pin_cap: int = 4096,
-        window: int = 512,
-        lease_ms: int = 1000,
-        log_capacity: int = 1 << 20,
+        pin_cap: int = _DEFAULT_PIN_CAP,
+        window: int = _DEFAULT_PIN_WINDOW,
+        lease_ms: int = IPC_LEASE_MS,
+        log_capacity: int = _DEFAULT_LOG_CAPACITY,
         initial_window: int | None = None,
         protected_cap: int | None = None,
         credential: bytes = b"",
@@ -209,6 +276,7 @@ class NativeOwner:
             raise ValueError("Protected capacity must be nonnegative")
         self.endpoint, self.epoch = endpoint, epoch
         self._lib = library()
+        # Per-row publication flags followed by the deferred-grants-queued byte.
         self._published = bytearray(rows + 1)
         self._published_buffer = (ctypes.c_uint8 * (rows + 1)).from_buffer(
             self._published
@@ -232,7 +300,7 @@ class NativeOwner:
             ctypes.addressof(self._published_buffer),
             auth.ctypes.data,
             self._clock,
-            (1 << 64) - 1 if protected_cap is None else protected_cap,
+            _NO_LIMIT if protected_cap is None else protected_cap,
         )
         self._absorbed = np.empty(rows * 2, dtype=np.int64)
         self.stat_schema = [
@@ -266,16 +334,8 @@ class NativeOwner:
             self._handle, identities.ctypes.data, row_ids.ctypes.data, len(rows)
         )
 
-    def retire(self, row: int, *, withhold: bool) -> bool:
-        return bool(self._lib.l1_owner_retire(self._handle, row, withhold))
-
-    def retire_for_pool(self, row: int, *, withhold: bool) -> int:
-        """Remove aliases before pool reuse and report remaining external protection.
-
-        Mode 1 withholds a free row; mode 2 adopts an in-use row's pin. Return
-        2 requires the scheduler to take a pool reference before local free.
-        """
-        return self._lib.l1_owner_retire(self._handle, row, 1 if withhold else 2)
+    def retire(self, row: int, mode: int) -> int:
+        return self._lib.l1_owner_retire(self._handle, row, mode)
 
     def retire_popped(self, rows: list[int]) -> set[int]:
         """Retire free rows in pool order and return the ones still pinned."""
@@ -290,7 +350,7 @@ class NativeOwner:
         free_blocks: int | None = None,
         *,
         in_use_rows: list[int] | None = None,
-    ) -> tuple[list[int], list[int], list[int], list[int]]:
+    ) -> AbsorbActions:
         """Return rows to touch, free, return from withholding, and free after serving.
 
         Without a pool policy, newly free served rows are deprioritized:
@@ -308,26 +368,29 @@ class NativeOwner:
             self._absorbed.ctypes.data,
             self._absorbed.size,
             self._stats.ctypes.data,
-            (1 << 64) - 1 if free_blocks is None else free_blocks,
+            _NO_LIMIT if free_blocks is None else free_blocks,
             in_use.ctypes.data,
             len(in_use),
             self._deferred_snapshot,
         )
         self._deferred_snapshot = 0
-        # For short batches converting once costs less than four NumPy masks.
-        if n < 512:
-            result: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
+        if n < _BULK_ABSORB_WORDS:
+            result = AbsorbActions([], [], [], [])
             words = iter(self._absorbed[:n].tolist())
             for action, row in zip(words, words):
-                result[action - 1].append(row)
+                result[action - _FIRST_ABSORB_ACTION].append(row)
             return result
         actions, rows = self._absorbed[:n].reshape(-1, 2).T
-        return (
-            rows[actions == 1].tolist(),
-            rows[actions == 2].tolist(),
-            rows[actions == 3].tolist(),
-            rows[actions == 4].tolist(),
+        return AbsorbActions(
+            rows[actions == AbsorbAction.TOUCH].tolist(),
+            rows[actions == AbsorbAction.FREE].tolist(),
+            rows[actions == AbsorbAction.RETURN_WITHHELD].tolist(),
+            rows[actions == AbsorbAction.FREE_SERVED].tolist(),
         )
+
+    @property
+    def has_deferred_rows(self) -> bool:
+        return bool(self._published[-1])
 
     def deferred_rows(self) -> list[int]:
         """Snapshot queued candidates before reading their pool refcounts.
@@ -337,7 +400,7 @@ class NativeOwner:
         """
         if not self._handle:
             raise RuntimeError("peer L1 handle is closed")
-        if not self._published[-1]:
+        if not self.has_deferred_rows:
             self._deferred_snapshot = 0
             return []
         n = self._lib.l1_owner_deferred_rows(
@@ -394,6 +457,12 @@ class NativeOwner:
             self._handle = 0
 
 
+class ReplicaPeer(NamedTuple):
+    endpoint: str
+    epoch: int
+    key_capacity: int
+
+
 class PlacementReplica:
     """Read advisory peer placement in the scheduler process.
 
@@ -401,7 +470,21 @@ class PlacementReplica:
     Hints may be stale or collide; only an owner grant authorizes a read.
     """
 
-    def __init__(self, peers: list[tuple[str, int, int]], *, credential: bytes = b""):
+    @classmethod
+    def for_members(
+        cls, members: Sequence["PeerMemory"], credential: bytes
+    ) -> "PlacementReplica":
+        return cls(
+            [
+                ReplicaPeer(m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
+                for m in members
+            ],
+            credential=credential,
+        )
+
+    def __init__(
+        self, peers: Sequence[tuple[str, int, int]], *, credential: bytes = b""
+    ):
         self._lib = library()
         self._num_peers = len(peers)
         endpoints = (ctypes.c_char_p * len(peers))(
@@ -450,7 +533,7 @@ class PlacementReplica:
         starts = np.ascontiguousarray(starts, dtype=np.int64)
         if not keys or not peers:
             return np.full(len(peers), -1, dtype=np.int64)
-        if self._num_peers > 64:
+        if self._num_peers > _PEER_MASK_BITS:
             missing = self.query(keys)[:, peers] == 0
             return np.where(missing.any(axis=0), starts[missing.argmax(axis=0)], -1)
         short = np.ascontiguousarray(key_array(keys)[:, 0])
@@ -491,7 +574,7 @@ class CleanupQueue:
     Keep the queue alive until all callbacks using it have completed.
     """
 
-    def __init__(self, timeout_ms: int = 50, *, credential: bytes = b""):
+    def __init__(self, timeout_ms: int = RPC_TIMEOUT_MS, *, credential: bytes = b""):
         self.credential = credential
         self._credential = credential_array(credential)
         self._lib = library()
