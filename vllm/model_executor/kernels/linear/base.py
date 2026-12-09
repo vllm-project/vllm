@@ -60,7 +60,7 @@ class Params:
         The string values of WEIGHT, WEIGHT_SCALE, and INPUT_SCALE class variables
         MUST match the attribute names used in the corresponding quantization method's
         create_weights() implementation.
-        For example, if FP8LinearMethod.create_weights()
+        For example, if Fp8LinearMethod.create_weights()
         sets layer.weight and layer.weight_scale,
         then WEIGHT="weight" and
         WEIGHT_SCALE="weight_scale" must be used here.
