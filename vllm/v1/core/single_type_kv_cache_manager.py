@@ -2920,7 +2920,7 @@ class SinkFullAttentionManager(FullAttentionManager):
 
 
 class HiSparseHostManager(FullAttentionManager):
-    """Host-tier manager with a private pool; publishes hashes once durable.
+    """Host-tier manager with a private pool; publishes hashes once host-synced.
 
     Every page gets a host block: allocation fails when the host pool cannot
     back it, so each device page can be written back and later released.
@@ -3051,7 +3051,7 @@ class HiSparseHostManager(FullAttentionManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         assert self.coordinator is not None
-        self.coordinator.publish_when_durable(
+        self.coordinator.publish_when_host_synced(
             request,
             num_tokens,
             retention_interval,

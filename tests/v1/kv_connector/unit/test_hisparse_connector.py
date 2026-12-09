@@ -265,7 +265,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
 
     The drafter writes its layers' rows after the target forward. Mirroring
     them at the end of the target forward (the only mirror a FULL graph gets)
-    leaves pre-draft rows on the host, and the page is still reported durable.
+    leaves pre-draft rows on the host, and the page is still reported host-synced.
     """
     block_size, width = 4, 8
     device_block, host_block, transfer_id = 2, 1, 7
