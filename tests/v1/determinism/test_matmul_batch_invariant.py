@@ -112,7 +112,8 @@ def test_matmul_batch_invariance(dtype):
 @skip_unsupported
 @pytest.mark.parametrize("m", [8, 32, 256, 2048])
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
-def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b):
+@pytest.mark.parametrize("n,k", [(2048, 2048), (3840, 4096), (8192, 3840)])
+def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
     # Tuned M buckets must preserve each row's K-reduction order.
     capability = (
         current_platform.get_device_capability() if current_platform.is_cuda() else None
@@ -122,7 +123,6 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b):
         pytest.skip("No tuned persistent matmul config for this architecture")
 
     device = torch.device(DEVICE_TYPE)
-    n = k = 2048
     torch.manual_seed(42)
     a = torch.rand((m, k), dtype=torch.bfloat16, device=device)
     if transpose_b:
