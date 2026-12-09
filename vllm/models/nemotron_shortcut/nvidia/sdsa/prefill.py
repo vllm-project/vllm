@@ -742,12 +742,14 @@ class SdsaPrefillPlan:
         seq_lens: torch.Tensor,
         block_table: torch.Tensor,
         sample_offsets: torch.Tensor,
+        mask: torch.Tensor,
         heads: int,
         config: SdsaConfig,
         kv_cache_dtype: str = "auto",
     ) -> None:
         num_requests = len(query_lens)
         self.block_table = block_table
+        self.mask = mask
         self.config = config
         self.query_lens, self.context_lens = query_lens, context_lens
         device = block_table.device
@@ -861,7 +863,6 @@ class SdsaPrefillPlan:
         *,
         out: torch.Tensor,
         valid_counts: torch.Tensor,
-        mask: torch.Tensor,
         topk_workspace: torch.Tensor,
         logical_topk: torch.Tensor | None = None,
     ) -> None:
@@ -887,6 +888,7 @@ class SdsaPrefillPlan:
         from flashinfer.token_sparse import group_union_masks
 
         tiles = self.tiles
+        mask = self.mask
         num_tiles = len(tiles.tile_requests)
         if self.arena is None:  # every layer of the step reuses the views
             layout = _arena_layout(
@@ -909,7 +911,6 @@ class SdsaPrefillPlan:
             if self.core != "union":  # each token's slots fill its row of `out`
                 columns = self.config.top_k
             self.unions = out.flatten()[: used.sum() * columns].view(-1, columns)
-            self.mask = mask
             # Each rank's selections: its tiles' groups' unions and their
             # queries' mask rows.
             unions = np.r_[0, np.cumsum(used.reshape(num_tiles, -1).sum(1))]
