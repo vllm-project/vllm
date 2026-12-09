@@ -1429,6 +1429,7 @@ class Gfx942FlyDslDecodeTopKKernel(
         compress_ratio: int,
         width: int,
         max_rows: int,
+        explicit: bool = False,
     ) -> list[CompileKey]:
         from vllm._aiter_ops import (
             _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS,
@@ -1437,6 +1438,12 @@ class Gfx942FlyDslDecodeTopKKernel(
 
         if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
             return []
+        if explicit:
+            # An explicitly requested aiter backend has no shape gate.
+            return [
+                self.CompileKey(topk_tokens, width, num_rows)
+                for num_rows in sorted({1, max_rows})
+            ]
         max_rows = min(max_rows, _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS)
         return [
             self.CompileKey(topk_tokens, width, num_rows)

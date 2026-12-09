@@ -1088,6 +1088,19 @@ def test_gfx942_dsa_topk_kernel_selection(
         pytest.param("gfx942", {"topk_tokens": 512}, [], id="k512"),
         pytest.param("off", {}, [], id="gfx942-off"),
         pytest.param("aiter-topk", {}, [], id="aiter-topk"),
+        pytest.param(
+            "gfx942",
+            dict(
+                topk_tokens=512,
+                compress_ratio=4,
+                width=65_536,
+                max_rows=3072,
+                explicit=True,
+            ),
+            [1, 3072],
+            id="explicit-kpool",
+        ),
+        pytest.param("off", {"explicit": True}, [], id="explicit-gfx942-off"),
     ],
 )
 def test_gfx942_flydsl_decode_topk_warmup_keys(
@@ -1109,7 +1122,12 @@ def test_gfx942_flydsl_decode_topk_warmup_keys(
 
 
 @create_new_process_for_each_test("spawn")
-def _run_gfx942_flydsl_decode_topk_warmup() -> None:
+def _run_gfx942_flydsl_decode_topk_warmup(
+    top_k: int = 2048,
+    width: int = 262_144,
+    compress_ratio: int = 1,
+    explicit: bool = False,
+) -> None:
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.utils import jit_monitor
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -1127,9 +1145,13 @@ def _run_gfx942_flydsl_decode_topk_warmup() -> None:
     jit_monitor.activate()
     init_workspace_manager(torch.device("cuda"))
 
-    top_k, width, max_rows = 2048, 262_144, 256
+    max_rows = 256
     _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.warmup(
-        topk_tokens=top_k, compress_ratio=1, width=width, max_rows=max_rows
+        topk_tokens=top_k,
+        compress_ratio=compress_ratio,
+        width=width,
+        max_rows=max_rows,
+        explicit=explicit,
     )
     assert flydsl_builds, "the JIT monitor saw no FlyDSL build during warmup"
     flydsl_builds.clear()
@@ -1157,6 +1179,64 @@ def test_gfx942_flydsl_decode_topk_warmup_covers_decode(monkeypatch, tmp_path) -
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "flydsl"))
     _run_gfx942_flydsl_decode_topk_warmup()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+def test_gfx942_explicit_aiter_kpool_topk_warmup_covers_decode(
+    monkeypatch, tmp_path
+) -> None:
+    """GLM-5.3-Flash kpool decode (k=512 over 65,536 pools) on an explicit
+    aiter backend builds no FlyDSL module after warmup."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    if not rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled():
+        pytest.skip("Requires gfx942 at 304 CUs and AITER's FlyDSL top-k")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "flydsl"))
+    _run_gfx942_flydsl_decode_topk_warmup(
+        top_k=512, width=65_536, compress_ratio=4, explicit=True
+    )
+
+
+@pytest.mark.parametrize("rows_per_length", [1, 20])
+@pytest.mark.parametrize("next_n", [1, 2])
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+@torch.inference_mode()
+def test_gfx942_explicit_aiter_kpool_decode_topk_matches_per_row(
+    monkeypatch, rows_per_length: int, next_n: int
+) -> None:
+    """GLM-5.3-Flash kpool decode (k=512 over 65,536 pools) on an explicit
+    aiter backend: each row holds the in-tree kernel's indices first, then
+    -1. 160 rows and more reach FlyDSL's one-block body."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+
+    top_k, num_columns = 512, 65_536
+    if not (
+        _force_aiter_dsa_decode_topk(monkeypatch)
+        and rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled()
+    ):
+        pytest.skip("Requires gfx942 at 304 CUs and AITER's FlyDSL top-k")
+
+    lengths = torch.tensor(
+        [0, 1, 511, 512, 513, 576, num_columns - 3, num_columns] * rows_per_length,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    offsets = torch.arange(next_n, dtype=torch.int32, device="cuda")
+    row_ends = (lengths[:, None] - next_n + 1 + offsets).clamp_min(0)
+    seq_lens = row_ends if next_n > 1 else row_ends.flatten()
+    rows = row_ends.numel()
+
+    set_random_seed(0)
+    logits = _distinct_logits(rows, num_columns)
+    columns = torch.arange(num_columns, device="cuda")
+    logits.masked_fill_(columns[None, :] >= row_ends.reshape(-1, 1), 1e20)
+
+    aiter = torch.full((rows, top_k), -777, dtype=torch.int32, device="cuda")
+    get_indexer_topk("aiter")(logits, seq_lens, next_n, aiter, top_k, num_columns)
+    _assert_matches_in_tree(logits, next_n, seq_lens, row_ends, aiter)
 
 
 def test_aiter_c4a_topk_kernel_selection(monkeypatch) -> None:
@@ -3208,6 +3288,11 @@ def test_sparse_indexer_topk_backend_resolution_aiter(monkeypatch) -> None:
     _enable_aiter_topk(monkeypatch, enabled=False)
     with pytest.raises(RuntimeError, match="no tuned indexer top-k kernels"):
         _make_topk("aiter").resolve_backend(logits, 2048, 8)
+
+    # MI300X/MI325X have one tuned kernel, FlyDSL's decode top-k.
+    _enable_gfx942_dsa_topk(monkeypatch)
+    assert _make_topk("auto").resolve_backend(logits, 512, 8) == "per_row"
+    assert _make_topk("aiter").resolve_backend(logits, 512, 8) == "aiter"
 
     _patch_aiter_topk(monkeypatch, decode_kernel, enabled=False)
     assert _make_topk("auto").resolve_backend(logits, 2048, 8) == "per_row"

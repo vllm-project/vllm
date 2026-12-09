@@ -209,7 +209,10 @@ class SparseIndexerTopk(torch.nn.Module):
             from vllm._aiter_ops import rocm_aiter_ops
 
             self._aiter_enabled = bool(rocm_aiter_ops.is_enabled())
-            self._aiter_capable = bool(rocm_aiter_ops.is_indexer_top_k_enabled())
+            self._aiter_capable = bool(
+                rocm_aiter_ops.is_indexer_top_k_enabled()
+                or rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled()
+            )
 
     def resolve_backend(
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int

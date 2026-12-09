@@ -781,6 +781,21 @@ class SparseAttnIndexerKpool(CustomOp):
                     kpool=index_kpool,
                     head_dim=head_dim,
                 )
+            if self.topk_backend == "aiter" and cfg is not None:
+                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+                    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+                    _max_decode_logits_rows,
+                )
+
+                _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.register_warmup(
+                    topk_tokens=topk_tokens // index_kpool,
+                    compress_ratio=index_kpool,
+                    width=max_pool_len,
+                    max_rows=_max_decode_logits_rows(
+                        cfg.scheduler_config.max_num_batched_tokens
+                    ),
+                    explicit=True,
+                )
 
     def forward_hip(
         self,
