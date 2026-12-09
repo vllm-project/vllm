@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn umbp_stats_are_recorded_into_umbp_transfer_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         // Series of one family render in hash order, so sort them.
         let umbp_series = || {
             metrics
