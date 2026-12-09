@@ -335,6 +335,19 @@ pull_request_rules:
       add:
         - inkling
 
+- name: label-nemotron-shortcut
+  description: Automatically apply nemotron-shortcut label
+  conditions:
+    - label != stale
+    - or:
+      - files~=^vllm/models/nemotron_shortcut/
+      - files~=^tests/models/nemotron_shortcut/
+      - title~=(?i)nemotron[ _-]?shortcut
+  actions:
+    label:
+      add:
+        - nemotron-shortcut
+
 - name: label-nvidia
   description: Automatically apply nvidia label
   conditions:

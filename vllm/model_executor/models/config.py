@@ -238,8 +238,16 @@ class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
 class Gemma3TextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        import transformers
+        from packaging.version import Version
+
         hf_config = model_config.hf_config
         hf_config.is_causal = not hf_config.use_bidirectional_attention
+        # Transformers 5.27+ stores the inclusive radius, vLLM uses an exclusive bound
+        if hf_config.use_bidirectional_attention and Version(
+            transformers.__version__
+        ).release >= (5, 27):
+            hf_config.sliding_window += 1
 
 
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
@@ -1773,6 +1781,29 @@ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
             config.is_causal = is_causal
 
 
+class OmniEVIEConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        mm_config = model_config.get_multimodal_config()
+        if mm_config.mm_encoder_attn_backend not in (
+            None,
+            AttentionBackendEnum.TORCH_SDPA,
+        ):
+            raise ValueError("OmniEVIE requires mm_encoder_attn_backend=TORCH_SDPA.")
+        if mm_config.mm_encoder_attn_dtype is not None:
+            raise ValueError("OmniEVIE does not support mm_encoder_attn_dtype.")
+        mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
+
+        hf_config = model_config.hf_config
+        # Only the full-attention layers are bidirectional.
+        hf_config.is_causal = False
+        model_config.hf_text_config.is_causal = False
+        hf_config.matryoshka_dimensions = hf_config.head_dims
+        hf_config.embedding_size = max(hf_config.head_dims)
+
+
 class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the contract declared by a Decision 3.0 `decision_config.json`."""
 
@@ -2015,26 +2046,6 @@ class Gemma4ForSlotDecisionConfig(Gemma4Config):
         scheduler_config.disable_hybrid_kv_cache_manager = False
 
 
-class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
-    @staticmethod
-    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        config = model_config.hf_config
-
-        assert config.__class__.__name__ == "GteConfig"
-        assert config.hidden_act == "gelu"
-
-        config.hidden_act = "geglu"
-
-        head_dim = config.hidden_size // config.num_attention_heads
-        rotary_dim = getattr(config, "rotary_emb_dim", head_dim)
-        config.rope_parameters["partial_rotary_factor"] = rotary_dim / head_dim
-        config.rotary_kwargs = {
-            "head_size": head_dim,
-            "max_position": config.max_position_embeddings,
-            "rope_parameters": config.rope_parameters,
-        }
-
-
 class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2083,7 +2094,6 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
-    "GteModel": SnowflakeGteNewModelConfig,
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
@@ -2119,6 +2129,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "NemotronLabsDiffusionForCausalLM": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NemotronLabsDiffusionModel": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NomicBertModel": NomicBertModelConfig,
+    "OmniEVIEBackbone": OmniEVIEConfig,
     "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
