@@ -1,41 +1,41 @@
 # Peer L1 KV cache sharing
 
-`PeerL1Connector` reuses prompt-prefix KV directly from another data-parallel
-worker's GPU memory. It helps DP+EP MoE deployments when requests from one
-session reach different ranks and would otherwise recompute the same prefix.
-It is an optional cache: a miss falls back to local computation.
+`PeerL1Connector` lets a data-parallel (DP) rank load prompt-prefix KV blocks
+from another rank's GPU KV cache instead of recomputing them. L1 here means the
+GPU KV cache. It helps DP+EP MoE deployments in which requests that share a
+prefix, such as the turns of one session, reach different DP ranks.
 
-Workers on the same host use CUDA/HIP IPC. Independent instances can read
-compatible peer caches through a pluggable RDMA transport; MoRI-IO is provided.
-Local IPC sources take priority;
-a remote hit must provide enough additional tokens to justify an async load.
+Peer KV is an optional cache: if no rank holds the prefix, the request computes
+it as usual. All missing KV blocks of a hit must come from one source rank.
+DP ranks of the same instance copy through CUDA/HIP IPC. Ranks of other
+instances are read through an RDMA transport; MoRI-IO is provided.
+Same-instance sources are preferred. An RDMA source is used only when it
+provides a noticeably longer prefix.
 
 ## Requirements
 
-- Linux for the native service's eventfd and abstract Unix sockets.
-- A MoE model with prefix caching enabled on every participating worker.
-- TP=PP=DCP=PCP=1; scale with DP and optionally expert parallelism.
-- Identical weights, tokenizer, position encoding, dtype and KV geometry.
-- A C++17 compiler, pthread, and ninja for the native control service. Set `CXX`
-  if needed. PyTorch builds the library at startup under
-  `VLLM_CACHE_ROOT/peer_l1/vllm_peer_l1_<source hash>/`, outside the installed
-  package. The hash covers all native headers and C++ sources. After an
-  interrupted build, confirm no builder is still running and remove any stale
-  `lock` file in that directory by hand; PyTorch does not time out waiting for it.
-- For RDMA: an available transport, working RDMA devices/providers and reachable
-  control and transport endpoints.
+- Linux.
+- A MoE model with prefix caching enabled.
+- `kv_role` set to `kv_both`.
+- TP, PP, DCP and PCP sizes of 1. Scale with DP and, optionally, expert
+  parallelism.
+- A C++17 compiler and `ninja`. Set `CXX` to choose the compiler. vLLM builds
+  a small native library on first start under `VLLM_CACHE_ROOT/peer_l1/`.
+- For cross-instance sharing: an installed RDMA transport (MoRI-IO), working
+  RDMA devices, and network reachability between instances.
 
-On ROCm, set these before launching either path so copies retain high priority:
+On ROCm, set these variables before starting vLLM so that peer copies run on a
+high-priority queue:
 
 ```bash
 export DEBUG_HIP_IGNORE_STREAM_PRIORITY=0
 export ROCPROFILER_QUEUE_INTERPOSITION=1
 ```
 
-Legacy profiler interception, including some profiling modes, can override
-queue priority. Check the connector's startup warning if copies delay compute.
+Without them, vLLM logs a warning, and peer copies can delay model execution.
+Legacy ROCm profiler interception also removes the queue priority.
 
-## Same-instance IPC
+## Enable sharing within one instance
 
 Enable the connector on all DP ranks of the instance:
 
@@ -45,167 +45,210 @@ vllm serve ibm-research/PowerMoE-3b \
   --kv-transfer-config '{"kv_connector":"PeerL1Connector","kv_role":"kv_both"}'
 ```
 
-IPC participants must share a process failure domain. A failed IPC load stops
-execution rather than releasing source rows while a copy might still read them.
+Without `instance_id`, all DP ranks of the instance must run on one host.
 
-## Cross-instance RDMA
+## Enable sharing across instances
 
-Give every instance a distinct ID and a reachable numeric control IP. Use the
-same `kv_compatibility_id` only for instances with matching KV semantics.
-For example, this instance discovers owners through `10.0.0.1:28500`:
+Give every instance its own `instance_id` and a numeric control IP that the
+other instances can reach. Instances share KV only if they use the same
+`kv_compatibility_id`. Set the same value only on instances that serve the same
+weights and tokenizer with the same KV cache settings. vLLM checks the KV
+layout and prefix hash settings, but it cannot check the weights.
+
+This instance discovers the instance whose control endpoint is
+`10.0.0.1:28500`:
 
 ```bash
 export PEER_L1_SECRET='replace-with-a-deployment-secret'
 vllm serve ibm-research/PowerMoE-3b \
   --data-parallel-size 2 --enable-expert-parallel --enable-prefix-caching \
-  --kv-transfer-config '{"kv_connector":"PeerL1Connector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"instance_id":"instance-b","kv_compatibility_id":"weights-and-config-v1","control_host":"10.0.0.2","control_port":28600,"peer_seeds":["tcp://10.0.0.1:28500"],"shared_secret_env":"PEER_L1_SECRET"}}'
+  --kv-transfer-config '{
+    "kv_connector": "PeerL1Connector",
+    "kv_role": "kv_both",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+      "instance_id": "instance-b",
+      "kv_compatibility_id": "weights-and-config-v1",
+      "control_host": "10.0.0.2",
+      "control_port": 28600,
+      "peer_seeds": ["tcp://10.0.0.1:28500"],
+      "shared_secret_env": "PEER_L1_SECRET"
+    }
+  }'
 ```
 
-The seed instance needs its own ID/address and the same compatibility ID and
-secret; it may use an empty seed list. Owners use `control_port + 2 * rank` and
-the next port for subscriptions. Permit the full range for the configured DP size.
-Cross-instance `xxhash` also requires a common `PYTHONHASHSEED`.
-
-RDMA loads are asynchronous. A failed receive recomputes and disables further
-RDMA attempts for that request; IPC remains eligible. Owners also enter a
-bounded exponential cooldown. An uncertain DMA retains target blocks until
-proven drained, potentially until process exit.
+- Cross-instance sharing requires `"kv_load_failure_policy": "recompute"`.
+- An instance reads only from the instances it reaches through `peer_seeds`.
+  To share in both directions, list each instance in the other's seeds.
+- Every instance needs the same `kv_compatibility_id` and the same secret.
+- DP rank `r` listens on TCP port `control_port + 2 * r` and the next port.
+  Open these ports for every DP rank.
+- All instances must use the same prefix-caching hash algorithm and the same
+  `PYTHONHASHSEED`. With an `xxhash` algorithm, `PYTHONHASHSEED` must be set.
 
 ### MoRI-IO
 
-Install MoRI-IO to use the provided `mori` transport. Peer L1 sets
-`MORI_DISABLE_AUTO_XGMI=1`; this process-wide setting also affects a MoRI-IO PD
-engine in the same process. An explicit conflicting setting is rejected.
-Restrict MoRI's separate bootstrap and RDMA ports to the trusted deployment;
-the control service's authentication does not protect those ports.
+Install MoRI-IO to use the `mori` transport. The connector sets
+`MORI_DISABLE_AUTO_XGMI=1` for the whole process, which also applies to a
+MoRIIO PD connector in the same process. Startup fails if this variable is set
+to another value.
 
-## Options and limits
+### Prefill instances in PD disaggregation
 
-Options belong in `kv_connector_extra_config`:
+On the prefill instance of a PD deployment, combine the PD connector with
+`PeerL1Connector` in `MultiConnector`, PD connector first. The
+`PeerL1Connector` child needs its own `kv_role` and, across instances, its own
+`kv_load_failure_policy`. Add the usual [MoRIIO](moriio_connector_usage.md)
+settings to the MoRIIO child:
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MoRIIOConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {"read_mode": true}
+      },
+      {
+        "kv_connector": "PeerL1Connector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+          "instance_id": "prefill-a",
+          "kv_compatibility_id": "weights-and-config-v1",
+          "control_host": "10.0.0.1",
+          "control_port": 28500,
+          "peer_seeds": ["tcp://10.0.0.2:28600"],
+          "shared_secret_env": "PEER_L1_SECRET"
+        }
+      }
+    ]
+  }
+}
+```
+
+Decode instances can also lend their cached KV blocks to prefill; see
+[Decode instance cache lending](peer_l1_decode_lending.md).
+
+## Options
+
+Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `role` | `full` | `decode` only publishes and orders cache rows. |
-| `instance_id` | Empty | Explicit cross-instance identity; omit for same-instance IPC. |
-| `kv_compatibility_id` | Empty | Shared identifier for compatible model/KV semantics. |
-| `control_host` | Empty | Advertised reachable numeric IP for cross-instance control. |
-| `control_port` | `0` | Cross-instance base control port; must be in `1..64999`. |
-| `peer_seeds` | `[]` | At most 128 `tcp://` discovery endpoints. |
-| `shared_secret_env` | Empty | Inherited environment variable containing the shared secret; required with `control_host`. A named variable must be nonempty. |
-| `rdma_transport` | Automatic | Registered name, currently `mori`; exactly one available implementation is required when omitted. |
-| `protected_cap_blocks` | Derived for decode | Limit on unique externally protected decode rows plus admission reserve. Defaults to twice the longest model-context prefix row bound, capped at 65536. Zero disables new decode grants; ignored in `full` role. |
-| `read_timeout_s` | `1.0` | Finite positive inactivity timeout from the first possible post, refreshed on batch completion. The half-lease cutoff also covers queueing, setup and the target-write fence. |
-| `rebuild_sliding_window` | `false` | JSON boolean requesting DeepSeek-V4 SWA replay on ROCm (below). Accepted in `full` and `decode` roles. |
+| `role` | `full` | `full` reads from peers and lends to them. `decode` only lends; see [decode lending](peer_l1_decode_lending.md). |
+| `instance_id` | Empty | Unique name of this instance. Required across instances; omit for same-instance sharing. |
+| `kv_compatibility_id` | Empty | Instances share KV only if this value matches. Required across instances. |
+| `control_host` | Empty | Numeric IP address that other instances use to reach this instance. Required across instances. |
+| `control_port` | `0` | Base TCP port, from 1 to 64999. DP rank `r` uses `control_port + 2 * r` and the next port. |
+| `peer_seeds` | `[]` | Control endpoints of other instances, as `tcp://<IP>:<port>`. At most 128. |
+| `shared_secret_env` | Empty | Name of an environment variable that holds the shared secret. Required with `control_host`. The variable must be set and nonempty for every worker. The secret cannot be set directly. |
+| `rdma_transport` | Unset | RDMA transport name; `mori` is the only one provided. If unset, exactly one transport must be installed. |
+| `protected_cap_blocks` | Derived | `decode` role only. Maximum KV blocks that peer reads can hold on the decode instance, including blocks set aside for new reads. The default is twice the KV blocks of one `max_model_len` prompt, at most 65536. `0` stops lending. |
+| `read_timeout_s` | `1.0` | RDMA only. A read that makes no progress for this many seconds fails, and the prefix is recomputed. |
+| `rebuild_sliding_window` | `false` | DeepSeek-V4 on ROCm. A JSON boolean; see [DeepSeek-V4 on ROCm](#deepseek-v4-on-rocm). |
 
-With replay, the sliding-window and compressor-state groups stay out of prefix
-caching, so grants carry only the compressed history and the reader rebuilds
-the last window, which is an approximation. Set the option on every
-MultiConnector child on both PD instances (MoRIIO also needs READ mode and
-`pd_replay_retention`, see
-[MoRIIO](moriio_connector_usage.md#deepseek-v4-swa-replay-on-rocm)), and give
-the instances that enable it their own `kv_compatibility_id`.
+### DeepSeek-V4 on ROCm
 
-Unknown keys are rejected, including plain-text `shared_secret`. Supply secrets
-through `shared_secret_env`. Transport selection
-accepts registered names only, not `module:Class` paths.
+With `"rebuild_sliding_window": true`, DeepSeek-V4 keeps its sliding-window
+cache and compressor states out of prefix caching. Peer reads then carry only
+the compressed KV, and the scheduler recomputes the last window of each hit.
+The rebuilt sliding-window state is an approximation; see the
+[UMBP connector](umbp_store_connector_usage.md#deepseek-v4-on-rocm).
 
-The owner window is capped at 16384 rows and pin references at 65536. RPC timeout
-is 50 ms, the reader busy budget is 1000 ms, and leases are 30000 ms for RDMA and
-1000 ms for IPC (committed IPC grants still require explicit completion).
-RDMA must add at least four aligned prefix pages to displace an IPC source.
-Quarantine disables new RDMA plans above 1/16 of the usable pool; failed owners
-cool down exponentially from 1 to 30 seconds.
+In a PD deployment, set the option in every `MultiConnector` child on both PD
+instances. MoRIIO also needs READ mode and `pd_replay_retention`; see
+[MoRIIO](moriio_connector_usage.md#deepseek-v4-swa-replay-on-rocm). Instances
+with and without this option must not share a `kv_compatibility_id`.
 
-The immediate window adapts to free headroom. Oversized hits can wait for the
-owner's next absorb, which bounds how many free rows a queued grant takes.
-Committed IPC grants remain pinned until completion or cancellation.
-Queueing, session setup and the step fence share the original half-lease bound;
-the transfer timeout does not extend the lease.
+## Limitations
 
-Sleep mode is unsupported. For PD deployments, the default `full` role belongs
-on the prefill instance using `MultiConnector [PD connector, PeerL1Connector]`.
-MultiConnector selects the first positive hit; any child that requests waiting
-makes the whole lookup wait. An unselected peer grant is cancelled.
-The [decode owner role](peer_l1_decode_lending.md) also lends cached KV from a
-decode instance without competing with PD for request loads. Other prefix
-sources, such as offloading or LMCache, remain unsupported: each request loads
-from only one child.
-The RDMA mover has one I/O thread, so a slow source can delay other reads.
-Quarantine is a safety mechanism, not an admission guarantee: already submitted
-reads can exceed its threshold before feedback disables new reads.
+- Sleep mode is not supported.
+- Prefix-cached layers must use full or sliding-window attention.
+- With `MultiConnector`, each request loads from one child: the first child
+  that reports a hit. Other prefix sources, such as offloading connectors or
+  LMCache, are not supported together with `PeerL1Connector`.
+- One thread per worker posts all RDMA reads, so a slow source can delay reads
+  from other sources.
 
-## Cache capacity
+## Behavior under load and on failure
 
-Peer L1 can only return rows that some rank still caches, so each rank's free
-prefix-cache capacity bounds the hit rate. On hybrid models whose
-sliding-window and compressor-state groups share the block pool with
-full-attention rows, such as DeepSeek V4, a scheduled chunk holds state rows
-for every token it covers, so large per-rank chunks compete with cached
-prefixes. Lowering `--max-num-batched-tokens` reduces that pressure and the
-profiled activation peak, which also enlarges the KV pool. Raising
-`--gpu-memory-utilization` adds capacity too; keep headroom for allocations
-outside the memory profiler.
+Each source rank limits how many of its KV blocks readers can hold at once.
+When a source is busy, the reader retries for up to about one second. It then
+computes the prefix itself.
+
+If an IPC copy fails, the engine stops instead of recomputing, because the
+source blocks might still be in use.
+
+If an RDMA read fails, the request recomputes the prefix and does not use RDMA
+again; same-instance sources stay eligible. vLLM skips the failing source for
+a period that grows with repeated failures, up to 30 seconds. If vLLM cannot
+confirm that a failed read has stopped writing, its target blocks stay
+reserved, possibly until the process exits. When too many blocks are reserved
+this way, vLLM stops starting RDMA reads until they are released.
+
+## Cache sizing
+
+Peer sharing can only return blocks that some rank still caches, so the free
+prefix-cache capacity of each rank bounds the hit rate. Lowering
+`--max-num-batched-tokens` leaves more KV blocks for cached prefixes, especially
+on hybrid models such as DeepSeek-V4, whose state blocks for a scheduled chunk
+share the block pool. Raising `--gpu-memory-utilization` also adds capacity;
+keep headroom for allocations outside the memory profiler.
 
 ## Metrics
 
-Metrics use the `vllm:peer_l1_` prefix and vLLM's per-engine labels:
+Metrics use the `vllm:peer_l1_` prefix and vLLM's per-engine labels. The label
+`transport` is `ipc` or `rdma`, and `owner_role` is the role of the source
+instance, `full` or `decode`. No request ID or peer identity is used as a
+label.
 
-| Family | Type | Additional labels |
-| --- | --- | --- |
-| `reader_lookups_total` | Counter | None |
-| `reader_tokens_total` | Counter | `transport`, `owner_role` |
-| `reader_granted_rows_total` | Counter | None |
-| `reader_truncations_total` | Counter | `reason`: `window`, `pin_cap`, `protected_cap` |
-| `reader_deadline_fallbacks_total` | Counter | None |
-| `worker_copy_bytes_total` | Counter | `transport`, `owner_role` |
-| `worker_rdma_reads_total` | Counter | None |
-| `worker_rdma_failures_total` | Counter | `reason`, `owner_role` |
-| `reader_quarantine_refs` | Gauge | None |
-| `reader_rdma_quarantine_disabled` | Gauge | None |
-| `owner_protected_blocks` | Gauge | None |
-| `owner_protected_high_water` | Gauge | None |
-| `decode_gate_open` | Gauge | None |
-| `owner_rejections_total` | Counter | `reason`, `stage` |
-| `decode_order_rows_total` | Counter | `action`: `front`, `retired`, `scanned` |
+| Name | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `reader_lookups_total` | Counter | | Peer prefix lookups, including retries. |
+| `reader_tokens_total` | Counter | `transport`, `owner_role` | Prompt tokens selected from peer caches, including reads that are later cancelled or fail. |
+| `reader_granted_blocks_total` | Counter | | KV blocks in selected peer reads. |
+| `reader_truncations_total` | Counter | `reason` | Peer hits shortened to a per-read block limit. `protected_cap` means the remaining `protected_cap_blocks` of a decode source; `pin_window` and `pin_cap` mean the fixed maximum for one read. |
+| `reader_deadline_fallbacks_total` | Counter | | Requests that stopped waiting for a busy source and computed the prefix. |
+| `worker_copy_bytes_total` | Counter | `transport`, `owner_role` | Bytes submitted to peer copies, including RDMA reads that later fail. |
+| `worker_rdma_reads_total` | Counter | | RDMA reads that were posted. |
+| `worker_rdma_failures_total` | Counter | `reason`, `owner_role` | Failed RDMA reads, counted once each. |
+| `reader_quarantine_refs` | Gauge | | KV blocks reserved because a failed RDMA read might still write to them. |
+| `reader_rdma_quarantine_disabled` | Gauge | | `1` while RDMA reads are stopped because too many blocks are reserved this way. |
+| `owner_protected_blocks` | Gauge | | `decode` role: KV blocks held by peer reads plus blocks set aside for new reads. |
+| `owner_protected_high_water` | Gauge | | `decode` role: highest value of `owner_protected_blocks` since startup. |
+| `decode_gate_open` | Gauge | | `decode` role: `1` while the instance accepts new peer reads. |
+| `owner_rejections_total` | Counter | `reason`, `stage` | Peer reads this rank refused as a source. |
+| `decode_order_blocks_total` | Counter | `action` | `decode` role: eviction-order changes; see [decode lending](peer_l1_decode_lending.md#metrics). |
 
-`transport` is `ipc` or `rdma`; `owner_role` is `full` or `decode`.
-Token counts describe selected peer prefixes; copy bytes describe submitted work,
-including failed RDMA receives. Neither is a successful-restore count.
-RDMA failure reasons are `deadline_before_post`, `deadline_after_post`,
-`status_failed`, `exception`, `queue_full`, `owner_changed` and `cancelled`.
-Each failed receive is counted once. The first owner/reason failure logs at
-INFO, with repeats limited to one per minute.
-Owner rejection stages are `immediate` and `deferred`. Immediate reasons are
-`window`, `cap`, `protected_cap` and `gate`; deferred reasons are `frozen`,
-`lease_expiry`, `missing_key`, `cap`, `budget` and `gate`.
-No request ID or peer identity is used as a metric label.
+`worker_rdma_failures_total` reasons are `deadline_before_post`,
+`deadline_after_post`, `status_failed`, `exception`, `queue_full`,
+`owner_changed` and `cancelled`.
+
+`owner_rejections_total` has the stage `immediate` for a read refused when
+requested, and `deferred` for a queued read refused later. The reasons are:
+
+- `pin_window`, `pin_cap`, `protected_cap`, `budget`: the source had no room for more
+  blocks held by readers.
+- `gate`: a decode source was not accepting new reads.
+- `missing_peer_key`: a requested block was evicted before a queued read started.
+- `lease_expiry`: a queued RDMA read waited too long.
+- `frozen`: the source was resetting its prefix cache.
+
+## Troubleshooting
+
+If the native build is interrupted, a later start can wait forever on a `lock`
+file in `VLLM_CACHE_ROOT/peer_l1/vllm_peer_l1_<hash>/`. Make sure no build is
+still running, then delete that file.
 
 ## Security
 
-Same-instance owner RPC listens on Linux abstract Unix sockets named
-`vllm-peer-l1/<engine hash>/<rank>`; subscriptions use the same name plus `.sub`.
-These sockets are reachable by other local processes in the network namespace.
-By default, rank 0 generates a random 32-byte instance credential and distributes
-it through the trusted DP memory-handle bootstrap, then to the schedulers.
-It stays in process memory, is excluded from object representations, and is
-never included in HELLO/MEMBERS or logs. Unauthenticated connections are closed
-without a reply. All ranks must run the same build; mixed handshake versions
-are unsupported.
-
-Cross-instance owners listen at `control_host:control_port + 2 * rank`, with
-subscriptions on the next port. Setting `control_host` requires
-`shared_secret_env` naming a nonempty inherited environment variable. All peers
-must use the same secret; its SHA-256 digest replaces the random credential.
-Plain-text `shared_secret` configuration is rejected.
-
-This is a static shared-secret check, sent in clear text and replayable. It
-provides neither encryption nor server authentication or isolation between
-authenticated peers. Isolate the DP bootstrap, control sockets and RDMA
-endpoints on a trusted network. It cannot protect against processes that can
-read a participant's memory or control its bootstrap.
-
-Native libraries build under
-`VLLM_CACHE_ROOT/peer_l1/vllm_peer_l1_<source hash>/`. Keep that cache writable
-only by the serving account.
-
-See the [ownership notes](../design/peer_l1_share.md) for implementation invariants.
+Cross-instance sharing requires `shared_secret_env`, and the secret
+authenticates peers without encrypting traffic, so keep the control, DP and
+RDMA ports on a trusted network. See
+[Peer L1 KV cache sharing](../usage/security.md#peer-l1-kv-cache-sharing) in
+the security guide and the [design document](../design/peer_l1_share.md).

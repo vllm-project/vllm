@@ -1,108 +1,102 @@
-# Decode owner invariants
+# Decode instance cache lending design
 
-The decode role has no request read path. It retains the regular owner,
-publication watermark, leases and replica resolver. Membership marks an
-instance as `full` or `decode`; decode resolvers accept only `full` members.
-All rank-local members must agree on role.
+## Overview
 
-## Free-row ordering
+A decode instance in the `decode` role publishes its cached blocks so that
+prefill instances can read them, but never reads from peers itself. It keeps
+the regular owner, publication, leases and discovery of
+[Peer L1 KV cache sharing](peer_l1_share.md) and adds three mechanisms: an
+eviction order that frees blocks prefill already caches first, an admission
+budget that bounds how much decode capacity peer reads can hold, and an
+admission gate that stops new reads while decode is under load. User
+configuration is described in
+[Decode instance cache lending](../features/peer_l1_decode_lending.md).
 
-This pressure gate controls eviction preference. The separate admission gate
-in [shared admission budget](#shared-admission-budget) controls new read grants.
+Membership marks each instance as `full` or `decode`, and all ranks of an
+instance must use the same role. A decode instance subscribes only to `full`
+members, and its lookups always return no peer hit, so the decode request path
+sends no acquire or cancel RPC. Prefill readers treat decode owners as ordinary
+cross-instance sources, except that they always send deferred acquires to
+them.
 
-`BlockPool.free_blocks` invokes `eviction_order_policy.classify` once for the
-owning pool's newly unreferenced cached rows. The optional policy also receives
-`on_reuse` when `touch` takes a free row, independently of the lease guard.
-These eviction-order hints cannot affect correctness. A release-time pressure
-gate controls redundant-row placement. Each `finish_step` inspects at most
-K leading free-queue rows through the public iterator, where K is
-the fixed scan bound of 256 rows. Finding K rows without hashes closes the
-gate: classification returns all false without querying placement hints or
-recording the release, so cached rows keep their normal LRU position. A fresh
-policy starts closed and cannot reorder before its first maintenance step.
+## Eviction order
 
-Finding fewer than K leading empty rows opens the gate. Redundant rows released
-from then on prepend to the standard queue front; other cached rows are appended.
-Newer release batches precede older ones, preserving order within each batch.
-Rows released while the gate was closed retain their LRU positions even after
-pressure begins. The policy also classifies source rows freed by completed peer
-reads. Explicit `evict_first` bypasses classification and retirement.
-Full-role schedulers leave the policy unset, costing one `None` check in
-`free_blocks` and in the zero-reference branch of `touch`.
+`DecodeCacheOrder` is installed as the block pool's `eviction_order_policy`;
+`full` owners leave it unset. A block is redundant if a placement replica shows
+that some `full` instance caches it. The policy moves redundant blocks ahead of
+other cached blocks for eviction, but only under memory pressure, so a decode
+instance with spare capacity keeps its cached blocks in LRU order.
 
-Eviction order is a best-effort preference. While K leading empty rows keep the
-gate closed, cached releases cannot jump ahead of them; a decode pool with spare
-initial capacity therefore retains its cached rows. With the gate open, a cached
-row may precede up to K-1 sampled leading empty rows. A single allocation crossing
-from empty rows into cached rows evicts its cached remainder in plain LRU order.
-Hints can lag: evicting the last GPU copy costs a later miss, not wrong data.
+The pressure check looks at the first 256 blocks of the free queue. If all of
+them are empty (have no hash), decode is not under pressure. The check runs at
+the end of every scheduler step and again at each release while decode is
+under pressure. A new policy starts without pressure.
 
-An open gate is rechecked at every release, so unhashed releases or returned
-withheld rows within a step close it before a redundant row can precede K or
-more leading empty rows. Empty rows outside the leading prefix are not covered
-by the K-1 bound. The queue has no decode-specific boundary or generation.
-Invalidating a free row clears its hash without moving it unless a lease requires
-withholding it. Successful reset preserves queue order and closes the gate;
-the next maintenance step recomputes it from the empty rows.
+Under pressure, `BlockPool.free_blocks` calls `classify` once for each batch of
+newly freed cached blocks. `classify` queries the replicas without waiting for
+their locks. Redundant blocks are prepended to the free queue; the others are
+appended as usual. If a lock is contended, the whole batch keeps the usual
+order. Blocks freed without pressure keep their LRU position even after
+pressure begins. Explicit `evict_first` frees bypass the policy. Source blocks
+freed after completed peer reads go through the same policy.
 
-The decode policy owns free-period records and an ordered candidate ring
-containing only rows classified redundant. Each open-gate release creates a record
-and prepends its candidate batch. `on_reuse` invalidates the record when
-`touch` takes a free row; publication and retirement invalidate it through the
-existing guard notifications. A later release is classified afresh, while
-`unpin_blocks` returns the touched row to the tail without making it a candidate.
-Successful reset clears records through the guard's reset scope; refused reset
-preserves them.
+Placement can change after a block was moved to the front. The policy keeps
+the blocks it moved in a candidate list. In each step it rechecks up to 256 of
+them and moves those that no `full` instance caches any more to the tail of the
+free queue; the others rotate to the end of the list. A block leaves the list
+when it is reused, cached again or evicted, and a successful prefix-cache reset
+clears the list. Hints can lag, so evicting the last GPU copy of a block costs
+a later miss, not wrong data. `decode_order_blocks_total` counts blocks moved to
+the front (`front`), moved back to the tail (`retired`) and rechecked
+(`scanned`).
 
-Each maintenance pass queries at most 256 candidates. It checks
-record identity, queue membership, key and zero refcount before moving a withdrawn
-row to the tail with O(1) `remove` and `append`. Unchanged candidates rotate to
-the end of the ring; withdrawn rows leave it permanently for that free period.
-No-copy rows stay in place. The gate probe inspects at most K queue nodes per
-step and per open-gate release, in addition to this bounded candidate withdrawal.
-Pools without the policy keep their existing behavior.
+## Admission budget
 
-The replica's aggregate query uses try-locks for the snapshot and shards. Lock
-contention returns no result; the whole batch is placed conservatively. It does
-not truncate a release batch or defer part of it into a newer batch. Retirement
-keeps the candidate ring unchanged on contention or a missing member snapshot.
+The budget bounds the KV capacity that lending takes from decode. Let `P` be
+the number of distinct blocks charged to lending and `R` the reserve (see
+[Admission](peer_l1_share.md#admission)). The native owner keeps
+`P + R <= protected_cap_blocks` under its mutex. A block is charged from its
+first grant until it has no pins and is neither absorbed nor withheld, and
+until the absorb that releases it is complete. Blocks that local requests also
+use stay charged. A block held by several grants, or cached under several
+block hashes, is charged once.
 
-## Shared admission budget
+The default `protected_cap_blocks` is twice the blocks of one prompt of
+`max_model_len` tokens, summed over the prefix-cached groups, where a
+sliding-window group counts at most two windows; it is capped at 65536. The
+pin window is at most half of the remaining budget, so there is always room for
+reserve and pins of the same interval. An immediate grant must fit both its new
+blocks and the reserve; a deferred grant must fit its new blocks at absorb.
+Refusals are counted as `protected_cap` (immediate) and `budget` (deferred) in
+`owner_rejections_total`. Budget checks never revoke an existing grant.
 
-Let `P` be the number of unique budgeted rows and `R` the remaining admission
-reserve. Native owner state maintains `P + R <= protected_cap_blocks` under its
-mutex. A row is charged from its first grant until it has neither pins nor an
-absorbed/withheld pool reference. Locally used rows are conservatively charged.
-Aliases and overlapping grants do not charge the same row twice.
+Placement frames advertise the remaining budget, limited by the remaining pin
+references, as capacity. A reader shortens a hit from a decode owner to that
+capacity at cache-hit alignment boundaries and counts it in
+`reader_truncations_total{reason="protected_cap"}`. A capacity of zero makes
+the reader skip that owner. The gauges `owner_protected_blocks` and
+`owner_protected_high_water` report `P + R`.
 
-Immediate grants check the window, reference cap, gate and shared budget before
-adding pins. Deferred decisions check the same budget at absorb, alongside the
-existing limit on free-row touches. Absorb resets the old rate window atomically
-and computes a new window no greater than half the remaining protected budget
-or the usual free-headroom limit. This leaves room for the fast path while
-conservatively charging both pending pins and reserve.
+## Admission gate
 
-Rows returned as release actions remain charged until `complete_absorb`, after
-the scheduler applies touch/free/return actions. A concurrent re-grant keeps the
-existing charge. Window recomputation uses the latest budget and never revokes
-existing protection. No allocation interleaves with applying an absorb.
-Withheld rows remain covered by reserve and are not reused.
+The gate decides whether a decode owner accepts new grants. It is open only
+while all of these hold:
 
-Gates read the pool's already-reserved free count and live request statuses.
-They affect only new grants. Finishing a request requests one coalesced
-maintenance step so an idle engine can refresh its gate after physical free.
-Pool operations stay on the scheduler thread; the decode request path performs
-no ACQUIRE/CANCEL RPC.
+- The pool's admissible free blocks (after the reserve) are at least
+  `max(1, min(256, num_blocks // 100))`.
+- No more than `max_num_seqs` requests are running.
+- No request waits to be scheduled for computation. Requests waiting for PD
+  KV, grammar compilation or streaming input do not count.
 
-Subscription frames advertise remaining protected capacity (zero when gated).
-Readers recompute coordinator-aligned plans within that bound. The budget check
-also queues deferred acquires that exceed the fast-path reserve budget. A closed
-gate has a separate reply; it does not cause reader busy waiting. Remote-KV,
-grammar and streaming waiters do not count as decode compute pressure.
+The scheduler updates the gate when a request arrives, at every step, and
+after a request finishes. A finishing request also requests one engine step,
+so an idle engine reopens the gate once the blocks are free. A gate change
+increases the owner's generation and sets the advertised capacity to zero
+while closed. A closed gate refuses immediate acquires with a gated reply and
+queued acquires at absorb, both counted with the reason `gate`. Readers skip a
+gated owner instead of waiting on it. The gate never revokes existing grants.
+`decode_gate_open` reports its state.
 
-## PD replay storage
-
-Decode lending bounds the rows held by peer readers. MoRIIO separately retains
-temporary storage for PD reads when `pd_replay_retention` is enabled. See
-[Retaining replay tails](../features/moriio_connector_usage.md#retaining-replay-tails)
-for block ranges, allocation lifetimes and capacity planning.
+The PD transfer that fills the decode cache in the first place uses MoRIIO
+replay-tail retention; see
+[Retaining replay tails](../features/moriio_connector_usage.md#retaining-replay-tails).

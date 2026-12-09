@@ -1,21 +1,24 @@
 # Decode instance cache lending
 
-`PeerL1Connector` with `role: "decode"` lets prefill instances reuse cached KV
-from a decode instance over the configured RDMA transport. It publishes local
-cache blocks and adjusts eviction order; it never acquires KV for a request.
-PD remains responsible for all decode request loads. No background backfill or
-separate lending pool is created.
+In PD disaggregation, a decode instance holds the prompt KV it received from
+prefill. With `"role": "decode"`, its `PeerL1Connector` publishes these cached
+KV blocks so that prefill instances can read them over RDMA instead of
+recomputing a prefix. A decode instance never reads from peers; the PD
+connector still loads all of its requests.
 
-Use the [peer L1 requirements and security settings](peer_l1_share.md), including
-MoE, prefix caching, compatible weights/geometry and the required ROCm copy
-priority environment variables. Configure both PD legs for MoRIIO READ and
-[PD replay-tail retention](moriio_connector_usage.md#retaining-replay-tails).
-`DFlashSlidingWindowManager` groups and WRITE mode are unsupported for replay-tail
-retention. DSpark drafters using ordinary sliding-window managers are supported.
+## Requirements
 
-## Enable a decode owner
+- The [Peer L1 requirements](peer_l1_share.md#requirements) and the
+  [cross-instance setup](peer_l1_share.md#enable-sharing-across-instances).
+- MoRIIO in READ mode with
+  [`pd_replay_retention`](moriio_connector_usage.md#retaining-replay-tails)
+  enabled on both PD instances.
 
-On decode, combine the PD consumer with an owner-only peer child:
+## Enable decode lending
+
+On the decode instance, combine the PD consumer with a `PeerL1Connector` child
+in the `decode` role. Pass this object to `--kv-transfer-config`, and add the
+usual [MoRIIO](moriio_connector_usage.md) settings to the MoRIIO child:
 
 ```json
 {
@@ -49,82 +52,54 @@ On decode, combine the PD consumer with an owner-only peer child:
 }
 ```
 
-Pass this object to `--kv-transfer-config`. Prefill keeps the default peer
-`full` role and adds the decode endpoint to its seeds. Use the same compatibility
-ID and secret on both instances. The secret named by `shared_secret_env` must be
-inherited by every worker; plain-text `shared_secret` configuration is rejected.
-Restrict control and transport endpoints to the trusted deployment.
+Configure the prefill instance as in
+[Prefill instances in PD disaggregation](peer_l1_share.md#prefill-instances-in-pd-disaggregation),
+in the default `full` role, with `"pd_replay_retention": true` in its MoRIIO
+child and the decode control endpoint in its `peer_seeds`. Both instances need
+the same `kv_compatibility_id` and secret. Prefill reads from decode like from
+any other instance, and same-instance sources of equal length stay preferred.
 
-Decode subscribes only to prefill placement hints. Prefill reads decode owners
-as ordinary cross-instance sources. Equal-length same-instance IPC hits remain
-preferred, and the remote minimum-gain rule still applies.
+## Effect on the decode instance
 
-## Limits and capacity
+A decode instance stops accepting new peer reads while it is short of free KV
+blocks or while requests wait to be scheduled. Reads it has already accepted
+are not cancelled.
 
-Set `role="decode"` in the peer child's `kv_connector_extra_config`.
-`protected_cap_blocks` defaults to twice the longest model-context prefix row
-bound, capped at 65536; zero disables new grants. It limits unique externally
-protected decode rows plus admission reserve. The [complete options
-table](peer_l1_share.md#options-and-limits) lists all accepted keys.
+`protected_cap_blocks` bounds how much KV capacity lending can take from
+decode, counting blocks held by peer reads and blocks set aside for new reads.
+The default is twice the KV blocks of one `max_model_len` prompt, at most
+65536. Set a smaller value to lose less capacity, or `0` to stop lending. All
+options are listed in the [options table](peer_l1_share.md#options). Peer reads
+also use HBM and network bandwidth, so lending can still affect decode latency.
 
-Maintenance queries at most 256 redundant candidates per step. The gate closes
-when admissible free blocks fall below `max(1, min(256, num_blocks // 100))`,
-when running requests exceed scheduler `max_num_seqs`, or when any compute-waiting
-request is present. PD loads, grammar and streaming waits are excluded from the
-waiting count. These thresholds are derived or fixed, rather than extra options.
-
-The budget conservatively charges every unique externally protected row,
-including locally used rows and references awaiting pool-side release, plus
-the admission reserve. A new immediate window uses at most half the remaining
-budget. Deferred grants can use the remaining budget at absorb and retain the
-normal free-headroom limit. Existing grants are never revoked to satisfy a cap
-or gate. The fixed 16384-row window and 65536-reference pin cap remain upper
-bounds. A gated decode owner is skipped immediately rather than treated as a
-busy window.
-
-The default budget sums full-attention rows at `max_model_len` and up to two
-replay-boundary tails per sliding-window group. Doubling leaves room for both
-one such read and its reserve. This can reserve substantially more capacity
-than a percentage default on models with a long context; set an explicit cap
-to choose a smaller admission-loss bound. Readers shorten a hit at coordinator
-alignment boundaries to the decode owner's advertised remaining budget and pin capacity rather
-than repeatedly requesting an oversized grant.
-
-Relative to ordinary PD, admission loses at most this protected cap plus the
-separately planned temporary replay-tail storage. This does not guarantee zero
-ITL impact: remote reads also consume HBM and network bandwidth. Increase the
-cap only after choosing an acceptable admission-loss budget.
-
-Decode eviction order is a best-effort preference: under memory pressure,
-newly freed rows with another copy on prefill are preferred for reuse. Source
-rows freed by completed peer reads follow the same policy. Spare
-empty capacity preserves normal LRU placement, and bounded maintenance lowers
-that eviction preference when a prefill copy disappears. Hints may lag; losing
-the last cached copy costs a later miss. See the [ordering contract](
-../design/peer_l1_decode_lending.md#free-row-ordering) for the pressure gate and
-its bounds. This is separate from the admission gate for new read grants.
+When decode is short of free blocks, it evicts cached blocks that a prefill
+instance also caches before its other cached blocks. Placement information can
+be out of date, so this is best effort: evicting the last copy of a block costs
+a later prefix-cache miss, not wrong output.
 
 ## Metrics
 
-All names use the `vllm:peer_l1_` prefix and per-engine labels. See the
-[complete metric table](peer_l1_share.md#metrics).
+All metrics are listed in the [metric table](peer_l1_share.md#metrics). These
+are specific to decode lending:
 
-On a prefill reader, query
-`vllm:peer_l1_reader_tokens_total{transport="rdma",owner_role="decode"}` for the
-number of peer prefix tokens selected from decode instances. This counts selected
-prefixes, including receives that later fail, rather than completed restores.
+- On prefill, `vllm:peer_l1_reader_tokens_total{transport="rdma",owner_role="decode"}`
+  counts prompt tokens selected from decode instances. `owner_role="decode"`
+  selects decode sources in `worker_copy_bytes_total` and
+  `worker_rdma_failures_total` too.
+- `owner_protected_blocks` and `owner_protected_high_water` on decode show the
+  capacity used by lending, to compare with `protected_cap_blocks`.
+- `decode_gate_open` on decode is `1` while it accepts new peer reads.
+  `owner_rejections_total{reason="gate"}` counts reads refused while it was
+  not, and `reason="protected_cap"` or `reason="budget"` counts reads refused
+  by `protected_cap_blocks`.
+- `decode_order_blocks_total` on decode counts eviction-order changes by
+  `action`: `front` for freed blocks moved ahead because prefill also caches
+  them, `retired` for blocks moved to the end of the eviction order after the
+  prefill copy disappeared, and `scanned` for blocks checked again.
 
-- `owner_protected_blocks` and `owner_protected_high_water` report protected rows
-  plus admission reserve, for checking the configured admission-loss bound.
-- `decode_gate_open` reports whether new acquires are allowed.
-  `owner_rejections_total{reason="gate",stage="immediate"}` and the `deferred`
-  stage count gate rejections; `reason="protected_cap",stage="immediate"` and
-  `reason="budget",stage="deferred"` expose budget rejections.
-- `decode_order_rows_total{action}` counts rows placed at the front (`front`),
-  formerly redundant rows moved to the tail (`retired`), and redundant candidates
-  queried by maintenance (`scanned`), including unknown-hint attempts.
-- `reader_truncations_total{reason="protected_cap"}` counts shortened candidates.
-- `reader_tokens_total{transport="rdma",owner_role="decode"}`,
-  `worker_copy_bytes_total{transport="rdma",owner_role="decode"}` and
-  `worker_rdma_failures_total{reason,owner_role="decode"}` describe decode sources
-  on prefill readers. Tokens count selected prefixes, not completed restores.
+## Security
+
+Decode lending uses the cross-instance control and RDMA ports, which must stay
+on a trusted network. See
+[Peer L1 KV cache sharing](../usage/security.md#peer-l1-kv-cache-sharing) in
+the security guide and the [design document](../design/peer_l1_decode_lending.md).

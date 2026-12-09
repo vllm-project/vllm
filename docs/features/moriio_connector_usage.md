@@ -267,6 +267,53 @@ docker run \
     }'
 ```
 
+## Retaining replay tails
+
+`pd_replay_retention` (default `false`) lets the decode instance cache the
+sliding-window KV blocks that later prefix-cache hits on a prompt need. A
+later request can hit the prompt at its end, as in a follow-up turn, or just
+before its end, as in a resend. For each sliding-window cache group, the
+prefill instance keeps the blocks of the window before both positions until
+the decode instance has read them. The decode instance reads them together
+with the normal READ transfer and keeps them in its prefix cache. Full-attention
+groups transfer their normal prefix range. Startup memory planning reserves
+space for the retained blocks.
+
+Enable it in MoRIIO's `kv_connector_extra_config` on both PD instances,
+together with `"read_mode": true`. With `MultiConnector`, set it on the MoRIIO
+child. Requirements:
+
+- Prefix caching, and the `kv_producer` or `kv_consumer` role.
+- Full-attention and plain sliding-window cache groups only, with DCP and PCP
+  sizes of 1. WRITE mode and `DFlashSlidingWindowManager` groups are rejected.
+- Both instances must use the same cache-group block sizes, sliding windows,
+  hash lookahead and speculative decoding settings. The decode instance
+  rejects requests whose settings differ.
+- Prefill requests must use `max_tokens=1`; other values are rejected.
+- The router must forward the `pd_replay` field that prefill returns in
+  `kv_transfer_params` to decode unchanged. The example
+  `moriio_toy_proxy_server.py` copies only selected keys and must be adapted.
+
+A request with invalid `pd_replay` metadata is rejected without stopping the
+engine. If `kv_transfer_params` has no `remote_engine_id`, the decode instance
+computes the prompt itself.
+
+### DeepSeek-V4 SWA replay on ROCm
+
+With `"rebuild_sliding_window": true`, DeepSeek-V4 keeps its sliding-window
+cache and compressor states out of prefix caching and rebuilds them by
+recomputing the last window of each prefix hit, as described for the
+[UMBP connector](umbp_store_connector_usage.md#deepseek-v4-on-rocm). The value
+must be a JSON boolean (default `false`). It requires READ mode,
+`"pd_replay_retention": true` and a `kv_producer` or `kv_consumer` role. Set it
+on both PD instances; with `MultiConnector`, set it in every child's own
+`kv_connector_extra_config`.
+
+When decode reads KV from prefill, it also reads the live sliding window,
+including blocks below a decode-local prefix hit, so it does not replay. A
+local-only hit, or a READ with no external tokens, rebuilds the window by
+replay, and the rebuilt window is an approximation.
+
 ## Troubleshooting
 
 ### `availDevices.size() > 0` assertion failure
@@ -297,65 +344,3 @@ the vendors' own installation instructions.
 ## Further reading
 
 - [Next-Level Inference: Why Your Single-Node vLLM Setup Needs Prefill-Decode Disaggregation](https://vllm.ai/blog/2026-04-07-moriio-kv-connector).
-
-## Retaining replay tails
-
-For prefix-cached models, enable `"pd_replay_retention": true` in MoRIIO's
-`kv_connector_extra_config` on **both** PD instances, together with
-`"read_mode": true`. With MultiConnector, set it on the MoRIIO child.
-Use the explicit producer/consumer roles and identical original prompts on both
-legs; the consumer may allocate additional local/speculative trailing slots.
-Producer requests must use `max_tokens=1`, as the MoRIIO proxy does, so retained
-storage cannot grow through an additional producer-side decode phase.
-The router must forward the complete returned `pd_replay` field unchanged.
-Proxies that whitelist legacy transfer keys, including the MoRIIO toy proxy,
-need adaptation before enabling this option.
-The default is `false` and retains the existing transfer payload.
-
-The producer retains a contiguous suffix per cache group that covers the
-normal READ and the sliding-window tails needed at aligned replay boundaries.
-It returns absolute block ranges in `kv_transfer_params`; the consumer pairs
-blocks at those same positions, excluding its local recompute and speculative
-trailing blocks. Geometry, hash lookahead and speculative retention settings
-must match. Full-attention groups keep their normal prefix range.
-
-The producer holds these blocks through chunked prefill until its normal
-completion acknowledgment permits free. For each read, the consumer scheduler
-includes the allocation generation in the step's connector metadata. Workers
-echo it in their results. After reconciling load errors, the scheduler lifts
-retention only if all ranks returned the current generation. A completion from
-before preemption cannot release a new allocation.
-
-For ordinary sliding windows, capacity planning adds `max(1, H) + A - 1` tokens,
-where `H` is hash lookahead in tokens and `A` is the least common multiple of
-the layer block sizes. Bounded-replay groups need one extra token for the last
-recomputed token. Both allowances add to normal re-prefill retention before
-block rounding. They preserve attention reach, prefix-hit rules and KV compatibility.
-
-This option supports READ mode, full attention and ordinary sliding-window
-managers, with DCP=PCP=1. `DFlashSlidingWindowManager` groups and WRITE mode
-are rejected. DSpark drafters using ordinary sliding-window managers remain
-supported; the restriction is on the manager type, not the speculative method.
-Existing multi-group READ failure recovery remains fail-stop; this option does
-not add HMA recompute recovery or alter the connector's DMA failure contract.
-
-Invalid request metadata is rejected without stopping the engine. A missing remote engine falls back to recompute.
-A local prefix hit backs only its ordinary attention tail; exported storage
-starts no earlier than that backed tail, even with re-prefill storage enabled.
-Failed admissions discard their provisional retention allocation before retry.
-
-### DeepSeek-V4 SWA replay on ROCm
-
-`"rebuild_sliding_window": true` lets DeepSeek-V4 keep its sliding-window cache
-and compressor states out of prefix caching and rebuild them by recomputing the
-last window of each prefix hit, as described for the
-[UMBP connector](umbp_store_connector_usage.md#deepseek-v4-on-rocm). The value
-must be a JSON boolean (default `false`). It requires READ mode,
-`"pd_replay_retention": true` and a `kv_producer` or `kv_consumer` role. Set it
-on both PD instances; with MultiConnector, every child must set it in its own
-extra config.
-
-A positive retained READ transfers the request's live window, including rows
-below a decode-local prefix hit, so the decode instance does not replay. A
-local-only hit, or a READ with no external tokens, rebuilds the window by
-replay, and the rebuilt window is an approximation.

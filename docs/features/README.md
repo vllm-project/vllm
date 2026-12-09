@@ -6,7 +6,7 @@
 
 ## Prefix cache sharing
 
-- [Peer L1 sharing across DP GPU caches](peer_l1_share.md)
+- [Peer L1 KV cache sharing](peer_l1_share.md)
     - [Decode instance cache lending](peer_l1_decode_lending.md)
 
 ## Compatibility Matrix

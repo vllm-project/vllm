@@ -43,11 +43,34 @@ Key points from the PyTorch security guide:
 
 ### Peer L1 KV cache sharing
 
-`PeerL1Connector` exposes owner RPC and subscription sockets in the local
-abstract Unix socket namespace, or on TCP ports `control_port + 2 * rank` and
-the next port. Restrict these endpoints, DP bootstrap and RDMA ports to trusted
-peers on an isolated network. Only the serving account should be able to write
-to `VLLM_CACHE_ROOT/peer_l1/`. See [Peer L1 security](../features/peer_l1_share.md#security).
+[`PeerL1Connector`](../features/peer_l1_share.md) serves KV cache block
+requests and cache placement updates to other DP ranks.
+
+Within one instance, each DP rank listens on two Linux abstract Unix sockets
+named `vllm-peer-l1/<engine hash>/<rank>` and the same name with `.sub`. Any
+local process in the same network namespace can connect to them. DP rank 0
+generates a random 32-byte credential and distributes it during DP startup.
+The credential stays in process memory, is not part of the descriptions that
+ranks publish, and is not logged. Connections without the credential are
+closed without a reply. All ranks must run the same vLLM build.
+
+Across instances, DP rank `r` listens on TCP port `control_port + 2 * r` of
+`control_host`, and on the next port. Setting `control_host` requires
+`shared_secret_env`, which names an environment variable holding a secret
+shared by all instances. Its SHA-256 digest replaces the random credential.
+The secret cannot be set directly in the configuration.
+
+This is a static shared-secret check. The credential is sent in clear text and
+can be replayed. There is no encryption, no server authentication, and no
+isolation between authenticated peers. The check cannot protect against
+processes that can read a participant's memory or control its DP startup.
+Keep the DP startup ports, the control ports and the RDMA endpoints on an
+isolated, trusted network. The MoRI-IO transport opens its own bootstrap and
+RDMA ports, which the secret does not protect.
+
+The native library is built in
+`VLLM_CACHE_ROOT/peer_l1/vllm_peer_l1_<source hash>/`. Only the serving
+account should be able to write there.
 
 ## Security Recommendations
 
