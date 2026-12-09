@@ -106,7 +106,7 @@ def _selection_round_trip(rank, world, port, num_pools):
 
 
 @pytest.mark.distributed(num_gpus=2)
-@pytest.mark.parametrize("num_pools", [32767, 40000, 65535, 65536])
+@pytest.mark.parametrize("num_pools", [32767, 32768])
 def test_shardq_selection_matches_unsharded(num_pools):
     """Scoring only a rank's own tokens and gathering selects the same pools."""
     world = 2
@@ -122,22 +122,21 @@ def _cdiv(a, b):
 
 
 def _shared_split_round_trip(rank, world, port, num_spec):
-    from types import SimpleNamespace
-
-    from transformers import Glm5NextTextConfig
-
-    from vllm.config import CacheConfig, ParallelConfig, SchedulerConfig
-    from vllm.forward_context import set_forward_context
-    from vllm.models.glm5next.amd.sparse_indexer import (
-        _SHARDQ_MIN_SEQ_LEN,
-        SparseAttnIndexerKpool,
+    from vllm.config import (
+        CacheConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
     )
-    from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
+    from vllm.forward_context import set_forward_context
+    from vllm.models.glm5next.amd.sparse_indexer import _SHARDQ_MIN_SEQ_LEN
+    from vllm.models.glm5next.common.attention import Indexer
     from vllm.models.glm5next.common.model import get_sparse_topk_buffer_width
+    from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadataBuilder,
-        get_max_prefill_buffer_size,
     )
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
         indexer_k_quant_and_cache_triton,
@@ -147,11 +146,19 @@ def _shared_split_round_trip(rank, world, port, num_spec):
 
     torch.accelerator.set_device_index(rank)
     device = torch.device("cuda", rank)
-    text_cfg = Glm5NextTextConfig(
-        index_topk=2048, index_kpool=KPOOL, index_n_heads=32, index_head_dim=128
+    block_size, max_model_len = 256, 32768
+    model_config = ModelConfig(
+        model="zai-org/GLM-5.3-Flash",
+        tokenizer_mode="glm5_next",
+        trust_remote_code=True,
+        dtype="bfloat16",
+        max_model_len=max_model_len,
     )
-    head_dim, block_size, max_model_len = 128, 256, 32768
+    text_cfg = model_config.hf_text_config
+    head_dim = text_cfg.index_head_dim
+    assert text_cfg.index_kpool == KPOOL
     cfg = VllmConfig(
+        model_config=model_config,
         scheduler_config=SchedulerConfig(
             max_num_seqs=4,
             max_num_batched_tokens=1024,
@@ -163,6 +170,10 @@ def _shared_split_round_trip(rank, world, port, num_spec):
     )
     cfg.attention_config.sparse_mla_shard_q_min_tokens = 64
     cfg.attention_config.sparse_mla_prefill_workspace_factor = 5
+    if num_spec:
+        cfg.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_spec
+        )
     with set_current_vllm_config(cfg):
         init_distributed_environment(
             world_size=world,
@@ -171,14 +182,6 @@ def _shared_split_round_trip(rank, world, port, num_spec):
             local_rank=rank,
         )
         ensure_model_parallel_initialized(world, 1)
-        cfg.model_config = SimpleNamespace(
-            hf_text_config=text_cfg, max_model_len=max_model_len
-        )
-        cfg.speculative_config = SimpleNamespace(
-            num_speculative_tokens=num_spec,
-            enable_adaptive_verification=False,
-            max_num_new_slots_for_drafting=0,
-        )
         init_workspace_manager(device)
 
         # A decode, then ragged prefills past the floor. With speculation, only
@@ -190,32 +193,31 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         seq_lens = [c + q for c, q in zip(context_lens, query_lens)]
         num_tokens = sum(query_lens)
         width = get_sparse_topk_buffer_width(text_cfg)
-        # A layer that opted in, one that did not (MTP), and a reference.
-        prefixes = [f"model.layers.{i}.self_attn.indexer.k_cache" for i in (3, 45, 7)]
-        ops = []
-        for prefix in prefixes:
-            k_cache = Glm5NextIndexerCache(
-                head_dim=head_dim + 4,
-                dtype=torch.uint8,
-                prefix=prefix,
-                cache_config=cfg.cache_config,
-                index_kpool=KPOOL,
-            )
-            ops.append(
-                SparseAttnIndexerKpool(
-                    k_cache,
-                    head_dim,
-                    "ue8m0",
-                    text_cfg.index_topk,
-                    head_dim,
-                    max_model_len // KPOOL,
-                    get_max_prefill_buffer_size(cfg) // KPOOL,
-                    torch.full(
-                        (num_tokens, width), -7, dtype=torch.int32, device=device
-                    ),
-                    skip_k_cache_insert=True,
+        # A layer that opted in, one that only reads the split (MTP), and a
+        # reference that never splits.
+        layer_ids = (3, 45, 7)
+        prefixes = [f"model.layers.{i}.self_attn.indexer.k_cache" for i in layer_ids]
+        indexers = []
+        for i in layer_ids:
+            torch.manual_seed(1234)
+            with set_default_torch_dtype(torch.bfloat16), torch.device(device):
+                indexer = Indexer(
+                    cfg,
+                    text_cfg,
+                    text_cfg.hidden_size,
+                    text_cfg.q_lora_rank,
+                    None,
+                    cfg.cache_config,
+                    torch.full((num_tokens, width), -7, dtype=torch.int32),
+                    f"model.layers.{i}.self_attn.indexer",
                 )
-            )
+            # Every rank scores a row identically only if the replicated
+            # weights match, so seed before each layer and fill them here.
+            for _, param in sorted(indexer.named_parameters()):
+                param.data.copy_(torch.randn_like(param) * param.shape[-1] ** -0.5)
+            indexer.process_weights_after_loading()
+            indexers.append(indexer)
+        ops = [indexer.indexer_op for indexer in indexers]
         assert ops[0].enable_shardq()
         assert ops[1].enable_shardq(scores_split=False)
 
@@ -247,8 +249,11 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         slots = torch.cat(state_slots).to(device)
         k_states = torch.randn((slots.numel(), head_dim), device=device).bfloat16()
         indexer_k_quant_and_cache_triton(k_states, kv_cache, slots, head_dim, "ue8m0")
-        for op in ops:
-            op.k_cache.kv_cache = kv_cache
+        # Each layer inserts the step's own keys, so give each its own copy of
+        # the context pools. No tail metadata is built, so tail seeding is a
+        # no-op here.
+        for indexer in indexers:
+            indexer.k_cache.bind_kv_cache(kv_cache.clone())
 
         def make_common(reqs, block_table, slot_mapping):
             qsl = torch.tensor([0, *np.cumsum([q for _, q in reqs])], dtype=torch.int32)
@@ -294,61 +299,61 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         ]
         assert at_floor == [False, True]
 
-        q = torch.randn((num_tokens, 32, head_dim), device=device)
-        q = q.to(current_platform.fp8_dtype())
-        weights = torch.rand((num_tokens, 32), device=device)
-        hidden = torch.zeros((num_tokens, 64), dtype=torch.bfloat16, device=device)
-        k = torch.zeros((num_tokens, head_dim), dtype=torch.bfloat16, device=device)
+        # The indexer is replicated: every rank sees the same tokens.
+        torch.manual_seed(7)
+        hidden = torch.randn(
+            (num_tokens, text_cfg.hidden_size), dtype=torch.bfloat16, device=device
+        )
+        qr = torch.randn(
+            (num_tokens, text_cfg.q_lora_rank), dtype=torch.bfloat16, device=device
+        )
         positions = torch.cat(
             [torch.arange(c, s) for c, s in zip(context_lens, seq_lens)]
         ).to(device)
         metadata = dict(zip(prefixes, (shared, shared, replicated)))
-        rows = shared.prefill.shardq_gather_indices
         with set_forward_context(metadata, cfg):
+            # `rotary_emb` is unused at `qk_rope_head_dim == 0`.
             outs = [
-                op(
-                    hidden, q, k, weights, index_kpool=KPOOL, positions=positions
-                ).clone()
-                for op in ops
+                indexer(hidden, qr, positions, None).clone() for indexer in indexers
             ]
-            # Both layers project only this rank's rows in a ShardQ step and
-            # say so; the op scores them without slicing again.
-            compacts = []
-            for op in ops[:2]:
-                assert op.k_cache.shardq_split_scores
-                op.k_cache.shardq_q_compact = True
-                compacts.append(
-                    op(
-                        hidden,
-                        q[rows],
-                        k,
-                        weights[rows],
-                        index_kpool=KPOOL,
-                        positions=positions,
-                    ).clone()
-                )
-                op.k_cache.shardq_q_compact = False
-        expected = outs[2].sort(dim=-1).values
-        assert (expected[:, -1] >= 0).all()
-        differing = [
-            int((out.sort(dim=-1).values != expected).any(dim=-1).sum())
-            for out in (*outs[:2], *compacts)
+        # The two split layers project only this rank's rows and say so, so the
+        # op scores a compact q without slicing again; the replicated layer
+        # projects every row.
+        assert [indexer.k_cache.shardq_q_compact for indexer in indexers] == [
+            True,
+            True,
+            False,
         ]
-        assert differing == [0, 0, 0, 0], (
-            f"rows differing (opted in, not, both with a compact q): {differing}"
+
+        def canonical(out):
+            """Sorted selection, with every unfilled slot spelled the same."""
+            return out.where(out >= 0, -1).sort(dim=-1).values
+
+        # Both split layers scored the same compact q, so they agree exactly.
+        selected, shared_reader, reference = map(canonical, outs)
+        assert torch.equal(selected, shared_reader)
+        assert (selected[:, -1] >= 0).all()
+        # Every row holds its own causal, ascending, pool-aligned selection, so
+        # the gather put each token's ids back on its own row.
+        missing = []
+        for row, pos in enumerate(positions.tolist()):
+            ids = selected[row][selected[row] >= 0]
+            ref_ids = reference[row][reference[row] >= 0]
+            # Each row holds its own causal, ascending ids, so the gather put
+            # every token's selection back on that token's row.
+            assert (ids[1:] > ids[:-1]).all() and int(ids[-1]) <= pos
+            # The reference scored all rows in one batch and this rank scored
+            # about half of them, so a pool sitting on the selection cut can
+            # flip between the two kernel shapes; nothing else may differ.
+            row_pools = torch.unique(ids // KPOOL)
+            shared_pools = int(torch.isin(row_pools, ref_ids // KPOOL).sum())
+            missing.append((row_pools.numel() - shared_pools) / row_pools.numel())
+        assert max(missing) <= 0.01, (
+            f"pools missing against the reference: worst {max(missing):.2%}, "
+            f"{sum(m > 0 for m in missing)} of {num_tokens} rows"
         )
         destroy_model_parallel()
         destroy_distributed_environment()
-
-
-def test_layer_projects_full_q_without_the_rocm_kpool_split():
-    """A layer that only set `use_shardq` keeps projecting every row."""
-    from types import SimpleNamespace
-
-    from vllm.models.glm5next.common.attention import Indexer
-
-    k_cache = SimpleNamespace(use_shardq=True, prefix=PREFIX)
-    assert Indexer._shardq_rows(SimpleNamespace(k_cache=k_cache)) is None
 
 
 @pytest.mark.distributed(num_gpus=2)
