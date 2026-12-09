@@ -1974,7 +1974,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-            if self.lora_config:
+            if (
+                self.lora_config
+                and self.adaptive_verification is not None
+                and scheduler_output.scheduled_spec_decode_tokens
+            ):
+                self.lora_state.set_active_loras_on_device(
+                    self.lora_manager, input_batch
+                )
+            elif self.lora_config:
                 # Activate LoRA adapters.
                 lora_inputs = self.lora_state.make_lora_inputs(
                     input_batch.req_ids,

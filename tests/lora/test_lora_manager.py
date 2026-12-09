@@ -4,6 +4,7 @@
 import os
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import load_file
@@ -29,6 +30,7 @@ from vllm.lora.model_manager import (
     LRUCacheLoRAModelManager,
 )
 from vllm.lora.peft_helper import PEFTHelper
+from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
 from vllm.lora.request import LoRARequest
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManager
 from vllm.model_executor.layers.fused_moe import GateLinear
@@ -980,6 +982,87 @@ def test_set_adapter_mapping_refreshes_after_slot_reassignment(
     manager.remove_all_adapters()
     assert manager._last_mapping is None
     assert manager._last_slot_layout is None
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA or ROCm")
+@pytest.mark.parametrize("req_lora_ids", [(1, 0, 2, 1), (0, 0, 0, 0)])
+@pytest.mark.parametrize("device", DEVICES)
+def test_adapter_mapping_from_device_boundaries_matches_host_mapping(
+    default_vllm_config, dist_init, dummy_model, device, req_lora_ids
+):
+    # Adaptive verification decides each request's token and logits rows on
+    # the device. Mapping them from there must give the same punica metadata
+    # as a host-side LoRAMapping with those boundaries.
+    model = dummy_model
+    manager = LRUCacheLoRAModelManager(
+        model,
+        4,
+        32,
+        2,
+        LoRAConfig(max_lora_rank=8, max_loras=2, lora_dtype=DEFAULT_DTYPE),
+        device=device,
+        vllm_config=default_vllm_config,
+    )
+    for lora_id in (1, 2):
+        lora = create_lora(lora_id, model, ["dense1", "dense2", "lm_head"], device)
+        assert manager.add_adapter(lora)
+        assert manager.activate_adapter(lora_id)
+    punica_wrapper = manager.punica_wrapper_mapping[DEFAULT_LANGUAGE_WRAPPER_KEY]
+    assert isinstance(punica_wrapper, PunicaWrapperGPU)
+
+    def host_mapping(num_tokens: list[int], num_logits: list[int]) -> LoRAMapping:
+        return LoRAMapping(
+            tuple(np.repeat(req_lora_ids, num_tokens).tolist()),
+            tuple(np.repeat(req_lora_ids, num_logits).tolist()),
+            is_prefill=True,
+        )
+
+    def state() -> list[list]:
+        num_tokens, num_logits = punica_wrapper.indices_len[:2]
+        tensors = [
+            punica_wrapper.token_lora_indices,
+            punica_wrapper.sampler_indices,
+            punica_wrapper.sampler_indices_padded,
+            punica_wrapper._embeddings_indices[:num_tokens],
+        ]
+        for meta, num_rows in (
+            (punica_wrapper.token_mapping_meta, num_tokens),
+            (punica_wrapper.prompt_mapping_meta, num_logits),
+        ):
+            tensors += [
+                meta.token_lora_mapping[:num_rows],
+                meta.token_indices_sorted_by_lora_ids[:num_rows],
+                meta.active_lora_ids,
+                meta.num_tokens_per_lora,
+                meta.lora_token_start_loc,
+                meta.no_lora_flag_cpu,
+                meta.num_active_loras_cpu,
+            ]
+        return [t.tolist() for t in tensors]
+
+    # The host scheduled 3 drafts per request; the device admitted 1, 3, 0 and 2.
+    scheduled = host_mapping([4, 4, 6, 4], [4, 4, 4, 4])
+    manager.set_adapter_mapping(scheduled)
+    scheduled_state = state()
+
+    num_tokens, num_logits = [2, 4, 3, 3], [2, 4, 1, 3]
+    query_start_loc = [0, 2, 6, 9, 12, 12]  # padded with the token count
+    cu_num_logits = [0, 2, 6, 7, 10]
+    manager.set_adapter_mapping_from_requests(
+        np.array(req_lora_ids),
+        torch.tensor(query_start_loc, dtype=torch.int32, device=device),
+        12,
+        torch.tensor(cu_num_logits, dtype=torch.int32, device=device),
+        10,
+    )
+    device_state = state()
+
+    manager.set_adapter_mapping(host_mapping(num_tokens, num_logits))
+    assert device_state == state()
+
+    # The next step's host-side mapping applies even if it equals the last one.
+    manager.set_adapter_mapping(scheduled)
+    assert state() == scheduled_state
 
 
 @pytest.mark.parametrize("device", DEVICES)

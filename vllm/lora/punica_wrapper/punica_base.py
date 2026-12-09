@@ -9,6 +9,7 @@ https://arxiv.org/abs/2310.18547
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from .utils import compute_meta, convert_mapping
@@ -190,6 +191,19 @@ class PunicaWrapperBase(PunicaWrapperABC):
         )
 
         self.indices_len[:] = indices_len
+
+    def update_metadata_from_requests(
+        self,
+        req_lora_indices: np.ndarray,
+        query_start_loc: torch.Tensor,
+        num_tokens: int,
+        cu_num_logits: torch.Tensor,
+        num_logits: int,
+        vocab_size: int,
+    ) -> None:
+        """Like `update_metadata`, from each request's LoRA index (-1 for none)
+        and request boundaries that may only be known on the device."""
+        raise NotImplementedError
 
     def _update_prefill_metadata(self, token_lora_tensor: torch.Tensor) -> None:
         (

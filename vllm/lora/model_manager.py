@@ -5,6 +5,7 @@ import math
 from collections.abc import Callable
 from typing import TypeVar
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -1496,6 +1497,45 @@ class LoRAModelManager:
             self._set_adapter_mapping(mapping)
             self._last_mapping = mapping
             self._last_slot_layout = slot_layout
+
+    def set_adapter_mapping_from_requests(
+        self,
+        req_lora_ids: np.ndarray,
+        query_start_loc: torch.Tensor,
+        num_tokens: int,
+        cu_num_logits: torch.Tensor,
+        num_logits: int,
+    ) -> None:
+        """Map the language model's rows to each request's LoRA id (0 for
+        none), within request boundaries that may only be known on the
+        device."""
+        lora_id_to_index = {
+            lora_id: index
+            for index, lora_id in enumerate(self.lora_index_to_id)
+            if lora_id is not None
+        }
+        req_lora_indices = np.fromiter(
+            (lora_id_to_index[i] if i > 0 else -1 for i in req_lora_ids),
+            dtype=np.int64,
+            count=len(req_lora_ids),
+        )
+        lm_prefix = (
+            self.mm_mapping.language_model[0]
+            if self.supports_mm
+            else DEFAULT_LANGUAGE_WRAPPER_KEY
+        )
+        punica_wrapper = self._get_punica_wrapper(lm_prefix)
+        assert punica_wrapper is not None
+        punica_wrapper.update_metadata_from_requests(
+            req_lora_indices,
+            query_start_loc,
+            num_tokens,
+            cu_num_logits,
+            num_logits,
+            self.vocab_size,
+        )
+        # No host-side mapping describes the metadata now.
+        self._last_mapping = None
 
     def remove_adapter(self, adapter_id: int) -> bool:
         self.deactivate_adapter(adapter_id)
