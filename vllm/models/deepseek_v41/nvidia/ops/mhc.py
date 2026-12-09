@@ -527,17 +527,24 @@ def mhc_pre_delayed_overlap(
     return outputs
 
 
+def supports_mhc_boundary(hidden_size: int, hc_mult: int) -> bool:
+    """Whether the CuTe DSL mHC boundary (`mhc_boundary.py`) can run."""
+    if not (current_platform.is_device_capability_family(100) and has_cutedsl()):
+        return False
+    from .mhc_boundary import MhcBoundaryKernel
+
+    return MhcBoundaryKernel.supports(hidden_size, hc_mult)
+
+
 def mhc_boundary_weight(
     hidden_size: int, hc_mult: int, device: torch.device
 ) -> torch.Tensor | None:
     """An empty `prepare_boundary_weight` buffer, or None where the CuTe DSL mHC
     boundary (`mhc_boundary.py`) cannot run."""
-    if not (current_platform.is_device_capability_family(100) and has_cutedsl()):
+    if not supports_mhc_boundary(hidden_size, hc_mult):
         return None
-    from .mhc_boundary import MhcBoundaryKernel, boundary_weight_shape
+    from .mhc_boundary import boundary_weight_shape
 
-    if not MhcBoundaryKernel.supports(hidden_size, hc_mult):
-        return None
     return torch.empty(
         boundary_weight_shape(hidden_size), dtype=torch.int32, device=device
     )

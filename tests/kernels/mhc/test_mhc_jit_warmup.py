@@ -339,3 +339,97 @@ def test_tilelang_warmup_inputs_reproduce_compile_key(
     kernel.compile(compile_key)
 
     assert compiled == [expected_kernel]
+
+
+def test_mhc_boundary_warmup_keys_match_runtime_tokens() -> None:
+    pytest.importorskip("cutlass")
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.models.deepseek_v41.nvidia.ops import mhc_boundary
+
+    kernel = mhc_boundary.MhcBoundaryJitKernel()
+    full_keys = kernel.get_warmup_keys(hidden=5120, sinkhorn_iters=20, max_tokens=8192)
+    runtime_keys = {
+        kernel.dispatch(hidden=5120, sinkhorn_iters=20, tokens=t)
+        for t in range(1, mhc_boundary.MAX_TOKENS + 1)
+    }
+    assert set(full_keys) == runtime_keys
+    assert [k.tile for k in full_keys] == list(mhc_boundary.TILES)
+
+    capped_keys = kernel.get_warmup_keys(hidden=5120, sinkhorn_iters=20, max_tokens=30)
+    assert [k.tile for k in capped_keys] == [1, 2, 3]
+    assert kernel.get_warmup_keys(hidden=5120, sinkhorn_iters=20, max_tokens=0) == []
+
+    registry = JitWarmupRegistry(vllm_config=None)
+    with registry.activate():
+        for _ in range(40):
+            kernel.register_warmup(hidden=5120, sinkhorn_iters=20, max_tokens=8192)
+    assert len(registry) == 1
+
+
+def test_mhc_boundary_warmup_reuses_compiled_executors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("cutlass")
+    import torch
+
+    from vllm.model_executor.warmup import jit_warmup_cutedsl_helper
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.models.deepseek_v41.nvidia.ops import mhc_boundary
+
+    compiled: list[tuple[int, int, int, str]] = []
+    launched: list[int] = []
+
+    def fake_compile(entry: Any, *args: Any, options: str = "", **kwargs: Any) -> Any:
+        compiled.append((entry.hidden, entry.sinkhorn_iters, entry.tile, options))
+        tile = entry.tile
+
+        def executor(*runtime_args: Any) -> None:
+            launched.append(tile)
+
+        return executor
+
+    kernel = mhc_boundary.MhcBoundaryJitKernel()
+    monkeypatch.setattr(mhc_boundary, "MHC_BOUNDARY_KERNEL", kernel)
+    monkeypatch.setattr(jit_warmup_cutedsl_helper, "compile_cutedsl", fake_compile)
+
+    def run_boundary(tokens: int, *, capturing: bool) -> Any:
+        monkeypatch.setattr(
+            torch.cuda, "is_current_stream_capturing", lambda: capturing
+        )
+        hidden, mult = 5120, mhc_boundary.MULT
+        return mhc_boundary.mhc_shifted_post_pre_boundary(
+            torch.empty(tokens, hidden, dtype=torch.bfloat16),
+            torch.empty(tokens, mult, hidden, dtype=torch.bfloat16),
+            torch.empty(tokens, mult, dtype=torch.float32),
+            torch.empty(tokens, mult, 1, dtype=torch.float32),
+            torch.empty(tokens, mult, mult, dtype=torch.float32),
+            torch.empty(mhc_boundary.boundary_weight_shape(hidden), dtype=torch.int32),
+            torch.empty(3, dtype=torch.float32),
+            torch.empty(mhc_boundary.MIXES, dtype=torch.float32),
+            1e-6,
+            1e-6,
+            2.0,
+            1e-6,
+            20,
+            torch.empty(hidden, dtype=torch.bfloat16),
+            1e-6,
+        )
+
+    assert run_boundary(1, capturing=True) is None
+    assert compiled == []
+
+    registry = JitWarmupRegistry(vllm_config=None)
+    with registry.activate():
+        kernel.register_warmup(hidden=5120, sinkhorn_iters=20, max_tokens=4096)
+    registry.warmup()
+
+    assert compiled == [
+        (5120, 20, tile, "--opt-level 2 --enable-tvm-ffi")
+        for tile in mhc_boundary.TILES
+    ]
+
+    for tile in mhc_boundary.TILES:
+        tokens = tile * mhc_boundary.CLUSTERS
+        assert run_boundary(tokens, capturing=tile % 2 == 0) is not None
+    assert len(compiled) == len(mhc_boundary.TILES)
+    assert launched == list(mhc_boundary.TILES)

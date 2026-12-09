@@ -19,7 +19,8 @@ memory and two CTAs share an SM: 14 clusters are co-resident on GB300 and up to
 order, so results are deterministic.
 """
 
-from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import cutlass
 import cutlass.cute as cute
@@ -30,6 +31,12 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
 from vllm.cute_utils.cvt import fp32x2_to_bf16x2
+from vllm.model_executor.warmup import jit_warmup_cutedsl_helper
+from vllm.model_executor.warmup.jit_warmup import WarmupIntRange, kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
+    CuTeDSLLaunchSpec,
+    VllmCuTeDSLJitKernel,
+)
 
 CLUSTER = 16
 # Two CTAs of 320 threads (96 registers each) and at most ~110 KB of shared memory share
@@ -1106,36 +1113,95 @@ def _mat(dtype, *shape):
     )
 
 
-def _compile(hidden: int, sinkhorn_iters: int, tile: int) -> Callable:
-    tokens = cute.sym_int()
-    bf16 = cutlass.BFloat16
-    return cute.compile(
-        MhcBoundaryKernel(hidden, sinkhorn_iters, tile),
-        _mat(bf16, tokens, hidden),
-        _mat(bf16, tokens, MULT, hidden),
-        _mat(Float32, tokens, MULT),
-        _mat(Float32, tokens, MULT * MULT),
-        _mat(Float32, tokens, MULT),
-        _mat(Int32, *boundary_weight_shape(hidden)),
-        _mat(Float32, 3),
-        _mat(Float32, MIXES),
-        _mat(bf16, hidden),
-        _mat(bf16, tokens, MULT, hidden),
-        _mat(bf16, tokens, hidden),
-        _mat(Float32, tokens, MULT),
-        _mat(Float32, tokens, MULT),
-        _mat(Float32, tokens, MULT * MULT),
-        Float32(0.0),
-        Float32(0.0),
-        Float32(0.0),
-        Float32(0.0),
-        Float32(0.0),
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--opt-level 2 --enable-tvm-ffi",
-    )
+class MhcBoundaryJitKernel(VllmCuTeDSLJitKernel["MhcBoundaryJitKernel.CompileKey"]):
+    @dataclass(frozen=True, slots=True)
+    class CompileKey:
+        hidden: int
+        sinkhorn_iters: int
+        tile: int
+
+    @staticmethod
+    def kernel(compile_key: CompileKey) -> MhcBoundaryKernel:
+        return MhcBoundaryKernel(
+            compile_key.hidden,
+            compile_key.sinkhorn_iters,
+            compile_key.tile,
+        )
+
+    def dispatch(
+        self,
+        *,
+        hidden: int,
+        sinkhorn_iters: int,
+        tokens: int,
+    ) -> CompileKey:
+        return self.CompileKey(
+            hidden=hidden,
+            sinkhorn_iters=sinkhorn_iters,
+            tile=boundary_tile(tokens),
+        )
+
+    def get_warmup_keys(
+        self,
+        *,
+        hidden: int,
+        sinkhorn_iters: int,
+        max_tokens: int = MAX_TOKENS,
+    ) -> list[CompileKey]:
+        capped = min(max_tokens, MAX_TOKENS)
+        if capped <= 0:
+            return []
+        return self._trace_dispatch(self.dispatch)(
+            hidden=hidden,
+            sinkhorn_iters=sinkhorn_iters,
+            tokens=WarmupIntRange(1, capped + 1),
+        )
+
+    def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
+        tokens = cute.sym_int()
+        bf16 = cutlass.BFloat16
+        hidden = compile_key.hidden
+        return (
+            _mat(bf16, tokens, hidden),
+            _mat(bf16, tokens, MULT, hidden),
+            _mat(Float32, tokens, MULT),
+            _mat(Float32, tokens, MULT * MULT),
+            _mat(Float32, tokens, MULT),
+            _mat(Int32, *boundary_weight_shape(hidden)),
+            _mat(Float32, 3),
+            _mat(Float32, MIXES),
+            _mat(bf16, hidden),
+            _mat(bf16, tokens, MULT, hidden),
+            _mat(bf16, tokens, hidden),
+            _mat(Float32, tokens, MULT),
+            _mat(Float32, tokens, MULT),
+            _mat(Float32, tokens, MULT * MULT),
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+            Float32(0.0),
+        )
+
+    def compile(self, compile_key: CompileKey) -> None:
+        if compile_key in self._compiled_cache:
+            return
+        self._compiled_cache[compile_key] = jit_warmup_cutedsl_helper.compile_cutedsl(
+            self.kernel(compile_key),
+            *self.warmup_inputs(compile_key),
+            options="--opt-level 2 --enable-tvm-ffi",
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        compile_key: CompileKey,
+        launch_args: tuple[Any, ...],
+    ) -> CuTeDSLLaunchSpec["MhcBoundaryJitKernel.CompileKey"]:
+        return compile_key, launch_args
 
 
-_KERNELS: dict[tuple[int, int, int], Callable] = {}
+MHC_BOUNDARY_KERNEL = MhcBoundaryJitKernel()
 
 
 def mhc_shifted_post_pre_boundary(
@@ -1156,45 +1222,51 @@ def mhc_shifted_post_pre_boundary(
     norm_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """`mhc_shifted_post_pre_deep_gemm` with `weight = prepare_boundary_weight(fn)` in
-    place of `fn`, or None for more than `MAX_TOKENS` tokens. Each token tile compiles
-    on its first call, which vLLM's eager run before each graph capture makes; a
-    capture that would have to compile returns None too."""
+    place of `fn`, or None for more than `MAX_TOKENS` tokens or when compiling an
+    uncached tile would occur during CUDA graph capture."""
     tokens, mult, hidden = residual.shape
     if not 0 < tokens <= MAX_TOKENS:
         return None
-    key = (hidden, num_sinkhorn_iters, boundary_tile(tokens))
-    kernel = _KERNELS.get(key)
-    if kernel is None:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        kernel = _KERNELS[key] = _compile(*key)
     for t in (x, residual, pre_mix, post_mix, comb_res_mix):
         if not t.is_contiguous() or t.data_ptr() % 16:
             return None
+    key = MHC_BOUNDARY_KERNEL.dispatch(
+        hidden=hidden,
+        sinkhorn_iters=num_sinkhorn_iters,
+        tokens=tokens,
+    )
+    if (
+        key not in MHC_BOUNDARY_KERNEL._compiled_cache
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return None
     new_residual = torch.empty_like(residual)
     layer_input = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=x.device)
     new_pre = torch.empty(tokens, mult, dtype=torch.float32, device=x.device)
     new_post = torch.empty(tokens, mult, 1, dtype=torch.float32, device=x.device)
     new_comb = torch.empty(tokens, mult, mult, dtype=torch.float32, device=x.device)
-    kernel(
-        x,
-        residual,
-        post_mix.view(tokens, mult),
-        comb_res_mix.view(tokens, mult * mult),
-        pre_mix,
-        weight,
-        scale,
-        base,
-        norm_weight,
-        new_residual,
-        layer_input,
-        new_pre,
-        new_post.view(tokens, mult),
-        new_comb.view(tokens, mult * mult),
-        hc_norm_eps,
-        hc_pre_eps,
-        sinkhorn_eps,
-        hc_post_scale,
-        norm_eps,
+    MHC_BOUNDARY_KERNEL(
+        key,
+        (
+            x,
+            residual,
+            post_mix.view(tokens, mult),
+            comb_res_mix.view(tokens, mult * mult),
+            pre_mix,
+            weight,
+            scale,
+            base,
+            norm_weight,
+            new_residual,
+            layer_input,
+            new_pre,
+            new_post.view(tokens, mult),
+            new_comb.view(tokens, mult * mult),
+            hc_norm_eps,
+            hc_pre_eps,
+            sinkhorn_eps,
+            hc_post_scale,
+            norm_eps,
+        ),
     )
     return new_residual, new_post, new_comb, layer_input, new_pre
