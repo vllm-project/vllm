@@ -989,8 +989,8 @@ def fp16_partial_sums_row_parallel_test_worker(
     from vllm.config.lora import LoRAConfig
     from vllm.lora.layers import LoRAMapping, RowParallelLinearWithLoRA
     from vllm.lora.punica_wrapper import get_punica_wrapper
-    from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-        CutlassFp8BlockScaledMMKernel,
+    from vllm.model_executor.kernels.linear.fp8.cutlass import (
+        CutlassFp8BlockLinearKernel,
     )
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
     from vllm.model_executor.layers.linear import (
@@ -1104,7 +1104,7 @@ def fp16_partial_sums_row_parallel_test_worker(
     torch.testing.assert_close(outs[1], outs[0], rtol=0, atol=0)
 
     # CUTLASS block FP8 also takes inputs quantized by their producer.
-    if CutlassFp8BlockScaledMMKernel.is_supported()[0]:
+    if CutlassFp8BlockLinearKernel.is_supported()[0]:
         on = build_fp8("1", "cutlass")
         kernel = on.quant_method.fp8_linear
         q, q_scale = kernel.quant_fp8(x_rank, None, None, use_triton=kernel.use_triton)
