@@ -370,6 +370,15 @@ enum Modality {
   MODALITY_AUDIO = 3;
 }
 
+// Span of already-expanded prompt tokens occupied by one raw media item.
+message MediaPlaceholder {
+  uint64 offset = 1;
+  uint64 length = 2;
+  // Optional per-token mask over [offset, offset + length). Empty means every
+  // token in the span receives a multimodal embedding.
+  repeated bool is_embed = 3;
+}
+
 message MediaItem {
   Modality modality = 1;
   oneof source {
@@ -380,6 +389,13 @@ message MediaItem {
   }
   string mime_type = 5;
   string uuid = 6;
+  // Present when prompt token_ids are already expanded at [offset, offset + length).
+  // Rejected on `features`, which carry their own span.
+  MediaPlaceholder placeholder = 8;
+  // Optional content hash (`content:<blake3>`) computed by the caller for
+  // routing. Only valid alongside `placeholder`; recomputed and verified by
+  // the worker rather than trusted.
+  optional string mm_hash = 9;
 }
 
 // Engine-ready multimodal features produced by a version-compatible frontend.

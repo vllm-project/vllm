@@ -102,6 +102,7 @@ message ModelInfo {
   bool supports_multimodal = 23;
   string reasoning_parser = 24;
   string tool_call_parser = 25;
+  bool supports_pre_expanded_media = 26;
 }
 
 message ShutdownRequest {}
