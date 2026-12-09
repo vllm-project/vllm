@@ -22,31 +22,41 @@ display order can be told from one that follows the content.
 default, is the room it gets for both. An answer the budget cuts short carries
 no JSON: it is counted as failed, and its log line carries the `finish_reason`
 and the tokens it spent.
+
+`--gate` reads the engine's capacity before every call and lets one through only
+on a `green`, `yellow` or `not-applicable` verdict; given bare, it runs the
+sibling `adoption/swift_capacity_gate.py`. `--gate-url` is the metrics URL it
+probes, `--gate-tries` how many readings it may take, `--gate-wait` the pause
+between two. A `red` or unreadable verdict stops the run where it stands: the
+answers file keeps what was read, exit is 2, and rerunning resumes from a fresh
+bench pass (an interrupted pass is not scored).
 """
 import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 INSTRUCTION = """Tu reçois le fil d'une issue, découpé en passages numérotés, et une décision déjà prise à son sujet.
 Recopie le passage qui justifie cette décision. Ne le reformule pas, ne le résume pas.
 Réponds par un seul objet JSON : {"id": "<issue>", "passage_id": "<C3>"} ou {"id": "<issue>", "text": "<texte>"}.
 """
 
-def read_key(path=None):
+def read_key(path=None, name="VLLM_API_KEY"):
     if path:
         with open(path, encoding="utf-8") as handle:
             for line in handle:
-                if line.strip().startswith("VLLM_API_KEY="):
+                if line.strip().startswith(name + "="):
                     return line.split("=", 1)[1].strip().strip('"').strip("'")
-    key = os.environ.get("VLLM_API_KEY")
+    key = os.environ.get(name)
     if key:
         return key
-    raise SystemExit("no VLLM_API_KEY in the environment or in --env-file")
+    raise SystemExit("no %s in the environment or in --env-file" % name)
 
 
 def build_prompt(row, window=0, reverse=False):
@@ -106,6 +116,51 @@ def call(base_url, key, model, prompt, temperature, timeout, thinking=False,
             payload.get("usage") or {})
 
 
+DEFAULT_GATE = (Path(__file__).resolve().parents[1] / "adoption"
+                / "swift_capacity_gate.py")
+OPEN_VERDICTS = ("green", "yellow", "not-applicable")
+
+
+def _run_gate(script, env):
+    proc = subprocess.run([sys.executable, "-I", str(script)], capture_output=True,
+                          text=True, env=env)
+    line = next((l for l in reversed(proc.stdout.splitlines()) if l.startswith("{")), "")
+    try:
+        out = json.loads(line) if line else {}
+    except json.JSONDecodeError:
+        out = {}
+    if not isinstance(out, dict) or "verdict" not in out:
+        out = {"verdict": "unknown",
+               "error": proc.stderr.strip()[-200:] or "no JSON from the gate"}
+    out["exit"] = proc.returncode
+    return out
+
+
+def gate(url=None, tries=1, wait_s=60.0, script=None, runner=None):
+    """Read the engine's capacity before a call; only an open verdict lets it through.
+
+    `red` is retried at most `tries` readings, `wait_s` apart; a verdict that is
+    not open — an `unknown` from an instrument that could not answer (the gate's
+    exit 3) included — is never a green light either. The caller stops on the
+    returned verdict.
+    """
+    env = dict(os.environ)
+    if url:
+        env["SWIFT_GATE_URL"] = url
+    run = runner or _run_gate
+    out = {}
+    for attempt in range(1, max(1, tries) + 1):
+        out = run(script or DEFAULT_GATE, env)
+        if out.get("verdict") in OPEN_VERDICTS:
+            return out
+        print("GATE %s (%d/%d) %s" % (out.get("verdict"), attempt, max(1, tries),
+                                      out.get("reason") or out.get("error") or ""),
+              flush=True)
+        if attempt < max(1, tries):
+            time.sleep(wait_s)
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--bench", required=True)
@@ -113,6 +168,8 @@ def main(argv=None):
     p.add_argument("--model", default="po2026-mellum-awq")
     p.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     p.add_argument("--env-file", default=None)
+    p.add_argument("--env-key", default="VLLM_API_KEY",
+                   help="name of the key line in --env-file (e.g. VLLM_API_KEY_MEDIUM)")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--window", type=int, default=0)
     p.add_argument("--reverse", action="store_true")
@@ -120,16 +177,31 @@ def main(argv=None):
     p.add_argument("--max-tokens", type=int, default=600)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--timeout", type=float, default=240.0)
+    p.add_argument("--gate", nargs="?", const=str(DEFAULT_GATE), default=None,
+                   help="capacity gate before each call; bare flag = the sibling one")
+    p.add_argument("--gate-url", default=None,
+                   help="metrics URL the gate probes (SWIFT_GATE_URL)")
+    p.add_argument("--gate-tries", type=int, default=1)
+    p.add_argument("--gate-wait", type=float, default=60.0)
     a = p.parse_args(argv)
 
-    key = read_key(a.env_file)
+    key = read_key(a.env_file, a.env_key)
     rows = [json.loads(line) for line in open(a.bench, encoding="utf-8") if line.strip()]
     if a.limit:
         rows = rows[:a.limit]
     done = failed = prompt_tokens = completion_tokens = reasoning_tokens = cut = 0
+    stopped = False
     started = time.time()
     with open(a.out, "a", encoding="utf-8") as sink:
         for index, row in enumerate(rows, 1):
+            if a.gate:
+                reading = gate(a.gate_url, a.gate_tries, a.gate_wait, a.gate)
+                if reading.get("verdict") not in OPEN_VERDICTS:
+                    stopped = True
+                    print("STOP: gate %s after %d readings; %d units left (resumable)"
+                          % (reading.get("verdict"), a.gate_tries,
+                             len(rows) - index + 1), flush=True)
+                    break
             t0 = time.time()
             try:
                 content, finish, usage = call(a.base_url, key, a.model,
@@ -164,7 +236,10 @@ def main(argv=None):
           % (done, failed, prompt_tokens or "?", completion_tokens or "?",
              (time.time() - started) / 60.0)
           + (" reasoning_tokens=%d" % reasoning_tokens if reasoning_tokens else "")
-          + (" cut_completion_tokens=%d" % cut if cut else ""))
+          + (" cut_completion_tokens=%d" % cut if cut else "")
+          + (" stopped=gate" if stopped else ""))
+    if stopped:
+        return 2
     return 0 if failed == 0 else 1
 
 

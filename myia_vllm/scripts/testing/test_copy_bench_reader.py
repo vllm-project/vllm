@@ -5,6 +5,7 @@ what a reader is asked and how its answer is read, so they are the parts pinned.
 """
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 PATH = Path(__file__).with_name("copy_bench_reader.py")
@@ -119,3 +120,88 @@ def test_a_cut_answer_logs_its_cause_and_its_cost(tmp_path, capsys, monkeypatch)
     log = capsys.readouterr().out
     assert "no-json finish=length tokens=16384" in log
     assert "cut_completion_tokens=16384" in log and not out.read_text(encoding="utf-8")
+
+
+def test_the_key_line_is_named_so_a_seat_env_can_be_used(tmp_path, monkeypatch):
+    env = tmp_path / "seat.env"
+    env.write_text("VLLM_API_KEY_SHORT=other\nVLLM_API_KEY_MEDIUM=right\n", encoding="utf-8")
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    assert reader.read_key(str(env), "VLLM_API_KEY_MEDIUM") == "right"
+
+
+def test_gate_retries_a_red_reading_and_passes_an_open_one(monkeypatch):
+    monkeypatch.setattr(reader.time, "sleep", lambda seconds: None)
+    readings = iter([{"verdict": "red"}, {"verdict": "green", "running": 2}])
+    urls = []
+
+    def run(script, env):
+        urls.append(env.get("SWIFT_GATE_URL"))
+        return next(readings)
+
+    got = reader.gate("http://h/metrics", tries=3, wait_s=0, runner=run)
+    assert got["verdict"] == "green" and len(urls) == 2
+    assert urls[0] == "http://h/metrics"
+
+
+def test_gate_exhausts_its_readings_and_unknown_is_never_open(monkeypatch):
+    monkeypatch.setattr(reader.time, "sleep", lambda seconds: None)
+    for verdict in ("red", "unknown"):
+        seen = []
+
+        def run(script, env, verdict=verdict):
+            seen.append(1)
+            return {"verdict": verdict}
+
+        assert reader.gate(tries=2, wait_s=0, runner=run)["verdict"] == verdict
+        assert len(seen) == 2
+
+
+def test_run_gate_reads_the_last_json_line_and_carries_the_exit(tmp_path):
+    script = tmp_path / "fake_gate.py"
+    script.write_text('print("noise")\n'
+                      'print(\'{"verdict": "red", "reason": "host-commit"}\')\n'
+                      "raise SystemExit(2)\n", encoding="utf-8")
+    assert reader._run_gate(script, dict(os.environ)) == {
+        "verdict": "red", "reason": "host-commit", "exit": 2}
+    silent = tmp_path / "silent.py"
+    silent.write_text("raise SystemExit(3)\n", encoding="utf-8")
+    assert reader._run_gate(silent, dict(os.environ))["verdict"] == "unknown"
+
+
+def test_a_closed_gate_stops_before_any_call(tmp_path, capsys, monkeypatch):
+    bench, out, env = (tmp_path / name for name in
+                       ("bench.jsonl", "answers.jsonl", "mellum.env"))
+    bench.write_text(json.dumps(ROW) + "\n", encoding="utf-8")
+    env.write_text("VLLM_API_KEY=test\n", encoding="utf-8")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the engine was called behind a closed gate")
+
+    monkeypatch.setattr(reader, "call", boom)
+    monkeypatch.setattr(reader, "gate", lambda *a, **k: {"verdict": "red"})
+    code = reader.main(["--bench", str(bench), "--out", str(out),
+                        "--env-file", str(env), "--gate"])
+    assert code == 2
+    log = capsys.readouterr().out
+    assert "STOP: gate red" in log and "stopped=gate" in log
+    assert not out.read_text(encoding="utf-8")
+
+
+def test_an_open_gate_lets_every_unit_through(tmp_path, monkeypatch):
+    bench, out, env = (tmp_path / name for name in
+                       ("bench.jsonl", "answers.jsonl", "mellum.env"))
+    bench.write_text(json.dumps(ROW) + "\n", encoding="utf-8")
+    env.write_text("VLLM_API_KEY=test\n", encoding="utf-8")
+    calls = []
+
+    def gated(*args, **kwargs):
+        calls.append(1)
+        return {"verdict": "yellow"}
+
+    monkeypatch.setattr(reader, "gate", gated)
+    monkeypatch.setattr(reader, "call",
+                        lambda *a, **k: ('{"passage_id": "C2"}', "stop", {}))
+    code = reader.main(["--bench", str(bench), "--out", str(out),
+                        "--env-file", str(env), "--gate"])
+    assert code == 0 and len(calls) == 1
+    assert json.loads(out.read_text(encoding="utf-8"))["passage_id"] == "C2"
