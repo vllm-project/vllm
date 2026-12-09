@@ -217,12 +217,15 @@ class WorkerSentinel:
         async_worker = eplb_state.async_worker
         eplb_state.stop_async_loop()
         if async_worker is not None and async_worker.is_alive():
-            raise RuntimeError(
-                "[FT] Cannot disconnect EPLB peers with transfers running"
+            eplb_state.async_worker = async_worker
+            logger.warning(
+                "[FT] Skipping EPLB peer disconnect while transfers may still "
+                "be running; peer resources will remain allocated."
             )
-        for ms in eplb_state.model_states.values():
-            if isinstance(ms.communicator, NixlEplbCommunicator):
-                ms.communicator.disconnect_ranks(sorted(dead_ep_ranks))
+        else:
+            for ms in eplb_state.model_states.values():
+                if isinstance(ms.communicator, NixlEplbCommunicator):
+                    ms.communicator.disconnect_ranks(sorted(dead_ep_ranks))
         if self.worker.parallel_config.all2all_backend == "nixl_ep":
             newly_dead_ep_ranks = compute_dead_ep_ranks(
                 ft_request.params["newly_dead_dp_ranks"], tp_size, pcp_size
