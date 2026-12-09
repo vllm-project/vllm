@@ -58,7 +58,8 @@ The unit of operation is a **chunk** — a fixed-size piece of KV data covering 
 
 For a CPU-only tier with mixed TP-replicated and split groups on one node using
 `mp`, slots hold the largest single group copy, including alignment padding.
-A replicated key uses one shared slot; a split key uses one slot per rank.
+A replicated key uses one shared slot. Rank slices of a split key pack into
+each slot when they fit; larger slices use one slot per rank.
 All groups share the byte budget and eviction policy. Each key releases all its
 slots together. A small group can still leave padding inside a slot.
 

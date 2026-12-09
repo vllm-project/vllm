@@ -158,6 +158,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         runtime: DeviceRuntime | None = None,
         groups: tuple[OffloadingGroupConfig, ...] = (),
         rank: int = 0,
+        slot_size: int | None = None,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
@@ -207,11 +208,21 @@ class LocalCPUEndpoint(CPUEndpoint):
                 assert mmap_region is not None and not canonical_layout
                 assert len(groups) == len(cpu_refs)
                 cpu_refs = []
+                slot_size = (
+                    slot_size
+                    or max(g.kv_bytes_per_block for g in groups) * blocks_per_chunk
+                )
                 for group, refs in zip(groups, kv_caches.group_data_refs):
                     assert (
                         sum(r.page_size_bytes for r in refs) == group.kv_bytes_per_block
                     )
-                    offset = 0
+                    group_slice_size = group.kv_bytes_per_block * blocks_per_chunk
+                    slices_per_slot = max(1, slot_size // group_slice_size)
+                    offset = (
+                        0
+                        if group.replicated_layout
+                        else (rank % slices_per_slot) * group_slice_size
+                    )
                     group_refs = []
                     for ref in refs:
                         group_refs.append(
