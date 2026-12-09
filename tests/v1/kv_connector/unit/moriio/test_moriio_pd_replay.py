@@ -143,6 +143,14 @@ def connector_for(manager, model, *, producer, enabled=True, replay=None):
     return connector
 
 
+@pytest.mark.parametrize("retention", [False, True])
+def test_transfer_polling_preserves_replay_acknowledgments(pd_model, retention):
+    connector = connector_for(
+        new_manager(), pd_model, producer=False, enabled=retention
+    )
+    assert connector.supports_transfer_polling is (not retention)
+
+
 @pytest.mark.parametrize(
     "lookahead,length,expected",
     [

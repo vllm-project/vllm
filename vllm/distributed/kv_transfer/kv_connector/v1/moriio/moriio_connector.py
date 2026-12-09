@@ -370,7 +370,8 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_transfer_polling(self) -> bool:
-        return True
+        # Replay acknowledgments intersect across ranks at the same step.
+        return not pd_replay_retention_enabled(self.kv_transfer_config)
 
     def __init__(
         self,
