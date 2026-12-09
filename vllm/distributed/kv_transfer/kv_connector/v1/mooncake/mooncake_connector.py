@@ -1219,8 +1219,6 @@ def _validate_layerwise_config(
         raise ValueError("Layerwise does not support HiSparse")
     _get_layerwise_transfer_interval(transfer)
     parallel = vllm_config.parallel_config
-    if role == KVConnectorRole.WORKER and parallel.prefill_context_parallel_size > 1:
-        transfer.engine_id = get_pcp_group().broadcast_object(transfer.engine_id, src=0)
     if parallel.decode_context_parallel_size != 1:
         raise ValueError("Layerwise does not support DCP now.")
 
@@ -1650,6 +1648,16 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         self._layerwise = _use_layerwise(vllm_config.kv_transfer_config)
         if self._layerwise:
             _validate_layerwise_config(vllm_config, role, kv_cache_config)
+        parallel = vllm_config.parallel_config
+        if parallel.prefill_context_parallel_size > 1:
+            if parallel.decode_context_parallel_size != 1:
+                raise ValueError("Mooncake PCP requires complete KV replicas (DCP=1).")
+            if role == KVConnectorRole.WORKER:
+                transfer = vllm_config.kv_transfer_config
+                assert transfer is not None
+                transfer.engine_id = get_pcp_group().broadcast_object(
+                    transfer.engine_id, src=0
+                )
         super().__init__(vllm_config, role, kv_cache_config)
 
         assert vllm_config.kv_transfer_config is not None
@@ -2581,9 +2589,7 @@ class MooncakeConnectorWorker:
             self._sender_listener_t.start()
 
             # Start bootstrap server on global rank 0.
-            if (
-                not self._layerwise or self.pcp_rank == 0
-            ) and should_launch_bootstrap_server(vllm_config):
+            if self.pcp_rank == 0 and should_launch_bootstrap_server(vllm_config):
                 _, port = get_mooncake_bootstrap_addr(vllm_config)
                 self.bootstrap_server = MooncakeBootstrapServer("0.0.0.0", port)
                 self.bootstrap_server.start()
@@ -3162,7 +3168,10 @@ class MooncakeConnectorWorker:
                         ready_reqs.append((d_req_id, send_meta))
                         if not send_meta.need_send:
                             self.resolve_need_send(
-                                send_meta, remote_tp_ranks, meta.remote_pp_size
+                                send_meta,
+                                remote_tp_ranks,
+                                meta.remote_pp_size,
+                                meta.remote_pcp_size,
                             )
                     else:
                         # Otherwise (expired, very unlikely), just forget it.
@@ -3259,10 +3268,12 @@ class MooncakeConnectorWorker:
         send_meta: SendBlockMeta,
         remote_tp_ranks: list[int],
         remote_pp_size: int = 1,
+        remote_pcp_size: int = 1,
     ):
         # Prepare for heterogeneous TP (one P pairs to multiple D)
-        send_meta.need_send = self._expected_peer_workers(
-            remote_tp_ranks, remote_pp_size
+        send_meta.need_send = (
+            self._expected_peer_workers(remote_tp_ranks, remote_pp_size)
+            * remote_pcp_size
         )
         logger.debug(
             "Mooncake request %s will be served by %d consumer workers: TP ranks=%s",
@@ -3822,7 +3833,7 @@ class MooncakeConnectorWorker:
             self.kv_block_len_per_layer,
         )
 
-        if self._layerwise and self.pcp_rank != 0:
+        if self.pcp_rank != 0:
             return
 
         # No need to launch server for D node.
@@ -4464,6 +4475,13 @@ class MooncakeConnectorWorker:
             return
         if self._layerwise:
             self._start_layerwise_step(metadata)
+        elif self.pcp_rank != 0:
+            # Only PCP rank 0 sends; all replicas must report completion.
+            self.finished_sending_reqs.update(
+                req_id
+                for req_id, (_, block_ids) in metadata.reqs_to_send.items()
+                if block_ids
+            )
         elif metadata.reqs_to_send or metadata.reqs_not_processed:
             asyncio.run_coroutine_threadsafe(
                 self.record_send_reqs(metadata), self.sender_loop
@@ -4689,6 +4707,10 @@ class MooncakeConnectorWorker:
             for req_id, pull_meta in pull_metas.items()
         }
         meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
+        meta.remote_pcp_rank = self.pcp_rank
+        meta.remote_pcp_size = (
+            self.vllm_config.parallel_config.prefill_context_parallel_size
+        )
         if self._layerwise:
             meta.protocol_version = 1
             meta.req_num_external_tokens = {
@@ -4697,10 +4719,6 @@ class MooncakeConnectorWorker:
             }
             meta.remote_engine_id = self.engine_id
             meta.remote_pp_rank = self.pp_rank
-            meta.remote_pcp_rank = self.pcp_rank
-            meta.remote_pcp_size = (
-                self.vllm_config.parallel_config.prefill_context_parallel_size
-            )
             meta.logical_block_size = self.logical_block_size
             meta.kernel_block_size = self.block_size
             if include_layout:
