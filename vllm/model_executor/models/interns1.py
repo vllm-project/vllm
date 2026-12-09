@@ -587,10 +587,12 @@ class InternS1ForConditionalGeneration(
         self.downsample_ratio = config.downsample_ratio
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision_tower = self._init_vision_model(
                 config,
                 quant_config=quant_config,
-                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
             self.multi_modal_projector = self._init_mlp1(config)
@@ -614,14 +616,12 @@ class InternS1ForConditionalGeneration(
         config: PreTrainedConfig,
         quant_config: QuantizationConfig | None,
         *,
-        input_norm: nn.Module | None = None,
         prefix: str,
     ):
         num_hidden_layers = config.vision_config.num_hidden_layers
         return InternS1VisionModel(
             config.vision_config,
             quant_config=quant_config,
-            input_norm=input_norm,
             num_hidden_layers_override=num_hidden_layers,
             prefix=prefix,
         )
@@ -645,6 +645,8 @@ class InternS1ForConditionalGeneration(
         return x
 
     def extract_feature(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        dtype = self.vision_tower.embeddings.patch_embeddings.projection.weight.dtype
+        pixel_values = self.input_norm(pixel_values, dtype)
         vit_embeds = self.vision_tower(pixel_values=pixel_values)
         vit_embeds = vit_embeds[:, 1:, :]
 
