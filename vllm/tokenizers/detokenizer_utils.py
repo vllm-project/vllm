@@ -207,7 +207,7 @@ def convert_ids_list_to_tokens(
     if cache is None:
         cache = {}
         setattr(tokenizer, _CACHED_TOKEN_STRS_KEY, cache)
-    missing = [tid for tid in token_ids if tid not in cache]
+    missing = list(dict.fromkeys(tid for tid in token_ids if tid not in cache))
     if missing:
         cache.update(zip(missing, _decode_ids_individually(tokenizer, missing)))
     return [cache[tid] for tid in token_ids]
