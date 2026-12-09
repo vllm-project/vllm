@@ -583,7 +583,6 @@ impl KVCacheEngine {
                         block_id,
                         CacheKey::new(group_id, block_hash.clone()),
                         (idx + 1) * block_size,
-                        None,
                     )?;
                     self.record_mamba_tip(
                         ctx.request_id,

@@ -913,7 +913,7 @@ impl PrefixIndex {
             (max_length / block_size).min(num_hashes * self.hash_block_size / block_size);
 
         let mut matched: Vec<Vec<u32>> = if max_full_blocks > 0 {
-            self.find_full_attention_binary(pool, block_hashes, class, max_full_blocks)?
+            self.scan_class_forward(pool, block_hashes, class, 0, max_full_blocks)?
         } else {
             class.group_ids.iter().map(|_| Vec::new()).collect()
         };
@@ -957,50 +957,6 @@ impl PrefixIndex {
             })
             .collect();
         Ok((tables, hit_length))
-    }
-
-    fn find_full_attention_binary(
-        &self,
-        pool: &BlockPool,
-        block_hashes: &Bound<'_, PyAny>,
-        class: &LookupClass,
-        max_full_blocks: usize,
-    ) -> PyResult<Vec<Vec<u32>>> {
-        let block_size = class.block_size;
-        let first_idx = block_size / self.hash_block_size - 1;
-        let mut terminal_blocks = Vec::with_capacity(class.group_ids.len());
-        if !Self::lookup_class_at(
-            pool,
-            block_hashes,
-            first_idx,
-            &class.group_ids,
-            &mut terminal_blocks,
-        )? {
-            return Ok(class.group_ids.iter().map(|_| Vec::new()).collect());
-        }
-
-        let mut low = 1usize;
-        let mut high = max_full_blocks + 1;
-        let mut mid_blocks = Vec::with_capacity(class.group_ids.len());
-        while low + 1 < high {
-            let middle = low + (high - low) / 2;
-            let idx = middle * block_size / self.hash_block_size - 1;
-            if Self::lookup_class_at(pool, block_hashes, idx, &class.group_ids, &mut mid_blocks)? {
-                low = middle;
-                std::mem::swap(&mut terminal_blocks, &mut mid_blocks);
-            } else {
-                high = middle;
-            }
-        }
-
-        let mut results = Vec::with_capacity(class.group_ids.len());
-        for (&gid, &bid) in class.group_ids.iter().zip(&terminal_blocks) {
-            let Some(path) = pool.find_cached_path(bid, gid, low) else {
-                return self.scan_class_forward(pool, block_hashes, class, 0, max_full_blocks);
-            };
-            results.push(path);
-        }
-        Ok(results)
     }
 
     fn scan_class_forward(

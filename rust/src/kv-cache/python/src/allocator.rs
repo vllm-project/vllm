@@ -940,17 +940,10 @@ impl KVCacheEngine {
                         }
                         let hash_idx = self.prefix_index.group_hash_index(group_id, index);
                         let block_hash = extract_hash_boxed(ctx.block_hashes, hash_idx)?;
-                        let parent_block_id = policy
-                            .is_full_attention_family()
-                            .then(|| index.checked_sub(1))
-                            .flatten()
-                            .and_then(|parent_idx| grp.table.get(parent_idx))
-                            .filter(|&pid| pid != 0 && self.pool.cache_key(pid).is_some());
                         self.pool.cache(
                             block_id,
                             CacheKey::new(group_id, block_hash),
                             (index + 1) * block_size,
-                            parent_block_id,
                         )?;
                     }
                     grp.cached_blocks = num_full_blocks;
