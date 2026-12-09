@@ -707,6 +707,53 @@ async fn prompt_logprobs_support_requires_every_engine() {
     client.shutdown().await.unwrap();
 }
 
+/// A request may reach any engine, so activation scores are supported only
+/// when every engine reports them: one engine without a monitor among several
+/// with one makes the client report no support.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_score_support_requires_every_engine() {
+    init_tracing();
+    for (engine_support, expected) in [([true, true, true], true), ([true, false, true], false)] {
+        let ipc = IpcNamespace::new().unwrap();
+        let mut engines = Vec::new();
+        for (engine_index, supports_activation_scores) in engine_support.into_iter().enumerate() {
+            engines.push(spawn_mock_engine_task_with_ready(
+                ipc.handshake_endpoint(),
+                vec![engine_index as u8, 0x00],
+                EngineCoreReadyResponse {
+                    supports_activation_scores,
+                    ..default_ready_response()
+                },
+                |_, _| Box::pin(async {}),
+            ));
+        }
+
+        let client = connect_client_with_ipc(
+            handshake_test_config(
+                ipc.handshake_endpoint(),
+                engine_support.len(),
+                "test-model",
+                Duration::from_secs(2),
+                0,
+                None,
+            ),
+            &ipc,
+        )
+        .await;
+        assert_eq!(
+            client.supports_activation_scores(),
+            expected,
+            "{engine_support:?}"
+        );
+
+        for (shutdown_tx, engine_task) in engines {
+            let _ = shutdown_tx.send(());
+            engine_task.await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_handshake_includes_engine_control_addresses() {
     init_tracing();
