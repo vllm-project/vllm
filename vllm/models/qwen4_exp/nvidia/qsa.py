@@ -755,19 +755,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
         if model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
-        if cache_config.cache_dtype == "nvfp4":
-            architecture = model_config.architecture
-            speculative_config = vllm_config.speculative_config
-            if (
-                architecture == "Qwen4ExpMTP"
-                and speculative_config is not None
-                and speculative_config.target_model_config is not None
-            ):
-                architecture = speculative_config.target_model_config.architecture
-            if architecture != "Qwen4MoeForConditionalGeneration":
-                raise NotImplementedError(
-                    "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"
-                )
         if cache_config.cache_dtype not in (
             "auto",
             "bfloat16",
