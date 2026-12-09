@@ -4854,11 +4854,13 @@ steps:
   - vllm/config/
   - tests/kernels/moe/test_ocp_mx_moe.py
   - tests/kernels/moe/test_flydsl_moe.py
+  - tests/kernels/moe/test_naive_dp_ep_mxfp4_dispatch.py
   - tests/kernels/moe/utils.py
   - tests/kernels/utils.py
   commands:
   - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_rocm_mxfp4_moe_oracle -k AITER_MXFP4
   - pytest -v -s tests/kernels/moe/test_flydsl_moe.py
+  - pytest -v -s tests/kernels/moe/test_naive_dp_ep_mxfp4_dispatch.py
 
 - label: ":amd: (MI355) AITER FP8 GEMM and MoE, MQA Logits and W4A16 Kernels"
   timeout_in_minutes: 35
