@@ -169,6 +169,7 @@ async fn prepare(
                 .unwrap_or_default(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            media_access: config.media_access.clone(),
         },
         registry,
     )
