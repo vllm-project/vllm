@@ -46,6 +46,8 @@ MB = 1024 * KB
 class QuickAllReduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 8]
     _SUPPORTED_DTYPES = [torch.float16, torch.bfloat16]
+    # Keep small PCIe collectives exact; quantization only pays at large sizes.
+    _FLYDSL_PCIE_MIN_SIZE = 4 * MB
     _FLYDSL_PCIE_CODECS = {"INT4", "INT6"}
     # Set on PCIe-only groups that run AITER's FlyDSL QuickReduce alone.
     _use_flydsl_pcie = False
@@ -340,15 +342,34 @@ class QuickAllReduce:
             )
             return
         min_size = self._get_qr_min_size(None)
-        flydsl = rocm_aiter_ops.create_flydsl_quick_all_reduce(
-            group=self.group,
-            device=self.device,
-            rank=self.rank,
-            world_size=self.world_size,
-            algorithm="ring",
-            min_bytes=min_size,
+        if min_size is None:
+            min_size = self._FLYDSL_PCIE_MIN_SIZE
+        codec_options = (
+            {"rs_codec": "int6", "ag_codec": "int6"} if regime == "INT6" else {}
         )
-        flydsl.preload()
+        flydsl = None
+        try:
+            flydsl = rocm_aiter_ops.create_flydsl_quick_all_reduce(
+                group=self.group,
+                device=self.device,
+                rank=self.rank,
+                world_size=self.world_size,
+                algorithm="ring",
+                min_bytes=min_size,
+                **codec_options,
+            )
+            flydsl.preload()
+        except ValueError as e:
+            # AITER independently detects topology and raises NoPolicyError,
+            # a ValueError, when it has no ring policy for the group.
+            if flydsl is not None:
+                flydsl.close()
+            logger.warning(
+                "Failed to initialize AITER FlyDSL ring QuickReduce on this "
+                "topology; quick allreduce stays disabled: %s",
+                e,
+            )
+            return
         logger.info(
             "Using AITER FlyDSL ring QuickReduce on PCIe for eager BF16 payloads "
             "of %d MB and more: rs_codec=%s ag_codec=%s.",
@@ -424,6 +445,7 @@ class QuickAllReduce:
                 and inp.data_ptr() % 16 == 0
                 and nbytes % 16 == 0
                 and self._flydsl_int4.is_beneficial(nbytes)
+                and not torch.cuda.is_current_stream_capturing()
             )
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False

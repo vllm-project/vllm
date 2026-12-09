@@ -2783,22 +2783,10 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     def is_flydsl_quick_reduce_available(cls) -> bool:
-        """Whether AITER's FlyDSL INT4 QuickReduce can run here.
-
-        It runs AITER kernels, so VLLM_ROCM_USE_AITER remains the one switch
-        that turns it off. AITER's FlyQuickAllReduce supports gfx942 and gfx950
-        only (CDNA 3 and 4); `> 2` would also admit gfx1250.
-        """
-        from importlib.util import find_spec
-
+        """Whether the pinned AITER FlyDSL QuickReduce supports this device."""
         from vllm.platforms.rocm import get_cdna_version
 
-        if not cls._AITER_ENABLED or get_cdna_version() not in (3, 4):
-            return False
-        try:
-            return find_spec("aiter.ops.flydsl.quick_allreduce") is not None
-        except ModuleNotFoundError:
-            return False
+        return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
 
     @staticmethod
     def create_flydsl_quick_all_reduce(

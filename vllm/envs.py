@@ -1532,9 +1532,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
-    # On PCIe-only TP4/TP8 groups, INT6 and INT4 select AITER's lossy FlyDSL
-    # ring for contiguous eager BF16 all-reduces of
-    # VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MB) or more.
+    # On PCIe-only TP4/TP8 groups, INT6 selects AITER's lossy FlyDSL ring with
+    # INT6 reduce-scatter/all-gather codecs. INT4 selects the ring with AITER's
+    # default codec pair (INT6 reduce-scatter and INT4 all-gather). Only
+    # contiguous, 16-byte-aligned eager BF16 all-reduces of
+    # VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MiB) or more use it.
     # Smaller payloads and graph capture use the other backends.
     # Recommended for large models to get allreduce
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION": env_with_choices(
@@ -1562,7 +1564,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Custom quick allreduce kernel for MI3* cards.
     # Controls the minimum allowed number of data bytes(MB) required to use
     # custom quick allreduce communication.
-    # If unset, use the built-in threshold table.
+    # If unset, HIP QuickReduce uses its built-in threshold table and the
+    # FlyDSL PCIe route uses 4 MiB.
     "VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", None)
     ),
