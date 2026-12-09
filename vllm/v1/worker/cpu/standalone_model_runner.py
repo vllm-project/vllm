@@ -86,6 +86,7 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
+    get_block_table_max_len,
     get_uniform_decode_token_count,
     raise_if_nan_logits,
 )
@@ -371,14 +372,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
 
-        block_table_max_model_len = self.max_model_len
-        if self.is_encoder_decoder:
-            block_table_max_model_len = max(
-                block_table_max_model_len,
-                self.scheduler_config.max_num_encoder_input_tokens,
-                getattr(self.model_config.hf_config, "max_source_positions", 0),
-            )
-
+        block_table_max_len = get_block_table_max_len(self.vllm_config)
         block_sizes = []
         max_num_blocks_per_group = []
         slot_mapping_enabled = []
@@ -388,9 +382,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
             sliding_window_reach.append(kv_cache_group.sliding_window_reach)
             max_num_blocks_per_group.append(
-                kv_cache_group.block_table_width(
-                    self.vllm_config, block_table_max_model_len
-                )
+                kv_cache_group.block_table_width(self.vllm_config, block_table_max_len)
             )
 
         with self.jit_warmup_registry.activate():
