@@ -82,6 +82,8 @@ VLLM_FLASHINFER_MIXED_KV_QMUL=1 vllm serve <model> \
 
 This opt-in requires dense causal attention on SM100 or SM103, head dimension 128 or 256, a CUDA 13.4-capable assembler, and a FlashInfer build exporting [`paged_fp8_k_nvfp4_v_fmha`](https://github.com/flashinfer-ai/flashinfer/pull/10002). It does not require prebuilt mixed-KV cubins. Setting `VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL=staged` additionally requires the FlashInfer TRTLLM **FP8 context** kernel. Neither option changes homogeneous FP8 or NVFP4 attention.
 
+If Triton reports `Unsupported .version 9.4`, set `TRITON_PTXAS_BLACKWELL_PATH` to the absolute path of a CUDA 13.4+ `ptxas` on every worker before starting vLLM. Changing `PATH` alone may leave Triton's bundled assembler selected. Use the same assembler for FP8, mixed, and NVFP4 throughput comparisons.
+
 ## Examples
 
 ### 1. No Calibration (`kv_cache_dtype="fp8"`)
