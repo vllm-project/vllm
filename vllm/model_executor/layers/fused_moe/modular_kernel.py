@@ -1256,7 +1256,13 @@ class FusedMoEKernelModularImpl:
         # The naive DP dispatch may send MXFP4 rows quantized before its
         # all-gather to AITER's fused MoE, for models that allow it; other
         # experts and models get the BF16 rows.
-        if current_platform.is_rocm() and hasattr(prepare_finalize, "mxfp4_dispatch"):
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+            MoEPrepareAndFinalizeNaiveDPEPModular,
+        )
+
+        if current_platform.is_rocm() and isinstance(
+            prepare_finalize, MoEPrepareAndFinalizeNaiveDPEPModular
+        ):
             from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
                 AiterExperts,
             )
