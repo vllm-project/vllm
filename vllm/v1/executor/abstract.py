@@ -182,6 +182,19 @@ class Executor(ABC):
         self.vllm_config.cache_config.enable_extensible_kv_cache = False
         self.collective_rpc("disable_extensible_kv_cache")
 
+    def sync_prefix_caching_from_workers(self) -> None:
+        """Turn prefix caching off here if building the model turned it off on a
+        worker, whose config is a separate copy in a multiprocess executor."""
+        cache_config = self.vllm_config.cache_config
+        if cache_config.enable_prefix_caching and not all(
+            self.collective_rpc("prefix_caching_enabled")
+        ):
+            logger.warning(
+                "Disabling prefix caching, which the workers turned off while "
+                "building the model."
+            )
+            cache_config.enable_prefix_caching = False
+
     def extend_kv_cache(self, num_blocks: int) -> None:
         """Commit the final size of an extensible KV cache on the workers."""
         self.collective_rpc("extend_kv_cache", args=(num_blocks,))

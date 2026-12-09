@@ -133,6 +133,11 @@ class WorkerBase:
             cp_kv_cache_interleave_size
         )
 
+    def prefix_caching_enabled(self) -> bool:
+        """Whether prefix caching is still on: building the model can turn it
+        off (e.g. TRITON_MLA under batch invariance)."""
+        return bool(self.vllm_config.cache_config.enable_prefix_caching)
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Prepare model for execution through compilation/warmup.
 
