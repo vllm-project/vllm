@@ -75,7 +75,7 @@ class Inkling2VisionAttention(nn.Module):
         qkv = self.qkv_proj(hidden)
         apply_rotary_qk_(qkv, metadata.meta, self.num_heads)
         q, k, v = qkv.view(-1, 3, self.num_heads, self.head_dim).unbind(1)
-        kwargs = dict(
+        kwargs: dict[str, Any] = dict(
             cu_seqlens_q=metadata.cu_seqlens,
             cu_seqlens_k=metadata.cu_seqlens,
             max_seqlen_q=metadata.max_seqlen,

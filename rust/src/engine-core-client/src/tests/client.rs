@@ -23,7 +23,7 @@ use zeromq::util::PeerIdentity;
 use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, ZmqMessage};
 
 use crate::metrics::SchedulerStatsRecorder;
-use crate::mock_engine::{MockEngineConfig, default_ready_response};
+use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
 use crate::protocol::handshake::{
     EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
     ReadyMessage,
@@ -2277,8 +2277,13 @@ async fn connect_times_out_without_ready_message() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let engine_handshake = handshake_address.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    // The engine sends HELLO as soon as the handshake socket accepts
+    // connections, so the client reaches the READY stage well within its
+    // timeout. It never sends READY and keeps its socket open until the client
+    // has given up, without depending on receiving INIT before then.
     let engine_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_endpoint(&engine_handshake, Duration::from_secs(5)).await.unwrap();
 
         let mut options = SocketOptions::default();
         options.peer_identity(PeerIdentity::try_from(b"engine-timeout".to_vec()).unwrap());
@@ -2291,7 +2296,7 @@ async fn connect_times_out_without_ready_message() {
             .await
             .unwrap();
 
-        let _ = handshake.recv().await.unwrap();
+        let _ = shutdown_rx.await;
     });
 
     let result = EngineCoreClient::connect(
@@ -2313,8 +2318,9 @@ async fn connect_times_out_without_ready_message() {
     };
 
     let message = error.to_report_string();
-    assert!(message.contains("timed out"));
-    assert!(message.contains("READY"));
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("READY"), "{message}");
+    let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
 }
 
@@ -4556,6 +4562,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
+    legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
+    legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4564,6 +4572,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(!legacy_ready.is_kv_consumer);
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
+    assert!(legacy_ready.kv_connectors.is_empty());
+    assert!(!legacy_ready.kv_cache_metrics);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
@@ -4581,6 +4591,11 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(ready_response.is_kv_consumer);
     assert_eq!(ready_response.max_mm_embeds_per_request, Some(16384));
     assert_eq!(ready_response.device_type.as_deref(), Some("cpu"));
+    assert_eq!(
+        ready_response.kv_connectors,
+        ["NixlConnector", "OffloadingConnector"]
+    );
+    assert!(ready_response.kv_cache_metrics);
     assert_eq!(ready_response.kv_cache_device(), "CPU");
     let cuda_ready = EngineCoreReadyResponse {
         device_type: Some("cuda".to_string()),
@@ -4970,4 +4985,17 @@ async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends
     assert!(final_output.is_some());
 
     client.shutdown().await.unwrap();
+}
+
+#[test]
+fn validates_profile_prefixes() {
+    use crate::client::valid_profile_prefix;
+
+    for prefix in ["benchmark", "sharegpt_run-1", "profile.2"] {
+        assert!(valid_profile_prefix(prefix), "{prefix}");
+    }
+    for prefix in ["", "../trace", "/tmp/trace", "trace name", "_trace"] {
+        assert!(!valid_profile_prefix(prefix), "{prefix}");
+    }
+    assert!(!valid_profile_prefix(&"a".repeat(129)));
 }
