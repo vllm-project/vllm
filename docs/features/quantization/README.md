@@ -64,7 +64,8 @@ then native BF16 activation kernels, then MXFP4 emulation. This order applies
 when using the checkpoint's activation scheme with strict mode disabled.
 Outside strict mode, Humming uses BF16 for checkpoint-default MXFP4
 activations on CUDA GPUs older than SM100. Explicitly requesting MXFP4
-activations with Humming requires SM100 or newer.
+activations with Humming requires SM100 or newer, and explicitly requesting
+MXFP8 activations with Humming is not supported on Hopper.
 
 Set `VLLM_STRICT_QUANT_SCHEME=1` (default `0`) to forbid these fallbacks. Kernel selection then skips kernels that would not run the requested activation quantization and continues down the priority list, so it can still land on a slower kernel that does (for example NVFP4 emulation). If no kernel is left, or an explicitly requested `--moe-backend` / `--linear-backend` cannot run the scheme, startup fails with the reason. Humming input-schema fallbacks are forbidden the same way.
 
