@@ -96,6 +96,7 @@ def create_scheduler(
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
     scheduling_policy: SchedulerPolicy = "fcfs",
+    shortest_prefill_first_max_wait: float = 120.0,
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
     lora_config: LoRAConfig | None = None,
@@ -157,6 +158,7 @@ def create_scheduler(
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,
+        shortest_prefill_first_max_wait=shortest_prefill_first_max_wait,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(

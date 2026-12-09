@@ -145,13 +145,20 @@ single loop handles chunked prefill, prefix caching and speculative decoding.
 
 ### Scheduling Policies
 
-Two policies are supported via `--scheduling-policy`:
+Three policies are supported via `--scheduling-policy`:
 
 - **FCFS** (default): requests are scheduled first-come, first-served. When
     the KV cache is exhausted, the last-admitted running request is preempted.
 - **Priority**: requests carry an integer `priority` field. When the KV cache
     is exhausted, the running request with the lowest priority (highest
     `priority` value, then latest arrival time) is preempted.
+- **Shortest prefill first**: before each step, requests are ordered by the
+    prompt tokens they have left to prefill, shortest first, within each queue:
+    running prefills, requests holding KV blocks, and waiting requests whose
+    prefix hit (local and KV connector) is known. Other requests keep their
+    positions. Requests waiting longer than
+    `--shortest-prefill-first-max-wait` go first. Preemption takes the last
+    running request, as under FCFS.
 
 ### Preemption
 

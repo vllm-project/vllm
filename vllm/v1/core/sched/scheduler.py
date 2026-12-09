@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -62,7 +61,9 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
+    sort_queue_head,
 )
+from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirst
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -457,6 +458,16 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        self.shortest_prefill_first = (
+            ShortestPrefillFirst(
+                self.kv_cache_manager,
+                self.connector,
+                self.block_size,
+                self.scheduler_config.shortest_prefill_first_max_wait,
+            )
+            if self.policy == SchedulingPolicy.SHORTEST_PREFILL_FIRST
+            else None
+        )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -743,6 +754,12 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self.shortest_prefill_first is not None:
+            self.shortest_prefill_first.reorder(
+                self.running,
+                self.kv_holding_waiting,
+                (self.waiting, self.async_kv_waiting),
+            )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1301,6 +1318,10 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
+                    if self.shortest_prefill_first is not None:
+                        self.shortest_prefill_first.record_hit(
+                            request, num_computed_tokens
+                        )
                     # DSV41 SWA bounded replay: a KV load that carries the
                     # window is taken as is; any other hit no longer than the
                     # replayed window would be recomputed in full and save
@@ -3103,36 +3124,19 @@ class Scheduler(SchedulerInterface):
         reordering among peers rather than a change in priority, and leaves the
         queue beyond the window untouched.
         """
-        if len(self.waiting) < 2:
-            return
         if self.kv_cache_manager.usage < self.cache_aware_threshold:
             return
-
-        head = list(itertools.islice(self.waiting, self.cache_aware_window))
-        slots = [
-            i
-            for i, request in enumerate(head)
-            if request.status == RequestStatus.WAITING
-            and not request.num_computed_tokens
-        ]
-        if len(slots) < 2:
-            return
-
         # Deepest cached prefix first, arrival order breaking ties.
         get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        cached = {i: get_num_cached(head[i]) for i in slots}
-        order = sorted(slots, key=lambda i: (-cached[i], i))
-        if order == slots:
-            return
-
-        reordered = list(head)
-        for slot, source in zip(slots, order):
-            reordered[slot] = head[source]
-        # One pass to drop the whole window, then re-insert in the new order;
-        # removing each request individually would be quadratic.
-        self.waiting.remove_requests(head)
-        for request in reversed(reordered):
-            self.waiting.prepend_request(request)
+        sort_queue_head(
+            self.waiting,
+            self.cache_aware_window,
+            lambda r: (
+                -get_num_cached(r)
+                if r.status == RequestStatus.WAITING and not r.num_computed_tokens
+                else None
+            ),
+        )
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
