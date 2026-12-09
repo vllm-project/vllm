@@ -159,6 +159,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # HYV4 also runs without torch.compile, preserving runtime-shape
         # kernel selection during graph capture.
         # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
+        # GLM DSA benefits from breakable CUDA graphs on ROCm.
         return (
             frozenset(
                 {
@@ -166,6 +167,8 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
                     "HYV4MTPModel",
+                    "GlmMoeDsaForCausalLM",
+                    "DeepseekV32MTPModel",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -595,7 +598,14 @@ class VllmConfig:
             "profiler": get_factors(self.profiler_config),
             "observability": get_factors(self.observability_config),
             "compilation": get_factors(self.compilation_config),
-            "kernel": get_factors(self.kernel_config),
+            "kernel": (
+                self.kernel_config.compile_factors(include_ir_impls=False)
+                if self.kernel_config is not None
+                and self.compilation_config is not None
+                and self.compilation_config.mode == CompilationMode.NONE
+                and not self.compilation_config.compile_mm_encoder
+                else get_factors(self.kernel_config)
+            ),
             "kv_transfer": get_factors(self.kv_transfer_config),
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
@@ -704,12 +714,26 @@ class VllmConfig:
         return 0
 
     @property
+    def num_spec_tokens_for_verification(self) -> int:
+        """Draft positions reserved in the target model's state and CUDA graphs."""
+        speculative_config = self.speculative_config
+        if (
+            speculative_config is not None
+            and speculative_config.prefill_skip_draft_verification
+        ):
+            return 0
+        return self.num_speculative_tokens
+
+    @property
     def num_scheduled_spec_tokens(self) -> int:
-        """See `SpeculatorConfig.num_scheduled_spec_tokens`."""
+        """Draft tokens the speculator requests and the target can verify."""
         speculative_config = self.speculative_config
         if speculative_config is None:
             return self.num_speculative_tokens
-        return speculative_config.speculator_config.num_scheduled_spec_tokens
+        return min(
+            self.num_spec_tokens_for_verification,
+            speculative_config.speculator_config.num_scheduled_spec_tokens,
+        )
 
     @property
     def num_lookahead_tokens(self) -> int:
@@ -781,7 +805,7 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
-        return 1 + self.num_speculative_tokens
+        return 1 + self.num_spec_tokens_for_verification
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
         """Map each uniform decode query length of a target-shaped runner, whose
@@ -1771,8 +1795,15 @@ class VllmConfig:
                     "supported for MLA models."
                 )
         if self.lora_config is not None:
+            self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
-            self.lora_config.verify_with_model_config(self.model_config)
+            self.lora_config.verify_with_compilation_config(self.compilation_config)
+            if self.model_config is not None:
+                self.lora_config.verify_with_model_config(self.model_config)
+            if self.speculative_config is not None:
+                self.lora_config.verify_with_speculative_config(
+                    self.speculative_config, self.scheduler_config
+                )
 
         if (
             self.mamba_config.enable_stochastic_rounding
@@ -2411,12 +2442,16 @@ class VllmConfig:
             )
         if (
             self.speculative_config is not None
-            and self.speculative_config.prefill_context_kv_only
+            and (
+                self.speculative_config.prefill_context_kv_only
+                or self.speculative_config.prefill_skip_draft_verification
+            )
             and not (self.kv_transfer_config and self.kv_transfer_config.is_kv_producer)
         ):
             raise ValueError(
-                "prefill_context_kv_only is for a P/D prefill instance: it needs a "
-                "kv_transfer_config that produces KV (kv_producer or kv_both)."
+                "prefill_context_kv_only or prefill_skip_draft_verification "
+                "is for a P/D prefill instance: it needs a kv_transfer_config "
+                "that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
 
@@ -3555,13 +3590,6 @@ class VllmConfig:
         if not spec_config or not spec_config.enable_adaptive_verification:
             return
 
-        if self.lora_config is not None:
-            # The per-token LoRA mapping is built from CPU placeholder boundaries,
-            # while the trimmed batch's true boundaries are decided on the GPU.
-            raise ValueError(
-                "Adaptive verification is not currently compatible with LoRA"
-            )
-
         if not self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             raise ValueError(
                 "Adaptive verification requires full CUDA graphs. Use cudagraph "
@@ -3626,24 +3654,6 @@ class VllmConfig:
                 "return_sampling_mask is set and the batch-sharded gather does "
                 "not forward sampling masks"
             )
-
-        if self.lora_config is not None:
-            target_modules = self.lora_config.target_modules
-            # Default targets include lm_head. Explicit targets may name it
-            # directly or with a module prefix (e.g. language_model.lm_head).
-            targets_lm_head = target_modules is None or any(
-                target == "lm_head" or target.endswith(".lm_head")
-                for target in target_modules
-            )
-            if targets_lm_head:
-                # compute_logits_local() skips the TP logits gather, and the
-                # lm_head LoRA delta can only be applied after that gather
-                # (LogitsProcessorWithLoRA raises on skip_gather).
-                blockers.append(
-                    "it does not yet work with LoRA when the lm_head is targeted, "
-                    "whose delta requires the TP logits gather that batch-sharded "
-                    "sampling skips"
-                )
 
         if blockers:
             raise ValueError(

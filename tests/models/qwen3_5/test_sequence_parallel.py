@@ -9,7 +9,7 @@ from tests.models.utils import check_logprobs_close
 from tests.utils import create_new_process_for_each_test
 from vllm.platforms import current_platform
 
-MODEL_ID = "vllm-project/Qwen3.5-0.8B-text-only"
+MODEL_ID = "vllm/Qwen3.5-0.8B-text-only"
 
 
 def _count_fused_all_gathers(model) -> None:
@@ -51,6 +51,7 @@ def test_tp_sp_generation(vllm_runner, monkeypatch, num_gpus_available):
     outputs = []
     for min_tokens in ("0", "1"):
         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", min_tokens)
+        monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
         with vllm_runner(
             MODEL_ID,
             dtype="bfloat16",

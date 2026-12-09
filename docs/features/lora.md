@@ -418,6 +418,8 @@ Currently, vLLM experimentally supports LoRA for the Tower and Connector compone
 
 For supported models, `--enable-tower-connector-lora` automatically enables LoRA, so you can omit `--enable-lora`.
 
+This feature does not support batch-level DP for the multi-modal encoder (`mm_encoder_tp_mode="data"`).
+
 ## Default LoRA Models For Multimodal Models
 
 Some models, e.g., [Granite Speech](https://huggingface.co/ibm-granite/granite-speech-3.3-8b) and [Phi-4-multimodal-instruct](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) multimodal, contain LoRA adapter(s) that are expected to always be applied when a given modality is present. This can be a bit tedious to manage with the above approaches, as it requires the user to send the `LoRARequest` (offline) or to filter requests between the base model and LoRA model (server) depending on the content of the request's multimodal data.
@@ -572,3 +574,7 @@ vllm serve model --enable-lora --enable-lora-embedding-modules
 If an adapter contains weights for an embedding module excluded by default, vLLM logs a warning, skips those weights, and applies the remaining enabled weights. Use an explicit `--lora-target-modules` list for finer control, such as enabling input embedding LoRA without `lm_head`.
 
 Enabling `lm_head` LoRA through either option disables prompt scoring for the deployment. Requests using `prompt_logprobs` (including `0`) or `prompt_logprob_token_ids` receive a validation error. This restriction also applies to base-model requests because they can be batched with LoRA requests. Input embedding LoRA supports prompt scoring when `lm_head` LoRA is disabled.
+
+### EPLB Compatibility
+
+LoRA is not supported with EPLB because LoRA adapter weights are not migrated with the experts.

@@ -82,6 +82,11 @@ class RouteShape:
         return Dims(self.tp)
 
     @property
+    def down_y(self) -> bool:
+        """Down by queue units (`mplan.down_y`, `moe.run_down_y`)."""
+        return mplan.down_y(self.tp, self.tokens, self.experts)
+
+    @property
     def ug_parts(self) -> int:
         """An expert's ug tasks (`moe_plan.ug_parts`)."""
         return mplan.ug_parts(self.dims.inter_real // UG_PART, self.ug_groups)
