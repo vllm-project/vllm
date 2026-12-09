@@ -22,7 +22,6 @@ from transformers import BatchFeature, PreTrainedConfig
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import (
-    MultiModalConfig,
     MultiModalDummyOptions,
     VideoDummyOptions,
 )
@@ -34,9 +33,6 @@ from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import (
-    ModelOptMixedPrecisionConfig,
-)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
@@ -939,26 +935,6 @@ class NanoNemotronVLDummyInputsBuilder(
         return {**dummy_image, **dummy_video, **dummy_audio}
 
 
-def _vision_quant_config(
-    quant_config: QuantizationConfig | None, multimodal_config: MultiModalConfig
-) -> QuantizationConfig | None:
-    """The quantization config of the vision tower and projector: only a
-    per-layer recipe that names their layers. Other configs describe the
-    language model, and a text-only run loads no vision weights."""
-    if not isinstance(quant_config, ModelOptMixedPrecisionConfig) or not any(
-        multimodal_config.get_limit_per_prompt(modality) > 0
-        for modality in ("image", "video", "audio")
-    ):
-        return None
-    # Layer names after `hf_to_vllm_mapper`.
-    vision_layer_prefixes = (".encoder.layer.", "mlp1.")
-    if not any(
-        name.startswith(vision_layer_prefixes) for name in quant_config.quantized_layers
-    ):
-        return None
-    return quant_config
-
-
 def _has_vision_final_layernorm(config: PreTrainedConfig) -> bool:
     """Whether the vision projector starts with a LayerNorm, as in the HF model:
     the config enables it, and checkpoints trained with MTP always have it."""
@@ -990,21 +966,22 @@ class NemotronH_Nano_VL_V2(
     embedding_modules = NemotronHForCausalLM.embedding_modules
     lora_skip_prefixes = NemotronHForCausalLM.lora_skip_prefixes
 
-    # The regexes produce layer prefixes for the quantization config, not module
-    # paths; `load_weights` maps the weights. The RADIO tower is built without a
-    # prefix, which keeps its attention layer names (the keys of FP8 attention
-    # scale files) unchanged, so these prefixes start with a dot.
+    # Maps checkpoint layer names in quantization configs onto module paths;
+    # `load_weights` maps the weights.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
             re.compile(
                 r"^vision_model\.radio_model\.model\.blocks\.([^.]+)\.attn(?=\.|$)"
-            ): r".encoder.layer.\1.attention",
+            ): r"vision_model.encoder.layer.\1.attention",
             re.compile(r"^vision_model\.radio_model\.model\.blocks\."): (
-                ".encoder.layer."
+                "vision_model.encoder.layer."
             ),
         },
         orig_to_new_prefix={
             "language_model.backbone": "language_model.model",
+            # Nano 12B v2 VL exports list these excludes under `model.layers.`.
+            "model.layers.vision_model": "vision_model",
+            "model.layers.mlp1": "mlp1",
         },
     )
 
@@ -1060,9 +1037,7 @@ class NemotronH_Nano_VL_V2(
                 if multimodal_config.mm_device_do_normalize
                 else None
             )
-            self._init_vision_modules(
-                config, vllm_config.quant_config, multimodal_config, prefix
-            )
+            self._init_vision_modules(config, vllm_config.quant_config, prefix)
             llm_hidden_size = config.text_config.hidden_size
             self.sound_encoder: ProjectedParakeet | None = None
             if getattr(config, "sound_config", None) is not None:
@@ -1795,20 +1770,24 @@ class NemotronH_Nano_VL_V2(
         self,
         config: PreTrainedConfig,
         quant_config: QuantizationConfig | None,
-        multimodal_config: MultiModalConfig,
         prefix: str,
     ) -> None:
         """Build the RADIO tower and the vision projector in the model dtype.
         A cast of the whole module afterwards would also cast quantized weights
         and their scales."""
-        vision_quant_config = _vision_quant_config(quant_config, multimodal_config)
+        # `get_quant_config` falls back to `text_config.quantization_config`,
+        # which describes the language model only.
+        if getattr(config, "quantization_config", None) is None and getattr(
+            config.text_config, "quantization_config", None
+        ):
+            quant_config = None
         vit_hidden_size = getattr(config, "vision_hidden_size", None)
         if vit_hidden_size is None:
             vit_hidden_size = config.vit_hidden_size
         vision_config = getattr(config, "vision_config", config)
         with set_default_torch_dtype(self.llm_dtype):
             self.vision_model = self.get_vit_model_from_radio_config(
-                config, vision_quant_config
+                config, quant_config, prefix=maybe_prefix(prefix, "vision_model")
             )
             self.vision_final_layernorm = (
                 nn.LayerNorm(
@@ -1821,7 +1800,7 @@ class NemotronH_Nano_VL_V2(
             linear = partial(
                 ReplicatedLinear,
                 bias=False,
-                quant_config=vision_quant_config,
+                quant_config=quant_config,
                 return_bias=False,
             )
             mlp1_prefix = maybe_prefix(prefix, "mlp1")
@@ -1841,7 +1820,10 @@ class NemotronH_Nano_VL_V2(
             )
 
     def get_vit_model_from_radio_config(
-        self, hf_config, quant_config: QuantizationConfig | None = None
+        self,
+        hf_config,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         hf_config_vision = hf_config.vision_config
         preferred_resolution = getattr(hf_config_vision, "preferred_resolution", None)
@@ -1870,7 +1852,7 @@ class NemotronH_Nano_VL_V2(
             video_temporal_patch_size=video_temporal_patch_size,
         )
 
-        return RadioModel(config=radio_config, quant_config=quant_config)
+        return RadioModel(config=radio_config, quant_config=quant_config, prefix=prefix)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: "VllmConfig"):

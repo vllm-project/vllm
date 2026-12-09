@@ -33,7 +33,6 @@ from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLVideoPixelInputs,
     NemotronH_Nano_VL_V2,
     _has_vision_final_layernorm,
-    _vision_quant_config,
 )
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -1170,57 +1169,91 @@ def _assert_holds_fp8(layer, tensors, name):
 _RADIO_BLOCK = "vision_model.radio_model.model.blocks.0"
 
 
+def _vision_modules(quant_config, text_quantization_config=None):
+    """A small RADIO tower and projector, built as `__init__` builds them."""
+    config = SimpleNamespace(
+        vit_hidden_size=384,
+        projector_hidden_size=64,
+        norm_mean=None,
+        norm_std=None,
+        text_config=SimpleNamespace(
+            hidden_size=16, quantization_config=text_quantization_config
+        ),
+        vision_config=SimpleNamespace(args={"model": "vit_small_patch16_224"}),
+    )
+    model = _vision_norm_model(use_layernorm=False)
+    model.llm_dtype = torch.bfloat16
+    model._init_vision_modules(config, quant_config, prefix="")
+    return model
+
+
 @pytest.mark.core_model
 @pytest.mark.parametrize(
     ("checkpoint_name", "layer_name"),
     [
-        (f"{_RADIO_BLOCK}.attn.qkv", ".encoder.layer.0.attention.qkv"),
-        (f"{_RADIO_BLOCK}.attn", ".encoder.layer.0.attention"),
-        (f"{_RADIO_BLOCK}.mlp.fc1", ".encoder.layer.0.mlp.fc1"),
+        (f"{_RADIO_BLOCK}.attn.qkv", "vision_model.encoder.layer.0.attention.qkv"),
+        (f"{_RADIO_BLOCK}.attn", "vision_model.encoder.layer.0.attention"),
+        (f"{_RADIO_BLOCK}.mlp.fc1", "vision_model.encoder.layer.0.mlp.fc1"),
         # A ModelOpt `blocks.*.attn*` exclude, as `apply_vllm_mapper` expands it.
-        ("vision_model.radio_model.model.blocks.*.attn", ".encoder.layer.*.attention"),
         (
             "vision_model.radio_model.model.blocks.*.attn.*",
-            ".encoder.layer.*.attention.*",
+            "vision_model.encoder.layer.*.attention.*",
         ),
+        ("model.layers.vision_model.*", "vision_model.*"),
+        ("model.layers.mlp1.*", "mlp1.*"),
     ],
 )
-def test_quant_config_names_map_to_radio_layer_names(checkpoint_name, layer_name):
+def test_quant_config_names_map_to_module_paths(checkpoint_name, layer_name):
     """Recipe and exclude names in checkpoint (legacy RADIO) form, including
-    wildcards and the bare `attn` module, map onto the tower's layer names."""
+    wildcards and the bare `attn` module, map onto the module paths."""
     mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
     assert mapper.apply_list([checkpoint_name]) == [layer_name]
 
 
 @pytest.mark.core_model
 @pytest.mark.parametrize(
-    ("quant_config", "multimodal_config", "applies"),
+    "exclude_modules",
     [
-        (_fp8_recipe([f"{_RADIO_BLOCK}.attn.qkv"]), _ImageOnlyMultiModalConfig(), True),
-        (_fp8_recipe(["mlp1.1"]), _ImageOnlyMultiModalConfig(), True),
-        (_fp8_recipe(["mlp1.1"]), _TextOnlyMultiModalConfig(), False),
-        (
-            _fp8_recipe(["language_model.backbone.layers.0.mixer.in_proj"]),
-            _ImageOnlyMultiModalConfig(),
-            False,
-        ),
-        (
-            ModelOptFp8Config.from_config({"quantization": {"quant_algo": "FP8"}}),
-            _ImageOnlyMultiModalConfig(),
-            False,
-        ),
-        (None, _ImageOnlyMultiModalConfig(), False),
+        # nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8
+        ["language_model.lm_head", "mlp1*", "sound_encoder*", "vision_model*"],
+        # nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-FP8
+        ["model.layers.mlp1*", "model.layers.vision_model*", "lm_head"],
     ],
-    ids=["tower", "projector", "text-only", "lm-only", "model-wide", "none"],
+    ids=["omni", "nano-12b-v2"],
 )
-def test_vision_quant_config_needs_recipe_naming_vision_layers(
-    quant_config, multimodal_config, applies
+def test_vision_modules_follow_checkpoint_excludes(
+    exclude_modules, default_vllm_config, dist_init
 ):
-    """Only a per-layer recipe that names vision layers reaches the tower and
-    projector; otherwise an online overlay meant for the language model (e.g.
-    a `*qkv*` target) would also quantize RADIO's `qkv`."""
-    expected = quant_config if applies else None
-    assert _vision_quant_config(quant_config, multimodal_config) is expected
+    """A model-wide FP8 checkpoint that excludes the vision layers gets an
+    unquantized tower and projector from the same quant config."""
+    quant_config = ModelOptFp8Config.from_config(
+        {"quantization": {"quant_algo": "FP8", "exclude_modules": exclude_modules}}
+    )
+    quant_config.apply_vllm_mapper(
+        NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
+    )
+    model = _vision_modules(quant_config)
+
+    layer = model.vision_model.encoder.layer[0]
+    for linear in (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1], model.mlp1[3]):
+        assert linear.weight.dtype == torch.bfloat16
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("text_scoped", [False, True])
+def test_text_config_quantization_skips_projector(
+    text_scoped, default_vllm_config, dist_init
+):
+    """A quantization config found in `text_config` describes the language
+    model only, so the projector stays unquantized; a top-level one without
+    a projector exclude quantizes it."""
+    model = _vision_modules(
+        ModelOptFp8Config.from_config({"quantization": {"quant_algo": "FP8"}}),
+        text_quantization_config={"quant_algo": "FP8"} if text_scoped else None,
+    )
+
+    expected = torch.bfloat16 if text_scoped else torch.float8_e4m3fn
+    assert model.mlp1[1].weight.dtype == expected
 
 
 @pytest.mark.core_model
@@ -1234,19 +1267,7 @@ def test_vision_modules_load_fp8_weights(default_vllm_config, dist_init):
         f"{_RADIO_BLOCK}.mlp.fc1": (1536, 384),
         "mlp1.1": (64, 4 * 384),
     }
-    config = SimpleNamespace(
-        vit_hidden_size=384,
-        projector_hidden_size=64,
-        norm_mean=None,
-        norm_std=None,
-        text_config=SimpleNamespace(hidden_size=16),
-        vision_config=SimpleNamespace(args={"model": "vit_small_patch16_224"}),
-    )
-    model = _vision_norm_model(use_layernorm=False)
-    model.llm_dtype = torch.bfloat16
-    model._init_vision_modules(
-        config, _fp8_recipe(shapes), _ImageOnlyMultiModalConfig(), prefix=""
-    )
+    model = _vision_modules(_fp8_recipe(shapes))
 
     loaded = []
     for name, param in model.mlp1[1].named_parameters():
