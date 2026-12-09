@@ -1733,6 +1733,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "Qwen4Exp speculative decoding supports only its native MTP "
                 "checkpoint and linear n-gram proposers"
             )
+        if current_platform.is_cuda():
+            from vllm.models.qwen4_exp.nvidia.moe.deployment import (
+                maybe_select_qwen4_mega_moe,
+            )
+
+            maybe_select_qwen4_mega_moe(vllm_config)
 
 
 class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):

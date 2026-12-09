@@ -593,13 +593,18 @@ steps:
   - vllm/models/qwen4_exp/common/
   - vllm/models/qwen4_exp/nvidia/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/self_dispatching.py
   - tests/models/qwen4_exp/test_hc_ops.py
   - tests/models/qwen4_exp/test_mega_moe.py
+  - tests/models/qwen4_exp/nvidia/
   - tests/models/qwen4_exp/test_qsa_reference.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/qwen4_exp/test_hc_ops.py
     - pytest -v -s tests/models/qwen4_exp/test_mega_moe.py
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py
     - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
   mirror:
     amd:
@@ -635,6 +640,52 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py -k nvfp4_triton
+
+- label: ":nvidia: (B200) Qwen4 Mega MoE EP2"
+  key: qwen4-mega-moe-ep2-b200
+  timeout_in_minutes: 30
+  device: b200-k8s
+  num_devices: 2
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/moe/
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/self_dispatching.py
+  # The automatic selection, the pass-through all2all and the MTP draft config.
+  - vllm/model_executor/models/config.py
+  - vllm/config/kernel.py
+  - vllm/config/speculative.py
+  - vllm/distributed/device_communicators/all2all.py
+  - tests/models/qwen4_exp/nvidia/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[2]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[2]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[2]"
+    # The selection and config tests and the DEP2 server test (DEP4 cases skip).
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
+
+- label: ":nvidia: (4xB200) Qwen4 Mega MoE DEP4"
+  key: qwen4-mega-moe-dep4-4xb200
+  # On request: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
+  optional: true
+  timeout_in_minutes: 30
+  device: b200-k8s
+  num_devices: 4
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/moe/
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/self_dispatching.py
+  - tests/models/qwen4_exp/nvidia/
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py -k dep4
+    - >-
+      pytest -v -s
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[4]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[4]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[4]"
 
 - label: ":amd: (MI300) Qwen4 Exp"
   key: qwen4-exp-unit-tests-mi300

@@ -136,6 +136,7 @@ InTreeMoEBackend = Literal[
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
     "flashinfer_moe_ep_cutedsl",
+    "qwen4_mega_moe",
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
@@ -174,6 +175,7 @@ def validate_moe_backend(moe_backend: str) -> None:
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
+QWEN4_MEGA_MOE: Final = "qwen4_mega_moe"
 
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
@@ -182,8 +184,9 @@ FLASHINFER_MOE_EP_BACKENDS = frozenset(
         FLASHINFER_MOE_EP_DEEP_GEMM,
     }
 )
-# Those backends dispatch and combine themselves, so the framework must not
+# Backends that dispatch and combine themselves, so the framework must not
 # run a separate all2all around them.
+SELF_DISPATCHING_MOE_BACKENDS = FLASHINFER_MOE_EP_BACKENDS | {QWEN4_MEGA_MOE}
 PASSTHROUGH_ALL2ALL_BACKEND: Final = "passthrough"
 
 # "Native" here meaning that the backend does not use the fused MoE path.
@@ -191,9 +194,9 @@ PASSTHROUGH_ALL2ALL_BACKEND: Final = "passthrough"
 # TODO: migrate to the fused MoE path ultimately.
 NATIVE_MEGA_MOE_BACKENDS = frozenset({"deep_gemm_mega_moe"})
 
-# Every megakernel backend. The FlashInfer variants run through the standard
+# Every megakernel backend. The self-dispatching ones run through the standard
 # fused-MoE model path; the quantization method binds the kernel.
-MEGA_MOE_BACKENDS = NATIVE_MEGA_MOE_BACKENDS | FLASHINFER_MOE_EP_BACKENDS
+MEGA_MOE_BACKENDS = NATIVE_MEGA_MOE_BACKENDS | SELF_DISPATCHING_MOE_BACKENDS
 
 SparseIndexerTopkBackend = Literal[
     "auto",
@@ -224,7 +227,7 @@ def bind_passthrough_all2all_backend(
     moe_backend: str, parallel_config: "ParallelConfig"
 ) -> None:
     """Bind `all2all_backend="passthrough"` to MoE backends that own their
-    expert-parallel communication (currently the FlashInfer MoE-EP megakernels).
+    expert-parallel communication (`SELF_DISPATCHING_MOE_BACKENDS`).
 
     Such a deployment gets `passthrough` when the all2all backend is left at
     its default and rejects any other explicit choice; the value is meaningless
@@ -233,7 +236,7 @@ def bind_passthrough_all2all_backend(
     `set_platform_defaults` calls idempotent.
     """
     a2a = parallel_config.all2all_backend
-    if moe_backend in FLASHINFER_MOE_EP_BACKENDS:
+    if moe_backend in SELF_DISPATCHING_MOE_BACKENDS:
         if a2a == PASSTHROUGH_ALL2ALL_BACKEND:
             return
         if a2a != "allgather_reducescatter":
@@ -252,8 +255,9 @@ def bind_passthrough_all2all_backend(
     elif a2a == PASSTHROUGH_ALL2ALL_BACKEND:
         raise ValueError(
             f"all2all_backend={a2a!r} is only valid with a moe_backend that "
-            f"dispatches and combines itself ({sorted(FLASHINFER_MOE_EP_BACKENDS)}),"
-            f" got moe_backend={moe_backend!r}."
+            "dispatches and combines itself "
+            f"({sorted(SELF_DISPATCHING_MOE_BACKENDS)}), got "
+            f"moe_backend={moe_backend!r}."
         )
 
 
@@ -442,6 +446,7 @@ class KernelConfig:
     add names to the in-tree options:
 
     - "auto": Automatically select the best backend based on model and hardware
+      ("qwen4_mega_moe" for Qwen4Exp NVFP4 on DEP2/4/8 with SM100/SM103)
     - "triton": Use Triton-based fused MoE kernels
     - "batched_triton": Use batched Triton experts (moe_mmk) on the batched
       activation format ([E_local, max_num_tokens, K])
@@ -459,6 +464,14 @@ class KernelConfig:
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
       where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
       or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
+    - "qwen4_mega_moe": Use vLLM's CuTeDSL MoE megakernel (dispatch, NVFP4
+      experts and combine in one backend) for the routed experts of
+      Qwen3.8-Flash-Next NVFP4 (hidden size 2560, intermediate size 640, 512
+      experts, top-10); requires SM100/SM103, data parallel size 2, 4 or 8
+      with expert parallelism and tensor and pipeline parallel size 1 (e.g.
+      `-dp 4 -tp 1 --enable-expert-parallel`). The default for Qwen4Exp on
+      such deployments; an explicit request on another deployment fails at
+      startup with every unmet requirement
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
@@ -682,6 +695,12 @@ class KernelConfig:
                 all2all_backend=vllm_config.parallel_config.all2all_backend,
                 enforce_eager=vllm_config.model_config.enforce_eager,
             )
+            if self.moe_backend == QWEN4_MEGA_MOE:
+                from vllm.models.qwen4_exp.nvidia.moe.deployment import (
+                    validate_qwen4_mega_moe_deployment,
+                )
+
+                validate_qwen4_mega_moe_deployment(vllm_config)
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)
 
         platform_op_priority = current_platform.get_default_ir_op_priority(vllm_config)

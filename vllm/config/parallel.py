@@ -363,8 +363,8 @@ class ParallelConfig:
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
-      itself (e.g. the FlashInfer MoE-EP megakernels). Bound automatically for
-      such MoE backends; not selectable from the CLI."""
+      itself (e.g. the FlashInfer MoE-EP megakernels or qwen4_mega_moe). Bound
+      automatically for such MoE backends; not selectable from the CLI."""
     _all2all_backend_auto_one_sided: bool = Field(default=False, repr=False)
     """Whether "auto" picked "flashinfer_nvlink_one_sided"; VllmConfig falls
     back to "allgather_reducescatter" for models it does not support."""

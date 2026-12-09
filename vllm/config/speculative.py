@@ -12,7 +12,12 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
-from vllm.config.kernel import MoEBackend, validate_moe_backend
+from vllm.config.kernel import (
+    PASSTHROUGH_ALL2ALL_BACKEND,
+    SELF_DISPATCHING_MOE_BACKENDS,
+    MoEBackend,
+    validate_moe_backend,
+)
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import (
@@ -1945,14 +1950,31 @@ class SpeculativeConfig:
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Overlay this config's draft overrides onto a target VllmConfig.
 
-        Only non-None model overrides are applied. Draft EPLB settings are
+        Only non-None model overrides are applied. A draft that leaves the
+        target's self-dispatching MoE backend gets the regular
+        all-gather/reduce-scatter communication. Draft EPLB settings are
         applied separately, including the draft-specific redundant-expert count
         from eplb_config.
         """
+        overrides: dict[str, Any] = {}
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
             if (value := getattr(self, src)) is not None:
-                sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
-                vllm_config = replace(vllm_config, **{config_name: sub_config})
+                overrides[config_name] = replace(
+                    getattr(vllm_config, config_name), **{dst: value}
+                )
+        if (
+            self.moe_backend is not None
+            and self.moe_backend not in SELF_DISPATCHING_MOE_BACKENDS
+            and vllm_config.kernel_config.moe_backend in SELF_DISPATCHING_MOE_BACKENDS
+            and vllm_config.parallel_config.all2all_backend
+            == PASSTHROUGH_ALL2ALL_BACKEND
+        ):
+            # A copy, as replace() would rerun DP port selection.
+            parallel_config = copy.copy(vllm_config.parallel_config)
+            parallel_config.all2all_backend = "allgather_reducescatter"
+            overrides["parallel_config"] = parallel_config
+        if overrides:
+            vllm_config = replace(vllm_config, **overrides)
         return self.apply_draft_eplb_overrides(vllm_config)
 
     @field_validator("moe_backend")

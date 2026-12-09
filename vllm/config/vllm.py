@@ -43,7 +43,7 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
-from .kernel import KernelConfig
+from .kernel import SELF_DISPATCHING_MOE_BACKENDS, KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
@@ -1224,11 +1224,13 @@ class VllmConfig:
         reason = self._one_sided_all2all_unsupported_reason()
         if reason is None:
             return
-        logger.info_once(
-            "all2all_backend='auto': using 'allgather_reducescatter' instead of "
-            "'flashinfer_nvlink_one_sided', which does not support %s.",
-            reason,
-        )
+        # Self-dispatching MoE backends then bind and log "passthrough".
+        if self.kernel_config.moe_backend not in SELF_DISPATCHING_MOE_BACKENDS:
+            logger.info_once(
+                "all2all_backend='auto': using 'allgather_reducescatter' instead "
+                "of 'flashinfer_nvlink_one_sided', which does not support %s.",
+                reason,
+            )
         parallel_config.all2all_backend = "allgather_reducescatter"
 
     def _sync_draft_all2all_backend(self) -> None:

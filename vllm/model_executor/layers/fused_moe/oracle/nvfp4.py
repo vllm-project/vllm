@@ -57,6 +57,7 @@ class NvFp4MoeBackend(Enum):
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    QWEN4_MEGA_MOE = "QWEN4_MEGA_MOE"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
@@ -85,7 +86,10 @@ def is_global_sf_supported_for_nvfp4_backend(backend: NvFp4MoeBackend) -> bool:
     # of all experts in Expert Parallel Mode when all experts are not
     # on the same rank.
 
-    return backend in FLASHINFER_NVFP4_MOE_BACKENDS
+    return (
+        backend in FLASHINFER_NVFP4_MOE_BACKENDS
+        or backend == NvFp4MoeBackend.QWEN4_MEGA_MOE
+    )
 
 
 def backend_to_kernel_cls(
@@ -173,6 +177,10 @@ def backend_to_kernel_cls(
         )
 
         return [FlashInferMoeEpExperts]
+    elif backend == NvFp4MoeBackend.QWEN4_MEGA_MOE:
+        from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
+
+        return [Qwen4MegaMoEExperts]
     else:
         raise ValueError(f"Unknown NvFP4 MoE backend: {backend.value}")
 
@@ -186,6 +194,7 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         "flashinfer_cutlass": NvFp4MoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_cutedsl": NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         "flashinfer_moe_ep_cutedsl": NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        "qwen4_mega_moe": NvFp4MoeBackend.QWEN4_MEGA_MOE,
         "flashinfer_b12x": NvFp4MoeBackend.FLASHINFER_B12X,
         "marlin": NvFp4MoeBackend.MARLIN,
         "humming": NvFp4MoeBackend.HUMMING,
@@ -389,7 +398,10 @@ def convert_to_nvfp4_moe_kernel_format(
             is_act_and_mul=is_act_and_mul,
             reorder_w13=use_a16 or csf_scales,
         )
-    elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+    elif nvfp4_backend in (
+        NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+        NvFp4MoeBackend.QWEN4_MEGA_MOE,
+    ):
         (
             w13,
             w13_scale,
@@ -591,7 +603,7 @@ def make_nvfp4_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
 
-    if backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+    if backend in (NvFp4MoeBackend.FLASHINFER_CUTEDSL, NvFp4MoeBackend.QWEN4_MEGA_MOE):
         w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
         w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
 
@@ -620,6 +632,7 @@ def make_nvfp4_moe_quant_config(
             not in (
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
                 NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+                NvFp4MoeBackend.QWEN4_MEGA_MOE,
             )
         ),
         gemm1_alpha=swiglu_alpha,
