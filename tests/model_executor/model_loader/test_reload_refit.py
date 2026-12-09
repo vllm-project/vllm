@@ -602,7 +602,8 @@ REFIT_CASES = [
             DEEPSEEK_V3_FP8,
             parallel,
             planned_bug="DeepseekV2Model.load_weights reports other EP ranks' experts "
-            "as loaded; finish requires them",
+            "as loaded; finish requires them "
+            "(https://github.com/vllm-project/vllm/pull/72955)",
         )
         for parallel in (TP2_EP, DP2_EP)
     ),
