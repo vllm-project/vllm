@@ -18,7 +18,7 @@ def _keep_ihc_rows_replicated(worker):
 
 def _check_ihc_rows(worker, sequence_parallel):
     from vllm.distributed import get_tensor_model_parallel_world_size
-    from vllm.forward_context import get_attention_backend
+    from vllm.forward_context import get_forward_context
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonBackend,
     )
@@ -34,7 +34,9 @@ def _check_ihc_rows(worker, sequence_parallel):
         current_rows = positions.shape[-1]
 
     def check_rows(layer, module, args):
-        backend = get_attention_backend(layer.self_attn.mla_attn.layer_name)
+        attn_backends = get_forward_context().attn_backends
+        assert isinstance(attn_backends, dict)
+        backend = attn_backends[layer.self_attn.mla_attn.layer_name]
         assert isinstance(backend, SparseMLACommonBackend)
         expected = (
             (current_rows + world - 1) // world
