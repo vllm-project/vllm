@@ -7751,6 +7751,7 @@ def _retained(manager: KVCacheManager, request_id: str) -> list:
     retained = []
     for gid in _RECURRENT_GROUPS:
         mgr = manager.coordinator.single_type_managers[gid]
+        assert isinstance(mgr, MambaManager)
         entry = mgr._retained_checkpoints.get(request_id)
         retained.append(None if entry is None else entry[1])
     return retained

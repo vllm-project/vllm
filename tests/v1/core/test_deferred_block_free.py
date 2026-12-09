@@ -671,6 +671,7 @@ def test_abort_keeps_retained_detached_checkpoint_until_fence():
     scheduler.defer_block_free = True
     pool = scheduler.kv_cache_manager.block_pool
     mamba = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
+    assert isinstance(mamba, MambaManager)
     num_free_initially = pool.get_num_free_blocks()
 
     request, out0, out1 = _setup_request_with_inflight_step(scheduler)
