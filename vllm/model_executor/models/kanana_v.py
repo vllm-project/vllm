@@ -135,7 +135,6 @@ class DynamicCAbstractor(nn.Module):
         self.pos_emb_size = config.pos_emb_size
         if num_input_tokens == -1:
             num_input_tokens = config.pos_emb_size
-        self.num_input_tokens = num_input_tokens
         self.pos_emb = build_pos_embeds(
             config, num_input_tokens, config.encoder_hidden_size
         )

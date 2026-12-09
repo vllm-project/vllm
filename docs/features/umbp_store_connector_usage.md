@@ -92,7 +92,7 @@ vllm serve <model> \
 | `endpoint` | required | Server socket path, or `unix://` address. TCP is rejected. |
 | `startup_timeout_ms` | `30000` | How long a client waits for the server at startup. |
 | `lookup_timeout_ms` | `1000` | Deadline for each lookup, enforced by vLLM. A lookup past it is a cache miss, and later lookups miss at once until the server answers it. Also passed to MORI bindings that expose this option. |
-| `dedup_tp_replicated_kv` | `true` | Store KV that is identical on every TP rank once, written by TP rank 0 and loaded by every rank. It applies to cache groups whose layers all set `max_tp_shards=1`, such as MLA latents, when TP > 1 without context parallelism. |
+| `dedup_tp_replicated_kv` | `true` | Store KV that is identical on every TP rank once, written by TP rank 0 and loaded by every rank. It applies to layers that set `max_tp_shards=1`, such as MLA latents or a sparse indexer, when TP > 1 without context parallelism. In a cache group that also has per-rank layers, these layers form a separate object per block (except with pipeline parallelism, where such a group keeps per-rank objects only), and a block is a hit only if that object and every rank's object are in the pool. That changes the per-rank objects, so the derived namespace changes with it; with an explicit `key_namespace`, use a new value when you turn this option on or off. |
 
 The connector never launches the server. Since the server owns the pool, the
 connector rejects `capacity_bytes`, `total_capacity_bytes`, and `dram_*`
@@ -168,7 +168,14 @@ recomputed window rebuilds the draft's cache too.
 
 ## Limitations
 
-- Pipeline parallelism is rejected.
+- Pipeline parallelism is supported in `standalone` mode when every stage
+  holds layers of every prefix-cacheable, transferable cache group. Other modes
+  and a stage missing a required group are rejected at startup. With an automatic
+  `key_namespace`, workers combine all stages' layout fingerprints into one
+  namespace; keys also include the pipeline rank. On multiple nodes the
+  scheduler queries its local UMBP server, so objects stored only on a remote
+  stage's server cannot produce a complete prefix hit; workers log a warning at
+  startup when the stages span nodes.
 - Stores are submitted once per step after the forward pass.
 
 With KV events enabled, the scheduler verifies residency on every rank before

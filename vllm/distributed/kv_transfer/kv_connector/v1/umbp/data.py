@@ -79,18 +79,24 @@ def tp_replicated_layers(
     """Layers whose KV is byte-identical on every TP rank, by cache group.
 
     They declare a single TP shard (`max_tp_shards=1`, e.g. MLA latents and
-    sparse indexers); context parallelism shards them, so it opts out.
+    sparse indexers); context parallelism shards them, so it opts out. So does
+    pipeline parallelism: a stage may hold only the replicated or only the
+    per-rank layers of a group, but every stage stores the same objects.
     """
-    if topology.tp_size == 1 or topology.pcp_size > 1 or topology.dcp_size > 1:
+    if (
+        topology.tp_size == 1
+        or topology.pp_size > 1
+        or topology.pcp_size > 1
+        or topology.dcp_size > 1
+    ):
         return {}
     layers = {
         group_id: frozenset(
             name
-            for name, spec in group.kv_cache_specs.items()
+            for name, spec in config.kv_cache_groups[group_id].kv_cache_specs.items()
             if isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
         )
-        for group_id, group in enumerate(config.kv_cache_groups)
-        if group.enable_kv_transfer
+        for group_id in config.prefix_cacheable_group_ids
     }
     return {group_id: names for group_id, names in layers.items() if names}
 
@@ -98,11 +104,22 @@ def tp_replicated_layers(
 def tp_replicated_group_ids(
     config: KVCacheConfig, topology: RankTopology
 ) -> frozenset[int]:
-    """Groups whose blocks are byte-identical on every TP rank."""
+    """Groups whose blocks are byte-identical on every TP rank.
+
+    Every layer across PP stages must declare a single TP shard
+    (`max_tp_shards=1`, e.g. MLA latents and sparse indexers); context
+    parallelism shards them, so it opts out.
+    """
+    if topology.tp_size == 1 or topology.pcp_size > 1 or topology.dcp_size > 1:
+        return frozenset()
     return frozenset(
         group_id
-        for group_id, layers in tp_replicated_layers(config, topology).items()
-        if layers == config.kv_cache_groups[group_id].kv_cache_specs.keys()
+        for group_id in config.prefix_cacheable_group_ids
+        if (group := config.kv_cache_groups[group_id]).distinct_specs
+        and all(
+            isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
+            for spec in group.distinct_specs
+        )
     )
 
 
@@ -317,6 +334,17 @@ class UMBPNamespace:
             fields, sort_keys=True, separators=(",", ":"), default=str
         ).encode()
         return cls(hashlib.sha256(payload).hexdigest()[:32])
+
+    @classmethod
+    def for_pipeline(cls, stage_namespaces: Sequence[str]) -> UMBPNamespace:
+        """Combine the namespaces derived by each pipeline stage, in stage order.
+
+        A stage derives its namespace from its own layers, so stages disagree.
+        Keys already carry the PP rank; the engine-wide namespace fingerprints
+        every stage's layers and is identical on all stages.
+        """
+        payload = "pp:" + ",".join(stage_namespaces)
+        return cls(hashlib.sha256(payload.encode()).hexdigest()[:32])
 
 
 @dataclass(frozen=True)

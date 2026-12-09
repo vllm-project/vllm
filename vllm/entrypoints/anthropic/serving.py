@@ -57,9 +57,8 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.renderers.chat_utils.types import ConversationMessage
-from vllm.renderers.hf import HfRenderer, resolve_chat_template
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
     parse_dec_only_prompt,
@@ -259,8 +258,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -270,7 +267,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         disabled_thinking_effort: AnthropicDisabledThinkingEffortOption = "auto",
         max_tokenize_tokens: int | None = None,
     ):
@@ -280,8 +276,6 @@ class AnthropicServingMessages(OpenAIServingChat):
             response_role=response_role,
             online_renderer=online_renderer,
             request_logger=request_logger,
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
             return_tokens_as_token_ids=return_tokens_as_token_ids,
             reasoning_parser=reasoning_parser,
             enable_auto_tools=enable_auto_tools,
@@ -291,7 +285,6 @@ class AnthropicServingMessages(OpenAIServingChat):
             enable_force_include_usage=enable_force_include_usage,
             enable_log_outputs=enable_log_outputs,
             enable_log_deltas=enable_log_deltas,
-            default_chat_template_kwargs=default_chat_template_kwargs,
         )
         self._merge_inline_system = self._should_merge_inline_system(online_renderer)
         self.disabled_thinking_effort_resolver = DisabledThinkingEffortResolver(
@@ -316,14 +309,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             merge = not cls._renderer_keeps_inline_system(online_renderer)
         else:
             merge = any(
-                cls._detect_merge_inline_system(
-                    resolve_chat_template(
-                        renderer.tokenizer,
-                        online_renderer.chat_template,
-                        tools,
-                        model_config=online_renderer.model_config,
-                    )
-                )
+                cls._detect_merge_inline_system(renderer.resolve_chat_template(tools))
                 for tools in tool_variants
             )
         if merge:
@@ -388,11 +374,9 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
-        params = ChatParams(
-            chat_template=online_renderer.chat_template,
-            chat_template_content_format=online_renderer.chat_template_content_format,
-            chat_template_kwargs={"add_generation_prompt": True},
-        ).with_defaults(online_renderer.default_chat_template_kwargs)
+        params = renderer.resolve_chat_params(
+            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+        )
 
         def render(msgs: list[Any]) -> str:
             _, prompt = renderer.render_messages(msgs, params)
@@ -549,7 +533,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                     openai_messages.append({"role": "system", "content": text})
                 continue
 
-            openai_msg: dict[str, Any] = {"role": msg.role}  # type: ignore
+            openai_msg: dict[str, Any] = {"role": msg.role}
 
             if isinstance(msg.content, str):
                 openai_msg["content"] = msg.content
@@ -585,13 +569,13 @@ class AnthropicServingMessages(OpenAIServingChat):
             openai_msg["reasoning"] = "".join(reasoning_parts)
 
         if tool_calls:
-            openai_msg["tool_calls"] = tool_calls  # type: ignore
+            openai_msg["tool_calls"] = tool_calls
 
         if content_parts:
             if len(content_parts) == 1 and content_parts[0]["type"] == "text":
                 openai_msg["content"] = content_parts[0]["text"]
             else:
-                openai_msg["content"] = content_parts  # type: ignore
+                openai_msg["content"] = content_parts
         elif not tool_calls and not reasoning_parts:
             return
 
@@ -1357,6 +1341,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         result = await self.render_chat_request(
             chat_req,
             enforce_max_tokenize_tokens=True,
+            skip_mm_cache=True,
         )
 
         if isinstance(result, ErrorResponse):
@@ -1364,7 +1349,7 @@ class AnthropicServingMessages(OpenAIServingChat):
 
         _, engine_inputs = result
 
-        input_tokens = sum(  # type: ignore
+        input_tokens = sum(
             len(engine_input["prompt_token_ids"])  # type: ignore[typeddict-item, misc]
             for engine_input in engine_inputs
             if "prompt_token_ids" in engine_input
@@ -1384,6 +1369,8 @@ class AnthropicServingMessages(OpenAIServingChat):
         request: ChatCompletionRequest,
         tok_params: TokenizeParams | None = None,
         enforce_max_tokenize_tokens: bool = False,
+        *,
+        skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         if enforce_max_tokenize_tokens:
             try:
@@ -1393,4 +1380,6 @@ class AnthropicServingMessages(OpenAIServingChat):
                 )
             except VLLMValidationError as e:
                 return self.create_error_response(str(e))
-        return await super().render_chat_request(request, tok_params=tok_params)
+        return await super().render_chat_request(
+            request, tok_params=tok_params, skip_mm_cache=skip_mm_cache
+        )
