@@ -553,7 +553,11 @@ class RequestState:
             if delta:
                 self.activation_score_chunks.clear()
             else:
+                # Kept for the next output: publish a view that cannot be
+                # made writable.
+                activation_scores.flags.writeable = False
                 self.activation_score_chunks = [activation_scores]
+                activation_scores = activation_scores.view()
 
         # Concatenate routed experts on finish
         routed_experts = None

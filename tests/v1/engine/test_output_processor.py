@@ -2091,6 +2091,48 @@ def test_activation_scores_follow_output_kind(output_kind):
         )
 
 
+def test_cumulative_activation_scores_are_read_only_snapshots():
+    """The output processor extends the rows it last published, so a published
+    array must not change, nor be changed into a later output's rows."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.CUMULATIVE
+        ),
+        prompt=None,
+    )
+    steps = [
+        ([10], np.array([[0.1, 0.2]], dtype=np.float32)),
+        ([11], np.array([[0.3, 0.4]], dtype=np.float32)),
+    ]
+    published = []
+    for token_ids, scores in steps:
+        processed = output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=token_ids,
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completion = output.outputs[0]
+        assert len(completion.activation_scores) == len(completion.token_ids)
+        published.append(completion.activation_scores)
+        with pytest.raises(ValueError, match="read-only"):
+            completion.activation_scores[0, 0] = 9.0
+        with pytest.raises(ValueError):
+            completion.activation_scores.flags.writeable = True
+
+    first, second = published
+    np.testing.assert_array_equal(first, steps[0][1])
+    np.testing.assert_array_equal(
+        second, np.concatenate([scores for _, scores in steps])
+    )
+
+
 def test_final_only_activation_scores_do_not_keep_received_messages():
     """Decoded score rows are views of the whole received message, which a
     FINAL_ONLY request would otherwise keep alive until it finishes."""
