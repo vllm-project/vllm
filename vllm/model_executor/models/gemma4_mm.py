@@ -3,9 +3,9 @@
 """Gemma 4 multimodal model (image + audio + video support).
 
 Adds vision tower, audio tower, and multimodal embedders on top of the
-text-only Gemma4ForCausalLM.  The vision/audio encoders are loaded via
-AutoModel.from_config and run in eager mode while the language model uses
-the vLLM-optimized path.
+text-only Gemma4ForCausalLM.  The vision tower is native (see
+gemma4_vision.py) and encodes all images of a batch as one packed sequence;
+the audio tower is loaded via AutoModel.from_config.
 
 Video support:  Gemma4 does **not** have a native video tower.  Videos are
 decomposed into timestamped image frames (up to 32 frames at 70 soft tokens
@@ -37,19 +37,8 @@ from transformers.models.gemma4.configuration_gemma4 import (
 from transformers.models.gemma4.image_processing_gemma4 import (
     get_aspect_ratio_preserving_size,
 )
-from transformers.models.gemma4.modeling_gemma4 import (
-    ALL_ATTENTION_FUNCTIONS,
-    eager_attention_forward,
-)
-from transformers.models.gemma4.modeling_gemma4 import (
-    Gemma4VisionAttention as HfGemma4VisionAttention,
-)
-from transformers.models.gemma4.modeling_gemma4 import (
-    apply_multidimensional_rope as hf_apply_multidimensional_rope,
-)
 
-from vllm import envs, ir
-from vllm.config import VllmConfig, get_cached_compilation_config
+from vllm.config import VllmConfig
 from vllm.config.model import get_served_model_name
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.distributed import (
@@ -60,11 +49,16 @@ from vllm.distributed import (
 )
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.gemma3n_mm import batch_audio_features
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
+from vllm.model_executor.models.gemma4_vision import (
+    Gemma4VisionModel,
+    Gemma4VisionRMSNorm,
+)
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.transformers.utils import recursive_replace_linear
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -94,9 +88,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -157,6 +149,16 @@ def _get_tower_quant_config(
 _SUPPORTED_SOFT_TOKENS = (70, 140, 280, 560, 1120)
 _VIDEO_MAX_SOFT_TOKENS = 70  # soft tokens per video frame (vs 280 for images)
 _VIDEO_MAX_FRAMES = 32  # max sampled frames per video
+# The processor fills max_soft_tokens up to rounding: an image or frame has
+# at least half of them, so at least this many with the smallest setting.
+_MIN_SOFT_TOKENS = _SUPPORTED_SOFT_TOKENS[0] // 2
+# Soft tokens per eager vision tower call; bounds the tower's peak activations.
+_MAX_SOFT_TOKENS_PER_CALL = 4 * _SUPPORTED_SOFT_TOKENS[-1]
+
+
+def _tower_lora_enabled(vllm_config: VllmConfig) -> bool:
+    lora_config = vllm_config.lora_config
+    return lora_config is not None and lora_config.enable_tower_connector_lora
 
 
 def _video_patch_bytes(
@@ -210,6 +212,14 @@ def _get_do_resize(merged_kwargs: Mapping[str, object], default: bool) -> bool:
     if isinstance(images_kwargs, Mapping):
         do_resize = images_kwargs.get("do_resize", do_resize)
     return bool(do_resize)
+
+
+def _num_valid_patches(
+    pixel_position_ids: torch.Tensor | Sequence[torch.Tensor],
+) -> list[int]:
+    """Patches of each image, without the padding the processor appends
+    (position -1)."""
+    return [int((pp[:, 0] >= 0).sum()) for pp in pixel_position_ids]
 
 
 # ---------------------------------------------------------------------------
@@ -972,7 +982,8 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
     ) -> Mapping[str, MultiModalFieldConfig]:
         fields = dict(
             pixel_values=MultiModalFieldConfig.batched("image"),
-            pixel_position_ids=MultiModalFieldConfig.batched("image"),
+            # Kept on the host: they size the packed sequences.
+            pixel_position_ids=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
             input_features_padded=MultiModalFieldConfig.batched("audio"),
             input_features_mask=MultiModalFieldConfig.batched("audio"),
         )
@@ -989,7 +1000,9 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                     MultiModalFieldConfig.flat_from_sizes("video", vfc)
                 ),
                 pixel_position_ids_videos=(
-                    MultiModalFieldConfig.flat_from_sizes("video", vfc)
+                    MultiModalFieldConfig.flat_from_sizes(
+                        "video", vfc, keep_on_cpu=True
+                    )
                 ),
                 video_frame_counts=MultiModalFieldConfig.batched(
                     "video", keep_on_cpu=True
@@ -1191,302 +1204,9 @@ class Gemma4MultimodalEmbedder(nn.Module):
         return embs_proj
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-_VLLM_C_RMS_NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-
-
-class Gemma4VisionRMSNorm(RMSNorm):
-    """RMSNorm for the eager HF towers that prefers the vLLM C kernel."""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        eps: float = 1e-6,
-        var_hidden_size: int | None = None,
-        has_weight: bool = True,
-        dtype: torch.dtype | None = None,
-    ) -> None:
-        super().__init__(
-            hidden_size,
-            eps=eps,
-            var_hidden_size=var_hidden_size,
-            has_weight=has_weight,
-            dtype=dtype,
-        )
-        # Eager multimodal towers run outside torch.compile, so keep the
-        # vllm_c fast path enabled by default even when VLLM_COMPILE sets
-        # custom_ops=["none"]; honor only an explicit "-rms_norm" opt-out.
-        custom_ops = get_cached_compilation_config().custom_ops
-        self._allow_vllm_c: bool = "-rms_norm" not in custom_ops
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        weight = self.weight.data if self.has_weight else None
-        if (
-            self._allow_vllm_c
-            and x.is_cuda
-            and x.dtype in _VLLM_C_RMS_NORM_DTYPES
-            and 2 <= x.ndim <= 4
-            and x.numel() > 0
-            and (
-                weight is None or (weight.device == x.device and weight.is_contiguous())
-            )
-            and not envs.VLLM_BATCH_INVARIANT
-            and not torch.compiler.is_compiling()
-        ):
-            impl = ir.ops.rms_norm.impls.get("vllm_c")
-            if (
-                impl is not None
-                and impl.supported
-                and impl.supports_args(
-                    x, weight, self.variance_epsilon, self.variance_size_override
-                )
-            ):
-                return impl.impl_fn(x, weight, self.variance_epsilon)
-        return super().forward(x)
-
-
-@triton.jit
-def _vision_2d_rope_kernel(
-    x_ptr,
-    cos_ptr,
-    sin_ptr,
-    out_ptr,
-    stride_xb,
-    stride_xl,
-    stride_xh,
-    stride_xd,
-    stride_cb,
-    stride_cl,
-    stride_cd,
-    stride_sb,
-    stride_sl,
-    stride_sd,
-    stride_ob,
-    stride_ol,
-    stride_oh,
-    stride_od,
-    N_HEADS: tl.constexpr,
-    D_Q: tl.constexpr,
-    BLOCK_Q: tl.constexpr,
-):
-    pid_b = tl.program_id(0).to(tl.int64)
-    pid_l = tl.program_id(1).to(tl.int64)
-
-    offs_q = tl.arange(0, BLOCK_Q)
-    mask_q = offs_q < D_Q
-
-    cos_base = cos_ptr + pid_b * stride_cb + pid_l * stride_cl
-    sin_base = sin_ptr + pid_b * stride_sb + pid_l * stride_sl
-
-    c0_a = tl.load(cos_base + offs_q * stride_cd, mask=mask_q, other=0.0)
-    c0_b = tl.load(cos_base + (D_Q + offs_q) * stride_cd, mask=mask_q, other=0.0)
-    c1_a = tl.load(cos_base + (2 * D_Q + offs_q) * stride_cd, mask=mask_q, other=0.0)
-    c1_b = tl.load(cos_base + (3 * D_Q + offs_q) * stride_cd, mask=mask_q, other=0.0)
-
-    s0_a = tl.load(sin_base + offs_q * stride_sd, mask=mask_q, other=0.0)
-    s0_b = tl.load(sin_base + (D_Q + offs_q) * stride_sd, mask=mask_q, other=0.0)
-    s1_a = tl.load(sin_base + (2 * D_Q + offs_q) * stride_sd, mask=mask_q, other=0.0)
-    s1_b = tl.load(sin_base + (3 * D_Q + offs_q) * stride_sd, mask=mask_q, other=0.0)
-
-    for h in range(N_HEADS):
-        x_base = x_ptr + pid_b * stride_xb + pid_l * stride_xl + h * stride_xh
-        out_base = out_ptr + pid_b * stride_ob + pid_l * stride_ol + h * stride_oh
-
-        x0_a = tl.load(x_base + offs_q * stride_xd, mask=mask_q, other=0.0)
-        x0_b = tl.load(x_base + (D_Q + offs_q) * stride_xd, mask=mask_q, other=0.0)
-        x1_a = tl.load(
-            x_base + (2 * D_Q + offs_q) * stride_xd,
-            mask=mask_q,
-            other=0.0,
-        )
-        x1_b = tl.load(
-            x_base + (3 * D_Q + offs_q) * stride_xd,
-            mask=mask_q,
-            other=0.0,
-        )
-
-        out_dtype = x_ptr.dtype.element_ty
-        p0_a = (x0_a.to(tl.float32) * c0_a.to(tl.float32)).to(out_dtype)
-        q0_a = ((-x0_b).to(tl.float32) * s0_a.to(tl.float32)).to(out_dtype)
-        y0_a = (p0_a.to(tl.float32) + q0_a.to(tl.float32)).to(out_dtype)
-
-        p0_b = (x0_b.to(tl.float32) * c0_b.to(tl.float32)).to(out_dtype)
-        q0_b = (x0_a.to(tl.float32) * s0_b.to(tl.float32)).to(out_dtype)
-        y0_b = (p0_b.to(tl.float32) + q0_b.to(tl.float32)).to(out_dtype)
-
-        p1_a = (x1_a.to(tl.float32) * c1_a.to(tl.float32)).to(out_dtype)
-        q1_a = ((-x1_b).to(tl.float32) * s1_a.to(tl.float32)).to(out_dtype)
-        y1_a = (p1_a.to(tl.float32) + q1_a.to(tl.float32)).to(out_dtype)
-
-        p1_b = (x1_b.to(tl.float32) * c1_b.to(tl.float32)).to(out_dtype)
-        q1_b = (x1_a.to(tl.float32) * s1_b.to(tl.float32)).to(out_dtype)
-        y1_b = (p1_b.to(tl.float32) + q1_b.to(tl.float32)).to(out_dtype)
-
-        tl.store(out_base + offs_q * stride_od, y0_a, mask=mask_q)
-        tl.store(out_base + (D_Q + offs_q) * stride_od, y0_b, mask=mask_q)
-        tl.store(out_base + (2 * D_Q + offs_q) * stride_od, y1_a, mask=mask_q)
-        tl.store(out_base + (3 * D_Q + offs_q) * stride_od, y1_b, mask=mask_q)
-
-
-def fused_vision_2d_rope(
-    x: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> torch.Tensor:
-    """Fused 2D RoPE for Gemma4 Vision Attention.
-
-    Applies rotary position embeddings across 4 quarter-segments of head_dim
-    for 2D vision spatial positions with parity to HF
-    apply_multidimensional_rope.
-    """
-    if x.numel() == 0:
-        return x.clone()
-
-    if not HAS_TRITON or not x.is_cuda:
-        split_sizes = [x.shape[-1] // 2, x.shape[-1] // 2]
-        x_parts = torch.split(x, split_sizes, dim=-1)
-        cos_parts = torch.split(cos, split_sizes, dim=-1)
-        sin_parts = torch.split(sin, split_sizes, dim=-1)
-        y_parts = [
-            (x_parts[k] * cos_parts[k].unsqueeze(2))
-            + (_rotate_half(x_parts[k]) * sin_parts[k].unsqueeze(2))
-            for k in range(2)
-        ]
-        return torch.cat(y_parts, dim=-1)
-
-    B, L, N, D = x.shape
-    D_Q = D // 4
-    BLOCK_Q = triton.next_power_of_2(D_Q)
-
-    out = torch.empty_like(x)
-    grid = (B, L)
-    stride_cb = 0 if cos.shape[0] == 1 else cos.stride(0)
-    stride_sb = 0 if sin.shape[0] == 1 else sin.stride(0)
-    _vision_2d_rope_kernel[grid](
-        x,
-        cos,
-        sin,
-        out,
-        x.stride(0),
-        x.stride(1),
-        x.stride(2),
-        x.stride(3),
-        stride_cb,
-        cos.stride(1),
-        cos.stride(2),
-        stride_sb,
-        sin.stride(1),
-        sin.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        out.stride(3),
-        N_HEADS=N,
-        D_Q=D_Q,
-        BLOCK_Q=BLOCK_Q,
-        num_warps=2,
-    )
-    return out
-
-
-def _apply_vision_2d_rope(
-    x: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    position_ids: torch.Tensor | None = None,
-    unsqueeze_dim: int = 2,
-) -> torch.Tensor:
-    if (
-        x.is_cuda
-        and x.ndim == 4
-        and unsqueeze_dim == 2
-        and position_ids is not None
-        and position_ids.shape[-1] == 2
-        and x.shape[-1] % 4 == 0
-        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and cos.ndim == 3
-        and sin.ndim == 3
-        and cos.device == x.device
-        and sin.device == x.device
-        and cos.dtype == x.dtype
-        and sin.dtype == x.dtype
-        and cos.shape[0] in (1, x.shape[0])
-        and cos.shape[1] == x.shape[1]
-        and cos.shape[2] == x.shape[3]
-        and sin.shape == cos.shape
-    ):
-        return fused_vision_2d_rope(x, cos, sin)
-    assert position_ids is not None
-    return hf_apply_multidimensional_rope(
-        x,
-        cos,
-        sin,
-        position_ids=position_ids,
-        unsqueeze_dim=unsqueeze_dim,
-    )
-
-
-class Gemma4VisionAttention(HfGemma4VisionAttention):
-    """Gemma4VisionAttention that dispatches 2D RoPE to the fused Triton kernel."""
-
-    def forward(  # type: ignore[override]
-        self,
-        hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
-
-        assert position_embeddings is not None
-        cos, sin = position_embeddings
-
-        query_states = self.q_proj(hidden_states).view(hidden_shape)
-        query_states = self.q_norm(query_states)
-        query_states = _apply_vision_2d_rope(query_states, cos, sin, position_ids)
-        query_states = query_states.transpose(1, 2)
-
-        key_states = self.k_proj(hidden_states).view(hidden_shape)
-        key_states = self.k_norm(key_states)
-        key_states = _apply_vision_2d_rope(key_states, cos, sin, position_ids)
-        key_states = key_states.transpose(1, 2)
-
-        value_states = self.v_proj(hidden_states).view(hidden_shape)
-        value_states = self.v_norm(value_states)
-        value_states = value_states.transpose(1, 2)
-
-        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=self.attention_dropout if self.training else 0.0,
-            scaling=self.scaling,
-            **kwargs,
-        )
-
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
-        return attn_output, attn_weights
-
-
 def _optimize_hf_multimodal_tower(tower: nn.Module) -> None:
-    """Optimize HF multimodal tower with fused kernels (RMSNorm via vllm_c, 2D RoPE)."""
+    """Swap an HF tower's RMSNorm modules for the fused vllm_c one."""
     for module in tower.modules():
-        if type(module) is HfGemma4VisionAttention:
-            module.__class__ = Gemma4VisionAttention
         for child_name, child in list(module.named_children()):
             if child.__class__.__name__ != "Gemma4RMSNorm":
                 continue
@@ -1512,72 +1232,6 @@ def _optimize_hf_multimodal_tower(tower: nn.Module) -> None:
             if with_scale:
                 new_norm.weight = child_any.weight
             setattr(module, child_name, new_norm)
-
-
-def _get_device_memory_info(device: torch.device) -> tuple[int, int]:
-    if device.type not in ("cpu", "meta"):
-        acc = torch.accelerator.current_accelerator(check_available=True)
-        if acc is not None and device.type == acc.type:
-            try:
-                return device_memory_info(device)
-            except NotImplementedError:
-                pass
-    return (1 << 60, 1 << 60)
-
-
-def _pool_vision_hidden_states(
-    vt: Any,
-    hidden_states: torch.Tensor,
-    position_ids: torch.Tensor,
-    padding_positions: torch.Tensor,
-    output_length: int,
-    free_bytes: int,
-    total_bytes: int,
-) -> tuple[torch.Tensor, list[int]]:
-    """Pool a uniform-resolution batch in memory-bounded chunks."""
-    batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
-    if batch_size == 0:
-        return hidden_states.new_empty((0, hidden_states.shape[-1])), []
-
-    budget = min(free_bytes // 2, total_bytes // 10)
-    pool_bytes_per_item = seq_len * output_length * 12
-    pool_chunk = (
-        max(1, budget // pool_bytes_per_item)
-        if budget > 0 and pool_bytes_per_item > 0
-        else 1
-    )
-
-    if batch_size <= pool_chunk:
-        with gpu_sync_allowed():
-            pooled_states, valid_mask = vt.pooler(
-                hidden_states=hidden_states,
-                pixel_position_ids=position_ids,
-                padding_positions=padding_positions,
-                output_length=output_length,
-            )
-            if output_length == seq_len:
-                valid_mask = ~padding_positions
-            valid_lens = valid_mask.sum(dim=-1).tolist()
-            flat_valid = pooled_states[valid_mask]
-        return flat_valid, valid_lens
-
-    chunk_valid_states: list[torch.Tensor] = []
-    chunk_valid_lens: list[int] = []
-    for start in range(0, batch_size, pool_chunk):
-        end = min(start + pool_chunk, batch_size)
-        pad_chunk = padding_positions[start:end]
-        with gpu_sync_allowed():
-            pooled_states, valid_mask = vt.pooler(
-                hidden_states=hidden_states[start:end],
-                pixel_position_ids=position_ids[start:end],
-                padding_positions=pad_chunk,
-                output_length=output_length,
-            )
-            if output_length == seq_len:
-                valid_mask = ~pad_chunk
-            chunk_valid_lens.extend(valid_mask.sum(dim=-1).tolist())
-            chunk_valid_states.append(pooled_states[valid_mask])
-    return torch.cat(chunk_valid_states, dim=0), chunk_valid_lens
 
 
 # ---------------------------------------------------------------------------
@@ -1650,14 +1304,11 @@ class Gemma4ForConditionalGeneration(
             torch.dtype, vllm_config.model_config.dtype
         )
         self.vllm_config = vllm_config
-        lora_config = vllm_config.lora_config
-        self._enable_mm_lora = bool(
-            lora_config is not None and lora_config.enable_tower_connector_lora
-        )
         self.use_data_parallel = bool(
             multimodal_config is not None
             and getattr(multimodal_config, "mm_encoder_tp_mode", None) == "data"
         )
+        self._tower_lora = _tower_lora_enabled(vllm_config)
 
         # Apply the dimension check independently because the vision and audio
         # towers do not necessarily have the same hidden and intermediate sizes.
@@ -1665,7 +1316,11 @@ class Gemma4ForConditionalGeneration(
 
         # ---- Vision tower (shared by image and video) ----
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.vision_tower = AutoModel.from_config(config=config.vision_config)
+            self.vision_tower = Gemma4VisionModel(
+                config.vision_config,
+                quant_config=vision_tower_quant,
+                prefix=maybe_prefix(prefix, "vision_tower"),
+            )
             self.vision_input_norm = build_mm_input_norm(vllm_config.model_config)
             self.embed_vision = Gemma4MultimodalEmbedder(
                 config.vision_config,
@@ -1673,12 +1328,6 @@ class Gemma4ForConditionalGeneration(
                 quant_config=vision_tower_quant,
                 prefix=maybe_prefix(prefix, "embed_vision"),
             )
-            recursive_replace_linear(
-                self.vision_tower,
-                vision_tower_quant,
-                prefix=maybe_prefix(prefix, "vision_tower"),
-            )
-            _optimize_hf_multimodal_tower(self.vision_tower)
 
         # ---- Audio tower (variants with audio_config) ----
         self.embed_audio: Gemma4MultimodalEmbedder | None
@@ -1842,37 +1491,6 @@ class Gemma4ForConditionalGeneration(
                 )
         return mm_input_by_modality
 
-    @staticmethod
-    def _encoder_chunk(
-        patches_per_item: int,
-        free_bytes: int,
-        total_bytes: int,
-        position_embedding_size: int,
-    ) -> int:
-        """Max chunk size whose F.one_hot transient fits in the budget.
-
-        The dominant transient inside HF's `Gemma4VisionPatchEmbedder.
-        _position_embeddings` is
-        `F.one_hot(clamped_positions, num_classes=position_embedding_size)`
-        with shape `(chunk, patches, 2, position_embedding_size)`,
-        int64, plus its simultaneous cast to the position embedding
-        table dtype. That, not the encoder residual stream, sets peak
-        memory.
-        """
-        if patches_per_item <= 0:
-            return 1
-        # Half of currently-free, capped at 10% of total so we leave room
-        # for the rest of profile_run / the subsequent encoder + pooler.
-        budget = min(free_bytes // 2, total_bytes // 10)
-        if budget <= 0:
-            return 1
-        # F.one_hot allocates (chunk, patches, 2, pos_emb_size) int64
-        # (the inner 2 is the (x, y) coordinate axis, 8 is sizeof(int64)).
-        # Outer 2x covers the int64 buffer and its concurrent bf16 cast
-        # plus the matmul output that live alongside it at peak.
-        cost = patches_per_item * 4 * position_embedding_size * 8
-        return max(1, budget // cost) if cost > 0 else 1
-
     def _normalize_pixel_values(
         self, pixel_values: torch.Tensor, dtype: torch.dtype
     ) -> torch.Tensor:
@@ -1883,24 +1501,6 @@ class Gemma4ForConditionalGeneration(
         return self.vision_input_norm(
             pixel_values.reshape(-1, num_channels), dtype
         ).view(pixel_values.shape)
-
-    def _embed_patches(
-        self,
-        pixel_values: torch.Tensor,
-        pixel_position_ids: torch.Tensor,
-        padding_positions: torch.Tensor,
-    ) -> torch.Tensor:
-        pixel_values = self._normalize_pixel_values(pixel_values, self.model_dtype)
-        # Inline `Gemma4VisionPatchEmbedder.forward` with the pixel values in
-        # the model dtype. Transformers casts them to `input_proj.weight.dtype`,
-        # which is the storage dtype (e.g. FP8) once `input_proj` is quantized.
-        embedder = self.vision_tower.patch_embedder
-        pixel_values = (2 * (pixel_values - 0.5)).to(self.model_dtype)
-        hidden_states = embedder.input_proj(pixel_values)
-        position_embeddings = embedder._position_embeddings(
-            pixel_position_ids, padding_positions
-        )
-        return (hidden_states + position_embeddings).to(self.model_dtype)
 
     # ------------------------------------------------------------------ #
     # Data-parallel ViT execution
@@ -2014,7 +1614,7 @@ class Gemma4ForConditionalGeneration(
         return [res for res in result if res is not None]
 
     # ------------------------------------------------------------------ #
-    # Image processing
+    # Image and video processing
     # ------------------------------------------------------------------ #
 
     def _get_max_soft_tokens(self) -> int:
@@ -2029,6 +1629,75 @@ class Gemma4ForConditionalGeneration(
             if isinstance(value, int) and value in _SUPPORTED_SOFT_TOKENS:
                 max_soft_tokens = value
         return max_soft_tokens
+
+    def _embed_vision(
+        self,
+        pixel_values: torch.Tensor,
+        encoder_metadata: Mapping[str, torch.Tensor],
+    ) -> torch.Tensor:
+        pixel_values = self._normalize_pixel_values(
+            pixel_values, self.vision_tower.dtype
+        )
+        return self.embed_vision(self.vision_tower(pixel_values, encoder_metadata))
+
+    def _pack_vision(
+        self,
+        pixel_values: torch.Tensor | Sequence[torch.Tensor],
+        pixel_position_ids: torch.Tensor | Sequence[torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], list[int]]:
+        """Pack images or video frames into one sequence.
+
+        Returns the packed pixel values, the tower's metadata and the number
+        of soft tokens of each image or frame.
+        """
+        num_patches = _num_valid_patches(pixel_position_ids)
+        metadata = self.vision_tower.prepare_encoder_metadata(
+            [pp[:n].numpy() for pp, n in zip(pixel_position_ids, num_patches)]
+        )
+        # In the CUDA graph buffers' dtype.
+        pixel_values = torch.cat(
+            [pv[:n] for pv, n in zip(pixel_values, num_patches)]
+        ).to(self.vision_input_norm.input_dtype or self.vision_tower.dtype)
+        pooling_k2 = self.config.vision_config.pooling_kernel_size**2
+        return pixel_values, metadata, [n // pooling_k2 for n in num_patches]
+
+    def _encode_vision(
+        self,
+        pixel_values: torch.Tensor | Sequence[torch.Tensor],
+        pixel_position_ids: torch.Tensor | Sequence[torch.Tensor],
+    ) -> tuple[torch.Tensor, list[int]]:
+        """Encode images or video frames in packed calls of at most
+        `_MAX_SOFT_TOKENS_PER_CALL` soft tokens.
+
+        Returns the soft tokens of all items and the number of each.
+        """
+        pooling_k2 = self.config.vision_config.pooling_kernel_size**2
+        num_tokens = [n // pooling_k2 for n in _num_valid_patches(pixel_position_ids)]
+        if not num_tokens:  # no images or video frames
+            hidden_size = self.config.text_config.hidden_size
+            empty = torch.empty(
+                (0, hidden_size),
+                dtype=self.model_dtype,
+                device=self.vision_tower.device,
+            )
+            return empty, []
+        # Tower LoRA maps adapters over the whole encoder batch: one call.
+        max_tokens = sum(num_tokens) if self._tower_lora else _MAX_SOFT_TOKENS_PER_CALL
+        bounds = [0]
+        total = 0
+        for i, n in enumerate(num_tokens):
+            if total and total + n > max_tokens:
+                bounds.append(i)
+                total = 0
+            total += n
+        bounds.append(len(num_tokens))
+        embeds = []
+        for start, end in zip(bounds[:-1], bounds[1:]):
+            packed, metadata, _ = self._pack_vision(
+                pixel_values[start:end], pixel_position_ids[start:end]
+            )
+            embeds.append(self._embed_vision(packed, metadata))
+        return torch.cat(embeds), num_tokens
 
     def _process_image_input(
         self,
@@ -2055,180 +1724,10 @@ class Gemma4ForConditionalGeneration(
         self,
         image_input: Gemma4ImageInputs,
     ) -> list[torch.Tensor]:
-        """Batch-encode images through the vision tower.
-
-        Groups images by patch count (resolution bucket) so each
-        encoder call processes a uniform-shape batch with no
-        cross-resolution padding. With MM LoRA enabled, all images are
-        padded into one batch so the encoder call matches the tower mapping.
-        """
-        pixel_values = image_input["pixel_values"]
-        pixel_position_ids = image_input["pixel_position_ids"]
-
-        vt = self.vision_tower
-        vision_cfg = self.config.vision_config
-        pooling_k2 = vision_cfg.pooling_kernel_size**2
-
-        # Concurrent requests with different image resolutions may
-        # arrive as a list of per-image tensors, while same-resolution
-        # batches may arrive as a stacked tensor.
-        buckets: dict[int, list[tuple[int, torch.Tensor, torch.Tensor]]] = {}
-        total_images = (
-            len(pixel_values)
-            if isinstance(pixel_values, list)
-            else pixel_values.shape[0]
+        embeds, num_tokens = self._encode_vision(
+            image_input["pixel_values"], image_input["pixel_position_ids"]
         )
-        if total_images == 0:
-            return []
-        pool_position_ids = pixel_position_ids
-
-        if self._enable_mm_lora:
-            max_soft_tokens = self._get_max_soft_tokens()
-            max_patches = max_soft_tokens * pooling_k2
-            padded_position_ids: list[torch.Tensor] = []
-            for idx in range(total_images):
-                pv = pixel_values[idx]
-                pp = pixel_position_ids[idx]
-                num_patches = pv.shape[0]
-                if num_patches > max_patches:
-                    raise ValueError(
-                        f"Image {idx} has {num_patches} patches, which exceeds "
-                        f"the MM LoRA patch limit of {max_patches}."
-                    )
-
-                pad_len = max_patches - num_patches
-                pv = torch.cat(
-                    (pv, pv.new_zeros((pad_len, *pv.shape[1:]))),
-                    dim=0,
-                )
-                pp = torch.cat(
-                    (pp, pp.new_full((pad_len, *pp.shape[1:]), -1)),
-                    dim=0,
-                )
-                buckets.setdefault(max_patches, []).append((idx, pv, pp))
-                padded_position_ids.append(pp)
-            pool_position_ids = padded_position_ids
-        else:
-            for idx in range(total_images):
-                pv = pixel_values[idx]
-                pp = pixel_position_ids[idx]
-                buckets.setdefault(pv.shape[0], []).append((idx, pv, pp))
-
-        # Encode each resolution bucket in memory-safe chunks. Re-read
-        # free memory per bucket because the previous bucket's encoder
-        # pass has already allocated activations we should account for.
-        last_hidden_states_map: dict[int, torch.Tensor] = {}
-        for patches, items in buckets.items():
-            if self._enable_mm_lora:
-                max_batch_size = len(items)
-            else:
-                free, total = _get_device_memory_info(items[0][1].device)
-                max_batch_size = min(
-                    len(items),
-                    self._encoder_chunk(
-                        patches, free, total, vision_cfg.position_embedding_size
-                    ),
-                )
-
-            for chunk_idx in range(0, len(items), max_batch_size):
-                chunk_items = items[chunk_idx : chunk_idx + max_batch_size]
-
-                pv_tensor = torch.cat(
-                    [item[1].unsqueeze(0) for item in chunk_items], dim=0
-                )
-                pp_tensor = torch.cat(
-                    [item[2].unsqueeze(0) for item in chunk_items], dim=0
-                )
-                pad_tensor = (pp_tensor == -1).all(dim=-1)
-
-                inputs_embeds = self._embed_patches(pv_tensor, pp_tensor, pad_tensor)
-                # HuggingFace's mask builder probes `padding_mask.all()` to
-                # decide whether the mask can be skipped, which syncs.
-                with gpu_sync_allowed():
-                    encoder_outputs = vt.encoder(
-                        inputs_embeds=inputs_embeds,
-                        attention_mask=~pad_tensor,
-                        pixel_position_ids=pp_tensor,
-                    )
-                hidden_states = encoder_outputs.last_hidden_state
-
-                for i, (orig_idx, _, _) in enumerate(chunk_items):
-                    last_hidden_states_map[orig_idx] = hidden_states[i]
-
-        # Pool across same-resolution images in batched calls
-        length_groups: dict[int, list[int]] = {}
-        for orig_idx in range(total_images):
-            seq_len = last_hidden_states_map[orig_idx].shape[0]
-            length_groups.setdefault(seq_len, []).append(orig_idx)
-
-        if len(length_groups) == 1:
-            seq_len, orig_indices = next(iter(length_groups.items()))
-            batch_hidden = torch.stack(
-                [last_hidden_states_map[idx] for idx in orig_indices], dim=0
-            )
-            batch_pos_ids = torch.stack(
-                [pool_position_ids[idx] for idx in orig_indices], dim=0
-            )
-            padding_positions = (batch_pos_ids == -1).all(dim=-1)
-            free, total = _get_device_memory_info(batch_hidden.device)
-            flat_valid_states, valid_lens = _pool_vision_hidden_states(
-                vt,
-                batch_hidden,
-                batch_pos_ids,
-                padding_positions,
-                seq_len // pooling_k2,
-                free,
-                total,
-            )
-        else:
-            all_valid_states: list[torch.Tensor] = [None] * total_images  # type: ignore[list-item]
-            valid_lens = [0] * total_images
-            for seq_len, orig_indices in length_groups.items():
-                batch_hidden = torch.stack(
-                    [last_hidden_states_map[idx] for idx in orig_indices], dim=0
-                )
-                batch_pos_ids = torch.stack(
-                    [pool_position_ids[idx] for idx in orig_indices], dim=0
-                )
-                padding_positions = (batch_pos_ids == -1).all(dim=-1)
-                free, total = _get_device_memory_info(batch_hidden.device)
-                group_valid, group_valid_lens = _pool_vision_hidden_states(
-                    vt,
-                    batch_hidden,
-                    batch_pos_ids,
-                    padding_positions,
-                    seq_len // pooling_k2,
-                    free,
-                    total,
-                )
-                offset = 0
-                for b_idx, orig_idx in enumerate(orig_indices):
-                    n_valid = group_valid_lens[b_idx]
-                    all_valid_states[orig_idx] = group_valid[offset : offset + n_valid]
-                    valid_lens[orig_idx] = n_valid
-                    offset += n_valid
-            flat_valid_states = torch.cat(all_valid_states, dim=0)
-
-        if getattr(vt.config, "standardize", False):
-            flat_valid_states = (flat_valid_states - vt.std_bias) * vt.std_scale
-        flat_valid_states = flat_valid_states.to(self.model_dtype)
-
-        flat_proj_embs = self.embed_vision(
-            inputs_embeds=flat_valid_states.unsqueeze(0)
-        ).squeeze(0)
-
-        # Split back into per-image tensors (slicing returns views).
-        per_image_embeddings: list[torch.Tensor] = []
-        offset = 0
-        for length in valid_lens:
-            per_image_embeddings.append(flat_proj_embs[offset : offset + length])
-            offset += length
-
-        return per_image_embeddings
-
-    # ------------------------------------------------------------------ #
-    # Video processing (frames through vision tower)
-    # ------------------------------------------------------------------ #
+        return list(embeds.split(num_tokens))
 
     def _process_video_input(
         self,
@@ -2256,98 +1755,23 @@ class Gemma4ForConditionalGeneration(
         self,
         video_input: Gemma4VideoInputs,
     ) -> list[torch.Tensor]:
-        """Batch-encode video frames through the vision tower.
-
-        Gemma4 has no separate video tower; video frames are images at
-        lower resolution (max_soft_tokens=70).  All frames across all
-        videos in the batch are encoded together in chunks, then pooled
-        and projected in a single batched call.
-
-        Returns one concatenated embedding tensor per video (not per
-        frame), matching the flat_from_sizes grouping that vLLM expects
-        for embed_multimodal.
-        """
-        pixel_values = video_input["pixel_values_videos"]
-        pixel_position_ids = video_input["pixel_position_ids_videos"]
+        """Returns one tensor per video with the soft tokens of its frames."""
+        embeds, num_tokens = self._encode_vision(
+            video_input["pixel_values_videos"],
+            video_input["pixel_position_ids_videos"],
+        )
         frame_counts = video_input["video_frame_counts"]
-
-        vt = self.vision_tower
-        vision_cfg = self.config.vision_config
-        pooling_k2 = vision_cfg.pooling_kernel_size**2
-
         if isinstance(frame_counts, torch.Tensor):
-            # Per-video frame counts drive the Python-level batching below.
-            with gpu_sync_allowed():
-                fc_list = frame_counts.tolist()
-        else:
-            fc_list = list(frame_counts)
-
-        total_frames = pixel_values.shape[0]
-        if total_frames == 0 or len(fc_list) == 0:
-            return []
-        free, total = _get_device_memory_info(pixel_values.device)
-        max_batch_size = min(
-            total_frames,
-            self._encoder_chunk(
-                pixel_values.shape[1],
-                free,
-                total,
-                vision_cfg.position_embedding_size,
-            ),
+            frame_counts = frame_counts.tolist()
+        cum_frames = np.cumsum([0, *frame_counts])
+        return list(
+            embeds.split(
+                [
+                    sum(num_tokens[start:end])
+                    for start, end in zip(cum_frames[:-1], cum_frames[1:])
+                ]
+            )
         )
-
-        padding_positions = (pixel_position_ids == -1).all(dim=-1)
-
-        # Encode frames in chunks bounded by _encoder_chunk.
-        last_hidden_states_list: list[torch.Tensor] = []
-        for i in range(0, total_frames, max_batch_size):
-            pv_chunk = pixel_values[i : i + max_batch_size]
-            pp_chunk = pixel_position_ids[i : i + max_batch_size]
-            pad_chunk = padding_positions[i : i + max_batch_size]
-
-            inputs_embeds = self._embed_patches(pv_chunk, pp_chunk, pad_chunk)
-            # HuggingFace's mask builder probes `padding_mask.all()`.
-            with gpu_sync_allowed():
-                encoder_outputs = vt.encoder(
-                    inputs_embeds=inputs_embeds,
-                    attention_mask=~pad_chunk,
-                    pixel_position_ids=pp_chunk,
-                )
-            last_hidden_states_list.append(encoder_outputs.last_hidden_state)
-
-        last_hidden_states = torch.cat(last_hidden_states_list, dim=0)
-
-        # Pool frames in memory-bounded batched calls to strip padding and
-        # reduce spatial resolution.
-        free, total = _get_device_memory_info(last_hidden_states.device)
-        flat_valid_states, frame_valid_lens = _pool_vision_hidden_states(
-            vt,
-            last_hidden_states,
-            pixel_position_ids,
-            padding_positions,
-            last_hidden_states.shape[1] // pooling_k2,
-            free,
-            total,
-        )
-
-        if getattr(vt.config, "standardize", False):
-            flat_valid_states = (flat_valid_states - vt.std_bias) * vt.std_scale
-        flat_valid_states = flat_valid_states.to(self.model_dtype)
-        flat_proj_embs = self.embed_vision(
-            inputs_embeds=flat_valid_states.unsqueeze(0)
-        ).squeeze(0)
-
-        # Regroup into per-video tensors (slicing returns views).
-        per_video_embeddings: list[torch.Tensor] = []
-        frame_idx = 0
-        offset = 0
-        for count in fc_list:
-            video_tokens = sum(frame_valid_lens[frame_idx : frame_idx + count])
-            per_video_embeddings.append(flat_proj_embs[offset : offset + video_tokens])
-            offset += video_tokens
-            frame_idx += count
-
-        return per_video_embeddings
 
     # ------------------------------------------------------------------ #
     # Audio processing
@@ -2421,38 +1845,30 @@ class Gemma4ForConditionalGeneration(
     def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
-        def pad_pixel_values(dst: torch.Tensor, src: torch.Tensor) -> None:
-            dst.zero_()
-            batch_size, num_patches = src.shape[0], src.shape[1]
-            dst[:batch_size, :num_patches].copy_(src)
-
-        def pad_pixel_position_ids(dst: torch.Tensor, src: torch.Tensor) -> None:
-            dst.fill_(-1)
-            batch_size, num_patches = src.shape[0], src.shape[1]
-            dst[:batch_size, :num_patches].copy_(src)
-
-        configured_max_tokens = self._get_max_soft_tokens()
-        # One graph per row width (soft tokens of one image or video frame),
-        # so a budget's rows are not all padded to the widest image.
-        row_widths = tuple(
-            t for t in _SUPPORTED_SOFT_TOKENS if t <= configured_max_tokens
-        )
-
         return EncoderCudaGraphConfig(
             modalities=["image", "video"],
             buffer_keys=[
                 "pixel_values",
                 "pixel_position_ids",
-                "gather_indices",
+                "pool_gather_idx",
+                "cu_seqlens",
+                "max_seqlen",
+                "sequence_lengths",
             ],
             out_hidden_size=self.config.text_config.hidden_size,
             max_frames_per_video=_VIDEO_MAX_FRAMES,
-            padding_logics={
-                "pixel_values": pad_pixel_values,
-                "pixel_position_ids": pad_pixel_position_ids,
-            },
-            capture_axes=(row_widths,),
+            padding_logics=MMEncoderAttention.get_cu_seqlens_padding_logics(
+                self.vision_tower.attn_backend, "cu_seqlens"
+            ),
+            # Graphs fix max_seqlen: a batch with a longer image (per-request
+            # max_soft_tokens can exceed the configured one) has no graph and
+            # runs eager.
+            capture_axes=((self._encoder_cudagraph_max_seq_tokens(),),),
         )
+
+    def _encoder_cudagraph_max_seq_tokens(self) -> int:
+        """Soft tokens of the largest image or frame a graph replays."""
+        return max(self._get_max_soft_tokens(), _VIDEO_MAX_SOFT_TOKENS)
 
     def get_encoder_cudagraph_budget_range(
         self,
@@ -2475,56 +1891,47 @@ class Gemma4ForConditionalGeneration(
     def get_max_frames_per_video(self) -> int:
         return _VIDEO_MAX_FRAMES
 
+    def _get_vision_rows(
+        self, mm_kwargs: dict[str, Any]
+    ) -> tuple[
+        torch.Tensor | Sequence[torch.Tensor], torch.Tensor | Sequence[torch.Tensor]
+    ]:
+        """Pixel values and positions of each image or video frame."""
+        if self.get_input_modality(mm_kwargs) == "image":
+            return mm_kwargs["pixel_values"], mm_kwargs["pixel_position_ids"]
+        return (
+            mm_kwargs["pixel_values_videos"],
+            mm_kwargs["pixel_position_ids_videos"],
+        )
+
+    @staticmethod
+    def _get_video_frame_counts(mm_kwargs: dict[str, Any]) -> list[int]:
+        frame_counts = mm_kwargs["video_frame_counts"]
+        if isinstance(frame_counts, torch.Tensor):
+            return frame_counts.tolist()
+        return list(frame_counts)
+
     def get_encoder_cudagraph_item_specs(
         self,
         mm_kwargs: dict[str, Any],
     ) -> list["EncoderItemSpec"]:
         from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
-        vision_cfg = self.vision_tower.config
-        pool_ratio = getattr(vision_cfg, "pooling_kernel_size", 2) ** 2
-
-        modality = self.get_input_modality(mm_kwargs)
-        if modality == "image":
-            pixel_values = mm_kwargs["pixel_values"]
-            if isinstance(pixel_values, list):
-                # A batch pads its images to the widest one, so pack by that.
-                row_tokens = (
-                    max((pv.shape[0] for pv in pixel_values), default=0) // pool_ratio
-                )
-                return [
-                    EncoderItemSpec(
-                        input_size=pv.shape[0],
-                        output_tokens=pv.shape[0] // pool_ratio,
-                        path_output_tokens={"default": row_tokens},
-                    )
-                    for pv in pixel_values
-                ]
-            else:
-                return [
-                    EncoderItemSpec(
-                        input_size=pixel_values.shape[1],
-                        output_tokens=pixel_values.shape[1] // pool_ratio,
-                    )
-                    for _ in range(pixel_values.shape[0])
-                ]
-        elif modality == "video":
-            pixel_values_videos = mm_kwargs["pixel_values_videos"]
-            video_frame_counts = mm_kwargs["video_frame_counts"]
-            fc_list = (
-                video_frame_counts.tolist()
-                if isinstance(video_frame_counts, torch.Tensor)
-                else list(video_frame_counts)
-            )
-            np_patches = pixel_values_videos.shape[1]
-            return [
-                EncoderItemSpec(
-                    input_size=fc * np_patches,
-                    output_tokens=fc * (np_patches // pool_ratio),
-                )
-                for fc in fc_list
-            ]
-        raise ValueError(f"Unknown modality: {modality}")
+        pooling_k2 = self.config.vision_config.pooling_kernel_size**2
+        num_tokens = [
+            n // pooling_k2
+            for n in _num_valid_patches(self._get_vision_rows(mm_kwargs)[1])
+        ]
+        # Sequences (images or frames) of each item.
+        if self.get_input_modality(mm_kwargs) == "video":
+            cum_frames = np.cumsum([0, *self._get_video_frame_counts(mm_kwargs)])
+            items = [num_tokens[a:b] for a, b in zip(cum_frames[:-1], cum_frames[1:])]
+        else:
+            items = [[n] for n in num_tokens]
+        return [
+            EncoderItemSpec(input_size=sum(seqs) * pooling_k2, output_tokens=sum(seqs))
+            for seqs in items
+        ]
 
     def select_encoder_cudagraph_items(
         self,
@@ -2535,324 +1942,117 @@ class Gemma4ForConditionalGeneration(
             ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
         )
 
-        vision_cfg = self.vision_tower.config
-        pool_ratio = getattr(vision_cfg, "pooling_kernel_size", 2) ** 2
-
-        modality = self.get_input_modality(mm_kwargs)
-        if modality == "image":
-            pixel_values = mm_kwargs["pixel_values"]
-            pixel_position_ids = mm_kwargs["pixel_position_ids"]
-            if isinstance(pixel_values, list):
-                row_patches = max(
-                    (pixel_values[i].shape[0] for i in indices), default=0
-                )
-            else:
-                row_patches = pixel_values.shape[1]
-            axis_keys = (row_patches // pool_ratio,)
-
-            if len(indices) == 0:
-                is_pv_list = isinstance(pixel_values, list)
-                is_pp_list = isinstance(pixel_position_ids, list)
-                return {
-                    "pixel_values": ([] if is_pv_list else pixel_values[:0]),
-                    "pixel_position_ids": (
-                        [] if is_pp_list else pixel_position_ids[:0]
-                    ),
-                    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: axis_keys,
-                }
-            if isinstance(pixel_values, list):
-                return {
-                    "pixel_values": [pixel_values[i] for i in indices],
-                    "pixel_position_ids": [pixel_position_ids[i] for i in indices],
-                    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: axis_keys,
-                }
-            return {
-                "pixel_values": pixel_values[indices],
-                "pixel_position_ids": pixel_position_ids[indices],
-                ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: axis_keys,
-            }
-        elif modality == "video":
-            pixel_values_videos = mm_kwargs["pixel_values_videos"]
-            pixel_position_ids_videos = mm_kwargs["pixel_position_ids_videos"]
-            video_frame_counts = mm_kwargs["video_frame_counts"]
-            axis_keys = (pixel_values_videos.shape[1] // pool_ratio,)
-
-            if len(indices) == 0:
-                is_fc_tensor = isinstance(video_frame_counts, torch.Tensor)
-                return {
-                    "pixel_values_videos": pixel_values_videos[:0],
-                    "pixel_position_ids_videos": pixel_position_ids_videos[:0],
-                    "video_frame_counts": (
-                        video_frame_counts[:0] if is_fc_tensor else []
-                    ),
-                    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: axis_keys,
-                }
-
-            fc_list = (
-                video_frame_counts.tolist()
-                if isinstance(video_frame_counts, torch.Tensor)
-                else list(video_frame_counts)
-            )
-            cum_frames = [0]
-            for fc in fc_list:
-                cum_frames.append(cum_frames[-1] + fc)
-
-            selected_pv = torch.cat(
-                [
-                    pixel_values_videos[cum_frames[i] : cum_frames[i + 1]]
-                    for i in indices
+        selected: dict[str, Any]
+        if self.get_input_modality(mm_kwargs) == "image":
+            selected = {
+                "pixel_values": [mm_kwargs["pixel_values"][i] for i in indices],
+                "pixel_position_ids": [
+                    mm_kwargs["pixel_position_ids"][i] for i in indices
                 ],
-                dim=0,
-            )
-            selected_pp = torch.cat(
-                [
-                    pixel_position_ids_videos[cum_frames[i] : cum_frames[i + 1]]
-                    for i in indices
-                ],
-                dim=0,
-            )
-            selected_fc = (
-                video_frame_counts[indices]
-                if isinstance(video_frame_counts, torch.Tensor)
-                else [video_frame_counts[i] for i in indices]
-            )
-            return {
-                "pixel_values_videos": selected_pv,
-                "pixel_position_ids_videos": selected_pp,
-                "video_frame_counts": selected_fc,
-                ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: axis_keys,
             }
-        raise ValueError(f"Unknown modality: {modality}")
+        else:
+            frame_counts = self._get_video_frame_counts(mm_kwargs)
+            cum_frames = np.cumsum([0, *frame_counts])
+            frames = [
+                frame
+                for i in indices
+                for frame in range(cum_frames[i], cum_frames[i + 1])
+            ]
+            selected = {
+                "pixel_values_videos": mm_kwargs["pixel_values_videos"][frames],
+                "pixel_position_ids_videos": mm_kwargs["pixel_position_ids_videos"][
+                    frames
+                ],
+                "video_frame_counts": [frame_counts[i] for i in indices],
+            }
+        pooling_k2 = self.config.vision_config.pooling_kernel_size**2
+        longest = max(_num_valid_patches(self._get_vision_rows(selected)[1]), default=0)
+        selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = (
+            max(self._encoder_cudagraph_max_seq_tokens(), longest // pooling_k2),
+        )
+        return selected
 
     def prepare_encoder_cudagraph_capture_inputs(
         self,
-        token_budget: int = 256,
-        max_batch_size: int = 4,
-        max_frames_per_batch: int = 1,
-        device: torch.device | str = "cpu",
-        dtype: torch.dtype | None = None,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
         path: str = "default",
         axis_keys: tuple[Hashable, ...] | None = None,
-        **kwargs: Any,
     ) -> "EncoderCudaGraphCaptureInputs":
         from vllm.v1.worker.encoder_cudagraph_defs import (
             EncoderCudaGraphCaptureInputs,
         )
 
-        dtype = self.vision_input_norm.input_dtype or dtype or torch.float32
-
+        dtype = self.vision_input_norm.input_dtype or dtype
+        vision_config = self.config.vision_config
+        k = vision_config.pooling_kernel_size
         assert axis_keys is not None
-        (per_item_output,) = axis_keys
-        assert isinstance(per_item_output, int)
-
-        # Every row of a batch replayed on this graph is an image or video
-        # frame of per_item_output tokens, so a batch that fits token_budget
-        # never needs more rows than this. Capture needs at least one row.
-        max_size = min(
-            max(max_batch_size, max_frames_per_batch),
-            max(1, token_budget // per_item_output),
-        )
-
-        vision_cfg = self.vision_tower.config
-        pool_ratio = getattr(vision_cfg, "pooling_kernel_size", 2) ** 2
-
-        # Satisfy k^2 * per_item_output = per_item_patches
-        per_item_patches = per_item_output * pool_ratio
-
-        patch_size = self.vision_tower.config.patch_size
-        num_channels = getattr(self.vision_tower.config, "num_channels", 3)
-        patch_pixels = (patch_size**2) * num_channels
-
-        dummy_pixel_values = torch.zeros(
-            (max_size, per_item_patches, patch_pixels),
+        (max_seq_tokens,) = axis_keys
+        assert isinstance(max_seq_tokens, int)
+        max_seq_tokens = min(token_budget, max_seq_tokens)
+        # The values do not matter for capture, only the shapes: images of
+        # at most max_seq_tokens, each k patches wide.
+        seq_tokens = [max_seq_tokens] * (token_budget // max_seq_tokens)
+        if token_budget % max_seq_tokens:
+            seq_tokens.append(token_budget % max_seq_tokens)
+        positions = [
+            np.stack((np.arange(n * k * k) % k, np.arange(n * k * k) // k), -1)
+            for n in seq_tokens
+        ]
+        # Sequence slots: one per image or frame in the batch, each of at
+        # least _MIN_SOFT_TOKENS (the manager does not bound a batch's frames;
+        # one with more sequences does not fit the buffers and runs eager).
+        # Empty slots still launch attention work.
+        metadata = self.vision_tower.prepare_encoder_metadata(
+            positions,
+            max_num_seqs=max(token_budget // _MIN_SOFT_TOKENS, len(seq_tokens)),
+            max_seqlen_override=max_seq_tokens * k * k,
             device=device,
+        )
+        pixel_values = torch.zeros(
+            (token_budget * k * k, 3 * vision_config.patch_size**2),
             dtype=dtype,
-        )
-        dummy_pixel_position_ids = torch.full(
-            (max_size, per_item_patches, 2),
-            -1,
             device=device,
-            dtype=torch.long,
         )
-        dummy_gather_indices = torch.zeros(
-            (token_budget,),
-            device=device,
-            dtype=torch.long,
-        )
-
         return EncoderCudaGraphCaptureInputs(
-            values={
-                "pixel_values": dummy_pixel_values,
-                "pixel_position_ids": dummy_pixel_position_ids,
-                "gather_indices": dummy_gather_indices,
-            }
+            values=metadata | {"pixel_values": pixel_values}
         )
 
     def prepare_encoder_cudagraph_replay_buffers(
         self,
         mm_kwargs: dict[str, Any],
-        max_batch_size: int = 4,
-        max_frames_per_batch: int = 1,
+        max_batch_size: int,
+        max_frames_per_batch: int,
         path: str = "default",
-        **kwargs: Any,
     ) -> "EncoderCudaGraphReplayBuffers":
         from vllm.v1.worker.encoder_cudagraph_defs import (
             EncoderCudaGraphReplayBuffers,
         )
 
-        modality = self.get_input_modality(mm_kwargs)
-        if modality == "image":
-            pixel_values = mm_kwargs["pixel_values"]
-            pixel_position_ids = mm_kwargs["pixel_position_ids"]
-        elif modality == "video":
-            pixel_values = mm_kwargs["pixel_values_videos"]
-            pixel_position_ids = mm_kwargs["pixel_position_ids_videos"]
-        else:
-            raise ValueError(f"Unsupported modality: {modality}")
-
-        if isinstance(pixel_values, list):
-            max_patches = max(pv.shape[0] for pv in pixel_values)
-            batch_size = len(pixel_values)
-            pv_tensor = torch.zeros(
-                (batch_size, max_patches, pixel_values[0].shape[1]),
-                dtype=pixel_values[0].dtype,
-                device=pixel_values[0].device,
-            )
-            pp_tensor = torch.full(
-                (batch_size, max_patches, 2),
-                -1,
-                dtype=pixel_position_ids[0].dtype,
-                device=pixel_position_ids[0].device,
-            )
-            for i, (pv, pp) in enumerate(zip(pixel_values, pixel_position_ids)):
-                pv_tensor[i, : pv.shape[0]].copy_(pv)
-                pp_tensor[i, : pp.shape[0]].copy_(pp)
-            pixel_values = pv_tensor
-            pixel_position_ids = pp_tensor
-
-        item_specs = self.get_encoder_cudagraph_item_specs(mm_kwargs)
-        per_item_out_tokens = [spec.output_tokens for spec in item_specs]
-        total_tokens = sum(per_item_out_tokens)
-
-        device = pixel_values.device
-        vision_cfg = self.vision_tower.config
-        pool_ratio = getattr(vision_cfg, "pooling_kernel_size", 2) ** 2
-        per_item_output = pixel_values.shape[1] // pool_ratio
-
-        # ONLY allocate an array of exact size `total_tokens`.
-        # DO NOT pad it. The upstream Graph Manager handles the padding securely.
-        gather_indices = torch.zeros((total_tokens,), dtype=torch.long, device=device)
-
-        if modality == "image":
-            dst_offset = 0
-            for i, n_tok in enumerate(per_item_out_tokens):
-                safe_n_tok = min(n_tok, per_item_output)
-                src_start = i * per_item_output
-                src_end = src_start + safe_n_tok
-                gather_indices[dst_offset : dst_offset + safe_n_tok] = torch.arange(
-                    src_start, src_end, dtype=torch.long, device=device
-                )
-                dst_offset += safe_n_tok
-        elif modality == "video":
-            video_frame_counts = mm_kwargs["video_frame_counts"]
-            fc_list = (
-                video_frame_counts.tolist()
-                if isinstance(video_frame_counts, torch.Tensor)
-                else list(video_frame_counts)
-            )
-            vision_cfg = self.vision_tower.config
-            pool_ratio = getattr(vision_cfg, "pooling_kernel_size", 2) ** 2
-            np_patches = pixel_values.shape[1]
-            frame_output_tokens = np_patches // pool_ratio
-            safe_frame_output_tokens = min(frame_output_tokens, per_item_output)
-
-            dst_offset = 0
-            frame_idx = 0
-            for fc in fc_list:
-                for f in range(fc):
-                    src_start = (frame_idx + f) * per_item_output
-                    src_end = src_start + safe_frame_output_tokens
-                    gather_indices[
-                        dst_offset : dst_offset + safe_frame_output_tokens
-                    ] = torch.arange(
-                        src_start, src_end, dtype=torch.long, device=device
-                    )
-                    dst_offset += safe_frame_output_tokens
-                frame_idx += fc
-
-        return EncoderCudaGraphReplayBuffers(
-            values={
-                "pixel_values": pixel_values,
-                "pixel_position_ids": pixel_position_ids,
-                "gather_indices": gather_indices,
-            }
-        )
+        pixel_values, metadata, _ = self._pack_vision(*self._get_vision_rows(mm_kwargs))
+        values: dict[str, torch.Tensor | None] = {
+            **metadata,
+            "pixel_values": pixel_values,
+        }
+        return EncoderCudaGraphReplayBuffers(values=values)
 
     def encoder_cudagraph_forward(
         self,
         values: dict[str, torch.Tensor],
         path: str = "default",
-        **kwargs: Any,
     ) -> torch.Tensor:
-        pixel_values = values["pixel_values"]
-        pixel_position_ids = values["pixel_position_ids"]
-        gather_indices = values["gather_indices"]
-
-        pad_tensor = (pixel_position_ids == -1).all(dim=-1)
-
-        vt = self.vision_tower
-        inputs_embeds = self._embed_patches(
-            pixel_values, pixel_position_ids, pad_tensor
-        )
-
-        encoder_outputs = vt.encoder(
-            inputs_embeds=inputs_embeds,
-            attention_mask=~pad_tensor,
-            pixel_position_ids=pixel_position_ids,
-        )
-        hidden_states = encoder_outputs.last_hidden_state
-
-        pool_ratio = getattr(vt.config, "pooling_kernel_size", 2) ** 2
-        per_item_output = pixel_values.shape[1] // pool_ratio
-
-        pooled_states, _ = vt.pooler(
-            hidden_states=hidden_states,
-            pixel_position_ids=pixel_position_ids,
-            padding_positions=pad_tensor,
-            output_length=per_item_output,
-        )
-
-        if getattr(vt.config, "standardize", False):
-            pooled_states = (pooled_states - vt.std_bias) * vt.std_scale
-
-        flat_pooled = pooled_states.reshape(-1, pooled_states.shape[-1])
-        gathered_states = flat_pooled[gather_indices].to(self.model_dtype)
-
-        flat_proj_embs = self.embed_vision(
-            inputs_embeds=gathered_states.unsqueeze(0)
-        ).squeeze(0)
-
-        return flat_proj_embs
+        pixel_values = values.pop("pixel_values")
+        return self._embed_vision(pixel_values, values)
 
     def encoder_eager_forward(
         self,
         mm_kwargs: dict[str, Any],
         path: str = "default",
-        **kwargs: Any,
     ) -> torch.Tensor:
-        modality = self.get_input_modality(mm_kwargs)
-        if modality == "image":
-            image_input = self._parse_and_validate_image_input(**mm_kwargs)
-            assert image_input is not None
-            embeddings = self._process_image_input_local(image_input)
-        elif modality == "video":
-            video_input = self._parse_and_validate_video_input(**mm_kwargs)
-            assert video_input is not None
-            embeddings = self._process_video_input_local(video_input)
-        else:
-            raise ValueError(f"Unsupported modality: {modality}")
-
-        return torch.cat(embeddings, dim=0)
+        return self._encode_vision(*self._get_vision_rows(mm_kwargs))[0]
 
     def _per_layer_embeddings_on(self, device: torch.device) -> torch.Tensor:
         assert self.per_layer_embeddings is not None
@@ -3090,33 +2290,10 @@ class Gemma4ForConditionalGeneration(
         tower_tokens: int | None = None
         connector_tokens: int | None = None
         if modality in ("image", "video"):
-            vision_config = self.config.vision_config
-            pooling_k2 = vision_config.pooling_kernel_size**2
-
-            if modality == "image":
-                pixel_values_key = "pixel_values"
-                max_soft_tokens = self._get_max_soft_tokens()
-            else:
-                pixel_values_key = "pixel_values_videos"
-                max_soft_tokens = _VIDEO_MAX_SOFT_TOKENS
-
-            tower_tokens = max_soft_tokens * pooling_k2 if modality == "image" else None
+            # The tower encodes exactly the k x k patches of each soft token.
+            pooling_k2 = self.config.vision_config.pooling_kernel_size**2
+            tower_tokens = num_mm_embeds * pooling_k2
             connector_tokens = num_mm_embeds
-            if tower_tokens is None and mm_kwargs is not None:
-                field = mm_kwargs.get(pixel_values_key)
-                if field is not None:
-                    data = field.data
-                    if isinstance(data, torch.Tensor) and data.ndim >= 2:
-                        tower_tokens = int(math.prod(data.shape[:-1]))
-
-            if tower_tokens is None:
-                min_soft_tokens = min(_SUPPORTED_SOFT_TOKENS)
-                tower_tokens = (
-                    math.ceil(num_mm_embeds / min_soft_tokens)
-                    * max_soft_tokens
-                    * pooling_k2
-                )
-
         elif modality == "audio":
             tower_tokens = num_mm_embeds
             connector_tokens = num_mm_embeds

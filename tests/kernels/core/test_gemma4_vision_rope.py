@@ -13,7 +13,7 @@ import pytest
 import torch
 from transformers.models.gemma4.modeling_gemma4 import apply_multidimensional_rope
 
-from vllm.model_executor.models.gemma4_mm import fused_vision_2d_rope
+from vllm.model_executor.models.gemma4_vision import fused_vision_2d_rope
 from vllm.triton_utils import HAS_TRITON
 
 # Gemma 4 shapes:
