@@ -5,6 +5,7 @@
 import torch
 
 from vllm.distributed.weight_transfer.sharded_rdt_trainer import _RDTProducerServer
+from vllm.distributed.weight_transfer.sharded_trainer import _TrainerServer
 
 
 def patch_for_cpu(monkeypatch) -> None:
@@ -29,8 +30,10 @@ class Server(_RDTProducerServer):
         super().__init__(**kw)
         self.outstanding: list[tuple[int, ...]] = []
 
-    def _track_free(self, flat, *key):
-        self.outstanding.append(key)
+    def bucket(self, consumer_id, seq, sync_idx):
+        (flat,) = _TrainerServer.bucket(self, consumer_id, seq, sync_idx)
+        self.outstanding.append((flat.storage_offset(), sync_idx))
+        return [flat]
 
     def free(self, n: int | None = None) -> None:
         """Ray freed the oldest `n` served buckets (all by default)."""

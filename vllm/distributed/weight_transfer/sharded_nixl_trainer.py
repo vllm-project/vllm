@@ -128,7 +128,7 @@ class _NIXLTrainerServer(_TrainerServer):
 
     def _serve_pull(self, peer: str, consumer_id: int, seq: int, sync_idx: int) -> None:
         """Pack one bucket and tell its reader where it is, or why not."""
-        assert self._agent is not None and self._arena is not None
+        assert self._agent is not None
         try:
             try:
                 (flat,) = self.bucket(consumer_id, seq, sync_idx)
@@ -143,7 +143,7 @@ class _NIXLTrainerServer(_TrainerServer):
                 flat.data_ptr(),
                 flat.numel(),
                 flat.device.index or 0,
-                flat.data_ptr() - self._arena.data_ptr(),
+                flat.storage_offset(),
             )
         except Exception:
             logger.exception("Sharded NIXL: a pull's answer was not sent")
@@ -154,10 +154,6 @@ class _NIXLTrainerServer(_TrainerServer):
         signature = tuple((n, t.data_ptr(), t.stride()) for n, t in tensors.items())
         bases = {t.untyped_storage().data_ptr(): t for t in tensors.values()}
         self._publish(unit, tensors, signature, bases, keep=keep)
-
-    def _track_free(self, flat: torch.Tensor, offset: int, sync_idx: int) -> None:
-        """Nothing to arrange: the worker's read carries the release, which
-        comes back as a message."""
 
     def begin_sync(self, live_consumer_ids: list[int], sync_idx: int) -> None:
         if self._agent is not None:

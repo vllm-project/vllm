@@ -95,12 +95,13 @@ class _RDTProducerServer(_TrainerServer):
 
     @ray.method(tensor_transport="nixl")
     def bucket(self, consumer_id: int, seq: int, sync_idx: int) -> list[torch.Tensor]:
-        return super().bucket(consumer_id, seq, sync_idx)
-
-    def _track_free(self, flat: torch.Tensor, offset: int, sync_idx: int) -> None:
-        """Release this copy of the block at `offset` once Ray drops its last
-        reference to `flat` (the consumer's read is done)."""
-        weakref.finalize(flat, self.release, offset, sync_idx)
+        """Serve a bucket; Ray dropping its last reference to it (the
+        consumer's read is done) releases this copy of its block."""
+        (flat,) = super().bucket(consumer_id, seq, sync_idx)
+        served = flat.view(flat.shape)  # its own object, for its own free
+        # the arena is a whole storage, so a block's offset is its own
+        weakref.finalize(served, self.release, flat.storage_offset(), sync_idx)
+        return [served]
 
     def shutdown(self) -> None:
         if self._arena is not None and self._arena.is_cuda:
