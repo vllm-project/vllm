@@ -275,12 +275,7 @@ class QuantizationConfig(ABC):
         return None
 
     def has_layerwise_kv_cache(self) -> bool:
-        """Whether this config resolves KV dtype from a per-layer recipe.
-
-        This describes checkpoint capability, not observed dtype divergence.
-        It may be true for a recipe whose listed layers all use one format;
-        callers need this before layer cache specs have been constructed.
-        """
+        """Whether the checkpoint provides a per-layer KV dtype recipe."""
         return False
 
     def apply_vllm_mapper(  # noqa: B027

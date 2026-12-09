@@ -799,7 +799,6 @@ class Platform:
         For hybrid models, also aligns block_size with mamba page sizes.
         """
         from vllm.config.cache import CacheConfig
-        from vllm.config.vllm import set_current_vllm_config
 
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
@@ -831,77 +830,17 @@ class Platform:
         # Phase 2: Align block/mamba sizes for hybrid models
         # (may override user settings).
         pre_block_size = cache_config.block_size
-        use_packed_hybrid_cache = cls._use_packed_hybrid_kv_cache(
+        if model_config.is_hybrid and cls._use_packed_hybrid_kv_cache(
             vllm_config, backend_classes
-        )
-        if model_config.is_hybrid and not use_packed_hybrid_cache:
-            cls._align_hybrid_block_size(vllm_config, backend_classes[0])
+        ):
+            cls._align_packed_hybrid_block_size(vllm_config)
+        else:
+            if model_config.is_hybrid:
+                cls._align_hybrid_block_size(vllm_config, backend_classes[0])
 
-        if use_packed_hybrid_cache:
-            from math import lcm
-
-            from vllm.config.vllm import get_layers_from_vllm_config
-            from vllm.model_executor.layers.attention_layer_base import (
-                AttentionLayerBase,
-            )
-            from vllm.model_executor.layers.mamba.abstract import (
-                get_mamba_prefill_checkpoint_alignment,
-            )
-            from vllm.v1.attention.backend import MultipleOf
-
-            # Packing removes page-size padding, not the recurrent kernel's
-            # checkpoint grid. The scheduler must only cache exportable states.
-            checkpoint_alignment = (
-                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
-            )
-            cache_config.block_size = lcm(cache_config.block_size, checkpoint_alignment)
-            with set_current_vllm_config(vllm_config):
-                unsupported_backends = []
-                for name, layer in get_layers_from_vllm_config(
-                    vllm_config,
-                    AttentionLayerBase,  # type: ignore[type-abstract]
-                ).items():
-                    backend = layer.get_attn_backend()
-                    if backend.is_ssm():
-                        continue
-                    layer_config = layer.get_kv_cache_config(vllm_config)
-                    if layer_config is None:
-                        continue
-                    # Packed rows cannot generally be subdivided into kernel
-                    # pages (e.g. multi-head BLHNC), so require a native page.
-                    kernel_sizes = backend.get_supported_kernel_block_sizes_for_layers(
-                        layer_config.spec, [name]
-                    )
-                    if not any(
-                        cache_config.block_size % size.base == 0
-                        if isinstance(size, MultipleOf)
-                        else cache_config.block_size == size
-                        for size in kernel_sizes
-                    ):
-                        unsupported_backends.append(
-                            f"{backend.get_name()} ({kernel_sizes})"
-                        )
-            if unsupported_backends:
-                raise ValueError(
-                    f"Packed KV cache block size {cache_config.block_size} requires "
-                    f"unsupported kernel-page subdivision for "
-                    f"{'/'.join(unsupported_backends)}. Omit --block-size to use "
-                    "the backend default, or select a native kernel block size "
-                    "compatible with recurrent checkpoint alignment."
-                )
-
-            cache_config.mamba_block_size = cache_config.block_size
-            logger.info(
-                "Keeping %d-token KV cache blocks for layer-wise mixed KV "
-                "cache; Mamba and attention pages will use block-outer packing.",
-                cache_config.block_size,
-            )
-
-        # Phase 3: Align block/page sizes when multiple KV dtypes share the
-        # block pool (e.g. nvfp4 primary + unquantized skip layers).
-        # May override the user's --block-size.
-        if cache_config.kv_cache_dtype_skip_layers and not use_packed_hybrid_cache:
-            cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
+            # Align skipped layers with the primary pages on the padded path.
+            if cache_config.kv_cache_dtype_skip_layers:
+                cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
         cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
 
     @classmethod
@@ -941,12 +880,9 @@ class Platform:
     ) -> bool:
         """Keep exact per-layer pages when block-outer packing can express them."""
         cache_config = vllm_config.cache_config
-        model_config = vllm_config.model_config
         quant_config = vllm_config.quant_config
         if (
-            model_config is None
-            or not model_config.is_hybrid
-            or cache_config.cache_dtype != "auto"
+            cache_config.cache_dtype != "auto"
             or not cache_config.enable_prefix_caching
             or quant_config is None
             or not quant_config.has_layerwise_kv_cache()
@@ -972,6 +908,47 @@ class Platform:
                 return connector_layout.is_block_outermost
 
         return any(layout.is_block_outermost for layout in supported_layouts)
+
+    @classmethod
+    def _align_packed_hybrid_block_size(cls, vllm_config: "VllmConfig") -> None:
+        from vllm.config.vllm import (
+            get_layers_from_vllm_config,
+            set_current_vllm_config,
+        )
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+        from vllm.model_executor.layers.mamba.abstract import (
+            get_mamba_prefill_checkpoint_alignment,
+        )
+        from vllm.v1.worker.utils import select_common_block_size
+
+        cache = vllm_config.cache_config
+        # Packed pages keep the recurrent kernel's exportable checkpoint grid.
+        size = math.lcm(
+            cache.block_size, get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
+        )
+        cache.block_size = size
+        with set_current_vllm_config(vllm_config):
+            layers = get_layers_from_vllm_config(
+                vllm_config,
+                AttentionLayerBase,  # type: ignore[type-abstract]
+            )
+            for name, layer in layers.items():
+                backend = layer.get_attn_backend()
+                if (
+                    backend.is_ssm()
+                    or (config := layer.get_kv_cache_config(vllm_config)) is None
+                ):
+                    continue
+                if (
+                    select_common_block_size(size, [backend], [config.spec], [[name]])
+                    != size
+                ):
+                    raise ValueError(
+                        f"Packed KV cache block size {size} requires kernel-page "
+                        f"subdivision for {backend.get_name()} ({name}). Omit "
+                        "--block-size or choose a native size on the checkpoint grid."
+                    )
+        cache.mamba_block_size = size
 
     @classmethod
     def _align_heterogeneous_kv_block_size(

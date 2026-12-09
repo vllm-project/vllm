@@ -513,11 +513,7 @@ def customize_layer_config(
     return replace(
         layer_config,
         spec=spec,
-        native_block_sizes=tuple(
-            size
-            for size in range(1, spec.block_size + 1)
-            if spec.block_size % size == 0 and _block_size_is_supported([sizes], size)
-        ),
+        supports_native_block_size=_block_size_is_supported([sizes], spec.block_size),
     )
 
 

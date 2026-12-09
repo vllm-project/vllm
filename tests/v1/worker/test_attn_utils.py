@@ -1348,7 +1348,7 @@ def test_split_group_maps_manager_block_table():
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
 
 
-class _DraftAwareBackend(AttentionBackend):
+class _DraftAwareBackend:
     """Takes 512-token kernel pages, except on the draft layer."""
 
     @staticmethod
@@ -1357,10 +1357,7 @@ class _DraftAwareBackend(AttentionBackend):
 
     get_builder_cls = staticmethod(lambda: _TableBuilder)
     get_name = staticmethod(lambda: "DRAFT_AWARE")
-
-    @staticmethod
-    def get_impl_cls():
-        raise NotImplementedError
+    customize_spec = staticmethod(lambda spec: spec)
 
 
 def test_kernel_block_sizes_follow_each_groups_layers():
@@ -1377,8 +1374,6 @@ def test_kernel_block_sizes_follow_each_groups_layers():
         _DraftAwareBackend, full_layer(spec), "target"
     )
     draft_config = customize_layer_config(_DraftAwareBackend, full_layer(spec), "draft")
-    assert target_config.native_block_sizes == (64, 512)
-    assert draft_config.native_block_sizes == (64,)
     assert target_config.supports_native_block_size
     assert not draft_config.supports_native_block_size
     assert target_config == draft_config
