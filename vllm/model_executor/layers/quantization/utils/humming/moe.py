@@ -76,6 +76,9 @@ def make_humming_moe_quant_config(
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
     humming_configs: dict[str, "LayerConfig"] | None = None,
+    *,
+    activation_keys: tuple[QuantKey | None, QuantKey | None] | None = None,
+    weight_keys: tuple[QuantKey | None, QuantKey | None] | None = None,
 ) -> HummingMoEQuantConfig:
     assert humming_configs is not None
     if quant_dtype is None:
@@ -87,6 +90,8 @@ def make_humming_moe_quant_config(
     return HummingMoEQuantConfig.from_group_shapes(
         quant_dtype=quant_dtype,
         weight_dtype=weight_dtype,
+        activation_key=activation_keys,
+        weight_key=weight_keys,
         activation_group_shape=activation_group_shape,
         weight_group_shape=weight_group_shape,
         w1_scale=w1_scale,
@@ -133,11 +138,11 @@ def get_humming_moe_quant_config(
         q_dtype = None
     else:
         q_dtype = str(input_schema.a_dtype)
-    activation_group_shape = None if q_dtype is None else GroupShape.PER_TOKEN
 
     # Block-FP8 (group-128) activations are quantized *before* the EP all-to-all
     # dispatch (so FP8 rather than BF16 crosses the interconnect) and consumed by
     # Humming as-is.
+    activation_group_shape: GroupShape | None = None
     input_scale_group_size = getattr(input_schema, "input_scale_group_size", 0) or 0
     if (
         q_dtype is not None
@@ -179,26 +184,25 @@ def get_humming_moe_quant_config(
         )
         for name in ("w13", "w2")
     )
-    config = HummingMoEQuantConfig.from_group_shapes(
+    config = make_humming_moe_quant_config(
         quant_dtype=q_dtype,
         weight_dtype=str(weight_schema.b_dtype),
-        activation_key=(a1_key, a2_key),
-        weight_key=(w1_key, w2_key),
+        activation_keys=(a1_key, a2_key),
+        weight_keys=(w1_key, w2_key),
         weight_group_shape=weight_group_shape,
         activation_group_shape=activation_group_shape,
         w1_scale=get_live_param(layer, "w13_weight_scale"),
-        g1_alphas=get_live_param(layer, "w13_weight_scale_2"),
+        w1_gscale=get_live_param(layer, "w13_weight_scale_2"),
         w1_zp=get_live_param(layer, "w13_zero_point"),
         w1_bias=get_live_param(layer, "w13_bias"),
         w2_scale=get_live_param(layer, "w2_weight_scale"),
-        g2_alphas=get_live_param(layer, "w2_weight_scale_2"),
+        w2_gscale=get_live_param(layer, "w2_weight_scale_2"),
         w2_zp=get_live_param(layer, "w2_zero_point"),
         w2_bias=get_live_param(layer, "w2_bias"),
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
-        w1_humming_config=humming_configs["w13"],
-        w2_humming_config=humming_configs["w2"],
+        humming_configs=humming_configs,
     )
     for prefix, sublayer in (("w1", "w13"), ("w2", "w2")):
         setattr(

@@ -414,10 +414,10 @@ class MoeWNA16Method(FusedMoEMethodBase):
         return make_wna16_moe_quant_config(
             w1_scale=layer.w13_scales,
             w2_scale=layer.w2_scales,
-            group_size=layer.group_size,
-            num_bits=self.quant_config.weight_bits,
             w1_zp=layer.w13_qzeros if has_zp else None,
             w2_zp=layer.w2_qzeros if has_zp else None,
+            group_size=layer.group_size,
+            num_bits=self.quant_config.weight_bits,
             checkpoint_group_size=self.quant_config.group_size,
         )
 
