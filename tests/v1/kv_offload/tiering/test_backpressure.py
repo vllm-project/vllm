@@ -596,11 +596,13 @@ class TestBackpressure:
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 4
 
-        # Lookups should still initiate promotion.
+        # Lookups still find the blocks and the commit still promotes them.
         self.manager.on_new_request(_CTX)
         for b in blocks:
             result = self.manager.lookup(b, _CTX)
             assert result is LookupResult.HIT_PENDING
+        assert self.manager.commit_hits(blocks, _CTX) is not None
+        assert self.manager._inflight_promotion_keys == set(blocks)
 
     def _store_and_complete(self, keys):
         self._store_blocks(keys)
