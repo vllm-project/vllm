@@ -5,7 +5,7 @@ meta:
   provider: "DeepSeek"
   description: "DeepSeek V4.1 Flash vision-language MoE (552B backbone; 8B active per prompt token, 16B per output token) combining sliding-window plus compressed sparse attention with a two-level indexer, engram n-gram memory, hyper-connections, and a DSpark multi-token draft head."
   date_added: 2026-09-09
-  date_updated: 2026-12-04
+  date_updated: 2026-12-09
   tasks:
     - text
     - multimodal
@@ -1694,8 +1694,7 @@ presets:
   # MI355X: the PD-disaggregated lane of SemiAnalysisAI/InferenceX#5383. Prefill
   # runs DEP2 workers whose DP ranks are separate vLLM servers; decode is one
   # DEP8 server on its own node. KV moves over MooncakeConnector (RDMA) and the
-  # lane routes with ATOMesh (see the runbook). Needs vLLM PRs that the pinned
-  # image does not carry yet (see the runbook).
+  # lane routes with ATOMesh (see the runbook).
   mi355x_agentx_pd:
     label: "AgentX DEP2 prefill / DEP8 decode (Mooncake)"
     hardware: mi355x
@@ -1705,8 +1704,8 @@ presets:
     variants: [fp8, default]
     workload: "Agentic (InferenceX AgentX)"
     description: "Two or three DEP2 (two DEP4 at 2048) prefill workers, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE and the amd_kernels routes, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
-    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: c3759d4a7414aed1e51088ce38cb3c80034dae17 }
-    image: *mi355x_dsv41f_image
+    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 312549e1c9e12ba809f93fbc561d4857d9a343c6 }
+    image: "vllm/vllm-openai-rocm:nightly-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
     select:
       pd_connector: mooncake
       kv_offload: simple
@@ -1787,15 +1786,15 @@ presets:
       decode:
         nodes: 1
         parallelism: dep
-        # Every amd_kernels route on, with the static expert placement shipped
-        # in the image (49 slots per rank).
+        # Every amd_kernels route on; the static expert placement comes with
+        # vllm-project/vllm#72383.
         args:
           - "--all2all-backend"
           - "mori"
           - "--moe-backend"
           - "aiter_mega_moe"
           - "--kernel-config"
-          - '{"amd_kernels":{"enabled":true,"expert_perm":"expert_plan_S49.npz","serving_transient_gib":4}}'
+          - '{"amd_kernels":{"enabled":true}}'
           - "--engram-config"
           - '{"cpu_offload":false,"embedding_across_dp":true}'
           - "--gpu-memory-utilization"
@@ -1863,37 +1862,29 @@ presets:
       acceptance length; the commands above keep block verification. The lane's
       results are not published yet, so this preset makes no performance claim.
 
-      **Required vLLM changes.** The preset needs vLLM pull requests that the pinned
-      image does not carry yet:
-      - [vllm-project/vllm#71196](https://github.com/vllm-project/vllm/pull/71196) adds the
-        opt-in `canonical_kv` to `MooncakeConnector`. Without it, vLLM rejects the
-        per-tensor `fp8_e4m3` KV cache with sparse MLA behind a KV connector. Both roles.
-      - [vllm-project/vllm#71862](https://github.com/vllm-project/vllm/pull/71862) adds the
-        same opt-in to `SimpleCPUOffloadConnector`, so the prefill's
-        `MultiConnector[Mooncake, SimpleCPUOffload]` still counts as canonical. Prefill only,
-        and only with the host KV tier on.
-      - [vllm-project/vllm#72215](https://github.com/vllm-project/vllm/pull/72215) raises
-        Mooncake's ZMQ socket cap. libzmq's default of 1023 sockets per context allows at most
-        341 concurrent KV pulls per worker; beyond that, pulls fail with EMFILE. Needed at
-        2048 (both roles); the lower points stay under the cap.
+      **Image.** The vLLM main nightly
+      `vllm/vllm-openai-rocm:nightly-f07ca06331e194be6b7ef56504f38a0f258535ee` (main
+      `f07ca0633`). It carries what the preset needs:
+      [vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415) (the
+      `amd_kernels` routes),
+      [#71195](https://github.com/vllm-project/vllm/pull/71195) (Mooncake packed rows on
+      padded ROCm KV storage), and
+      [#71196](https://github.com/vllm-project/vllm/pull/71196) and
+      [#71862](https://github.com/vllm-project/vllm/pull/71862) (the opt-in `canonical_kv`
+      of `MooncakeConnector` and `SimpleCPUOffloadConnector`, which lets the per-tensor
+      `fp8_e4m3` KV cache with sparse MLA run behind them). Its Mooncake transfer engine is
+      the ROCm build. The static expert placement of the decode's MegaMoE comes with
+      [vllm-project/vllm#72383](https://github.com/vllm-project/vllm/pull/72383).
+
+      [vllm-project/vllm#72215](https://github.com/vllm-project/vllm/pull/72215) raises
+      Mooncake's ZMQ socket cap and is in the nightlies after this one. libzmq's default of
+      1023 sockets per context allows at most 341 concurrent KV pulls per worker. At 2048 the
+      warm-up burst goes past that, and some pulls fail with EMFILE; the lower points stay
+      under the cap.
 
       Not required: [vllm-project/vllm#71878](https://github.com/vllm-project/vllm/pull/71878)
       (opt-in device sync after DP dummy batches). Paired 3600 s runs with and without it
       matched within run-to-run noise, with no decode hang, so the preset does not use it.
-
-      `canonical_kv: true` changes nothing until these PRs are in your vLLM. Use the pinned image only with these PRs applied to its vLLM, or an
-      image built with them. [vllm-project/vllm#71195](https://github.com/vllm-project/vllm/pull/71195)
-      (Mooncake packed rows on padded ROCm KV storage) is also required and is already in
-      the pinned image.
-
-      **Image.** `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`, as in
-      [AgentX DP](#preset-mi355x_agentx_dp): the decode's `amd_kernels` routes, MegaMoE and
-      the S49 expert placement need it, and fail at startup on main or nightly images.
-      Its Mooncake transfer engine is the ROCm build. The upstream PR for the `amd_kernels`
-      routes is [vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415),
-      which replaces #69097. The decode's `expert_perm` and `serving_transient_gib` keys
-      exist only in the pinned image, not yet in #69415 or main, which accept `enabled`,
-      `disabled_routes`, `indexer_max_ctx` and `prefill_warmup`.
 
       ### Worker layout
 
@@ -1924,9 +1915,11 @@ presets:
 
       ### Router
 
-      The lane runs [ATOMesh](https://github.com/ROCm/ATOM) from the ATOM nightly image
-      `rocm/atom-dev:nightly_202612031551` (ROCm/ATOM `47afc13`), which supplies its Python
-      3.12 runtime. Start it after every server answers `/health`, with
+      The lane runs [ATOMesh](https://github.com/ROCm/ATOM) `0.2.0.dev202612080744`
+      (ROCm/ATOM `3fb1f87`) in the vLLM image. The wheel is the router executable alone, with
+      no Python dependencies:
+      `pip install --no-index --find-links https://github.com/ROCm/ATOM/releases/expanded_assets/atomesh-v0.2.0.dev202612080744 atomesh==0.2.0.dev202612080744`.
+      Start it after every server answers `/health`, with
       `atomesh launch --backend vllm --pd-disaggregation`, one `--prefill <url> <bootstrap port>`
       per prefill rank, `--decode <url>` for the decode server, and `--model-path` pointing at
       the weights the servers load (its tokenizer). The routing settings are
@@ -1962,8 +1955,8 @@ presets:
       - **Prefill.** AITER MoE with the stock kernels (`amd_kernels` off), Engram tables in
         host memory, up to 128 sequences and 32768-token steps, and long prompts prefilled in
         8192-token chunks.
-      - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes with the S49
-        placement and GPU-resident Engram tables shared across the DP ranks.
+      - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes and
+        GPU-resident Engram tables shared across the DP ranks.
         `--max-num-seqs` is 72 per rank (128 at 2048). CUDA graphs cover every
         running-request count: one graph per multiple of 6 (1 + 5 draft tokens) up to 432, and
         a coarser grid up to 768 at 2048.
@@ -2522,10 +2515,10 @@ guide: |
   limits are workload-specific, not generic defaults.
 
   [AgentX DEP2 prefill / DEP8 decode (Mooncake)](#preset-mi355x_agentx_pd) renders the disaggregated lane of
-  [InferenceX #5383](https://github.com/SemiAnalysisAI/InferenceX/pull/5383): two or four
-  DEP2 prefill workers with a host KV tier and one DEP8 decode server, KV over Mooncake
-  RDMA, behind the ATOMesh router. It needs vLLM PRs that its image does not carry yet;
-  its runbook lists them, the worker layout and the router settings.
+  [InferenceX #5383](https://github.com/SemiAnalysisAI/InferenceX/pull/5383): two or three
+  DEP2 prefill workers (two DEP4 at 2048) with a host KV tier and one DEP8 decode server,
+  KV over Mooncake RDMA, behind the ATOMesh router. Its runbook covers the image, the
+  worker layout and the router settings.
 
   ## MI300X Tensor Parallel
 
