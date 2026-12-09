@@ -25,9 +25,7 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFP8ScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.fp8.cutlass import CutlassFp8LinearKernel
 from vllm.model_executor.layers import linear as linear_module
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
@@ -621,7 +619,7 @@ def test_replace_parameter_keeps_the_target_checkpoint_layout():
 def _cutlass_fp8_pwal(layer):
     """Fp8LinearMethod's post-load processing on the CUTLASS kernel, which pads
     the output dim to a multiple of 16."""
-    kernel = object.__new__(CutlassFP8ScaledMMLinearKernel)  # __init__ needs CUDA
+    kernel = object.__new__(CutlassFp8LinearKernel)  # __init__ needs CUDA
     kernel.layer_param_names = ("weight", "weight_scale", None, None)
     replace_parameter(layer, "weight", layer.weight.t())
     kernel.process_weights_after_loading(layer)
