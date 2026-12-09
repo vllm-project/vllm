@@ -440,16 +440,21 @@ class LoRAModelManager:
         return self.punica_wrapper_mapping[prefix]
 
     def _set_adapter_mapping(self, mapping: LoRAMapping) -> None:
-        punica_wrapper = self.language_punica_wrapper
-        if self.supports_mm and self.supports_tower_connector_lora:
-            if mapping.type == LoRAMappingType.TOWER and self.mm_mapping.tower_model:
-                punica_wrapper = self._get_punica_wrapper(
-                    self.mm_mapping.tower_model[0]
-                )
-            elif (
-                mapping.type == LoRAMappingType.CONNECTOR and self.mm_mapping.connector
-            ):
-                punica_wrapper = self._get_punica_wrapper(self.mm_mapping.connector[0])
+        # Default to the main language model wrapper
+        if not (self.supports_mm and self.supports_tower_connector_lora):
+            target_prefix = (
+                self.mm_mapping.language_model[0]
+                if self.supports_mm
+                else DEFAULT_LANGUAGE_WRAPPER_KEY
+            )
+        elif mapping.type == LoRAMappingType.TOWER and self.mm_mapping.tower_model:
+            target_prefix = self.mm_mapping.tower_model[0]
+        elif mapping.type == LoRAMappingType.CONNECTOR and self.mm_mapping.connector:
+            target_prefix = self.mm_mapping.connector[0]
+        else:
+            target_prefix = self.mm_mapping.language_model[0]
+
+        punica_wrapper = self._get_punica_wrapper(target_prefix)
         assert punica_wrapper is not None
 
         punica_wrapper.update_metadata(
