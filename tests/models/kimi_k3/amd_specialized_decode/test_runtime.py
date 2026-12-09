@@ -690,7 +690,7 @@ def _decode(monkeypatch, mode=CUDAGraphMode.FULL, md=None, q=4, mla_prefix=""):
     monkeypatch.setattr(SpecializedDecode, "_kv_key", lambda self: (1, 2))
     context = SimpleNamespace(
         cudagraph_runtime_mode=mode,
-        attn_backends=_kda_metadata() if md is None else md,
+        attn_metadata=_kda_metadata() if md is None else md,
     )
     monkeypatch.setattr(decode_mod, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(decode_mod, "get_forward_context", lambda: context)
