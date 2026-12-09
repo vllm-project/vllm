@@ -62,6 +62,7 @@ from .rebalance_execute import (
     move_from_buffer,
     rearrange_expert_weights_inplace,
 )
+from .replica_locality import ReplicaLocality, order_replicas_by_locality
 
 logger = init_logger(__name__)
 
@@ -251,6 +252,16 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with `dbo_current_ubatch_id()`.
     """
+    replica_locality: ReplicaLocality | None = None
+    """This rank's place in the EP group when `eplb_config.replica_locality`
+    is enabled; `None` otherwise."""
+    logical_local_replica_count: torch.Tensor | None = None
+    """
+    Number of preferred (nearby) replicas at the front of each row of this
+    rank's `logical_to_physical_map`. `None` when replica locality is off.
+
+    Shape: (num_moe_layers, num_logical_experts)
+    """
 
     def _commit_eplb_maps_for_layer(
         self,
@@ -278,6 +289,9 @@ class EplbModelState:
 
         num_logical_experts = self.logical_to_physical_map.shape[1]
         new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
+        new_logical = _commit_local_replica_count(
+            self, new_logical, new_replica_count, layer
+        )
         # Commit logical_to_physical_map
         _pad_out_tensor(src=new_logical, dst=self.logical_to_physical_map[layer])
 
@@ -313,6 +327,7 @@ class EplbModelState:
 
         num_logical_experts = self.logical_to_physical_map.shape[1]
         new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
+        new_logical = _commit_local_replica_count(self, new_logical, new_replica_count)
         # Commit logical_to_physical_map
         _pad_out_tensor(
             src=new_logical,
@@ -586,6 +601,17 @@ class EplbState:
             .contiguous()
         )
 
+        replica_locality = self._build_replica_locality(model)
+        logical_local_replica_count: torch.Tensor | None = None
+        if replica_locality is not None:
+            reordered_map, local_count = order_replicas_by_locality(
+                logical_to_physical_map.cpu(),
+                logical_replica_count.cpu(),
+                replica_locality,
+            )
+            logical_to_physical_map = reordered_map.to(self.device)
+            logical_local_replica_count = local_count.to(self.device)
+
         expert_load_pass_buffer = torch.zeros(
             (model.num_moe_layers, physical_expert_capacity),
             dtype=torch.int32,
@@ -625,7 +651,9 @@ class EplbState:
             logical_to_physical_map,
             logical_replica_count,
         )
-        self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        self._propagate_shared_tensors(
+            model, num_unpadded_tokens_tensors, logical_local_replica_count
+        )
 
         backend = self.parallel_config.eplb_config.communicator
         assert backend is not None, (
@@ -667,8 +695,47 @@ class EplbState:
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
+            replica_locality=replica_locality,
+            logical_local_replica_count=logical_local_replica_count,
         )
         self.model_states[hash_config_cached(model_config)] = model_state
+
+    def _build_replica_locality(
+        self, model: MixtureOfExperts
+    ) -> ReplicaLocality | None:
+        """Describe this rank's place in the EP group for replica selection.
+
+        Returns `None` when `eplb_config.replica_locality` is `"none"` or
+        cannot help. Collective over the EP group when it returns a value.
+        """
+        mode = self.parallel_config.eplb_config.replica_locality
+        if mode == "none":
+            return None
+        if self.parallel_config.enable_elastic_ep:
+            logger.warning_once(
+                "EPLB replica_locality=%s is not supported with elastic EP "
+                "yet; hashing over all replicas instead.",
+                mode,
+            )
+            return None
+        all2all_backend = self.parallel_config.all2all_backend
+        if all2all_backend in ("allgather_reducescatter", "naive"):
+            # Every rank already receives every token, so preferring nearby
+            # replicas saves no traffic and can only skew per-replica load.
+            logger.warning_once(
+                "EPLB replica_locality=%s has no effect with the %s all2all "
+                "backend; hashing over all replicas instead.",
+                mode,
+                all2all_backend,
+            )
+            return None
+        ep_group = get_ep_group()
+        return ReplicaLocality(
+            mode=mode,
+            ep_rank=ep_group.rank_in_group,
+            num_local_physical_experts=model.num_local_physical_experts,
+            rank_to_node=_rank_to_node(ep_group.cpu_group),
+        )
 
     def prepare_forward(
         self,
@@ -946,6 +1013,7 @@ class EplbState:
         self,
         model: "MixtureOfExperts",  # type: ignore[name-defined]
         num_unpadded_tokens_tensors: list[torch.Tensor],
+        logical_local_replica_count: torch.Tensor | None = None,
     ) -> None:
         """Propagate shared tensors to every `EplbLayerState`.
 
@@ -957,9 +1025,11 @@ class EplbState:
         Must be called after `model.set_eplb_state` so that each
         layer's `eplb_state` is already populated.
         """
+        # Keep the layer index: logical_local_replica_count is per layer, in
+        # the same order MixtureOfExperts.set_eplb_state slices the maps.
         layer_states = [
-            layer.eplb_state
-            for layer in model.moe_layers
+            (layer_idx, layer.eplb_state)
+            for layer_idx, layer in enumerate(model.moe_layers)
             if hasattr(layer, "eplb_state")
             and isinstance(layer.eplb_state, EplbLayerState)
         ]
@@ -969,10 +1039,15 @@ class EplbState:
                 (), dtype=torch.bool, device=self.device
             )
 
-        for ls in layer_states:
+        for layer_idx, ls in layer_states:
             if ls is not None:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+                ls.logical_local_replica_count = (
+                    None
+                    if logical_local_replica_count is None
+                    else logical_local_replica_count[layer_idx]
+                )
 
     def rearrange(
         self,
@@ -1326,6 +1401,9 @@ class EplbState:
             physical_to_logical_map.cpu(),
             eplb_model_state.model.num_logical_experts,
         )
+        logical_to_physical_map_cpu = _commit_local_replica_count(
+            eplb_model_state, logical_to_physical_map_cpu, logical_replica_count_cpu
+        )
 
         max_num_replicas = eplb_model_state.logical_to_physical_map.shape[-1]
         num_replicas = logical_to_physical_map_cpu.shape[-1]
@@ -1396,6 +1474,9 @@ class EplbLayerState:
     expert_load_view: torch.Tensor | None = None
     logical_to_physical_map: torch.Tensor | None = None
     logical_replica_count: torch.Tensor | None = None
+    logical_local_replica_count: torch.Tensor | None = None
+    """Preferred-replica counts for this layer, or `None` when replica
+    locality is off. Shared with `EplbModelState`."""
     should_record_tensor: torch.Tensor | None = None
     """
     Shared scalar bool tensor controlling whether to accumulate expert load
@@ -1537,6 +1618,59 @@ def compute_logical_maps(
     if per_layer:
         return logical_to_physical_map_out.squeeze(0), logical_replica_count.squeeze(0)
     return logical_to_physical_map_out, logical_replica_count
+
+
+def _rank_to_node(pg: ProcessGroup | StatelessProcessGroup) -> torch.Tensor:
+    """Node id (0 .. num_nodes - 1) of every rank in `pg`.
+
+    Collective: every rank must call it. It runs one `in_the_same_node_as`
+    per node, and every rank sees the same answers, so all ranks take the
+    same path through the loop.
+    """
+    if isinstance(pg, ProcessGroup):
+        world_size = torch.distributed.get_world_size(group=pg)
+    else:
+        world_size = pg.world_size
+    rank_to_node = [-1] * world_size
+    num_nodes = 0
+    for rank in range(world_size):
+        if rank_to_node[rank] != -1:
+            continue
+        same_node = in_the_same_node_as(pg, rank) if world_size > 1 else [True]
+        for other_rank, is_same_node in enumerate(same_node):
+            if is_same_node and rank_to_node[other_rank] == -1:
+                rank_to_node[other_rank] = num_nodes
+        num_nodes += 1
+    return torch.tensor(rank_to_node, dtype=torch.int64)
+
+
+def _commit_local_replica_count(
+    model_state: EplbModelState,
+    new_logical: torch.Tensor,
+    new_replica_count: torch.Tensor,
+    layer: int | None = None,
+) -> torch.Tensor:
+    """Apply replica locality to freshly computed CPU logical maps.
+
+    Copies the new preferred-replica counts into `model_state` (one layer, or
+    all layers when `layer` is `None`) and returns `new_logical` with
+    each row ordered closest-first. A no-op when replica locality is off.
+    """
+    locality = model_state.replica_locality
+    if locality is None:
+        return new_logical
+    new_logical, new_local_count = order_replicas_by_locality(
+        new_logical, new_replica_count, locality
+    )
+    dst = model_state.logical_local_replica_count
+    assert dst is not None
+    if layer is not None:
+        dst = dst[layer]
+    assert new_local_count.shape == dst.shape
+    if PIN_MEMORY:
+        new_local_count = new_local_count.pin_memory()
+    dst.copy_(new_local_count, non_blocking=True)
+    return new_logical
 
 
 def _pad_out_tensor(src: torch.Tensor, dst: torch.Tensor) -> None:
