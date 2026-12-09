@@ -18,14 +18,16 @@ from compressed_tensors.quantization import (
 
 from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import load_model_without_vllm_runner
-from vllm.config import VllmConfig, set_current_vllm_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
-    Fp8BlockScaledMMLinearKernel,
+    Fp8BlockLinearKernel,
+    TorchW8A16Fp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
@@ -67,6 +69,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
+from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 
 # AITER only supports per-channel-per-channel INT8 gemm
@@ -357,6 +360,68 @@ def test_compressed_tensors_fp8(monkeypatch, dist_init, workspace_init):
     assert torch.isfinite(logits).all()
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="TorchW8A16Fp8LinearKernel serves FP8 weight-only on ROCm",
+)
+@pytest.mark.parametrize("strategy", ["channel", "tensor"])
+@pytest.mark.parametrize(
+    "widths,k", [([768, 768], 1536), ([512, 256], 1024), ([1024], 384)]
+)
+@override_parallel_groups(SingleRankGroup())
+def test_compressed_tensors_w8a16_fp8_torch_kernel(
+    default_vllm_config, strategy, widths, k
+):
+    """FP8 weight-only checkpoints dequantize the (K, N) weight the scheme
+    hands over, scaling each output channel. The square fused layer catches a
+    scale applied along K, which a shape check would miss."""
+    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    n = sum(widths)
+    weights = QuantizationArgs(
+        num_bits=8, type="float", strategy=strategy, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "float-quantized", "config_groups": {}}
+    )
+    scheme = config._get_scheme_from_parts(weights, None)
+    assert isinstance(scheme, CompressedTensorsW8A16Fp8)
+
+    set_random_seed(0)
+    layer = torch.nn.Module()
+    with torch.device(current_platform.device_type):
+        scheme.create_weights(
+            layer,
+            input_size_per_partition=k,
+            output_partition_sizes=widths,
+            input_size=k,
+            output_size=n,
+            params_dtype=torch.bfloat16,
+            weight_loader=None,
+        )
+        if strategy == "channel":
+            layer.weight_scale.copy_(torch.rand(n, 1) * 1e-2 + 1e-3)
+            channel_scale = layer.weight_scale.view(-1)
+        else:
+            shard_scales = torch.rand(len(widths)) * 1e-2 + 1e-3
+            layer.weight_scale.copy_(shard_scales)
+            channel_scale = shard_scales.repeat_interleave(torch.tensor(widths))
+        layer.weight.copy_(torch.randn(n, k).to(torch.float8_e4m3fn))
+        x = torch.randn(16, k, dtype=torch.bfloat16)
+    assert isinstance(scheme.linear_kernel, TorchW8A16Fp8LinearKernel)
+    ref_weight = layer.weight.float() * channel_scale[:, None]
+
+    scheme.process_weights_after_loading(layer)
+
+    assert layer.weight.shape == (n, k)
+    assert torch.equal(layer.weight, ref_weight.to(torch.bfloat16))
+    torch.testing.assert_close(
+        scheme.apply_weights(layer, x).float(),
+        x.float() @ ref_weight.t(),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
 def test_compressed_tensors_w8a8_fp8_moe_forwards_swiglu_params():
     quant_method = object.__new__(CompressedTensorsW8A8Fp8MoEMethod)
     quant_method.input_quant = QuantizationArgs(
@@ -589,11 +654,11 @@ def test_compressed_tensors_fp8_block_enabled(
     assert isinstance(qkv_proj.quant_method, CompressedTensorsLinearMethod)
     assert isinstance(qkv_proj.scheme, CompressedTensorsW8A8Fp8)
     if linear_backend == "marlin":
-        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFp8LinearKernel)
         assert qkv_proj.weight.dtype is torch.int32
         assert qkv_proj.weight_scale.dtype is qkv_proj.orig_dtype
     else:
-        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockLinearKernel)
         assert qkv_proj.weight.dtype is fp8_dtype
         assert qkv_proj.weight_scale.dtype is torch.float32
     assert len(qkv_proj.weight.shape) == 2
