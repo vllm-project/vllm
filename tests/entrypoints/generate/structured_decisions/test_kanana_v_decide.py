@@ -363,8 +363,8 @@ def test_max_options_follows_the_config(tokenizer):
     assert strategy.limits().max_options == 4096
 
 
-@pytest.mark.parametrize("value", [0, 1, -5, "4096", 4096.0, True, [4096]])
-def test_max_options_must_be_an_integer_of_at_least_two(tokenizer, value):
+@pytest.mark.parametrize("value", [0, 64, 1023, "4096", 4096.0, True, [4096]])
+def test_max_options_only_raises_the_limit(tokenizer, value):
     with pytest.raises(ValueError, match="decision_max_options"):
         make_strategy(tokenizer, decision_max_options=value)
 
