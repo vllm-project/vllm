@@ -6452,7 +6452,27 @@ async fn openai_rejects_null_return_activation_scores() {
         /v1/completions null: 400 Bad Request "body.return_activation_scores"
         /v1/chat/completions omitted: 200 OK null
         /v1/chat/completions false: 200 OK null
-        /v1/chat/completions null: 400 Bad Request "body.return_activation_scores""#]].assert_eq(&results.join("\n"));
+        /v1/chat/completions null: 400 Bad Request "body.return_activation_scores""#]]
+    .assert_eq(&results.join("\n"));
+}
+
+/// Render, which cannot return scores, keeps the sampling parameters it
+/// rendered before activation monitors existed: no `return_activation_scores`.
+#[tokio::test]
+async fn render_omits_return_activation_scores() {
+    let mut app = test_render_app();
+    let mut rendered = Vec::new();
+    for endpoint in ["/v1/completions", "/v1/chat/completions"] {
+        let body = openai_request_body(endpoint, json!({"max_tokens": 8}));
+        let (status, json) = post_json(&mut app, &format!("{endpoint}/render"), body).await;
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {json}");
+        let generate = if json.is_array() { &json[0] } else { &json };
+        rendered.push(format!("{endpoint}: {}", generate["sampling_params"]));
+    }
+    expect_test::expect![[r#"
+        /v1/completions: {"max_tokens":8,"ignore_eos":false}
+        /v1/chat/completions: {"max_tokens":8,"ignore_eos":false}"#]]
+    .assert_eq(&rendered.join("\n"));
 }
 
 /// Activation scores follow the metadata gating of `token_ids`: with hidden
