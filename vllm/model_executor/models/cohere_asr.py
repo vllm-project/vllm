@@ -2000,6 +2000,11 @@ class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessing
             audios = mm_items.get_items("audio", AudioProcessorItems)
             audio_len = audios.get_audio_length(item_idx)
             num_tokens = self.info.get_num_audio_tokens(num_samples=audio_len)
+            if num_tokens == 0:
+                raise ValueError(
+                    f"The audio (len={audio_len}) is too short "
+                    "to be represented inside the model"
+                )
             return [0] * num_tokens
 
         return [

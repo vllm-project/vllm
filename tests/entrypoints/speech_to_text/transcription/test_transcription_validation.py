@@ -6,6 +6,7 @@ from io import BytesIO
 
 import httpx
 import numpy as np
+import openai
 import pytest
 import soundfile as sf
 import transformers
@@ -496,3 +497,21 @@ async def test_diarized_json_stream_matches_non_stream(mary_had_lamb):
             usage_before,
             await transcription_token_usage(remote_server),
         )
+
+
+@pytest.mark.asyncio
+async def test_cohere_asr_rejects_too_short_audio():
+    """Audio shorter than one encoder frame has nothing to transcribe, so the
+    request must fail as a client error, not as a server error."""
+    model_name = "AI71ai/Sirocco-ASR-v1"
+    too_short = BytesIO()
+    sf.write(too_short, np.zeros(100, dtype=np.float32), 16000, format="WAV")
+    too_short.seek(0)
+    too_short.name = "too_short.wav"
+    server_args = ["--enforce-eager", *ROCM_EXTRA_ARGS]
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
+        client = remote_server.get_async_client()
+        with pytest.raises(openai.BadRequestError, match="too short"):
+            await client.audio.transcriptions.create(
+                model=model_name, file=too_short, language="en", temperature=0.0
+            )
