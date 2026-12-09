@@ -211,7 +211,7 @@ class HybridStep:
         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
         prefix_sum, hidden = x, None
         try:
-            for layer, backend in zip(runtime.layers, step.backends):
+            for layer, md in zip(runtime.layers, step.metadata):
                 index = layer.layer_idx
                 hidden, prefix_sum, residual = layer._pre_attn_norm(
                     hidden, residual, prefix_sum
@@ -219,7 +219,7 @@ class HybridStep:
                 attention = runtime.attention.get(index)
                 if attention is not None and b in attention.wide:
                     caches = _caches(layer)
-                    hidden = attention.run_wide(hidden, caches, backend, slots, q)
+                    hidden = attention.run_wide(hidden, caches, md, slots, q)
                 else:
                     hidden = all_reduce(layer._run_self_attn(positions, hidden))
                 hidden, prefix_sum, residual = layer._post_attn_norm(
