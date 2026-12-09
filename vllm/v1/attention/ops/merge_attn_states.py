@@ -111,16 +111,6 @@ def merge_attn_states(
             When provided, output must be FP8 dtype.
 
     """
-    assert (
-        output.stride(2) == 1
-        and prefix_output.stride(2) == 1
-        and suffix_output.stride(2) == 1
-    ), (
-        "merge_attn_states requires contiguous last dimension (stride(2) == 1), "
-        f"got output={output.stride(2)}, prefix={prefix_output.stride(2)}, "
-        f"suffix={suffix_output.stride(2)}"
-    )
-
     # NOTE(DefTruth): Currently, custom merge_attn_states CUDA kernel
     # does not support FP8 dtype for inputs, fallback to use Triton kernel.
     # However, when output_scale is provided, the inputs are still BF16/FP16
@@ -136,14 +126,23 @@ def merge_attn_states(
 
     # NOTE(DefTruth): Currently, custom merge_attn_states CUDA
     # kernel load/store 128b(16 bytes) per memory issue within
-    # thread. Namely, the headsize(headdim) and token/head strides
-    # must be multiples of pack_size based on input dtype
-    # (float32 -> 4, half/bfloat16 -> 8).
+    # thread. Namely, the headsize(headdim), base pointers, and
+    # token/head strides must satisfy pack_size alignment based on
+    # input dtype (float32 -> 4, half/bfloat16 -> 8).
     def supported_headdim_and_strides(
         out: torch.Tensor, prefix: torch.Tensor, suffix: torch.Tensor
     ) -> bool:
         pack_size = 4 if prefix.dtype == torch.float32 else 8
         if prefix.shape[2] % pack_size != 0:
+            return False
+        if out.stride(2) != 1 or prefix.stride(2) != 1 or suffix.stride(2) != 1:
+            return False
+        out_align = pack_size * out.element_size()
+        if (
+            prefix.data_ptr() % 16 != 0
+            or suffix.data_ptr() % 16 != 0
+            or out.data_ptr() % out_align != 0
+        ):
             return False
         for t in (out, prefix, suffix):
             if t.stride(0) % pack_size != 0 or t.stride(1) % pack_size != 0:

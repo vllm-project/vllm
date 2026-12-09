@@ -11,6 +11,7 @@ from vllm._custom_ops import (
     scaled_fp8_quant,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.ops.merge_attn_states import _merge_attn_states_torch
 from vllm.v1.attention.ops.triton_merge_attn_states import (
     merge_attn_states as merge_attn_states_triton,
 )
@@ -183,15 +184,19 @@ def test_merge_attn_states_strided_views(merge_fn, layout, output_dtype) -> None
             num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
         )
 
+    prefill = num_tokens // 2
     ref_output = torch.empty(
         num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
     )
-    ref_output, ref_lse = merge_attn_states_torch(
+    ref_lse = torch.empty(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+    _merge_attn_states_torch(
         ref_output,
         prefix_output.contiguous(),
         prefix_lse,
         suffix_output.contiguous(),
         suffix_lse,
+        ref_lse,
+        prefill_tokens_with_context=prefill,
     )
 
     output_lse = torch.empty(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
@@ -202,26 +207,13 @@ def test_merge_attn_states_strided_views(merge_fn, layout, output_dtype) -> None
         suffix_output,
         suffix_lse,
         output_lse,
-        prefill_tokens_with_context=num_tokens // 2,
+        prefill_tokens_with_context=prefill,
     )
 
-    # For tokens >= prefill_tokens_with_context, output must equal suffix_output;
-    # for tokens < prefill_tokens_with_context, output must match merged reference.
-    prefill = num_tokens // 2
     atol = 1e-2 if output_dtype == torch.bfloat16 else 1e-3
     rtol = 1e-2 if output_dtype == torch.bfloat16 else 1e-3
-    torch.testing.assert_close(
-        output[:prefill], ref_output[:prefill], atol=atol, rtol=rtol
-    )
-    torch.testing.assert_close(
-        output[prefill:], suffix_output[prefill:], atol=0, rtol=0
-    )
-    torch.testing.assert_close(
-        output_lse[:, :prefill], ref_lse[:, :prefill], atol=1e-3, rtol=1e-3
-    )
-    torch.testing.assert_close(
-        output_lse[:, prefill:], suffix_lse[:, prefill:], atol=0, rtol=0
-    )
+    torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
+    torch.testing.assert_close(output_lse, ref_lse, atol=1e-3, rtol=1e-3)
     if sibling_guard is not None:
         assert torch.all(sibling_guard == 7.0), (
             "merge_attn_states corrupted adjacent elements outside the target view"

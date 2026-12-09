@@ -1,6 +1,7 @@
-#include <optional>
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <optional>
 
 #include "../torch_utils.h"
 #include "../dispatch_utils.h"
@@ -302,6 +303,12 @@ void merge_attn_states_launcher(
   const uint pack_size = 16 / sizeof(scalar_t);
   STD_TORCH_CHECK(head_size % pack_size == 0,
                   "headsize must be multiple of pack_size:", pack_size);
+  const size_t out_align = pack_size * output.element_size();
+  STD_TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(prefix_output.data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(suffix_output.data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(output.data_ptr()) % out_align == 0,
+      "merge_attn_states CUDA kernel requires aligned tensor base pointers");
   STD_TORCH_CHECK(prefix_token_stride % pack_size == 0 &&
                       prefix_head_stride % pack_size == 0 &&
                       suffix_token_stride % pack_size == 0 &&
