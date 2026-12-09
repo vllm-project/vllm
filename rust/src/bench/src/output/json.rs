@@ -767,15 +767,9 @@ pub fn compute_result_filename(config: &BenchConfig, model_id: &str, current_dt:
         )
     };
 
-    if let Some(ref explicit) = config.result_filename {
-        if let Some(ref dir) = config.result_dir {
-            return format!("{dir}/{explicit}");
-        }
-        return explicit.clone();
-    }
-
+    let file_name = config.result_filename.clone().unwrap_or(file_name);
     if let Some(ref dir) = config.result_dir {
-        format!("{dir}/{file_name}")
+        std::path::Path::new(dir).join(file_name).to_string_lossy().into_owned()
     } else {
         file_name
     }
@@ -989,6 +983,17 @@ mod tests {
                 format!("openai-{expected}-model-dt.json")
             );
         }
+    }
+
+    #[test]
+    fn test_absolute_result_filename_overrides_result_dir() {
+        let filename = std::path::absolute("out.json").unwrap();
+        let filename = filename.to_str().unwrap();
+        let config = config(&["--result-dir", "results", "--result-filename", filename]);
+        assert_eq!(
+            compute_result_filename(&config, "org/model", "dt"),
+            filename
+        );
     }
 
     /// Sweep points and repeated runs must not overwrite each other, and
