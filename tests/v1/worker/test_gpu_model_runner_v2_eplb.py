@@ -87,6 +87,7 @@ def _make_runner(**overrides: Any) -> Any:
         load_config=runner.load_config,
         model_config=runner.model_config,
         num_spec_tokens_for_verification=0,
+        activation_monitor_config=None,
     )
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
