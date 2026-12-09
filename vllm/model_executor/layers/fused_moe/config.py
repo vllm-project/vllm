@@ -1216,10 +1216,12 @@ def fp8_w8a8_moe_quant_config(
     gemm1_clamp_limit: float | None = None,
     *,
     weight_key: QuantKey | None = None,
+    activation_keys: tuple[QuantKey | None, QuantKey | None] | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for FP8 activations and weights.
 
     Supply the logical weight key if the runtime scales use a packed format.
+    Supply both activation keys if the GEMMs use different activation formats.
     """
     fp8_dtype = current_platform.fp8_dtype()
     activation_shape, weight_shape = _quant_flags_to_group_shape(
@@ -1230,6 +1232,7 @@ def fp8_w8a8_moe_quant_config(
         weight_dtype=fp8_dtype,
         activation_group_shape=activation_shape,
         weight_group_shape=weight_shape,
+        activation_key=activation_keys,
         weight_key=weight_key,
         w1_scale=w1_scale,
         g1_alphas=g1_alphas,
@@ -1694,16 +1697,21 @@ def int4_w4afp8_moe_quant_config(
     block_shape: list[int] | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and int4 weights."""
-    return FusedMoEQuantConfig.make(
-        torch.float8_e4m3fn,  # quant dtype for activations
+    activation_dtype = torch.float8_e4m3fn
+    activation_shape, weight_shape = _quant_flags_to_group_shape(
+        activation_dtype, per_act_token_quant, per_out_ch_quant, block_shape
+    )
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype=activation_dtype,
+        weight_dtype="int4",
+        activation_group_shape=activation_shape,
+        weight_group_shape=weight_shape,
+        # CUTLASS packs the group scales and supplies channel scales separately.
+        weight_key=kInt4Static,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         g1_alphas=g1_alphas,
         g2_alphas=g2_alphas,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
-        block_shape=block_shape,
-        weight_dtype="int4",  # weight dtype for weights
     )
 
 

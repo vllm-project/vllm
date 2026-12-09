@@ -28,6 +28,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     create_fp8_quant_key,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
 )
 from vllm.model_executor.utils import (
@@ -610,6 +611,7 @@ def make_fp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
             block_shape=block_shape,
+            activation_keys=(kFp8DynamicTokenSym, None),
         )
 
     # MARLIN and CPU (W8A16) are mixed precision W8A16 configs.

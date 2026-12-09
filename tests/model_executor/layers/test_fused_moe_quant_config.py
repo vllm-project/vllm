@@ -46,6 +46,10 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     make_nvfp4_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.oracle.w4a8 import (
+    W4A8MoeBackend,
+    make_w4a8_moe_quant_config,
+)
 from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     make_w4a8_int8_moe_quant_config,
 )
@@ -430,6 +434,24 @@ def test_deepgemm_mxfp4_config_uses_native_fp8_activations() -> None:
 
 
 @pytest.mark.parametrize(
+    "backend",
+    [
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM,
+    ],
+)
+def test_flashinfer_moe_ep_mxfp4_schema_records_unquantized_inputs(
+    backend: Mxfp4MoeBackend,
+) -> None:
+    config = make_mxfp4_moe_quant_config(backend, _scale(), _scale())
+
+    assert config is not None
+    assert config.quant_dtype is None
+    assert config.quant_schema.activation_key is None
+    assert config.quant_schema.weight_key == kMxfp4Static
+
+
+@pytest.mark.parametrize(
     "backend", [Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM]
 )
 def test_deepgemm_fp8_schema_uses_logical_key_for_packed_scales(
@@ -443,6 +465,18 @@ def test_deepgemm_fp8_schema_uses_logical_key_for_packed_scales(
     assert config.quant_schema.weight_key == kFp8Static128BlockSym
     assert config.quant_schema.activation_key == kFp8Dynamic128Sym
     assert config.w1_scale is config.w2_scale is packed_scale
+
+
+def test_cpu_w8a8_schema_records_activation_keys_per_gemm() -> None:
+    scale = _scale()
+    config = make_fp8_moe_quant_config(
+        Fp8MoeBackend.CPU_W8A8, scale, scale, None, None, block_shape=[128, 128]
+    )
+
+    assert config.quant_schema.a1_key == kFp8DynamicTokenSym
+    assert config.quant_schema.a2_key is None
+    assert config.quant_schema.weight_key == kFp8Static128BlockSym
+    assert config.block_shape == [128, 128]
 
 
 @pytest.mark.parametrize(
@@ -589,6 +623,20 @@ def test_opaque_legacy_weight_dtype_is_not_dropped(codec: str) -> None:
     assert config.quant_schema.weight_key is None
     assert config.quant_schema.weight_quant_dtype is None
     assert config.weight_quant_dtype == codec
+
+
+def test_cutlass_w4a8_fp8_schema_preserves_logical_key_for_packed_scales() -> None:
+    packed_scale = torch.empty(1, dtype=torch.float8_e4m3fn)
+    channel_scale = _scale()
+    config = make_w4a8_moe_quant_config(
+        W4A8MoeBackend.CUTLASS, packed_scale, packed_scale, channel_scale, channel_scale
+    )
+
+    assert config.quant_schema.weight_key == kInt4Static
+    assert config.quant_schema.activation_key == kFp8DynamicTokenSym
+    assert config.per_out_ch_quant
+    assert config.w1_scale is config.w2_scale is packed_scale
+    assert config.g1_alphas is config.g2_alphas is channel_scale
 
 
 @pytest.mark.parametrize(

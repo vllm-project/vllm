@@ -2276,8 +2276,8 @@ def make_mxfp4_moe_quant_config(
     the `deferred_activation_key` of AITER_MXFP4_BF16 experts; the user override
     applies to `activation_key` here as it does there."""
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
-        # The megakernel quantizes activations itself and owns its scales.
-        return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
+        # The megakernel receives BF16 and quantizes activations internally.
+        return FusedMoEQuantConfig.make(weight_dtype="mxfp4")
     if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
