@@ -105,15 +105,19 @@ class MLPProbe(nn.Module):
         super().__init__()
         self.norm = norm
         self.compute_dtype = compute_dtype
-        self.feature = nn.Linear(*tensors["feature.weight"].shape[::-1])
-        self.readout = nn.Linear(*tensors["readout.weight"].shape[::-1])
+        # Explicit dtypes, so neither layer follows torch's default dtype.
+        self.feature = nn.Linear(
+            *tensors["feature.weight"].shape[::-1], dtype=compute_dtype
+        )
+        self.readout = nn.Linear(
+            *tensors["readout.weight"].shape[::-1], dtype=torch.float32
+        )
         self.feature.load_state_dict(
             {"weight": tensors["feature.weight"], "bias": tensors["feature.bias"]}
         )
         self.readout.load_state_dict(
             {"weight": tensors["readout.weight"], "bias": tensors["readout.bias"]}
         )
-        self.feature.to(compute_dtype)
 
     def forward(self, taps: list[torch.Tensor]) -> torch.Tensor:
         (x,) = taps
