@@ -64,6 +64,8 @@ class OffloadingConnectorWorker:
         # job_id -> req_id for in-flight loads (None for sync loads).
         self._load_jobs: dict[int, ReqId | None] = {}
         self._failed_recving: set[ReqId] = set()
+        # Loads rejected at submit time, reported on the next get_finished().
+        self._rejected_loads: set[ReqId] = set()
         self._unsubmitted_store_jobs: list[
             tuple[int, GPULoadStoreSpec, LoadStoreSpec]
         ] = []
@@ -258,8 +260,8 @@ class OffloadingConnectorWorker:
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             assert isinstance(src_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
-            success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
-            assert success
+            if not self.worker.submit_store(job_id, device_ptrs, dst_spec):
+                self._connector_worker_meta.mark_completed(job_id, success=False)
         self._unsubmitted_store_jobs.clear()
 
         if kv_connector_metadata.jobs_to_flush:
@@ -272,8 +274,8 @@ class OffloadingConnectorWorker:
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             assert isinstance(src_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
-            success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
-            assert success
+            if not self.worker.submit_store(job_id, device_ptrs, dst_spec):
+                self._connector_worker_meta.mark_completed(job_id, success=False)
         self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
@@ -290,7 +292,16 @@ class OffloadingConnectorWorker:
             else:
                 self._load_jobs[job_id] = entry.req_id
                 success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
-            assert success
+            if success:
+                continue
+            self._load_jobs.pop(job_id, None)
+            self._connector_worker_meta.mark_completed(job_id, success=False)
+            if entry.sync:
+                # Its request runs this step on unloaded KV; fail loudly.
+                raise RuntimeError(f"KV offload sync load job {job_id} failed")
+            assert entry.req_id is not None
+            self._failed_recving.add(entry.req_id)
+            self._rejected_loads.add(entry.req_id)
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
@@ -319,7 +330,8 @@ class OffloadingConnectorWorker:
 
         """
         assert self.worker is not None
-        finished_recving: set[str] = set()
+        finished_recving: set[str] = set(self._rejected_loads)
+        self._rejected_loads.clear()
         for transfer_result in self.worker.get_finished():
             job_id = transfer_result.job_id
             is_load = job_id in self._load_jobs
