@@ -693,6 +693,10 @@ class Attention(nn.Module, AttentionLayerBase):
                 if self.is_draft_layer
                 else vllm_config.cache_config.skip_page_size_padded
             )
+            # Without a shared page, prefer a block that divides the primary
+            # block: ``unify`` pads any other block's page, and a padded page
+            # disables fine-grained prefix-cache hits on this group.
+            divisor_of = None if shared_page else block_size
             # The backend owns its packing
             kv_cache_spec = self.attn_backend.customize_spec(
                 AttentionSpec(
@@ -705,19 +709,36 @@ class Attention(nn.Module, AttentionLayerBase):
                 )
             )
             sw_per_token = kv_cache_spec.real_page_size_bytes
+            if (
+                self.is_draft_layer
+                and (hybrid_page := vllm_config.cache_config.mamba_page_size_padded)
+                is not None
+                and sw_per_token * block_size > hybrid_page
+            ):
+                # A draft page larger than the hybrid page would pad every
+                # target page up to it. With a packed target KV dtype
+                # (UltraQuant, TurboQuant) the hybrid block is sized from the
+                # target alone, so fit the draft page inside the hybrid page.
+                shared_page = hybrid_page
             page_budget = shared_page or sw_per_token * block_size
-            # Without a shared page, prefer a block that divides the primary
-            # block: ``unify`` pads any other block's page, and a padded page
-            # disables fine-grained prefix-cache hits on this group.
             sw_block_size = _largest_kernel_block_within(
                 self.attn_backend,
                 sw_per_token,
                 page_budget,
                 block_size,
                 kv_cache_spec,
-                divisor_of=None if shared_page else block_size,
+                divisor_of=divisor_of,
                 layer_name=self.layer_name,
             )
+            if self.is_draft_layer and shared_page is not None:
+                logger.info_once(
+                    "Draft sliding-window layers use %d-token blocks so their "
+                    "%d B page fits the %d B hybrid page (manager block %d).",
+                    sw_block_size,
+                    sw_block_size * sw_per_token,
+                    shared_page,
+                    block_size,
+                )
             spec = AttentionSpec(
                 block_size=sw_block_size,
                 num_kv_heads=self.num_kv_heads,
