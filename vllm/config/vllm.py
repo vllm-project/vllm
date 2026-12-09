@@ -304,7 +304,7 @@ def enable_qk_norm_rope_kvcache(cfg: "VllmConfig") -> bool:
     """Enable fused QK-norm + RoPE/MRoPE + KV cache update with AITER."""
     from vllm._aiter_ops import rocm_aiter_ops
 
-    if not rocm_aiter_ops.is_enabled() or cfg.model_config is None:
+    if not rocm_aiter_ops.is_enabled():
         return False
     cc = cfg.compilation_config
     # Any RoPE fusion opt-in implies the RoPE kernel path. MRoPE still needs the

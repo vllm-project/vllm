@@ -930,6 +930,11 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
             else ()
         )
 
+        if config.model_config is None:
+            logger.warning_once(
+                "QK Norm+RoPE/MRoPE+KVCache fusion disabled for missing model_config."
+            )
+            return
         dtype = config.model_config.dtype
         if dtype not in (torch.bfloat16, torch.float16):
             logger.warning_once(
