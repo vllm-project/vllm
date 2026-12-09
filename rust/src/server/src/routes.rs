@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod abort_requests;
+mod anthropic;
 mod cache;
 mod checkpoint;
 mod collective_rpc;
@@ -46,12 +47,8 @@ const SCALE_OUT_DISABLED_MESSAGE: &str =
 
 /// Scale-out routes that Python registers together with
 /// `/inference/v1/generate` but the Rust frontend does not implement yet.
-const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] = &[
-    "/v1/messages/render",
-    "/v1/responses/render",
-    "/v1/chat/completions/derender",
-    "/v1/completions/derender",
-];
+const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] =
+    &["/v1/chat/completions/derender", "/v1/completions/derender"];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
     (
@@ -140,9 +137,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/v1/models", get(openai::list_models))
         .route("/v1/completions", post(openai::completions))
         .route("/v1/chat/completions", post(openai::chat_completions))
-        // TODO: implement the Anthropic Messages API.
-        .route("/v1/messages", post(not_supported))
-        .route("/v1/messages/count_tokens", post(not_supported))
         // TODO: implement batched chat completions.
         .route("/v1/chat/completions/batch", post(not_supported))
         // TODO: implement elastic EP scaling.
@@ -161,6 +155,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             "/generative_scoring",
             post(generative_scoring::generative_scoring),
         )
+        // Anthropic-compatible endpoints
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize));
@@ -189,7 +186,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         );
     }
 
-    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 4] = [
+    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 6] = [
         ("/inference/v1/generate", post(inference::generate)),
         (
             "/inference/v1/abort_requests",
@@ -202,6 +199,14 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         (
             "/v1/completions/render",
             post(render::render_completion::<AppState>),
+        ),
+        (
+            "/v1/messages/render",
+            post(render::render_messages::<AppState>),
+        ),
+        (
+            "/v1/responses/render",
+            post(render::render_responses::<AppState>),
         ),
     ];
     if gates.scale_out {

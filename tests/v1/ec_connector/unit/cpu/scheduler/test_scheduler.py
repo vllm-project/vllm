@@ -254,6 +254,23 @@ def test_repeated_reload_same_step_loads_once(monkeypatch):
     s.shutdown()
 
 
+def test_cancel_pending_load_unpins_cache_before_dispatch(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=2)
+    try:
+        _seed_cached(s, "a", n_blocks=2)
+        s.update_state_after_alloc(_Request([_Feature("a")]), 0)
+
+        assert s.cancel_pending_load("a")
+        assert not s.cancel_pending_load("a")
+        s.update_state_after_alloc(_Request([_Feature("b", length=2)]), 0)
+        meta = s.build_connector_meta(scheduler_output=None)
+
+        assert not meta.loads
+        assert "b" in meta.saves
+    finally:
+        s.shutdown()
+
+
 def test_load_not_emitted_for_uncached_entry(monkeypatch):
     """A feature that was never saved must not appear in meta.loads."""
     s = _make_scheduler(monkeypatch)
@@ -488,6 +505,89 @@ def test_has_pending_push_work_tracks_inflight_load(monkeypatch):
     s.update_connector_output(_WorkerOutput(loads=_load_ids(meta)))
     assert s.has_pending_push_work() is False
     s.shutdown()
+
+
+# ── reset ───────────────────────────────────────────────────────────────────
+
+
+def test_connector_reset_drops_ready_entries(monkeypatch):
+    """After a weight update the region's encodings are stale: a connector
+    reset must stop serving them and return their blocks."""
+    s = _make_scheduler(monkeypatch, num_blocks=2)
+    monkeypatch.setattr(ECCPUConnector, "_make_scheduler", lambda self, cfg: s)
+    connector = ECCPUConnector(create_ec_vllm_config(), ECConnectorRole.SCHEDULER)
+    _seed_cached(s, "a", n_blocks=2)
+
+    connector.reset()
+
+    assert connector.has_cache_item("a") is False
+    connector.update_state_after_alloc(_Request([_Feature("a")]), 0)
+    meta = connector.build_connector_meta(scheduler_output=None)
+    # No load of the stale copy; the re-encoded output is saved fresh instead.
+    assert meta.loads == {}
+    assert "a" in meta.saves
+    s.shutdown()
+
+
+def test_reset_does_not_serve_entries_in_flight_at_reset(monkeypatch):
+    """Entries held across a reset (a dispatched load, an unconfirmed save)
+    keep their blocks until released, then are dropped instead of served."""
+    s = _make_scheduler(monkeypatch, num_blocks=2)
+    _seed_cached(s, "loading", n_blocks=1)
+    s.update_state_after_alloc(_Request([_Feature("loading")]), 0)
+    s.update_state_after_alloc(_Request([_Feature("saving")]), 0)
+    meta = s.build_connector_meta(scheduler_output=None)
+    assert "saving" in meta.saves
+
+    s.reset()
+    assert _can_evict(s, "c", 1) is False  # both blocks still held
+
+    s.update_connector_output(_WorkerOutput(saves=["saving"], loads=_load_ids(meta)))
+    assert s.has_cache_item("loading") is False
+    assert s.has_cache_item("saving") is False
+    assert s.has_pending_push_work() is False
+    assert _can_evict(s, "d", 2) is True
+    s.shutdown()
+
+
+def _make_events_connector(monkeypatch, num_blocks: int) -> ECCPUConnector:
+    region = ECSharedRegion(
+        engine_id=str(uuid.uuid4()), num_blocks=num_blocks, block_size_bytes=_BS
+    )
+    monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
+    return ECCPUConnector(
+        create_ec_vllm_config(
+            ec_events_config=ECEventsConfig(enable_ec_cache_events=True)
+        ),
+        ECConnectorRole.SCHEDULER,
+    )
+
+
+def test_reset_drops_events_queued_before_it(monkeypatch):
+    """The engine publishes `AllECCleared` before draining connector events,
+    so a pre-reset `ECStored` drained afterwards would announce a stale entry."""
+    c = _make_events_connector(monkeypatch, num_blocks=1)
+    c.update_state_after_alloc(_Request([_Feature("A", length=1)]), 0)
+    c.build_connector_meta(scheduler_output=None)
+    c.update_connector_output(_WorkerOutput(saves=["A"]))  # queues ECStored
+
+    c.reset()
+    assert c.take_events() == []
+    c.shutdown()
+
+
+def test_reset_save_in_flight_reports_no_store(monkeypatch):
+    """A save dispatched before the reset and confirmed after it holds a
+    pre-reset embedding, so it must not be announced."""
+    c = _make_events_connector(monkeypatch, num_blocks=1)
+    c.update_state_after_alloc(_Request([_Feature("A", length=1)]), 0)
+    c.build_connector_meta(scheduler_output=None)
+
+    c.reset()
+    c.update_connector_output(_WorkerOutput(saves=["A"]))
+    assert c.take_events() == []
+    assert c.has_cache_item("A") is False
+    c.shutdown()
 
 
 # ── shutdown ────────────────────────────────────────────────────────────────

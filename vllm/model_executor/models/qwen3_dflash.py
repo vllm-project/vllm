@@ -563,7 +563,8 @@ class DFlashQwen3Model(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.embed_tokens is not None
-        embeds = self.embed_tokens(input_ids)
+        # A shared target embedding may be wider (Ergo embeds in fp32).
+        embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
             # Replace masked slots with the dedicated mask embedding.
             is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
@@ -907,8 +908,10 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         assert speculative_config is not None
         self.draft_model_config = speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
-        if getattr(self.config, "draft_vocab_size", None) is None:
-            self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
+        draft_vocab_size = getattr(self.config, "draft_vocab_size", None)
+        if draft_vocab_size is None:
+            draft_vocab_size = self.config.vocab_size
+            self.config.draft_vocab_size = draft_vocab_size
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = self.model_cls(
             vllm_config=vllm_config,
@@ -923,9 +926,10 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self.has_own_embed_tokens = embed_ownership is not False
         self.has_own_lm_head = lm_head_ownership is not False
         logit_scale = getattr(self.config, "logit_scale", 1.0)
-        self.lm_head: ParallelLMHead | None = (
+        # A draft that shares the target head leaves this unset until model loading.
+        self.lm_head: ParallelLMHead | None = (  # ty: ignore[incompatible-attribute-override]
             ParallelLMHead(  # type: ignore[assignment]
-                self.config.draft_vocab_size,
+                draft_vocab_size,
                 self.config.hidden_size,
                 quant_config=(
                     get_draft_quant_config(vllm_config)
@@ -938,13 +942,11 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             if lm_head_ownership is not False
             else None
         )
-        self.logits_processor = LogitsProcessor(
-            self.config.draft_vocab_size, scale=logit_scale
-        )
+        self.logits_processor = LogitsProcessor(draft_vocab_size, scale=logit_scale)
         target_vocab_size = vllm_config.model_config.get_vocab_size()
-        if self.config.draft_vocab_size != target_vocab_size:
+        if draft_vocab_size != target_vocab_size:
             self.draft_id_to_target_id = nn.Parameter(
-                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
+                torch.zeros(draft_vocab_size, dtype=torch.long),
                 requires_grad=False,
             )
         else:
