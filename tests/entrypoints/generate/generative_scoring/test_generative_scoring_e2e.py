@@ -111,6 +111,20 @@ class TestGenerativeScoringAPI:
         )
         assert response.status_code == 400
 
+    def test_rejects_out_of_range_data_parallel_rank(self, server: RemoteOpenAIServer):
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            headers={"X-data-parallel-rank": "1"},
+            json={
+                "model": MODEL_NAME,
+                "query": "Is Paris a city?",
+                "items": ["Paris"],
+                "label_token_ids": [9454, 2753],
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert "rank 1" in response.json()["error"]["message"]
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "label_token_ids,expected_status",

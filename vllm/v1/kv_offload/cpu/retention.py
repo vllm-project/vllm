@@ -131,6 +131,7 @@ class RetentionLeases:
                 self._compact_expiry_heap()
         # A refresh also covers keys this turn added to the session.
         for key, chunk in resident:
+            assert not chunk.invalidated
             if key not in lease.keys:
                 lease.keys.add(key)
                 self._key_to_leases.setdefault(key, set()).add(lease_id)
@@ -184,7 +185,9 @@ class RetentionLeases:
         now = time.monotonic()
         self.sweep_expired(now)
         resident = [
-            (key, chunk) for key in keys if (chunk := self._policy.get(key)) is not None
+            (key, chunk)
+            for key in keys
+            if (chunk := self._policy.get(key)) is not None and not chunk.invalidated
         ]
         for lease_id, ttl_s in retains.items():
             self._grant(lease_id, resident, now + ttl_s)
