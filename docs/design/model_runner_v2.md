@@ -199,6 +199,19 @@ Some attention backends also materialize derived state, such as scheduler metada
 
 For draft models that advance positions, the fused path is enabled only when every draft attention group declares `supports_draft_decode_metadata_update`. Otherwise, MRV2 falls back to rebuilding attention metadata between draft steps. Draft models that keep positions fixed do not require this update. Before enabling a backend, developers must audit all derived metadata, including state inherited from parent builders or owned by auxiliary attention backends.
 
+## Pipeline send overlap
+
+The CUDA NCCL PP transport copies each step's outputs into one of two reusable
+staging buffers on the producing stream and sends them on a separate stream.
+The next forward can overwrite its output storage while the send is in flight,
+including when CUDA graphs or auxiliary-state relays reuse that storage.
+CUDA events order staging-buffer reuse after the previous send, without a host
+wait in the execution path. Sleep and shutdown drain outstanding sends.
+
+This trades an extra device copy and two reusable staging slots per sending rank
+for communication/computation overlap. CPU, ROCm, downstream backends, and
+copy-engine transports retain their existing synchronization behavior.
+
 ## Development Philosophy
 
 MRV2 changes should meet a higher code quality bar. Features should be designed from first principles in the MRV2 design context, not ported from other model runners.

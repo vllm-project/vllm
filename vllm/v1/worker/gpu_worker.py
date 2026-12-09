@@ -322,6 +322,8 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        if self._pp_transport is not None:
+            self._pp_transport.wait_sends()
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -1500,10 +1502,9 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        # Wait for the previous step's sends so this forward pass cannot
-        # overwrite buffers they are still reading.
+        # Protect any storage still used by the transport.
         if self._pp_transport is not None:
-            self._pp_transport.wait_sends()
+            self._pp_transport.prepare_next_step()
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
@@ -1859,6 +1860,8 @@ class Worker(WorkerBase):
             self.model_runner.on_target_weights_replaced()
 
     def shutdown(self) -> None:
+        if (transport := getattr(self, "_pp_transport", None)) is not None:
+            transport.wait_sends()
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
             eplb_state := getattr(model_runner, "eplb_state", None)
         ) is not None:

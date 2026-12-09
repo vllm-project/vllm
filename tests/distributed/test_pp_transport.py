@@ -104,6 +104,8 @@ class PPTransportWorker:
         port: int,
         tp_size: int = 1,
         fabric: bool = False,
+        overwrite_outputs: bool = False,
+        graph_outputs: bool = False,
         transport: str = "copy_engine",
     ) -> None:
         """Every step's tensors flow through the chain with varying row
@@ -155,6 +157,21 @@ class PPTransportWorker:
                 broadcast = engines.broadcasts.get("tokens")
                 chain = engines
 
+            if first and graph_outputs:
+                value = torch.zeros((), device="cuda", dtype=torch.bfloat16)
+                graph_hidden = torch.empty(
+                    (cdiv(MAX_ROWS, tp_size), WIDTH),
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                graph_residual = torch.empty(
+                    (MAX_ROWS, WIDTH), device="cuda", dtype=torch.bfloat16
+                )
+                output_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(output_graph):
+                    graph_hidden.fill_(value + base)
+                    graph_residual.fill_(-value)
+
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
                 # Senders often lag (a receiver reading too early sees stale
@@ -183,12 +200,20 @@ class PPTransportWorker:
                     r = torch.full(
                         (rows, WIDTH), -sent, dtype=torch.bfloat16, device="cuda"
                     )
-                    chain.wait_sends()
+                    if graph_outputs:
+                        value.fill_(sent)
+                        output_graph.replay()
+                        h = graph_hidden[: cdiv(rows, tp_size)]
+                        r = graph_residual[:rows]
+                    chain.prepare_next_step()
                     chain.send({"hidden_states": h, "residual": r}, pp_group)
+                    if overwrite_outputs:
+                        h.fill_(-1000)
+                        r.fill_(-1000)
                     continue
                 received = chain.recv(pp_group).tensors
                 if not last:
-                    chain.wait_sends()
+                    chain.prepare_next_step()
                     chain.send({k: v + 1 for k, v in received.items()}, pp_group)
                     continue
                 hops = pp_size - 2
@@ -448,6 +473,20 @@ def test_copy_engine_tp2_pp2():
 @_multi_gpu(num_gpus=4)
 def test_nccl_tp2_pp2():
     _run_scenario("run_chain", 2, tp_size=2, copy_engines=False, transport="nccl")
+
+
+@_multi_gpu(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA send staging")
+@pytest.mark.parametrize("graph_outputs", [False, True])
+def test_nccl_send_preserves_reused_outputs(graph_outputs):
+    _run_scenario(
+        "run_chain",
+        2,
+        copy_engines=False,
+        transport="nccl",
+        overwrite_outputs=True,
+        graph_outputs=graph_outputs,
+    )
 
 
 @_multi_gpu(num_gpus=4)
