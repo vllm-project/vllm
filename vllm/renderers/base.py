@@ -76,6 +76,10 @@ if TYPE_CHECKING:
         ChatCompletionMessageParam,
         ConversationMessage,
     )
+    from vllm.renderers.fingerprint import (
+        RenderFingerprint,
+        RenderFingerprintSettings,
+    )
     from vllm.renderers.types import ChatTemplateConfig
 
 logger = init_logger(__name__)
@@ -138,6 +142,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self.tokenizer = tokenizer
         self.chat_template_config: ChatTemplateConfig | None = None
         self.mm_request_policy = MultiModalRequestPolicy()
+        self.fingerprint_settings: RenderFingerprintSettings | None = None
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -251,6 +256,20 @@ class BaseRenderer(ABC, Generic[_T]):
 
     def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
         self.mm_request_policy = policy
+
+    def set_fingerprint_settings(self, settings: "RenderFingerprintSettings") -> None:
+        """Give the renderer the server settings its fingerprint records."""
+        self.fingerprint_settings = settings
+        self.__dict__.pop("fingerprint", None)
+
+    @cached_property
+    def fingerprint(self) -> "RenderFingerprint | None":
+        """The render fingerprint (layout `rf1`), or None without one."""
+        from .fingerprint import compute_render_fingerprint
+
+        if self.fingerprint_settings is None:
+            return None
+        return compute_render_fingerprint(self, self.fingerprint_settings)
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.

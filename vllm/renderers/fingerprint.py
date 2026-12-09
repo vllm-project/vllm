@@ -11,11 +11,23 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
+from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
+import huggingface_hub
 import regex as re
+
+import vllm.envs as envs
+from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+    from vllm.renderers.base import BaseRenderer
+
+logger = init_logger(__name__)
 
 LAYOUT_VERSION = 1
 
@@ -171,3 +183,228 @@ def renderer_tag(*, version: str, renderer: str, tokenizer: str) -> str:
 def render_fingerprint(manifest: Mapping[str, Any], tag: str) -> str:
     digest = hashlib.sha256(canonical_json(manifest)).hexdigest()
     return f"rf{LAYOUT_VERSION}:{digest}:{tag}"
+
+
+Presence = Literal["hub", "local"]
+
+
+@dataclass(frozen=True)
+class RenderFingerprint:
+    render_fingerprint: str
+    presence: Presence
+    manifest: dict[str, Any]
+
+
+def raw_chat_template(chat_template: str | None) -> str | None:
+    """Text of a `--chat-template` file as given, without newline translation.
+
+    Returns:
+        None for no template, an inline template or a built-in template name:
+        the loaded template is then the text as given.
+
+    """
+    if not chat_template:
+        return None
+    try:
+        return Path(chat_template).read_bytes().decode("utf-8")
+    except OSError:
+        return None
+
+
+@dataclass(frozen=True)
+class RenderFingerprintSettings:
+    """Server settings in the manifest that a renderer does not hold.
+
+    Flags are recorded as the operator configured them, not as the model
+    config resolved them.
+    """
+
+    tokenizer_mode: str
+    config_format: str
+    trust_remote_code: bool
+    reasoning_parser: str | None
+    exclude_tools_when_tool_choice_none: bool
+    hf_overrides: Any
+    mm_processor_kwargs: dict[str, Any] | None
+    media_io_kwargs: dict[str, Any] | None
+    anthropic_disabled_thinking_effort: str
+    """`none` unless the effort in use renders a prompt as `none` does not."""
+
+
+def _resolve_snapshot(
+    source: str, revision: str | None, token: bool | str | None
+) -> tuple[Path, Presence]:
+    """Local directory of a source's non-weight files.
+
+    For a Hub repo this is the snapshot the tokenizer and processor loaders
+    use, so it costs no further download.
+    """
+    from vllm.transformers_utils.repo_utils import get_non_weight_snapshot_path
+
+    local = Path(source)
+    if local.is_dir():
+        return local, "local"
+    if local.exists():
+        # A single tokenizer file: the fixed file list would hash none of it.
+        raise OSError(f"{source} is a file, not a directory of model files")
+
+    # Returns the repo ID when the files cannot be fetched.
+    path = Path(get_non_weight_snapshot_path(source, revision=revision, token=token))
+    if not path.is_dir():
+        raise OSError(f"no local snapshot of {source}")
+    offline = huggingface_hub.constants.HF_HUB_OFFLINE
+    return path, "local" if offline else "hub"
+
+
+def _renderer_name(model_config: "ModelConfig", renderer: "BaseRenderer[Any]") -> str:
+    if model_config.hf_config.model_type == "gpt_oss":
+        return "harmony"
+    renderer_cls = type(renderer)
+    if renderer_cls.__name__ == "DeepseekV41Renderer":
+        return "deepseek_v41"
+    return renderer_cls.__module__.rsplit(".", 1)[-1]
+
+
+def _tokenizer_library(renderer: "BaseRenderer[Any]") -> str:
+    from vllm.utils.mistral import is_mistral_tokenizer
+
+    tokenizer = renderer.get_tokenizer()
+    if is_mistral_tokenizer(tokenizer):
+        return f"mistral-common/{package_version('mistral_common')}"
+    if getattr(tokenizer, "is_fast", False):
+        return f"tokenizers/{package_version('tokenizers')}"
+    return f"transformers/{package_version('transformers')}"
+
+
+def _builtin_chat_template(renderer: "BaseRenderer[Any]") -> str | None:
+    """Text of the built-in template the HF renderer uses, if it uses one."""
+    from vllm.renderers.chat_utils import load_chat_template
+    from vllm.renderers.hf import HfRenderer, resolve_chat_template
+    from vllm.transformers_utils.chat_templates import (
+        get_chat_template_fallback_path,
+        get_chat_template_override_path,
+    )
+
+    if not isinstance(renderer, HfRenderer):
+        return None
+
+    model_config = renderer.model_config
+    tokenizer = renderer.get_tokenizer()
+    model_type = model_config.hf_config.model_type
+    override = get_chat_template_override_path(model_type, tokenizer.name_or_path)
+    if override is not None:
+        return load_chat_template(override)
+
+    fallback = get_chat_template_fallback_path(model_type, tokenizer.name_or_path)
+    if fallback is None:
+        return None
+    text = load_chat_template(fallback)
+    resolved = resolve_chat_template(tokenizer, None, None, model_config=model_config)
+    return text if resolved == text else None
+
+
+def _flags(
+    renderer: "BaseRenderer[Any]", settings: RenderFingerprintSettings
+) -> dict[str, Any]:
+    from vllm.renderers.chat_utils import ChatTemplateConfig
+
+    # The template settings as the renderer applies them.
+    template = renderer.chat_template_config or ChatTemplateConfig()
+    model_config = renderer.model_config
+    mm_config = model_config.multimodal_config
+    language_model_only = bool(mm_config and mm_config.language_model_only)
+    multimodal_active = mm_config is not None and not language_model_only
+    pruning_rate = (mm_config.video_pruning_rate if mm_config else None) or None
+
+    return {
+        "tokenizer_mode": settings.tokenizer_mode,
+        "config_format": settings.config_format,
+        "trust_remote_code": settings.trust_remote_code,
+        "chat_template": template.raw_chat_template or template.chat_template,
+        "chat_template_fallback": (
+            _builtin_chat_template(renderer) if template.chat_template is None else None
+        ),
+        "chat_template_content_format": template.chat_template_content_format,
+        "default_chat_template_kwargs": template.default_chat_template_kwargs or None,
+        "reasoning_parser": settings.reasoning_parser,
+        "reasoning_effort_map": template.reasoning_effort_map or None,
+        "anthropic_disabled_thinking_effort": (
+            settings.anthropic_disabled_thinking_effort
+        ),
+        "exclude_tools_when_tool_choice_none": (
+            settings.exclude_tools_when_tool_choice_none
+        ),
+        "hf_overrides": settings.hf_overrides or None,
+        "mm_processor_kwargs": settings.mm_processor_kwargs or None,
+        "media_io_kwargs": settings.media_io_kwargs or None,
+        "language_model_only": language_model_only,
+        "interleave_mm_strings": bool(mm_config and mm_config.interleave_mm_strings),
+        "video_pruning_rate": pruning_rate,
+        "video_pruning_method": (
+            mm_config.video_pruning_method if mm_config and pruning_rate else None
+        ),
+        "max_model_len": model_config.max_model_len if multimodal_active else None,
+        "trust_request_chat_template": template.trust_request_chat_template,
+    }
+
+
+def compute_render_fingerprint(
+    renderer: "BaseRenderer[Any]", settings: RenderFingerprintSettings
+) -> RenderFingerprint | None:
+    """Build the manifest from the resolved sources and the render flags.
+
+    Returns:
+        The fingerprint, or None when it cannot be computed: the server has
+        no tokenizer, the sources are not on the Hugging Face Hub or a local
+        path, a source cannot be fetched, or a flag value has no canonical
+        encoding. The server then runs without one.
+
+    """
+    if envs.VLLM_USE_MODELSCOPE:
+        logger.info("render_fingerprint is not computed with VLLM_USE_MODELSCOPE.")
+        return None
+    if renderer.tokenizer is None:
+        logger.info("render_fingerprint is not computed without a tokenizer.")
+        return None
+
+    try:
+        return _compute(renderer, settings)
+    except (OSError, ValueError, TypeError) as e:
+        logger.warning("render_fingerprint is not available: %s", e)
+        return None
+
+
+def _compute(
+    renderer: "BaseRenderer[Any]", settings: RenderFingerprintSettings
+) -> RenderFingerprint:
+    from vllm.version import __version__ as VLLM_VERSION
+
+    model_config = renderer.model_config
+    token = model_config.hf_token
+    tokenizer_dir, tokenizer_presence = _resolve_snapshot(
+        model_config.tokenizer, model_config.tokenizer_revision, token
+    )
+    config_dir, config_presence = _resolve_snapshot(
+        model_config.hf_config_path or model_config.model,
+        model_config.hf_config_revision,
+        token,
+    )
+    model_dir, model_presence = _resolve_snapshot(
+        model_config.model, model_config.revision, token
+    )
+
+    manifest = build_manifest(
+        collect_files(tokenizer_dir, config_dir, model_dir),
+        _flags(renderer, settings),
+    )
+    tag = renderer_tag(
+        version=VLLM_VERSION,
+        renderer=_renderer_name(model_config, renderer),
+        tokenizer=_tokenizer_library(renderer),
+    )
+    hub = "hub" in (tokenizer_presence, config_presence, model_presence)
+    return RenderFingerprint(
+        render_fingerprint=render_fingerprint(manifest, tag),
+        presence="hub" if hub else "local",
+        manifest=manifest,
+    )

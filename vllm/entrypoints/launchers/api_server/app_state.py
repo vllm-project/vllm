@@ -16,6 +16,7 @@ from vllm.entrypoints.serve.utils.api_utils import process_lora_modules
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.plugins.endpoint_plugins.interface import init_endpoint_plugins_state
 from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
+from vllm.renderers.fingerprint import raw_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import MultiModalRequestPolicy
@@ -94,6 +95,7 @@ async def init_app_state(
     engine_client.renderer.set_chat_template_config(
         ChatTemplateConfig(
             chat_template=resolved_chat_template,
+            raw_chat_template=raw_chat_template(args.chat_template),
             chat_template_content_format=args.chat_template_content_format,
             trust_request_chat_template=args.trust_request_chat_template,
             default_chat_template_kwargs=default_chat_template_kwargs,
@@ -155,15 +157,14 @@ async def init_app_state(
 
         if args.enable_scale_out:
             from vllm.entrypoints.scale_out.render.fingerprint import (
-                compute_render_fingerprint,
+                render_fingerprint_settings,
             )
 
-            state.render_fingerprint = await compute_render_fingerprint(
-                engine_client.model_config,
-                args,
-                engine_client.renderer,
-                state.online_renderer,
+            fingerprint_settings = await render_fingerprint_settings(
+                args, state.online_renderer
             )
+            if fingerprint_settings is not None:
+                engine_client.renderer.set_fingerprint_settings(fingerprint_settings)
 
     if "transcription" in supported_tasks or "realtime" in supported_tasks:
         from vllm.entrypoints.speech_to_text.factories import init_speech_to_text_state

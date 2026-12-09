@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 @dataclass(slots=True)
 class ChatTemplateConfig:
     chat_template: str | None = None
+    raw_chat_template: str | None = None
+    """Text of the template as configured, without newline translation. The
+    render fingerprint records it. None means `chat_template`."""
     chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
     trust_request_chat_template: bool = False
     default_chat_template_kwargs: dict[str, Any] | None = None

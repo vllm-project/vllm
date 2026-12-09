@@ -56,6 +56,9 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
         def set_mm_request_policy(self, policy):
             pass
 
+        def set_fingerprint_settings(self, settings):
+            pass
+
     async def _noop_async(*args, **kwargs):
         return None
 
@@ -67,7 +70,7 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
     monkeypatch.setattr(app_state_mod, "ServingTokenization", lambda *a, **kw: object())
     monkeypatch.setattr(app_state_mod, "init_render_state", lambda *a, **kw: None)
     monkeypatch.setattr(
-        app_state_mod, "compute_render_fingerprint", AsyncMock(return_value=None)
+        app_state_mod, "render_fingerprint_settings", AsyncMock(return_value=None)
     )
     monkeypatch.setattr(app_state_mod, "init_endpoint_plugins_state", _noop_async)
 

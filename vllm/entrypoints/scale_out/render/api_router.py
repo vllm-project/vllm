@@ -28,7 +28,7 @@ def render(request: Request) -> ServingRender | None:
 
 @router.get("/inference/v1/render_fingerprint")
 async def show_render_fingerprint(raw_request: Request):
-    fingerprint = getattr(raw_request.app.state, "render_fingerprint", None)
+    fingerprint = raw_request.app.state.online_renderer.renderer.fingerprint
     if fingerprint is None:
         raise NotImplementedError("This server does not compute a render fingerprint")
 
