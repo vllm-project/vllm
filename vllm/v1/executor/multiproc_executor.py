@@ -641,7 +641,7 @@ class MultiprocExecutor(Executor):
         termination and kill signals if needed."""
 
         def wait_for_termination(procs, timeout):
-            if not time:
+            if time is None:
                 # If we are in late stage shutdown, the interpreter may replace
                 # `time` with `None`.
                 return all(not proc.is_alive() for proc in procs)
