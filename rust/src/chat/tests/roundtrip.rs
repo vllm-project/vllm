@@ -28,11 +28,13 @@ use serial_test::file_serial;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
-    GenerationPromptMode, LoadModelBackendsOptions, NewChatOutputProcessorOptions, ParserSelection,
-    RendererSelection, ToolStrictLevel, load_model_backends,
+    GenerationPromptMode, LoadModelBackendsOptions, ModelRegistry, NewChatOutputProcessorOptions,
+    ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
+    register_builtin_models,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_parser::output_grammar::BuiltOutputGrammar;
+use vllm_parser::tool::JsonStyle;
 use vllm_text::{DecodedTextEvent, Finished, Prompt};
 use vllm_tokenizer::Tokenizer;
 
@@ -54,9 +56,10 @@ struct RoundtripCase {
     reasoning_parser: ParserSelection,
     /// How this model's chat template handles thinking mode.
     thinking_behavior: ThinkingBehavior,
-    /// JSON formatting expected after this model's template has materialized
-    /// tool-call arguments.
-    json_fmt: JsonFmt,
+    /// JSON style this model's template renders tool-call argument values in
+    /// (`Spaced` when it renders no JSON), which the parsed arguments must
+    /// match byte for byte.
+    json_style: JsonStyle,
     /// Whether the template renders tool-call argument object keys in sorted order.
     sort_json_keys: bool,
     /// Which tool-call fixture variants with a JSON schema this case runs;
@@ -223,7 +226,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: spaced_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -237,7 +240,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -251,7 +254,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -265,7 +268,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -279,7 +282,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             // The MiniMax M3 tool parser builds no tool grammar, so the schema
             // excludes the calls.
@@ -298,7 +301,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: false },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -312,7 +315,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -326,7 +329,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: false },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -340,7 +343,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             // The GLM-4.5 tool parser builds no tool grammar, so the schema
             // excludes the calls.
@@ -359,7 +362,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -373,7 +376,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -387,7 +390,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: true,
             with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
         }
@@ -411,7 +414,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: spaced_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
         }
@@ -429,7 +432,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Compact,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -449,7 +452,7 @@ impl RoundtripCase {
             // minimal/low/medium/high only tunes the strength hint while
             // reasoning stays enabled.
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             // The Muse parser builds no tool grammar, so the schema excludes the
             // calls.
@@ -471,7 +474,7 @@ impl RoundtripCase {
             // The template has no thinking switch; `reasoning_strength` only
             // tunes the hint.
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             // The Muse parser builds no tool grammar, so the schema excludes the
             // calls.
@@ -494,7 +497,7 @@ impl RoundtripCase {
                 enabled: "high",
                 disabled: "no_think",
             },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
         }
@@ -508,7 +511,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             // The Seed-OSS tool parser builds no tool grammar, so the schema
             // excludes the calls.
@@ -527,7 +530,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -541,7 +544,7 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
@@ -555,21 +558,22 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
     }
 
-    /// GPT-OSS Harmony token-id renderer and native Harmony output processor.
+    /// GPT-OSS Harmony token-id renderer and Harmony unified parser.
     fn gpt_oss() -> Self {
         Self {
             model_id: "openai/gpt-oss-20b",
-            assistant_stop_suffix: "",
+            // Every fixture this case runs ends with a tool call.
+            assistant_stop_suffix: "<|call|>",
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Compact,
             sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
         }
@@ -583,9 +587,45 @@ impl RoundtripCase {
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
-            json_fmt: compact_json_fmt(),
+            json_style: JsonStyle::Compact,
             sort_json_keys: true,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
+    /// Ergo control-token turns (native token-id renderer + unified parser).
+    fn ergo() -> Self {
+        Self {
+            model_id: "Amazon-FMR/Ergo",
+            assistant_stop_suffix: "<ctrl100>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::Toggleable { default: true },
+            json_style: JsonStyle::Compact,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
+    /// Mistral v11+ `[TOOL_CALLS]name[ARGS]{...}` tool calls with
+    /// `[THINK]`/`[/THINK]` reasoning (tekken v15).
+    fn mistral_large4() -> Self {
+        Self {
+            model_id: "mistralai/Mistral-Large-4-1T-A52B",
+            assistant_stop_suffix: "</s>",
+            tool_call_parser: ParserSelection::Explicit("mistral".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("mistral".to_owned()),
+            // `reasoning_effort` only takes low/medium/high; the model always
+            // thinks.
+            thinking_behavior: ThinkingBehavior::Always { value: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            // The v11+ Mistral tool parser builds no tool grammar, so the
+            // schema excludes the calls.
+            with_schema: &[
+                ToolCallMixVariant::NoneSchema,
+                ToolCallMixVariant::AutoSchemaContent,
+            ],
         }
     }
 }
@@ -638,6 +678,15 @@ roundtrip_tests! {
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
     gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
     inkling => [reasoning_and_content, tool_call_mix],
+    ergo => [reasoning_and_content, tool_call_mix],
+    mistral_large4 => [reasoning_and_content, tool_call_mix],
+}
+
+/// The registry with the model families built into `vllm-chat`.
+fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    registry
 }
 
 /// Run the fixed reasoning+content fixture for one model/parser case.
@@ -825,7 +874,12 @@ fn expected_arguments(case: &RoundtripCase, raw_json: &str) -> Result<String> {
         sort_json_value(&mut value);
     }
 
-    case.json_fmt
+    // Format with `serde_json_fmt`, independently of the parsers' `JsonStyle`.
+    let json_fmt = match case.json_style {
+        JsonStyle::Compact => compact_json_fmt(),
+        JsonStyle::Spaced => spaced_json_fmt(),
+    };
+    json_fmt
         .format_to_string(&value)
         .context("failed to format expected tool-call arguments")
 }
@@ -857,8 +911,14 @@ async fn load_roundtrip_backends(case: &RoundtripCase) -> Result<vllm_chat::Load
         case.model_id,
         LoadModelBackendsOptions {
             renderer: RendererSelection::Auto,
+            tool_call_parser: case.tool_call_parser.clone(),
+            reasoning_parser: case.reasoning_parser.clone(),
+            // Roundtrips render and parse text only; some cases are multimodal
+            // checkpoints the Rust frontend serves only as text.
+            language_model_only: true,
             ..Default::default()
         },
+        &builtin_registry(),
     )
     .await
     .with_context(|| format!("failed to load HF model files for {}", case.model_id))
@@ -1034,8 +1094,6 @@ async fn parse_completion(
             // Pin every tool schema so that builder-backed parsers build an
             // output grammar for replay. The strict level does not affect parsing.
             tool_strict_level: Some(ToolStrictLevel::Parameter),
-            tool_call_parser: &case.tool_call_parser,
-            reasoning_parser: &case.reasoning_parser,
         },
     )?;
     processor.initialize(&prompt_token_ids)?;
@@ -1075,7 +1133,9 @@ fn decoded_completion_stream(
 ) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
     let mut events = vec![DecodedTextEvent::Start {
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
+        prompt_cache_usage: Default::default(),
         prompt_logprobs: None,
+        prompt_token_id_logprobs: None,
     }];
 
     let chunks = match completion_body(tokenizer, completion, assistant_stop_suffix)? {
@@ -1125,9 +1185,10 @@ fn decoded_completion_stream(
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
                     ec_transfer_params: None,
-                    sampling_mask: None,
                     spec_decode_metrics: None,
                     weight_versions: None,
+                    routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }
@@ -1140,16 +1201,19 @@ fn decoded_completion_stream(
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
-                sampling_mask: None,
                 spec_decode_metrics: None,
                 weight_versions: None,
+                routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             });
             events.push(DecodedTextEvent::TextDelta {
                 decoded: chunk.delta,
                 sampled: vllm_text::SampledDelta {
+                    timestamp: 0.0,
                     token_ids: chunk.token_ids,
                     logprobs: None,
+                    sampling_mask: None,
                 },
                 finished: finished.map(Box::new),
             });
@@ -1383,6 +1447,18 @@ fn check_grammar_replay_file(
             CompletionBody::TokenIds(body) => (tokenizer.decode(body, false)?, body.to_vec()),
         };
         generation_token_ids.push(stop_token_id);
+        // The engine stops at the first stop token, such as Harmony's `<|call|>`
+        // after the first of several calls.
+        let (completion, generation_token_ids) = match generation_token_ids
+            .iter()
+            .position(|token_id| all_stop_token_ids.contains(token_id))
+        {
+            Some(stop) if stop + 1 < generation_token_ids.len() => (
+                tokenizer.decode(&generation_token_ids[..stop], false)?,
+                generation_token_ids[..=stop].to_vec(),
+            ),
+            _ => (completion, generation_token_ids),
+        };
         let generation = GrammarReplayGeneration {
             completion,
             generation_token_ids,

@@ -104,6 +104,15 @@ class LoadConfig:
     use_tqdm_on_load: bool = True
     """Whether to enable tqdm for showing progress bar when loading model
     weights."""
+    release_weight_page_cache: bool = False
+    """Drop the checkpoint files from the OS page cache once every worker of
+    the engine has loaded its weights, including a speculative drafter such as
+    MTP that reads the same files (`posix_fadvise(POSIX_FADV_DONTNEED)` on
+    every file), and again after each weight reload from disk.
+    The pages are clean and are not read again after loading, so releasing
+    them returns the checkpoint's size in host memory to the node; the cost is
+    a cold re-read of the files on the next start. Only local files are
+    affected. Off by default."""
     pt_load_map_location: str | dict[str, str] = "cpu"
     """
     The map location for loading pytorch checkpoint, to support loading
@@ -113,6 +122,15 @@ class LoadConfig:
     Note that when passed from command line, the strings in dictionary
     need to be double quoted for json parsing. For more details, see
     the original doc for `map_location` parameter in [`torch.load`][] parameter.
+    """
+    shuffle_safetensors_files: bool = False
+    """
+    Whether to shuffle the safetensors checkpoint files during loading.
+    When enabled, files are randomly shuffled based on the distributed rank,
+    which can help with load balancing and improve weight loading speed in
+    startup scenarios. This reduces I/O contention by ensuring different ranks
+    load different files in a randomized order.
+    Set to True to enable shuffling. Default is False.
     """
 
     def compile_factors(self) -> CompileFactors:

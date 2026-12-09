@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MuseSpark1x routed experts on DeepGEMM BF16 and NVFP4 MegaMoE kernels.
+"""Muse Spark routed experts on DeepGEMM BF16 and NVFP4 MegaMoE kernels.
 
 The ModelOpt NVFP4 checkpoint maps onto the kernel without requantization.
 """
@@ -21,7 +21,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import is_sequence_parallel_active
@@ -34,9 +33,8 @@ from vllm.models.muse_spark.nvidia.ops.prepare_megamoe_nvfp4 import (
 from vllm.utils.deep_gemm import _import_deep_gemm
 
 if TYPE_CHECKING:
-    from vllm.models.muse_spark.nvidia.model import MuseSpark1xRMSNorm
+    from vllm.models.muse_spark.nvidia.model import MuseSparkRMSNorm
 
-logger = init_logger(__name__)
 
 _TRTLLM_TOKEN_THRESHOLD_TEP4 = 128
 _TRTLLM_TOKEN_THRESHOLD_TEP8 = 256
@@ -57,7 +55,7 @@ def _get_deep_gemm():
         raise RuntimeError(
             "Muse Spark MegaMoE requires the pinned DeepGEMM build "
             "with BF16 post-expert normalization and TRT-LLM weight layouts. "
-            "Install it with tools/install_deepgemm.sh or rebuild the vLLM wheel."
+            "Reinstall or rebuild the vLLM wheel."
         )
     return module
 
@@ -102,7 +100,7 @@ class MuseSparkMegaMoEExperts(nn.Module):
         top_k: int,
         hidden_size: int,
         intermediate_size: int,
-        post_expert_norm: "MuseSpark1xRMSNorm",
+        post_expert_norm: "MuseSparkRMSNorm",
         num_max_tokens_per_rank: int,
         is_sequence_parallel: bool = False,
         is_nvfp4: bool = True,
@@ -127,7 +125,7 @@ class MuseSparkMegaMoEExperts(nn.Module):
         self.weight_layout = "trtllm" if self.trtllm_token_threshold else "native"
         if hidden_size % 256 != 0 or intermediate_size % 256 != 0:
             raise ValueError(
-                "MuseSpark1x MegaMoE requires hidden and intermediate "
+                "Muse Spark MegaMoE requires hidden and intermediate "
                 "sizes to be multiples of 256 for its shared BF16/NVFP4 "
                 f"buffer layouts; got {hidden_size}/{intermediate_size}."
             )
@@ -397,7 +395,7 @@ class MuseSparkMegaMoEExperts(nn.Module):
     def input_buffer(self, num_tokens: int):
         if num_tokens > self.max_num_tokens:
             raise ValueError(
-                f"MuseSpark1x MegaMoE got {num_tokens} tokens, but the "
+                f"Muse Spark MegaMoE got {num_tokens} tokens, but the "
                 f"symmetric buffer was sized for {self.max_num_tokens}."
             )
         assert self._transformed_l1 is not None, "finalize_weights() not called"

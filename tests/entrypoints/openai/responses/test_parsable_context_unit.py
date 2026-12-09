@@ -206,8 +206,6 @@ def _make_context(parser_cls, **overrides):
         response_messages=[],
         request=request,
         available_tools=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     defaults.update(overrides)
     return ParsableContext(**defaults)
@@ -459,7 +457,7 @@ def test_num_init_messages_offset():
 
 
 def test_length_truncation_marks_last_item_incomplete():
-    """A turn cut by max_output_tokens ends in an ``incomplete`` item, both
+    """A turn cut by max_output_tokens ends in an `incomplete` item, both
     with a parser (tool call) and without one (plain message)."""
     request = _make_request(
         tool_choice="auto",

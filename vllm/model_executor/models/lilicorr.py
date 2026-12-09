@@ -14,15 +14,10 @@ from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear import (
-    LinearBase,
     ReplicatedLinear,
-    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
-from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Static
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.utils import refill_derived
 from vllm.v1.worker.gpu.spec_decode.lilicorr.config import LiLiCorrSpeculatorConfig
 
@@ -242,6 +237,10 @@ class LiLiCorrHead(nn.Module):
             quant_config=None,
             prefix=maybe_prefix(prefix, "in_head"),
         )
+        # Read raw by materialize_inference_buffers after post-load processing,
+        # so the CPU backend must not repack them away.
+        for proj in (self.factor_input_proj, self.out_head, self.in_head):
+            proj._cpu_skip_gemm_dispatch = True
         self.anchor_out_head = ReplicatedLinear(
             hidden_size,
             self.factor_dim,
@@ -499,47 +498,11 @@ class LiLiCorrForCausalLM(DFlashQwen3ForCausalLM):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        quantized_metadata: set[str] = set()
-        for name, module in self.named_modules():
-            name = name.removeprefix("model.")
-            if not isinstance(module, (LinearBase, ParallelLMHead)) or isinstance(
-                module.quant_method, UnquantizedLinearMethod
-            ):
-                continue
-            required = {"weight", "bias"}
-            method = module.quant_method
-            if (
-                isinstance(method, ModelOptLinearMethod)
-                and method.spec.weight == kNvfp4Static
-            ):
-                # NVFP4 scales are trained checkpoint data. Only W4A16's
-                # deprecated, unused input_scale may be absent.
-                required.update(("weight_scale", "weight_scale_2"))
-                if method.spec.activation is not None:
-                    required.add("input_scale")
-            quantized_metadata.update(
-                f"{name}.{parameter}"
-                for parameter, _ in module.named_parameters(recurse=False)
-                if parameter not in required
-            )
-        expected = {
-            name.removeprefix("model.")
-            for name, _ in self.named_parameters()
-            if (
-                name.startswith("model.lilicorr.")
-                or ".attention_conv." in name
-                or ".mlp_conv." in name
-                or (self.has_own_lm_head and name.startswith("lm_head."))
-            )
-            and name.removeprefix("model.") not in quantized_metadata
-        }
-        seen: set[str] = set()
         head_weights: list[tuple[str, torch.Tensor]] = []
 
         def normalized_weights():
             for name, value in weights:
                 name = name.removeprefix("model.")
-                seen.add(name)
                 # The backbone stacks up_proj into gate_up_proj. Load the
                 # nongated correlator separately to avoid that transformation.
                 if name.startswith("lilicorr."):
@@ -549,11 +512,11 @@ class LiLiCorrForCausalLM(DFlashQwen3ForCausalLM):
 
         super().load_weights(normalized_weights())
         AutoWeightsLoader(self.model.lilicorr).load_weights(head_weights)
-        missing = expected - seen
-        if missing:
-            raise ValueError(
-                f"LiLiCorr checkpoint coverage mismatch: missing={sorted(missing)}"
-            )
+
+    def process_weights_after_loading(self) -> None:
+        # Here rather than in load_weights: a dummy start never calls
+        # load_weights, and an update reruns only this hook.
+        super().process_weights_after_loading()
         head = self.model.lilicorr
         parameter = head.slot_embedding
         head.materialize_inference_buffers(parameter.device, parameter.dtype)

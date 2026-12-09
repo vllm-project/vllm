@@ -49,6 +49,12 @@ def _kv_connector_enabled() -> bool:
 
 
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
+    # Step-dependent fields reference persistent input buffers directly.
+    supports_draft_decode_metadata_update = True
+
+    def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
+        pass
+
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> RocmAttentionMetadata:
@@ -421,6 +427,10 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
     def fused_qk_norm_mrope_kvcache_supported(self) -> bool:
         return IS_AITER_FOUND
 
+    def fused_v_norm_kvcache_supported(self) -> bool:
+        # Decoder attention reads V only from the cache, never the V argument.
+        return self.attn_type == AttentionType.DECODER
+
     def set_interleaved_v_cache(self):
         # No-op override of RocmAttentionImpl: this backend
         # decodes with the AITER triton unified-attention kernel
@@ -440,6 +450,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         is_neox: bool,
         kv_cache: torch.Tensor,
         layer_slot_mapping: torch.Tensor,
+        q_out_fp8: torch.Tensor | None = None,
+        q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ):
         key_cache, value_cache = self._split_kv_cache(kv_cache)
         rocm_aiter_ops.do_qk_norm_rope_kvcache_update(
@@ -463,6 +476,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             kv_cache_dtype=self.kv_cache_dtype,
             use_shuffle_layout=self._use_shuffle_kv,
             return_kv=False,
+            q_out_fp8=q_out_fp8,
+            q_scale=q_scale,
+            v_norm=v_norm,
         )
 
     def do_qk_norm_mrope_kvcache_update(
@@ -517,8 +533,13 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         is_neox: bool,
         kv_cache: torch.Tensor,
         layer_slot_mapping: torch.Tensor,
+        query_out: torch.Tensor | None = None,
+        key_out: torch.Tensor | None = None,
     ):
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
+            if query_out is not None and key_out is not None:
+                query_out.copy_(query)
+                key_out.copy_(key)
             # For encoder attention,
             # we use direct Q, K, V tensors without caching
             return
@@ -547,4 +568,6 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             layer._v_scale,
             flash_layout,
             is_fp8_kv_cache,
+            query_out=query_out,
+            key_out=key_out,
         )

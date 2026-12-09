@@ -5,11 +5,11 @@
 Tests the image source handling and tool_result content parsing in
 AnthropicServingMessages.to_chat_completion_request().
 
-Also covers extended-thinking edge cases such as ``redacted_thinking``
+Also covers extended-thinking edge cases such as `redacted_thinking`
 blocks echoed back by Anthropic clients, and streaming conversion in
-``message_stream_converter``.
+`message_stream_converter`.
 
-Also covers cache usage computation in ``_build_anthropic_usage``.
+Also covers cache usage computation in `_build_anthropic_usage`.
 """
 
 import json
@@ -61,6 +61,8 @@ from vllm.entrypoints.serve.exception_handling.handlers.validation import (
     validation_exception_handler,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers import BaseRenderer
+from vllm.renderers.types import ChatTemplateConfig
 
 _convert = AnthropicServingMessages.to_chat_completion_request
 _img_url = AnthropicServingMessages._convert_image_source_to_url
@@ -521,7 +523,7 @@ class TestAttributionHeaderStripping:
 
 class TestThinkingBlockConversion:
     """Verify that thinking blocks in assistant messages are correctly
-    moved to the ``reasoning`` field and stripped from ``content`` during
+    moved to the `reasoning` field and stripped from `content` during
     the Anthropic→OpenAI conversion.
 
     This is the Anthropic-endpoint path: the client echoes back the full
@@ -839,7 +841,7 @@ class TestBuildAnthropicUsage:
 
 
 class TestInlineSystemMessageInMessagesArray:
-    """Verify that ``role: system`` messages embedded inside the ``messages``
+    """Verify that `role: system` messages embedded inside the `messages`
     array are preserved in their original position.
 
     Unlike the previous approach that merged all system messages into a single
@@ -1280,9 +1282,9 @@ class TestMessageStreamConverterToolUseContentBuffering:
 class TestMessageStartIncludesTypeAndRole:
     """Regression test for issue #45367: the streaming message_start event is
     serialized with exclude_unset=True, which silently dropped the
-    default-valued ``type``/``role`` fields of the nested message object.
+    default-valued `type`/`role` fields of the nested message object.
     Strict Anthropic SDK clients (e.g. Claude Code) validate
-    ``message_start.message.type``/``role`` and reject the whole stream when
+    `message_start.message.type`/`role` and reject the whole stream when
     they are missing.
     """
 
@@ -1316,12 +1318,12 @@ class TestStreamingCacheUsageSemantics:
     """Locks in the documented streaming behavior of cache usage fields.
 
     vLLM's OpenAI chat completion streaming only attaches
-    ``prompt_tokens_details`` to the terminal usage chunk. The Anthropic layer
-    mirrors that contract: cache fields are omitted on ``message_start`` (key
-    absence signals "unknown") and populated on ``message_delta`` (the final
+    `prompt_tokens_details` to the terminal usage chunk. The Anthropic layer
+    mirrors that contract: cache fields are omitted on `message_start` (key
+    absence signals "unknown") and populated on `message_delta` (the final
     cumulative count). This is intentionally consistent with vLLM's OpenAI
     behavior, even though Anthropic's upstream API populates cache fields on
-    ``message_start``; closing that gap requires plumbing cache info into the
+    `message_start`; closing that gap requires plumbing cache info into the
     first chunk at the OpenAI layer, which is out of scope here.
     """
 
@@ -1490,7 +1492,7 @@ class TestDetectMergeInlineSystem:
         assert AnthropicServingMessages._detect_merge_inline_system(None) is True
 
     def test_tools_none_check_template_merges(self):
-        """OLMo 3-style ``tools | tojson`` on undefined tools falls back to merge."""
+        """OLMo 3-style `tools | tojson` on undefined tools falls back to merge."""
         template = (
             "{% if tools is none %}{% else %}{{ tools | tojson }}{% endif %}"
             "{% for m in messages %}{{ m.content }}{% endfor %}"
@@ -1498,7 +1500,7 @@ class TestDetectMergeInlineSystem:
         assert AnthropicServingMessages._detect_merge_inline_system(template) is True
 
     def test_tools_loop_template_no_merge(self):
-        """Hermes-style ``for tool in tools`` must not raise in the probe."""
+        """Hermes-style `for tool in tools` must not raise in the probe."""
         template = (
             "{% for tool in tools %}{{ tool | tojson }}{% endfor %}"
             "{% for m in messages %}{{ m.content }}{% endfor %}"
@@ -1524,18 +1526,12 @@ class TestDetectMergeInlineSystem:
         import vllm.entrypoints.anthropic.serving as serving_mod
         from vllm.renderers.hf import HfRenderer
 
-        monkeypatch.setattr(
-            serving_mod, "resolve_chat_template", lambda *a, **kw: resolved
-        )
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
         renderer = MagicMock(spec=HfRenderer)
         renderer.tokenizer = MagicMock()
-        online_renderer = SimpleNamespace(
-            renderer=renderer,
-            chat_template=None,
-            model_config=None,
-        )
+        renderer.resolve_chat_template.return_value = resolved
+        online_renderer = SimpleNamespace(renderer=renderer)
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
             is expected
@@ -1565,8 +1561,6 @@ class TestDetectMergeInlineSystem:
             model_config=model_config,
             renderer=renderer_from_config(VllmConfig(model_config=model_config)),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
@@ -1575,13 +1569,19 @@ class TestDetectMergeInlineSystem:
 
     def test_non_jinja_probe_uses_server_chat_template(self):
         """Renderers that honor --chat-template (e.g. Cohere) probe with it."""
-        renderer = MagicMock()
-        renderer.render_messages.side_effect = ValueError
-        online_renderer = SimpleNamespace(
-            renderer=renderer,
+        config = ChatTemplateConfig(
             chat_template="custom",
             chat_template_content_format="string",
             default_chat_template_kwargs={"thinking": False},
+        )
+        renderer = MagicMock(chat_template_config=config)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
+        renderer.render_messages.side_effect = ValueError
+        online_renderer = SimpleNamespace(
+            renderer=renderer,
+            chat_template_config=config,
         )
         AnthropicServingMessages._should_merge_inline_system(online_renderer)
         params = renderer.render_messages.call_args.args[1]
@@ -1598,13 +1598,18 @@ class TestDetectMergeInlineSystem:
 
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
-        renderer = MagicMock()
+        renderer = MagicMock(chat_template_config=None)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,
-            chat_template=None,
-            chat_template_content_format="auto",
-            default_chat_template_kwargs={},
+            chat_template_config=ChatTemplateConfig(
+                chat_template=None,
+                chat_template_content_format="auto",
+                default_chat_template_kwargs={},
+            ),
         )
         assert AnthropicServingMessages._should_merge_inline_system(online_renderer)
         assert "--chat-template" not in mock_logger.warning_once.call_args.args[0]
@@ -1644,6 +1649,69 @@ class TestMessagesFullConverter:
         assert len(result.content) == 1
         assert result.content[0].type == "text"
         assert result.content[0].text == ""
+
+
+class TestZeroTokenPrewarm:
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_zero_token_request_is_rejected_by_messages_route(self, stream):
+        app, handler = TestCacheSalt._make_api_app()
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 0,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": stream,
+                },
+            )
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        message = response.json()["error"]["message"]
+        assert "max_tokens=0" in message
+        assert "max_tokens=1" in message
+        handler.create_messages.assert_not_awaited()
+
+    def test_negative_max_tokens_are_rejected_by_messages_route(self):
+        app, handler = TestCacheSalt._make_api_app()
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": -1,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                },
+            )
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "max_tokens must be positive" in response.json()["error"]["message"]
+        handler.create_messages.assert_not_awaited()
+
+    def test_positive_max_tokens_still_reaches_messages_handler(self):
+        app, handler = TestCacheSalt._make_api_app()
+        handler.create_messages.side_effect = None
+        handler.create_messages.return_value = AnthropicMessagesResponse(
+            id="msg-positive",
+            content=[],
+            model="test-model",
+            usage={"input_tokens": 1, "output_tokens": 0},
+        )
+
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/messages",
+                json={
+                    "model": "test-model",
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                },
+            )
+
+        assert response.status_code == HTTPStatus.OK
+        handler.create_messages.assert_awaited_once()
 
 
 # ======================================================================
@@ -1712,11 +1780,11 @@ class TestCacheSalt:
 
 class TestStopSequenceReason:
     """When generation stops because a configured stop string matched, the
-    Anthropic Messages API must report ``stop_reason="stop_sequence"`` and echo
-    the matched string in ``stop_sequence``. vLLM surfaces the matched string in
-    the OpenAI choice's ``stop_reason`` field (a str) while ``finish_reason``
-    stays ``"stop"``. A natural EOS (stop_reason None) or a stop token id (int)
-    must still map to ``end_turn``.
+    Anthropic Messages API must report `stop_reason="stop_sequence"` and echo
+    the matched string in `stop_sequence`. vLLM surfaces the matched string in
+    the OpenAI choice's `stop_reason` field (a str) while `finish_reason`
+    stays `"stop"`. A natural EOS (stop_reason None) or a stop token id (int)
+    must still map to `end_turn`.
     """
 
     def test_non_streaming_stop_string_maps_to_stop_sequence(self):
@@ -1832,8 +1900,8 @@ class TestStopSequenceReason:
 
 
 class TestToolUseStopReason:
-    """A response carrying a tool_use block reports ``stop_reason="tool_use"``
-    even when the chat layer says ``finish_reason="stop"``, as it does for a
+    """A response carrying a tool_use block reports `stop_reason="tool_use"`
+    even when the chat layer says `finish_reason="stop"`, as it does for a
     forced (named) tool. A call cut short by max_tokens or a stop string does not.
     """
 
@@ -2318,7 +2386,7 @@ class TestThinkingConfig:
 
 
 class TestBetweenToolsEntryPoint:
-    """``thinking.type=between_tools`` must be accepted by the native Messages
+    """`thinking.type=between_tools` must be accepted by the native Messages
     routes instead of failing the request model's union with 400."""
 
     @staticmethod
@@ -2379,7 +2447,7 @@ class TestBetweenToolsEntryPoint:
 
 
 class TestProbeDisabledThinkingEffort:
-    """``auto`` falls back to ``low`` when ``none`` cannot turn thinking off."""
+    """`auto` falls back to `low` when `none` cannot turn thinking off."""
 
     @staticmethod
     async def _probe(render):
@@ -2481,7 +2549,7 @@ class TestProbeDisabledThinkingEffort:
 
     @staticmethod
     def _reject_none(effort):
-        """Harmony (gpt-oss) raises on ``none``."""
+        """Harmony (gpt-oss) raises on `none`."""
         if effort == "none":
             raise ValueError(f"unsupported {effort=}")
         return [1]
@@ -2509,7 +2577,7 @@ class TestProbeDisabledThinkingEffort:
 
 
 class TestMidConversationToolChanges:
-    """``tool_addition``/``tool_removal`` blocks decide which tools the chat
+    """`tool_addition`/`tool_removal` blocks decide which tools the chat
     template is given, since it has no other way to see them."""
 
     @staticmethod

@@ -605,7 +605,7 @@ class precompiled_wheel_utils:
     def detect_system_cuda_variant() -> str:
         """Auto-detect CUDA variant from torch, nvidia-smi, or env default."""
         # Map CUDA major version to hosted wheel variants on wheels.vllm.ai
-        supported = {12: "cu129", 13: "cu130"}
+        supported = {12: "cu129", 13: "cu132"}
 
         # Respect explicitly set VLLM_MAIN_CUDA_VERSION
         if envs.is_set("VLLM_MAIN_CUDA_VERSION"):
@@ -908,6 +908,7 @@ class precompiled_wheel_utils:
         "CMakeLists.txt",
         "pyproject.toml",
         "vllm/_custom_ops.py",
+        "vllm/_cpu_ops.py",
     )
     # Changes here are usually harmless for an older wheel.
     WHEEL_WARNING_PATHS = ("rust", "setup.py")
@@ -1116,6 +1117,10 @@ class precompiled_wheel_utils:
                     exact_members.update(
                         {
                             "vllm/_C.abi3.so",
+                            # x86 CPU wheels ship per-ISA variants of _C;
+                            # CpuPlatform.import_kernels() selects one at runtime.
+                            "vllm/_C_AVX512.abi3.so",
+                            "vllm/_C_AVX2.abi3.so",
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C_stable_libtorch.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
@@ -1527,12 +1532,21 @@ def get_requirements() -> list[str]:
     return requirements
 
 
+def get_cvcuda_requirements() -> list[str]:
+    """CV-CUDA for Nemotron VL `device_resize`, built for this wheel's CUDA."""
+    if not _is_cuda():
+        return []
+    if torch.version.cuda.startswith("12."):
+        return ["cvcuda-cu12==0.19.0"]
+    return ["cvcuda-cu13==0.19.0"]
+
+
 def get_rocm_device_requirements() -> list[str]:
     """GPU kernel packages for TheRock builds.
 
     TheRock ships GPU kernels as separate per-arch wheels selected through
-    ``[device-<arch>]`` extras on torch, torchvision and rocm. Require them for
-    every arch this wheel was compiled for, so ``pip install vllm`` works on
+    `[device-<arch>]` extras on torch, torchvision and rocm. Require them for
+    every arch this wheel was compiled for, so `pip install vllm` works on
     any supported GPU.
     """
     if not _is_hip() or importlib.util.find_spec("rocm_sdk") is None:
@@ -1610,9 +1624,18 @@ if _is_cpu():
     else:
         ext_modules.append(CMakeExtension(name="vllm._C"))
 
+    if (
+        platform.machine() in ("aarch64",)
+        and torch.cpu.get_capabilities().get("sve", False)
+        and torch.cpu.get_capabilities().get("bf16", False)
+    ):
+        ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
+        ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
+
 if _build_custom_ops():
     if _is_hip():
-        ext_modules.append(CMakeExtension(name="vllm._C"))
+        # Only built when an Octave KV cache arch is targeted.
+        ext_modules.append(CMakeExtension(name="vllm._C", optional=True))
     if _is_cuda() or _is_hip():
         ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
         ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
@@ -1628,12 +1651,19 @@ package_data = {
         # the wheel and forces fallback to default launch configs.
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
         "kernels/helion/configs/*/*.json",
+        # Expert placement plans (EPLB initial_placement)
+        "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
+        # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
+        "models/inkling2/nvidia/ops/*.cu",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
+        # numa_utils.py execs NUMA-bound workers through this wrapper (default
+        # best-effort binding and --numa-bind); .git-less builds need it listed.
+        "utils/numa_wrapper.sh",
         "third_party/flash_linear_attention/LICENSE",
         # DeepGEMM JIT include headers (vendored via cmake)
         "third_party/deep_gemm/include/**/*.cuh",
@@ -1715,9 +1745,9 @@ setup(
     install_requires=get_requirements(),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
-        "zen": ["zentorch==2.14.0.2"],
+        "zen": ["zentorch==2.14.0.3"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
-        "tensorizer": ["tensorizer==2.10.1"],
+        "tensorizer": ["tensorizer==2.12.1"],
         "fastsafetensors": ["fastsafetensors >= 0.3.3"],
         "instanttensor": ["instanttensor >= 0.2.2"],
         "runai": ["runai-model-streamer[s3,gcs,azure] >= 0.17.1"],
@@ -1732,8 +1762,10 @@ setup(
         # NVIDIA DeepStream (NVDEC) GPU video-decode backend. Linux x86-64
         # only; also needs system GStreamer + libv4l (see docs).
         "deepstream": ["nvidia-deepstream-videodecode-cu13>=9.0.2"],
+        # Nemotron VL image and video frame resize on the GPU (device_resize)
+        "cvcuda": get_cvcuda_requirements(),
         "flashinfer": [],  # Kept for backwards compatibility
-        "b12x": ["b12x==1.5.1"],
+        "b12x": [],  # Kept for backwards compatibility
         # Optional deps for Helion kernel development
         # NOTE: When updating helion version, also update CI files:
         #   - .buildkite/test_areas/kernels.yaml

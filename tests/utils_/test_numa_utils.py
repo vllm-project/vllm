@@ -16,13 +16,13 @@ from vllm.utils import numa_utils
 
 @pytest.fixture(autouse=True)
 def _disable_pct_by_default(monkeypatch):
-    """Force PCT detection OFF unless a test opts in via ``_patch_pct_gates``.
+    """Force PCT detection OFF unless a test opts in via `_patch_pct_gates`.
 
     The CI / dev machines themselves can be Xeon 6776P with PCT enabled, so a
-    plain ``cache_clear`` would let the gate auto-detect ``True`` from the
+    plain `cache_clear` would let the gate auto-detect `True` from the
     live filesystem and silently re-route "baseline" tests through the PCT
-    path. Stub ``/proc/cpuinfo`` and ``acpi_cppc/highest_perf`` to a state
-    that fails the gate; ``_patch_pct_gates`` re-stubs on top when needed.
+    path. Stub `/proc/cpuinfo` and `acpi_cppc/highest_perf` to a state
+    that fails the gate; `_patch_pct_gates` re-stubs on top when needed.
     """
     from io import StringIO
 
@@ -109,11 +109,11 @@ def _patch_pct_gates(
 ):
     """Force `_pct_sku_config` and node cpulist read to deterministic state.
 
-    ``cpulist`` is the default returned for any node not present in
-    ``cpulist_by_node``. ``cpulist_by_node`` lets a test return different
-    cpulists for different NUMA nodes (e.g. node 0 vs node 1). ``sku`` lets
+    `cpulist` is the default returned for any node not present in
+    `cpulist_by_node`. `cpulist_by_node` lets a test return different
+    cpulists for different NUMA nodes (e.g. node 0 vs node 1). `sku` lets
     the test pick which Granite Rapids SKU appears in the fake
-    ``/proc/cpuinfo`` ``model name`` (only used when ``model_match=True``).
+    `/proc/cpuinfo` `model name` (only used when `model_match=True`).
     """
     import pathlib
     from io import StringIO
@@ -179,8 +179,8 @@ def test_pct_binding_filters_cpus(monkeypatch):
     ],
 )
 def test_pct_binding_fires_on_every_capable_sku(monkeypatch, sku, expected_cpus):
-    """Each SKU in ``_PCT_CAPABLE_SKUS`` engages the gate at its own
-    expected ``highest_perf`` and uses its own priority-core stride."""
+    """Each SKU in `_PCT_CAPABLE_SKUS` engages the gate at its own
+    expected `highest_perf` and uses its own priority-core stride."""
     sku_config = numa_utils._PCT_CAPABLE_SKUS[sku]
     _patch_pct_gates(
         monkeypatch,
@@ -325,7 +325,7 @@ def test_get_numactl_args_engine_core_pct_external_launcher_spans_local_nodes(
 ):
     """external_launcher (or multi-node-within-DP, or Ray) hits the
     fallback branch. EngineCore must still span every local NUMA node
-    so it can mp-spawn its local workers without ``--physcpubind``
+    so it can mp-spawn its local workers without `--physcpubind`
     strict-validation failures."""
     _patch_pct_gates(
         monkeypatch,
@@ -350,7 +350,7 @@ def test_get_numactl_args_engine_core_pct_external_launcher_spans_local_nodes(
 
 def test_get_numactl_args_engine_core_baseline_multi_node_within_dp_spans_locals():
     """Multi-node-within-DP fallback: bind EngineCore to all local NUMA
-    nodes that the visible ``numa_bind_nodes`` reference."""
+    nodes that the visible `numa_bind_nodes` reference."""
     vllm_config = _make_config(
         numa_bind=True,
         numa_bind_nodes=[0, 0, 0, 0, 1, 1, 1, 1],
@@ -366,11 +366,11 @@ def test_get_numactl_args_engine_core_baseline_multi_node_within_dp_spans_locals
 
 
 def test_get_numactl_args_engine_core_skips_user_cpu_list(monkeypatch):
-    """EngineCore ignores ``--numa-bind-cpus``.
+    """EngineCore ignores `--numa-bind-cpus`.
 
     Those are per-worker lists; binding EngineCore to any of them would
-    shrink its ``cpus_allowed`` below the strict-superset workers'
-    ``--physcpubind`` spawns need. We fall back to ``--cpunodebind`` over
+    shrink its `cpus_allowed` below the strict-superset workers'
+    `--physcpubind` spawns need. We fall back to `--cpunodebind` over
     the shard's NUMA nodes instead. PCT auto-detect is also bypassed when
     the user is explicit (its priority-core union may not be a superset
     of the user's per-worker cores)."""
@@ -586,7 +586,7 @@ def test_parallel_config_rejects_invalid_numa_bind_cpus(cpuset):
 
 
 def _fake_numactl_run(rejected_args):
-    """Fake ``numactl`` that fails when any of ``rejected_args`` is present."""
+    """Fake `numactl` that fails when any of `rejected_args` is present."""
 
     def run(cmd, *args, **kwargs):
         arg_str = " ".join(cmd[1:-1])
@@ -1035,3 +1035,68 @@ def test_auto_numa_checks_cpu_affinity(monkeypatch, affinity):
     assert numa_utils._is_auto_numa_available(
         verbose=False, require_unbound_process=True
     ) is (affinity == [3, 2, 1, 0])
+
+
+class _StopBeforeWorkerStart(Exception):
+    pass
+
+
+def _worker_start_mode(monkeypatch, vllm_config):
+    """Run MultiprocExecutor._init_executor up to its choice of worker start
+    mode and return (concurrent, numa_bind seen by that choice).
+
+    It stops at the start-mode branch by raising _StopBeforeWorkerStart. If
+    _init_executor starts using an executor attribute this helper does not set
+    before that branch, the test fails loudly with an AttributeError instead."""
+    from vllm.v1.executor import multiproc_executor
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+    parallel_config = vllm_config.parallel_config
+    parallel_config.world_size = parallel_config.local_world_size
+    parallel_config.node_rank_within_dp = 1  # headless: no broadcast queue
+    monkeypatch.setattr(
+        multiproc_executor, "set_multiprocessing_worker_envs", lambda n: None
+    )
+    seen = {}
+    real_check = MultiprocExecutor._can_start_workers_concurrently
+
+    def check(self, inherited_fds):
+        seen["numa_bind"] = self.parallel_config.numa_bind
+        seen["concurrent"] = real_check(self, inherited_fds)
+        raise _StopBeforeWorkerStart
+
+    monkeypatch.setattr(MultiprocExecutor, "_can_start_workers_concurrently", check)
+    executor = object.__new__(MultiprocExecutor)
+    executor.vllm_config = vllm_config
+    executor.parallel_config = parallel_config
+    with pytest.raises(_StopBeforeWorkerStart):
+        executor._init_executor()
+    return seen["concurrent"], seen["numa_bind"]
+
+
+def test_auto_numa_bind_disables_concurrent_worker_start(monkeypatch):
+    """With automatic binding (numa_bind=None), the executor must resolve it
+    before choosing concurrent worker start: each worker's configure_subprocess
+    swaps the process-wide multiprocessing executable, so threads would race
+    (#67851)."""
+    _patch_auto_numa(monkeypatch, "spawn", lambda: [0, 0, 1, 1], visible_gpus=4)
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
+    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+
+    concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
+
+    assert numa_bind is True
+    assert not concurrent
+    assert vllm_config.parallel_config._numa_bind_auto is True
+
+
+def test_unavailable_auto_numa_keeps_concurrent_worker_start(monkeypatch):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setattr("shutil.which", lambda name: None)  # no numactl
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cpu", lambda: False)
+    vllm_config = _make_config(numa_bind=None, tensor_parallel_size=4)
+
+    concurrent, numa_bind = _worker_start_mode(monkeypatch, vllm_config)
+
+    assert numa_bind is False
+    assert concurrent
