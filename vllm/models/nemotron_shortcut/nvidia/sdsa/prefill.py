@@ -151,7 +151,8 @@ def get_sdsa_config(
     `sdsa_indexer_dtype` "auto" follows the KV cache dtype: NVFP4 for an NVFP4
     KV cache, BF16 otherwise. By default, an MTP head has the main model's KV
     cache dtype, even when the checkpoint leaves the head unquantized, so both
-    get the same indexer. The config is frozen."""
+    get the same indexer; `sdsa_mtp_indexer_dtype` sets the head's alone. The
+    config is frozen."""
     if text_config.index_topk not in RANK_AND_CAPACITY:
         raise ValueError(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
