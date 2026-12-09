@@ -5,10 +5,16 @@
 These tests run on real hardware — no mocks. Skipped on non-GFX950 platforms.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
+from transformers import GptOssConfig
 
+from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm.config.kernel import MoEBackend
+from vllm.config.model import ModelConfig
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -18,20 +24,19 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     select_mxfp4_moe_backend,
 )
+from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineMoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx950
 
 ROCM_AVAILABLE = current_platform.is_rocm()
 ROCM_GFX950 = False
 ROCM_AITER_SUPPORTED = False
 
 if ROCM_AVAILABLE:
-    from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-    from vllm.platforms.rocm import on_gfx950
-
     ROCM_GFX950 = on_gfx950()
     ROCM_AITER_SUPPORTED = is_aiter_found_and_supported()
 
@@ -55,8 +60,6 @@ def disable_rocm_aiter(monkeypatch: pytest.MonkeyPatch):
 
 
 def _make_w4a4_moe_config(moe_backend: MoEBackend = "auto") -> FusedMoEConfig:
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-
     return FusedMoEConfig(
         num_experts=8,
         experts_per_token=2,
@@ -74,8 +77,6 @@ def _make_w4a4_moe_config(moe_backend: MoEBackend = "auto") -> FusedMoEConfig:
 
 
 def _make_qwen38_tep8_moe_config() -> FusedMoEConfig:
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-
     return FusedMoEConfig(
         num_experts=512,
         experts_per_token=9,
@@ -106,8 +107,6 @@ def _make_qwen38_tep8_moe_config() -> FusedMoEConfig:
 
 @pytest.mark.parametrize("requested_backend", ["auto", "aiter"])
 def test_qwen38_tep8_selects_native_aiter(requested_backend, monkeypatch):
-    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
-
     class SupportedExperts:
         @staticmethod
         def is_supported_config(*args, **kwargs):
@@ -117,9 +116,13 @@ def test_qwen38_tep8_selects_native_aiter(requested_backend, monkeypatch):
     config.moe_backend = requested_backend
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: True)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(
-        mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [SupportedExperts]
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4._user_moe_activation_override",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4.backend_to_kernel_cls",
+        lambda backend: [SupportedExperts],
     )
 
     backend, experts_cls = select_mxfp4_moe_backend(
@@ -134,8 +137,6 @@ def test_qwen38_tep8_selects_native_aiter(requested_backend, monkeypatch):
 def mxfp4_oracle_config():
     """Stub the config the oracle reads (`model_config.quantization_config`)
     so backend dispatch resolves without a real model / user override."""
-    from unittest.mock import patch
-
     with patch(
         "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config"
     ) as mock_get_config:
@@ -151,28 +152,21 @@ def mxfp4_oracle_config():
     [
         ("w4a4", "AITER_MXFP4_MXFP4"),
         ("fixed-mxfp8", "AITER_MXFP4_MXFP8"),
-        ("online-gpt-oss", "AITER_MXFP4_A_MIXED"),
-        ("situv2", "AITER_MXFP4_BF16"),
-        ("separated-a4w4", "AITER_MXFP4_BF16"),
+        ("online-gpt-oss", "AITER_MXFP4_A_MIXED_MXFP8"),
+        ("situv2", "AITER_MXFP4_MXFP4"),
+        ("separated-a4w4", "AITER_MXFP4_MXFP4"),
     ],
 )
 def test_mxfp4_dispatches_to_aiter(
     default_vllm_config,
     enable_rocm_aiter,
+    monkeypatch,
     tmp_path,
     requested_backend,
     case,
     expected_backend,
 ):
     """Online MXFP4 selects the AITER variant for the activation and layout."""
-    from transformers import GptOssConfig
-
-    from vllm.config import ModelConfig
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.quantization.online.mxfp4 import (
-        Mxfp4OnlineMoEMethod,
-    )
-
     config = _make_w4a4_moe_config(moe_backend=requested_backend)
     if case == "online-gpt-oss":
         GptOssConfig(architectures=["GptOssForCausalLM"]).save_pretrained(tmp_path)
@@ -181,12 +175,18 @@ def test_mxfp4_dispatches_to_aiter(
         )
         config.activation = MoEActivation.SWIGLUOAI
     elif case == "situv2":
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_SITUV2", "a4w4")
+        rocm_aiter_ops.refresh_env_variables()
         config.activation = MoEActivation.SITU
     elif case == "separated-a4w4":
         config.use_mxfp4_w4a4_dsv4 = True
 
     # Online `None` is an explicit BF16 request, so the fixed-MXFP8 case asks for it.
-    activation_key = {"w4a4": kMxfp4Dynamic, "fixed-mxfp8": kMxfp8Dynamic}.get(case)
+    activation_key = {
+        "w4a4": kMxfp4Dynamic,
+        "situv2": kMxfp4Dynamic,
+        "fixed-mxfp8": kMxfp8Dynamic,
+    }.get(case)
     method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=activation_key)
     assert method.mxfp4_backend == Mxfp4MoeBackend[expected_backend]
     assert method.experts_cls is not None

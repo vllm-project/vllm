@@ -29,6 +29,8 @@ if not current_platform.is_rocm():
 
 from tests.kernels.moe.utils import make_dummy_moe_config  # noqa: E402
 from vllm._aiter_ops import rocm_aiter_ops  # noqa: E402
+from vllm.config.quantization import QuantizationConfigArgs  # noqa: E402
+from vllm.model_executor.layers.fused_moe import RoutedExperts  # noqa: E402
 from vllm.model_executor.layers.fused_moe.all2all_utils import (  # noqa: E402
     MXFP8_GROUP_SIZE,
     maybe_make_prepare_finalize,
@@ -38,10 +40,17 @@ from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
     FusedMoEQuantConfig,
     mxfp4_w4a16_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (  # noqa: E402
+    AiterMxfp4Experts,
+    aiter_mxfp4_extra_kwargs,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend  # noqa: E402
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod  # noqa: E402
 from vllm.model_executor.layers.quantization.utils.quant_utils import (  # noqa: E402
     kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
+from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config  # noqa: E402
 from vllm.platforms.rocm import on_gfx950  # noqa: E402
 from vllm.utils.import_utils import has_mori  # noqa: E402
 
@@ -169,15 +178,6 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     quantization_config.moe set to `moe_spec` (or unset), and with
     VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 in effect if `a4w4`. The experts are
     deployed as `moe` describes, on MoRI EPv1 by default."""
-    from vllm.config.quantization import QuantizationConfigArgs
-    from vllm.model_executor.layers.fused_moe import RoutedExperts
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterMxfp4Experts,
-    )
-    from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
-    from vllm.model_executor.layers.quantization import mxfp4 as mxfp4_quant
-    from vllm.models.deepseek_v41 import quant_config as dsv41_quant_config
-
     user_args = None if moe_spec is None else QuantizationConfigArgs(moe=moe_spec)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -188,36 +188,35 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
         )
     )
     monkeypatch.setattr(
-        dsv41_quant_config, "get_current_vllm_config", lambda: vllm_config
+        "vllm.models.deepseek_v41.quant_config.get_current_vllm_config",
+        lambda: vllm_config,
     )
-    monkeypatch.setattr(mxfp4_oracle, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(
-        mxfp4_oracle, "get_current_vllm_config_or_none", lambda: vllm_config
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config",
+        lambda: vllm_config,
     )
-    # What MI355X selects for these experts, without depending on the device
-    # or AITER build the test runs on.
     monkeypatch.setattr(
-        mxfp4_quant,
-        "select_deepseek_v4_mxfp4_moe_backend",
-        lambda moe: (
-            (mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_BF16, AiterMxfp4Experts)
-            if moe.use_mxfp4_w4a4_dsv4
-            else (
-                mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-                AiterMxfp4Experts,
-            )
-        ),
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config_or_none",
+        lambda: vllm_config,
     )
+    if not a4w4:
+        # Isolate the interleaved quant-config tests from backend capability.
+        monkeypatch.setattr(
+            "vllm.model_executor.layers.quantization.mxfp4."
+            "select_deepseek_v4_mxfp4_moe_backend",
+            lambda moe: (Mxfp4MoeBackend.AITER_MXFP4_MXFP8, AiterMxfp4Experts),
+        )
 
-    quant_config = dsv41_quant_config.DeepseekV4FP8Config.from_config(
-        dict(DSV41_FLASH_QUANT_CONFIG)
-    )
+    quant_config = DeepseekV4FP8Config.from_config(dict(DSV41_FLASH_QUANT_CONFIG))
     # get_quant_method() reads nothing from the layer but its moe_config.
     layer = RoutedExperts.__new__(RoutedExperts)
     layer.__dict__["moe_config"] = _mori_moe() if moe is None else moe
     layer.moe_config.use_mxfp4_w4a4_dsv4 = a4w4
     method = quant_config.get_quant_method(layer, prefix="model.layers.3.ffn.experts")
-    assert isinstance(method, mxfp4_quant.Mxfp4MoEMethod)
+    assert isinstance(method, Mxfp4MoEMethod)
+    assert method.mxfp4_backend is (
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4 if a4w4 else Mxfp4MoeBackend.AITER_MXFP4_MXFP8
+    )
     return method.get_fused_moe_quant_config(
         SimpleNamespace(w13_weight_scale=None, w2_weight_scale=None)
     )
@@ -268,16 +267,12 @@ def test_dsv41_flash_no_prequantized_input_without_mori_epv1(
     aiter_moe_env, monkeypatch, make_moe, moe_spec
 ):
     """Without MoRI EPv1, the fixed MXFP8 backend quantizes BF16 itself."""
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        mxfp4_w4a16_extra_kwargs,
-    )
-
     moe = make_moe()
     assert not moe.use_mori_epv1_kernels
     quant_config = _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, moe=moe)
 
     assert quant_config.deferred_activation_key is None
-    kwargs = mxfp4_w4a16_extra_kwargs(quant_config, moe, q_dtype_a=kMxfp8Dynamic.dtype)
+    kwargs = aiter_mxfp4_extra_kwargs(quant_config, moe, q_dtype_a=kMxfp8Dynamic.dtype)
     assert kwargs["q_dtype_a"] == kMxfp8Dynamic.dtype
 
 
@@ -321,7 +316,7 @@ def test_dsv41_flash_rejects_unrunnable_user_activation(
 ):
     """A user activation the experts cannot run raises instead of being
     ignored."""
-    backend = "AITER_MXFP4_BF16" if a4w4 else "AITER_MXFP4_MXFP8"
+    backend = "AITER_MXFP4_MXFP4" if a4w4 else "AITER_MXFP4_MXFP8"
     with pytest.raises(ValueError, match=f"cannot run on {backend}"):
         _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=a4w4)
 

@@ -16,21 +16,28 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 
 
 class AiterFlydslMxfp4Experts(AiterExperts):
-    """MXFP4 weights with BF16 activations through AITER's FlyDSL MoE on
-    gfx1250. AITER quantizes activations internally to FP8 (a8w4) or FP4
-    (a4w4), selected by VLLM_ROCM_USE_AITER_MOE_SITUV2."""
+    """gfx1250 FlyDSL MoE with BF16 inputs and MXFP4 weights.
+
+    AITER's gfx1250 policy quantizes activations to MXFP8 when
+    AITER_FORCE_A8W4=1 and MXFP4 otherwise.
+    """
 
     @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        if (weight_key, activation_key) != (kMxfp4Static, None):
+        if weight_key != kMxfp4Static or activation_key not in (
+            kMxfp4Dynamic,
+            kMxfp8Dynamic,
+        ):
             return False
         from vllm.platforms.rocm import on_gfx1250
 
@@ -47,13 +54,16 @@ class AiterFlydslMxfp4Experts(AiterExperts):
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
-        situv2 = rocm_aiter_ops.get_fused_moe_situv2_activation()
-        if is_supported and situv2 not in ("a8w4", "a4w4"):
-            return False, (
-                "gfx1250 FlyDSL SiTU MoE only has a8w4 and a4w4 kernels; got "
-                f"VLLM_ROCM_USE_AITER_MOE_SITUV2={situv2}"
-            )
-        return is_supported, reason
+        if not is_supported:
+            return is_supported, reason
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            aiter_situv2_activation_key,
+        )
+
+        computed_key = aiter_situv2_activation_key()
+        if activation_key != computed_key:
+            return False, f"AITER FlyDSL SiTUv2 computes activation={computed_key}"
+        return True, None
 
     def apply(
         self,

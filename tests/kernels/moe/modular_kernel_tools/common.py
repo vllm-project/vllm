@@ -294,7 +294,7 @@ class Config:
         assert self.weight_dtype == "mxfp4"
         return (
             Mxfp4MoeBackend.AITER
-            if self.is_w4a16_mxfp4
+            if self.is_w4a16_mxfp4 and not self.use_mxfp4_w4a4_dsv4
             else Mxfp4MoeBackend.AITER_MXFP4_MXFP4
         )
 

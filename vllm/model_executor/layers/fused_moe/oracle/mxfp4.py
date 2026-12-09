@@ -51,8 +51,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
     kMxfp4Dynamic,
+    kMxfp4DynamicMixed,
     kMxfp4Static,
     kMxfp8Dynamic,
+    kMxfp8DynamicMixed,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import all_close_1d
 from vllm.model_executor.utils import replace_parameter
@@ -169,14 +171,15 @@ class Mxfp4MoeBackend(Enum):
     # ROCm AITER backends
     AITER_MXFP4_BF16 = "AITER_MXFP4_BF16"  # BF16 activations (pinned)
     AITER_MXFP4_MXFP8 = "AITER_MXFP4_MXFP8"  # MXFP8 activations (pinned)
-    AITER_MXFP4_A_MIXED = "AITER_MXFP4_A_MIXED"  # AITER token-count policy
+    AITER_MXFP4_A_MIXED_MXFP8 = "AITER_MXFP4_A_MIXED_MXFP8"  # Interleaved
+    AITER_MXFP4_A_MIXED_MXFP4 = "AITER_MXFP4_A_MIXED_MXFP4"  # Separated SwiGLU
     # Legacy alias, resolves to the CK kernel. New code should name
     # aiter backends explicitly.
     AITER = "AITER_MXFP4_BF16"
     # W4A16: aiter Triton moe_gemm_a16w4 kernel (gfx942/gfx950/gfx1250)
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
-    # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally
-    AITER_FLYDSL_MXFP4_BF16 = "AITER_FLYDSL_MXFP4_BF16"
+    AITER_FLYDSL_MXFP4_MXFP8 = "AITER_FLYDSL_MXFP4_MXFP8"  # gfx1250
+    AITER_FLYDSL_MXFP4_MXFP4 = "AITER_FLYDSL_MXFP4_MXFP4"  # gfx1250
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)
     # W4A4: aiter Triton/Gluon moe_gemm_a4w4 kernel (gfx1250)
@@ -196,6 +199,23 @@ class Mxfp4MoeBackend(Enum):
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
     FLASHINFER_MOE_EP_DEEP_GEMM = "FLASHINFER_MOE_EP_DEEP_GEMM"
 
+
+AITER_SITUV2_BACKENDS = (
+    Mxfp4MoeBackend.AITER_MXFP4_BF16,
+    Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+    Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+)
+
+AITER_FLYDSL_MXFP4_BACKENDS = (
+    Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP8,
+    Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4,
+)
+
+# Both use the native separated W4A4 layout outside the SiTUv2 path.
+AITER_SEPARATED_MXFP4_BACKENDS = (
+    Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+    Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
+)
 
 # Backends that share the same TRTLLM weight format
 TRTLLM_BACKENDS = (
@@ -331,8 +351,8 @@ def backend_to_kernel_cls(
     elif backend in (
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+        *AITER_SEPARATED_MXFP4_BACKENDS,
     ):
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
             AiterMxfp4Experts,
@@ -340,7 +360,7 @@ def backend_to_kernel_cls(
 
         return [AiterMxfp4Experts]
 
-    elif backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16:
+    elif backend in AITER_FLYDSL_MXFP4_BACKENDS:
         from vllm.model_executor.layers.fused_moe.experts.aiter_flydsl_mxfp4_moe import (  # noqa: E501
             AiterFlydslMxfp4Experts,
         )
@@ -429,18 +449,23 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_FP8,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,  # gpt-oss's default policy.
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
         ],
         "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
-        "aiter_mxfp4_a_mixed": [Mxfp4MoeBackend.AITER_MXFP4_A_MIXED],
+        "aiter_mxfp4_a_mixed_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4],
+        "aiter_mxfp4_a_mixed_mxfp8": [Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8],
         "aiter_mxfp4_bf16": [Mxfp4MoeBackend.AITER_MXFP4_BF16],
         "aiter_mxfp4_mxfp8": [Mxfp4MoeBackend.AITER_MXFP4_MXFP8],
         "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
         "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
         "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
-        "aiter_flydsl_mxfp4_bf16": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16],
+        "aiter_flydsl_mxfp4": list(AITER_FLYDSL_MXFP4_BACKENDS),
+        "aiter_flydsl_mxfp4_bf16": list(AITER_FLYDSL_MXFP4_BACKENDS),  # Legacy alias.
+        "aiter_flydsl_mxfp4_mxfp8": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP8],
+        "aiter_flydsl_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4],
         "xpu": [Mxfp4MoeBackend.XPU],
         "cpu": [Mxfp4MoeBackend.CPU],
         "emulation": [Mxfp4MoeBackend.EMULATION],
@@ -459,11 +484,12 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.TRITON,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
@@ -503,7 +529,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     if current_platform.is_rocm():
         return [
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.EMULATION,
         ]
@@ -530,8 +556,15 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         return kFp8Dynamic128Sym
     if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return kMxfp8Dynamic
-    if backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
+    if backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+        Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP8,
+    ):
         return kMxfp8Dynamic
+    if backend == Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8:
+        return kMxfp8DynamicMixed
+    if backend == Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4:
+        return kMxfp4DynamicMixed
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
@@ -543,9 +576,28 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+        Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4,
     ):
         return kMxfp4Dynamic
     return None  # BF16 activation
+
+
+def aiter_situv2_activation_key() -> QuantKey | None:
+    """Ask AITER which dtype its SiTUv2 dispatch will use on this device."""
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.fused_moe import resolve_activation_dtype
+
+    from vllm.platforms.rocm import on_gfx1250
+
+    dtype = resolve_activation_dtype(
+        QuantType.per_1x32,
+        dtypes.fp4x2,
+        activation=ActivationType.Situv2,
+        gfx="gfx1250" if on_gfx1250() else None,
+    )
+    return {dtypes.bf16: None, dtypes.fp4x2: kMxfp4Dynamic, dtypes.fp8: kMxfp8Dynamic}[
+        dtype
+    ]
 
 
 def _user_moe_activation_override() -> QuantKey | None:
@@ -594,20 +646,15 @@ def _aiter_deferred_activation_key(
     """Resolve the MXFP8 activation quantization MoRI EPv1 runs before dispatch.
 
     Only the interleaved (non-SiTU, non-a4w4) path can defer to MoRI, on the fixed
-    MXFP8 backend. `AITER_MXFP4_BF16` pins BF16 and `AITER_MXFP4_A_MIXED` keeps
-    AITER's token-count policy, so neither can defer; raise for an explicit
-    request those backends cannot run.
+    MXFP8 backend. Fixed BF16 and the mixed policies cannot defer; raise
+    for an explicit request the selected policy cannot run.
     """
     user_requested = _user_moe_activation_override_is_set()
     if activation_key is None and not user_requested:
         return None
 
-    from vllm._aiter_ops import rocm_aiter_ops
-
     if config.activation == MoEActivation.SITU:
-        computed_key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(
-            rocm_aiter_ops.get_fused_moe_situv2_activation()
-        )
+        computed_key = aiter_situv2_activation_key()
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
     elif (
@@ -616,21 +663,9 @@ def _aiter_deferred_activation_key(
         and config.use_mori_epv1_kernels
     ):
         return kMxfp8Dynamic
-    elif backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
-        computed_key = kMxfp8Dynamic
-    elif backend == Mxfp4MoeBackend.AITER_MXFP4_BF16:
-        computed_key = None
-    elif user_requested:
-        # `AITER_MXFP4_A_MIXED` runs BF16 below 256 tokens and MXFP8 above, so an
-        # explicit request is not honoured at every M: refuse it rather than
-        # silently picking one.
-        requested = "null (BF16)" if activation_key is None else activation_key
-        raise ValueError(
-            f"quantization_config.moe.activation={requested} cannot run on "
-            f"{backend.value} experts, which choose BF16 or MXFP8 by token count."
-        )
     else:
-        return None
+        computed_key = _backend_activation_key(backend)
+
     if activation_key != computed_key and user_requested:
         requested = "null (BF16)" if activation_key is None else activation_key
         computed = "null (BF16)" if computed_key is None else computed_key
@@ -743,20 +778,37 @@ def _filter_by_activation(
     variants as a higher-precision fallback unless VLLM_STRICT_QUANT_SCHEME
     forbids it. `explicit_null` is a user request for BF16 activations
     (`activation: null`); without a request the model's default AITER policy
-    comes first (`A-MIXED` for gpt-oss, MXFP8 otherwise)."""
+    comes first (mixed BF16/MXFP8 for gpt-oss, MXFP8 otherwise)."""
+    if (
+        config.activation == MoEActivation.SITU
+        and any(
+            b in (*AITER_SITUV2_BACKENDS, *AITER_FLYDSL_MXFP4_BACKENDS)
+            for b in backends
+        )
+        and not _user_moe_activation_override_is_set()
+    ):
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        if rocm_aiter_ops.is_fused_moe_enabled():
+            requested_activation_key = aiter_situv2_activation_key()
+
     bf16 = [b for b in backends if _backend_activation_key(b) is None]
 
-    # AITER_MXFP4_A_MIXED uses AITER policy for activation quantization,
-    # so it is not a BF16 variant. Only an explicit `aiter_mxfp4_a_mixed`
-    # (or the model defaults below) select it.
-    bf16 = [b for b in bf16 if b != Mxfp4MoeBackend.AITER_MXFP4_A_MIXED]
-
     if requested_activation_key is not None:
+        # Preserve the legacy separated SwiGLU policy for a model's W4A4
+        # default, but honor an explicit MXFP4 activation override at every M.
+        use_mixed_mxfp4 = (
+            requested_activation_key == kMxfp4Dynamic
+            and config.activation
+            in (MoEActivation.SWIGLUOAI, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
+            and not _user_moe_activation_override_is_set()
+        )
         matching = [
             b
             for b in backends
             if _backend_activation_key(b) == requested_activation_key
             or b == Mxfp4MoeBackend.EMULATION
+            or (use_mixed_mxfp4 and b == Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4)
         ]
         if envs.VLLM_STRICT_QUANT_SCHEME:
             bf16 = [
@@ -774,12 +826,11 @@ def _filter_by_activation(
         )
 
         if not AiterMxfp4Experts._uses_fixed_mxfp8(config):
-            # gpt-oss keeps AITER's token count; SiTUv2/DSV4 pick their own dtype.
+            # gpt-oss keeps AITER's token count; SiTUv2 can select fixed BF16.
             preferred = (
-                Mxfp4MoeBackend.AITER_MXFP4_A_MIXED
-                if config.activation != MoEActivation.SITU
-                and not config.use_mxfp4_w4a4_dsv4
-                else Mxfp4MoeBackend.AITER_MXFP4_BF16
+                Mxfp4MoeBackend.AITER_MXFP4_BF16
+                if config.activation == MoEActivation.SITU
+                else Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8
             )
         else:
             preferred = Mxfp4MoeBackend.AITER_MXFP4_MXFP8
@@ -838,6 +889,20 @@ def select_mxfp4_moe_backend(
 
     runner_backend = config.moe_backend
     requested_activation_key = _resolve_activation_key(activation_key)
+
+    # TODO: Remove config.use_mxfp4_w4a4_dsv4.
+    if config.use_mxfp4_w4a4_dsv4:
+        # The opt-in requires AITER's separated layout with fixed MXFP4
+        # compute. The checkpoint's default activation does not select it.
+        backend = Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+        if runner_backend not in ("auto", "aiter", "aiter_mxfp4_mxfp4"):
+            raise ValueError(
+                f"VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 requires {backend.value}, "
+                f"not moe_backend={runner_backend!r}."
+            )
+        _aiter_deferred_activation_key(backend, config, requested_activation_key)
+        oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, kMxfp4Dynamic)
+        return oracle.return_or_raise(backend)
 
     activation_format = config.activation_format
 
@@ -940,6 +1005,13 @@ def select_deepseek_v4_mxfp4_moe_backend(
     Falls back through BF16 and other backends.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
+    if config.use_mxfp4_w4a4_dsv4 or (
+        config.activation == MoEActivation.SITU and current_platform.is_rocm()
+    ):
+        return select_mxfp4_moe_backend(
+            config, activation_key=config.qat_activation_key
+        )
+
     # TODO: migrate to oracle base method.
     source = Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
     if source is not None:
@@ -1017,6 +1089,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     hidden_size: int,
     intermediate_size: int,
     activation: MoEActivation | None = None,
+    use_separated_a4w4: bool = False,
 ) -> tuple[int, int]:
     """Round up hidden_size and intermediate_size based on backend requirements."""
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
@@ -1070,8 +1143,11 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         aiter_uses_128 = backend in (
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
-            Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+            *AITER_FLYDSL_MXFP4_BACKENDS,
+        ) or (
+            backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+            and (activation == MoEActivation.SITU or use_separated_a4w4)
         )
 
         # matmul_ogs uses block_k=128 for MXFP4 on pre-CDNA4 GPUs.
@@ -1079,7 +1155,11 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         triton_uses_128 = (
             backend == Mxfp4MoeBackend.TRITON_UNFUSED and get_cdna_version() != 4
         )
-        aiter_w4a4 = backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+        aiter_w4a4 = (
+            backend in AITER_SEPARATED_MXFP4_BACKENDS
+            and activation != MoEActivation.SITU
+            and not use_separated_a4w4
+        )
 
         intermediate_alignment = (
             128
@@ -1461,7 +1541,7 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
 
         return (w13_data, w2_data, w13_scale, w2_scale, w13_bias, w2_bias)
 
-    elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
+    elif mxfp4_backend in AITER_SEPARATED_MXFP4_BACKENDS:
         if w13_bias is not None:
             w13_bias = w13_bias.data.to(torch.float32)
         if w2_bias is not None:
@@ -1509,7 +1589,7 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     elif mxfp4_backend in (
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
     ):
         # All three build `AiterMxfp4Experts` on the same interleaved a16w4
         # layout; only the activation dtype they run differs (`quant_dtype_a`).
@@ -1976,7 +2056,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
 
-    elif mxfp4_backend == Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16:
+    elif mxfp4_backend in AITER_FLYDSL_MXFP4_BACKENDS:
         from aiter.ops.shuffle import (
             interleave_gate_up_rows,
             moe_shuffle_scale,
@@ -2020,7 +2100,10 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     elif mxfp4_backend in (
         Mxfp4MoeBackend.AITER_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+    ) or (
+        mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+        and (activation == MoEActivation.SITU or use_separated_a4w4)
     ):
         # Initially introduced for DeepSeekV4
 
@@ -2246,7 +2329,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
     elif mxfp4_backend in (
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        *AITER_SEPARATED_MXFP4_BACKENDS,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
     ):
@@ -2339,6 +2422,18 @@ def make_mxfp4_moe_quant_config(
     Pass `moe_config` and the `activation_key` given to backend selection to set
     the AITER experts' `deferred_activation_key`; the user override applies to
     `activation_key` here as it does there."""
+    # DeepSeek separated A4W4 and native SiTUv2 A4W4 quantize inside
+    # AITER. Keep the W4A16 config for BF16 transport and call-time padding.
+    # NOTE: we should see why #61962 only acted on MORI. This should be removed.
+    aiter_internal_a4w4 = (
+        mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+        and moe_config is not None
+        and (
+            moe_config.use_mxfp4_w4a4_dsv4
+            or moe_config.activation == MoEActivation.SITU
+        )
+    )
+
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
@@ -2407,10 +2502,14 @@ def make_mxfp4_moe_quant_config(
             block_shape=None,
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif mxfp4_backend in (
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
-        Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
-        Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+    elif (
+        mxfp4_backend
+        in (
+            *AITER_SEPARATED_MXFP4_BACKENDS,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
+            Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+        )
+        and not aiter_internal_a4w4
     ):
         return ocp_mx_moe_quant_config(
             quant_dtype="mxfp4",
@@ -2422,20 +2521,24 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif mxfp4_backend in (
-        Mxfp4MoeBackend.B12X_MXFP4_BF16,
-        Mxfp4MoeBackend.MARLIN,
-        Mxfp4MoeBackend.BATCHED_MARLIN,
-        Mxfp4MoeBackend.TRITON,
-        Mxfp4MoeBackend.TRITON_UNFUSED,
-        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
-        Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
-        Mxfp4MoeBackend.AITER_MXFP4_BF16,
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
-        Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
-        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
-        Mxfp4MoeBackend.CPU,
+    elif (
+        mxfp4_backend
+        in (
+            Mxfp4MoeBackend.B12X_MXFP4_BF16,
+            Mxfp4MoeBackend.MARLIN,
+            Mxfp4MoeBackend.BATCHED_MARLIN,
+            Mxfp4MoeBackend.TRITON,
+            Mxfp4MoeBackend.TRITON_UNFUSED,
+            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+            *AITER_FLYDSL_MXFP4_BACKENDS,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+            Mxfp4MoeBackend.CPU,
+        )
+        or aiter_internal_a4w4
     ):
         quant_config = mxfp4_w4a16_moe_quant_config(
             w1_bias=w1_bias,
@@ -2447,9 +2550,9 @@ def make_mxfp4_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
         if moe_config is not None and mxfp4_backend in (
-            Mxfp4MoeBackend.AITER_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED,
+            *AITER_SITUV2_BACKENDS,
+            *AITER_FLYDSL_MXFP4_BACKENDS,
+            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
         ):
             # Weight post-processing and lazy init may run without a current
             # vLLM config, so there is no user override to apply.
@@ -2497,6 +2600,13 @@ def _mxfp4_quant_keys_for_experts(
     experts_cls: type[mk.FusedMoEExperts],
     mxfp4_backend: Mxfp4MoeBackend,
 ) -> tuple[QuantKey | None, QuantKey | None]:
+    if mxfp4_backend in (
+        *AITER_SITUV2_BACKENDS,
+        *AITER_FLYDSL_MXFP4_BACKENDS,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
+        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+    ):
+        return kMxfp4Static, _backend_activation_key(mxfp4_backend)
     for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES:
         if experts_cls._supports_quant_scheme(weight_key, activation_key):
             return weight_key, activation_key

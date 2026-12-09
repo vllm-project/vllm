@@ -24,7 +24,6 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
-    backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
@@ -534,11 +533,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self.is_k3_situ_aiter:
             from vllm._aiter_ops import rocm_aiter_ops
 
-            self.mxfp4_backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
-            self.experts_cls = backend_to_kernel_cls(self.mxfp4_backend)[0]
+            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
+                moe, activation_key=activation_key
+            )
             logger.info_once(
-                "Using AITER_MXFP4_BF16 for Kimi-K3 SiTU MXFP4 MoE, SiTUv2 "
-                "activation mode %s (VLLM_ROCM_USE_AITER_MOE_SITUV2).",
+                "Using %s for Kimi-K3 SiTU MXFP4 MoE, SiTUv2 activation mode %s "
+                "(VLLM_ROCM_USE_AITER_MOE_SITUV2).",
+                self.mxfp4_backend.value,
                 rocm_aiter_ops.get_fused_moe_situv2_activation(),
             )
         else:
@@ -594,6 +595,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             hidden_size,
             intermediate_size_per_partition,
             activation=self.moe.activation,
+            use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
         )
 
     @staticmethod

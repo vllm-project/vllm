@@ -144,12 +144,16 @@ InTreeMoEBackend = Literal[
     "triton_unfused",
     "aiter",
     "aiter_mega_moe",
-    "aiter_mxfp4_a_mixed",
+    "aiter_mxfp4_a_mixed_mxfp4",
+    "aiter_mxfp4_a_mixed_mxfp8",
     "aiter_mxfp4_bf16",
     "aiter_mxfp4_mxfp8",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_flydsl_mxfp4",
     "aiter_flydsl_mxfp4_bf16",
+    "aiter_flydsl_mxfp4_mxfp4",
+    "aiter_flydsl_mxfp4_mxfp8",
     "aiter_triton_mxfp8_mxfp8",
     "flydsl",
     "hpc",
@@ -477,9 +481,12 @@ class KernelConfig:
       (ROCm gfx950)
     - "aiter_mxfp4_mxfp8": Use the AITER MXFP4 kernels with MXFP8 activations
       (ROCm gfx950)
-    - "aiter_mxfp4_a_mixed": Use the AITER MXFP4 kernels and let AITER choose
-      between BF16 and MXFP8 activations from the token count (the gpt-oss
-      default; ROCm gfx950)
+    - "aiter_mxfp4_mxfp4": Use the native AITER W4A4 kernels with MXFP4
+      activations (ROCm gfx950)
+    - "aiter_mxfp4_a_mixed_mxfp8": Use AITER's interleaved BF16/MXFP8
+      token-count policy (`AITER_BF16_FP8_MOE_BOUND`; gpt-oss default on gfx950)
+    - "aiter_mxfp4_a_mixed_mxfp4": Use AITER's separated SwiGLU BF16/MXFP4
+      token-count policy (`GPTOSS_SWIGLU_MXFP4_BF16_BOUND`; ROCm gfx950)
     - "aiter_mega_moe": Use the AITER MegaMoE fused dispatch/GEMM/combine
       kernel (ROCm gfx950, requires DP+EP with a MoRI all2all backend;
       DeepSeek-V4 and V4.1 only)
@@ -487,8 +494,11 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
-    - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
-      (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
+    - "aiter_flydsl_mxfp4": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
+      (ROCm gfx1250; Kimi-K3). Chooses MXFP8 if `AITER_FORCE_A8W4=1`, otherwise
+      MXFP4. Opt-in only; `aiter_flydsl_mxfp4_bf16` is a legacy alias.
+    - "aiter_flydsl_mxfp4_mxfp8" / "aiter_flydsl_mxfp4_mxfp4": Require that
+      the selected AITER FlyDSL SiTU activation dtype is MXFP8 / MXFP4.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)

@@ -1674,7 +1674,10 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         if self.mxfp4_backend is not None:
             hidden_size, intermediate_size_per_partition = (
                 mxfp4_round_up_hidden_size_and_intermediate_size(
-                    self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+                    self.mxfp4_backend,
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
                 )
             )
         return hidden_size, intermediate_size_per_partition
@@ -1834,6 +1837,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
                 activation=self.moe.activation,
+                use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
             )
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = converted_weights
 

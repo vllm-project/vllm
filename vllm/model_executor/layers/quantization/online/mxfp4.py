@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     _backend_activation_key,
+    _user_moe_activation_override_is_set,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -185,8 +186,13 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
             else _backend_activation_key(self.mxfp4_backend)
         )
+        inherits_backend_default = (
+            self.activation_quant_key is None
+            and not _user_moe_activation_override_is_set()
+        )
         if (
-            self.activation_quant_key != kMxfp4Dynamic
+            not inherits_backend_default
+            and self.activation_quant_key != kMxfp4Dynamic
             and self.activation_quant_key != backend_key
         ):
             raise NotImplementedError(
@@ -209,7 +215,10 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             moe_parallel_config=moe_parallel_config,
         )
         return mxfp4_round_up_hidden_size_and_intermediate_size(
-            self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+            self.mxfp4_backend,
+            hidden_size,
+            intermediate_size_per_partition,
+            use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
         )
 
     def create_weights(

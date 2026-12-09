@@ -21,22 +21,105 @@ This file only keeps the MoE-shaped integration angle for those helpers.
 """
 
 import importlib
+import inspect
 import math
+import os
 import warnings
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest import mock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.kernels.moe.utils import _interleave_gate_up_rows
+from tests.kernels.moe.utils import (
+    _interleave_gate_up_rows,
+    make_dummy_moe_config,
+    make_test_weights,
+)
+from tests.kernels.quant_utils import native_per_token_group_quant_fp8
 from tests.kernels.utils import _assert_deterministic
+from tests.quantization.utils import quant_config_args
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-from vllm._aiter_ops import is_aiter_found_and_supported
-from vllm.platforms import current_platform
+from vllm import envs
+from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
+from vllm.config.kernel import KernelConfig
+from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+    fp8_w8a8_moe_quant_config,
+    int4_w4a16_moe_quant_config,
+    mxfp4_w4a16_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    AiterFp8ChannelExperts,
+    AiterInt4Experts,
+    AiterMxfp4Experts,
+    AiterQuantType,
+    aiter_moe_pads,
+    aiter_mxfp4_extra_kwargs,
+    rocm_aiter_fused_experts,
+)
+from vllm.model_executor.layers.fused_moe.modular_kernel import ExpertTokensMetadata
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    _backend_activation_key,
+    _validate_mxfp4_experts_config,
+    backend_to_kernel_cls,
+    convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
+    make_mxfp4_moe_kernel,
+    make_mxfp4_moe_quant_config,
+    select_deepseek_v4_mxfp4_moe_backend,
+    select_mxfp4_moe_backend,
+)
+from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+    UnquantizedMoeBackend,
+    aiter_moe_intermediate_alignment,
+)
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+    UnquantizedFusedMoEMethod,
+)
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kInt4Static32,
+    kMxfp4Dynamic,
+    kMxfp4DynamicMixed,
+    kMxfp4Static,
+    kMxfp8Dynamic,
+    kMxfp8DynamicMixed,
+)
+from vllm.platforms import current_platform, rocm
 from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950
+from vllm.utils.import_utils import get_triton_kernels_version
 from vllm.utils.torch_utils import set_random_seed
+
+if is_aiter_found_and_supported():
+    from aiter import ActivationType, QuantType
+
+    if on_gfx950():
+        from aiter import dtypes
+        from aiter.fused_moe import fused_moe, get_2stage_cfgs, resolve_activation_dtype
+        from aiter.ops.flydsl.moe_common import GateMode
+
+HAS_TRITON_KERNELS = on_gfx950() and get_triton_kernels_version() is not None
+if HAS_TRITON_KERNELS:
+    from triton_kernels.numerics_details.mxfp import downcast_to_mxfp, upcast_from_mxfp
+
+if get_cdna_version() >= 4:
+    # The reference module can skip at import time; only its consumer should skip.
+    try:
+        from tests.kernels.moe.test_block_fp8 import torch_w8a8_block_fp8_moe
+    except pytest.skip.Exception:
+        torch_w8a8_block_fp8_moe = None
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-specific tests"
@@ -47,8 +130,6 @@ pytestmark = pytest.mark.skipif(
 
 
 def _reload_envs():
-    import vllm.envs as envs
-
     return importlib.reload(envs)
 
 
@@ -57,14 +138,10 @@ def _restore_rocm_env_state():
     """Restore global env + AITER flag state after every test."""
     yield
     _reload_envs()
-    from vllm._aiter_ops import rocm_aiter_ops
-
     rocm_aiter_ops.refresh_env_variables()
 
 
 def _assert_aiter_supported() -> None:
-    from vllm._aiter_ops import is_aiter_found_and_supported
-
     assert is_aiter_found_and_supported(), (
         "aiter is required on supported ROCm hardware for this test"
     )
@@ -274,8 +351,6 @@ def _shuffle_moe_weights(
     w2: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Shuffle MoE weights into the AITER CK layout used in production."""
-    from vllm._aiter_ops import rocm_aiter_ops
-
     w1_shuffled, w2_shuffled = rocm_aiter_ops.shuffle_weights(w1, w2)
     w1_shuffled.is_shuffled = True
     w2_shuffled.is_shuffled = True
@@ -328,17 +403,8 @@ def _make_aiter_mxfp4_moe_case(
     topk: int,
     seed: int,
 ) -> AiterMxfp4MoeCase:
-    from triton_kernels.numerics_details.mxfp import (
-        downcast_to_mxfp,
-        upcast_from_mxfp,
-    )
-
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-        Mxfp4MoeBackend,
-        convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
-        make_mxfp4_moe_quant_config,
-    )
+    if not HAS_TRITON_KERNELS:
+        pytest.skip("Requires triton_kernels for the MXFP4 reference")
 
     torch.set_default_device("cuda")
     set_random_seed(seed)
@@ -441,8 +507,6 @@ def _run_fused_moe(
 def test_aiter_fused_moe_custom_op_registered():
     """The main fused-MoE custom op should stay registered for runtime use."""
     _assert_aiter_supported()
-    import vllm._aiter_ops as aiter_ops  # noqa: F401
-
     assert hasattr(torch.ops.vllm, "rocm_aiter_fused_moe")
     assert callable(torch.ops.vllm.rocm_aiter_fused_moe)
 
@@ -451,8 +515,6 @@ def test_aiter_asm_moe_tkw1_custom_op_registered():
     """The tkw1 custom op should stay registered for FP8 apply-router-weight
     paths."""
     _assert_aiter_supported()
-    import vllm._aiter_ops as aiter_ops  # noqa: F401
-
     assert hasattr(torch.ops.vllm, "rocm_aiter_asm_moe_tkw1")
     assert callable(torch.ops.vllm.rocm_aiter_asm_moe_tkw1)
 
@@ -461,7 +523,6 @@ def test_aiter_fused_moe_fake_tensor_support():
     """The fused-MoE op should preserve fake-tensor compatibility for
     torch.compile-style tracing."""
     _assert_aiter_supported()
-    import vllm._aiter_ops  # noqa: F401
 
     num_tokens = 16
     hidden_dim = 1024
@@ -523,8 +584,6 @@ def test_aiter_moe_enablement_follows_env(
 ):
     """The fused-MoE gate should depend only on the main AITER toggle and the
     MoE-specific toggle."""
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
 
     with monkeypatch.context() as mp:
@@ -554,8 +613,6 @@ def test_aiter_moe_shared_experts_enablement_follows_env(
 ):
     """Shared-expert fusion should only be enabled when the fused-MoE path is
     enabled too."""
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
 
     with monkeypatch.context() as mp:
@@ -591,10 +648,6 @@ def test_aiter_moe_situv2_activation_syncs_aiter_env(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Each SiTUv2 activation choice sets exactly its AITER dispatch env."""
-    import os
-
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
 
     with monkeypatch.context() as mp:
@@ -625,7 +678,6 @@ def test_aiter_moe_situv2_rejects_unknown_activation(
     with monkeypatch.context() as mp:
         mp.setenv("VLLM_ROCM_USE_AITER_MOE_SITUV2", "a8w8")
         _reload_envs()
-        import vllm.envs as envs
 
         with pytest.raises(ValueError, match="VLLM_ROCM_USE_AITER_MOE_SITUV2"):
             _ = envs.VLLM_ROCM_USE_AITER_MOE_SITUV2
@@ -667,11 +719,6 @@ def test_aiter_moe_pads(
     pads: tuple[int, int],
     expected,
 ):
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        aiter_moe_pads,
-    )
-
     assert (
         aiter_moe_pads(
             *pads, MoEActivation[activation], use_mxfp4_w4a4, use_mxfp4_w4a16, tp_size
@@ -704,17 +751,10 @@ def test_aiter_moe_a4w4_dsv4_is_opt_in(
     explicit opt-in (VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1), with no
     default-on behavior, but is still only permitted on the model types
     this flag has been validated for."""
-    import types
-
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
 
-    fake_vllm_config = types.SimpleNamespace(
-        model_config=types.SimpleNamespace(
-            hf_config=types.SimpleNamespace(model_type=model_type)
-        )
+    fake_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
     )
 
     with monkeypatch.context() as mp:
@@ -753,17 +793,10 @@ def test_aiter_moe_a4w4_dsv4_rejects_unvalidated_model_type(
     on the wrong model rather than just being a slower path — the same bug
     class vllm-project/vllm#58819's own second commit fixed for DeepSeek
     V4.1 itself."""
-    import types
-
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
 
-    fake_vllm_config = types.SimpleNamespace(
-        model_config=types.SimpleNamespace(
-            hf_config=types.SimpleNamespace(model_type=model_type)
-        )
+    fake_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
     )
 
     with monkeypatch.context() as mp:
@@ -802,14 +835,6 @@ def test_aiter_moe_dispatch_policy_forwarded_to_fused_moe(
     rocm_aiter_fused_experts, for every documented policy value (0=auto,
     1=always single-pass, 2=always multi-pass). See vllm-project/vllm#54966.
     """
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterQuantType,
-        rocm_aiter_fused_experts,
-    )
-
     _assert_aiter_supported()
     case = _make_moe_case(
         num_tokens=8,
@@ -862,58 +887,22 @@ def test_aiter_moe_dispatch_policy_forwarded_to_fused_moe(
 
 
 @pytest.mark.parametrize(
-    (
-        "activation",
-        "biased",
-        "expected_pad",
-        "pinned_dtype",
-        "deferred",
-        "expected",
-    ),
+    ("activation", "biased", "expected_pad", "use_mxfp8"),
     [
         # Bias-less (DeepSeek-V4.1): AITER leaves the padded columns unwritten.
-        # Nothing pinned: AITER picks BF16 or MXFP8 from the token count.
-        ("SILU", False, 0, None, False, None),
-        # Pinned MXFP8 (`AITER_MXFP4_MXFP8`) reaches AITER as MXFP8.
-        ("SILU", False, 0, "mxfp8", False, "mxfp8"),
-        # Pinned BF16 (`AITER_MXFP4_BF16`, e.g. `activation: null`) must reach
-        # AITER as BF16 at every M, not AITER's token-count default.
-        ("SILU", False, 0, "bf16", False, "bf16"),
-        # MoRI EPv1 already quantized the activations before dispatch, which wins
-        # over the BF16 pinned on the experts it feeds.
-        ("SILU", False, 0, "bf16", True, "mxfp8"),
+        ("SILU", False, 0, False),
+        ("SILU", False, 0, True),
         # Biased (gpt-oss): the pad stays declared, undoubled at TP1.
-        ("SWIGLUOAI", True, 64, None, False, None),
-        # SITU zeroes its own scratch on a non-zero pad and picks its own dtype
-        # (`VLLM_ROCM_USE_AITER_MOE_SITUV2`), pinned or deferred alike.
-        ("SITU", False, 64, "bf16", False, None),
-        ("SITU", False, 64, "bf16", True, None),
+        ("SWIGLUOAI", True, 64, False),
+        # SITU zeroes its own scratch on a non-zero pad.
+        ("SITU", False, 64, False),
     ],
 )
 def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
-    activation: str,
-    biased: bool,
-    expected_pad: int,
-    pinned_dtype: str | None,
-    deferred: bool,
-    expected: str | None,
+    activation: str, biased: bool, expected_pad: int, use_mxfp8: bool
 ):
     """Check the intermediate pad and activation dtype passed to AITER."""
-    from dataclasses import replace
-
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.config import (
-        mxfp4_w4a16_moe_quant_config,
-    )
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterMxfp4Experts,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-
     _assert_aiter_supported()
-    dtype_names = {None: None, "bf16": torch.bfloat16, "mxfp8": kMxfp8Dynamic.dtype}
     num_experts, hidden_dim, padded, unpadded = 4, 256, 640, 576
     moe_config = make_dummy_moe_config(
         num_experts=num_experts,
@@ -924,19 +913,15 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     )
     moe_config.intermediate_size_per_partition_unpadded = unpadded
     bias1 = torch.zeros(num_experts, 2 * padded, device="cuda") if biased else None
-    quant_config = replace(
-        mxfp4_w4a16_moe_quant_config(
-            w1_scale=torch.empty(0, device="cuda"),
-            w2_scale=torch.empty(0, device="cuda"),
-            w1_bias=bias1,
-        ),
-        deferred_activation_key=kMxfp8Dynamic if deferred else None,
+    quant_config = mxfp4_w4a16_moe_quant_config(
+        w1_scale=torch.empty(0, device="cuda"),
+        w2_scale=torch.empty(0, device="cuda"),
+        w1_bias=bias1,
     )
     hidden_states = torch.zeros(8, hidden_dim, dtype=torch.bfloat16, device="cuda")
     experts = AiterMxfp4Experts(moe_config, quant_config)
-    # The kernel factory stamps this from the selected backend; this test builds
-    # the experts directly, so pin it here.
-    experts.q_dtype_a = dtype_names[pinned_dtype]
+    if use_mxfp8:
+        experts.q_dtype_a = kMxfp8Dynamic.dtype
     workspace = torch.empty(0, device="cuda")
 
     with mock.patch.object(
@@ -961,7 +946,266 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         )
 
     assert fused_moe_mock.call_args.kwargs["intermediate_pad"] == expected_pad
-    assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == dtype_names[expected]
+    expected_dtype = kMxfp8Dynamic.dtype if use_mxfp8 else None
+    assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == expected_dtype
+
+
+def _capture_aiter_mxfp4_dispatch(kernel, config, num_tokens):
+    """Run the native AITER dispatch up to its kernel lookup, not the GEMMs."""
+    workspace = torch.empty(0, device="cuda")
+    hidden_states = torch.zeros(
+        num_tokens, config.hidden_dim, dtype=dtypes.bf16, device="cuda"
+    )
+    num_experts = config.num_experts
+    inter_dim = config.intermediate_size_per_partition
+    w1 = torch.empty(
+        (num_experts, 2 * inter_dim, config.hidden_dim // 2),
+        dtype=dtypes.fp4x2,
+        device="cuda",
+    )
+    w2 = torch.empty(
+        (num_experts, config.hidden_dim, inter_dim // 2),
+        dtype=dtypes.fp4x2,
+        device="cuda",
+    )
+    w1.is_shuffled = w2.is_shuffled = True
+
+    class _DispatchCaptured(Exception):
+        pass
+
+    lookup_signature = inspect.signature(get_2stage_cfgs)
+    with (
+        mock.patch(
+            "aiter.fused_moe.fused_moe", autospec=True, side_effect=fused_moe
+        ) as fused_moe_spy,
+        mock.patch(
+            "aiter.fused_moe.get_2stage_cfgs", side_effect=_DispatchCaptured
+        ) as lookup,
+        pytest.raises(_DispatchCaptured),
+    ):
+        kernel.fused_experts.apply(
+            output=torch.empty_like(hidden_states),
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            topk_weights=torch.ones(num_tokens, 2, device="cuda"),
+            topk_ids=torch.zeros(num_tokens, 2, dtype=torch.int32, device="cuda"),
+            activation=config.activation,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=workspace,
+            workspace2=workspace,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+    fused_moe_spy.assert_called_once()
+    lookup.assert_called_once()
+    dispatch = lookup_signature.bind(*lookup.call_args.args, **lookup.call_args.kwargs)
+    return fused_moe_spy.call_args.kwargs, dispatch.arguments["q_dtype_a"]
+
+
+class _AiterMxfp4PolicyCase(NamedTuple):
+    activation: str
+    expected_backend: Mxfp4MoeBackend
+    expected_dtypes: tuple[str, str]  # Below the cutoff, at the cutoff.
+    backend: str | None = None  # By default request the expected backend by name.
+    pin: str | None = None
+    dsv4_a4w4: bool = False
+    situ_mode: str | None = None
+    gfx: str = "gfx950"
+    force_a8w4: bool = False
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="Requires gfx950 for the dispatch probe")
+@pytest.mark.parametrize("cutoff", [8, 16])
+@pytest.mark.parametrize("at_cutoff", [False, True], ids=["below-cutoff", "at-cutoff"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI",
+                Mxfp4MoeBackend.AITER_MXFP4_BF16,
+                ("bf16", "bf16"),
+                pin="bf16",
+            ),
+            id="fixed-bf16",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI",
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+                ("fp8", "fp8"),
+                pin="fp8",
+            ),
+            id="fixed-mxfp8",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI", Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8, ("bf16", "fp8")
+            ),
+            id="mixed-mxfp8",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI_UNINTERLEAVE",
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+                ("fp4", "fp4"),
+                pin="fp4",
+            ),
+            id="fixed-mxfp4",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SWIGLUOAI_UNINTERLEAVE",
+                Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
+                ("bf16", "fp4"),
+            ),
+            id="mixed-mxfp4",
+        ),
+        pytest.param(
+            _AiterMxfp4PolicyCase(
+                "SILU",
+                Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+                ("fp4", "fp4"),
+                backend="auto",
+                pin="fp4",
+                dsv4_a4w4=True,
+            ),
+            id="deepseek-a4w4",
+        ),
+        *[
+            pytest.param(
+                _AiterMxfp4PolicyCase(
+                    "SITU",
+                    selected,
+                    (dtype, dtype),
+                    backend="auto",
+                    situ_mode=mode,
+                    force_a8w4=force,
+                ),
+                id=f"gfx950-situ-{mode}-force-{int(force)}",
+            )
+            for mode, selected, dtype in (
+                ("a16w4", Mxfp4MoeBackend.AITER_MXFP4_BF16, "bf16"),
+                ("a8w4", Mxfp4MoeBackend.AITER_MXFP4_MXFP8, "fp8"),
+                ("a4w4", Mxfp4MoeBackend.AITER_MXFP4_MXFP4, "fp4"),
+            )
+            for force in (False, True)
+        ],
+        *[
+            pytest.param(
+                _AiterMxfp4PolicyCase(
+                    "SITU",
+                    selected,
+                    (dtype, dtype),
+                    backend="aiter_flydsl_mxfp4",
+                    situ_mode=mode,
+                    gfx="gfx1250",
+                    force_a8w4=force,
+                ),
+                id=f"gfx1250-situ-{mode}-force-{int(force)}",
+            )
+            for mode in ("a8w4", "a4w4")
+            for force, selected, dtype in (
+                (False, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4, "fp4"),
+                (True, Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP8, "fp8"),
+            )
+        ],
+    ],
+)
+def test_aiter_mxfp4_activation_policy_reaches_fused_moe(
+    monkeypatch, default_vllm_config, cutoff, at_cutoff, case
+):
+    """Fixed and mixed policies reach AITER's kernel lookup with the right dtype."""
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_SITUV2", case.situ_mode or "a16w4")
+    monkeypatch.setenv("AITER_FORCE_A8W4", str(int(case.force_a8w4)))
+    rocm_aiter_ops.refresh_env_variables()
+    monkeypatch.setenv("AITER_BF16_FP8_MOE_BOUND", str(cutoff))
+    monkeypatch.setenv("GPTOSS_SWIGLU_MXFP4_BF16_BOUND", str(cutoff))
+    # AITER reads the separated SwiGLU cutoff at module import; update its
+    # cached value without reloading the module and re-registering its ops.
+    monkeypatch.setitem(
+        resolve_activation_dtype.__globals__, "_SWIGLU_MXFP4_BF16_BOUND", cutoff
+    )
+
+    if case.gfx == "gfx1250":
+        # Exercise gfx1250 backend selection and dtype policy without executing
+        # a gfx1250 GEMM on this gfx950 device.
+        monkeypatch.setattr(rocm, "on_gfx1250", lambda: True)
+        monkeypatch.setitem(
+            resolve_activation_dtype.__globals__, "get_gfx_runtime", lambda: case.gfx
+        )
+
+    config = make_dummy_moe_config(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=MoEActivation[case.activation],
+    )
+    config.moe_backend = case.backend or case.expected_backend.value.lower()
+    config.use_mxfp4_w4a4_dsv4 = case.dsv4_a4w4
+
+    backend, experts_cls = select_mxfp4_moe_backend(config)
+    assert backend is case.expected_backend
+
+    if case.situ_mode is not None or case.dsv4_a4w4:
+        weight_only_backend, _ = select_deepseek_v4_mxfp4_moe_backend(config)
+        assert weight_only_backend is backend
+
+    if case.gfx == "gfx950" and case.situ_mode is not None:
+        config.activation_situ_linear_beta = 1.0  # Kimi-K3 weight-only route.
+        method = Mxfp4MoEMethod(config)
+        assert method.is_k3_situ_aiter
+        assert method.mxfp4_backend is backend
+
+    workspace = torch.empty(0, device="cuda")
+    quant_config = make_mxfp4_moe_quant_config(
+        backend, workspace, workspace, moe_config=config
+    )
+
+    assert quant_config is not None
+    assert experts_cls is not None
+
+    kernel = make_mxfp4_moe_kernel(quant_config, config, experts_cls, backend)
+    num_tokens = cutoff if at_cutoff else cutoff - 1
+    kwargs, dispatched_dtype = _capture_aiter_mxfp4_dispatch(kernel, config, num_tokens)
+
+    dtype_names = {"bf16": dtypes.bf16, "fp8": dtypes.fp8, "fp4": dtypes.fp4x2}
+    separated = (
+        case.dsv4_a4w4
+        or case.activation == "SWIGLUOAI_UNINTERLEAVE"
+        or (case.gfx == "gfx950" and case.situ_mode in ("a16w4", "a4w4"))
+    )
+    assert GateMode(kwargs["gate_mode"]) == (
+        GateMode.SEPARATED if separated else GateMode.INTERLEAVE
+    )
+    if case.pin is not None:
+        assert kwargs["quant_dtype_a"] == dtype_names[case.pin]
+    else:
+        assert "quant_dtype_a" not in kwargs
+
+    assert dispatched_dtype == dtype_names[case.expected_dtypes[at_cutoff]]
+
+    backend_key = _backend_activation_key(backend)
+    dtypes_by_key = {
+        None: (dtypes.bf16,),
+        kMxfp4Dynamic: (dtypes.fp4x2,),
+        kMxfp8Dynamic: (dtypes.fp8,),
+        kMxfp4DynamicMixed: (dtypes.bf16, dtypes.fp4x2),
+        kMxfp8DynamicMixed: (dtypes.bf16, dtypes.fp8),
+    }
+    assert dispatched_dtype in dtypes_by_key[backend_key], (
+        f"{backend.value} advertises {backend_key!s}, but AITER dispatched "
+        f"{dispatched_dtype} ({case.gfx}, SiTUv2={case.situ_mode}, "
+        f"force_a8w4={case.force_a8w4})"
+    )
 
 
 @pytest.mark.skipif(
@@ -974,15 +1218,6 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
     """Metadata without expert token counts (e.g. DeepEP v2 under CUDA graphs)
     must reach the tkw1 kernel exactly like no metadata; metadata that carries
     counts must still be rejected."""
-    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-    from tests.kernels.moe.utils import make_dummy_moe_config, make_test_weights
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterFp8ChannelExperts,
-    )
-
     _assert_aiter_supported()
     set_random_seed(0)
     num_tokens, hidden_dim, intermediate_dim, num_experts = 32, 2048, 1024, 32
@@ -1017,7 +1252,7 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
     workspace = torch.empty(0, device="cuda")
 
     def run(
-        expert_tokens_meta: "mk.ExpertTokensMetadata | None",
+        expert_tokens_meta: ExpertTokensMetadata | None,
     ) -> tuple[torch.Tensor, int]:
         """Returns the output and how many times the tkw1 kernel was called."""
         output = torch.empty_like(hidden_states)
@@ -1043,7 +1278,7 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
             )
         return output, tkw1_mock.call_count
 
-    without_counts = mk.ExpertTokensMetadata(
+    without_counts = ExpertTokensMetadata(
         expert_num_tokens=None, expert_num_tokens_cpu=None
     )
     out_without_counts, calls_without_counts = run(without_counts)
@@ -1055,7 +1290,7 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
     # tkw1 is not bitwise deterministic run to run (~1 bf16 ulp).
     torch.testing.assert_close(out_without_counts, out_no_meta, rtol=1e-2, atol=1e-2)
 
-    with_counts = mk.ExpertTokensMetadata(
+    with_counts = ExpertTokensMetadata(
         expert_num_tokens=torch.zeros(num_experts, dtype=torch.int32, device="cuda"),
         expert_num_tokens_cpu=None,
     )
@@ -1069,12 +1304,6 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
 def test_aiter_quant_type_matches_aiter():
     """`AiterQuantType` must keep the wire values of `aiter.QuantType`."""
     _assert_aiter_supported()
-    from aiter import QuantType
-
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterQuantType,
-    )
-
     assert int(QuantType.No) == AiterQuantType.NO
     assert int(QuantType.per_Tensor) == AiterQuantType.PER_TENSOR
     assert int(QuantType.per_Token) == AiterQuantType.PER_TOKEN
@@ -1088,19 +1317,10 @@ def test_aiter_quant_type_matches_aiter():
 
 def test_aiter_mxfp4_quant_scheme_support_matches_gfx950():
     """AITER MXFP4 MoE support should stay gfx950-only."""
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterMxfp4Experts,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Static,
-    )
-
     assert AiterMxfp4Experts._supports_quant_scheme(kMxfp4Static, None) is on_gfx950()
 
 
 def _fake_rocm_arch(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
-    from vllm.platforms import rocm
-
     for name in ("gfx942", "gfx950", "gfx1250"):
         monkeypatch.setattr(rocm, f"on_{name}", lambda name=name: name == arch)
 
@@ -1113,15 +1333,6 @@ def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
     monkeypatch: pytest.MonkeyPatch, arch: str, mxfp4: bool
 ):
     """MXFP4 on gfx950 only; int4 belongs to AiterInt4Experts."""
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterMxfp4Experts,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kInt4Static32,
-        kMxfp4Dynamic,
-        kMxfp4Static,
-    )
-
     _fake_rocm_arch(monkeypatch, arch)
     supports = AiterMxfp4Experts._supports_quant_scheme
     assert not supports(kInt4Static32, None)
@@ -1133,18 +1344,10 @@ def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
 def test_aiter_int4_experts_support_gfx942_only(
     monkeypatch: pytest.MonkeyPatch, arch: str
 ):
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kInt4Static32,
-        kMxfp4Static,
-    )
-
     _fake_rocm_arch(monkeypatch, arch)
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
     monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", True)
-    experts = rocm_aiter_moe.AiterInt4Experts
+    experts = AiterInt4Experts
     assert experts._supports_current_device() is (arch == "gfx942")
     assert experts._supports_quant_scheme(kInt4Static32, None)
     assert not experts._supports_quant_scheme(kMxfp4Static, None)
@@ -1164,31 +1367,21 @@ def test_aiter_int4_experts_situ_fails_closed(
 ):
     """SiTU needs an AITER build whose a16wi4 stage 1 takes the activation,
     and w13 shuffled with gate and up separated, as the weights are."""
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
-
     monkeypatch.setattr(
-        rocm_aiter_moe, "_a16wi4_honours_activation", lambda: honours_activation
+        "vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe"
+        "._a16wi4_honours_activation",
+        lambda: honours_activation,
     )
     monkeypatch.setattr(rocm_aiter_ops, "_MOE_SITUV2", situv2)
-    supports = rocm_aiter_moe.AiterInt4Experts._supports_activation
+    supports = AiterInt4Experts._supports_activation
     assert supports(MoEActivation.SITU) is supported
 
 
 def test_aiter_int4_experts_reject_router_weight_on_input():
     """The a16wi4 kernels drop doweight_stage1 and scale the output by an
     uninitialized buffer, so the experts raise before calling AITER."""
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.config import (
-        int4_w4a16_moe_quant_config,
-    )
-    from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
-
     num_experts, hidden_dim, intermediate_dim, num_tokens = 4, 256, 128, 8
-    experts = rocm_aiter_moe.AiterInt4Experts(
+    experts = AiterInt4Experts(
         make_dummy_moe_config(
             num_experts=num_experts,
             hidden_dim=hidden_dim,
@@ -1245,18 +1438,6 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
 ):
     """make_mxfp4_moe_kernel's fail-closed experts check must accept every
     AITER MXFP4 backend on the archs it is deployed on."""
-    from dataclasses import replace
-
-    from tests.kernels.moe.utils import make_dummy_moe_config
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-        Mxfp4MoeBackend,
-        _validate_mxfp4_experts_config,
-        backend_to_kernel_cls,
-    )
-
     _fake_rocm_arch(monkeypatch, arch)
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
     monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", True)
@@ -1286,13 +1467,6 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
 def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
     """The gfx950 AITER MXFP4 W4A16 MoE path should match the dequantized
     MXFP4 reference."""
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterQuantType,
-        mxfp4_w4a16_extra_kwargs,
-        rocm_aiter_fused_experts,
-    )
-
     _assert_aiter_supported()
     case = _make_aiter_mxfp4_moe_case(
         num_tokens=32,
@@ -1321,7 +1495,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
         moe_config=case.moe_config,
         quant_type=AiterQuantType.BLOCK_1X32,
         expert_mask=None,
-        **mxfp4_w4a16_extra_kwargs(case.quant_config, case.moe_config),
+        **aiter_mxfp4_extra_kwargs(case.quant_config, case.moe_config),
     )
 
     assert out.shape == case.hidden_states.shape
@@ -1340,13 +1514,6 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
 def test_aiter_fused_moe_mi350_mxfp4_w4a16_determinism():
     """The gfx950 AITER MXFP4 W4A16 MoE path should stay bitwise
     deterministic."""
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterQuantType,
-        mxfp4_w4a16_extra_kwargs,
-        rocm_aiter_fused_experts,
-    )
-
     _assert_aiter_supported()
     case = _make_aiter_mxfp4_moe_case(
         num_tokens=8,
@@ -1369,7 +1536,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_determinism():
             moe_config=case.moe_config,
             quant_type=AiterQuantType.BLOCK_1X32,
             expert_mask=None,
-            **mxfp4_w4a16_extra_kwargs(case.quant_config, case.moe_config),
+            **aiter_mxfp4_extra_kwargs(case.quant_config, case.moe_config),
         )
 
     _assert_deterministic(run_mxfp4_moe, n_runs=4)
@@ -1395,8 +1562,6 @@ def test_aiter_moe_group_fp8_quant_reconstructs_hidden_states(
     representative hidden-state sizes that the fused-MoE path actually cares
     about.
     """
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
     torch.set_default_device("cuda")
     set_random_seed(1)
@@ -1437,8 +1602,6 @@ def test_aiter_fused_moe_bf16_accuracy(
 ):
     """The ROCm AITER fused-MoE BF16 path should match the float32 reference
     on representative shapes."""
-    from aiter import ActivationType, QuantType
-
     _assert_aiter_supported()
     case = _make_moe_case(
         num_tokens=num_tokens,
@@ -1479,8 +1642,6 @@ def test_aiter_fused_moe_bf16_accuracy(
 def test_aiter_fused_moe_gelu_accuracy():
     """The GELU activation variant should stay aligned with the float32
     reference."""
-    from aiter import ActivationType, QuantType
-
     _assert_aiter_supported()
     case = _make_moe_case(
         num_tokens=32,
@@ -1521,8 +1682,6 @@ def test_aiter_fused_moe_gelu_accuracy():
 def test_aiter_fused_moe_determinism():
     """The BF16 fused-MoE kernel should stay bitwise deterministic for the
     same inputs."""
-    from aiter import ActivationType, QuantType
-
     _assert_aiter_supported()
     case = _make_moe_case(
         num_tokens=8,
@@ -1564,8 +1723,6 @@ def test_aiter_fused_moe_end_to_end(
     topk: int,
 ):
     """The full router-logits to top-k to fused-MoE path should stay accurate."""
-    from aiter import ActivationType, QuantType
-
     _assert_aiter_supported()
     torch.set_default_device("cuda")
     set_random_seed(7)
@@ -1623,8 +1780,6 @@ def test_aiter_fused_moe_end_to_end(
     reason="gfx942/gfx950 ROCm only",
 )
 def test_aiter_fused_moe_mi3xx_bf16_accuracy():
-    from aiter import ActivationType, QuantType
-
     _assert_aiter_supported()
     case = _make_moe_case(
         num_tokens=64,
@@ -1667,11 +1822,6 @@ def test_aiter_fused_moe_mi3xx_bf16_accuracy():
 def test_aiter_fused_moe_mi3xx_fp8_accuracy():
     """The MI3xx FP8 per-tensor MoE path should stay within the measured FP8
     error budget."""
-    from aiter import ActivationType, QuantType
-
-    from tests.kernels.moe.utils import make_test_weights
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
     torch.set_default_device("cuda")
     set_random_seed(99)
@@ -1745,12 +1895,9 @@ def test_aiter_fused_moe_block_fp8_accuracy(M, N, K, E, topk, default_vllm_confi
     """The 128x128 block FP8 MoE path used by `AiterFp8BlockExperts` should
     match the block FP8 reference. AITER keeps the intermediate in fp32 and
     quantizes with torch's rounding, so the reference does the same."""
-    from aiter import ActivationType, QuantType
-
-    from tests.kernels.moe.test_block_fp8 import torch_w8a8_block_fp8_moe
-    from tests.kernels.moe.utils import make_test_weights
-    from tests.kernels.quant_utils import native_per_token_group_quant_fp8
-
+    if torch_w8a8_block_fp8_moe is None:
+        pytest.skip("Block FP8 reference is unavailable on this platform")
+        return
     _assert_aiter_supported()
     torch.set_default_device("cuda")
     set_random_seed(0)
@@ -1806,13 +1953,6 @@ def _make_fp8_clamp_moe(
     scale: str, swiglu_limit: float | None, layer_idx: int = 0
 ) -> Any:
     """A real MoE layer whose FP8 experts use `scale` weight scales."""
-    from tests.quantization.utils import quant_config_args
-    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-    from vllm.model_executor.layers.quantization.online.base import (
-        OnlineQuantizationConfig,
-    )
-
     quant_config: Any
     if scale == "block":
         quant_config = Fp8Config(weight_block_size=[128, 128])
@@ -1836,8 +1976,6 @@ def _make_fp8_clamp_moe(
 
 def _enable_aiter_by_global_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
     """`VLLM_ROCM_USE_AITER=1` alone: AITER MoE is preferred, not required."""
-    from vllm._aiter_ops import rocm_aiter_ops
-
     _assert_aiter_supported()
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE", raising=False)
@@ -1860,10 +1998,6 @@ def test_aiter_fp8_moe_selection_needs_swiglu_limit_support(
     if its kernels apply the limit. Otherwise `auto` selects another backend
     and an explicit `aiter` is rejected when the layer is built. Experts
     without a limit stay on AITER."""
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.config.kernel import KernelConfig
-    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
-
     _enable_aiter_by_global_toggle(monkeypatch)
     monkeypatch.setattr(
         rocm_aiter_ops,
@@ -1900,11 +2034,6 @@ def test_aiter_env_fp8_moe_applies_swiglu_limit(
     """With `VLLM_ROCM_USE_AITER=1`, FP8 experts match the clamped reference
     whichever AITER is installed: on AITER if it applies `swiglu_limit`, on
     another backend if it would drop it. Dropping the clamp costs ~290%."""
-    from tests.kernels.moe.utils import make_test_weights
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.forward_context import set_forward_context
-    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
-
     _enable_aiter_by_global_toggle(monkeypatch)
     torch.set_default_device("cuda")
     set_random_seed(0)
@@ -1962,8 +2091,6 @@ ALIGNMENT_NUM_EXPERTS = 2
 
 
 def _make_alignment_moe_config(intermediate: int):
-    from tests.kernels.moe.utils import make_dummy_moe_config
-
     return make_dummy_moe_config(
         num_experts=ALIGNMENT_NUM_EXPERTS,
         hidden_dim=ALIGNMENT_HIDDEN,
@@ -1977,15 +2104,6 @@ def _make_aiter_method(moe_config):
     `select_unquantized_moe_backend` needs a real ROCm + AITER runtime, so
     stub it out and set the backend directly.
     """
-    from unittest.mock import patch
-
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        UnquantizedMoeBackend,
-    )
-    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
-        UnquantizedFusedMoEMethod,
-    )
-
     with patch(
         "vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method"
         ".select_unquantized_moe_backend",
@@ -1995,8 +2113,6 @@ def _make_aiter_method(moe_config):
 
 
 def _roundup(method, moe_config, intermediate):
-    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
-
     return method.maybe_roundup_sizes(
         hidden_size=ALIGNMENT_HIDDEN,
         intermediate_size_per_partition=intermediate,
@@ -2023,10 +2139,6 @@ def test_aiter_moe_roundup_pads_intermediate(
     expected_padded,
     default_vllm_config,
 ):
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        aiter_moe_intermediate_alignment,
-    )
-
     moe_config = _make_alignment_moe_config(intermediate)
     method = _make_aiter_method(moe_config)
 
@@ -2048,10 +2160,6 @@ def test_aiter_moe_roundup_is_not_applied_to_other_backends(
     default_vllm_config,
 ):
     """Backends with no alignment requirement keep the unaligned size."""
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        UnquantizedMoeBackend,
-    )
-
     intermediate = 224
     moe_config = _make_alignment_moe_config(intermediate)
     method = _make_aiter_method(moe_config)
@@ -2074,12 +2182,6 @@ def test_aiter_moe_reload_zeroes_intermediate_padding(
     garbage (NaN here) that the AITER conversion must zero. Two passes also
     cover reloading into storage that already holds a previous conversion.
     """
-    from unittest.mock import MagicMock
-
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        aiter_moe_intermediate_alignment,
-    )
-
     alignment = aiter_moe_intermediate_alignment(intermediate)
     padded = -(-intermediate // alignment) * alignment
     assert padded != intermediate
@@ -2140,8 +2242,6 @@ def test_aiter_moe_reload_zeroes_intermediate_padding(
 
 def _aiter_accepts_intermediate(intermediate: int, num_tokens: int) -> bool:
     """Run the real AITER CK MoE kernel and report whether it dispatched."""
-    from aiter import ActivationType, QuantType
-
     case = _make_moe_case(
         num_tokens=num_tokens,
         hidden_dim=1024,
@@ -2180,10 +2280,6 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
     `block_m`, so a size validated at one tile size says nothing about the
     others.
     """
-    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
-        aiter_moe_intermediate_alignment,
-    )
-
     _assert_aiter_supported()
 
     alignment = aiter_moe_intermediate_alignment(intermediate)

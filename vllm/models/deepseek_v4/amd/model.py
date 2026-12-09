@@ -37,9 +37,9 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+    aiter_mxfp4_extra_kwargs,
     aiter_mxfp4_q_dtype_a,
     derive_aiter_quant_type,
-    mxfp4_w4a16_extra_kwargs,
     rocm_aiter_fused_experts,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
@@ -599,7 +599,7 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
                 shared_w1_scale=self.shared_w1_scale,
                 shared_w2_scale=self.shared_w2_scale,
                 shared_expert_id=self.shared_expert_id,
-                **mxfp4_w4a16_extra_kwargs(
+                **aiter_mxfp4_extra_kwargs(
                     quant_config, self.moe_config, q_dtype_a=q_dtype_a
                 ),
             )
@@ -625,7 +625,7 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
             quant_type=derive_aiter_quant_type(self._routed_quant_config),
             output_dtype=x.dtype,
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
-            **mxfp4_w4a16_extra_kwargs(
+            **aiter_mxfp4_extra_kwargs(
                 self._routed_quant_config, self.moe_config, q_dtype_a=q_dtype_a
             ),
         )
