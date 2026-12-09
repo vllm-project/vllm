@@ -1086,6 +1086,29 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
+class GVAForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # The GVA prefill kernel attends a prompt to itself only, so each prompt
+        # is prefilled in one step, with no cached context.
+        scheduler_config = vllm_config.scheduler_config
+        cache_config = vllm_config.cache_config
+        if scheduler_config.enable_chunked_prefill:
+            logger.info("GVA: disabling chunked prefill.")
+            scheduler_config.enable_chunked_prefill = False
+        if cache_config.enable_prefix_caching:
+            logger.info("GVA: disabling prefix caching.")
+            cache_config.enable_prefix_caching = False
+        max_model_len = vllm_config.model_config.max_model_len
+        if scheduler_config.max_num_batched_tokens < max_model_len:
+            logger.info(
+                "GVA: raising max_num_batched_tokens to max_model_len (%d), so a "
+                "prompt of any allowed length fits in one step.",
+                max_model_len,
+            )
+            scheduler_config.max_num_batched_tokens = max_model_len
+
+
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1892,6 +1915,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
+    "GVAForCausalLM": GVAForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
     "GteModel": SnowflakeGteNewModelConfig,
