@@ -219,7 +219,7 @@ class BlockTables:
             self.sliding_window_reach,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
-            BLOCK_SIZE=1024,  # type: ignore
+            BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
 
@@ -238,11 +238,6 @@ class BlockTables:
         # Profiling may populate the returned rows with valid block IDs.
         self._num_dirty_rows = num_reqs
         return tuple(block_table[:num_reqs] for block_table in self.input_block_tables)
-
-    def clear_input_block_tables(self) -> None:
-        for block_table in self.input_block_tables:
-            block_table.zero_()
-        self._num_dirty_rows = 0
 
     def compute_slot_mappings(
         self,
@@ -273,7 +268,7 @@ class BlockTables:
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
-            TRITON_BLOCK_SIZE=1024,  # type: ignore
+            TRITON_BLOCK_SIZE=1024,
         )
         return slot_mappings[:, :num_tokens_padded]
 

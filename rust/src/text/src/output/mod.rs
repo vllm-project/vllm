@@ -17,7 +17,7 @@ mod logprobs;
 use std::sync::Arc;
 
 use futures::{StreamExt as _, pin_mut};
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::WeightVersionSpan;
@@ -51,6 +51,9 @@ pub struct CollectedTextOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 #[allow(clippy::manual_async_fn, reason = "specify `Send` bound")]
@@ -73,6 +76,7 @@ impl<T: TextOutputStream> T {
                         prompt_logprobs: start_prompt_logprobs,
                         prompt_token_ids: start_prompt_token_ids,
                         prompt_token_id_logprobs: start_prompt_token_id_logprobs,
+                        ..
                     } => {
                         prompt_logprobs = start_prompt_logprobs;
                         prompt_token_id_logprobs = start_prompt_token_id_logprobs;
@@ -85,6 +89,7 @@ impl<T: TextOutputStream> T {
                                 token_ids: delta_token_ids,
                                 logprobs: mut delta_logprobs,
                                 sampling_mask: delta_sampling_mask,
+                                ..
                             },
                         finished,
                     } => {
@@ -118,6 +123,7 @@ impl<T: TextOutputStream> T {
                                 spec_decode_metrics: None,
                                 weight_versions: None,
                                 routed_experts: None,
+                                aux_objects: None,
                             })
                         };
 
@@ -133,6 +139,7 @@ impl<T: TextOutputStream> T {
                             collected.spec_decode_metrics = finished.spec_decode_metrics;
                             collected.weight_versions = finished.weight_versions;
                             collected.routed_experts = finished.routed_experts.map(|rows| *rows);
+                            collected.aux_objects = finished.aux_objects;
                             return Ok(collected);
                         }
                     }
@@ -160,6 +167,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 0,
                     first_token: "o".to_string(),
@@ -177,6 +185,7 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("bc"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
@@ -212,6 +221,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),
@@ -264,12 +274,14 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![10, 11].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("he"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![1, 2],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
@@ -298,6 +310,7 @@ mod tests {
             Ok(DecodedTextEvent::TextDelta {
                 decoded: DecodedText::unattributed("llo"),
                 sampled: SampledDelta {
+                    timestamp: 0.0,
                     token_ids: vec![3, 4, 5],
                     logprobs: Some(DecodedLogprobs {
                         positions: vec![
@@ -341,6 +354,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }),

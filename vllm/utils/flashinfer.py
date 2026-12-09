@@ -322,11 +322,18 @@ silu_and_mul_scaled_nvfp4_experts_quantize = _lazy_import_wrapper(
 scaled_fp4_grouped_quantize = _lazy_import_wrapper(
     "flashinfer", "scaled_fp4_grouped_quantize"
 )
+mxfp8_grouped_quantize = _lazy_import_wrapper("flashinfer", "mxfp8_grouped_quantize")
+silu_and_mul_mxfp8_experts_quantize = _lazy_import_wrapper(
+    "flashinfer", "silu_and_mul_mxfp8_experts_quantize"
+)
 nvfp4_block_scale_interleave = _lazy_import_wrapper(
     "flashinfer.fp4_quantization", "block_scale_interleave"
 )
 flashinfer_cute_dsl_fused_moe_nvfp4 = _lazy_import_wrapper(
     "flashinfer", "cute_dsl_fused_moe_nvfp4"
+)
+flashinfer_cute_dsl_fused_moe_bf16 = _lazy_import_wrapper(
+    "flashinfer", "cute_dsl_fused_moe_bf16"
 )
 flashinfer_convert_sf_to_mma_layout = _lazy_import_wrapper(
     "flashinfer.cute_dsl.utils", "convert_sf_to_mma_layout"
@@ -801,6 +808,16 @@ def has_flashinfer_localized_moe() -> bool:
         "localized_allow_nonlocalized",
     }
     return required <= params.keys()
+
+
+@functools.cache
+def has_flashinfer_cutedsl_moe_bf16() -> bool:
+    """Return `True` if FlashInfer's SM90 CuTe-DSL unquantized fused MoE
+    (`cute_dsl_fused_moe_bf16`) is available."""
+    if not has_flashinfer_cutedsl():
+        return False
+    mod = _get_submodule("flashinfer")
+    return mod is not None and hasattr(mod, "cute_dsl_fused_moe_bf16")
 
 
 @functools.cache
@@ -1395,6 +1412,11 @@ def has_flashinfer_fp8_blockscale_gemm() -> bool:
     )
 
 
+flashinfer_gemm_fp8_nt_groupwise = _lazy_import_wrapper(
+    "flashinfer.gemm", "gemm_fp8_nt_groupwise"
+)
+
+
 @functools.cache
 def is_flashinfer_fp8_blockscale_gemm_supported() -> bool:
     """Return `True` if FlashInfer block-scale FP8 GEMM is supported."""
@@ -1438,8 +1460,8 @@ _MIN_CUDNN_FP8 = 91701  # cuDNN >= 9.17.1 required for FP8 ViT attention
 def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
     """Check if FP8 ViT attention is supported on this platform.
 
-    Requires Blackwell (SM 100) or newer, the FlashInfer cuDNN backend,
-    and cuDNN >= 9.17.1.
+    Requires data-center Blackwell (SM 100/103), the FlashInfer cuDNN
+    backend, and cuDNN >= 9.17.1.
 
     cuDNN's FP8 SDPA forward path with bf16/fp16 output (used by
     `MMEncoderAttention._forward_flashinfer`) gates internally on
@@ -1452,6 +1474,10 @@ def is_flashinfer_cudnn_fp8_prefill_attn_supported() -> bool:
 
     # cuDNN SDPA FP8 with bf16/fp16 output requires Blackwell (SM 100) or newer.
     if not current_platform.has_device_capability(100):
+        return False
+
+    # cuDNN has no FP8 SDPA engine for SM 12x (e.g. GB10).
+    if current_platform.is_device_capability_family(120):
         return False
 
     try:
@@ -1487,9 +1513,12 @@ __all__ = [
     "flashinfer_fp4_quantize",
     "silu_and_mul_scaled_nvfp4_experts_quantize",
     "scaled_fp4_grouped_quantize",
+    "mxfp8_grouped_quantize",
+    "silu_and_mul_mxfp8_experts_quantize",
     "nvfp4_block_scale_interleave",
     "flashinfer_cute_dsl_fused_moe_nvfp4",
     "has_flashinfer_localized_moe",
+    "flashinfer_cute_dsl_fused_moe_bf16",
     "flashinfer_b12x_fused_moe",
     "flashinfer_get_hybrid_num_tokens_buckets",
     "flashinfer_convert_sf_to_mma_layout",
@@ -1510,6 +1539,7 @@ __all__ = [
     "has_flashinfer_recurrent_kda",
     "has_flashinfer_fused_kda_decode",
     "has_flashinfer_cutedsl_moe_nvfp4",
+    "has_flashinfer_cutedsl_moe_bf16",
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
@@ -1523,6 +1553,7 @@ __all__ = [
     "flashinfer_scaled_fp8_mm",
     "flashinfer_quant_nvfp4_8x4_sf_layout",
     "flashinfer_fp8_blockscale_gemm",
+    "flashinfer_gemm_fp8_nt_groupwise",
     "should_use_flashinfer_for_blockscale_fp8_gemm",
     "is_flashinfer_fp8_blockscale_gemm_supported",
     "is_flashinfer_cudnn_fp8_prefill_attn_supported",

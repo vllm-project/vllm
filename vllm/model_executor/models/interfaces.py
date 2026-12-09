@@ -100,8 +100,9 @@ MambaStateShapes: TypeAlias = (
         tuple[int, int],
         tuple[int, int, int],
         tuple[int, int, int],
-        tuple[int, int],
         tuple[int, int, int],
+        tuple[int, int],
+        tuple[int],
     ]
 )
 
@@ -980,7 +981,7 @@ class HasInnerState(Protocol):
     """
         A flag that indicates this model has inner state.
         Models that has inner state usually need access to the scheduler_config
-        for max_num_seqs, etc. True for e.g. both Mamba and Jamba.
+        for max_num_seqs, etc. True for e.g. both Mamba2 and Zamba2.
     """
 
 
@@ -1007,7 +1008,7 @@ class IsAttentionFree(Protocol):
     """
         A flag that indicates this model has no attention.
         Used for block manager and attention backend selection.
-        True for Mamba but not Jamba.
+        True for Mamba2 but not Zamba2.
     """
 
 
@@ -1027,7 +1028,7 @@ def is_attention_free(
 
 @runtime_checkable
 class IsHybrid(Protocol):
-    """The interface required for all models like Jamba that have both
+    """The interface required for all models like Zamba2 that have both
     attention and mamba blocks, indicates that
     hf_config has 'layers_block_type'"""
 
@@ -1354,7 +1355,15 @@ class SupportsRealtime(Protocol):
         audio_stream: AsyncGenerator[np.ndarray, None],
         input_stream: asyncio.Queue[list[int]],
         model_config: "ModelConfig",
-    ) -> AsyncGenerator["PromptType", None]: ...
+        language: str | None = None,
+        request_prompt: str = "",
+    ) -> AsyncGenerator["PromptType", None]:
+        """Turn the session's audio stream into prompts for the engine.
+
+        `language` and `request_prompt` are the `language` and `prompt` set in
+        the realtime `session.update`.
+        """
+        ...
 
 
 @overload
@@ -1403,6 +1412,13 @@ class SupportsTranscription(Protocol):
     `get_language_detection_prompt` and
     `parse_language_detection_output` and
     `get_language_token_ids`.
+    """
+
+    supports_temperature_fallback: ClassVar[bool] = False
+    """
+    Enables the HF/OpenAI Whisper temperature fallback for greedy transcription:
+    retry at increasing temperatures when the output looks degenerate (high
+    gzip compression ratio or low average logprob).
     """
 
     no_space_languages: ClassVar[set[str]] = {"ja", "zh"}
@@ -1461,6 +1477,23 @@ class SupportsTranscription(Protocol):
                 f"Unsupported language: {language!r}.  Must be one of "
                 f"{list(cls.supported_languages.keys())}."
             )
+
+    @classmethod
+    def validate_transcript_mode(
+        cls, transcript_mode: str | None, model_config: "ModelConfig"
+    ) -> str | None:
+        """Validate the transcript style of a transcription request (e.g.
+        `"verbatim"` keeps fillers and repetitions, `"clean"` removes them)
+        and return the mode to use, filling in the model's default when the
+        request leaves it out. Models that support modes override this; the
+        others reject an explicit mode.
+        """
+        if transcript_mode is not None:
+            raise ValueError(
+                f"{cls.__name__} does not support transcript_mode "
+                f"(got {transcript_mode!r})."
+            )
+        return None
 
     @classmethod
     def get_speech_to_text_config(
@@ -1594,7 +1627,7 @@ def supports_transcription(
 
 
 @runtime_checkable
-class SpeculativeDraftModel(Protocol):
+class SpeculativeDraftModel(Protocol):  # unref: ignore[unused-class]
     """The interface of a speculative decoding draft model which declares the
     speculator it's for. This is read through the model registry, so that it's
     available without importing the model.
@@ -1679,6 +1712,8 @@ class EagleModelMixin:
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()
+    # Dtype of the aux hidden-state taps; None means the model dtype.
+    aux_hidden_state_dtype: ClassVar[torch.dtype | None] = None
     supports_aux_hidden_states_over_pp: ClassVar[bool] = False
     AUX_HIDDEN_STATE_KEY: ClassVar[str] = "aux_hidden_states_"
     _aux_slot_base_cached: int = 0

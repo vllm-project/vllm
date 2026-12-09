@@ -136,6 +136,8 @@ If you need to recompile the `vllm-rs` Rust frontend binary, you can rebuild and
 
     This will install the required Rust toolchain if needed, build the binary, and place it in `vllm/vllm-rs`.
 
+    With `VLLM_USE_RUST_FRONTEND=1`, `vllm serve` warns at startup when `rust/` in your checkout differs from the commit the packaged `vllm/vllm-rs` was built from, for example after changing `rust/` on a branch installed with `VLLM_USE_PRECOMPILED=1`. Rebuild the binary as above.
+
 Wheels are published an hour or two after a commit lands on `main`. If the wheel for
 your merge-base with upstream `main` is not available yet, the installer uses the
 nearest older commit that has one, searching up to 20 commits back. It stops with an
@@ -175,6 +177,8 @@ uv pip install -e . --torch-backend=auto
 
 !!! note "CUDA Architecture & PTX Flags"
     vLLM normalizes CUDA architectures on a per-source basis to optimize build times and wheel sizes. Global `+PTX` requests in `TORCH_CUDA_ARCH_LIST` (e.g., `TORCH_CUDA_ARCH_LIST="8.0+PTX"`) are ignored for general extension targets; vLLM generates PTX only for specific internal kernels that require it.
+
+    For plain or family requests, vLLM prefers a matching target declared by the kernel and can reuse a compatible family image already selected for another device in the build. For example, a kernel that declares `10.0f` can use that image for both `10.0` and `10.7`. An explicit architecture-specific request such as `10.7a` compiles compatible family code for that architecture. A plain request also retains an available plain kernel variant at the same compute capability, preserving its forward compatibility alongside specialized code.
 
 !!! tip
     Building from source requires a lot of compilation. If you are building from source repeatedly, it's more efficient to cache the compilation results.
