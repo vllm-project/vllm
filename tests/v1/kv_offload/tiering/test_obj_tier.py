@@ -1079,33 +1079,21 @@ class TestInfiniaStoreConfig:
             "dataset": "ds",
         }
 
-    def test_optional_tuning_params_omitted_when_empty(self):
-        cfg = InfiniaStoreConfig(cluster="c", tenant="t", subtenant="st", dataset="ds")
-        params = cfg.to_nixl_params()
-        for key in (
-            "sthreads",
-            "num_buffers",
-            "num_ring_entries",
-            "coremasks",
-            "use_dmabuf",
-            "max_retries",
-            "batch_size",
-        ):
-            assert key not in params
-
-    def test_optional_tuning_params_included_when_set(self):
+    def test_tuning_params_via_backend_params(self):
         cfg = InfiniaStoreConfig(
             cluster="c",
             tenant="t",
             subtenant="st",
             dataset="ds",
-            sthreads="4",
-            num_buffers="16",
-            num_ring_entries="256",
-            coremasks="0xff",
-            use_dmabuf="true",
-            max_retries="3",
-            batch_size="32",
+            backend_params={
+                "sthreads": "4",
+                "num_buffers": "16",
+                "num_ring_entries": "256",
+                "coremasks": "0xff",
+                "use_dmabuf": True,
+                "max_retries": "3",
+                "batch_size": "32",
+            },
         )
         params = cfg.to_nixl_params()
         assert params["sthreads"] == "4"
@@ -1115,6 +1103,29 @@ class TestInfiniaStoreConfig:
         assert params["use_dmabuf"] == "true"
         assert params["max_retries"] == "3"
         assert params["batch_size"] == "32"
+
+    def test_backend_params_pass_through(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={"custom_string": "value", "custom_bool": True},
+        )
+        params = cfg.to_nixl_params()
+        assert params["custom_string"] == "value"
+        assert params["custom_bool"] == "true"
+
+    def test_backend_params_cannot_override_reserved_keys(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={"cluster": "other"},
+        )
+        with pytest.raises(ValueError, match="reserved object store parameters"):
+            cfg.to_nixl_params()
 
 
 def test_infinia_tier_store_and_lookup_roundtrip():

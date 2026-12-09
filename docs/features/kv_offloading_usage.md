@@ -476,8 +476,9 @@ are:
 | `tenant` | no | `"red"` | Infinia tenant identifier. |
 | `subtenant` | no | `"red"` | Infinia subtenant identifier. |
 | `dataset` | no | `"red"` | Infinia dataset identifier. |
+| `backend_params` | no | `{}` | Additional NIXL INFINIA backend parameters, passed through as strings (booleans become `true`/`false`). Use it for tuning options such as `sthreads`, `num_buffers`, `num_ring_entries`, `coremasks`, `use_dmabuf`, `max_retries`, and `batch_size`; see the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md). The identity fields above and `num_threads` cannot be overridden here. |
 
-The NIXL INFINIA plugin also accepts additional tuning parameters (thread counts, buffer/ring sizing, core masks, DMA-BUF, retries, batching, etc.) via `store_config`, a TOML config file, or environment variables. See the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md) for the full, up-to-date parameter list and precedence rules across the three configuration methods.
+These tuning parameters can also be set via a TOML config file or environment variables; see the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md) for the full, up-to-date parameter list and precedence rules across the three configuration methods.
 
 ### P2P (Including P/D)
 

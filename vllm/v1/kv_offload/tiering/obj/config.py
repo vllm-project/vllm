@@ -20,6 +20,10 @@ _RESERVED_BACKEND_PARAM_KEYS = frozenset(
     }
 )
 
+_INFINIA_RESERVED_BACKEND_PARAM_KEYS = frozenset(
+    {"cluster", "tenant", "subtenant", "dataset", "num_threads"}
+)
+
 
 def _to_nixl_param(value: Any) -> str:
     if isinstance(value, bool):
@@ -145,35 +149,32 @@ class InfiniaStoreConfig:
     tenant: str = ""
     subtenant: str = ""
     dataset: str = ""
-    sthreads: str = ""
-    num_buffers: str = ""
-    num_ring_entries: str = ""
-    coremasks: str = ""
-    use_dmabuf: str = ""
-    max_retries: str = ""
-    batch_size: str = ""
+    backend_params: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def to_nixl_params(self) -> dict[str, str]:
         """Build the NIXL backend params dict for the INFINIA plugin.
 
-        Tuning parameters are only included when non-empty so the INFINIA
-        backend can use its built-in defaults.
+        Identity fields are only included when non-empty so the INFINIA
+        backend can use its built-in defaults. Additional tuning parameters
+        (thread counts, buffer/ring sizing, core masks, DMA-BUF, retries,
+        batching, etc.) are passed through via backend_params.
         """
         params: dict[str, str] = {}
-        for key in (
-            "cluster",
-            "tenant",
-            "subtenant",
-            "dataset",
-            "sthreads",
-            "num_buffers",
-            "num_ring_entries",
-            "coremasks",
-            "use_dmabuf",
-            "max_retries",
-            "batch_size",
-        ):
+        for key in ("cluster", "tenant", "subtenant", "dataset"):
             value = getattr(self, key)
             if value:
                 params[key] = value
+
+        duplicate_keys = _INFINIA_RESERVED_BACKEND_PARAM_KEYS.intersection(
+            self.backend_params
+        )
+        if duplicate_keys:
+            raise ValueError(
+                "backend_params cannot override reserved object store "
+                f"parameters: {sorted(duplicate_keys)}"
+            )
+
+        params.update(
+            {key: _to_nixl_param(value) for key, value in self.backend_params.items()}
+        )
         return params
