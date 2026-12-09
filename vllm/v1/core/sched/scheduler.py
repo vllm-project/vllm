@@ -720,6 +720,29 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    @staticmethod
+    def _uniform_scheduled_spec_tokens(
+        scheduled_running_reqs: list[Request],
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+    ) -> int:
+        """Return the common spec token count across running requests, or 0."""
+        if not scheduled_running_reqs:
+            return 0
+        first_len = len(
+            scheduled_spec_decode_tokens.get(
+                scheduled_running_reqs[0].request_id, ()
+            )
+        )
+        if first_len <= 0:
+            return 0
+        for req in scheduled_running_reqs[1:]:
+            if (
+                len(scheduled_spec_decode_tokens.get(req.request_id, ()))
+                != first_len
+            ):
+                return 0
+        return first_len
+
     def _reserve_prefill_lookahead(
         self,
         request: Request,
@@ -1413,14 +1436,25 @@ class Scheduler(SchedulerInterface):
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
+                    target_pad_spec_tokens = 0
+                    if self.num_spec_tokens > 0:
+                        if self.dynamic_sd_lookup is None:
+                            target_pad_spec_tokens = self.num_spec_tokens
+                        else:
+                            target_pad_spec_tokens = (
+                                self._uniform_scheduled_spec_tokens(
+                                    scheduled_running_reqs,
+                                    scheduled_spec_decode_tokens,
+                                )
+                            )
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        target_pad_spec_tokens > 0
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
                         and (scheduled_running_reqs or num_computed_tokens > 0)
                     ):
-                        padded_num_tokens = 1 + self.num_spec_tokens
+                        padded_num_tokens = 1 + target_pad_spec_tokens
                         # Pad only when there is room for the sampled token(s).
                         if (
                             num_computed_tokens
@@ -1463,7 +1497,7 @@ class Scheduler(SchedulerInterface):
                             break
                         if (
                             pad_spec_decode
-                            and num_new_tokens != 1 + self.num_spec_tokens
+                            and num_new_tokens != 1 + target_pad_spec_tokens
                         ):
                             # Alignment clipped the placeholder rows. The split
                             # aligns prefill chunks, but the padded tail rows are
@@ -1703,10 +1737,10 @@ class Scheduler(SchedulerInterface):
                     request, num_computed_tokens, num_new_tokens
                 )
                 if pad_spec_decode:
-                    assert num_new_tokens == 1 + self.num_spec_tokens
+                    assert num_new_tokens == 1 + target_pad_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [
                         -1
-                    ] * self.num_spec_tokens
+                    ] * target_pad_spec_tokens
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
