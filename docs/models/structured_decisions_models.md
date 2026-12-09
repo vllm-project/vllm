@@ -411,10 +411,11 @@ vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code
   orientation, so a rotated photo can read differently.
 - A state longer than the checkpoint's `max_length` (or `--max-model-len`,
   if smaller) loses its middle, as the reference does. If the images, task,
-  question and options alone exceed it, a structured question's
-  `instructions.candidate` string loses its middle instead and the state stays
-  whole, as the reference's `truncate_question_candidates` does; any other
-  such question returns 400.
+  question and options alone exceed it, a question whose `instructions` is an
+  object with a `candidate` string has that string shortened in its middle
+  instead, with the whole state, as the reference's
+  `truncate_question_candidates` does. Any other such question, or one that
+  is still too long, returns 400.
 - A choice can have up to 1024 options; one with more than 255 is scored
   without listing them in the prompt.
 - `instructions` returns 400, since the prompt is fixed.

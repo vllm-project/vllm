@@ -2264,8 +2264,6 @@ class KananaVDecideStrategy(ReadStrategy):
     MAX_SHOWN_CHOICES = 255
     MAX_ASPECT_RATIO = 200
     CANDIDATES_PER_JOB = 64
-    #: Embed reads one request keeps in flight, so a request with many
-    #: options does not queue all its reads ahead of other requests.
     MAX_INFLIGHT_READS = 256
 
     def __init__(self, context: ReadContext):
@@ -2276,7 +2274,7 @@ class KananaVDecideStrategy(ReadStrategy):
         self.max_length = min(int(hf_config.max_length), model_config.max_model_len)
         self.truncate = hf_config.truncate_inputs
         self.truncate_candidate = self.truncate and bool(
-            hf_config.truncate_question_candidates
+            getattr(hf_config, "truncate_question_candidates", False)
         )
         self.show_criteria = hf_config.show_criteria
         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
@@ -2560,20 +2558,23 @@ class KananaVDecideStrategy(ReadStrategy):
             content = self._query_content(state, suffix, num_images)
             return self._chat_ids(self.QUERY_INSTRUCTION, content)
 
-        whole = len(ids_for(self._instructions(q))) + extra
-        too_long = StructuredDecisionError(
-            f"question {q.id!r}: {whole} tokens, more than {self.max_length}"
-        )
+        def too_long() -> StructuredDecisionError:
+            whole = len(ids_for(self._instructions(q))) + extra
+            return StructuredDecisionError(
+                f"question {q.id!r}: {whole} tokens, more than {self.max_length}"
+            )
+
         if not isinstance(instructions, dict) or not isinstance(
             instructions.get("candidate"), str
         ):
-            raise too_long
+            raise too_long()
         original = self.tokenizer.encode(
             instructions["candidate"], add_special_tokens=False
         )
         if not original:
-            raise too_long
+            raise too_long()
 
+        @cache
         def shortened(keep: int) -> list[int]:
             head, tail = (keep + 1) // 2, keep // 2
             # The two ends are decoded apart, as the reference does.
@@ -2587,7 +2588,7 @@ class KananaVDecideStrategy(ReadStrategy):
             return len(shortened(keep)) + extra <= self.max_length
 
         if not fits(0):
-            raise too_long
+            raise too_long()
         low, high = 0, len(original)
         while low < high:
             keep = (low + high + 1) // 2
@@ -2596,7 +2597,7 @@ class KananaVDecideStrategy(ReadStrategy):
             else:
                 high = keep - 1
         if low == 0:
-            raise too_long
+            raise too_long()
         return shortened(low)
 
     def candidate_ids(self, text: str) -> list[int]:
@@ -2842,8 +2843,9 @@ class KananaVDecideStrategy(ReadStrategy):
             vector = result.outputs.data.float().numpy()
             return vector / np.linalg.norm(vector)
 
-        # A few workers take the reads in order, so at most
-        # MAX_INFLIGHT_READS are in flight and a failure stops the rest.
+        # At most MAX_INFLIGHT_READS reads are in flight, so a request with many
+        # options does not queue all its reads ahead of other requests, and a
+        # failure stops the rest.
         vectors: list[Any] = [None] * len(engine_inputs)
         pending = iter(enumerate(engine_inputs))
 

@@ -65,14 +65,14 @@ def question(type_name: str, instructions: Any, criteria: Any):
 
 
 def make_strategy(
-    tokenizer, encode=None, renderer=None, image_limit=999
+    tokenizer, encode=None, renderer=None, image_limit=999, truncate_candidate=True
 ) -> KananaVDecideStrategy:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(
             decision_temperature=TEMPERATURE,
             max_length=20480,
             truncate_inputs=True,
-            truncate_question_candidates=True,
+            truncate_question_candidates=truncate_candidate,
             show_criteria=True,
         ),
         max_model_len=20480,
@@ -208,6 +208,37 @@ def test_long_question_candidate_loses_its_middle(tokenizer):
     assert 'end"}' in text and text.count("word") < 500
 
 
+def test_question_candidate_matches_the_reference(tokenizer):
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    def remote(name: str):
+        return get_class_from_dynamic_module(name, MODEL, revision=REVISION)
+
+    processor = remote(
+        "processing_kanana_v_decide.KananaVDecideProcessor"
+    ).from_pretrained(MODEL, revision=REVISION)
+    instructions = {"query": "relevant?", "candidate": "begin " + "wörd, " * 400}
+    state = "a short state"
+    ((payload, _, _),) = remote("decision_kanana_v_decide.build_pairs")(
+        state, {"q": {"type": "noul", "instructions": instructions}}
+    ).values()
+    messages = remote("decision_kanana_v_decide.query_messages")(
+        payload,
+        processor.tokenizer,
+        processor,
+        max_length=256,
+        truncate=True,
+        truncate_question_candidates=True,
+    )
+    expected = remote("decision_kanana_v_decide.message_ids")(
+        messages, processor.tokenizer, processor, 256
+    )
+    strategy = make_strategy(tokenizer)
+    strategy.max_length = 256
+    q = question("noul", instructions, None)
+    assert strategy.query_ids(state, q, strategy._candidates(q)) == expected
+
+
 @pytest.mark.parametrize(
     "instructions",
     [
@@ -225,9 +256,8 @@ def test_question_without_a_long_candidate_is_too_long(tokenizer, instructions):
 
 
 def test_question_candidate_is_kept_without_the_flag(tokenizer):
-    strategy = make_strategy(tokenizer)
+    strategy = make_strategy(tokenizer, truncate_candidate=False)
     strategy.max_length = 128
-    strategy.truncate_candidate = False
     q = question("noul", {"candidate": "word " * 500}, None)
     with pytest.raises(StructuredDecisionError, match="more than 128"):
         strategy.query_ids("a short state", q, strategy._candidates(q))
@@ -526,6 +556,33 @@ async def test_a_failed_read_cancels_the_waiting_reads(tokenizer, embedding):
     for _ in range(5):
         await asyncio.sleep(0)
     assert started < 10
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_read_starts_no_more_reads(tokenizer, embedding):
+    started = 0
+    gate = asyncio.Event()
+
+    async def encode(prompt, params, request_id, **kwargs):
+        nonlocal started
+        started += 1
+        await gate.wait()
+        async for output in embedding(prompt, params, request_id, **kwargs):
+            yield output
+
+    strategy = make_strategy(tokenizer, encode)
+    strategy.MAX_INFLIGHT_READS = 2
+    q = question("choice", "Which?", {f"o{i}": None for i in range(20)})
+    task = asyncio.create_task(read(strategy, [q]))
+    while started < 2:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert started == 2
 
 
 @pytest.mark.asyncio
