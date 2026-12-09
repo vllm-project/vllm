@@ -7,6 +7,8 @@ from unittest.mock import patch
 import pytest
 
 from tests.v1.core.utils import uniform_spec
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnectorMetadata
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
@@ -424,6 +426,102 @@ def test_pending_kv_transfers_while_aborted_load_in_flight():
     )
     assert request.request_id not in scheduler.requests
     assert not scheduler.schedule().has_pending_kv_transfers
+
+
+@pytest.mark.parametrize("keep_kv", [True, False], ids=["keep-kv", "drop-kv"])
+def test_full_pause_steps_for_kv_transfers(keep_kv: bool):
+    """A full pause steps while a KV load is in flight, but only one that drops
+    the KV cache waits for it. One that keeps the KV cache also steps for queued
+    P/D requests, whose KV leases the steps renew, also without stats, until a
+    later pause drops the KV cache and releases it."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config, collect_stats=False)
+    block_size = vllm_config.cache_config.block_size
+    loading, queued = (
+        create_request(
+            block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+        )
+        for _ in range(2)
+    )
+    scheduler.add_request(loading)
+    scheduler_output = scheduler.schedule()
+    scheduler.set_pause_state(PauseState.PAUSED_ALL, keep_kv=keep_kv)
+    scheduler.add_request(queued)
+    assert scheduler.has_requests()
+    assert scheduler.has_work_to_drain() != keep_kv
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(reqs=[], finished_recving={loading.request_id}),
+    )
+    assert not scheduler.schedule().total_num_scheduled_tokens
+    assert scheduler.has_requests() == keep_kv
+    assert not scheduler.has_work_to_drain()
+
+    scheduler.set_pause_state(PauseState.PAUSED_ALL, keep_kv=True)
+    assert scheduler.has_requests() == keep_kv
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler.schedule()
+    assert not scheduler.has_requests()
+
+
+def test_pause_dropping_kv_releases_queued_remote_kv():
+    """A pause that drops the KV cache takes a step to release the remote KV of
+    a queued P/D request, as on a full local prefix cache hit, before it
+    completes. After the resume the request computes its prompt."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler.add_request(request)
+    assert scheduler.has_work_to_drain()
+
+    meta = scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert not any(meta.reqs_to_recv[request.request_id].local_block_ids)
+    assert not scheduler.has_requests()
+
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    scheduler_output = scheduler.schedule()
+    num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+    assert num_scheduled_tokens[request.request_id] == request.num_prompt_tokens
+    meta = scheduler_output.kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert not meta.reqs_to_recv
+
+
+def test_cache_reset_recomputes_kv_loaded_while_paused():
+    """A cache reset frees the KV that a request loaded during a full pause.
+    After the resume the request recomputes its prompt, after the running
+    request that the reset preempted."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    running = create_request(block_size=block_size, num_tokens=block_size)
+    loaded = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(running)
+    scheduler.add_request(loaded)
+    scheduler_output = scheduler.schedule()
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output([running], finished_recving={loaded.request_id}),
+    )
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    block_pool = scheduler.kv_cache_manager.block_pool
+    assert block_pool.get_num_free_blocks() == block_pool.num_gpu_blocks - 1
+
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    scheduler_output = scheduler.schedule()
+    assert scheduler.running == [running, loaded]
+    num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+    assert num_scheduled_tokens[loaded.request_id] == loaded.num_prompt_tokens
 
 
 def test_interleaved_lifecycle():

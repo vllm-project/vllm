@@ -46,6 +46,26 @@ pause with `clear_cache=False`, then call
 the weights, so keep the connector's cache only if the weights do not change, or give requests a
 `cache_salt` per weight version.
 
+With [disaggregated prefill](../features/disagg_prefill.md), a pause that keeps the KV cache
+(`clear_cache=False`) also keeps the KV transfers between prefill and decode instances. It completes
+once no step computes tokens, without waiting for the transfers, and the engine keeps stepping while
+they last. A decode instance also keeps stepping for queued requests whose KV is on a prefill
+instance, to renew their KV leases (`kv_lease_duration`). The requests read that KV, computed by the
+old weights, after the resume. Blocks held for transfers cannot be reset, so to clear the caches,
+pause with `clear_cache=True` rather than reset them after the pause.
+
+A pause that drops the KV cache (`clear_cache=True`, `sleep` at level 1 or 2) waits for the KV
+transfers instead, and `release_kv_cache_memory` returns an error while any are left. A decode
+instance waits for the loads in flight and releases the KV of queued requests that have yet to load
+it, also of requests it receives while paused. These requests, and those whose KV it has loaded,
+compute their prompt after the resume. A prefill instance waits until the decode instances read or
+release the KV of its finished requests, or its lease or timeout frees it. Decode instances paused
+with `clear_cache=False` read none and keep renewing the leases until they resume, so pause every
+instance with the same `clear_cache` (`True` by default). Once a pause drops the KV cache, later pauses before the resume do not keep it.
+If a decode instance can receive a request before the prefill instance computes its KV, as with the
+Mooncake example proxy, which sends each request to both, its load waits for the prefill instance:
+to drop the KV cache, pause the decode instances before the prefill instances.
+
 ### resume_generation
 
 ```python
@@ -54,7 +74,7 @@ await engine.resume_generation()
 
 Resumes the scheduler after a pause. Any requests frozen with `mode="keep"` will continue generating.
 
-Wait for `pause_generation()` to finish before resuming, since a data-parallel MoE engine can reject an early resume. Once generation resumes, calling `resume_generation()` again has no effect.
+Wait for `pause_generation()` to finish before resuming: the engine rejects a resume while its pause is still in flight. If a pause call times out, the pause continues in the engine: call `pause_generation()` again, which returns once the pause completes, then resume. Once generation resumes, calling `resume_generation()` again has no effect.
 
 ### HTTP Endpoints
 

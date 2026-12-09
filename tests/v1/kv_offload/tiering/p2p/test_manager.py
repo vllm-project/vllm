@@ -1482,6 +1482,8 @@ class TestHasPendingWork:
             scheduler.requests = {}
             scheduler.connector = connector
             scheduler.ec_connector = None
+            scheduler._pause_keeps_kv = False
+            scheduler._kv_transfer_req_ids = set()
             core = object.__new__(EngineCoreProc)
             core.scheduler = scheduler
             core.engines_running = False
@@ -1550,6 +1552,8 @@ class TestHasPendingWork:
             scheduler.requests = {}
             scheduler.connector = connector
             scheduler.ec_connector = None
+            scheduler._pause_keeps_kv = False
+            scheduler._kv_transfer_req_ids = set()
             core = object.__new__(EngineCoreProc)
             core.scheduler = scheduler
             core.engines_running = False

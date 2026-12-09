@@ -207,6 +207,12 @@ class SchedulerInterface(ABC):
         not yet returned in SchedulerOutputs."""
         return self.has_unfinished_requests() or self.has_finished_requests()
 
+    def has_work_to_drain(self, drop_kv: bool = False) -> bool:
+        """Whether a pause must still wait before it completes. A pause that
+        keeps the KV cache does not wait for the KV transfers that use it,
+        unless `drop_kv`."""
+        return self.has_requests()
+
     def should_schedule(self) -> bool:
         """Whether the engine should schedule another step now, rather than wait
         for an in-flight one."""
@@ -219,7 +225,9 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def set_pause_state(self, pause_state: PauseState) -> None:
+    def set_pause_state(self, pause_state: PauseState, keep_kv: bool = False) -> None:
+        """`keep_kv`: the pause keeps the KV cache, and the KV transfers that use
+        it continue, unless an earlier pause since the last resume dropped it."""
         raise NotImplementedError
 
     @abstractmethod
