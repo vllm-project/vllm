@@ -390,8 +390,12 @@ def test_canonical_quant_keys() -> None:
     assert mxfp4_mxfp8.quant_schema.weight_key == kMxfp4Static
 
 
-@pytest.mark.parametrize("activation_key", [kNvfp4Dynamic, kNvfp4DynamicToken])
+@pytest.mark.parametrize(
+    ("per_token_activation", "activation_key"),
+    [(False, kNvfp4Dynamic), (True, kNvfp4DynamicToken)],
+)
 def test_nvfp4_schema_preserves_activation_outer_scale(
+    per_token_activation: bool,
     activation_key: QuantKey,
 ) -> None:
     scale = _scale()
@@ -403,7 +407,7 @@ def test_nvfp4_schema_preserves_activation_outer_scale(
         scale,
         scale,
         scale,
-        activation_key=activation_key,
+        per_token_activation=per_token_activation,
     )
 
     assert config.quant_schema.activation_key == activation_key

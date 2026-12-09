@@ -940,7 +940,6 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                     f"{activation_key}. Use quantization_config.moe.activation="
                     "'nvfp4_per_token' or omit the override."
                 )
-        self.activation_quant_key = activation_key
         self.per_token_activation = activation_key == kNvfp4DynamicToken
 
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
@@ -1223,7 +1222,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         return make_nvfp4_moe_quant_config(
             backend=self.nvfp4_backend,
-            activation_key=self.activation_quant_key,
+            per_token_activation=self.per_token_activation,
             w13_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             w13_scale_2=layer.w13_weight_scale_2,

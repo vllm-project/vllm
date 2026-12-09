@@ -988,7 +988,6 @@ class FusedMoEQuantConfig:
         gemm1_beta: float | None = None,
         gemm1_clamp_limit: float | None = None,
         *,
-        activation_key: QuantKey | None = None,
         weight_key: QuantKey | None = None,
         deferred_activation_key: QuantKey | None = None,
         mx_alignment: int = 0,
@@ -1031,9 +1030,8 @@ class FusedMoEQuantConfig:
         - gemm1_alpha: Optional MXFP4 TRTLLM SwiGLU alpha parameter.
         - gemm1_beta: Optional MXFP4 TRTLLM SwiGLU beta parameter.
         - gemm1_clamp_limit: Optional MXFP4 TRTLLM SwiGLU clamp limit.
-        - activation_key, weight_key: Explicit schema keys. The dtype arguments
-          still describe legacy execution. If keys are omitted, infer them
-          from the legacy dtypes, group shapes, and scales.
+        - weight_key: Optional schema key for weights. When omitted, infer it
+          from the legacy dtype, group shape, and scales.
         - deferred_activation_key: Optional quantization applied to unquantized
           input by the experts or before dispatch.
         - mx_alignment: Padding alignment for MX activation scales.
@@ -1080,7 +1078,6 @@ class FusedMoEQuantConfig:
             w2_zp=w2_zp,
             w1_bias=w1_bias,
             w2_bias=w2_bias,
-            activation_key=activation_key,
             weight_key=weight_key,
             deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
@@ -1431,13 +1428,10 @@ def nvfp4_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
-    *,
-    activation_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for NVFP4 activations and weights."""
     return FusedMoEQuantConfig.make(
         "nvfp4",
-        activation_key=activation_key,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         w1_bias=w1_bias,
