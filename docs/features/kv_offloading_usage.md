@@ -82,6 +82,8 @@ vllm serve <model> \
   }'
 ```
 
+With tensor parallelism on one node and the `mp` backend, the CPU tier stores KV cache groups that are the same on every rank (for example, attention with a single KV head) once in host memory. Groups split across ranks keep one slice per rank. Multi-tier setups use this layout only when every group is replicated.
+
 ## Multi-Tier Setup
 
 Set `spec_name` to `"TieringOffloadingSpec"` and supply a `secondary_tiers` list. Each entry is a dict with a required `type` key plus tier-specific fields (and an optional `module_path` for out-of-tree tiers). The list is ordered: tier 0 is consulted before tier 1, and so on. See [Secondary Tiers](#secondary-tiers) for tier-specific keys.

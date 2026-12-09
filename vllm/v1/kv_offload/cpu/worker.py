@@ -705,13 +705,16 @@ class CPUOffloadingWorker(OffloadingWorker):
         canonical_layout = endpoint.canonical_layout
         cpu_rows = endpoint.cpu_rows
         blocks_per_chunk = endpoint.blocks_per_chunk
-        layer_refs = endpoint.layer_refs_per_group
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
             return SingleDirectionOffloadingHandler(
                 cpu_rows=cpu_rows,
                 blocks_per_chunk=blocks_per_chunk,
-                layer_refs_per_group=layer_refs,
+                layer_refs_per_group=(
+                    endpoint.store_layer_refs_per_group
+                    if device_to_cpu
+                    else endpoint.layer_refs_per_group
+                ),
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
                 engine=endpoint.create_engine(device_to_cpu),

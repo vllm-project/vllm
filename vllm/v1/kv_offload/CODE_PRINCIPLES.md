@@ -26,6 +26,7 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Components
 
+- CPU endpoints own host row layouts and per-direction group refs.
 - One component, one role. When a change adds substantial complexity, extract it
   into a new component behind a clear boundary instead of growing the existing
   one.
