@@ -90,8 +90,10 @@ vllm serve <model> --ec-transfer-config '{
 5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and falls back to local encoding for that `mm_hash` — a P2P failure never blocks the request indefinitely.
 
 Before starting READs, the consumer reserves space for a request's remaining
-remote encodings, counting each shared encoding once. Requests wait for capacity
-before starting their remote transfer timeout. Ready encodings in a reservation
+remote encodings, counting each shared encoding once. A request starts its
+remote transfer timeout after its first reservation. If it later needs to
+reacquire capacity, the consumer handles terminal READ failures and expired
+transfer budgets before trying to reserve again. Ready encodings in a reservation
 stay protected while the request needs them. If the required encodings exceed the
 entire CPU region, the consumer falls back when local input is available or fails
 the request when it only has placeholder metadata.

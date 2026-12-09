@@ -400,7 +400,8 @@ class ECCPUScheduler:
         return not pending
 
     def _reserve_request(self, request: "Request", num_computed_tokens: int) -> bool:
-        """Size the request's distinct remote inputs before starting any READ."""
+        """Resolve failed reads and size the remaining inputs before reserving."""
+        now = time.monotonic()
         required: dict[str, int] = {}
         for input_id, feature in enumerate(request.mm_features):
             pos = feature.mm_position
@@ -411,17 +412,22 @@ class ECCPUScheduler:
             if remote is None or self._runner_has_encoding(request, input_id):
                 continue
             entry = self._cache.get(mm_hash)
-            if entry is not None:
-                required[mm_hash] = len(entry.block_ids)
-                continue
             try:
-                size, _ = self._read_layout(mm_hash, remote, pos.get_num_embeds())
+                # Reclaim preserves an existing clock. A first-time capacity
+                # waiter starts its clock in _admit_item after reservation.
+                if entry is None or not entry.ready:
+                    since = self._deferred_since.get((request.request_id, mm_hash))
+                    if since is not None:
+                        self._check_remote_failure(mm_hash, since, now)
+                if entry is not None:
+                    required[mm_hash] = len(entry.block_ids)
+                else:
+                    size, _ = self._read_layout(mm_hash, remote, pos.get_num_embeds())
+                    required[mm_hash] = size // self._region.block_size_bytes
             except _RemoteUnavailable as error:
                 if not self._fail_or_fallback(request, feature, str(error)):
                     self._release_admission(request)
                     return False
-            else:
-                required[mm_hash] = size // self._region.block_size_bytes
 
         if sum(required.values()) > self._region.num_blocks:
             # An item without local input has no fallback, so keep it in the
@@ -618,14 +624,9 @@ class ECCPUScheduler:
             self._deferred_since.pop((request.request_id, mm_hash), None)
             return True
         since = self._deferred_since.setdefault((request.request_id, mm_hash), now)
-        if now - since > _ADMIT_DEFER_TIMEOUT_S:
-            raise _RemoteUnavailable(f"the remote wait exceeded {now - since:.0f}s")
+        self._check_remote_failure(mm_hash, since, now)
         if mm_hash in self._in_flight or mm_hash in self._step_completed:
             return False
-
-        if mm_hash in self._tombstones:
-            self._tombstones.discard(mm_hash)
-            raise _RemoteUnavailable("the remote read failed")
 
         if entry is not None:
             # Present but not ready and not being fetched: its blocks are
@@ -643,6 +644,17 @@ class ECCPUScheduler:
         if started:
             self._in_flight.add(mm_hash)
         return False
+
+    def _check_remote_failure(self, mm_hash: str, since: float, now: float) -> None:
+        if now - since > _ADMIT_DEFER_TIMEOUT_S:
+            raise _RemoteUnavailable(f"the remote wait exceeded {now - since:.0f}s")
+        if (
+            mm_hash in self._tombstones
+            and mm_hash not in self._in_flight
+            and mm_hash not in self._step_completed
+        ):
+            self._tombstones.discard(mm_hash)
+            raise _RemoteUnavailable("the remote read failed")
 
     def _read_layout(
         self, mm_hash: str, remote: dict[str, Any], num_embeds: int

@@ -1066,6 +1066,55 @@ def _running_with_gpu_hit(name, blocks, gpu_blocks):
     return running
 
 
+@pytest.mark.parametrize("terminal", [True, False], ids=["terminal", "expired"])
+@pytest.mark.parametrize("local_input", [True, False], ids=["fallback", "remote-only"])
+def test_reclaimed_owner_resolves_failure_before_capacity(
+    monkeypatch, terminal, local_input
+):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    data = (
+        MultiModalKwargsItem(
+            {
+                "pixel_values": MultiModalFieldElem(
+                    torch.ones(1, 3), MultiModalSharedField(batch_size=1)
+                )
+            }
+        )
+        if local_input
+        else None
+    )
+    owner = _Request([_feature("owner", 12, data=data)], _params("owner", 12), "owner")
+    running = _Request([_feature("running", 8)], _params("running", 8), "running")
+    running.status = RequestStatus.RUNNING
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        # Reclaim the logical reservation while the READ still holds its blocks.
+        assert not s.ensure_cache_available(running, 0)
+        assert session.started == ["owner"]
+        if terminal:
+            session._results.tombstoned.add("owner")
+        else:
+            session._results.retryable.add("owner")
+            now += sched_mod._ADMIT_DEFER_TIMEOUT_S + 1
+        s.build_connector_meta(scheduler_output=None)
+
+        assert not s.ensure_cache_available(running, 0)
+        assert session.started == ["owner", "running"]
+        assert s.ensure_cache_available(owner, 0) is local_input
+        assert s.take_unavailable_requests() == (set() if local_input else {"owner"})
+        assert session.started == ["owner", "running"]
+
+        later = _Request([_feature("later", 4)], _params("later", 4), "later")
+        assert not s.ensure_cache_available(later, 0)
+        assert session.started == ["owner", "running", "later"]
+    finally:
+        s.shutdown()
+
+
 def test_reclaim_does_not_reset_the_remote_wait_budget(monkeypatch):
     # A running readmission reclaims a waiting owner's ready space while the
     # owner's other READ is still pending. That pending transfer's wait
