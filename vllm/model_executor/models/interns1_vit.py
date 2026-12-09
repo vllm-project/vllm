@@ -383,7 +383,6 @@ class InternS1VisionModel(nn.Module):
         config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         *,
-        input_norm: nn.Module | None = None,
         num_hidden_layers_override: int | None = None,
         num_dummy_heads: int = 0,
         prefix: str = "",
@@ -391,7 +390,6 @@ class InternS1VisionModel(nn.Module):
         super().__init__()
 
         self.config = config
-        self.input_norm = input_norm
 
         self.embeddings = InternS1VisionEmbeddings(config)
         self.encoder = InternS1VisionEncoder(
@@ -421,11 +419,6 @@ class InternS1VisionModel(nn.Module):
             hidden_states = pixel_embeds
         elif pixel_values is not None:
             if pixel_values.ndim == 4:
-                if self.input_norm is not None:
-                    pixel_values = self.input_norm(
-                        pixel_values,
-                        self.embeddings.patch_embeddings.projection.weight.dtype,
-                    )
                 hidden_states, _ = self.embeddings(pixel_values)
             else:
                 raise ValueError(f"wrong pixel_values size: {pixel_values.shape}")
