@@ -777,13 +777,15 @@ class BlockPool:
         self._emit_block_removed_events(evicted_hashes)
         return True
 
-    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+    def touch(self, blocks: Sequence[KVCacheBlock], record_access: bool = True) -> None:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by
         another request with the same prefix.
 
         Args:
             blocks: A list of blocks to touch.
+            record_access: Report the touch to the metrics collector as a
+                cache access. False for an extra reference that is not a hit.
 
         """
         for block in blocks:
@@ -794,7 +796,7 @@ class BlockPool:
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
-            if self.metrics_collector:
+            if self.metrics_collector and record_access:
                 self.metrics_collector.on_block_accessed(block)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
