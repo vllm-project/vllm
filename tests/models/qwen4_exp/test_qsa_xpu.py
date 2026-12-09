@@ -453,19 +453,43 @@ def _sycl_qsa_problem(rows, requests, page_size, heads, kv_heads, seed=0):
 
 @pytest.mark.parametrize(
     "rows,requests,page_size,heads,kv_heads",
-    [(1, 1, 64, 16, 2), (8, 4, 64, 16, 2), (300, 3, 64, 16, 2), (16, 4, 16, 8, 1)],
+    [
+        (1, 1, 64, 16, 2),
+        (8, 4, 64, 16, 2),
+        (16, 4, 64, 16, 2),
+        (300, 3, 64, 16, 2),
+        (16, 4, 16, 8, 1),
+    ],
 )
 def test_xpu_qsa_sycl_matches_triton(rows, requests, page_size, heads, kv_heads):
     from vllm.models.qwen4_exp.xpu.ops.qsa import qsa_sparse_paged_attention
     from vllm.models.qwen4_exp.xpu.ops.qsa_sycl import (
+        SYCL_BF16_ROW_HEADS_LIMIT,
         sycl_qsa_available,
         try_sycl_qsa_sparse_paged_attention,
     )
 
     if not sycl_qsa_available():
         pytest.skip("vllm-xpu-kernels has no Qwen4Exp QSA SYCL op")
+    from vllm_xpu_kernels.qwen4_exp import qsa_sparse_attention
+
     p = _sycl_qsa_problem(rows, requests, page_size, heads, kv_heads)
     sycl_out = torch.empty_like(p["q"])
+    # The op itself, at every size: the dispatch below may route large calls
+    # to Triton, but the op must stay correct for them.
+    qsa_sparse_attention(
+        p["q"],
+        p["k_cache"],
+        p["v_cache"],
+        p["indices"],
+        p["positions"],
+        p["block_table"],
+        p["token_to_req"],
+        p["output_gate"],
+        compress_ratio=p["compress_ratio"],
+        out=sycl_out,
+    )
+    # And the dispatch takes small calls and leaves large ones to Triton.
     assert try_sycl_qsa_sparse_paged_attention(
         p["q"],
         p["k_cache"],
@@ -473,11 +497,11 @@ def test_xpu_qsa_sycl_matches_triton(rows, requests, page_size, heads, kv_heads)
         p["indices"],
         p["block_table"],
         p["token_to_req"],
-        sycl_out,
+        torch.empty_like(p["q"]),
         output_gate=p["output_gate"],
         positions=p["positions"],
         compress_ratio=p["compress_ratio"],
-    )
+    ) == (rows * kv_heads < SYCL_BF16_ROW_HEADS_LIMIT)
     triton_out = qsa_sparse_paged_attention(
         p["q"],
         p["k_cache"],

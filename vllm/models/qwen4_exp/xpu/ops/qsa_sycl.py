@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """QSA sparse paged attention through the vllm-xpu-kernels SYCL op.
 
-``Qwen4ExpQSAImpl.attend`` hands BF16 KV caches to
+``Qwen4ExpQSAImpl.attend`` hands small BF16 calls (decode of a few requests:
+fewer than ``SYCL_BF16_ROW_HEADS_LIMIT`` query rows x KV heads) to
 ``vllm_xpu_kernels.qwen4_exp.qsa_sparse_attention`` when the installed
-vllm-xpu-kernels provides it and keeps the Triton kernel otherwise (older
-vllm-xpu-kernels, FP8 caches, resolved-row ``valid_counts`` calls).
-``VLLM_XPU_QWEN4_QSA_SYCL=0`` forces the Triton kernel.
+vllm-xpu-kernels provides it, and keeps the Triton kernel otherwise (larger
+calls such as prefill, older vllm-xpu-kernels, FP8 caches, resolved-row
+``valid_counts`` calls). ``VLLM_XPU_QWEN4_QSA_SYCL=0`` forces the Triton kernel.
 """
 
 import functools
@@ -36,6 +37,17 @@ def sycl_qsa_available() -> bool:
     return _sycl_qsa_op() is not None
 
 
+# Over a BF16 cache the SYCL op is faster than the Triton kernel while query
+# rows x KV heads stays below this (measured on an Arc Pro B70 at TP1 and TP2);
+# from there on, Triton's split-K launch config wins, so larger calls stay on it.
+SYCL_BF16_ROW_HEADS_LIMIT = 32
+
+
+def sycl_qsa_preferred(num_rows: int, num_kv_heads: int) -> bool:
+    """Whether a BF16 QSA call of this size should run through the SYCL op."""
+    return num_rows * num_kv_heads < SYCL_BF16_ROW_HEADS_LIMIT
+
+
 def try_sycl_qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -52,7 +64,9 @@ def try_sycl_qsa_sparse_paged_attention(
     """Run QSA with the SYCL op if it covers this call; return whether it ran.
 
     Takes the same compressed-block-ID form as ``qsa_sparse_paged_attention``
-    (``indices`` [rows, block_topk], -1 padded) over a BF16 paged cache.
+    (``indices`` [rows, block_topk], -1 padded) over a BF16 paged cache
+    ``[blocks, page, kv_heads, head_dim]``. Declines calls too large for the
+    SYCL op to win (see ``sycl_qsa_preferred``).
     """
     op = _sycl_qsa_op()
     if (
@@ -61,6 +75,7 @@ def try_sycl_qsa_sparse_paged_attention(
         or compress_ratio <= 0
         or q.dtype != torch.bfloat16
         or k_cache.dtype != torch.bfloat16
+        or not sycl_qsa_preferred(q.shape[0], k_cache.shape[-2])
         or out.shape != q.shape
         or not output_gate.is_contiguous()
     ):
