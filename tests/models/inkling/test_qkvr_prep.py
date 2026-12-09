@@ -347,17 +347,16 @@ def test_short_conv_indexes_planner_enlarged_conv_blocks(monkeypatch):
         )
         seq_idx = torch.zeros(num_tokens, device=device, dtype=torch.int32)
         query_start = torch.zeros_like(seq_idx)
-        metadata = sconv_swa_attn.InklingSconvMetadata(
-            block_table=block_table,
-            slot_mapping=slots,
-            seq_idx=seq_idx,
-            query_start=query_start,
-        )
+        conv_backend = object.__new__(sconv_swa_attn.InklingSconvBackend)
+        conv_backend.block_table = block_table
+        conv_backend.slot_mapping = slots
+        conv_backend.seq_idx = seq_idx
+        conv_backend.query_start = query_start
         monkeypatch.setattr(
             short_conv,
             "get_forward_context",
-            lambda metadata=metadata: SimpleNamespace(
-                attn_metadata={owner.prefix: metadata}
+            lambda conv_backend=conv_backend: SimpleNamespace(
+                attn_backends={owner.prefix: conv_backend}
             ),
         )
         x = torch.randn(num_tokens, layer.dim, device=device, dtype=torch.bfloat16)

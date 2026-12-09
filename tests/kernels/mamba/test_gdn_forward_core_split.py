@@ -9,7 +9,7 @@ chunk-versus-update tolerances.
 
 from __future__ import annotations
 
-import dataclasses
+import copy
 
 import pytest
 import torch
@@ -18,7 +18,6 @@ from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
     create_vllm_config,
-    legacy_attn_backends,
 )
 from vllm.config import set_current_vllm_config
 from vllm.forward_context import set_forward_context
@@ -36,7 +35,7 @@ from vllm.third_party.flash_linear_attention.ops.index import (
 )
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.kv_cache_interface import MambaSpec
 
 pytestmark = pytest.mark.skipif(
@@ -113,7 +112,7 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
     )
     with (
         set_current_vllm_config(cfg),
-        set_forward_context(legacy_attn_backends({layer.prefix: meta}), cfg),
+        set_forward_context({layer.prefix: meta}, cfg),
     ):
         layer._forward_core(mixed_qkv.clone(), b.clone(), a.clone(), out)
     return out
@@ -178,7 +177,7 @@ def test_forward_core_split_matches_unified(
         ],
         query_lens=[1] * num_decodes + list(prefill_lens),
     )
-    builder = GDNAttentionMetadataBuilder(
+    meta_split = GDNAttentionBackend(
         MambaSpec(
             block_size=BLOCK_SIZE,
             shapes=(conv_shape, ssm_shape),
@@ -194,15 +193,15 @@ def test_forward_core_split_matches_unified(
     # Block zero is the null slot, not a live request's recurrent state.
     common = common.replace(block_table_tensor=common.block_table_tensor + 1)
     with set_current_vllm_config(cfg):
-        meta_split = builder.build(0, common)
+        meta_split.prepare(common)
     if backend == "flashinfer":
-        assert builder.gdn_prefill_backend == "flashinfer"
+        assert meta_split.gdn_prefill_backend == "flashinfer"
     assert meta_split.num_decodes == num_decodes
     assert meta_split.num_prefills == len(prefill_lens)
     assert meta_split.spec_sequence_masks is None
     cu_full = meta_split.non_spec_query_start_loc
     assert cu_full is not None
-    if builder.gdn_prefill_backend == "cutedsl":
+    if meta_split.gdn_prefill_backend == "cutedsl":
         from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
             prepare_metadata_cutedsl,
         )
@@ -213,8 +212,8 @@ def test_forward_core_split_matches_unified(
     else:
         chunk_indices = prepare_chunk_indices(cu_full.cpu(), FLA_CHUNK_SIZE).to(device)
         chunk_offsets = prepare_chunk_offsets(cu_full.cpu(), FLA_CHUNK_SIZE).to(device)
-    meta_unified = dataclasses.replace(
-        meta_split,
+    meta_unified = copy.copy(meta_split)
+    vars(meta_unified).update(
         num_decodes=0,
         num_decode_tokens=0,
         num_prefills=meta_split.num_decodes + meta_split.num_prefills,

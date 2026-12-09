@@ -288,6 +288,7 @@ def test_prefill_checkpoint_resumes_suffix(
     """Restoring both cached states must reproduce an uninterrupted prefill."""
     from types import SimpleNamespace
 
+    from tests.v1.attention.test_gdn_metadata_builder import make_gdn_step_state
     from vllm.model_executor.layers.mamba import kda_checkpoint
     from vllm.model_executor.layers.mamba.checkpoint import (
         MambaPrefillCheckpointMetadata,
@@ -297,7 +298,6 @@ def test_prefill_checkpoint_resumes_suffix(
     )
     from vllm.models.glm5next.common import kda
     from vllm.v1.attention.backends.gdn_attn import (
-        GDNAttentionMetadata,
         build_flashinfer_kda_checkpoint_plan,
     )
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
@@ -377,7 +377,7 @@ def test_prefill_checkpoint_resumes_suffix(
         nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
             cu_cpu, device=device
         )
-        metadata = GDNAttentionMetadata(
+        metadata = make_gdn_step_state(
             num_prefills=2,
             num_prefill_tokens=2 * n,
             num_decodes=0,
@@ -403,7 +403,7 @@ def test_prefill_checkpoint_resumes_suffix(
         monkeypatch.setattr(
             kda,
             "get_forward_context",
-            lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+            lambda: SimpleNamespace(attn_backends={layer.prefix: metadata}),
         )
         spec_tokens = num_spec + 1 if num_spec else 0
         if spec_tokens:

@@ -12,6 +12,10 @@ from typing import Any
 import pytest
 import torch
 
+from tests.v1.attention.test_gdn_metadata_builder import (
+    _common_attn_metadata,
+    _create_gdn_backend,
+)
 from tests.v1.attention.test_triton_attn_metadata_builder import (
     TRITON_BACKENDS,
     _draft_backend,
@@ -27,13 +31,19 @@ from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.attention.backends.linear_attn import (
+    BailingLinearAttentionBackend,
+    LinearAttentionBackend,
+)
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.backends.mla.prefill.selector import get_mla_prefill_backend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 from vllm.v1.attention.backends.rocm_octave_attn import RocmOctaveAttentionBackend
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 from vllm.v1.attention.backends.xpu_attn import XpuAttentionBackend
-from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
 
 def _recording(backend: AttentionBackend) -> set[str]:
@@ -336,3 +346,61 @@ def test_indexer_prepare_assigns_the_same_state_on_every_path():
     paths = {name: prepare(batch) for name, batch in BATCHES.items()}
     paths["capture"] = prepare(BATCHES["decode"], capture=True)
     _check_prepare_paths(instance, paths)
+
+
+def test_gdn_prepare_assigns_the_same_state_on_every_path():
+    backend = _create_gdn_backend(num_speculative_tokens=2, full_cuda_graph=True)
+
+    def prepare(
+        batch: BatchSpec,
+        draft_tokens: list[int] | None = None,
+        capture: bool = False,
+    ) -> Callable[[], None]:
+        common = _common_attn_metadata(backend, batch)
+        kwargs: dict[str, Any] = {}
+        if draft_tokens is not None:
+            kwargs["num_decode_draft_tokens_cpu"] = torch.tensor(
+                draft_tokens, dtype=torch.int32
+            )
+            kwargs["num_accepted_tokens"] = torch.ones(
+                batch.batch_size, dtype=torch.int32
+            )
+        return lambda: backend.prepare(common, for_cudagraph_capture=capture, **kwargs)
+
+    paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+    paths["spec_decode"] = prepare(_batch([5, 9], [3, 3]), [2, 2])
+    paths["spec_mixed"] = prepare(_batch([5, 40], [3, 16]), [2, -1])
+    paths["capture"] = prepare(_batch([5, 9], [3, 3]), capture=True)
+    _check_prepare_paths(backend, paths)
+
+
+@pytest.mark.parametrize(
+    "backend_cls",
+    [
+        Mamba2AttentionBackend,
+        ShortConvAttentionBackend,
+        LinearAttentionBackend,
+        BailingLinearAttentionBackend,
+    ],
+)
+def test_mamba_prepare_assigns_the_same_state_on_every_path(backend_cls):
+    block_size = 16
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+    )
+    vllm_config.model_config.hf_text_config.mamba_chunk_size = block_size
+    spec = MambaSpec(block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,))
+    backend = backend_cls(spec, ["layer.0"], vllm_config, torch.device("cpu"))
+
+    def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
+        common = create_common_attn_metadata(batch, block_size, torch.device("cpu"))
+        query_lens = torch.tensor(batch.query_lens)
+        common = common.replace(
+            is_prefilling=query_lens > 1,
+            seq_lens_cpu_upper_bound=torch.tensor(batch.seq_lens, dtype=torch.int32),
+        )
+        return lambda: backend.prepare(common, for_cudagraph_capture=capture)
+
+    paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+    paths["capture"] = prepare(BATCHES["decode"], capture=True)
+    _check_prepare_paths(backend, paths)

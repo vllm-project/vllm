@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The runner side of the deferred RecoverSSM (`DeferredRecoverSSMState`) and how
-the specialized decode installs it on `KimiK3ModelState` and the KDA metadata
-builders: CPU only, the hybrid state's base class mocked."""
+the specialized decode installs it on `KimiK3ModelState` and the KDA attention
+backends: CPU only, the hybrid state's base class mocked."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import torch
 
-from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
+from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAAttentionBackend
 from vllm.models.kimi_k3.nvidia.model_state import KimiK3ModelState
 from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.state import (
     DeferredRecoverSSMState,
@@ -19,25 +20,25 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
 
-def _kda_builder(use_recoverssm: bool = True) -> KimiK3KDAMetadataBuilder:
-    builder = KimiK3KDAMetadataBuilder.__new__(KimiK3KDAMetadataBuilder)
-    builder.use_recoverssm = use_recoverssm
-    builder.recoverssm_context = None
-    builder.device = torch.device("cpu")
-    builder.vllm_config = SimpleNamespace(
+def _kda_backend(use_recoverssm: bool = True) -> KimiK3KDAAttentionBackend:
+    backend: Any = KimiK3KDAAttentionBackend.__new__(KimiK3KDAAttentionBackend)
+    backend.use_recoverssm = use_recoverssm
+    backend.recoverssm_commit_context = None
+    backend.device = torch.device("cpu")
+    backend.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=6)
     )
-    return builder
+    return backend
 
 
 class _Group:
-    def __init__(self, builder) -> None:
-        self.instances = [SimpleNamespace(metadata_builder=builder)]
+    def __init__(self, backend) -> None:
+        self.instances = [backend]
 
 
 def _groups():
-    deferring = [_kda_builder(), _kda_builder()]
-    others = [SimpleNamespace(), _kda_builder(use_recoverssm=False)]
+    deferring = [_kda_backend(), _kda_backend()]
+    others = [SimpleNamespace(), _kda_backend(use_recoverssm=False)]
     groups = [
         [_Group(deferring[0]), _Group(others[0])],
         [_Group(deferring[1]), _Group(others[1])],
@@ -54,32 +55,32 @@ def test_add_request_zeroes_the_pending_count() -> None:
     assert state.pending.tolist() == [3, 2, 0, 1]
 
 
-def test_bind_installs_only_on_recoverssm_kda_builders() -> None:
+def test_bind_installs_only_on_recoverssm_kda_backends() -> None:
     state = DeferredRecoverSSMState(4, torch.device("cpu"))
     groups, deferring, others = _groups()
     idx_mapping = torch.tensor([2, 0], dtype=torch.int32)
     state.bind(groups, idx_mapping)
-    for builder in deferring:
-        assert builder.recoverssm_pending is state.pending
-        assert builder.recoverssm_request_slots is idx_mapping
-        assert builder.recoverssm_record_rows.tolist() == [-1] * 6
+    for backend in deferring:
+        assert backend.recoverssm_pending is state.pending
+        assert backend.recoverssm_request_slots is idx_mapping
+        assert backend.recoverssm_record_rows.tolist() == [-1] * 6
         # Per-instance overrides; the class is unchanged.
-        assert "build" in vars(builder)
-        assert "_get_recoverssm_context" in vars(builder)
-        assert type(builder) is KimiK3KDAMetadataBuilder
+        assert "prepare" in vars(backend)
+        assert "_get_recoverssm_context" in vars(backend)
+        assert type(backend) is KimiK3KDAAttentionBackend
     for other in others:
         assert not hasattr(other, "recoverssm_pending")
         assert not hasattr(other, "recoverssm_request_slots")
-        assert "build" not in vars(other)
+        assert "prepare" not in vars(other)
 
     # Capture / dummy batches own no request: no slots, the same pending buffer,
     # installed once.
-    builds = [builder.build for builder in deferring]
+    prepares = [backend.prepare for backend in deferring]
     state.bind(groups, None)
-    for builder, build in zip(deferring, builds):
-        assert builder.recoverssm_pending is state.pending
-        assert builder.recoverssm_request_slots is None
-        assert builder.build is build
+    for backend, prepare in zip(deferring, prepares):
+        assert backend.recoverssm_pending is state.pending
+        assert backend.recoverssm_request_slots is None
+        assert backend.prepare is prepare
 
 
 def _fake_base_init(use_recoverssm: bool):
@@ -139,7 +140,7 @@ def test_installed_add_request_resets_the_slot_after_the_base() -> None:
     assert state.recoverssm.pending.tolist() == [3] * 5 + [0] + [3] * 2
 
 
-def test_installed_prepare_attn_binds_before_the_metadata_build() -> None:
+def test_installed_prepare_attn_binds_before_the_backend_prepare() -> None:
     groups, deferring, _ = _groups()
     idx_mapping = torch.tensor([1, 4, 0], dtype=torch.int32)
     input_batch = SimpleNamespace(idx_mapping=idx_mapping)

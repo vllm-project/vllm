@@ -9,7 +9,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.config import get_current_vllm_config
+from tests.v1.attention.utils import (
+    BatchSpec,
+    create_common_attn_metadata,
+    create_vllm_config,
+)
+from vllm.config import SpeculativeConfig, get_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
@@ -18,7 +23,8 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     missing_gdp_kernels,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from .utils import build, make_config
 
@@ -133,6 +139,31 @@ def test_decode_kernel_matches_recurrence_and_scatter(width, batch, heads):
     torch.testing.assert_close(pool, expected_pool, atol=2e-4, rtol=2e-3)
 
 
+def _spec_decode_backend(
+    drafts: tuple[int, ...], width: int, slots: int, device: torch.device
+) -> GDNAttentionBackend:
+    """A GDN backend prepared for one verify step: row i drafted drafts[i]
+    tokens and owns state slots [1 + i * width, 1 + (i + 1) * width)."""
+    config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B", block_size=16)
+    config.cache_config.enable_prefix_caching = False
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=width - 1
+    )
+    spec = MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float16,))
+    backend = GDNAttentionBackend(spec, ["gdp"], config, device)
+    lens = [d + 1 for d in drafts]
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[32 + n for n in lens], query_lens=lens), 16, device
+    )
+    block_table = torch.arange(1, slots, device=device, dtype=torch.int32)
+    backend.prepare(
+        common.replace(block_table_tensor=block_table.view(len(drafts), width)),
+        num_accepted_tokens=torch.ones(len(drafts), device=device, dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor(drafts, dtype=torch.int32),
+    )
+    return backend
+
+
 @pytest.mark.parametrize("drafts", [(3, 1, 0, 3), (0, 0)])
 def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     """Rows with fewer drafts than the MTP width (budget-trimmed, or none at all)
@@ -149,22 +180,7 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     conv = conv.transpose(-1, -2).contiguous() if is_conv_state_dim_first() else conv
     conv_view = conv if is_conv_state_dim_first() else conv.transpose(-1, -2)
     ssm = torch.randn(slots, mixer.num_heads, VALUE, KEY, device=device) * 0.1
-    metadata = GDNAttentionMetadata(
-        num_prefills=0,
-        num_prefill_tokens=0,
-        num_decodes=0,
-        num_decode_tokens=0,
-        num_spec_decodes=batch,
-        num_spec_decode_tokens=tokens,
-        num_actual_tokens=tokens,
-        spec_query_start_loc=torch.tensor([0, *lens], device=device)
-        .cumsum(0)
-        .to(torch.int32),
-        spec_state_indices_tensor=torch.arange(
-            1, slots, device=device, dtype=torch.int32
-        ).view(batch, width),
-        num_accepted_tokens=torch.ones(batch, device=device, dtype=torch.int32),
-    )
+    backend = _spec_decode_backend(drafts, width, slots, device)
     vkq = torch.randn(tokens, mixer.conv_dim, device=device).bfloat16()
     b = torch.randn(tokens, mixer.num_householder * mixer.num_heads, device=device)
     a = torch.randn(tokens, mixer.num_heads, device=device).bfloat16()
@@ -174,7 +190,7 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
 
     def run():
         return mixer._spec_branch(
-            metadata, vkq, b.bfloat16(), a, weights, conv_view, ssm
+            backend, vkq, b.bfloat16(), a, weights, conv_view, ssm
         )
 
     torch.cuda.set_sync_debug_mode("error")

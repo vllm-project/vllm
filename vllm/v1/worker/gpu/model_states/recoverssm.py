@@ -29,9 +29,9 @@ class RecoverSSMState:
         step: list[RecoverSSMMetadata] = []
         for group_list in attn_groups:
             for group in groups_with_instances(group_list):
-                entry = attn_backends[group.layer_names[0]].forward_context_entry
-                if isinstance(entry, RecoverSSMMetadata):
-                    step.append(entry)
+                backend = attn_backends[group.layer_names[0]]
+                if isinstance(backend, RecoverSSMMetadata):
+                    step.append(backend)
         self._step = tuple(step)
 
     def commit_step(

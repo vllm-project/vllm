@@ -21,11 +21,11 @@ from vllm.model_executor.layers.mamba.ops.ssd_combined import (
     mamba_chunk_scan_combined_varlen,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadataBuilder
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 DEVICE = current_platform.device_type
-compute_chunk_metadata = BaseMambaAttentionMetadataBuilder._compute_chunk_metadata
+compute_chunk_metadata = Mamba2AttentionBackend._compute_chunk_metadata
 
 
 def _run(inputs, seqlen, chunk_size, checkpoint_offset):

@@ -8,11 +8,13 @@ tokens must match the searchsorted-based reference, while CUDA graph padding
 must be initialized to safe zero values.
 """
 
+from typing import Any
+
 import pytest
 import torch
 
 from vllm.models.inkling.nvidia.ops.sconv import sconv_seq_metadata
-from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadataBuilder
+from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
 from vllm.platforms import current_platform
 
 CASES = [
@@ -76,9 +78,9 @@ def test_sconv_seq_metadata_matches_searchsorted(query_lens, extra_pad):
 )
 def test_sconv_metadata_reuses_padded_static_buffers():
     device = torch.device(current_platform.device_type)
-    builder = object.__new__(InklingSconvMetadataBuilder)
-    builder.seq_idx_buffer = torch.empty(8, dtype=torch.int32, device=device)
-    builder.query_start_buffer = torch.empty(8, dtype=torch.int32, device=device)
+    backend: Any = object.__new__(InklingSconvBackend)
+    backend._seq_idx_buf = torch.empty(8, dtype=torch.int32, device=device)
+    backend._query_start_buf = torch.empty(8, dtype=torch.int32, device=device)
 
     class CommonMetadata:
         num_reqs = 1
@@ -93,21 +95,22 @@ def test_sconv_metadata_reuses_padded_static_buffers():
         )
 
     common = CommonMetadata()
-    first = builder.build(0, common)
+    backend.prepare(common)
     pointers = tuple(
         tensor.data_ptr()
         for tensor in (
-            first.block_table,
-            first.slot_mapping,
-            first.seq_idx,
-            first.query_start,
+            backend.block_table,
+            backend.slot_mapping,
+            backend.seq_idx,
+            backend.query_start,
         )
     )
 
     common.query_start_loc[1] = 5
     common.query_start_loc_cpu[1] = 5
     common.slot_mapping[:5] = torch.arange(5, dtype=torch.int64, device=device)
-    second = builder.build(0, common)
+    backend.prepare(common)
+    second = backend
 
     assert second.slot_mapping.shape == (8,)
     assert second.seq_idx.shape == (8,)

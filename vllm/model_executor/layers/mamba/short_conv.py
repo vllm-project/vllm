@@ -28,9 +28,9 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 
 
 # --8<-- [start:short_conv]
@@ -114,14 +114,11 @@ class ShortConv(MambaBase, PluggableLayer):
         from vllm.platforms import CpuArchEnum, current_platform
 
         forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
-        attn_metadata: AttentionMetadata | None = None
-        if attn_metadata_raw is not None:
-            assert isinstance(attn_metadata_raw, dict)
-            attn_metadata = attn_metadata_raw.get(self.prefix)
-            assert attn_metadata is None or isinstance(
-                attn_metadata, ShortConvAttentionMetadata
-            )
+        attn_backends = forward_context.attn_backends
+        backend: AttentionBackend | None = None
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            backend = attn_backends.get(self.prefix)
 
         BCx, _ = self.in_proj(hidden_states)
         B, C, x = BCx.chunk(3, dim=-1)
@@ -131,12 +128,13 @@ class ShortConv(MambaBase, PluggableLayer):
             self.conv.weight.size(0), self.conv.weight.size(2)
         )
 
-        if attn_metadata is None:
+        if backend is None:
             # Profile run — output value doesn't matter
             Bx = (B * x).contiguous()
             output_tensor, _ = self.out_proj(C * Bx)
             output[: hidden_states.shape[0]] = output_tensor
             return
+        assert isinstance(backend, ShortConvAttentionBackend)
 
         conv_state = (
             self.kv_cache[0]
@@ -144,9 +142,9 @@ class ShortConv(MambaBase, PluggableLayer):
             else self.kv_cache[0].transpose(-1, -2)
         )  # (num_blocks, dim, state_len)
 
-        num_prefills = attn_metadata.num_prefills
-        num_decodes = attn_metadata.num_decode_tokens
-        num_prefill_tokens = attn_metadata.num_prefill_tokens
+        num_prefills = backend.num_prefills
+        num_decodes = backend.num_decode_tokens
+        num_prefill_tokens = backend.num_prefill_tokens
         has_prefill = num_prefills > 0
         has_decode = num_decodes > 0
         num_actual_tokens = num_decodes + num_prefill_tokens
@@ -164,23 +162,23 @@ class ShortConv(MambaBase, PluggableLayer):
         conv_output_list = []
 
         if has_prefill:
-            assert attn_metadata.state_indices_tensor_p is not None
+            assert backend.state_indices_tensor_p is not None
             Bx_p = (B_p * x_p).transpose(0, 1)  # (dim, num_prefill_tokens)
             out_p = causal_conv1d_torch(
                 Bx_p,
                 conv_weights,
                 self.conv.bias,
                 conv_state,
-                attn_metadata.query_start_loc_p,
-                attn_metadata.state_indices_tensor_p.flatten(),
-                attn_metadata.has_initial_states_p,
+                backend.query_start_loc_p,
+                backend.state_indices_tensor_p.flatten(),
+                backend.has_initial_states_p,
                 activation=None,
             ).transpose(0, 1)[:num_prefill_tokens]  # (num_prefill_tokens, dim)
             conv_output_list.append(C_p * out_p)
 
         if has_decode:
-            assert attn_metadata.state_indices_tensor_d is not None
-            state_indices_d = attn_metadata.state_indices_tensor_d.flatten()
+            assert backend.state_indices_tensor_d is not None
+            state_indices_d = backend.state_indices_tensor_d.flatten()
             Bx_d = B_d * x_d  # (num_decodes, dim)
             if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
                 conv_state_view = conv_state[state_indices_d].contiguous()
@@ -223,29 +221,29 @@ class ShortConv(MambaBase, PluggableLayer):
         output: torch.Tensor,
     ):
         forward_context = get_forward_context()
-        # ShortConvAttentionMetadata contains metadata necessary for the
+        # ShortConvAttentionBackend holds the step state necessary for the
         # short_conv triton kernels to operate in continuous batching and in
         # chunked prefill modes; they are computed at top-level model forward
         # since they stay the same and reused for all mamba layers in the same
         # iteration.
-        attn_metadata_raw = forward_context.attn_metadata
-        attn_metadata: AttentionMetadata | None = None
-        if attn_metadata_raw is not None:
-            assert isinstance(attn_metadata_raw, dict)
-            attn_metadata = attn_metadata_raw.get(self.prefix)
-        if attn_metadata is not None:
-            assert isinstance(attn_metadata, ShortConvAttentionMetadata)
+        attn_backends = forward_context.attn_backends
+        backend: AttentionBackend | None = None
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            backend = attn_backends.get(self.prefix)
+        if backend is not None:
+            assert isinstance(backend, ShortConvAttentionBackend)
             conv_state = (
                 self.kv_cache[0]
                 if is_conv_state_dim_first()
                 else self.kv_cache[0].transpose(-1, -2)
             )
-            state_indices_tensor_p = attn_metadata.state_indices_tensor_p
-            state_indices_tensor_d = attn_metadata.state_indices_tensor_d
-            has_initial_states_p = attn_metadata.has_initial_states_p
-            query_start_loc_p = attn_metadata.query_start_loc_p
-            num_accepted_tokens = attn_metadata.num_accepted_tokens
-            query_start_loc_d = attn_metadata.query_start_loc_d
+            state_indices_tensor_p = backend.state_indices_tensor_p
+            state_indices_tensor_d = backend.state_indices_tensor_d
+            has_initial_states_p = backend.has_initial_states_p
+            query_start_loc_p = backend.query_start_loc_p
+            num_accepted_tokens = backend.num_accepted_tokens
+            query_start_loc_d = backend.query_start_loc_d
 
         BCx, _ = self.in_proj(hidden_states)
 
@@ -255,16 +253,16 @@ class ShortConv(MambaBase, PluggableLayer):
             self.conv.weight.size(0), self.conv.weight.size(2)
         )
 
-        if attn_metadata is None:
+        if backend is None:
             # V1 profile run
             Bx = (B * x).contiguous()
             hidden_states = C * Bx
             contextualized_states, _ = self.out_proj(hidden_states)
             return contextualized_states
 
-        num_prefills = attn_metadata.num_prefills  # request count
-        num_decodes = attn_metadata.num_decode_tokens  # token count (=request)
-        num_prefill_tokens = attn_metadata.num_prefill_tokens  # token count
+        num_prefills = backend.num_prefills  # request count
+        num_decodes = backend.num_decode_tokens  # token count (=request)
+        num_prefill_tokens = backend.num_prefill_tokens  # token count
         has_prefill = num_prefills > 0
         has_decode = num_decodes > 0
         num_actual_tokens = num_decodes + num_prefill_tokens
@@ -299,13 +297,13 @@ class ShortConv(MambaBase, PluggableLayer):
                 conv_states=conv_state,
                 has_initial_state=has_initial_states_p,
                 cache_indices=state_indices_tensor_p,
-                metadata=attn_metadata,
+                metadata=backend,
                 query_start_loc=query_start_loc_p,
             ).transpose(0, 1)[:num_prefill_tokens]
-            if attn_metadata.checkpoint is not None:
+            if backend.checkpoint is not None:
                 assert query_start_loc_p is not None
                 self._checkpoint_exporter.export(
-                    attn_metadata.checkpoint,
+                    backend.checkpoint,
                     raw_qkv=Bx_p.transpose(0, 1),
                     conv_state=conv_state,
                     cu_seqlens=query_start_loc_p,

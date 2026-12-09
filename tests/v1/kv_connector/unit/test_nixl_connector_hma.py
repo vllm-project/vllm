@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.attention.utils import MockMambaBuilder
+from tests.v1.attention.utils import MockMambaBackend
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
@@ -1438,7 +1438,7 @@ def test_mamba_n1_d_side_builds_decode_metadata():
     assert is_async is True
 
     vllm_config = create_vllm_config()
-    metadata = MockMambaBuilder.build_mamba_metadata(
+    metadata = MockMambaBackend.build_mamba_metadata(
         vllm_config,
         seq_lens=[req.num_prompt_tokens],
         query_lens=[1],

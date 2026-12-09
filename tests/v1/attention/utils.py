@@ -32,10 +32,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     LayerConfig,
 )
-from vllm.v1.attention.backends.mamba_attn import (
-    BaseMambaAttentionMetadata,
-    BaseMambaAttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.mamba_attn import MambaCommonBackend
 from vllm.v1.attention.backends.registry import (
     AttentionBackendEnum,
     MambaAttentionBackendEnum,
@@ -481,10 +478,25 @@ full_cg_backend_configs = {
 }
 
 
-class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetadata]):
+def make_mamba_step_state(
+    backend: type[MambaCommonBackend], **attrs: Any
+) -> MambaCommonBackend:
+    """A `backend` holding `attrs`, its other step state None, for layer and
+    kernel tests that need no real `prepare`."""
+    state = object.__new__(backend)
+    vars(state).update(
+        dict.fromkeys(backend._STEP_FIELDS), replayssm_align_block_size=0
+    )
+    vars(state).update(attrs)
+    return state
+
+
+class MockMambaBackend(MambaCommonBackend):
     """Minimal concrete subclass for testing (base class is ABC)."""
 
-    metadata_cls = BaseMambaAttentionMetadata
+    @staticmethod
+    def get_name() -> str:
+        return "MOCK_MAMBA"
 
     @classmethod
     def build_mamba_metadata(
@@ -495,13 +507,13 @@ class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetad
         is_prefilling: list[bool],
         *,
         device: torch.device | None = None,
-    ) -> BaseMambaAttentionMetadata:
+    ) -> "MockMambaBackend":
         block_size = vllm_config.cache_config.block_size
         device = device or torch.device("cpu")
         mamba_spec = MambaSpec(
             block_size=block_size, shapes=((1,), (1,)), dtypes=(torch.float32,)
         )
-        builder = cls(mamba_spec, ["layer0"], vllm_config, device)
+        backend = cls(mamba_spec, ["layer0"], vllm_config, device)
         batch_spec = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
         common_metadata = create_common_attn_metadata(
             batch_spec, block_size=block_size, device=device, arange_block_indices=True
@@ -509,7 +521,8 @@ class MockMambaBuilder(BaseMambaAttentionMetadataBuilder[BaseMambaAttentionMetad
         common_metadata = common_metadata.replace(
             is_prefilling=torch.tensor(is_prefilling, dtype=torch.bool)
         )
-        return builder.build(0, common_metadata)
+        backend.prepare(common_metadata)
+        return backend
 
 
 def dense_kv_cache_tensor(
