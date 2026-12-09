@@ -39,9 +39,7 @@ use self::types::{
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
-use crate::error::{
-    ApiError, bail_invalid_request, engine_error, server_error, text_request_error,
-};
+use crate::error::{ApiError, engine_error, server_error, text_request_error};
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
@@ -71,15 +69,11 @@ pub async fn generate(
 
     let mut media = MultimodalInput::default();
     if let Some(features) = body.features.take() {
-        if features.has_metadata_only_items()
-            && body.ec_transfer_params.as_ref().is_none_or(HashMap::is_empty)
-        {
-            bail_invalid_request!(
-                param = "ec_transfer_params",
-                "metadata-only multimodal items require ec_transfer_params"
-            );
+        let features = features.into_prepared()?;
+        if features.iter().any(|feature| feature.is_metadata_only) {
+            validate::require_transfer_for_metadata_only(&body, state.llm().info())?;
         }
-        media.preprocessed = features.into_prepared()?;
+        media.preprocessed = features;
     }
     media.raw = body.content_parts.take().unwrap_or_default();
     let has_content_parts = !media.raw.is_empty();
@@ -103,6 +97,10 @@ pub async fn generate(
         .flatten();
 
     let prepared = prepare_generate_request(body, &lora_resolution, request_context, mm_features)?;
+    validate::reject_stop_strings_with_aux_objects(
+        &prepared.text_request.decode_options,
+        state.llm().info(),
+    )?;
     let request_span = tracing::info_span!(
         "generate",
         request_id = %prepared.request_id,
@@ -335,9 +333,9 @@ async fn generate_chunk_stream(
             None
         };
 
-        // Like Python, the spans and the routed-expert rows cover the whole
-        // request on the final chunk only.
-        let (finish_reason, weight_versions, routed_experts) = match finished {
+        // Like Python, the spans, the routed-expert rows and the object
+        // listing cover the whole request on the final chunk only.
+        let (finish_reason, weight_versions, routed_experts, aux_objects) = match finished {
             Some(finished) => {
                 let Finished {
                     usage: final_usage,
@@ -345,13 +343,19 @@ async fn generate_chunk_stream(
                     spec_decode_metrics: metrics,
                     weight_versions,
                     routed_experts,
+                    aux_objects,
                     ..
                 } = *finished;
                 usage = Some(final_usage);
                 spec_decode_metrics = metrics.map(SpeculativeDecodingMetrics::from);
-                (Some(finish_reason), weight_versions, routed_experts)
+                (
+                    Some(finish_reason),
+                    weight_versions,
+                    routed_experts,
+                    aux_objects,
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         let stop_reason =
             finish_reason.as_ref().and_then(|reason| reason.as_stop_reason().cloned());
@@ -372,6 +376,7 @@ async fn generate_chunk_stream(
                 routed_experts: routed_experts.as_deref().map(npy_base64).transpose()?,
                 sampling_mask: sampling_mask.map(|mask| mask.rows),
                 weight_versions,
+                aux_objects,
             }],
             usage: include_continuous_usage.then(|| continuous_usage.to_usage()),
             mm_placeholders,
@@ -505,6 +510,7 @@ fn collect_generate(
             routed_experts: collected.routed_experts.as_ref().map(npy_base64).transpose()?,
             sampling_mask: collected.sampling_mask.map(|mask| mask.rows),
             weight_versions: collected.weight_versions,
+            aux_objects: collected.aux_objects,
         }],
         prompt_logprobs,
         prompt_token_id_logprobs: collected
@@ -907,6 +913,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions,
             routed_experts: Default::default(),
+            aux_objects: None,
             timestamps: Default::default(),
         }
     }
@@ -951,6 +958,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
         }
     }
 
@@ -1292,6 +1300,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: None,
+            is_metadata_only: false,
         };
         let features = vec![
             feature(MmModality::Image, 8, 2),
@@ -1342,6 +1351,7 @@ mod tests {
                 is_embed: Some(WireTensor::from_bool(vec![4], mask.clone()).unwrap()),
             },
             mm_hash: None,
+            is_metadata_only: false,
         }];
 
         let info = extract_mm_response_info(Some(&features)).expect("metadata");

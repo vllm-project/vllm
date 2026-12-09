@@ -182,6 +182,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
         reasoning_parser_kwargs: None,
         reasoning_ended: None,
         lora_request: None,
+        stop_strings: None,
     }
 }
 
@@ -614,6 +615,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
         spec_decode_metrics: None,
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
+        aux_objects: None,
         timestamps: Default::default(),
     };
 
@@ -839,6 +841,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
                         is_embed: None,
                     },
                     mm_hash: None,
+                    is_metadata_only: false,
                 })
                 .collect(),
         );

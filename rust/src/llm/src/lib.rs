@@ -37,7 +37,7 @@ pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::GenerateRequest;
+pub use request::{GenerateRequest, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -66,6 +66,11 @@ pub struct LlmInfo {
     pub supports_lora: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     pub allow_missing_mm_embeddings: bool,
+    /// Whether the engine receives KV cache transferred from another instance.
+    pub is_kv_consumer: bool,
+    /// Whether the engine writes each request's auxiliary outputs to an object
+    /// store and lists them in [`GenerateOutput::aux_objects`].
+    pub writes_aux_objects: bool,
     /// vLLM version of the engine.
     pub vllm_version: String,
     /// Engine configuration used for `system_fingerprint`, when available.
@@ -178,6 +183,8 @@ impl EngineCoreLlm {
             model_dtype: Some(client.model_dtype()),
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
+            is_kv_consumer: client.ready_response().is_kv_consumer,
+            writes_aux_objects: client.ready_response().writes_aux_objects,
             vllm_version: client.vllm_version().to_string(),
             fingerprint: Some(LlmFingerprint::from_engines(
                 &client.ready_responses(),
