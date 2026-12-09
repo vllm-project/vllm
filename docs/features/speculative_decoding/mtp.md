@@ -35,17 +35,6 @@ for a Gemma 4 assistant checkpoint, that release is treating the assistant as a
 generic draft model and may fail during initialization for multimodal Gemma 4
 targets. Upgrade to a version with Gemma 4 MTP support instead.
 
-## Granite Docling V2
-
-`ibm-granite/granite-docling-v2-500m` and `ibm-granite/granite-docling-v2-2b`
-store their three MTP layers in the checkpoint, so `--speculative-config`
-needs no `model`:
-
-```bash
-vllm serve ibm-granite/granite-docling-v2-2b \
-    --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
-```
-
 ## Offline Example
 
 ```python

@@ -938,8 +938,8 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         is_available_online=False,
     ),
     "GraniteDoclingForConditionalGeneration": _HfExamplesInfo(
-        "ibm-granite/granite-docling-v2-2b",
-        extras={"500m": "ibm-granite/granite-docling-v2-500m"},
+        "ibm-granite/granite-docling-v2-500m",
+        extras={"2b": "ibm-granite/granite-docling-v2-2b"},
         min_transformers_version="5.23.0",
     ),
     "GraniteVision": _HfExamplesInfo("ibm-granite/granite-vision-3.3-2b"),
