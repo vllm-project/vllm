@@ -34,6 +34,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     )
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
+        "dspark_draft_window",
         "draft_lm_head_quantization",
     }
     uses_separate_workspace_lane = True
