@@ -224,6 +224,24 @@ SPARSE_CONFIG = {
 }
 
 
+def _impl_stub(backend_cls, num_heads, dims, vllm_config) -> Any:
+    impl = object.__new__(backend_cls.get_impl_cls())
+    vars(impl).update(
+        masked_mha_available=False,
+        num_heads=num_heads,
+        kv_lora_rank=dims.kv_lora_rank,
+        qk_rope_head_dim=dims.qk_rope_head_dim,
+        scale=(dims.qk_nope_head_dim + dims.qk_rope_head_dim) ** -0.5,
+        topk_indices_buffer=torch.empty(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            SPARSE_CONFIG["index_topk"],
+            dtype=torch.int32,
+            device="cuda",
+        ),
+    )
+    return impl
+
+
 def _mla_instance(backend: AttentionBackendEnum, block_size: int) -> AttentionBackend:
     backend_cls = backend.get_class()
     if not backend_cls.supports_compute_capability(
@@ -264,7 +282,7 @@ def _mla_instance(backend: AttentionBackendEnum, block_size: int) -> AttentionBa
                 qk_rope_head_dim=dims.qk_rope_head_dim,
                 v_head_dim=dims.v_head_dim,
                 get_attn_backend=lambda: backend_cls,
-                impl=SimpleNamespace(masked_mha_available=False),
+                impl=_impl_stub(backend_cls, num_heads, dims, vllm_config),
             )
         )
         return backend_cls(spec, ["layer.0"], vllm_config, torch.device("cuda"))

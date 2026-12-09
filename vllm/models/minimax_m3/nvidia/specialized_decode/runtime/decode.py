@@ -98,14 +98,14 @@ def captures_pure_decode(prefixes: list[str]) -> bool:
     a pure decode step: not a PIECEWISE capture, and attention metadata without
     prefills for every attention layer and index cache in `prefixes`."""
     context = get_forward_context()
-    attn_backends = context.attn_backends
+    attn_metadata = context.attn_metadata
     if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE or not isinstance(
-        attn_backends, dict
+        attn_metadata, dict
     ):
         return False
     for prefix in prefixes:
-        backend = attn_backends.get(prefix)
-        if backend is None or getattr(backend, "num_prefills", 0) > 0:
+        metadata = attn_metadata.get(prefix)
+        if metadata is None or getattr(metadata, "num_prefills", 0) > 0:
             return False
     return True
 

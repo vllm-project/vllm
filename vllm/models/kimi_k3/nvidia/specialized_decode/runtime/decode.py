@@ -58,7 +58,7 @@ WIDE = sorted({*(kind for kind, _ in WIDE_ROWS), "kda"})
 
 class Step(NamedTuple):
     q: int  # tokens per request
-    backends: list  # per layer
+    metadata: list  # per layer
     slot_mapping: Any
     # A wide step: more rows than the specialized step serves (``run_wide``).
     wide: bool = False
@@ -76,34 +76,30 @@ def layer_name(module):
     return getattr(module, "prefix", getattr(module, "layer_name", None))
 
 
-def decode_backend(attention, context, q, b):
-    """One layer's backend if this step is a pure decode (q = 1) or a uniform
+def decode_metadata(attention, context, q, b):
+    """One layer's metadata if this step is a pure decode (q = 1) or a uniform
     verify step of b tokens, else None."""
-    attn_backends = context.attn_backends
-    backend = (
-        attn_backends.get(layer_name(attention))
-        if isinstance(attn_backends, dict)
-        else None
-    )
-    if backend is None:
+    md = context.attn_metadata
+    md = md.get(layer_name(attention)) if isinstance(md, dict) else None
+    if md is None:
         return None
     if q > 1:
-        return backend if is_uniform_verify(backend, q, b) else None
-    if backend.num_prefills or getattr(backend, "num_spec_decodes", 0):
+        return md if is_uniform_verify(md, q, b) else None
+    if md.num_prefills or getattr(md, "num_spec_decodes", 0):
         return None
-    return backend
+    return md
 
 
-def is_uniform_verify(backend, q, b):
+def is_uniform_verify(md, q, b):
     """Whether every request of the b // q graph rows verifies q tokens (FULL graphs
     pad whole requests: KDA stages NULL state rows, MLA zero-length decodes)."""
-    if backend.num_prefills:
+    if md.num_prefills:
         return False
-    if not hasattr(backend, "num_spec_decodes"):
-        return backend.num_decode_tokens == backend.num_decodes * q == b
-    rows, tokens = backend.spec_state_indices_tensor, backend.num_spec_decode_tokens
+    if not hasattr(md, "num_spec_decodes"):
+        return md.num_decode_tokens == md.num_decodes * q == b
+    rows, tokens = md.spec_state_indices_tensor, md.num_spec_decode_tokens
     full = rows is not None and rows.shape[0] * q == b
-    return full and not backend.num_decodes and tokens == backend.num_spec_decodes * q
+    return full and not md.num_decodes and tokens == md.num_spec_decodes * q
 
 
 def caches_of(attention):
@@ -449,18 +445,16 @@ class SpecializedDecode:
         context = get_forward_context()
         if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        attn_backends = context.attn_backends
-        rows: list[Any] = (
-            list(attn_backends.values()) if isinstance(attn_backends, dict) else []
-        )
-        q = self.q if any(getattr(r, "num_spec_decodes", 0) for r in rows) else 1
+        by_layer = context.attn_metadata
+        rows: list[Any] = list(by_layer.values()) if isinstance(by_layer, dict) else []
+        q = self.q if any(getattr(md, "num_spec_decodes", 0) for md in rows) else 1
         # Wide steps verify (TP8 / TP16); DEP steps also decode one token each.
         if b % q or (wide and q == 1 and not self.dep):
             return None
-        backends = [decode_backend(d.self_attn, context, q, b) for d in self.layers]
-        if any(backend is None for backend in backends):
+        metadata = [decode_metadata(d.self_attn, context, q, b) for d in self.layers]
+        if any(md is None for md in metadata):
             return None
-        return Step(q, backends, context.slot_mapping, wide, positions)
+        return Step(q, metadata, context.slot_mapping, wide, positions)
 
     def run(self, step, input_ids, inputs_embeds):
         """Normalized hidden states (and the aux streams) of a planned step."""
@@ -479,12 +473,12 @@ class SpecializedDecode:
         prefix, blocks = self.prefix[:b], self.blocks[:b]
         first, second = self.hidden[0][:b], self.hidden[1][:b]
         hidden, pre_ready = x, False
-        for layer, backend in zip(self.layers, step.backends):
+        for layer, md in zip(self.layers, step.metadata):
             index, caches = layer.layer_idx, caches_of(layer.self_attn)
             if not pre_ready:
                 self.before[index].run(hidden, prefix, blocks, first, aux.get(index))
             self.attention[index].run(
-                first, second, prefix, blocks, caches, backend, slots, q
+                first, second, prefix, blocks, caches, md, slots, q
             )
             consumer = self.fused_before.get(index)
             pre_ready = consumer is not None
@@ -515,14 +509,14 @@ class SpecializedDecode:
         aux = [x] if backbone.start_layer in self.aux_layers else []
         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
         prefix_sum, hidden = x, None
-        for layer, backend in zip(self.layers, step.backends):
+        for layer, md in zip(self.layers, step.metadata):
             hidden, prefix_sum, residual = layer._pre_attn_norm(
                 hidden, residual, prefix_sum
             )
             attention = self.attention.get(layer.layer_idx)
             if attention is not None and b in attention.wide:
                 caches = caches_of(layer.self_attn)
-                hidden = attention.run_wide(hidden, caches, backend, slots, q)
+                hidden = attention.run_wide(hidden, caches, md, slots, q)
             else:
                 hidden = layer._run_self_attn(positions, hidden)
             hidden, prefix_sum, residual = layer._post_attn_norm(
