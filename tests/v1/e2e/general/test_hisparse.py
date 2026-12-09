@@ -9,6 +9,7 @@ import torch
 
 from tests.conftest import VllmRunner, narrow_dummy_fp8_init
 from tests.utils import create_new_process_for_each_test
+from tests.v1.core.utils import allocate_step
 from vllm.config import AttentionConfig, HiSparseConfig, KVTransferConfig
 from vllm.config.cache import SlabSharingPreference
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
@@ -419,7 +420,8 @@ def test_hisparse_host_exhaustion_defers_requests(
         # Leave room for one full request plus part of another.
         spare_blocks = 8
         num_pressure = host.block_pool.get_num_free_blocks() - spare_blocks
-        host.allocate_new_blocks(
+        allocate_step(
+            host,
             "host-pressure",
             num_pressure * host.block_size,
             num_pressure * host.block_size,
@@ -437,9 +439,9 @@ def test_hisparse_host_exhaustion_defers_requests(
 
         def count(*args, **kwargs):
             nonlocal refusals
-            required = original_count(*args, **kwargs)
-            refusals += int(required > 0)
-            return required
+            num_blocks = original_count(*args, **kwargs)
+            refusals += int(num_blocks > 0)
+            return num_blocks
 
         monkeypatch.setattr(coordinator, "plan_prefix_materialization", plan)
         monkeypatch.setattr(host, "get_num_blocks_to_allocate", count)

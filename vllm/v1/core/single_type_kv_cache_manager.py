@@ -201,7 +201,7 @@ class SingleTypeKVCacheManager(ABC):
             needs_kv_cache_zeroing: Whether worker-side KV cache zeroing needs
                 newly allocated block IDs from this manager.
             max_admission_blocks_per_request: Recycling-aware per-request
-                block cap used by `get_num_blocks_to_allocate`. Only set for
+                block cap used by `get_num_blocks_to_reserve`. Only set for
                 managers that recycle blocks across chunks (SWA,
                 chunked-local); `None` (the default) means no cap, which is
                 correct for full-attention-style managers that hold every
@@ -249,9 +249,8 @@ class SingleTypeKVCacheManager(ABC):
         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
         # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
         self.shared_prefix_checkpoint = False
-        # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
+        # Partial-hit copy-on-write copies. Populated only by fine-grained
         # managers (full attention, mamba); harmlessly empty elsewhere.
-        self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
         # Boundary-state offload hand-off for external KV connectors. A mamba
         # block table is not append-only (interior states are
@@ -265,282 +264,204 @@ class SingleTypeKVCacheManager(ABC):
         ] = []
 
     def _has_partial_local_hit(
-        self,
-        new_computed_blocks: Sequence[KVCacheBlock],
-        num_local_computed_tokens: int,
+        self, kept_hits: Sequence[KVCacheBlock], num_local_computed_tokens: int
     ) -> bool:
         # The local prefix-cache hit ends inside one of this manager's
         # blocks: the shared tail block needs CoW.
         return (
-            len(new_computed_blocks) > 0
+            bool(kept_hits)
+            and not kept_hits[-1].is_null
             and num_local_computed_tokens % self.block_size != 0
         )
 
-    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
-        """Return a reservation, or None to use the allocation-based admission check."""
-        return None
+    def keep_hits(
+        self, request_id: str, hits: Sequence[KVCacheBlock], num_computed_tokens: int
+    ) -> list[KVCacheBlock]:
+        """The block-table entries a new request adopts for its hits: null where
+        no future token attends to them (e.g. outside a sliding window)."""
+        if request_id in self.num_cached_block:
+            return list(hits)
+        skipped = max(0, self.get_num_skipped_tokens(num_computed_tokens))
+        skipped //= self.block_size
+        return [self._null_block] * skipped + list(hits[skipped:])
 
     def get_num_blocks_to_allocate(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
     ) -> int:
-        """Get the number of blocks needed to be allocated for the request.
-
-        Args:
-            request_id: The request ID.
-            num_tokens: The total number of tokens that need a slot (including
-                tokens that are already allocated).
-            new_computed_blocks: The new computed blocks just hitting the
-                prefix caching.
-            total_computed_tokens: Include both local and external computed
-                tokens.
-            num_local_computed_tokens: The number of local prefix-cache computed
-                tokens.
-            num_tokens_main_model: The number of tokens for the main model (aka target
-                model in spec decode). w/o spec decode, it is num_tokens;
-                with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
-            prefill_end: The token index the request's prefill ends at, the
-                same value the scheduler splits chunks against. Mamba uses it
-                to exclude decode/spec-verify steps from prefill checkpoint
-                selection (while `retention_interval` controls sparse vs dense
-                retention).
-
-        Returns:
-            The number of blocks to allocate.
-
-        """
-        num_required_blocks = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
-            # Recycling-aware specs (SWA, chunked-local) cap the per-request
-            # reservation here so admission matches the startup pool sizer
-            # (`max_admission_blocks`). `remove_skipped_blocks` runs from
-            # `allocate_slots` before each chunk's `get_num_blocks_to_allocate`,
-            # so per-request peak real-held blocks <= this cap, which keeps
-            # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
-            # Drift between the two would re-introduce the deadlock from
-            # issue #39734 or, worse, mid-prefill OOM.
-            num_required_blocks = min(
-                num_required_blocks, self.max_admission_blocks_per_request
-            )
-        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
-        num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
-
-        if request_id in self.num_cached_block:
-            # Fast-path: a running request won't have any new prefix-cache hits.
-            assert len(new_computed_blocks) == 0
-            # NOTE: With speculative decoding, request's blocks may be allocated
-            # for draft tokens which are later rejected. In this case,
-            # num_required_blocks may be smaller than num_req_blocks.
-            return max(
-                num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0
-            )
-
-        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
-        num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
-        # Number of whole blocks that are skipped by the attention window.
-        # If nothing is skipped, this is 0.
-        num_skipped_blocks = num_skipped_tokens // self.block_size
-        # We need blocks for the non-skipped suffix. If there are still
-        # local-computed blocks inside the window, they contribute to the
-        # required capacity; otherwise, skipped blocks dominate.
-        num_new_blocks = max(
-            num_required_blocks
-            - max(num_skipped_blocks, num_local_computed_blocks, num_unbacked_blocks),
-            0,
+        """Count additional writable blocks, including CoW."""
+        num_covered = len(self.req_to_blocks.get(request.request_id, ()))
+        num_covered += len(kept_hits)
+        num_nulls = self._num_new_null_blocks(
+            request.request_id,
+            num_covered,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
         )
+        num_covered += num_nulls
+        copy_tail = self._has_partial_local_hit(kept_hits, num_local_computed_tokens)
+        num_blocks = max(0, cdiv(num_tokens, self.block_size) - num_covered)
+        return num_blocks + copy_tail
 
-        if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
-            # Reserve the extra block that allocate_new_blocks pulls for the
-            # partial-hit CoW redirect.
-            num_new_blocks += 1
-        return num_new_blocks
+    def get_num_blocks_to_reserve(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+    ) -> int:
+        """Count the new blocks to admit the sequence ending at `num_tokens`. Groups
+        that recycle blocks cap it as startup pool sizing does."""
+        num_blocks = self.get_num_blocks_to_allocate(
+            request,
+            kept_hits,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=num_tokens,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        cap = self.max_admission_blocks_per_request
+        if cap is None:
+            return num_blocks
+        return max(0, num_blocks - max(0, cdiv(num_tokens, self.block_size) - cap))
 
-    def last_block(self, request_id: str) -> KVCacheBlock | None:
-        """The request's last block unless null, near which new blocks go."""
-        blocks = self.req_to_blocks.get(request_id)
+    def last_block(
+        self, request_id: str, kept_hits: Sequence[KVCacheBlock] = ()
+    ) -> KVCacheBlock | None:
+        """The request's last block, else its last kept hit, unless null. New
+        blocks go near it."""
+        blocks = self.req_to_blocks.get(request_id) or kept_hits
         return blocks[-1] if blocks and not blocks[-1].is_null else None
 
-    def blocks_to_touch(
-        self, new_computed_blocks: Sequence[KVCacheBlock], total_computed_tokens: int
-    ) -> Sequence[KVCacheBlock]:
-        """The prefix hits `add_local_computed_blocks` touches, for the
-        coordinator to count against this manager's block pool."""
-        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
-        return new_computed_blocks[max(num_skipped_tokens // self.block_size, 0) :]
-
-    def add_local_computed_blocks(
+    def update_block_table(
         self,
-        request_id: str,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
         num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-    ) -> None:
-        """Add the locally cached (prefix-hit) blocks to the request:
-        1. Touch the computed blocks (paired with adding them to `req_blocks`)
-           so their ref_cnt exactly tracks the referencing requests.
-        1.5. (Optional) For sliding window, skipped blocks are padded with nulls.
-        2. Add the remaining computed blocks.
-
-        Args:
-            request_id: The request ID.
-            new_computed_blocks: The new computed blocks just hitting the
-                prefix cache.
-            num_local_computed_tokens: The number of local computed tokens.
-            num_external_computed_tokens: The number of external computed tokens.
-
-        """
-        # The coordinator only calls this for first-time allocations (running
-        # requests are short-circuited there), so the request has no blocks yet.
-        req_blocks = self.req_to_blocks[request_id]
-        assert len(req_blocks) == 0
-        num_total_computed_tokens = (
-            num_local_computed_tokens + num_external_computed_tokens
-        )
-        num_skipped_tokens = self.get_num_skipped_tokens(num_total_computed_tokens)
-        num_skipped_blocks = num_skipped_tokens // self.block_size
-        if num_skipped_blocks > 0:
-            # It is possible that all new computed blocks are skipped when
-            # num_skipped_blocks > len(new_computed_blocks).
-            new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
-
-        # Touch the computed blocks to make sure they won't be evicted.
-        if self.enable_caching:
-            self.block_pool.touch(new_computed_blocks)
-        else:
-            assert not any(new_computed_blocks), (
-                "Computed blocks should be empty when prefix caching is disabled"
-            )
-
-        # Skip blocks are padded with null blocks.
-        req_blocks.extend([self._null_block] * num_skipped_blocks)
-        # Add the remaining computed blocks.
-        req_blocks.extend(new_computed_blocks)
-        # All cached hits (including skipped nulls) are already cached; mark
-        # them so cache_blocks() will not try to re-cache blocks that already
-        # have a block_hash set.
-        self.num_cached_block[request_id] = len(req_blocks)
-        if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
-            # Record the partial tail for the CoW redirect in
-            # allocate_new_blocks; cap the cached count at the full blocks so
-            # cache_blocks() re-caches the private copy once full.
-            block_idx = num_local_computed_tokens // self.block_size
-            self._partial_hit_reqs[request_id] = (block_idx, new_computed_blocks[-1])
-            self.num_cached_block[request_id] = block_idx
-
-    def allocate_external_computed_blocks(
-        self,
-        request_id: str,
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        record_for_zeroing: bool = True,
-        num_tokens_main_model: int = 0,
-    ) -> None:
-        """Allocate new blocks for external (KV-connector) computed tokens.
-
-        Must run only after every group's local blocks have been touched via
-        `add_local_computed_blocks`, so this group's `get_new_blocks` cannot
-        evict another group's cache-hit blocks (issue #33775).
-
-        Args:
-            request_id: The request ID.
-            num_local_computed_tokens: The number of local computed tokens.
-            num_external_computed_tokens: The number of external computed tokens.
-            record_for_zeroing: Whether the new blocks need zeroing. False when
-                the load writes them after this step, which zeroing would race.
-            num_tokens_main_model: The target-token end of the step this load
-                belongs to, as for `allocate_new_blocks`.
-
-        """
-        num_total_computed_tokens = (
-            num_local_computed_tokens + num_external_computed_tokens
-        )
-        num_skipped_tokens = self.get_num_skipped_tokens(num_total_computed_tokens)
-        if num_skipped_tokens > 0:
-            # Some external computed tokens may be skipped too.
-            num_external_computed_tokens = min(
-                num_total_computed_tokens - num_skipped_tokens,
-                num_external_computed_tokens,
-            )
-        if num_external_computed_tokens <= 0:
-            return
-
-        req_last_block = self.last_block(request_id)
-        req_blocks = self.req_to_blocks[request_id]
-        num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
-        # Connectors skip the nulls and load only the backed blocks.
-        num_null_blocks = min(
-            self._num_unbacked_leading_blocks(num_tokens_main_model),
-            num_computed_blocks,
-        ) - len(req_blocks)
-        req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
-        num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
-        allocated_blocks = self.block_pool.get_new_blocks(
-            num_new_blocks, req_last_block
-        )
-        req_blocks.extend(allocated_blocks)
-        if self._record_new_block_ids and record_for_zeroing:
-            self.new_block_ids.extend(b.block_id for b in allocated_blocks)
-
-    def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+        num_tokens_main_model: int,
+        delay_cache_blocks: bool = False,
     ) -> list[KVCacheBlock]:
-        """Allocate new blocks for the request to give it at least `num_tokens`
-        token slots.
-
-        Args:
-            request_id: The request ID.
-            num_tokens: The total number of tokens that need a slot (including
-                tokens that are already allocated).
-            num_tokens_main_model: The number of tokens for the main model (aka target
-                model in spec decode). w/o spec decode, it is num_tokens;
-                with spec decode, it is num_tokens - num_lookahead_tokens.
-
-        Returns:
-            The new allocated blocks.
-
-        """
-        # A partial hit redirects the shared tail to a private CoW block, taken
-        # with the new blocks as get_num_blocks_to_allocate reserved it.
-        partial_hit = self._partial_hit_reqs.pop(request_id, None)
-        req_last_block = self.last_block(request_id)
-        req_blocks = self.req_to_blocks[request_id]
-        # The nulls are new block-table entries the worker must append too.
-        null_blocks = [self._null_block] * max(
-            self._num_unbacked_leading_blocks(num_tokens_main_model) - len(req_blocks),
-            0,
+        """Append the kept hits, required nulls and the claimed `blocks` to the
+        request's block table, replacing a partial hit with its private block;
+        return the step's new entries."""
+        request_id = request.request_id
+        table = self.req_to_blocks[request_id]
+        num_nulls = self._num_new_null_blocks(
+            request_id,
+            len(table) + len(kept_hits),
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
         )
-        req_blocks.extend(null_blocks)
-        num_new_blocks = max(cdiv(num_tokens, self.block_size) - len(req_blocks), 0)
-        if partial_hit is not None:
-            num_new_blocks += 1
-        if num_new_blocks == 0:
-            return null_blocks
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks, req_last_block)
-        if partial_hit is not None:
-            self._apply_cow(request_id, *partial_hit, new_blocks[0])
-            self.new_block_ids.append(new_blocks[0].block_id)
-            req_blocks.extend(new_blocks[1:])
-        else:
-            req_blocks.extend(new_blocks)
-        if self._record_new_block_ids:
-            self.new_block_ids.extend(
-                b.block_id for b in new_blocks[partial_hit is not None :]
-            )
-        return null_blocks + new_blocks
+        table.extend(kept_hits)
+        self.num_cached_block.setdefault(request_id, len(table))
+        copy_tail = self._has_partial_local_hit(kept_hits, num_local_computed_tokens)
+        if copy_tail:
+            self.num_cached_block[request_id] = len(table) - 1
+            table[-1] = blocks[-1]
+        nulls = [self._null_block] * num_nulls
+        table.extend(nulls)
+        table.extend(blocks[: len(blocks) - copy_tail])
+        return nulls + blocks
 
-    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
-        """Leading blocks that allocations, including external-token ones,
-        leave null beyond the attention skip."""
+    def process_partial_hits(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+    ) -> None:
+        if not self._has_partial_local_hit(kept_hits, num_local_computed_tokens):
+            return
+        source, destination = kept_hits[-1], blocks[-1]
+        assert source.ref_cnt > 0 and destination.ref_cnt > 0
+        # Retain both endpoints until the worker finishes the copy. The source
+        # keeps its hit reference; the destination also belongs to the request.
+        self._pending_cow_copies.append((source, destination))
+        destination.ref_cnt += 1
+
+    def record_blocks_for_zeroing(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        zero_external: bool,
+    ) -> None:
+        if not self._record_new_block_ids:
+            return
+        num_unzeroed = 0
+        if not zero_external:
+            num_covered = len(self.req_to_blocks.get(request.request_id, ())) + len(
+                kept_hits
+            )
+            num_covered += self._num_new_null_blocks(
+                request.request_id,
+                num_covered,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+            )
+            num_unzeroed = self._num_external_blocks(
+                num_covered, total_computed_tokens, num_local_computed_tokens
+            )
+        self.new_block_ids.extend(b.block_id for b in blocks[num_unzeroed:])
+
+    def prepare_checkpoint(
+        self,
+        request: Request,
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        delay_cache_blocks: bool,
+    ) -> None:
+        return None
+
+    def _num_external_blocks(
+        self,
+        num_covered: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+    ) -> int:
+        if total_computed_tokens <= num_local_computed_tokens:
+            return 0
+        return max(0, cdiv(total_computed_tokens, self.block_size) - num_covered)
+
+    def _num_new_null_blocks(
+        self,
+        request_id: str,
+        num_covered: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+    ) -> int:
+        """Additional holes before this step's writable blocks."""
         return 0
 
     @property
@@ -592,28 +513,6 @@ class SingleTypeKVCacheManager(ABC):
     ) -> tuple[int, KVCacheBlock, int] | None:
         """Finalize a producer partial tail when its request finishes."""
         return None
-
-    def _apply_cow(
-        self,
-        request_id: str,
-        block_idx: int,
-        source_block: KVCacheBlock,
-        cow_block: KVCacheBlock,
-    ) -> None:
-        """Redirect a partial prefix-cache hit to a private CoW block.
-
-        Both copy endpoints stay retained until the copy has run on the worker,
-        so a same-step free cannot recycle them: `source_block` keeps its
-        hit-ref, `cow_block` takes an extra ref beyond the one handed to the
-        request.
-        """
-        req_blocks = self.req_to_blocks[request_id]
-        assert block_idx < len(req_blocks)
-        assert req_blocks[block_idx] is source_block
-        assert not source_block.is_null and source_block.ref_cnt > 0
-        req_blocks[block_idx] = cow_block
-        self._pending_cow_copies.append((source_block, cow_block))
-        cow_block.ref_cnt += 1
 
     def cache_blocks(
         self,
@@ -720,7 +619,6 @@ class SingleTypeKVCacheManager(ABC):
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
-        self._partial_hit_reqs.pop(request_id, None)
         return trim_null_head(req_blocks)
 
     def free(self, request_id: str) -> None:
@@ -844,7 +742,7 @@ class SingleTypeKVCacheManager(ABC):
             # A typical case is full attention that we never free any token
             # before the request is finished.
             return
-        blocks = self.req_to_blocks[request_id]
+        blocks = self.req_to_blocks.get(request_id, ())
         num_skipped_blocks = num_skipped_tokens // self.block_size
         # `num_skipped_tokens` may include tokens that haven't been allocated yet
         # (e.g., when the attention window moves into the external computed tokens
@@ -1444,15 +1342,34 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         self._num_null_prefix_blocks.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
 
-    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+    def _num_new_null_blocks(
+        self,
+        request_id: str,
+        num_covered: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+    ) -> int:
         # Draft steps read only from the tail below the target tokens.
-        return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+        unbacked = max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+        return max(0, unbacked - num_covered)
 
-    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
+    def get_num_blocks_to_reserve(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+    ) -> int:
         # The request span bounds short prompts; in-flight tails bound long ones.
         assert self.max_admission_blocks_per_request is not None
-        blocks = self.req_to_blocks.get(request_id, ())
-        start = self._num_null_prefix_blocks.get(request_id, 0)
+        blocks = self.req_to_blocks.get(request.request_id, ())
+        start = self._num_null_prefix_blocks.get(request.request_id, 0)
         num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
         num_required_blocks = min(
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
@@ -1589,45 +1506,19 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     ) -> int:
         return 1
 
-    def _claim_ring_block(
-        self, request_id: str, record_for_zeroing: bool = True
-    ) -> list[KVCacheBlock]:
-        req_blocks = self.req_to_blocks[request_id]
-        if req_blocks:
-            return []
-        new_blocks = self.block_pool.get_new_blocks(1)
-        req_blocks.extend(new_blocks)
-        if self._record_new_block_ids and record_for_zeroing:
-            self.new_block_ids.extend(block.block_id for block in new_blocks)
-        return new_blocks
-
     def get_num_blocks_to_allocate(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
     ) -> int:
-        return 0 if self.req_to_blocks.get(request_id) else 1
-
-    def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
-    ) -> list[KVCacheBlock]:
-        return self._claim_ring_block(request_id)
-
-    def allocate_external_computed_blocks(
-        self,
-        request_id: str,
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        record_for_zeroing: bool = True,
-        num_tokens_main_model: int = 0,
-    ) -> None:
-        self._claim_ring_block(request_id, record_for_zeroing)
+        return int(not self.req_to_blocks.get(request.request_id))
 
     @classmethod
     def find_longest_cache_hit(
@@ -1651,15 +1542,6 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
-        return
-
-    def add_local_computed_blocks(
-        self,
-        request_id: str,
-        new_computed_blocks: Sequence[KVCacheBlock],
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
     ) -> None:
         return
 
@@ -1975,34 +1857,14 @@ class MambaManager(SingleTypeKVCacheManager):
             # connector; a request that finishes first hands off this table
             # source directly.
             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
+            # Producer tails the next step copies on write.
+            self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
             # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
             # fallback, _FALLBACK_TIP = already extended once). Shared
             # junctions and fork points are popped to stay in normal LRU.
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
-
-    def add_local_computed_blocks(
-        self,
-        request_id: str,
-        new_computed_blocks: Sequence[KVCacheBlock],
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-    ) -> None:
-        super().add_local_computed_blocks(
-            request_id,
-            new_computed_blocks,
-            num_local_computed_tokens,
-            num_external_computed_tokens,
-        )
-        if (
-            self.enable_caching
-            and new_computed_blocks
-            and new_computed_blocks[-1].block_hash is not None
-        ):
-            self._req_hit[request_id] = get_block_hash(
-                new_computed_blocks[-1].block_hash
-            )
 
     @classmethod
     def find_longest_cache_hit(
@@ -2249,244 +2111,293 @@ class MambaManager(SingleTypeKVCacheManager):
             default=0,
         )
 
+    def _step_checkpoint(
+        self,
+        request: Request,
+        *,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        delay_cache_blocks: bool = False,
+    ) -> int:
+        """Position of the step's detached prefill checkpoint, or 0."""
+        if not self.prefix_caching or delay_cache_blocks:
+            return 0
+        return self._select_prefill_checkpoint(
+            total_computed_tokens,
+            num_tokens_main_model,
+            max(request.num_prompt_tokens, request.num_tokens - 1),
+            request.num_prompt_tokens,
+            self.retention_interval,
+        )
+
     def get_num_blocks_to_allocate(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
-        retention_interval: int | None = None,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
     ) -> int:
-        if (
-            len(new_computed_blocks) > 0
-            and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
-        ):
-            # Mamba can't rely on blocks generated by other requests in the current step
-            # To put it in the next step, we ask for more blocks than the pool
-            # can give, so that kv_cache_manager will think there is no enough
-            # blocks to allocate now and don't schedule it in the current step.
+        if kept_hits and kept_hits[-1].block_hash in self.cached_blocks_this_step:
+            # Mamba can't rely on blocks generated by other requests in the current
+            # step. Ask for more blocks than the pool has, to retry next step.
             return 2 * len(self.block_pool.blocks)
         if not self.prefix_caching:
-            # Allocate extra `num_speculative_blocks` blocks for
-            # speculative decoding (MTP/EAGLE) with linear attention.
-            if self.num_speculative_blocks > 0:
-                num_tokens += self.group_block_size * self.num_speculative_blocks
             return super().get_num_blocks_to_allocate(
-                request_id,
-                num_tokens,
-                new_computed_blocks,
-                total_computed_tokens,
-                num_local_computed_tokens,
-                num_tokens_main_model,
-                apply_admission_cap=apply_admission_cap,
-                prefill_end=prefill_end,
+                request,
+                kept_hits,
+                total_computed_tokens=total_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                num_tokens=num_tokens + self.block_size * self.num_speculative_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                delay_cache_blocks=delay_cache_blocks,
             )
-        else:
-            # We don't allocate blocks for lookahead tokens with prefix caching: if
-            # x * block_size tokens are scheduled, num_tokens is
-            # x * block_size + num_lookahead_tokens and breaks the alignment.
-            # We can ignore lookahead tokens because current draft models don't have
-            # mamba layers.
-            num_tokens = num_tokens_main_model
+        # The base counts the external positions and a partial hit's CoW tail.
+        num_adopted = super().get_num_blocks_to_allocate(
+            request,
+            kept_hits,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=total_computed_tokens,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        request_id = request.request_id
+        num_blocks = max(
+            len(self.req_to_blocks.get(request_id, ())),
+            cdiv(total_computed_tokens, self.block_size),
+        )
+        allocated = request_id in self._allocated_block_reqs
+        num_table_new = min(
+            max(
+                self._num_required_blocks(num_tokens_main_model) - num_blocks,
+                0,
+            ),
+            1 if allocated else 1 + self.num_speculative_blocks,
+        )
+        has_producer_tail = request_id in self._partial_hit_reqs
+        has_checkpoint = bool(
+            self._step_checkpoint(
+                request,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                delay_cache_blocks=delay_cache_blocks,
+            )
+        )
+        num_blocks = num_adopted + num_table_new + has_producer_tail + has_checkpoint
+        return num_blocks
 
-            # NOTE(tdouble): this is an over-estimate of how many blocks we need because
-            # num_tokens can include draft tokens that will later be rejected.
-            num_required_blocks = (
-                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
-            )
-            blocks_allocated = request_id in self._allocated_block_reqs
-            req_blocks = self.req_to_blocks[request_id]
-            num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
-            num_external_blocks = 0
-            if total_computed_tokens > num_local_computed_tokens and not req_blocks:
-                # Adopting an external hit: blocks before its last state are
-                # nulled, and the block holding that state is taken on top of
-                # the chunk's own blocks, so it stays outside the per-step cap.
-                num_skipped_blocks = (
-                    self.get_num_skipped_tokens(total_computed_tokens)
-                    // self.block_size
-                )
-                new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
-                num_local_blocks = num_skipped_blocks + len(new_computed_blocks)
-                num_hit_blocks = max(
-                    num_local_blocks, cdiv(total_computed_tokens, self.block_size)
-                )
-                num_external_blocks = num_hit_blocks - num_local_blocks
-            num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
-            if num_table_new_blocks > 0:
-                table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
-                num_table_new_blocks = min(num_table_new_blocks, table_cap)
+    def _num_required_blocks(self, num_tokens_main_model: int) -> int:
+        # With prefix caching, lookahead tokens get no blocks: they would break the
+        # block alignment, and current draft models have no mamba layers. This
+        # over-estimates when main_end includes draft tokens later rejected.
+        return (
+            cdiv(num_tokens_main_model, self.block_size) + self.num_speculative_blocks
+        )
 
-            has_partial_hit = (
-                self._has_partial_local_hit(
-                    new_computed_blocks, num_local_computed_tokens
-                )
-                or request_id in self._partial_hit_reqs
-            )
-            checkpoint_position = self._select_prefill_checkpoint(
-                total_computed_tokens,
-                num_tokens,
-                prefill_end,
-                num_prompt_tokens,
-                retention_interval,
-            )
-            return (
-                num_table_new_blocks
-                + num_external_blocks
-                + int(has_partial_hit)
-                + int(checkpoint_position > 0)
-            )
-
-    def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    def update_block_table(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        delay_cache_blocks: bool = False,
     ) -> list[KVCacheBlock]:
         if not self.prefix_caching:
-            # Allocate extra `num_speculative_blocks` blocks for
-            # speculative decoding (MTP/EAGLE) with linear attention.
-            if self.num_speculative_blocks > 0:
-                num_tokens += self.block_size * self.num_speculative_blocks
-            return super().allocate_new_blocks(
-                request_id, num_tokens, num_tokens_main_model
+            return super().update_block_table(
+                request,
+                kept_hits,
+                blocks,
+                total_computed_tokens=total_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                delay_cache_blocks=delay_cache_blocks,
             )
-        else:
-            # We don't allocate blocks for lookahead tokens with prefix caching: if
-            # x * block_size tokens are scheduled, num_tokens is
-            # x * block_size + num_lookahead_tokens and breaks the alignment.
-            # We can ignore lookahead tokens because current draft models don't have
-            # mamba layers.
-            num_tokens = num_tokens_main_model
-            req_last_block = self.last_block(request_id)
-            req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
-            # NOTE(tdouble): this is an over-estimate of how many blocks we need because
-            # num_tokens can include draft tokens that will later be rejected.
-            num_required_blocks = (
-                cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
-            )
-            partial_hit = self._partial_hit_reqs.get(request_id)
-            has_partial_hit = partial_hit is not None
-            prev_block_len = len(req_blocks)
-            blocks_allocated = request_id in self._allocated_block_reqs
-
-            if num_required_blocks > prev_block_len:
-                # Record the last state block
-                if blocks_allocated:
-                    # We always save the running state at the last
-                    # (1 + num_speculative_blocks) block
-                    self.last_state_block_idx[request_id] = (
-                        prev_block_len - 1 - self.num_speculative_blocks
-                    )
-                elif prev_block_len > 0:
-                    # When a new request hits the prefix cache, the last block
-                    # saves the hit state.
-                    self.last_state_block_idx[request_id] = prev_block_len - 1
-
-                num_skipped_blocks = (
-                    num_required_blocks - self.num_speculative_blocks - 1
+        request_id = request.request_id
+        # The base places the hits, the external blocks and a partial hit's tail.
+        num_adopted = super().get_num_blocks_to_allocate(
+            request,
+            kept_hits,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=total_computed_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        # The detached checkpoint block is selected last.
+        ckpt_pos = self._step_checkpoint(
+            request,
+            total_computed_tokens=total_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        num_required_blocks = self._num_required_blocks(num_tokens_main_model)
+        returned_blocks = super().update_block_table(
+            request,
+            kept_hits,
+            blocks[:num_adopted],
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        last_hit = kept_hits[-1] if kept_hits else None
+        if self.enable_caching and last_hit and last_hit.block_hash is not None:
+            self._req_hit[request_id] = get_block_hash(last_hit.block_hash)
+        new_blocks = blocks[num_adopted : len(blocks) - bool(ckpt_pos)]
+        req_blocks = self.req_to_blocks[request_id]
+        prev_block_len = len(req_blocks)
+        blocks_allocated = request_id in self._allocated_block_reqs
+        if num_required_blocks > prev_block_len:
+            # Record the last state block
+            if blocks_allocated:
+                # We always save the running state at the last
+                # (1 + num_speculative_blocks) block
+                self.last_state_block_idx[request_id] = (
+                    prev_block_len - 1 - self.num_speculative_blocks
                 )
-                if prev_block_len < num_skipped_blocks:
-                    req_blocks.extend(
-                        [
-                            self._null_block
-                            for _ in range(prev_block_len, num_skipped_blocks)
-                        ]
-                    )
+            elif prev_block_len > 0:
+                # When a new request hits the prefix cache, the last block
+                # saves the hit state.
+                self.last_state_block_idx[request_id] = prev_block_len - 1
 
-                if blocks_allocated:
-                    # Relocate exclusively owned scratch blocks this step leaves behind.
-                    for block_idx in range(
-                        prev_block_len - self.num_speculative_blocks, prev_block_len
-                    ):
-                        if block_idx < num_skipped_blocks:
-                            self._relocate_speculative_block(req_blocks, block_idx)
-                        else:
-                            break
-                num_table_new_blocks = num_required_blocks - len(req_blocks)
-            else:
-                num_table_new_blocks = 0
-
-            num_new_blocks = num_table_new_blocks + int(has_partial_hit)
-            # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
-            # over-allocated at last round.
-            if num_new_blocks == 0:
-                self._allocated_block_reqs.add(request_id)
-                return []
-
-            max_table_new_blocks = (
-                1 if blocks_allocated else 1 + self.num_speculative_blocks
+            num_skipped_blocks = num_required_blocks - self.num_speculative_blocks - 1
+            req_blocks.extend(
+                [self._null_block] * (num_skipped_blocks - prev_block_len)
             )
-            assert num_table_new_blocks <= max_table_new_blocks
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks, req_last_block)
-            returned_blocks = req_blocks[prev_block_len:]
-            if partial_hit is not None:
-                block_idx, source_block = partial_hit
-                cow_block = new_blocks[0]
-                new_blocks = new_blocks[1:]
-                if blocks_allocated:
-                    # The worker block table of a running request is
-                    # append-only, so the request must stay on
-                    # source_block. Move the cache entry to cow_block
-                    # instead; the queued copy fills it before forward
-                    # overwrites source_block.
-                    assert req_blocks[block_idx] is source_block
-                    self.block_pool.move_block_hashes(source_block, cow_block)
-                    self._pending_cow_copies.append((source_block, cow_block))
-                    source_block.ref_cnt += 1
-                    producer_tail = self._producer_partial_tail_reqs.pop(
-                        request_id, None
+
+            if blocks_allocated:
+                # Relocate exclusively owned scratch blocks this step leaves behind.
+                for block_idx in range(
+                    prev_block_len - self.num_speculative_blocks,
+                    min(prev_block_len, num_skipped_blocks),
+                ):
+                    self._relocate_speculative_block(req_blocks, block_idx)
+        returned_blocks += req_blocks[prev_block_len:]
+        if self._partial_hit_reqs.pop(request_id, None) is not None:
+            new_blocks = new_blocks[1:]
+        assert len(new_blocks) == max(0, num_required_blocks - len(req_blocks))
+        req_blocks.extend(new_blocks)
+        self._allocated_block_reqs.add(request_id)
+        returned_blocks.extend(new_blocks)
+        return returned_blocks
+
+    def process_partial_hits(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+    ) -> None:
+        if not self.prefix_caching:
+            return
+        num_adopted = super().get_num_blocks_to_allocate(
+            request,
+            kept_hits,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=total_computed_tokens,
+        )
+        super().process_partial_hits(
+            request,
+            kept_hits,
+            blocks[:num_adopted],
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+        )
+        request_id = request.request_id
+        partial_hit = self._partial_hit_reqs.get(request_id)
+        if partial_hit is not None:
+            block_idx, source_block = partial_hit
+            cow_block = blocks[num_adopted]
+            # The worker block table of a running request is
+            # append-only, so the request must stay on
+            # source_block. Move the cache entry to cow_block
+            # instead; the queued copy fills it before forward
+            # overwrites source_block.
+            assert self.req_to_blocks[request_id][block_idx] is source_block
+            self.block_pool.move_block_hashes(source_block, cow_block)
+            self._pending_cow_copies.append((source_block, cow_block))
+            source_block.ref_cnt += 1
+            producer_tail = self._producer_partial_tail_reqs.pop(request_id, None)
+            if producer_tail is not None:
+                marker_block, boundary_tokens = producer_tail
+                assert marker_block is source_block
+                # This CoW preserved a producer's own boundary
+                # state in cow_block; hand it to the connector for
+                # partial-tail offload once the copy has run.
+                self._pending_boundary_state_offloads.append(
+                    (
+                        request_id,
+                        self.kv_cache_group_id,
+                        cow_block,
+                        boundary_tokens,
                     )
-                    if producer_tail is not None:
-                        marker_block, boundary_tokens = producer_tail
-                        assert marker_block is source_block
-                        # This CoW preserved a producer's own boundary
-                        # state in cow_block; hand it to the connector for
-                        # partial-tail offload once the copy has run.
-                        self._pending_boundary_state_offloads.append(
-                            (
-                                request_id,
-                                self.kv_cache_group_id,
-                                cow_block,
-                                boundary_tokens,
-                            )
-                        )
-                    if cow_block.block_hash is not None:
-                        # The moved entry is only filled by this step's
-                        # copy, so defer same-step hits on it.
-                        self.cached_blocks_this_step.add(cow_block.block_hash)
-                else:
-                    self._apply_cow(request_id, block_idx, source_block, cow_block)
-                    returned_blocks = [cow_block] + returned_blocks
-            req_blocks.extend(new_blocks)
-            self._allocated_block_reqs.add(request_id)
-            self._partial_hit_reqs.pop(request_id, None)
-            returned_blocks.extend(new_blocks)
-            return returned_blocks
+                )
+            if cow_block.block_hash is not None:
+                # The moved entry is only filled by this step's
+                # copy, so defer same-step hits on it.
+                self.cached_blocks_this_step.add(cow_block.block_hash)
+
+    def prepare_checkpoint(
+        self,
+        request: Request,
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        delay_cache_blocks: bool,
+    ) -> None:
+        if not self.prefix_caching or delay_cache_blocks:
+            return
+        ckpt_pos = self._step_checkpoint(
+            request,
+            total_computed_tokens=total_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+        )
+        self.prepare_prefill_checkpoint(
+            request,
+            ckpt_pos,
+            blocks[-1] if ckpt_pos else None,
+            total_computed_tokens=total_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+        )
 
     def prepare_prefill_checkpoint(
         self,
-        request: Request | None,
+        request: Request,
+        ckpt_pos: int,
+        block: KVCacheBlock | None,
+        *,
         total_computed_tokens: int,
         num_tokens_main_model: int,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
-        retention_interval: int | None = None,
-    ) -> tuple[int, KVCacheBlock] | None:
-        """Skip any mid-block input slot crossed by this prefill chunk and
-        allocate/cache its detached checkpoint, returning `(offset, block)`."""
-        prompt_tokens = (
-            request.num_prompt_tokens if request is not None else num_prompt_tokens
-        )
-        if not self.prefix_caching or not self._is_prefill_chunk(
-            total_computed_tokens, num_tokens_main_model, prefill_end, prompt_tokens
+    ) -> None:
+        """Skip any mid-block input slot crossed by this prefill chunk and cache
+        its detached checkpoint at `ckpt_pos` in `block`."""
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        if not self._is_prefill_chunk(
+            total_computed_tokens,
+            num_tokens_main_model,
+            prefill_end,
+            request.num_prompt_tokens,
         ):
-            return None
+            return
         if (
-            request is not None
-            and total_computed_tokens % self.block_size != 0
+            total_computed_tokens % self.block_size != 0
             and num_tokens_main_model
             > (total_computed_tokens // self.block_size + 1) * self.block_size
         ):
@@ -2498,34 +2409,21 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.num_cached_block.get(request.request_id, 0), start_idx + 1
             )
             self._mid_block_states.setdefault(request.request_id, set()).add(start_idx)
-        ckpt_pos = self._select_prefill_checkpoint(
-            total_computed_tokens,
-            num_tokens_main_model,
-            prefill_end,
-            prompt_tokens,
-            retention_interval,
-        )
-        if ckpt_pos == 0:
-            return None
-        req_last_block = (
-            self.last_block(request.request_id) if request is not None else None
-        )
-        block = self.block_pool.get_new_blocks(1, req_last_block)[0]
+        if block is None:
+            return
+        if (
+            self.block_pool.cache_partial_block(
+                request=request,
+                block=block,
+                num_tokens=ckpt_pos,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_size=self.block_size,
+            )
+            is not None
+        ):
+            self._record_cached_boundary(request.request_id, block)
         offset = ckpt_pos - total_computed_tokens
-        if request is not None:
-            if (
-                self.block_pool.cache_partial_block(
-                    request=request,
-                    block=block,
-                    num_tokens=ckpt_pos,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                    block_size=self.block_size,
-                )
-                is not None
-            ):
-                self._record_cached_boundary(request.request_id, block)
-            self._pending_prefill_checkpoints[request.request_id] = (offset, block)
-        return (offset, block)
+        self._pending_prefill_checkpoints[request.request_id] = (offset, block)
 
     def take_pending_prefill_checkpoints(
         self,
@@ -2581,6 +2479,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self._decode_resume_blocks.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
+            self._partial_hit_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
@@ -2829,7 +2728,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # Producer of this partial tail: the boundary state currently lives
             # in ``source_block`` but the next step's forward overwrites it. The
             # upcoming CoW copies it into a durable cow_block; record the req so
-            # allocate_new_blocks hands that block to the connector for offload.
+            # the table update hands that block to the connector for offload.
             self._producer_partial_tail_reqs[request.request_id] = (
                 source_block,
                 num_tokens,
@@ -2852,27 +2751,36 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         max_encoder_len = vllm_config.scheduler_config.max_num_encoder_input_tokens
         return cdiv(max_encoder_len, block_size)
 
-    def add_local_computed_blocks(
+    def get_num_blocks_to_allocate(
         self,
-        request_id: str,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
         num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-    ) -> None:
-        # We do not cache blocks for cross-attention to be shared between
-        # requests, so  `new_computed_blocks` should always be empty.
-        assert len(new_computed_blocks) == 0
+        num_tokens_main_model: int,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+    ) -> int:
+        return super().get_num_blocks_to_allocate(
+            request,
+            kept_hits,
+            total_computed_tokens=0,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=num_encoder_tokens,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
 
-    def allocate_external_computed_blocks(
+    def _num_external_blocks(
         self,
-        request_id: str,
+        num_covered: int,
+        total_computed_tokens: int,
         num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        record_for_zeroing: bool = True,
-        num_tokens_main_model: int = 0,
-    ) -> None:
-        # Cross-attention does not use prefix caching / external KV loads.
-        return
+    ) -> int:
+        return 0
 
     def cache_blocks(
         self,
@@ -2975,82 +2883,36 @@ class HiSparseSourceManager(FullAttentionManager):
         self._pending_cow_copies = []
         return copies
 
-    def get_num_blocks_to_allocate(
+    def update_block_table(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
-    ) -> int:
-        assert self.coordinator is not None
-        available = self.block_pool.get_num_free_blocks()
-        if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
-            num_tokens += self.coordinator.import_step_tokens
-            available -= self.coordinator.reserved_import_pages
-            self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
-        num_blocks = super().get_num_blocks_to_allocate(
-            request_id,
-            num_tokens,
-            new_computed_blocks,
-            total_computed_tokens,
-            num_local_computed_tokens,
-            num_tokens_main_model,
-        )
-        required = self.block_pool.get_num_slabs_to_allocate(
-            num_blocks, new_computed_blocks
-        )
-        # Host blocks come from a private pool, so they never count against
-        # the GPU pool. Use the same admission sentinel as Mamba instead.
-        if required > available:
-            assert self.coordinator.gpu_pool is not None
-            return self.coordinator.gpu_pool.num_gpu_blocks + 1
-        return 0
-
-    def blocks_to_touch(
-        self, new_computed_blocks: Sequence[KVCacheBlock], total_computed_tokens: int
-    ) -> Sequence[KVCacheBlock]:
-        # Counted against the private host pool above.
-        return ()
-
-    def allocate_external_computed_blocks(
-        self,
-        request_id: str,
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        record_for_zeroing: bool = True,
-        num_tokens_main_model: int = 0,
-    ) -> None:
-        if num_external_computed_tokens <= 0:
-            return
-        # The connector writes these pages; only a successful receive makes
-        # them readable, not advancing the request's computed-token count.
-        assert self.coordinator is not None
-        self.coordinator.record_pending_host_import(
-            request_id, num_local_computed_tokens + num_external_computed_tokens
-        )
-        super().allocate_external_computed_blocks(
-            request_id,
-            num_local_computed_tokens,
-            num_external_computed_tokens,
-            record_for_zeroing,
-            num_tokens_main_model,
-        )
-        self.coordinator.update_import_reservation(
-            request_id, len(self.req_to_blocks[request_id])
-        )
-
-    def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+        delay_cache_blocks: bool = False,
     ) -> list[KVCacheBlock]:
-        new_blocks = super().allocate_new_blocks(
-            request_id, num_tokens, num_tokens_main_model
+        assert self.coordinator is not None
+        request_id = request.request_id
+        importing = total_computed_tokens > num_local_computed_tokens
+        if importing:
+            # The connector writes these pages; only a successful receive makes
+            # them readable, not advancing the request's computed-token count.
+            self.coordinator.record_pending_host_import(
+                request_id, total_computed_tokens
+            )
+        new_blocks = super().update_block_table(
+            request,
+            kept_hits,
+            blocks,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            delay_cache_blocks=delay_cache_blocks,
         )
-        if new_blocks:
-            assert self.coordinator is not None
+        if importing or blocks:
             self.coordinator.update_import_reservation(
                 request_id, len(self.req_to_blocks[request_id])
             )
@@ -3176,29 +3038,36 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
     def require_hot(self, request_id: str) -> None:
         self.hot_required.add(request_id)
 
-    def preallocate(self, request_id: str) -> None:
-        """Allocate Hot ahead of the step's allocation, which then reports it."""
+    def preallocate(self, request_id: str, selected_ids: list[int]) -> None:
+        """Claim Hot ahead of the step's allocation, which then reports it."""
         self.require_hot(request_id)
-        self.preallocated[request_id] = self.allocate_new_blocks(request_id, 0, 0)
+        self.block_pool.claim(selected_ids)
+        blocks = [self.block_pool.blocks[i] for i in selected_ids]
+        self.req_to_blocks[request_id].extend(blocks)
+        self.preallocated[request_id] = blocks
 
     def has_hot(self, request_id: str) -> bool:
         return len(self.req_to_blocks.get(request_id, ())) == self.blocks_per_request
 
     def get_num_blocks_to_allocate(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
     ) -> int:
-        assert not new_computed_blocks
-        if self.needs_hot(request_id, total_computed_tokens, num_local_computed_tokens):
-            return self.get_num_required_blocks(request_id)
-        return 0
+        assert not kept_hits
+        num_blocks = 0
+        if self.needs_hot(
+            request.request_id, total_computed_tokens, num_local_computed_tokens
+        ):
+            num_blocks = self.get_num_required_blocks(request.request_id)
+        return num_blocks
 
     def needs_hot(
         self,
@@ -3221,47 +3090,29 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
             0,
         )
 
-    def add_local_computed_blocks(
+    def update_block_table(
         self,
-        request_id: str,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
         num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-    ) -> None:
-        assert not new_computed_blocks
-        self.num_cached_block[request_id] = 0
-        assert self.coordinator is not None
-        if num_local_computed_tokens > 0 or not self.coordinator.resident_managers:
-            self.require_hot(request_id)
-
-    def allocate_external_computed_blocks(
-        self,
-        request_id: str,
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        record_for_zeroing: bool = True,
-        num_tokens_main_model: int = 0,
-    ) -> None:
-        self.require_hot(request_id)
-
-    def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+        num_tokens_main_model: int,
+        delay_cache_blocks: bool = False,
     ) -> list[KVCacheBlock]:
-        # Cold admissions can bypass add_local_computed_blocks.
-        self.num_cached_block[request_id] = 0
-        if (preallocated := self.preallocated.pop(request_id, None)) is not None:
-            return preallocated
-        if request_id not in self.hot_required:
-            return []
-        req_blocks = self.req_to_blocks[request_id]
-        num_new_blocks = self.blocks_per_request - len(req_blocks)
-        if num_new_blocks <= 0:
-            return []
-        new_blocks = self.block_pool.get_new_blocks(
-            num_new_blocks, self.last_block(request_id)
+        if blocks:
+            self.require_hot(request.request_id)
+        super().update_block_table(
+            request,
+            kept_hits,
+            blocks,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            delay_cache_blocks=delay_cache_blocks,
         )
-        req_blocks.extend(new_blocks)
-        return new_blocks
+        return self.preallocated.pop(request.request_id, blocks)
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self.hot_required.discard(request_id)
@@ -3290,80 +3141,72 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
 
     def get_num_blocks_to_allocate(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
     ) -> int:
-        del num_tokens_main_model
-        assert not new_computed_blocks
-        if total_computed_tokens > num_local_computed_tokens:
-            # Keep the last imported page writable, including the last-token
-            # replay on a full prompt hit. Only earlier pages stay host-only.
-            imported_pages = cdiv(total_computed_tokens, self.block_size)
-            existing = len(self.req_to_blocks.get(request_id, ()))
-            needs_tail = self.get_resident_page(request_id, imported_pages - 1) is None
-            return int(needs_tail) + max(
-                cdiv(num_tokens, self.block_size) - max(imported_pages, existing), 0
-            )
-        existing = len(self.req_to_blocks.get(request_id, ()))
-        host_pages = cdiv(num_local_computed_tokens, self.block_size)
-        required = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap:
-            required = min(required, self.max_admission_blocks_per_request)
-        return max(required - max(existing, host_pages), 0)
-
-    def allocate_external_computed_blocks(
-        self,
-        request_id: str,
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-        record_for_zeroing: bool = True,
-        num_tokens_main_model: int = 0,
-    ) -> None:
-        """Reserve a writable final page; earlier imported pages stay on host."""
-        assert num_external_computed_tokens > 0
-        num_tokens = num_local_computed_tokens + num_external_computed_tokens
-        req_last_block = self.last_block(request_id)
-        blocks = self.req_to_blocks[request_id]
-        tail_page = (num_tokens - 1) // self.block_size
-        if len(blocks) <= tail_page:
-            blocks.extend([self._null_block] * (tail_page + 1 - len(blocks)))
-        if self.get_resident_page(request_id, tail_page) is None:
-            blocks[tail_page] = self.block_pool.get_new_blocks(1, req_last_block)[0]
-
-    def add_local_computed_blocks(
-        self,
-        request_id: str,
-        new_computed_blocks: Sequence[KVCacheBlock],
-        num_local_computed_tokens: int,
-        num_external_computed_tokens: int,
-    ) -> None:
-        assert not new_computed_blocks
-        req_blocks = self.req_to_blocks[request_id]
-        assert not req_blocks
-        num_host_pages = cdiv(num_local_computed_tokens, self.block_size)
-        req_blocks.extend([self._null_block] * num_host_pages)
-        self.num_cached_block[request_id] = 0
-        assert self.coordinator is not None
-        self.coordinator.commit_computed_blocks(request_id, num_host_pages)
-
-    def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
-    ) -> list[KVCacheBlock]:
-        del num_tokens_main_model
-        req_blocks = self.req_to_blocks[request_id]
-        num_new_blocks = cdiv(num_tokens, self.block_size) - len(req_blocks)
-        if num_new_blocks <= 0:
-            return []
-        new_blocks = self.block_pool.get_new_blocks(
-            num_new_blocks, self.last_block(request_id)
+        assert not kept_hits
+        request_id = request.request_id
+        num_existing = len(self.req_to_blocks.get(request_id, ()))
+        num_pages = cdiv(total_computed_tokens, self.block_size)
+        num_nulls = self._num_new_null_blocks(
+            request_id,
+            num_existing,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
         )
-        req_blocks.extend(new_blocks)
+        tail = max(0, num_pages - num_existing) - num_nulls
+        num_blocks = cdiv(num_tokens, self.block_size) - max(num_existing, num_pages)
+        return tail + max(0, num_blocks)
+
+    def _num_new_null_blocks(
+        self,
+        request_id: str,
+        num_covered: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+    ) -> int:
+        # Host pages stay null, except for a writable import tail.
+        num_pages = cdiv(total_computed_tokens, self.block_size)
+        tail = int(
+            total_computed_tokens > num_local_computed_tokens
+            and self.get_resident_page(request_id, num_pages - 1) is None
+        )
+        return max(0, num_pages - num_covered) - tail
+
+    def update_block_table(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        blocks: list[KVCacheBlock],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        delay_cache_blocks: bool = False,
+    ) -> list[KVCacheBlock]:
+        new_request = request.request_id not in self.num_cached_block
+        new_blocks = super().update_block_table(
+            request,
+            kept_hits,
+            blocks,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        if new_request:
+            assert self.coordinator is not None
+            num_host_pages = cdiv(num_local_computed_tokens, self.block_size)
+            self.coordinator.commit_computed_blocks(request.request_id, num_host_pages)
         return new_blocks
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:

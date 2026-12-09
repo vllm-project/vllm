@@ -20,6 +20,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.v1.core.utils import allocate_step
 from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
@@ -714,10 +715,11 @@ def test_scheduler_accepts_dspark_with_multi_layer_full_attention(
     )
     imported_tokens = manager.block_size
     target_tokens = 1 + vllm_config.num_speculative_tokens
-    manager.allocate_new_blocks(
+    allocate_step(
+        manager,
         "decode",
-        num_tokens=imported_tokens + target_tokens + vllm_config.num_lookahead_tokens,
-        num_tokens_main_model=imported_tokens + target_tokens,
+        imported_tokens + target_tokens + vllm_config.num_lookahead_tokens,
+        imported_tokens + target_tokens,
     )
     local = [b.block_id for b in manager.req_to_blocks["decode"]]
     remote = [100]

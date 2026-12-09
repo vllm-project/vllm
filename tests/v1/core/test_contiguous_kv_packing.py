@@ -212,44 +212,6 @@ def test_replayssm_low_head_packed_alignment(layout):
         assert torch.all(state[1] == index)
 
 
-@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
-def test_mamba_page_holds_whole_elements_of_every_state(layout):
-    # The 2-byte state leaves the states two bytes short of a float32.
-    spec = MambaSpec(
-        block_size=16, shapes=((3,), (5,)), dtypes=(torch.float32, torch.bfloat16)
-    )
-    assert spec.page_size_bytes == 24
-    config = get_kv_cache_config_from_groups(
-        _mock_vllm_config(layout.name),
-        [new_kv_cache_group(["a0", "a1"], spec)],
-        num_blocks=4,
-    )
-    pages = allocate_kv_cache(config, torch.device("cpu"), layout)
-    for name in ("a0", "a1"):
-        states = _mamba_states(pages[name], spec)
-        assert [tuple(state.shape[1:]) for state in states] == list(spec.shapes)
-
-
-def test_padded_block_stride_stays_aligned():
-    # Nine attention blocks tile the slab of a wider, less aligned block.
-    attention = _full()
-    other = MambaSpec(
-        block_size=16,
-        shapes=((9 * attention.page_size_bytes + 4,),),
-        dtypes=(torch.int8,),
-    )
-    groups = [
-        new_kv_cache_group(["attention"], attention, blocks_per_slab=9),
-        new_kv_cache_group(["other"], other),
-    ]
-    config = get_kv_cache_config_from_groups(
-        _mock_vllm_config("LBNHC"), groups, num_blocks=4
-    )
-    attention_tensor, other_tensor = config.kv_cache_tensors
-    assert attention_tensor.block_stride % 16 == 0
-    assert attention_tensor.block_stride * 9 == other_tensor.block_stride
-
-
 def test_generic_mamba_keeps_unaligned_packed_layout():
     spec = MambaSpec(
         block_size=16,

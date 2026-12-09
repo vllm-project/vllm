@@ -62,7 +62,7 @@ from vllm.v1.core.kv_cache_planning import (
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    FreeKVCacheBlockQueue,
+    FreeKVCacheSlabQueue,
     KVCacheBlock,
     generate_block_hash_extra_keys,
     generate_scheduler_kv_cache_config,
@@ -704,44 +704,44 @@ def test_kv_cache_block_uses_slots():
         block.unexpected_field = True  # type: ignore[attr-defined]
 
 
-def test_free_kv_cache_block_queue_initialization():
+def test_free_kv_cache_slab_queue_initialization():
     # Test with a single block
     block = KVCacheBlock(block_id=0)
-    queue = FreeKVCacheBlockQueue([block])
-    assert queue.num_free_blocks == 1
+    queue = FreeKVCacheSlabQueue([block])
+    assert queue.num_free_slabs == 1
     assert queue.fake_free_list_head.next_free_block is block
     assert queue.fake_free_list_tail.prev_free_block is block
 
 
-def test_free_kv_cache_block_queue_operations():
+def test_free_kv_cache_slab_queue_operations():
     # Create a list of KVCacheBlock objects
     blocks = [KVCacheBlock(block_id=i) for i in range(5)]
 
-    # Create a FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue(blocks)
+    # Create a FreeKVCacheSlabQueue with these blocks
+    queue = FreeKVCacheSlabQueue(blocks)
 
     # Check initial state
-    assert queue.num_free_blocks == 5
+    assert queue.num_free_slabs == 5
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert queue.fake_free_list_tail.prev_free_block is blocks[4]
 
     # Pop the first block
     block1 = queue.popleft()
     assert block1 == blocks[0]
-    assert queue.num_free_blocks == 4
+    assert queue.num_free_slabs == 4
     assert queue.fake_free_list_head.next_free_block is blocks[1]
     assert queue.fake_free_list_tail.prev_free_block is blocks[4]
 
     # Remove a block from the middle
     block_to_remove = blocks[2]
     queue.remove(block_to_remove)
-    assert queue.num_free_blocks == 3
+    assert queue.num_free_slabs == 3
     assert blocks[1].next_free_block is blocks[3]
     assert blocks[3].prev_free_block is blocks[1]
 
     # Append a block back
-    queue.append(block_to_remove)
-    assert queue.num_free_blocks == 4
+    queue.append_n([block_to_remove])
+    assert queue.num_free_slabs == 4
     assert queue.fake_free_list_tail.prev_free_block is block_to_remove
     assert block_to_remove.prev_free_block is blocks[4]
     assert block_to_remove.next_free_block is queue.fake_free_list_tail
@@ -749,30 +749,30 @@ def test_free_kv_cache_block_queue_operations():
     # Pop blocks until empty
     for _ in range(4):
         queue.popleft()
-    assert queue.num_free_blocks == 0
+    assert queue.num_free_slabs == 0
     assert queue.fake_free_list_head.next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is queue.fake_free_list_head
 
     # Attempt to pop from an empty queue
     with pytest.raises(ValueError) as e:
         queue.popleft()
-    assert str(e.value) == "No free blocks available"
+    assert str(e.value) == "No free slabs available"
 
 
-def test_free_kv_cache_block_queue_append_n():
-    # Create an empty FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue([])
+def test_free_kv_cache_slab_queue_append_n():
+    # Create an empty FreeKVCacheSlabQueue with these blocks
+    queue = FreeKVCacheSlabQueue([])
     blocks = [KVCacheBlock(block_id=i) for i in range(6)]
     # Append 0 block
     # fake_head->fake_tail
     queue.append_n([])
-    assert queue.num_free_blocks == 0
+    assert queue.num_free_slabs == 0
     assert queue.fake_free_list_head.next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is queue.fake_free_list_head
     # Append 1 block
     # fake_head->b0->fake_tail
     queue.append_n(blocks[0:1])
-    assert queue.num_free_blocks == 1
+    assert queue.num_free_slabs == 1
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert blocks[0].prev_free_block is queue.fake_free_list_head
     assert blocks[0].next_free_block is queue.fake_free_list_tail
@@ -780,7 +780,7 @@ def test_free_kv_cache_block_queue_append_n():
     # Append 2 blocks
     # fake_head->b0->b4->b5->fake_tail
     queue.append_n(blocks[4:6])
-    assert queue.num_free_blocks == 3
+    assert queue.num_free_slabs == 3
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert blocks[0].prev_free_block is queue.fake_free_list_head
     assert blocks[0].next_free_block is blocks[4]
@@ -792,7 +792,7 @@ def test_free_kv_cache_block_queue_append_n():
     # Append 3 blocks
     # fake_head->b0->b4->b5->b1->b2->b3->fake_tail
     queue.append_n(blocks[1:4])
-    assert queue.num_free_blocks == 6
+    assert queue.num_free_slabs == 6
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert blocks[0].prev_free_block is queue.fake_free_list_head
     assert blocks[0].next_free_block is blocks[4]
@@ -808,36 +808,36 @@ def test_free_kv_cache_block_queue_append_n():
     assert blocks[3].next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is blocks[3]
 
-    # Create an empty FreeKVCacheBlockQueue
-    invalid_queue = FreeKVCacheBlockQueue([])
+    # Create an empty FreeKVCacheSlabQueue
+    invalid_queue = FreeKVCacheSlabQueue([])
     # set prev_free_block to None and this will cause assertion in append_n
     invalid_queue.fake_free_list_tail.prev_free_block = None
     with pytest.raises(AssertionError):
         # Append 1 block
         # fake_head->fake_tail
         invalid_queue.append_n(blocks[0:1])
-    assert invalid_queue.num_free_blocks == 0
+    assert invalid_queue.num_free_slabs == 0
     assert (
         invalid_queue.fake_free_list_head.next_free_block
         == invalid_queue.fake_free_list_tail
     )
 
 
-def test_free_kv_cache_block_queue_prepend_n():
+def test_free_kv_cache_slab_queue_prepend_n():
     # Seed the queue with one block so prepend has an existing head to splice
     # in front of (fake_head->b0->fake_tail).
     blocks = [KVCacheBlock(block_id=i) for i in range(6)]
-    queue = FreeKVCacheBlockQueue(blocks[0:1])
+    queue = FreeKVCacheSlabQueue(blocks[0:1])
 
     # Prepend 0 blocks is a no-op.
     queue.prepend_n([])
-    assert queue.num_free_blocks == 1
+    assert queue.num_free_slabs == 1
     assert queue.fake_free_list_head.next_free_block is blocks[0]
 
     # Prepend 2 blocks; they land in front of the existing head, in order.
     # fake_head->b4->b5->b0->fake_tail
     queue.prepend_n(blocks[4:6])
-    assert queue.num_free_blocks == 3
+    assert queue.num_free_slabs == 3
     assert queue.fake_free_list_head.next_free_block is blocks[4]
     assert blocks[4].prev_free_block is queue.fake_free_list_head
     assert blocks[4].next_free_block is blocks[5]
@@ -850,133 +850,75 @@ def test_free_kv_cache_block_queue_prepend_n():
     # A second prepend goes ahead of everything previously prepended.
     # fake_head->b1->b2->b4->b5->b0->fake_tail
     queue.prepend_n(blocks[1:3])
-    assert queue.num_free_blocks == 5
+    assert queue.num_free_slabs == 5
     assert queue.fake_free_list_head.next_free_block is blocks[1]
     assert blocks[1].next_free_block is blocks[2]
     assert blocks[2].next_free_block is blocks[4]
 
     # The popleft order reflects the front-to-back queue order.
     assert [queue.popleft().block_id for _ in range(5)] == [1, 2, 4, 5, 0]
-    assert queue.num_free_blocks == 0
-
-
-def test_free_kv_cache_block_queue_popleft_n():
-    blocks = [KVCacheBlock(block_id=i) for i in range(6)]
-    # Create an empty FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue(
-        [blocks[1], blocks[3], blocks[5], blocks[4], blocks[0], blocks[2]]
-    )
-    assert queue.num_free_blocks == 6
-    assert queue.fake_free_list_head.next_free_block is blocks[1]
-    assert blocks[1].prev_free_block is queue.fake_free_list_head
-    assert blocks[1].next_free_block is blocks[3]
-    assert blocks[3].prev_free_block is blocks[1]
-    assert blocks[3].next_free_block is blocks[5]
-    assert blocks[5].prev_free_block is blocks[3]
-    assert blocks[5].next_free_block is blocks[4]
-    assert blocks[4].prev_free_block is blocks[5]
-    assert blocks[4].next_free_block is blocks[0]
-    assert blocks[0].prev_free_block is blocks[4]
-    assert blocks[0].next_free_block is blocks[2]
-    assert blocks[2].prev_free_block is blocks[0]
-    assert blocks[2].next_free_block is queue.fake_free_list_tail
-    assert queue.fake_free_list_tail.prev_free_block is blocks[2]
-
-    # Pop 0 block
-    # fake_head->b1->b3->b5->b4->b0->b2->fake_tail
-    assert len(queue.popleft_n(0)) == 0
-    assert queue.num_free_blocks == 6
-    # Pop 1 block
-    # fake_head->b3->b5->b4->b0->b2->fake_tail
-    result_blocks = queue.popleft_n(1)
-    assert queue.num_free_blocks == 5
-    assert len(result_blocks) == 1
-    assert result_blocks[0] is blocks[1]
-    for block in result_blocks:
-        assert block.prev_free_block is None
-        assert block.next_free_block is None
-    # Pop 2 blocks
-    # fake_head->b4->b0->b2->fake_tail
-    result_blocks = queue.popleft_n(2)
-    assert len(result_blocks) == 2
-    assert queue.num_free_blocks == 3
-    assert result_blocks[0] is blocks[3]
-    assert result_blocks[1] is blocks[5]
-    for block in result_blocks:
-        assert block.prev_free_block is None
-        assert block.next_free_block is None
-    # Pop 3 blocks
-    # fake_head->fake_tail
-    result_blocks = queue.popleft_n(3)
-    assert len(result_blocks) == 3
-    assert queue.num_free_blocks == 0
-    assert result_blocks[0] is blocks[4]
-    assert result_blocks[1] is blocks[0]
-    assert result_blocks[2] is blocks[2]
-    for block in result_blocks:
-        assert block.prev_free_block is None
-        assert block.next_free_block is None
+    assert queue.num_free_slabs == 0
 
 
 @pytest.mark.parametrize("num_blocks", [1, 2, 16])
-def test_free_kv_cache_block_queue_popleft_n_drain_and_refill(num_blocks):
+def test_free_kv_cache_slab_queue_drain_and_refill(num_blocks):
     """Draining a batch must leave the sentinels ready for reuse."""
     blocks = [KVCacheBlock(block_id=i) for i in range(num_blocks)]
-    queue = FreeKVCacheBlockQueue(blocks)
+    queue = FreeKVCacheSlabQueue(blocks)
 
-    assert queue.popleft_n(num_blocks) == blocks
-    assert queue.num_free_blocks == 0
+    assert [queue.popleft() for _ in range(num_blocks)] == blocks
+    assert queue.num_free_slabs == 0
     assert queue.fake_free_list_head.next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is queue.fake_free_list_head
     assert all(b.prev_free_block is None and b.next_free_block is None for b in blocks)
-    assert queue.popleft_n(0) == []
+    assert list(queue) == []
 
     queue.append_n(blocks)
-    assert queue.popleft_n(num_blocks) == blocks
-    assert queue.num_free_blocks == 0
+    assert [queue.popleft() for _ in range(num_blocks)] == blocks
+    assert queue.num_free_slabs == 0
 
 
-def test_free_kv_cache_block_queue_get_all_free_blocks():
+def test_free_kv_cache_slab_queue_iteration():
     # Create a list of KVCacheBlock objects
     blocks = [KVCacheBlock(block_id=i) for i in range(5)]
 
-    # Create a FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue(blocks)
+    # Create a FreeKVCacheSlabQueue with these blocks
+    queue = FreeKVCacheSlabQueue(blocks)
 
     # Check all blocks are correctly retrieved
-    assert queue.get_all_free_blocks() == blocks
+    assert list(queue) == blocks
 
     # Pop a block and check again
     queue.popleft()
-    assert queue.get_all_free_blocks() == blocks[1:]
+    assert list(queue) == blocks[1:]
 
     # Remove a block and check again
     block_to_remove = blocks[2]
     queue.remove(block_to_remove)
-    assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:]
+    assert list(queue) == blocks[1:2] + blocks[3:]
 
     # Append a block back and check again
-    queue.append(block_to_remove)
-    assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:] + [block_to_remove]
+    queue.append_n([block_to_remove])
+    assert list(queue) == blocks[1:2] + blocks[3:] + [block_to_remove]
 
 
-def test_free_kv_cache_block_queue_insert_before_cached():
+def test_free_kv_cache_slab_queue_insert_before_cached():
     """Middle-tier blocks sit after prepended blocks and before appended ones."""
     blocks = [KVCacheBlock(block_id=i) for i in range(8)]
-    queue = FreeKVCacheBlockQueue(blocks[:2])  # [0, 1] (uncached)
+    queue = FreeKVCacheSlabQueue(blocks[:2])  # [0, 1] (uncached)
 
     # Inserting before any append places blocks at the tail without setting
     # _cached_head, so subsequent appends still follow them.
     queue.insert_before_cached([blocks[2]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2]
+    assert [b.block_id for b in queue] == [0, 1, 2]
 
     queue.append_n([blocks[3], blocks[4]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3, 4]
+    assert [b.block_id for b in queue] == [0, 1, 2, 3, 4]
 
     # Repeated middle-tier inserts preserve FIFO order before _cached_head (3).
     queue.insert_before_cached([blocks[5], blocks[6]])
     queue.prepend_n([blocks[7]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+    assert [b.block_id for b in queue] == [
         7,
         0,
         1,
@@ -986,12 +928,12 @@ def test_free_kv_cache_block_queue_insert_before_cached():
         3,
         4,
     ]
-    assert queue.num_free_blocks == 8
+    assert queue.num_free_slabs == 8
 
     # Removing _cached_head (3) advances it to 4.
     queue.remove(blocks[3])
     queue.insert_before_cached([blocks[3]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+    assert [b.block_id for b in queue] == [
         7,
         0,
         1,
@@ -1004,8 +946,8 @@ def test_free_kv_cache_block_queue_insert_before_cached():
 
     # Removing the last appended block (4) clears _cached_head to None.
     queue.remove(blocks[4])
-    queue.append(blocks[4])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+    queue.append_n([blocks[4]])
+    assert [b.block_id for b in queue] == [
         7,
         0,
         1,
@@ -1017,44 +959,38 @@ def test_free_kv_cache_block_queue_insert_before_cached():
     ]
 
 
-@pytest.mark.parametrize("pop_mode", ["popleft", "popleft_1", "popleft_n"])
-def test_free_kv_cache_block_queue_cached_head_across_pops(pop_mode):
+def test_free_kv_cache_slab_queue_cached_head_across_pops():
     """Popping past _cached_head updates it so later middle-tier inserts stay
     ahead of remaining appended blocks (and clear it when drained)."""
     blocks = [KVCacheBlock(block_id=i) for i in range(5)]
-    queue = FreeKVCacheBlockQueue([blocks[0]])
+    queue = FreeKVCacheSlabQueue([blocks[0]])
     queue.append_n([blocks[1], blocks[2], blocks[3]])
 
-    if pop_mode == "popleft":
-        popped = [queue.popleft(), queue.popleft()]
-    elif pop_mode == "popleft_1":
-        popped = queue.popleft_n(1) + queue.popleft_n(1)
-    else:
-        popped = queue.popleft_n(2)
+    popped = [queue.popleft(), queue.popleft()]
     assert [b.block_id for b in popped] == [0, 1]
 
     # Remaining queue is [2, 3] with _cached_head at 2.
     queue.insert_before_cached([blocks[4]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [4, 2, 3]
+    assert [b.block_id for b in queue] == [4, 2, 3]
 
     # Draining the queue clears _cached_head cleanly.
-    drained = queue.popleft_n(queue.num_free_blocks)
+    drained = [queue.popleft() for _ in range(queue.num_free_slabs)]
     assert [b.block_id for b in drained] == [4, 2, 3]
     queue.insert_before_cached([blocks[0]])
-    queue.append(blocks[1])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1]
+    queue.append_n([blocks[1]])
+    assert [b.block_id for b in queue] == [0, 1]
 
 
-def test_free_kv_cache_block_queue_reset_cached_head():
+def test_free_kv_cache_slab_queue_reset_cached_head():
     blocks = [KVCacheBlock(block_id=i) for i in range(4)]
-    queue = FreeKVCacheBlockQueue([])
+    queue = FreeKVCacheSlabQueue([])
     queue.append_n([blocks[0], blocks[1]])
     queue.reset_cached_head()
     # After reset, all existing blocks act as uncached; middle-tier inserts go
     # after them and before new appends.
     queue.insert_before_cached([blocks[2]])
-    queue.append(blocks[3])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
+    queue.append_n([blocks[3]])
+    assert [b.block_id for b in queue] == [0, 1, 2, 3]
 
 
 def test_generate_block_hash_extra_keys():

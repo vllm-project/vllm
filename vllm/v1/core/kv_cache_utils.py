@@ -177,7 +177,7 @@ class KVCacheBlock:
     block_hash_num_tokens: int | None = None
 
     # Used to construct a doubly linked list for free blocks.
-    # These two attributes should only be manipulated by FreeKVCacheBlockQueue.
+    # These two attributes should only be manipulated by FreeKVCacheSlabQueue.
     prev_free_block: "KVCacheBlock | None" = None
     next_free_block: "KVCacheBlock | None" = None
 
@@ -247,324 +247,134 @@ class KVCacheBlockCopy(NamedTuple):
     kv_cache_group_id: int = 0
 
 
-class FreeKVCacheBlockQueue:
-    """This class organizes a list of KVCacheBlock objects to a doubly linked
-    list of free blocks. We implement this class instead of using Python
-    builtin deque to support removing a block in the middle of the queue
-    in O(1) time. To close the performance gap to the builtin deque which is
-    implemented in C++, this class does not allocate any Python objects when
-    manipulating the linked list. Instead, this class manipulates the
-    prev_free_block and next_free_block attributes of the given blocks.
+class FreeKVCacheSlabQueue:
+    """Free slabs in eviction order, with O(1) removal from the middle.
 
-    The queue is ordered by block ID in the beginning. When a block is allocated
-    and then freed, it will be appended back with the eviction order:
-    1. The least recent used block is at the front (LRU).
-    2. If two blocks have the same last accessed time (allocated by the
-       same sequence), the one with more hash tokens (the tail of a block
-       chain) is at the front.
-    Note that we maintain this order by reversing the block order when free
-    blocks of a request. This operation is outside of this class.
-
-    Args:
-        blocks: A list of KVCacheBlock objects.
-
+    KVCacheBlock nodes carry the links. Prepended slabs precede slabs inserted
+    before the cached tail; appended slabs form that tail.
     """
 
-    def __init__(self, blocks: list[KVCacheBlock]) -> None:
-        self.num_free_blocks = len(blocks)
-
-        # Initialize doubly links of consecutive blocks
-        for i in range(self.num_free_blocks):
-            if i > 0:
-                blocks[i].prev_free_block = blocks[i - 1]
-            if i < self.num_free_blocks - 1:
-                blocks[i].next_free_block = blocks[i + 1]
-
-        # Create a fake head and a tail block for the doubly linked list to
-        # reduce branching in the code
-        #
-        # The implementation guaranteed that the fake head and tail
-        # are NEVER got popped, so we could safely assume each real blocks
-        # in the queue has prev and next blocks.
+    def __init__(self, slabs: list[KVCacheBlock]) -> None:
+        self.num_free_slabs = 0
         self.fake_free_list_head = KVCacheBlock(block_id=-1)
         self.fake_free_list_tail = KVCacheBlock(block_id=-1)
-        # First block inserted via append/append_n (the cached/evict-last tail).
-        # Maintained so middle-tier blocks can be spliced before it in O(1).
+        self.fake_free_list_head.next_free_block = self.fake_free_list_tail
+        self.fake_free_list_tail.prev_free_block = self.fake_free_list_head
+        # First appended slab; middle-tier inserts go immediately before it.
         self._cached_head: KVCacheBlock | None = None
-        if self.num_free_blocks > 0:
-            # Connect fake_head and fake_tail to the first and last block
-            # respectively.
-            self.fake_free_list_head.next_free_block = blocks[0]
-            blocks[0].prev_free_block = self.fake_free_list_head
-            self.fake_free_list_tail.prev_free_block = blocks[-1]
-            blocks[-1].next_free_block = self.fake_free_list_tail
-        else:
-            # For empty list, simply connect the fake head and tail.
-            self.fake_free_list_head.next_free_block = self.fake_free_list_tail
-            self.fake_free_list_tail.prev_free_block = self.fake_free_list_head
-
-    def peekleft(self) -> KVCacheBlock | None:
-        """Return the next free block, or None if the queue is empty."""
-        return (
-            self.fake_free_list_head.next_free_block if self.num_free_blocks else None
-        )
+        self.prepend_n(slabs)
 
     def popleft(self) -> KVCacheBlock:
-        """Pop the first free block and reduce num_free_blocks by 1.
-
-        Returns:
-            The first free block.
-
-        """
-        head = self.fake_free_list_head
-        first_block = head.next_free_block
-        if first_block is self.fake_free_list_tail or first_block is None:
-            assert self.num_free_blocks == 0, (
-                f"num_free_blocks ({self.num_free_blocks}) is out of sync "
+        """Remove and return the first free slab."""
+        slab = self.fake_free_list_head.next_free_block
+        if slab is self.fake_free_list_tail or slab is None:
+            assert self.num_free_slabs == 0, (
+                f"num_free_slabs ({self.num_free_slabs}) is out of sync "
                 "with the free list."
             )
-            raise ValueError("No free blocks available")
+            raise ValueError("No free slabs available")
+        self.remove(slab)
+        return slab
 
-        next_block = first_block.next_free_block
-        if next_block is None:
-            # This should not happen if the block is from the free list.
+    def remove(self, slab: KVCacheBlock) -> None:
+        """Remove a slab from the free list."""
+        prev_slab = slab.prev_free_block
+        next_slab = slab.next_free_block
+        if prev_slab is None or next_slab is None:
+            # This should not happen if the slab is from the free list.
             # It indicates a bug in the caller's logic.
-            raise RuntimeError(
-                "Invalid block found in popleft() "
-                "which doesn't have a valid next_free_block"
-            )
+            raise RuntimeError(f"remove() called on an invalid slab: {slab}")
 
-        # Connect fake_head and the next block of first_block (i.e. second block
-        # or fake tail).
-        head.next_free_block = next_block
-        next_block.prev_free_block = head
+        # Link the previous slab to the next slab.
+        prev_slab.next_free_block = next_slab
+        # Link the next slab to the previous slab.
+        next_slab.prev_free_block = prev_slab
 
-        if first_block is self._cached_head:
+        if slab is self._cached_head:
             self._cached_head = (
-                next_block if next_block is not self.fake_free_list_tail else None
+                next_slab if next_slab is not self.fake_free_list_tail else None
             )
 
-        # Remove the block from the linked list.
-        first_block.prev_free_block = first_block.next_free_block = None
+        # Remove the slab from the linked list.
+        slab.prev_free_block = slab.next_free_block = None
+        self.num_free_slabs -= 1
 
-        self.num_free_blocks -= 1
-        return first_block
-
-    def popleft_n(self, n: int) -> list[KVCacheBlock]:
-        """Pop the first n free blocks and reduce num_free_blocks by n.
-
-        Args:
-            n: The number of blocks to pop.
-
-        Returns:
-            A list of n free blocks.
-
-        """
-        if n == 0:
-            return []
-        assert self.num_free_blocks >= n
-        self.num_free_blocks -= n
-
-        curr_block = self.fake_free_list_head.next_free_block
-        if n == 1:
-            assert curr_block is not None
-            next_block = curr_block.next_free_block
-            curr_block.prev_free_block = None
-            curr_block.next_free_block = None
-            if next_block is not None:
-                self.fake_free_list_head.next_free_block = next_block
-                next_block.prev_free_block = self.fake_free_list_head
-            if curr_block is self._cached_head:
-                self._cached_head = (
-                    next_block if next_block is not self.fake_free_list_tail else None
-                )
-            return [curr_block]
-
-        # Pop n blocks from the head of the list
-        ret = []
-        for _ in range(n):
-            assert curr_block is not None
-            ret.append(curr_block)
-            last_block = curr_block
-            curr_block = curr_block.next_free_block
-            # Reset prev_free_block and next_free_block of all popped blocks
-            last_block.prev_free_block = None
-            last_block.next_free_block = None
-
-        if curr_block is not None:
-            # The queue is not empty, connect the fake head to
-            # the new first block.
-            self.fake_free_list_head.next_free_block = curr_block
-            curr_block.prev_free_block = self.fake_free_list_head
-        if self._cached_head is not None and self._cached_head.prev_free_block is None:
-            self._cached_head = (
-                curr_block if curr_block is not self.fake_free_list_tail else None
-            )
-        return ret
-
-    def remove(self, block: KVCacheBlock) -> None:
-        """Remove a block in the free list and reduce num_free_blocks by 1.
-
-        Args:
-            block: The block to remove.
-
-        """
-        prev_block = block.prev_free_block
-        next_block = block.next_free_block
-        if prev_block is None or next_block is None:
-            # This should not happen if the block is from the free list.
-            # It indicates a bug in the caller's logic.
-            raise RuntimeError(f"remove() called on an invalid block: {block}")
-
-        # Link the previous block to the next block.
-        prev_block.next_free_block = next_block
-        # Link the next block to the previous block.
-        next_block.prev_free_block = prev_block
-
-        if block is self._cached_head:
-            self._cached_head = (
-                next_block if next_block is not self.fake_free_list_tail else None
-            )
-
-        # Remove the block from the linked list.
-        block.prev_free_block = block.next_free_block = None
-        self.num_free_blocks -= 1
-
-    def append(self, block: KVCacheBlock) -> None:
-        """Put a block back into the free list and increase
-        num_free_blocks by 1.
-
-        Args:
-            block: The block to append.
-
-        """
-        tail = self.fake_free_list_tail
-        last_block = tail.prev_free_block
-        if last_block is None:
-            raise RuntimeError(
-                "prev_free_block of fake_free_list_tail should always exist"
-            )
-        # Connect the new block after the last block.
-        last_block.next_free_block = block
-        block.prev_free_block = last_block
-
-        # Connect the fake tail after the new block.
-        block.next_free_block = tail
-        tail.prev_free_block = block
-
-        if self._cached_head is None:
-            self._cached_head = block
-
-        self.num_free_blocks += 1
-
-    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
-        """Put a list of blocks at the front of the free list."""
-        if len(blocks) == 0:
+    def prepend_n(self, slabs: list[KVCacheBlock]) -> None:
+        """Put a list of slabs at the front of the free list."""
+        if len(slabs) == 0:
             return
 
-        first_block = self.fake_free_list_head.next_free_block
-        assert first_block is not None, (
+        first_slab = self.fake_free_list_head.next_free_block
+        assert first_slab is not None, (
             "next_free_block of fake_free_list_head should always exist"
         )
 
-        prev_block = self.fake_free_list_head
-        for block in blocks:
-            block.prev_free_block = prev_block
-            prev_block.next_free_block = block
-            prev_block = block
+        prev_slab = self.fake_free_list_head
+        for slab in slabs:
+            slab.prev_free_block = prev_slab
+            prev_slab.next_free_block = slab
+            prev_slab = slab
 
-        prev_block.next_free_block = first_block
-        first_block.prev_free_block = prev_block
+        prev_slab.next_free_block = first_slab
+        first_slab.prev_free_block = prev_slab
 
-        self.num_free_blocks += len(blocks)
+        self.num_free_slabs += len(slabs)
 
-    def append_n(self, blocks: list[KVCacheBlock]) -> None:
-        """Put a list of blocks back into the free list
-
-        Args:
-            blocks: The blocks to append.
-
-        """
-        if not blocks:
+    def append_n(self, slabs: list[KVCacheBlock]) -> None:
+        """Append slabs to the eviction tail in input order."""
+        if not slabs:
             return
 
         tail = self.fake_free_list_tail
-        last_block = tail.prev_free_block
-        assert last_block is not None, (
+        last_slab = tail.prev_free_block
+        assert last_slab is not None, (
             "prev_free_block of fake_free_list_tail should always exist"
         )
-        # Add inter-connections between consecutive blocks
-        for block in blocks:
-            block.prev_free_block = last_block
-            last_block.next_free_block = block
-            last_block = block
+        # Add inter-connections between consecutive slabs
+        for slab in slabs:
+            slab.prev_free_block = last_slab
+            last_slab.next_free_block = slab
+            last_slab = slab
 
-        # Connect the last block of <blocks> to the fake tail
-        last_block.next_free_block = tail
-        tail.prev_free_block = last_block
+        # Connect the last slab of <slabs> to the fake tail
+        last_slab.next_free_block = tail
+        tail.prev_free_block = last_slab
 
         if self._cached_head is None:
-            self._cached_head = blocks[0]
+            self._cached_head = slabs[0]
 
-        self.num_free_blocks += len(blocks)
+        self.num_free_slabs += len(slabs)
 
-    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
-        """Insert blocks right before the first appended block (or at the tail
-        if none exist), preserving FIFO order among inserted blocks."""
-        if not blocks:
+    def insert_before_cached(self, slabs: list[KVCacheBlock]) -> None:
+        """Insert slabs right before the first appended slab (or at the tail
+        if none exist), preserving FIFO order among inserted slabs."""
+        if not slabs:
             return
         target = (
             self._cached_head
             if self._cached_head is not None
             else self.fake_free_list_tail
         )
-        prev_block = target.prev_free_block
-        assert prev_block is not None
-        for block in blocks:
-            block.prev_free_block = prev_block
-            prev_block.next_free_block = block
-            prev_block = block
-        prev_block.next_free_block = target
-        target.prev_free_block = prev_block
-        self.num_free_blocks += len(blocks)
+        prev_slab = target.prev_free_block
+        assert prev_slab is not None
+        for slab in slabs:
+            slab.prev_free_block = prev_slab
+            prev_slab.next_free_block = slab
+            prev_slab = slab
+        prev_slab.next_free_block = target
+        target.prev_free_block = prev_slab
+        self.num_free_slabs += len(slabs)
 
     def reset_cached_head(self) -> None:
         self._cached_head = None
 
-    def get_all_free_blocks(self) -> list[KVCacheBlock]:
-        """Get all free blocks in the free list. Mainly used for testing.
+    def __iter__(self) -> Iterator[KVCacheBlock]:
+        """Iterate free slabs in eviction order."""
+        curr_slab = self.fake_free_list_head.next_free_block
 
-        Returns:
-            A list of free blocks.
-
-        """
-        ret = []
-        if self.fake_free_list_head.next_free_block is None:
-            raise RuntimeError(
-                "next_free_block of fake_free_list_head should always exist"
-            )
-        # Start from the first block
-        curr_block: KVCacheBlock = self.fake_free_list_head.next_free_block
-        # As long as next_free_block is available, we haven't reached to
-        # the fake tail yet.
-        while curr_block.next_free_block is not None:
-            ret.append(curr_block)
-            curr_block = curr_block.next_free_block
-        return ret
-
-    def iter_blocks_after(
-        self,
-        cursor: KVCacheBlock | None,
-    ) -> Iterator[KVCacheBlock]:
-        """Iterate free blocks in eviction order after the cursor."""
-        if cursor is None:
-            curr_block = self.fake_free_list_head.next_free_block
-        else:
-            curr_block = cursor.next_free_block
-
-        while curr_block is not None and curr_block is not self.fake_free_list_tail:
-            yield curr_block
-            curr_block = curr_block.next_free_block
+        while curr_slab is not None and curr_slab is not self.fake_free_list_tail:
+            yield curr_slab
+            curr_slab = curr_slab.next_free_block
 
 
 def _gen_mm_extra_hash_keys(

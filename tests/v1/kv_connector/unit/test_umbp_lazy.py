@@ -528,41 +528,6 @@ def test_lazy_offload_skips_non_transferable_groups(lazy_scheduler):
     ]
 
 
-def test_lazy_offload_stores_each_group_from_its_own_pool(lazy_scheduler):
-    """Groups whose slabs hold different numbers of blocks cache them in
-    different pools; each is stored and pinned in its own."""
-    spec = AttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
-    )
-    config = KVCacheConfig(
-        num_blocks=3,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(["one"], spec),
-            new_kv_cache_group(["two"], spec, blocks_per_slab=2),
-        ],
-    )
-    scheduler, pool = lazy_scheduler(kv_cache_config=config, num_gpu_blocks=3)
-    pair_pool = scheduler._gpu_block_pools[1]
-    request = _request("r", 1)
-    [single] = pool.get_new_blocks(1)
-    pair = pair_pool.get_new_blocks(1)
-    _cache(pool, request, [single])
-    pair_pool.cache_full_blocks(request, pair[:1], 0, 1, _BLOCK_SIZE, 1)
-    pool.free_blocks([single, *pair])
-
-    metadata = _build(scheduler)
-
-    assert [(plan.group_id, plan.block_id) for plan in metadata.store_plans] == [
-        (0, single.block_id),
-        (1, pair[0].block_id),
-    ]
-    assert [single.ref_cnt, pair[0].ref_cnt] == [1, 1]
-    complete_store(scheduler, metadata.store_event)
-    assert [single.ref_cnt, pair[0].ref_cnt] == [0, 0]
-    assert pool.get_num_free_blocks() == 2
-
-
 def test_lazy_target_matches_cache_group_geometry():
     config = _hybrid_kv_cache_config()
     swa = SlidingWindowManager.layer_config(

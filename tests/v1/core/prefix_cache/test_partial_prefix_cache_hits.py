@@ -107,6 +107,7 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
+    retention_interval: int | None = None,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -155,6 +156,7 @@ def make_full_mamba_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        retention_interval=retention_interval,
     )
 
 
@@ -186,10 +188,11 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         num_hash_lookahead_tokens=1,
         num_speculative_blocks=4,
         num_prefill_checkpoint_blocks=checkpoint_blocks,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     assert manager.coordinator.enable_partial_hash_hits
     scheduler = SimpleNamespace(
+        kv_cache_manager=manager,
         block_size=block_size * dcp_world_size,
         mamba_block_size=block_size,
         hash_block_size=hash_block_size,
@@ -256,6 +259,12 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
     scheduler_block_size = block_size * dcp_world_size
     hash_block_size = 32
     mock = SimpleNamespace(
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=dcp_world_size,
+            hash_block_size=hash_block_size,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
         block_size=scheduler_block_size,
         mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
@@ -306,6 +315,12 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
     token_budget = 8192
     prompt_length = 30000
     mock = SimpleNamespace(
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=1,
+            hash_block_size=32,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
         block_size=block_size,
         mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
@@ -345,6 +360,12 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
     long_prefill_threshold = 384
     prompt_length = 1300
     mock = SimpleNamespace(
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=1,
+            hash_block_size=32,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
         block_size=block_size,
         mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
@@ -632,8 +653,8 @@ def _resume_mid_block(retention_interval, prompt_len):
         mamba_block_size=64,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
     owner = make_request("owner", list(range(100)), 16, sha256)
     assert manager.allocate_slots(owner, 100) is not None
     _, retained = manager.take_mamba_prefill_checkpoints()
@@ -646,8 +667,9 @@ def _resume_mid_block(retention_interval, prompt_len):
     return manager, request, computed_blocks
 
 
-def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
+def _mamba_split(manager, request, num_new_tokens, num_local_computed_tokens):
     scheduler = SimpleNamespace(
+        kv_cache_manager=manager,
         block_size=64,
         mamba_block_size=64,
         hash_block_size=16,
@@ -670,7 +692,7 @@ def test_mid_block_resume_exports_checkpoint_into_detached_block(retention_inter
     checkpoint (144) goes into a detached checkpoint block, leaving the resumed
     block unkeyed (never hashed as block-end state 128)."""
     manager, request, computed_blocks = _resume_mid_block(retention_interval, 150)
-    assert _mamba_split(request, 54, 96) == 54
+    assert _mamba_split(manager, request, 54, 96) == 54
     new_blocks = manager.allocate_slots(request, 54, 96, computed_blocks)
     assert new_blocks is not None
     ckpts, retained = manager.take_mamba_prefill_checkpoints()
@@ -690,7 +712,7 @@ def test_mid_block_resume_run_past_keeps_resumed_block_unkeyed(retention_interva
     """Resuming at 96 and ending two blocks later, the resumed block keeps
     state@96: it must not get the full-block hash of state@128."""
     manager, request, computed_blocks = _resume_mid_block(retention_interval, 230)
-    assert _mamba_split(request, 134, 96) == 134
+    assert _mamba_split(manager, request, 134, 96) == 134
     new_blocks = manager.allocate_slots(request, 134, 96, computed_blocks)
     assert new_blocks is not None
     ckpts, retained = manager.take_mamba_prefill_checkpoints()
@@ -776,8 +798,8 @@ def test_internal_checkpoint_publication_respects_retention(
         full_block_size=hash_block_size,
         mamba_block_size=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
 
     request = make_request("producer", list(range(240)), hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
@@ -827,8 +849,8 @@ def test_intermediate_chunk_leaves_skipped_boundary_and_transient_uncached():
         full_block_size=hash_block_size,
         mamba_block_size=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
 
     request = make_request("producer", list(range(240)), hash_block_size, sha256)
     request.shared_prefix_boundary = 96
@@ -858,8 +880,8 @@ def test_prompt_end_checkpoint_survives_block_aligned_cache_count(prompt_len):
         full_block_size=hash_block_size,
         mamba_block_size=mamba_block_size,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     assert not manager.coordinator.enable_partial_hash_hits
 
     request = make_request("producer", list(range(prompt_len)), hash_block_size, sha256)
@@ -898,8 +920,8 @@ def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
         full_block_size=hash_block_size,
         mamba_block_size=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
 
     request = make_request("producer", list(range(240)), hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
@@ -967,12 +989,13 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
         mamba_block_size=mamba_block_size,
         num_blocks=128,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0 if case == "local_junction" else None,
     )
     # "local_junction": default sparse retention, where block 1 is retained
     # because 128 is the shared-prefix junction left by a sibling; the junction
     # stop ends the chunk there, so block 1 does get state@128.
-    manager.coordinator.retention_interval = 0 if case == "local_junction" else None
     scheduler = SimpleNamespace(
+        kv_cache_manager=manager,
         block_size=mamba_block_size,
         mamba_block_size=mamba_block_size,
         hash_block_size=hash_block_size,
@@ -2046,6 +2069,12 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
     block_size = 1536
     hash_block_size = 128
     mock = SimpleNamespace(
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=1,
+            hash_block_size=hash_block_size,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
         mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -2789,8 +2818,8 @@ def test_prompt_end_checkpoint_survives_sparse_retention_with_coarse_hash():
         full_block_size=block_size,
         mamba_block_size=block_size,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
 
     # 240 tokens: not block aligned, prompt-end checkpoint at 224.
     request = make_request("producer", list(range(240)), block_size, sha256)
@@ -2847,8 +2876,8 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
         num_speculative_blocks=3 if lookahead else 0,
         num_prefill_checkpoint_blocks=1,
         num_hash_lookahead_tokens=lookahead,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
     mamba_manager = manager.coordinator.single_type_managers[1]
 
     request = make_request(
@@ -2919,8 +2948,8 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         mamba_block_size=mamba_block_size,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     mamba_manager = manager.coordinator.single_type_managers[1]
     mamba_manager.keep_decode_resume_state = True
 
@@ -3025,8 +3054,8 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
         mamba_block_size=mamba_block_size,
         num_blocks=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     mamba_manager = manager.coordinator.single_type_managers[1]
     mamba_manager.keep_decode_resume_state = True
 
@@ -3064,8 +3093,8 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
         mamba_block_size=mamba_block_size,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
 
     free_before = manager.block_pool.get_num_free_blocks()
     tokens = list(range(120))

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Sequence
+
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
@@ -28,13 +30,18 @@ from vllm.multimodal.inputs import (
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_planning
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
     MambaManager,
+    SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
@@ -509,3 +516,114 @@ def get_kv_cache_configs(
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+
+
+def count_step(
+    manager: SingleTypeKVCacheManager,
+    request: Request | str,
+    num_tokens: int,
+    num_tokens_main_model: int | None = None,
+    *,
+    computed: int = 0,
+    local: int | None = None,
+    hits: Sequence[KVCacheBlock] = (),
+    admission: bool = False,
+) -> int:
+    """Count one step's new blocks in a single manager, as the coordinator does,
+    or the full sequence's to admit it."""
+    if isinstance(request, str):
+        prompt = [0] * max(num_tokens, 1)
+        request = Request(request, prompt, SamplingParams(max_tokens=1), None)
+    num_tokens_main_model = (
+        num_tokens if num_tokens_main_model is None else num_tokens_main_model
+    )
+    local = computed if local is None else local
+    kept_hits = manager.keep_hits(request.request_id, hits, computed)
+    if admission:
+        return manager.get_num_blocks_to_reserve(
+            request,
+            kept_hits,
+            total_computed_tokens=computed,
+            num_local_computed_tokens=local,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=num_tokens,
+        )
+    return manager.get_num_blocks_to_allocate(
+        request,
+        kept_hits,
+        total_computed_tokens=computed,
+        num_local_computed_tokens=local,
+        num_tokens_main_model=num_tokens_main_model,
+        num_tokens=num_tokens,
+    )
+
+
+def allocate_step(
+    manager: SingleTypeKVCacheManager,
+    request: Request | str,
+    num_tokens: int,
+    num_tokens_main_model: int | None = None,
+    *,
+    computed: int = 0,
+    local: int | None = None,
+    hits: Sequence[KVCacheBlock] = (),
+    zero_external: bool = True,
+) -> list[KVCacheBlock]:
+    """Allocate and install one step's blocks in a single manager, as the
+    coordinator does; return the step's new block-table entries."""
+    if isinstance(request, str):
+        prompt = [0] * max(num_tokens, 1)
+        request = Request(request, prompt, SamplingParams(max_tokens=1), None)
+    num_tokens_main_model = (
+        num_tokens if num_tokens_main_model is None else num_tokens_main_model
+    )
+    local = computed if local is None else local
+    kept_hits = manager.keep_hits(request.request_id, hits, computed)
+    count = manager.get_num_blocks_to_allocate(
+        request,
+        kept_hits,
+        total_computed_tokens=computed,
+        num_local_computed_tokens=local,
+        num_tokens_main_model=num_tokens_main_model,
+        num_tokens=num_tokens,
+    )
+    pool = manager.block_pool
+    hit_ids, slab_ids = pool.protect_hits(kept_hits)
+    last = manager.last_block(request.request_id, kept_hits)
+    block_ids, _ = pool.select_blocks(count, last, hit_ids, slab_ids, slab_ids)
+    assert len(block_ids) == count
+    pool.claim(block_ids, kept_hits)
+    blocks = [pool.blocks[i] for i in block_ids]
+    manager.process_partial_hits(
+        request,
+        kept_hits,
+        blocks,
+        total_computed_tokens=computed,
+        num_local_computed_tokens=local,
+        num_tokens_main_model=num_tokens_main_model,
+    )
+    manager.record_blocks_for_zeroing(
+        request,
+        kept_hits,
+        blocks,
+        total_computed_tokens=computed,
+        num_local_computed_tokens=local,
+        num_tokens_main_model=num_tokens_main_model,
+        zero_external=zero_external,
+    )
+    new_blocks = manager.update_block_table(
+        request,
+        kept_hits,
+        blocks,
+        total_computed_tokens=computed,
+        num_local_computed_tokens=local,
+        num_tokens_main_model=num_tokens_main_model,
+    )
+    manager.prepare_checkpoint(
+        request,
+        blocks,
+        total_computed_tokens=computed,
+        num_tokens_main_model=num_tokens_main_model,
+        delay_cache_blocks=False,
+    )
+    return new_blocks

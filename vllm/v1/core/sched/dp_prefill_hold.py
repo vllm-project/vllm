@@ -632,7 +632,7 @@ class PrefillHold:
     def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
         """Roughly the KV blocks a waiting request needs to be admitted: those
         of its full sequence it lacks, less its prefix hit's share."""
-        blocks = self._scheduler._request_remaining_blocks(request)
+        blocks = self._scheduler._remaining_prefill_slabs(request)
         if request.num_computed_tokens or not cached_tokens:
             return blocks
         return blocks - blocks * cached_tokens // max(request.num_tokens, 1)

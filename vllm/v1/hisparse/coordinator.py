@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import (
+    BlockSelection,
+    HybridKVCacheCoordinator,
+    KVCacheCoordinator,
+    KVCacheCoordinatorNoPrefixCache,
+)
 from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
@@ -18,7 +24,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
     HiSparseResidentManager,
     HiSparseSourceManager,
-    SingleTypeKVCacheManager,
 )
 from vllm.v1.hisparse.types import (
     ACTIVE_TAIL_PAGES,
@@ -101,15 +106,17 @@ class HiSparseCoordinator:
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
-        managers: tuple[SingleTypeKVCacheManager, ...],
+        kv_coordinator: "KVCacheCoordinator",
         max_model_len: int,
         *,
         num_reprefillable_tokens: int,
         import_step_tokens: int = 0,
     ) -> None:
+        self.max_model_len = max_model_len
         # Spec decode step tokens an import needs beyond its sequence.
         self.import_step_tokens = import_step_tokens
         self.num_reprefillable_tokens = num_reprefillable_tokens
+        managers = kv_coordinator.single_type_managers
         groups = kv_cache_config.kv_cache_groups
 
         resident_managers: list[HiSparseResidentManager] = []
@@ -177,8 +184,6 @@ class HiSparseCoordinator:
         self._import_pages: dict[str, int] = {}
         self._import_reservations: dict[str, int] = {}
         self._num_reserved_import_pages = 0
-        # The import the admission gate last sized, kept for its allocation.
-        self._sized_import: tuple[str, int] | None = None
         # Requests whose resident pages were all non-null when last scanned.
         # Pages only become null at admission or import (before the first
         # scan) and when the pool reuses an unpinned page (_lose_page).
@@ -507,17 +512,13 @@ class HiSparseCoordinator:
         # Free slots in open slabs may already count toward admission.
         return sum(count == k for count in released.values())
 
-    def try_preallocate_hot(
+    def hot_transition_slabs(
         self,
         request_id: str,
-        shortfall: int,
-        available: int,
         total_computed_tokens: int,
         num_local_computed_tokens: int,
-    ) -> bool:
-        """Preallocate Hot if reclaimable pages cover the shortfall."""
-        if not self.resident_managers:
-            return False
+    ) -> tuple[int, int]:
+        """Return Hot's upfront slab cost and the portion already requested."""
         upfront = 0
         fulfilled = 0
         for manager in self.hot_managers:
@@ -530,13 +531,40 @@ class HiSparseCoordinator:
                 request_id, total_computed_tokens, num_local_computed_tokens
             ):
                 fulfilled += missing
+        return upfront, fulfilled
+
+    def try_preallocate_hot(
+        self,
+        request_id: str,
+        shortfall: int,
+        available: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+    ) -> bool:
+        """Preallocate Hot if reclaimable pages cover the shortfall."""
+        if not self.resident_managers:
+            return False
+        upfront, fulfilled = self.hot_transition_slabs(
+            request_id, total_computed_tokens, num_local_computed_tokens
+        )
         if not upfront or upfront > available:
             return False
         shortfall += upfront - fulfilled
         if self.get_num_reclaimable_slabs(request_id) < shortfall:
             return False
+        selected_slab_ids: set[int] = set()
+        selected_block_ids = []
         for manager in self.hot_managers:
-            manager.preallocate(request_id)
+            count = manager.get_num_required_blocks(request_id)
+            block_ids, slab_ids = manager.block_pool.select_blocks(
+                count, manager.last_block(request_id), {}, selected_slab_ids
+            )
+            if len(block_ids) < count:
+                return False
+            selected_block_ids.append(block_ids)
+            selected_slab_ids |= slab_ids
+        for manager, block_ids in zip(self.hot_managers, selected_block_ids):
+            manager.preallocate(request_id, block_ids)
         self.update_residency(request_id)
         return True
 
@@ -669,19 +697,10 @@ class HiSparseCoordinator:
         """Note a prefix an external load is populating in host pages."""
         self._resident_requests.discard(request_id)
         self._pending_imports[request_id] = num_tokens
-        if self._sized_import is not None and self._sized_import[0] == request_id:
-            self._import_pages[request_id] = self._sized_import[1]
-        self._sized_import = None
 
     def size_import(self, request_id: str, num_pages: int) -> None:
-        """Note the full-sequence host pages of an import being admitted.
-
-        The admission gate runs in the same `allocate_slots` call as the
-        allocation, so the next `record_pending_host_import` is this
-        request's if it is admitted; a size left by a rejected admission is
-        discarded.
-        """
-        self._sized_import = (request_id, num_pages)
+        """Reserve the full host span when committing an admitted import."""
+        self._import_pages[request_id] = num_pages
 
     @property
     def reserved_import_pages(self) -> int:
@@ -783,9 +802,7 @@ class HiSparseCoordinator:
         for manager in self.resident_managers:
             blocks = []
             while len(blocks) < len(pages):
-                blocks.extend(
-                    manager.block_pool._take_fresh_slab(len(pages) - len(blocks))
-                )
+                blocks.extend(manager.block_pool._claim_slab(len(pages) - len(blocks)))
             adopted = manager.adopt_resident_pages(request_id, pages, blocks)
             assert len(adopted) == len(pages), f"Cannot promote pages of {request_id}"
         state.stale_pages.update(
@@ -1163,6 +1180,221 @@ class HiSparseCoordinator:
             manager.drop_resident_pages(request_id, row_dropped)
 
 
+class HiSparseKVCacheCoordinator(KVCacheCoordinator):
+    """Coordinate host and device allocations for HiSparse groups."""
+
+    hisparse: HiSparseCoordinator
+
+    def remaining_slabs(self, request: Request, num_tokens: int, main_end: int) -> int:
+        hisparse = self.hisparse
+        host = hisparse.host_manager
+        assert host is not None
+        computed = request.num_computed_tokens
+        needed = host.get_num_blocks_to_allocate(
+            request,
+            (),
+            total_computed_tokens=computed,
+            num_local_computed_tokens=computed,
+            num_tokens_main_model=main_end,
+            num_tokens=num_tokens,
+        )
+        if needed > host.block_pool.get_num_free_blocks():
+            # Keep new prefills waiting until the admitted request can finish on host.
+            return hisparse.gpu_pool.num_gpu_blocks + 1
+        return super().remaining_slabs(request, num_tokens, main_end)
+
+    def estimate_required_slabs(
+        self,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        num_tokens: int,
+        full_num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+    ) -> int:
+        hisparse = self.hisparse
+        host, host_id = hisparse.host_manager, hisparse.host_group_id
+        assert host is not None and host_id is not None
+        pool = host.block_pool
+        host_hits = host.keep_hits(
+            request.request_id, hits[host_id], total_computed_tokens
+        )
+        hit_ids, _ = pool.protect_hits(host_hits)
+        importing = total_computed_tokens > num_local_computed_tokens
+        import_end = full_num_tokens + importing * hisparse.import_step_tokens
+        full_count = host.get_num_blocks_to_reserve(
+            request,
+            host_hits,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=import_end,
+            num_tokens=import_end,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        full_count += importing * hisparse.reserved_import_pages
+        if full_count + len(hit_ids) > pool.get_num_free_blocks():
+            # Host exhaustion makes admission impossible regardless of GPU space.
+            return len(self.block_pool.slab_pool.slabs) + 1
+        required = super().estimate_required_slabs(
+            request,
+            hits,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=num_tokens,
+            full_num_tokens=full_num_tokens,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        if hisparse.resident_managers and not any(hits):
+            upfront, fulfilled = hisparse.hot_transition_slabs(
+                request.request_id, total_computed_tokens, num_local_computed_tokens
+            )
+            if upfront:
+                step_slabs = sum(
+                    m.block_pool.slabs_to_cover(
+                        m.get_num_blocks_to_allocate(
+                            request,
+                            (),
+                            total_computed_tokens=total_computed_tokens,
+                            num_local_computed_tokens=num_local_computed_tokens,
+                            num_tokens_main_model=num_tokens_main_model,
+                            num_tokens=num_tokens,
+                            num_encoder_tokens=num_encoder_tokens,
+                            delay_cache_blocks=delay_cache_blocks,
+                        )
+                    )
+                    for m in self.device_managers
+                )
+                # Only credit reclamation when this step must trigger it.
+                # Otherwise allocation could consume the space needed for Hot.
+                if step_slabs > self.block_pool.slab_pool.get_num_free_slabs():
+                    reclaimable = hisparse.get_num_reclaimable_slabs(request.request_id)
+                    required = min(
+                        required,
+                        max(upfront, required + upfront - fulfilled - reclaimable),
+                    )
+        return required
+
+    def select_blocks(
+        self,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        watermark: int,
+        reserve: int,
+        *,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        num_tokens: int,
+        num_encoder_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+    ) -> list[BlockSelection] | None:
+        """Select host blocks, then device blocks, reclaiming Hot if short."""
+        hisparse = self.hisparse
+        host, host_id = hisparse.host_manager, hisparse.host_group_id
+        assert host is not None and host_id is not None
+        pool = host.block_pool
+        host_hits = host.keep_hits(
+            request.request_id, hits[host_id], total_computed_tokens
+        )
+        hit_ids, slab_ids = pool.protect_hits(host_hits)
+        count = host.get_num_blocks_to_allocate(
+            request,
+            host_hits,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=num_tokens,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        last = host.last_block(request.request_id, host_hits)
+        host_block_ids, _ = pool.select_blocks(count, last, hit_ids, slab_ids, slab_ids)
+        if len(host_block_ids) < count:
+            return None
+        selections = super().select_blocks(
+            request,
+            hits,
+            watermark,
+            reserve,
+            total_computed_tokens=total_computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            num_tokens=num_tokens,
+            num_encoder_tokens=num_encoder_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        # Allocating Hot could evict a prefix hit before it is claimed.
+        if selections is None and hisparse.resident_managers and not any(hits):
+            # Bound the shortfall as if no free block of a held slab is reused.
+            new_slabs = 0
+            for m in self.device_managers:
+                k = m.block_pool.blocks_per_slab
+                num_slabs = cdiv(
+                    m.get_num_blocks_to_allocate(
+                        request,
+                        (),
+                        total_computed_tokens=total_computed_tokens,
+                        num_local_computed_tokens=num_local_computed_tokens,
+                        num_tokens_main_model=num_tokens_main_model,
+                        num_tokens=num_tokens,
+                        num_encoder_tokens=num_encoder_tokens,
+                        delay_cache_blocks=delay_cache_blocks,
+                    ),
+                    k,
+                )
+                new_slabs += num_slabs
+            available = hisparse.gpu_pool.slab_pool.get_num_free_slabs()
+            if hisparse.try_preallocate_hot(
+                request.request_id,
+                watermark + new_slabs + reserve - available,
+                available - watermark - reserve,
+                total_computed_tokens,
+                num_local_computed_tokens,
+            ):
+                selections = super().select_blocks(
+                    request,
+                    hits,
+                    watermark,
+                    reserve,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    num_tokens=num_tokens,
+                    num_encoder_tokens=num_encoder_tokens,
+                    delay_cache_blocks=delay_cache_blocks,
+                )
+        if selections is None:
+            return None
+        host_selection = (host_hits, host_block_ids)
+        selections.insert(host_id, host_selection)
+        if total_computed_tokens > num_local_computed_tokens:
+            import_end = (
+                min(request.num_tokens, hisparse.max_model_len)
+                + hisparse.import_step_tokens
+            )
+            hisparse.size_import(request.request_id, cdiv(import_end, host.block_size))
+        return selections
+
+
+class HiSparseHybridKVCacheCoordinator(
+    HiSparseKVCacheCoordinator, HybridKVCacheCoordinator
+):
+    pass
+
+
+class HiSparseKVCacheCoordinatorNoPrefixCache(
+    HiSparseKVCacheCoordinator, KVCacheCoordinatorNoPrefixCache
+):
+    pass
+
+
 def get_hisparse_coordinator(
     kv_cache_manager: "KVCacheManager",
     *,
@@ -1187,7 +1419,7 @@ def get_hisparse_coordinator(
             return coordinator
     coordinator = HiSparseCoordinator(
         kv_cache_manager.kv_cache_config,
-        managers,
+        kv_cache_manager.coordinator,
         kv_cache_manager.max_model_len,
         num_reprefillable_tokens=num_reprefillable_tokens or 0,
         import_step_tokens=import_step_tokens or 0,
@@ -1197,5 +1429,6 @@ def get_hisparse_coordinator(
     device_managers = (*coordinator.hot_managers, *coordinator.resident_managers)
     # Resident block IDs name the same physical slab in every HiSparse device group.
     assert len({m.block_pool.blocks_per_slab for m in device_managers}) <= 1
-    kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    assert isinstance(kv_cache_manager.coordinator, HiSparseKVCacheCoordinator)
+    kv_cache_manager.coordinator.hisparse = coordinator
     return coordinator

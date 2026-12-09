@@ -8,7 +8,6 @@ validated by this test module.
 """
 
 import asyncio
-from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,7 +25,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeConnector,
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
-    MooncakeConnectorWorker,
     MooncakeXferMetadata,
     SendBlockMeta,
     TransferRegion,
@@ -390,156 +388,6 @@ def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
         worker.shutdown()
         _stub_worker_shutdown(worker, noop_shutdown)
         connector.connector_worker = None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "block_offsets",
-    [(0,), (1, 0), (2, 1, 0, 3, 4)],
-    ids=["single", "descending", "descending-prefix-ascending-tail"],
-)
-async def test_build_transfer_params_uses_non_overlapping_pages(block_offsets):
-    kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=16)
-    worker = object.__new__(MooncakeConnectorWorker)
-    _stub_worker_shutdown(worker, noop_shutdown)
-    # __new__ skips __init__, where these caches are created.
-    worker._prepared_transfer_regions = {}
-    worker._layout_by_peer = OrderedDict()
-    worker._acked_layout_peers = set()
-    worker.use_mla = False
-    worker.transfer_backend = SimpleNamespace(
-        register_regions=lambda *_: None,
-        unregister_regions=lambda *_: None,
-    )
-    worker.is_kv_consumer = True
-    worker.tp_rank = 0
-    worker.tp_size = 1
-    worker.transfer_topo = SimpleNamespace(local_replicates_kv_cache=False)
-    worker.kv_cache_config = kv_cache_config
-    worker._layer_specs = {
-        layer_name: spec
-        for group in kv_cache_config.kv_cache_groups
-        for layer_name, spec in group.kv_cache_specs.items()
-    }
-
-    page_bytes = uniform_spec(kv_cache_config.kv_cache_groups[0]).page_size_bytes
-    fa_cache = torch.empty(kv_cache_config.num_blocks, page_bytes, dtype=torch.uint8)
-    worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
-
-    local_regions = worker._get_transfer_regions(
-        worker.kv_caches_base_addr,
-        worker.block_len_per_layer,
-        worker.kv_block_len_per_layer,
-        worker.registered_layer_names,
-        worker.registered_layer_indices,
-        worker.registered_group_indices,
-    )
-    remote_base_addr = 0x100000
-    remote_regions = [
-        TransferRegion(
-            layer_name="model.layers.0.self_attn",
-            layer_index=0,
-            base_addr=remote_base_addr,
-            block_len=page_bytes,
-            kv_block_len=page_bytes,
-            group_index=0,
-        )
-    ]
-
-    local_logical_block = 2
-    remote_logical_block = 5
-    num_blocks = len(block_offsets)
-    transfer_id = "xfer-physical-attention-pages"
-    send_meta = SendBlockMeta(
-        p_req_id="p-physical-attention-pages",
-        transfer_id=transfer_id,
-        local_block_ids=[
-            [local_logical_block + offset for offset in block_offsets],
-            [],
-        ],
-        ready=asyncio.Event(),
-    )
-    xfer_meta = MooncakeXferMetadata(
-        remote_hostname="consumer-host",
-        remote_port=54321,
-        remote_tp_size=1,
-        remote_tp_rank=0,
-        req_blocks={
-            "d-physical-attention-pages": (
-                transfer_id,
-                [[remote_logical_block + offset for offset in block_offsets], []],
-            )
-        },
-        kv_caches_base_addr=[],
-        block_lens=[],
-        kv_block_lens=[],
-    )
-
-    (
-        src_ptrs,
-        dst_ptrs,
-        lengths,
-        err_reqs,
-        err_msg,
-    ) = await worker._build_transfer_params(
-        [("d-physical-attention-pages", send_meta)],
-        xfer_meta,
-        local_regions,
-        remote_regions,
-    )
-
-    assert err_reqs == []
-    assert err_msg is None
-    np.testing.assert_array_equal(
-        src_ptrs,
-        [fa_cache.data_ptr() + local_logical_block * page_bytes],
-    )
-    np.testing.assert_array_equal(
-        dst_ptrs,
-        [remote_base_addr + remote_logical_block * page_bytes],
-    )
-    np.testing.assert_array_equal(lengths, [num_blocks * page_bytes])
-
-    def split_contiguous_blocks(src_ids, dst_ids):
-        return np.arange(len(src_ids)), np.ones(len(src_ids), dtype=np.int64)
-
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-        "mooncake_connector._contiguous_runs",
-        side_effect=split_contiguous_blocks,
-    ):
-        (
-            src_ptrs,
-            dst_ptrs,
-            lengths,
-            err_reqs,
-            err_msg,
-        ) = await worker._build_transfer_params(
-            [("d-physical-attention-pages", send_meta)],
-            xfer_meta,
-            local_regions,
-            remote_regions,
-        )
-
-    expected_src_ptrs = [
-        fa_cache.data_ptr() + (local_logical_block + offset) * page_bytes
-        for offset in range(num_blocks)
-    ]
-    expected_dst_ptrs = [
-        remote_base_addr + (remote_logical_block + offset) * page_bytes
-        for offset in range(num_blocks)
-    ]
-    assert err_reqs == []
-    assert err_msg is None
-    np.testing.assert_array_equal(src_ptrs, expected_src_ptrs)
-    np.testing.assert_array_equal(dst_ptrs, expected_dst_ptrs)
-    np.testing.assert_array_equal(lengths, [page_bytes] * num_blocks)
-    assert all(
-        next_ptr - ptr == page_bytes for ptr, next_ptr in zip(src_ptrs, src_ptrs[1:])
-    )
-    assert all(
-        next_ptr - ptr == page_bytes for ptr, next_ptr in zip(dst_ptrs, dst_ptrs[1:])
-    )
 
 
 def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):

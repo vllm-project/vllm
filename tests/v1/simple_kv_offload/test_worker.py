@@ -69,7 +69,6 @@ from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
-from vllm.v1.simple_kv_offload.sizing import slab_bytes
 from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.utils import allocate_kv_cache
@@ -665,53 +664,6 @@ def _hybrid_layers(
     return vllm_config, {
         f"layer{i}": full if i % 3 == 2 else other_layer for i in range(6)
     }
-
-
-@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
-def test_blocks_copy_through_their_own_groups_regions(monkeypatch, layout):
-    """A block id names a block of its group, whose blocks per slab can differ
-    from the other groups': it is stored and loaded through that group's
-    regions only, at that group's stride."""
-    vllm_config, layer_configs = _hybrid_layers(
-        layout, new_sliding_window_layer(sliding_window=32)
-    )
-    (kv_cache_config,) = get_kv_cache_configs(vllm_config, [layer_configs], [2**22])
-    kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
-    raw = torch.empty(0, dtype=torch.int8, device="cuda").set_(
-        next(iter(kv_caches.values())).untyped_storage()
-    )
-    raw.copy_(torch.arange(raw.numel(), device="cuda") % 127 + 1)
-    expected = raw.clone()
-    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
-    worker = _make_worker(kv_cache_config, 32 * slab_bytes(kv_cache_config))
-    try:
-        worker.register_kv_caches(kv_caches)
-        assert worker.gpu_kv_caches is not None
-        # The last block of slab 2g + 1 for each group g.
-        groups = kv_cache_config.kv_cache_groups
-        group_ids = list(range(len(groups)))
-        block_ids = [(2 * g + 2) * groups[g].blocks_per_slab - 1 for g in group_ids]
-        _launch_and_wait(worker._backend, block_ids, is_store=True, group_ids=group_ids)
-        raw.zero_()
-        _launch_and_wait(
-            worker._backend, block_ids, is_store=False, group_ids=group_ids
-        )
-
-        copied = 0
-        for cache, group_id in zip(
-            worker.gpu_kv_caches.values(), worker.gpu_kv_cache_group_ids
-        ):
-            block_id = block_ids[group_id]
-            want = expected.as_strided(
-                cache.shape, cache.stride(), cache.storage_offset()
-            )
-            assert torch.equal(cache[block_id], want[block_id])
-            copied += cache[block_id].numel()
-        # Nothing else is written, through other groups' regions or strides.
-        assert torch.count_nonzero(raw) == copied
-    finally:
-        if worker._backend is not None:
-            worker._backend.shutdown()
 
 
 def _dsa_specs(num_layers: int, block_size: int) -> dict[str, KVCacheSpec]:

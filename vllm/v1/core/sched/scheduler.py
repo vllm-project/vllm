@@ -403,13 +403,13 @@ class Scheduler(SchedulerInterface):
             ),
         )
         # Mamba managers already account for their speculative state blocks.
-        num_spec_decode_tokens = (
+        self._spec_decode_step_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
             if self.num_spec_tokens
             else 0
         )
         self._spec_decode_step_blocks = sum(
-            cdiv(num_spec_decode_tokens, manager.block_size)
+            cdiv(self._spec_decode_step_tokens, manager.block_size)
             for manager in self.kv_cache_manager.coordinator.single_type_managers
             if not isinstance(manager, MambaManager)
         )
@@ -3909,23 +3909,11 @@ class Scheduler(SchedulerInterface):
             }
         return delay_free or partial_tail_delay, kv_xfer_params
 
-    def _request_remaining_blocks(self, request: Request) -> int:
-        """Blocks `request` still needs to hold its full sequence and be promoted."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
-        num_tokens = full_num_tokens
-        if self.num_spec_tokens:
-            num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        return self.kv_cache_manager.coordinator.get_num_slabs_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens,
-            new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
-            num_encoder_tokens=0,
-            total_computed_tokens=request.num_computed_tokens,
-            num_local_computed_tokens=request.num_computed_tokens,
-            num_tokens_main_model=full_num_tokens,
-            apply_admission_cap=True,
-            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-            num_prompt_tokens=request.num_prompt_tokens,
+    def _remaining_prefill_slabs(self, request: Request) -> int:
+        """Estimate additional slabs to finish prefill and enter decode."""
+        end = min(request.num_tokens, self.max_model_len)
+        return self.kv_cache_manager.coordinator.remaining_slabs(
+            request, end + self._spec_decode_step_tokens, end
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
@@ -3941,7 +3929,7 @@ class Scheduler(SchedulerInterface):
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
         return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+            self._remaining_prefill_slabs(req) for req in self._inflight_prefills
         )
 
     def _reserve_parked(self, request: Request) -> None:
@@ -3951,7 +3939,7 @@ class Scheduler(SchedulerInterface):
             # HiSparse's depends on free host blocks, so it is summed on demand.
             self._inflight_prefills.add(request)
             return
-        blocks = self._request_remaining_blocks(request)
+        blocks = self._remaining_prefill_slabs(request)
         cached = self._parked_reservations.get(request, 0)
         self._parked_reserved_blocks += blocks - cached
         self._parked_reservations[request] = blocks

@@ -422,7 +422,7 @@ def validate_mamba_step_alignment(
     In `mamba_cache_mode="align"` vLLM snapshots the recurrent state only at
     the end of each scheduler step, on the last block the step advanced. A step
     advancing more than one block fills the skipped block-table positions with
-    the null block (`MambaManager.allocate_new_blocks`); LMCache handles those
+    the null block (`MambaManager.claim`); LMCache handles those
     safely -- the request tracker nulls the slot of a relocated speculative
     block, `store` never commits an all-null-block chunk and `retrieve`
     loads only each object group's sliding-window suffix -- so

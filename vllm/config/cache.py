@@ -297,10 +297,11 @@ class CacheConfig:
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
     for the ssm state will be determined by mamba_cache_dtype."""
     slab_sharing_preference: SlabSharingPreference = "exclusive"
-    """Prefer the next contiguous uncached free block. On a miss, "shared"
-    takes an available uncached block and "exclusive" prefers a free slab.
-    When no uncached block is available, both use release order to choose
-    between evicting a block in a held slab and reclaiming a cached slab."""
+    """Prefer the next uncached free block in a slab this group holds, then other
+    uncached capacity. "shared" prefers individual blocks; "exclusive" prefers slabs.
+    For eviction, "shared" compares the oldest block and slab. "exclusive"
+    takes the successor if older than the oldest slab, otherwise a slab,
+    falling back to individual blocks when no slab is available."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the

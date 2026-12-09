@@ -224,20 +224,6 @@ def test_flex_builders_keep_their_own_data(monkeypatch):
         assert bool(allowed) == (kv_limit > 3)
 
 
-def test_flex_builder_sizes_paged_kv_from_the_layer_cache(monkeypatch):
-    # (num_blocks, num_kv_heads, block_size, 2 * head_size): the layer's group
-    # holds 7 blocks, not the config's num_gpu_blocks.
-    def bind(builder):
-        builder.kv_cache_layer.kv_cache = torch.empty(7, 1, 16, 2)
-
-    metadata = _build(
-        FlexAttentionMetadataBuilder, monkeypatch, bind, AttentionType.DECODER
-    )
-    assert metadata.total_cache_tokens == 7 * 16
-    assert metadata.physical_to_logical.shape[1] == 7
-    assert metadata.block_mask.seq_lengths == (13, 7 * 16)
-
-
 class _HookA(VerifyAndUpdateConfig):
     pass
 

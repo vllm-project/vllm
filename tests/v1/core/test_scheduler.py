@@ -9260,8 +9260,8 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
         scheduler.add_request(request)
     scheduler.update_from_output(scheduler.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)
 
-    remaining = Mock(wraps=scheduler._request_remaining_blocks)
-    monkeypatch.setattr(scheduler, "_request_remaining_blocks", remaining)
+    remaining = Mock(wraps=scheduler._remaining_prefill_slabs)
+    monkeypatch.setattr(scheduler, "_remaining_prefill_slabs", remaining)
     new_ids = [f"new{i}" for i in range(8)]
     for request in create_requests(num_requests=8, num_tokens=80, req_ids=new_ids):
         scheduler.add_request(request)
@@ -9332,7 +9332,7 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
 
     def check_reservations():
         parked = s._parked_reservations
-        assert parked == {r: s._request_remaining_blocks(r) for r in parked}
+        assert parked == {r: s._remaining_prefill_slabs(r) for r in parked}
         assert s._parked_reserved_blocks == sum(parked.values())
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
