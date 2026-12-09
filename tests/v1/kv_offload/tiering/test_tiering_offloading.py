@@ -15,7 +15,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -3898,7 +3898,7 @@ class TestTieringOffloadingManagerWithFsTier:
     @contextmanager
     def _gate_fs_load_materialization(
         fs_tier, monkeypatch
-    ) -> Iterator[tuple[threading.Event, threading.Event]]:
+    ) -> Generator[tuple[threading.Event, threading.Event]]:
         """Hold back every task of the fs tier's next load job: each task
         waits on the gate before running, so the job is in flight
         (wait_idle() blocks on it) while load_task has not reached
