@@ -37,8 +37,8 @@ from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
+    gathered_prefill_shards,
     neutralize_dcp_empty_rows_,
-    request_row_bounds,
     triton_convert_req_index_to_global_index,
     triton_filter_and_convert_dcp_index,
 )
@@ -296,28 +296,6 @@ class FlashMLASparseBackend(AttentionBackend):
         return None
 
 
-def gathered_prefill_shards(
-    row_req_idx: np.ndarray, row_shard_rows: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Under PCP+DCP, group this rank's prefill rows by request and take each
-    request's slice of this rank's KV shard.
-
-    PCP gives a rank two adjacent chunk rows of a split prefill; they share
-    one context, so the workspace holds it once. `row_shard_rows` is
-    `CommonAttentionMetadata.dcp_local_seq_lens_cpu_upper_bound`: the
-    largest DCP shard of the whole request on every row, identical on every
-    PCP rank, so the all-gather is shaped the same everywhere.
-
-    Returns the request row bounds and, per request, its shard rows.
-    """
-    row_bounds = request_row_bounds(row_req_idx)
-    shard_rows = row_shard_rows[row_bounds[:-1]].astype(np.int64)
-    assert np.all(shard_rows > 0), (
-        f"PCP+DCP prefill got an empty context: {shard_rows.tolist()}"
-    )
-    return row_bounds, shard_rows
-
-
 @dataclass
 class FlashMLASparseMetadata(SparseMLACommonMetadata):
     @dataclass(slots=True)
@@ -389,6 +367,40 @@ def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
     factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
     assert factor is not None
     return vllm_config.model_config.max_model_len * factor
+
+
+def _resolve_decode_rows(
+    query_start_loc_cpu: torch.Tensor,
+    num_reqs: int,
+    num_decodes: int,
+    num_decode_tokens: int,
+) -> tuple[int, int, int]:
+    """Return (active_num_decodes, num_decode_tokens, decode_query_len).
+
+    PCP decode sharding leaves a rank that owns no decode request with only
+    its zero-token collective placeholder row, which the local batch pads to
+    another rank token count (FULL-cudagraph replay reports that padded count
+    as num_actual_tokens). Such a batch has no real query token: every row has
+    length zero and num_decode_tokens counts padding only, so it must not
+    produce decode metadata.
+    """
+    if num_decodes == 0:
+        assert num_decode_tokens == 0, num_decode_tokens
+        return 0, 0, 0
+    decode_query_len = int(query_start_loc_cpu[1] - query_start_loc_cpu[0])
+    if decode_query_len == 0:
+        # The PCP manager only emits a zero-length row as the batch sole
+        # placeholder (it skips zero-length chunks), so a zero-length first
+        # row means the whole batch has no real query token. Keep the assert
+        # to document the invariant.
+        real_num_tokens = int(query_start_loc_cpu[num_reqs])
+        assert real_num_tokens == 0, (
+            "a zero-length first row is only valid as the batch's sole PCP "
+            f"collective placeholder, got {real_num_tokens} real token(s)"
+        )
+        return 0, 0, 0
+    assert num_decode_tokens % decode_query_len == 0, num_decode_tokens
+    return num_decode_tokens // decode_query_len, num_decode_tokens, decode_query_len
 
 
 def _localize_prefill_chunks(
@@ -562,14 +574,16 @@ class FlashMLASparseMetadataBuilder(
         if num_tokens == 0:
             return FP8Meta()
 
-        decode_query_len = 0
-        active_num_decodes = num_decodes
-        if num_decodes > 0:
-            query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-            decode_query_len = (query_start_loc_cpu[1] - query_start_loc_cpu[0]).item()
-            assert decode_query_len > 0
-            active_num_decodes = num_decode_tokens // decode_query_len
-            assert active_num_decodes * decode_query_len == num_decode_tokens
+        (
+            active_num_decodes,
+            num_decode_tokens,
+            decode_query_len,
+        ) = _resolve_decode_rows(
+            common_attn_metadata.query_start_loc_cpu,
+            common_attn_metadata.num_reqs,
+            num_decodes,
+            num_decode_tokens,
+        )
 
         fp8_metadata = FP8Meta(
             num_decodes=active_num_decodes,
@@ -703,7 +717,7 @@ class FlashMLASparseMetadataBuilder(
                 chunks=prefill_chunks,
             )
 
-        if num_decodes > 0:
+        if active_num_decodes > 0:
             if self.pcp_dcp_kv_gather:
                 # Decode rows take the mixed-batch kernel call, which returns
                 # the LSE the DCP merge needs.
@@ -1162,7 +1176,29 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         num_decodes = fp8_metadata.num_decodes
         num_mqa_tokens = q.shape[0]
+        if fp8_metadata.num_decode_tokens == 0 and fp8_metadata.num_prefill_tokens == 0:
+            # Padding-only batch: this PCP rank owns no token this step, and
+            # the padded row outputs are discarded by the caller. Key this on
+            # the token counts (not the row counts) so inconsistent metadata
+            # fails the asserts below instead of silently zeroing real rows.
+            assert num_decodes == 0
+            # PCP decode sharding is disabled under DCP, so a padding-only
+            # rank only exists in PCP-only configs and never reaches the DCP
+            # merge collective. Mirror the empty-LSE shape of the regular
+            # no-decode fallback (q.shape[1], not self.num_heads).
+            assert not self.pcp_dcp_kv_gather
+            lse = None
+            if self.need_to_return_lse_for_decode:
+                lse = q.new_empty((0, q.shape[1]), dtype=torch.float32)
+            attn_out = q.new_zeros(
+                (num_mqa_tokens, self.num_heads, self.kv_lora_rank),
+                dtype=torch.bfloat16,
+            )
+            return attn_out, lse
         num_decode_tokens = fp8_metadata.num_decode_tokens
+        # Derived from the metadata decode-token count on purpose: a
+        # padding-only batch reports zero decode tokens even though q still
+        # carries padded rows, so it must report zero prefill tokens too.
         num_prefill_tokens = num_mqa_tokens - num_decode_tokens
         assert num_prefill_tokens in (0, fp8_metadata.num_prefill_tokens), (
             "FP8 sparse MLA expects either the decode subset or the full batch"

@@ -237,6 +237,10 @@ class LiLiCorrHead(nn.Module):
             quant_config=None,
             prefix=maybe_prefix(prefix, "in_head"),
         )
+        # Read raw by materialize_inference_buffers after post-load processing,
+        # so the CPU backend must not repack them away.
+        for proj in (self.factor_input_proj, self.out_head, self.in_head):
+            proj._cpu_skip_gemm_dispatch = True
         self.anchor_out_head = ReplicatedLinear(
             hidden_size,
             self.factor_dim,
@@ -508,6 +512,11 @@ class LiLiCorrForCausalLM(DFlashQwen3ForCausalLM):
 
         super().load_weights(normalized_weights())
         AutoWeightsLoader(self.model.lilicorr).load_weights(head_weights)
+
+    def process_weights_after_loading(self) -> None:
+        # Here rather than in load_weights: a dummy start never calls
+        # load_weights, and an update reruns only this hook.
+        super().process_weights_after_loading()
         head = self.model.lilicorr
         parameter = head.slot_embedding
         head.materialize_inference_buffers(parameter.device, parameter.dtype)
