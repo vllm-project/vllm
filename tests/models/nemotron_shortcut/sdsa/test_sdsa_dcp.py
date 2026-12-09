@@ -428,6 +428,8 @@ class DcpRankFixture(SdsaFixture):
         local = position // world
         slot = self.table[:, local // PAGE].long() * PAGE + local % PAGE
         self.slot = slot.masked_fill(~self.owned, -1)
+        core_slot = self.core_table[:, local // PAGE].long() * PAGE + local % PAGE
+        self.core_slot = core_slot.masked_fill(~self.owned, -1)
 
     def write_cached_keys(self, cached: torch.Tensor) -> None:
         super().write_cached_keys(cached & self.owned)
@@ -461,7 +463,7 @@ class DcpRankFixture(SdsaFixture):
             if plan.core == "union":
                 chosen &= (plan.mask[query][:, columns // 32] >> columns % 32 & 1) > 0
             positions = plan.unions[batch].long().clamp(0, len(position_of_slot) - 1)
-            if not plan.keep_positions:  # workspace slots, not key positions
+            if self.layer.core.kv_cache_dtype != "nvfp4":  # workspace slots
                 positions = position_of_slot[positions]
             positions = positions.masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]

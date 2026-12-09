@@ -593,11 +593,15 @@ def prefill_gather_rounds(
 class DcpPrefillGather:
     """One step's gather plan (built by the indexer's metadata builder):
     `pack_pages` [M] are the cache pages of the prefill requests' local pages,
-    in order; `sources` [N] give workspace page g's packed local page j and
-    slot run q as j * W + q; `table` maps each prefill request's TP pages to
+    in order, in the block table the plan was built from (`local_rows` and
+    `local_cols` [M] locate them in any cache's table of the same requests);
+    `sources` [N] give workspace page g's packed local page j and slot run q
+    as j * W + q; `table` maps each prefill request's TP pages to
     workspace pages (the prefill plan's block table)."""
 
     pack_pages: torch.Tensor
+    local_rows: torch.Tensor
+    local_cols: torch.Tensor
     sources: torch.Tensor
     table: torch.Tensor
     num_local: int
@@ -649,6 +653,8 @@ def build_prefill_gather(
     cols = async_tensor_h2d(local_cols.astype(np.int64), device, torch.int64)
     return DcpPrefillGather(
         pack_pages=block_table[rows, cols].long(),
+        local_rows=rows,
+        local_cols=cols,
         sources=async_tensor_h2d(sources.astype(np.int32), device, torch.int32),
         table=async_tensor_h2d(table, device, torch.int32),
         num_local=num_local,
@@ -744,6 +750,7 @@ def gather_prefill_pages(
     buffer: torch.Tensor,
     token_bytes: tuple[int, ...] | None = None,
     swizzled_last: bool = False,
+    pack_pages: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The workspace pages (uint8 `[capacity pages, page_bytes]`, the plan's
     first `num_pages` filled) from this rank's cache pages (uint8
@@ -754,7 +761,8 @@ def gather_prefill_pages(
     NVFP4 K/V page is `nvfp4_core_token_bytes`). With `swizzled_last` the last
     block holds NVFP4 V block scales in TRT-LLM's swizzle. The buffer is
     `[W M: workspace][W M: received][M: packed]`, M local pages of the largest
-    page."""
+    page. `pack_pages` are this cache's local pages, if its block table is not
+    the plan's (default: `plan.pack_pages`)."""
     from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE
 
     world = comm.world
@@ -767,7 +775,9 @@ def gather_prefill_pages(
     received = received.view(world * num_local, page_bytes)
     packed = buffer[2 * region : 2 * region + num_local * page_bytes]
     packed = packed.view(num_local, page_bytes)
-    torch.index_select(pages, 0, plan.pack_pages, out=packed)
+    if pack_pages is None:
+        pack_pages = plan.pack_pages
+    torch.index_select(pages, 0, pack_pages, out=packed)
     comm.all_gather_into(received, packed)
     blocks = token_bytes or (page_bytes // PAGE,)
     assert PAGE * sum(blocks) == page_bytes and all(b % 4 == 0 for b in blocks)

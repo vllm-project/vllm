@@ -174,9 +174,17 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
     padded = {"inductor_compile_config": {"force_shape_pad": True}}
     save_tiny_checkpoint(tmp_path)
 
+    # The two engines must batch the prompts alike: the random-weight model
+    # amplifies batch-dependent rounding past the tolerance. With prefix
+    # caching, prefill chunks end at the Mamba blocks, whose size differs
+    # between the SDSA model (block-outer KV cache) and the full attention
+    # one; and how requests share a step depends on when they arrive.
+    alike = {"enable_prefix_caching": False, "max_num_seqs": 1}
     mtp = {"method": "mtp", "num_speculative_tokens": 2}
-    sdsa, metrics = run(tmp_path, K, speculative_config=mtp, compilation_config=padded)
-    full, _ = run(tmp_path, None, compilation_config=padded)
+    sdsa, metrics = run(
+        tmp_path, K, speculative_config=mtp, compilation_config=padded, **alike
+    )
+    full, _ = run(tmp_path, None, compilation_config=padded, **alike)
 
     for sdsa_prompt, full_prompt in zip(sdsa, full):
         difference = prompt_logprobs(sdsa_prompt) - prompt_logprobs(full_prompt)

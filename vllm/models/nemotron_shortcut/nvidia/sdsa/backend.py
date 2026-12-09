@@ -40,6 +40,11 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     union_columns,
     union_group,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
+    SdsaCoreSpec,
+    SdsaIndexerSpec,
+    sdsa_core_cache_dtypes,
+)
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -56,6 +61,9 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+)
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    get_compressed_slot_mapping,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import (
@@ -111,6 +119,14 @@ def _compact_nvfp4(kv, scales, *args, **kwargs) -> None:
     compact_nvfp4_kv_cache(kv, scales, *args, **kwargs)
 
 
+# Block-outer only: a block row packs every SDSA layer's core and indexer
+# pages with the GDP states, so no page is padded to a GDP state
+# (`packed_sdsa_block_size`). The SDSA kernels address 64-key pages through
+# block tables with any page stride, and the caches are written at slots of
+# those pages (`SelfAddressed`), so vLLM splits a packed block into them.
+SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC,)
+
+
 class SdsaIndexerBackend(AttentionBackend):
     """The indexer's key cache: packed NVFP4 keys and their scales."""
 
@@ -132,15 +148,28 @@ class SdsaIndexerBackend(AttentionBackend):
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return False
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return SDSA_KV_CACHE_LAYOUTS
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        return SdsaIndexerSpec.from_spec(spec)
+
 
 @dataclass
 class SdsaPagesMetadata(AttentionMetadata):
-    """A step's token count and each request's pages, shared by the indexer
-    cache and the core: they locate the indexer's keys and map its selected
-    keys to core cache slots."""
+    """A step's token count, each request's pages of one cache (the indexer's
+    or the core's) in kernel pages of PAGE tokens, and the slots of that cache
+    to write the step's tokens at (-1: none). In a block-outer row the two
+    caches' kernel pages have different ids: vLLM maps each cache's table to
+    its own kernel pages, its builder derives the slots from that table
+    (`kernel_page_slots`), and the core maps the indexer's selected keys to
+    its slots with its own pages."""
 
     num_actual_tokens: int
     block_table: torch.Tensor
+    slot_mapping: torch.Tensor
 
 
 class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
@@ -161,6 +190,56 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         self.supports_draft_decode_metadata_update = in_place_draft_refresh_supported(
             vllm_config
         )
+        # The step's slots, which CUDA graphs read: persistent buffers.
+        tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self.slots = torch.full((tokens,), -1, dtype=torch.int64, device=device)
+        self.written = torch.zeros_like(self.slots)
+        # Decode context parallelism (sdsa/dcp.py), when this group's caches
+        # are sharded over the DCP ranks: a rank holds the positions p with
+        # p // I % W == rank (I the interleave), at local position
+        # p // (I W) * I + p % I.
+        parallel_config = vllm_config.parallel_config
+        self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
+            parallel_config.decode_context_parallel_size > 1
+            and kv_cache_spec.dcp_sharded
+        )
+        self.dcp_interleave = parallel_config.cp_kv_cache_interleave_size
+        self.tokens = torch.arange(tokens, device=device)
+
+    def kernel_page_slots(self, common: CommonAttentionMetadata) -> torch.Tensor:
+        """The step's tokens' slots in this cache's kernel pages: vLLM computes
+        none for a self-addressed cache, and `block_table_tensor` holds the
+        cache's kernel pages. As vLLM's own slots, -1 for the padding and for
+        a token without a position (a padded request's), whose slot would be
+        another page's; under DCP, also for the positions other ranks hold."""
+        num_tokens = len(common.slot_mapping)
+        written = self.written[:num_tokens]
+        if not common.num_reqs:
+            written.fill_(-1)
+        else:
+            # Each token's position, from its request's length and query.
+            tokens = self.tokens[:num_tokens]
+            starts = common.query_start_loc[: common.num_reqs + 1].long()
+            request = torch.searchsorted(starts[1:], tokens, right=True)
+            request.clamp_(max=common.num_reqs - 1)
+            position = common.seq_lens[request] - starts[request + 1] + tokens
+            keep = (position >= 0) & (tokens < common.num_actual_tokens)
+            if self.dcp_world > 1:
+                owner = position // self.dcp_interleave % self.dcp_world
+                keep &= owner == self.dcp_rank
+            written.copy_(keep).sub_(1)  # 0 written, else -1
+        return get_compressed_slot_mapping(
+            num_tokens,
+            self.written,
+            common.query_start_loc,
+            common.seq_lens,
+            common.block_table_tensor,
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=self.slots,
+            dcp_world_size=self.dcp_world,
+            cp_interleave=self.dcp_interleave,
+        )
 
     def build(
         self,
@@ -171,6 +250,7 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         return SdsaPagesMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             block_table=common_attn_metadata.block_table_tensor,
+            slot_mapping=self.kernel_page_slots(common_attn_metadata),
         )
 
     def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
@@ -190,6 +270,9 @@ class DcpRound:
     gather: DcpPrefillGather
     first_token: int
     first_row: int
+    # The round's requests: their rows of each cache's block table, from
+    # which the core packs its own pages (`DcpPrefillGather.local_rows`).
+    requests: slice
 
 
 @dataclass
@@ -201,10 +284,14 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     its length for the one it does not take is 0, and a selector that takes
     none has no lengths. `fused_ends` are its rows' ends in its 128-row tile.
     The step's query tokens go to query rows query_slots: decode tokens to
-    their own rows, then prefill tokens to their rows in the plan's tiles."""
+    their own rows, then prefill tokens to their rows in the plan's tiles.
+    `table_rows` select the step's requests whose pages `block_table` holds,
+    row by row (one per token when unequal decodes are flattened), so that the
+    core takes the same rows of its own pages."""
 
     num_decodes: int
     decode_rows: int
+    table_rows: torch.Tensor | slice
     query_slots: torch.Tensor
     token_requests: torch.Tensor
     dense_lens: torch.Tensor | None
@@ -254,6 +341,10 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # this builder's layers, hold it.
         context = config.compilation_config.static_forward_context
         self.sdsa_config = context[self.layer_names[0]].sdsa_config
+        # The step's prefill core serves every SDSA layer, an MTP head's too:
+        # if any core is NVFP4, the token core, the one NVFP4 takes.
+        core_dtypes = sdsa_core_cache_dtypes(config)
+        self.prefill_dtype = "nvfp4" if "nvfp4" in core_dtypes else core_dtypes[0]
         # The union core's mask rows, in one buffer that each step's plan holds:
         # every layer on the plan, an MTP head's too, writes its rows there.
         group = union_group(self.heads)
@@ -267,12 +358,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # sample offsets on the host at every build.
         if self.sdsa_config.fused("decode") is not False:
             self.supports_draft_decode_metadata_update = False
-        # Decode context parallelism (sdsa/dcp.py), when this group's caches
-        # are sharded over the DCP ranks.
-        self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
-            config.parallel_config.decode_context_parallel_size > 1
-            and self.kv_cache_spec.dcp_sharded
-        )
+        # Decode context parallelism (sdsa/dcp.py): see SdsaPagesMetadataBuilder.
         if self.dcp_world > 1:
             if self.sdsa_config.fused("decode") is not False:
                 raise NotImplementedError(
@@ -303,7 +389,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             heads=self.heads,
             context=PAGE,
             rows=PAGE,
-            kv_cache_dtype=config.cache_config.cache_dtype,
+            kv_cache_dtype=self.prefill_dtype,
         )
         if small_step_core == "union":
             GROUP_UNION_MASKS_KERNEL.register_warmup(
@@ -335,7 +421,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         rows = int(query_lens[:num_decodes].max()) if num_decodes else 1
         lengths = common.seq_lens[:num_decodes]
         decode_lengths: torch.Tensor | None = lengths
-        table = common.block_table_tensor[:num_decodes]
+        table_rows = slice(None, num_decodes)
         if ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any():
             # Decodes of unequal lengths: each token a one-row decode of its own
             # length, as vLLM's indexer builder flattens them.
@@ -345,7 +431,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             )
             token = torch.arange(num_tokens, device=self.device)
             lengths = lengths[request] - starts[request + 1] + token + 1
-            table, num_decodes, rows = table[request], num_tokens, 1
+            table_rows, num_decodes, rows = request, num_tokens, 1
             decode_lengths = None
         rule = self.sdsa_config.fused("decode")
         fused = _fused(rule, lengths)
@@ -376,17 +462,20 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 context_lens=tuple(seq_lens[requests].tolist()),
                 seq_lens=common.seq_lens[requests],
                 block_table=common.block_table_tensor[requests],
+                table_rows=requests,
                 sample_offsets=self.sample_offsets,
                 mask=self.mask,
                 heads=self.heads,
                 config=self.sdsa_config,
-                kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                kv_cache_dtype=self.prefill_dtype,
             )
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
-            block_table=table,
+            block_table=common.block_table_tensor[table_rows],
+            slot_mapping=self.kernel_page_slots(common),
             num_decodes=num_decodes,
             decode_rows=rows,
+            table_rows=table_rows,
             query_slots=(
                 self.decode_slots[: len(tokens)]
                 if prefill is None
@@ -509,9 +598,11 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                     mask=self.mask[first_token:],
                     heads=self.heads,
                     config=self.sdsa_config,
-                    kv_cache_dtype=self.vllm_config.cache_config.cache_dtype,
+                    kv_cache_dtype=self.prefill_dtype,
                 )
-                dcp_rounds.append(DcpRound(plan, gather, first_token, first_row))
+                dcp_rounds.append(
+                    DcpRound(plan, gather, first_token, first_row, requests)
+                )
                 slots.append(plan.query_slots + count + first_row)
                 first_row += len(plan.query_rows)
             prefill, query_slots = dcp_rounds[0].plan, torch.cat(slots)
@@ -525,6 +616,8 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
             block_table=common.block_table_tensor[:num_reqs],
+            slot_mapping=self.kernel_page_slots(common),
+            table_rows=slice(None, num_reqs),
             num_decodes=groups,
             decode_rows=rows,
             query_slots=query_slots,
@@ -582,17 +675,17 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        # NVFP4 keeps K and V in separate head slots, each its packed values
-        # followed by their block scales.
+        spec = SdsaCoreSpec.from_spec(spec)
+        # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
+        # of its tokens, then their V, each its values, then their block scales.
         if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
             return spec
         return replace(
-            spec,
-            num_head_slots=2 * spec.num_kv_heads,
-            state_content_bytes=nvfp4_kv_cache_full_dim(spec.head_size),
+            spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
         )
 
-    # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update.
+    # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update,
+    # at SdsaPagesMetadata.slot_mapping.
     forward_includes_kv_cache_update: bool = False
 
     @staticmethod
@@ -627,10 +720,7 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # The core reads each layer's pages as one pool of token rows, so the
-        # layer stays outermost and its pages dense. NVFP4 separates the K and
-        # V head slots and swizzles its block scales per head (HND).
-        return (KVCacheLayout.LBHNC,)
+        return SDSA_KV_CACHE_LAYOUTS
 
 
 # The core kernel runs one request per CTA row of its grid (grid z <= 65535).
@@ -913,13 +1003,22 @@ class SdsaAttentionImpl(AttentionImpl):
         slot_mapping: torch.Tensor,
     ) -> None:
         # (B, 1, N, 2*D) -> ((B, N, 1, D), (B, N, 1, D)), as FlashAttention's;
-        # NVFP4 (B, 2, N, C) -> K and V head slots.
+        # NVFP4 (B, 1, N, 2*C) -> (B, 2, N, C): each page's K, then its V.
         if self.nvfp4_kv:
+            kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
             key_cache, value_cache = kv_cache.transpose(1, 2).chunk(2, dim=-2)
         else:
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.head_size, dim=-1
             )
+        # The core's own slots, in its kernel pages: vLLM's slot mapping holds
+        # none for a self-addressed cache (SdsaCoreSpec).
+        metadata = get_forward_context().attn_metadata
+        if metadata is None:
+            return  # no step to write, e.g. a profiling run
+        own = metadata[layer.layer_name]
+        assert isinstance(own, SdsaPagesMetadata)
+        slot_mapping = own.slot_mapping[: len(slot_mapping)]
         ops.reshape_and_cache_flash(
             key,
             value,
@@ -1035,10 +1134,15 @@ class SdsaAttentionImpl(AttentionImpl):
         assert isinstance(indexer, SdsaIndexerMetadata)
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
+        core_table = attn_metadata.block_table
+        # The decode rows' K/V pages: the same rows of the core's own table.
+        decode_table = core_table[indexer.table_rows]
 
         block_scales = None
         if self.nvfp4_kv:
-            # (B, 2, N, C): the K and V head slots, values then block scales.
+            # (B, 1, N, 2*C) -> (B, 2, N, C): each page's K, then its V, each
+            # its values, then their block scales.
+            kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
             key_cache, value_cache = kv_cache.chunk(2, dim=1)
             key_cache, key_scales = nvfp4_split_data_scale(key_cache)
             value_cache, value_scales = nvfp4_split_data_scale(value_cache)
@@ -1089,6 +1193,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 workspace,
                 block_tables,
                 counts,
+                core_table,
                 nvfp4,
             )
             if prefill is None:
@@ -1178,12 +1283,12 @@ class SdsaAttentionImpl(AttentionImpl):
 
         def nvfp4_prefill(plan, kv, scales, first_token, sizes) -> None:
             """NVFP4 prefill core for `plan`'s tokens (the step's tokens from
-            first_token) over the cache pages `kv` / `scales` (`plan`'s block
-            table addresses them): each request's selected keys converted once,
-            its tokens' rows holding key positions; the rows' counts in
-            `sizes`."""
-            # The step's plan, made by its first layer.
-            assert plan.keep_positions
+            first_token) over the cache pages `kv` / `scales` (`plan.core_pages`
+            addresses them): each request's selected keys converted once, its
+            tokens' rows holding key positions; the rows' counts in `sizes`."""
+            # The step's plan, made by its first layer (the token core; this
+            # layer's `plan.run` kept positions).
+            assert plan.core == "token"
             if plan.nvfp4_launches is None:
                 launches, groups = _nvfp4_prefill_launches(
                     plan.query_lens,
@@ -1221,7 +1326,7 @@ class SdsaAttentionImpl(AttentionImpl):
                     plan.unions[first:stop],
                     token_groups[first:stop],
                     requests[begin:end],
-                    plan.block_table,
+                    plan.core_pages(core_table),
                     offsets[begin:end],
                     out=converted,
                     block_tables=block_tables,
@@ -1293,6 +1398,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 (key_cache, value_cache),
                 block_scales,
                 indexer,
+                decode_table,
                 (bmm1_scale, bmm2_scale),
                 output[:decode_tokens].view(shape),
                 (block_tables, converted),
@@ -1330,7 +1436,7 @@ class SdsaAttentionImpl(AttentionImpl):
                         self.topk_indices_buffer[tokens],
                         indexer.token_requests[tokens],
                         group_ids[first:end],
-                        indexer.block_table,
+                        decode_table,
                         decode_offsets[: end - first],
                         out=converted,
                         block_tables=block_tables,
@@ -1356,7 +1462,7 @@ class SdsaAttentionImpl(AttentionImpl):
                         block_scales,
                         self.topk_indices_buffer[tokens],
                         indexer.token_requests[tokens],
-                        indexer.block_table,
+                        decode_table,
                         out=converted,
                         block_tables=block_tables,
                         seq_lens=counts,
@@ -1374,7 +1480,7 @@ class SdsaAttentionImpl(AttentionImpl):
             token_sparse_kv_indices(
                 self.topk_indices_buffer[start:stop],
                 indexer.token_requests[start:stop],
-                indexer.block_table,
+                decode_table,
                 block_tables=block_tables,
                 seq_lens=counts,
                 requests_per_token=split,
@@ -1391,13 +1497,17 @@ class SdsaAttentionImpl(AttentionImpl):
             assert indexer.dcp_rounds and dcp.gather is not None
             blocks = nvfp4_core_token_bytes(self.head_size) if self.nvfp4_kv else None
             for round_ in indexer.dcp_rounds:
+                gather = round_.gather
+                # The core's own pages of the round's local pages.
+                own = core_table[round_.requests][gather.local_rows, gather.local_cols]
                 pages = gather_prefill_pages(
                     dcp.comm,
                     cache_pages,
-                    round_.gather,
+                    gather,
                     dcp.gather,
                     blocks,
                     swizzled_last=self.nvfp4_kv,
+                    pack_pages=own.long(),
                 )
                 first = decode_tokens + round_.first_token
                 if self.nvfp4_kv:  # the cache's (B, 2, N, C) view of the pages
@@ -1431,6 +1541,7 @@ class SdsaAttentionImpl(AttentionImpl):
         kv: tuple[torch.Tensor, torch.Tensor],
         kv_scales: tuple[torch.Tensor, torch.Tensor],
         indexer: SdsaIndexerMetadata,
+        table: torch.Tensor,
         bmm_scales: tuple[float, float],
         out: torch.Tensor,
         scratch: tuple[torch.Tensor, torch.Tensor],
@@ -1441,9 +1552,10 @@ class SdsaAttentionImpl(AttentionImpl):
         from the NVFP4 cache into `out` (BF16, the same shape) with
         sdsa/nvfp4_native.py: each over its Top-K row (its first `lengths`
         entries, if given), with its base-2 LSE into `lse` ([rows, heads]) if
-        given. `scratch` (int32, any) holds the rows' slots and their split
-        partials. False if the kernel cannot run: the layer then converts its
-        keys to FP8 from now on."""
+        given. `table` holds the core's own pages, in the rows the indexer's
+        `token_requests` index. `scratch` (int32, any) holds the rows' slots and
+        their split partials. False if the kernel cannot run: the layer then
+        converts its keys to FP8 from now on."""
         from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
 
         rows = len(query)
@@ -1454,7 +1566,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 kv_scales,
                 self.topk_indices_buffer[:rows],
                 indexer.token_requests[:rows],
-                indexer.block_table,
+                table,
                 *bmm_scales,
                 out,
                 scratch,
@@ -1530,6 +1642,7 @@ class SdsaAttentionImpl(AttentionImpl):
         workspace: torch.Tensor,
         block_tables: torch.Tensor,
         counts: torch.Tensor,
+        core_table: torch.Tensor,
         nvfp4: "_Nvfp4Scratch | None" = None,
     ) -> None:
         """The decode rows under DCP (sdsa/dcp.py): every row attends with all
@@ -1591,7 +1704,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 token_sparse_kv_indices(
                     self.topk_indices_buffer[start:stop],
                     indexer.token_requests[start:stop],
-                    indexer.block_table,
+                    core_table,  # the core's own pages, rows as the indexer's
                     block_tables=block_tables,
                     seq_lens=counts,
                     requests_per_token=split,
@@ -1606,6 +1719,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 kv,
                 nvfp4.block_scales,
                 indexer,
+                core_table,
                 nvfp4.bmm_scales,
                 out,
                 (block_tables, nvfp4.converted),
@@ -1641,7 +1755,7 @@ class SdsaAttentionImpl(AttentionImpl):
                         self.topk_indices_buffer[tokens],
                         indexer.token_requests[tokens],
                         nvfp4.group_ids[first:end],
-                        indexer.block_table,
+                        core_table,
                         nvfp4.decode_offsets[: end - first],
                         max_capacity=nvfp4.decode_region,
                         group_base=first,
@@ -1661,7 +1775,7 @@ class SdsaAttentionImpl(AttentionImpl):
                         self.topk_indices_buffer[tokens],
                         nvfp4.group_ids[tokens],
                         indexer.token_requests[tokens],
-                        indexer.block_table,
+                        core_table,
                         dcp.row_offsets[: tokens.stop - start],
                         max_capacity=top_k,
                         group_base=start,
