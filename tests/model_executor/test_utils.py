@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -25,6 +26,9 @@ from vllm.model_executor.utils import (
     retire_parameter,
     set_kernel_parameter,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
 
 
 @pytest.fixture
@@ -545,7 +549,7 @@ def test_refill_derived(held: bool, shape: tuple[int, int], in_place: bool) -> N
     assert not dict(layer.named_parameters())
 
 
-def _kept_across_reruns(experts_cls: type, init) -> bool:
+def _kept_across_reruns(experts_cls: "type[FusedMoEExperts]", init) -> bool:
     """Whether two reruns, each building new experts (set up by `init`) and
     keeping constants on one layer, leave the second holding the first's
     tensors."""
