@@ -7,7 +7,7 @@ subpackages; add new kernels and selectors here too.
 """
 
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import torch
 
@@ -69,6 +69,9 @@ from vllm.model_executor.kernels.linear.fp8.pytorch import (
 )
 from vllm.model_executor.kernels.linear.fp8.rocm import (
     ROCmFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.rocm_gfx1151 import (
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.triton import (
     TritonFp8BlockLinearKernel,
@@ -136,9 +139,6 @@ from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
 from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
     RDNAHybridW4A16LinearKernel,
 )
-from vllm.model_executor.kernels.linear.mixed_precision.rdna_w8a16 import (
-    RDNAW8A16LinearKernel,
-)
 from vllm.model_executor.kernels.linear.mixed_precision.triton_w4a16 import (
     TritonW4A16LinearKernel,
 )
@@ -158,9 +158,6 @@ from vllm.model_executor.kernels.linear.mxfp4.aiter import (
 )
 from vllm.model_executor.kernels.linear.mxfp4.b12x import (
     B12xMxFp4LinearKernel,
-)
-from vllm.model_executor.kernels.linear.mxfp4.cpu import (
-    CPUMxFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp4.emulation import (
     EmulationMxfp4LinearKernel,
@@ -552,6 +549,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         BlockWiseTorchFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        RocmGfx1151SkinnyFp8BlockScaledMMKernel,
         AiterFp8BlockLinearKernel,
         TritonFp8BlockLinearKernel,
     ],
@@ -599,7 +597,6 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.ROCM: [
         RDNA3W4A16LinearKernel,
         RDNAHybridW4A16LinearKernel,
-        RDNAW8A16LinearKernel,
         TritonW4A16LinearKernel,
         ConchLinearKernel,
         ExllamaLinearKernel,
@@ -688,9 +685,6 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
         EmulationMxfp4LinearKernel,
-    ],
-    PlatformEnum.CPU: [
-        CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUMxFp4LinearKernel,
@@ -880,7 +874,7 @@ def init_fp8_linear_kernel(
     input_dtype: torch.dtype,
     out_dtype: torch.dtype,
     weight_shape: tuple[int, int],
-    force_kernel: type[Fp8LinearKernel] | None = None,
+    force_kernel: type[Fp8LinearKernel | Fp8BlockLinearKernel] | None = None,
     module_name: str | None = None,
 ) -> Fp8LinearKernel | Fp8BlockLinearKernel:
     # TODO: migrate to oracle base method.
@@ -932,13 +926,35 @@ def init_fp8_linear_kernel(
                 ],
             )
 
+        if kernel_type is RocmGfx1151SkinnyFp8BlockScaledMMKernel:
+            original_kernels = {
+                platform: [
+                    cls
+                    for cls in kernels
+                    if cls is not RocmGfx1151SkinnyFp8BlockScaledMMKernel
+                ]
+                for platform, kernels in _POSSIBLE_FP8_BLOCK_KERNELS.items()
+            }
+            fallback_type = choose_scaled_mm_linear_kernel(
+                config=scaled_mm_linear_kernel_config,
+                possible_kernels=original_kernels,  # type: ignore[arg-type]
+                quantization="fp8_block_w8a8",
+                activation_quant_key=activation_quant_key,
+            )
+            fallback_block_kernel_type = cast(type[Fp8BlockLinearKernel], fallback_type)
+            return kernel_type(
+                scaled_mm_linear_kernel_config,
+                fallback_type=fallback_block_kernel_type,
+            )
+
         return kernel_type(
             scaled_mm_linear_kernel_config,
         )
 
     else:
+        fp8_force_kernel = cast(type[Fp8LinearKernel] | None, force_kernel)
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm():
-            force_kernel = _batch_invariant_fp8_kernel(
+            fp8_force_kernel = _batch_invariant_fp8_kernel(
                 TritonFp8LinearKernel,
                 scaled_mm_linear_kernel_config,
                 "fp8_w8a8",
@@ -948,7 +964,7 @@ def init_fp8_linear_kernel(
             config=scaled_mm_linear_kernel_config,
             possible_kernels=_POSSIBLE_FP8_KERNELS,  # type: ignore[arg-type]
             quantization="fp8_w8a8",
-            force_kernel=force_kernel,
+            force_kernel=fp8_force_kernel,
             activation_quant_key=activation_quant_key,
         )
         if module_name:
@@ -959,7 +975,8 @@ def init_fp8_linear_kernel(
                 scope="global",
             )
 
-        return kernel_type(
+        fp8_kernel_type = cast(type[Fp8LinearKernel], kernel_type)
+        return fp8_kernel_type(
             scaled_mm_linear_kernel_config,
             layer_param_names=[
                 "weight",
@@ -1226,10 +1243,7 @@ def init_mxfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
 
-    if envs.VLLM_BATCH_INVARIANT and platform in (
-        PlatformEnum.CUDA,
-        PlatformEnum.ROCM,
-    ):
+    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
         possible = [k for k in possible if k.supports_batch_invariance()]
 
     # Apply --linear-backend filtering when set.
@@ -1548,6 +1562,7 @@ __all__ = [
     "PerTensorTorchFp8LinearKernel",
     "RowWiseTorchFp8LinearKernel",
     "ROCmFp8LinearKernel",
+    "RocmGfx1151SkinnyFp8BlockScaledMMKernel",
     "TritonInt8LinearKernel",
     "ZentorchInt8LinearKernel",
     "ZentorchWNA16LinearKernel",
@@ -1559,7 +1574,6 @@ __all__ = [
     "Dynamic4bitLinearKernel",
     "ExllamaLinearKernel",
     "RDNAHybridW4A16LinearKernel",
-    "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
     "TritonW4A16LinearKernel",

@@ -10,6 +10,8 @@ import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.kernels.linear import (
+    Fp8BlockLinearKernel,
+    Fp8LinearKernel,
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
 )
@@ -258,8 +260,14 @@ class Fp8LinearMethod(LinearMethodBase):
 
     supports_pre_processed_weights = True
 
-    def __init__(self, quant_config: Fp8Config):
+    def __init__(
+        self,
+        quant_config: Fp8Config,
+        *,
+        force_kernel: type[Fp8LinearKernel | Fp8BlockLinearKernel] | None = None,
+    ):
         self.quant_config = quant_config
+        self.force_kernel = force_kernel
         self.is_scale_e8m0 = getattr(quant_config, "is_scale_e8m0", False)
         self.out_dtype = torch.get_default_dtype()
         self.input_dtype = get_current_vllm_config().model_config.dtype
@@ -369,6 +377,7 @@ class Fp8LinearMethod(LinearMethodBase):
             weight_shape=layer.weight.shape,
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
+            force_kernel=self.force_kernel,
             module_name=self.__class__.__name__,
         )
 

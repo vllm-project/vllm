@@ -8,16 +8,20 @@ Run `pytest tests/kernels/quantization/test_scaled_mm_kernel_selection.py`.
 import inspect
 import sys
 from abc import ABC
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+import vllm._custom_ops as ops
+import vllm.envs as envs
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
+    AiterFp8BlockLinearKernel,
     AiterInt8LinearKernel,
     CPUInt8LinearKernel,
     Fp8BlockLinearKernel,
@@ -26,6 +30,8 @@ from vllm.model_executor.kernels.linear import (
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+    TritonFp8BlockLinearKernel,
     TritonInt8LinearKernel,
     XPUFp8BlockLinearKernel,
     XPUFp8W8A16BlockLinearKernel,
@@ -37,6 +43,9 @@ from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
     register_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.fp8.block_base import (
+    FP8BlockParams,
+)
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
@@ -47,6 +56,52 @@ from vllm.platforms import PlatformEnum, current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
 
 pytestmark = pytest.mark.cpu_test
+
+
+def _make_cpu_block_layer(
+    *, n: int, k: int, scale_dtype: torch.dtype
+) -> torch.nn.Module:
+    fp8 = torch.float8_e4m3fn
+    weight_scale = torch.rand(n // 128, k // 128, dtype=torch.float32) * 0.05 + 0.01
+    weight = torch.clamp(
+        torch.randn(n, k, dtype=torch.float32)
+        / weight_scale.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1),
+        -200.0,
+        200.0,
+    ).to(fp8)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+    layer.weight_scale_inv = torch.nn.Parameter(
+        weight_scale.to(scale_dtype), requires_grad=False
+    )
+    layer.input_scale = None
+    layer.input_scale_ub = None
+    return layer
+
+
+def _make_cpu_activation(m: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    fp8 = torch.float8_e4m3fn
+    activation_scale = torch.rand(m, k // 128, dtype=torch.float32) * 0.05 + 0.01
+    activation = torch.clamp(
+        torch.randn(m, k, dtype=torch.float32)
+        / activation_scale.repeat_interleave(128, dim=1),
+        -200.0,
+        200.0,
+    ).to(fp8)
+    return activation.contiguous(), activation_scale.contiguous()
+
+
+def _blockscale_reference_cpu(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    a_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+) -> torch.Tensor:
+    a_dequant = a.float() * a_scale.repeat_interleave(128, dim=1)
+    w_dequant = w.float() * w_scale.repeat_interleave(128, dim=0).repeat_interleave(
+        128, dim=1
+    )
+    return (a_dequant @ w_dequant.t()).to(torch.bfloat16)
 
 
 def test_auto_linear_backend_is_unchanged_without_overrides():
@@ -118,6 +173,253 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+@patch.object(
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+    "is_supported",
+    return_value=(True, None),
+)
+@patch.object(AiterFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch.object(TritonFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+@pytest.mark.parametrize(
+    ("backend", "expected_kernel"),
+    [
+        ("auto", RocmGfx1151SkinnyFp8BlockScaledMMKernel),
+        ("aiter", AiterFp8BlockLinearKernel),
+        ("triton", TritonFp8BlockLinearKernel),
+    ],
+)
+def test_fp8_block_linear_backend_override_controls_generic_selector(
+    platform_mock,
+    _triton_supported,
+    _aiter_supported,
+    _skinny_supported,
+    backend,
+    expected_kernel,
+):
+    platform_mock._enum = PlatformEnum.ROCM
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+
+    with set_current_vllm_config(config):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_quant_key=kFp8Static128BlockSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(1536, 4096),
+        )
+
+    assert type(kernel) is expected_kernel
+
+
+@patch.object(
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+    "is_supported",
+    return_value=(True, None),
+)
+@patch.object(AiterFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch.object(TritonFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+@pytest.mark.parametrize(
+    ("aiter_supported_shape", "expected_fallback"),
+    [
+        (True, AiterFp8BlockLinearKernel),
+        (False, TritonFp8BlockLinearKernel),
+    ],
+)
+def test_fp8_block_generic_skinny_resolves_original_upstream_fallback(
+    platform_mock,
+    _triton_supported,
+    _aiter_supported,
+    _skinny_supported,
+    aiter_supported_shape,
+    expected_fallback,
+):
+    platform_mock._enum = PlatformEnum.ROCM
+    platform_mock.is_rocm.return_value = True
+    platform_mock.is_fp8_fnuz.return_value = False
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="auto"))
+
+    with (
+        patch.object(
+            RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+            "can_implement",
+            return_value=(True, None),
+        ),
+        patch.object(
+            AiterFp8BlockLinearKernel,
+            "can_implement",
+            return_value=(
+                (True, None)
+                if aiter_supported_shape
+                else (False, "not in the aiter Triton blockscale tuned list")
+            ),
+        ),
+        patch.object(
+            TritonFp8BlockLinearKernel,
+            "can_implement",
+            return_value=(True, None),
+        ),
+        set_current_vllm_config(config),
+    ):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_quant_key=kFp8Static128BlockSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(1536, 4096),
+        )
+
+    assert type(kernel) is RocmGfx1151SkinnyFp8BlockScaledMMKernel
+    assert type(kernel._fallback) is expected_fallback
+
+
+@patch.object(
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+    "is_supported",
+    return_value=(True, None),
+)
+@patch.object(AiterFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch.object(TritonFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_fp8_block_generic_skinny_triton_fallback_upcasts_e8m0_scales(
+    platform_mock,
+    _triton_supported,
+    _aiter_supported,
+    _skinny_supported,
+):
+    platform_mock._enum = PlatformEnum.ROCM
+    platform_mock.is_rocm.return_value = True
+    platform_mock.is_fp8_fnuz.return_value = False
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="auto"))
+
+    with (
+        patch.object(
+            AiterFp8BlockLinearKernel,
+            "can_implement",
+            return_value=(False, "untuned"),
+        ),
+        patch.object(
+            TritonFp8BlockLinearKernel,
+            "can_implement",
+            return_value=(True, None),
+        ),
+        set_current_vllm_config(config),
+    ):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_quant_key=kFp8Static128BlockSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(4096, 12288),
+        )
+
+    assert type(kernel) is RocmGfx1151SkinnyFp8BlockScaledMMKernel
+    assert type(kernel._fallback) is TritonFp8BlockLinearKernel
+
+    layer = _make_cpu_block_layer(n=4096, k=12288, scale_dtype=torch.float8_e8m0fnu)
+    with patch.object(envs, "VLLM_ROCM_FP8_PADDING", False):
+        kernel.process_weights_after_loading(layer)
+
+    params = FP8BlockParams.from_layer(layer)
+    assert params.block_scale.dtype == torch.float32
+    assert params.block_scale_attr == FP8BlockParams.WEIGHT_SCALE_INV
+
+
+@patch.object(
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+    "is_supported",
+    return_value=(True, None),
+)
+@patch.object(AiterFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch.object(TritonFp8BlockLinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+@pytest.mark.parametrize("m,expects_native", [(5, True), (6, False)])
+def test_fp8_block_generic_skinny_triton_fallback_dispatches_with_e8m0_scales(
+    platform_mock,
+    _triton_supported,
+    _aiter_supported,
+    _skinny_supported,
+    m,
+    expects_native,
+):
+    platform_mock._enum = PlatformEnum.ROCM
+    platform_mock.is_rocm.return_value = True
+    platform_mock.is_fp8_fnuz.return_value = False
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="auto"))
+
+    with (
+        patch.object(
+            AiterFp8BlockLinearKernel,
+            "can_implement",
+            return_value=(False, "untuned"),
+        ),
+        patch.object(
+            TritonFp8BlockLinearKernel,
+            "can_implement",
+            return_value=(True, None),
+        ),
+        set_current_vllm_config(config),
+    ):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_quant_key=kFp8Static128BlockSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(4096, 12288),
+        )
+
+    assert type(kernel) is RocmGfx1151SkinnyFp8BlockScaledMMKernel
+    assert type(kernel._fallback) is TritonFp8BlockLinearKernel
+
+    layer = _make_cpu_block_layer(n=4096, k=12288, scale_dtype=torch.float8_e8m0fnu)
+    with patch.object(envs, "VLLM_ROCM_FP8_PADDING", False):
+        kernel.process_weights_after_loading(layer)
+
+    params = FP8BlockParams.from_layer(layer)
+    launch = SimpleNamespace(
+        waves=16,
+        y_tile=8,
+        k_waves=4,
+        grid_size=1,
+        staging="packed-fp8",
+        pipeline=False,
+    )
+    kernel._launch_budget = 1
+    kernel._skinny_launches = (launch,) * 5
+
+    native_calls = []
+    fallback_calls = []
+
+    def traced_native(B, A, As, Bs, cu_count, **kwargs):
+        native_calls.append((int(A.shape[0]), Bs.dtype))
+        return _blockscale_reference_cpu(A, B, As, Bs)
+
+    def traced_fallback(self, A, B, As, Bs):
+        fallback_calls.append((int(A.shape[0]), Bs.dtype))
+        return _blockscale_reference_cpu(A, B, As, Bs)
+
+    with (
+        patch.object(ops, "wvSplitKQBlockScaleConfigured", traced_native),
+        patch.object(
+            TritonFp8BlockLinearKernel, "apply_block_scaled_mm", traced_fallback
+        ),
+    ):
+        a, a_scale = _make_cpu_activation(m, 12288)
+        actual = kernel.apply_block_scaled_mm(
+            a, params.weight, a_scale, params.block_scale
+        )
+
+    expected = _blockscale_reference_cpu(a, params.weight, a_scale, params.block_scale)
+    assert torch.equal(actual, expected)
+    if expects_native:
+        assert native_calls == [(m, torch.float32)]
+        assert fallback_calls == []
+    else:
+        assert native_calls == []
+        assert fallback_calls == [(m, torch.float32)]
 
 
 def test_is_supported_is_abstract():
