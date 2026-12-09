@@ -896,6 +896,100 @@ def test_qsa_sparse_paged_attention_matches_reference(
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize(
+    "num_rows,num_query_heads,num_kv_heads",
+    [
+        # Few programs take the split-K profiles, many programs take one split.
+        pytest.param(8, 16, 2, id="tp1_p16"),
+        pytest.param(300, 16, 2, id="tp1_p600"),
+        pytest.param(1100, 8, 1, id="tp2_p1100"),
+    ],
+)
+def test_qsa_sparse_paged_attention_skips_selection_padding(
+    num_rows: int,
+    num_query_heads: int,
+    num_kv_heads: int,
+    kv_dtype: str,
+) -> None:
+    """Prefill rows select fewer tokens than the selection width.
+
+    The rows of one request start at position 0, so a row selects its causal
+    prefix and -1 pads the rest of the width. Some rows also have a -1 hole
+    before their last valid index, and one padding row selects nothing. The
+    kernel must attend to every valid index and to no padding.
+    """
+    torch.manual_seed(3)
+    head_dim = 256
+    page_size = 64
+    indexer_budget = 2048
+    indexer_compress_ratio = 4
+    selection_width = indexer_budget + indexer_compress_ratio - 1
+    dtype = torch.bfloat16
+    num_cache_blocks = math.ceil(num_rows / page_size) + 1
+    q = torch.randn(num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype)
+    kv_cache = torch.randn(
+        num_cache_blocks,
+        page_size,
+        num_kv_heads,
+        2 * head_dim,
+        device="cuda",
+        dtype=dtype,
+    )
+    if kv_dtype == "fp8":
+        kv_cache = kv_cache.to(current_platform.fp8_dtype())
+        k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+        ref_k, ref_v = k_cache.float(), v_cache.float()
+    else:
+        k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+        ref_k, ref_v = k_cache, v_cache
+    block_table = (
+        torch.randperm(num_cache_blocks, device="cuda").unsqueeze(0).to(torch.int32)
+    )
+    token_to_req = torch.zeros(num_rows, device="cuda", dtype=torch.int32)
+    # The last row is padding: it has no request and no selection.
+    token_to_req[-1] = -1
+
+    columns = torch.arange(selection_width, device="cuda", dtype=torch.int32)
+    positions = torch.arange(num_rows, device="cuda", dtype=torch.int32)
+    # Row r selects tokens 0..r in a shuffled order, then -1 to the end.
+    logical_indices = torch.where(
+        columns.unsqueeze(0) <= positions.unsqueeze(1),
+        columns.unsqueeze(0),
+        -1,
+    )
+    order = torch.randperm(selection_width, device="cuda")
+    for row in range(num_rows):
+        valid = int(positions[row]) + 1
+        logical_indices[row, :valid] = logical_indices[row, order[order < valid]]
+    # A hole before the last valid index of every seventh row.
+    holes = positions[(positions % 7 == 0) & (positions >= 8)].long()
+    logical_indices[holes, 3] = -1
+    logical_indices[-1] = -1
+    logical_indices = logical_indices.contiguous()
+
+    actual = qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        ref_k,
+        ref_v,
+        logical_indices,
+        block_table,
+        token_to_req.clamp(min=0),
+        q.shape[-1] ** -0.5,
+    )
+    expected[-1] = 0
+
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
 def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:

@@ -367,6 +367,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -395,6 +396,24 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Dynamic bounds avoid padded main-loop iterations for uneven splits.
     split_tile_start = split_id * NUM_TILES // NUM_SPLITS
     split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    # The valid indices of a row come first. -1 pads the rest of the selection
+    # width, which is TOPK wide for every row. Find the end of the last valid
+    # index in the columns of this split, so that the loop does not read and
+    # score the padding. The scan reads only the index columns that the loop
+    # reads.
+    row_end = 0
+    for scan_start in range(
+        split_tile_start * BLOCK_N, split_tile_end * BLOCK_N, SCAN_BLOCK
+    ):
+        scan_columns = scan_start + tl.arange(0, SCAN_BLOCK)
+        scan_tokens = tl.load(
+            indices_ptr + row * stride_indices_row + scan_columns,
+            mask=(scan_columns < TOPK) & (scan_columns < split_tile_end * BLOCK_N),
+            other=-1,
+        )
+        scan_end = tl.where(scan_tokens >= 0, scan_columns + 1, 0)
+        row_end = tl.maximum(row_end, tl.max(scan_end, axis=0))
+    split_tile_end = tl.minimum(split_tile_end, tl.cdiv(row_end, BLOCK_N))
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
@@ -1345,6 +1364,7 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
+        SCAN_BLOCK=256,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )
