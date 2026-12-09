@@ -8,7 +8,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 
-use crate::routes::openai::utils::types::{VllmXargs, deserialize_text_or_list};
+use crate::routes::openai::utils::types::{
+    VllmXargs, deserialize_request_top_k, deserialize_text_or_list,
+};
 
 #[derive(Debug, Deserialize)]
 pub(in crate::routes) struct MessagesInput {
@@ -31,6 +33,7 @@ pub(in crate::routes) struct MessagesRequest {
     pub(super) min_tokens: Option<u32>,
     pub(super) temperature: Option<f32>,
     pub(super) top_p: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_request_top_k")]
     pub(super) top_k: Option<u32>,
     pub(super) stop_sequences: Option<Vec<String>>,
     pub(super) stream: Option<bool>,
@@ -45,6 +48,10 @@ pub(in crate::routes) struct MessagesRequest {
 }
 
 impl MessagesRequest {
+    pub(in crate::routes) fn model(&self) -> &str {
+        &self.input.model
+    }
+
     pub(super) fn media_modalities(&self) -> impl Iterator<Item = MmModality> + '_ {
         self.input.messages.iter().filter_map(|message| {
             let InputMessage::User {
@@ -215,7 +222,7 @@ pub(super) struct ToolChoice {
     #[serde(flatten)]
     pub(super) kind: ToolChoiceKind,
     #[serde(default)]
-    pub(super) disable_parallel_tool_use: bool,
+    pub(super) disable_parallel_tool_use: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
