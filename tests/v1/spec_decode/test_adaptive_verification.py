@@ -89,11 +89,13 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
         manager.query_start_loc = torch.empty(3, dtype=torch.int32)
         manager._draft_survival = None
         manager._copy_admitted_drafts_to_host = False
+        # Batch rows use slots [1, 0] and have different non-draft counts.
+        slots = np.array([1, 0], dtype=np.int32)
         num_tokens = manager.get_num_tokens(
-            ["low", "high"], np.array([2, 2]), np.array([1, 1]), np.arange(2)
+            np.array([3, 2], dtype=np.int32), np.ones(2, dtype=np.int32), slots
         )
         cu_num_logits, query_start_loc, *_ = manager.reallocate_drafts(
-            ["low", "high"], torch.arange(2)
+            torch.from_numpy(slots)
         )
         layouts: list = [None] * world_size
         dist.all_gather_object(
@@ -106,17 +108,17 @@ def tp_consensus_worker(rank: int, world_size: int, store: str) -> None:
     down = np.nextafter(np.float32(0.5), np.float32(0))
     # Budget: accepted/cost of 0 and 1 drafts tie at exactly 0.5.
     stale = np.array([[up if rank == 0 else down], [0.1]], dtype=np.float32)
-    budget_layouts = layout(stale, stale, [1, 1, 1, 1.25, 100])
+    budget_layouts = layout(stale, stale, [1, 1, 1, 1, 1.25, 100])
     # Boundaries: same budget (1 of 2 drafts), but the requests' current
     # confidences swap order, so each rank would admit a different draft.
     stale = np.full((2, 1), 0.5, dtype=np.float32)
     current = np.array([[up], [down]] if rank == 0 else [[down], [up]])
-    boundary_layouts = layout(stale, current, [1, 1, 1, 1, 100])
+    boundary_layouts = layout(stale, current, [1, 1, 1, 1, 1, 100])
 
     parallel_state._TP.destroy()
     dist.destroy_process_group()
     for layouts in (budget_layouts, boundary_layouts):
-        assert all(layout == layouts[0] for layout in layouts), layouts
+        assert layouts == [(4, [0, 1, 3], [0, 2, 4])] * world_size
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -330,15 +332,10 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
         np.array([1.0, 1.0, 1.0, 1.25, 100.0]),
     )
 
-    manager.get_num_tokens(
-        ["high", "low"], np.array([3, 1]), np.array([2, 0]), np.array([1, 0])
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 1]), np.array([2, 0]), np.array([1, 0])
     )
-    assert manager._batch_budget is not None
-    valid_drafts, num_non_draft_tokens, draft_budget = manager._batch_budget
-
-    assert draft_budget == 1
-    assert valid_drafts == {"low": 0, "high": 2}
-    assert num_non_draft_tokens == {"low": 1, "high": 1}
+    assert num_tokens == 3  # Two non-draft tokens and one admitted draft.
 
 
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
@@ -392,9 +389,7 @@ def test_compact_batch_preserves_totals_and_bounds():
     manager.req_states.prefill_len.np = np.array([0, 0, 60], dtype=np.int32)
     scheduled = np.array([3, 3, 40], dtype=np.int32)
     drafts = np.array([2, 2, 0], dtype=np.int32)
-    num_tokens = manager.get_num_tokens(
-        ["low", "high", "prefill"], scheduled, drafts, np.arange(3)
-    )
+    num_tokens = manager.get_num_tokens(scheduled, drafts, np.arange(3))
     cu_num_logits_np = np.array([0, 3, 6, 7], dtype=np.int32)
     compacted, _ = manager.compact_batch(drafts, scheduled, cu_num_logits_np)
 
@@ -412,9 +407,7 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
         np.ones(7),
     )
     manager._max_total_logits = 3  # 2 bonus logits + at most 1 draft
-    manager.get_num_tokens(
-        ["low", "high"], np.array([3, 3]), np.array([2, 2]), np.arange(2)
-    )
+    manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
     assert manager._batch_budget is not None
     _, _, draft_budget = manager._batch_budget
     assert draft_budget <= 1
@@ -440,7 +433,7 @@ def test_zero_budget_rebuilds_cpu_cu_num_logits():
 
     scheduled = np.array([3, 3, 40], dtype=np.int32)
     drafts = np.array([2, 2, 0], dtype=np.int32)
-    manager.get_num_tokens(["low", "high", "prefill"], scheduled, drafts, np.arange(3))
+    manager.get_num_tokens(scheduled, drafts, np.arange(3))
     assert manager._batch_budget is not None
     _, _, draft_budget = manager._batch_budget
     assert draft_budget == 0

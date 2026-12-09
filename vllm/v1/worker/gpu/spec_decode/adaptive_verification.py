@@ -248,7 +248,7 @@ class AdaptiveVerificationManager:
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
-        self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
+        self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -406,7 +406,6 @@ class AdaptiveVerificationManager:
 
     def get_num_tokens(
         self,
-        req_ids: list[str],
         scheduled_tokens: np.ndarray,
         scheduled_drafts: np.ndarray,
         slots: np.ndarray,
@@ -414,10 +413,10 @@ class AdaptiveVerificationManager:
         """Token count once the draft budget is trimmed to fit.
 
         Stashes the chosen budget in `_batch_budget` for the compaction and
-        reallocation that follow in the same step.
+        reallocation that follow in the same batch order.
         """
         assert self.cost_tables is not None
-        num_reqs = len(req_ids)
+        num_reqs = scheduled_tokens.shape[0]
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
@@ -446,22 +445,10 @@ class AdaptiveVerificationManager:
                 + 1
             ]
         )
-        num_drafts_per_req = {
-            req_id: int(num_drafts)
-            for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
-        }
-        num_non_draft_tokens_per_req = {
-            req_id: int(num_tokens)
-            for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
-        }
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
-        self._batch_budget = (
-            num_drafts_per_req,
-            num_non_draft_tokens_per_req,
-            draft_budget,
-        )
+        self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
         return num_non_draft_tokens_total + draft_budget
 
     def compact_batch(
@@ -505,25 +492,15 @@ class AdaptiveVerificationManager:
         return num_non_draft_tokens + draft_lens_cpu, cu_num_logits_np
 
     def reallocate_drafts(
-        self, req_ids: list[str], idx_mapping: torch.Tensor
+        self, idx_mapping: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, int, AdmittedDraftCounts | None]:
         """The admitted draft counts are None unless copy_admitted_drafts_to_host
         is set and the budget binds; otherwise the host counts are already exact.
         """
         batch_budget, self._batch_budget = self._batch_budget, None
         assert batch_budget is not None
-        num_drafts_per_req, num_non_draft_tokens_per_req, draft_budget = batch_budget
+        scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
         num_reqs = idx_mapping.shape[0]
-        scheduled_drafts = np.fromiter(
-            (num_drafts_per_req[req_id] for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
-        num_non_draft_tokens = np.fromiter(
-            (num_non_draft_tokens_per_req[req_id] for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
 
         # Rank draft slots by survival probability and admit the best prefix.
