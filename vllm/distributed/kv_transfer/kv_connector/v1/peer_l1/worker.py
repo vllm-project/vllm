@@ -9,6 +9,8 @@ import socket
 from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
+from time import monotonic
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -16,6 +18,7 @@ import torch.distributed as dist
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.distributed import get_dp_group
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.hashing import get_hash_fn_by_name
@@ -27,13 +30,18 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.simple_kv_offload.cuda_mem_ops import _resolve_max_batch_descriptors
 
-from .config import kv_events_endpoint
+from .async_load import AsyncReceives
+from .config import PeerL1Config, kv_events_endpoint
 from .data import PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
 from .ranges import GEOMETRY_VERSION, ByteRanges, RangePlan, expand_geometry
 from .session import CREDENTIAL_BYTES, ipc_endpoint
 from .stats import PeerL1Stats
 
 logger = init_logger(__name__)
+_DEFAULT_CONFIG = PeerL1Config()
+
+if TYPE_CHECKING:
+    from .rdma import RdmaReadMover
 
 
 def _digest(*parts: object) -> str:
@@ -44,7 +52,10 @@ def memory_descriptor(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
     kv_caches: KVCacheViews,
+    peer_config: PeerL1Config = _DEFAULT_CONFIG,
 ) -> PeerMemory:
+    transfer = vllm_config.kv_transfer_config
+    assert transfer is not None and transfer.engine_id is not None
     rank = vllm_config.parallel_config.data_parallel_rank
     layout = (
         KVCacheLayout[kv_cache_config.kv_cache_layout]
@@ -64,7 +75,7 @@ def memory_descriptor(
     backing_bytes = kv_caches.memory.base_tensors[0].nbytes
     runs = expand_geometry(geometry, layout, kv_cache_config.num_blocks, backing_bytes)
     compatibility = _digest(
-        vllm_config.model_config.model,
+        peer_config.kv_compatibility_id or vllm_config.model_config.model,
         vllm_config.model_config.revision,
         vllm_config.model_config.dtype,
         layout.name,
@@ -85,14 +96,19 @@ def memory_descriptor(
     )
     return PeerMemory(
         rank=rank,
-        endpoint=ipc_endpoint(),
-        kv_events_endpoint=kv_events_endpoint(vllm_config),
+        endpoint=peer_config.endpoint(rank)
+        if peer_config.instance_id
+        else ipc_endpoint(),
+        ipc_endpoint=ipc_endpoint() if peer_config.instance_id else "",
+        kv_events_endpoint=kv_events_endpoint(vllm_config, peer_config.host),
         epoch=epoch,
         host=socket.gethostname(),
         compatibility=compatibility,
         num_blocks=kv_cache_config.num_blocks,
         geometry=geometry,
         handles={},
+        instance_id=peer_config.instance_id or transfer.engine_id,
+        kv_compatibility_id=peer_config.kv_compatibility_id,
         layout=layout.name,
         backing_bytes=backing_bytes,
         hash_settings=hash_settings,
@@ -100,7 +116,7 @@ def memory_descriptor(
 
 
 def validated_members(
-    gathered: list[PeerMemory | None], *, rank: int
+    gathered: list[PeerMemory | None], *, rank: int, derive_instance_id: bool = False
 ) -> list[PeerMemory]:
     members = []
     for member in gathered:
@@ -113,23 +129,40 @@ def validated_members(
         members
     ):
         raise ValueError("Peer L1 DP handshake must include every rank exactly once.")
+    if derive_instance_id:
+        if any(m.kv_compatibility_id for m in members):
+            raise ValueError(
+                "Peer L1 ranks disagree on whether to derive the instance ID."
+            )
+        # The gather defines this instance; engine IDs intentionally differ by DP rank.
+        instance = next(m.instance_id for m in members if m.rank == 0)
+        members = [replace(m, instance_id=instance) for m in members]
     local = next(m for m in members if m.rank == rank)
     for member in members:
         if member.compatibility != local.compatibility:
             raise ValueError(
                 "Peer L1 KV geometry or model compatibility differs across ranks."
             )
-        if member.hash_settings != local.hash_settings:
-            raise ValueError("Peer L1 prefix hash settings differ across ranks.")
+        if (
+            member.instance_id != local.instance_id
+            or member.hash_settings != local.hash_settings
+        ):
+            raise ValueError(
+                "Peer L1 instance IDs or prefix hash settings differ across ranks."
+            )
     return members
 
 
 def exchange_handshake(
     local: PeerMemory,
+    credential: bytes = b"",
     *,
+    derive_instance_id: bool = False,
     group: dist.ProcessGroup | None = None,
 ) -> PeerHandshake:
-    proposed = secrets.token_bytes(CREDENTIAL_BYTES) if local.rank == 0 else b""
+    proposed = credential or (
+        secrets.token_bytes(CREDENTIAL_BYTES) if local.rank == 0 else b""
+    )
     world = dist.get_world_size(group) if group is not None else 1
     gathered: list[tuple[PeerMemory, bytes] | None] = [None] * world
     if world > 1:
@@ -142,6 +175,7 @@ def exchange_handshake(
     members = validated_members(
         [member for member, _ in entries],
         rank=local.rank,
+        derive_instance_id=derive_instance_id,
     )
     secret = next(value for member, value in entries if member.rank == 0)
     if len(secret) != CREDENTIAL_BYTES or any(
@@ -220,13 +254,21 @@ def _warn_if_rocm_copy_queue_shared() -> None:
 
 
 class PeerWorker:
+    """The model thread submits IPC copies and checks receive results.
+
+    A separate I/O thread posts RDMA reads once the target writes finish.
+    """
+
     def __init__(
         self,
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
+        *,
+        peer_config: PeerL1Config = _DEFAULT_CONFIG,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
+        self.peer_config = peer_config
         if (
             vllm_config.cache_config.prefix_caching_hash_algo.startswith("xxhash")
             and "PYTHONHASHSEED" not in os.environ
@@ -237,6 +279,10 @@ class PeerWorker:
             )
         self.rank = vllm_config.parallel_config.data_parallel_rank
         self._stats = PeerL1Stats()
+        self._receives = AsyncReceives(self._stats, self._retire)
+        self._rdma: RdmaReadMover | None = None
+        self._received_at: float | None = None
+        self._async_step = 0
         # Raw copy pointers do not retain imported IPC mappings. Keep them
         # alive until close() has synchronized the copy stream.
         self._imported_storages: dict[int, torch.UntypedStorage] = {}
@@ -254,7 +300,7 @@ class PeerWorker:
         (base,) = memory.base_tensors
         (regions,) = memory.registration_tensors
         storage = base.untyped_storage()
-        # IPC exports the storage, and offsets count from its start.
+        # IPC exports and RDMA registers the storage, and offsets count from its start.
         if (
             len(regions) != 1
             or regions[0] is not base
@@ -270,14 +316,28 @@ class PeerWorker:
             )
         device = torch.accelerator.current_device_index()
         world = self.vllm_config.parallel_config.data_parallel_size
-        local = memory_descriptor(self.vllm_config, self.kv_cache_config, kv_caches)
+        local = memory_descriptor(
+            self.vllm_config, self.kv_cache_config, kv_caches, self.peer_config
+        )
         self._storage = storage
+        if self.peer_config.instance_id:
+            from .rdma import RdmaReadMover
+
+            self._rdma = RdmaReadMover(self.peer_config, storage, local)
         handles = {
             rank: storage._share_cuda_() for rank in range(world) if rank != self.rank
         }
         local = replace(local, handles=handles)
+        if self._rdma is not None:
+            local = replace(
+                local,
+                rdma=self._rdma.advertisement,
+                rdma_transport=self._rdma.transport.name,
+            )
         handshake = exchange_handshake(
             local,
+            self.peer_config.credential,
+            derive_instance_id=not self.peer_config.instance_id,
             group=get_dp_group().cpu_group if world > 1 else None,
         )
         members = handshake.members
@@ -291,11 +351,15 @@ class PeerWorker:
         )
 
     def _import_peer(self, member: PeerMemory, local: PeerMemory, device: int) -> None:
-        if member.host != local.host:
+        if member.host != local.host and self._rdma is None:
             raise ValueError(
-                "PeerL1Connector requires all DP workers to run on one host."
+                "PeerL1Connector requires RDMA when DP workers run on different hosts."
             )
         if member.rank == self.rank:
+            return
+        if member.host != local.host:
+            if not member.rdma:
+                raise ValueError("Peer L1 remote DP worker has no RDMA memory session.")
             return
         self._ipc_plans[member.rank] = RangePlan.pair(member, local)
         handle = member.handles[self.rank]
@@ -307,11 +371,20 @@ class PeerWorker:
     def get_handshake_metadata(self) -> PeerHandshake | None:
         return self._handshake
 
+    def bind(self, meta: PeerMetadata) -> None:
+        # A leased read's deadline starts when its step arrives, before the forward.
+        if meta.step > self._async_step and any(j.grant is not None for j in meta.jobs):
+            self._async_step = meta.step
+            self._received_at = monotonic()
+
     def start_load_kv(self, meta: PeerMetadata) -> None:
         assert self._storage is not None
         local_base = self._storage.data_ptr()
         copies: list[ByteRanges] = []
         for job in meta.jobs:
+            if job.grant is not None:
+                assert self._rdma is not None
+                continue
             source_base = self._imported_storages[job.peer].data_ptr()
             ranges = self._ipc_plans[job.peer].ranges(job.blocks)
             copies.append(
@@ -324,7 +397,7 @@ class PeerWorker:
             self._stats.inc(
                 "worker_copy_bytes", int(ranges.sizes.sum()), transport="ipc"
             )
-        if meta.jobs:
+        if copies:
             assert self._mover is not None
             self._mover.submit(ByteRanges.join(copies).coalesce())
 
@@ -333,17 +406,45 @@ class PeerWorker:
         step_event = torch.cuda.Event()
         step_event.record(torch.cuda.current_stream())
         self._step_events.record(meta.step, step_event.query)
+        if self._received_at is not None and meta.step == self._async_step:
+            assert self._rdma is not None
+            for job in meta.jobs:
+                if job.grant is not None:
+                    read = self._receives.add(
+                        job, self.peer_config.timeout_s, self._received_at
+                    )
+                    self._rdma.submit(read, step_event.query)
+            self._received_at = None
 
     def build_connector_worker_meta(self) -> PeerWorkerMetadata | None:
         advanced = self._step_events.advance()
-        if advanced:
-            return PeerWorkerMetadata(self._step_events.completed_step)
+        meta = self._receives.metadata(self._step_events.completed_step)
+        if (
+            advanced
+            or meta.quarantined
+            or meta.retired
+            or meta.drained
+            or meta.failed_peers
+            or meta.successful_peers
+        ):
+            return meta
         return None
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        return self._receives.poll(finished_req_ids)
+
+    def _retire(self, read_id: str) -> None:
+        if self._rdma is not None:
+            self._rdma.retire(read_id)
 
     def get_stats(self) -> PeerL1Stats:
         return self._stats.clone_and_reset()
 
     def close(self) -> None:
+        if self._rdma is not None:
+            self._rdma.close()
         if self._stream is not None:
             self._stream.synchronize()
         self._imported_storages.clear()

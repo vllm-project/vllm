@@ -984,7 +984,7 @@ def test_cancel_before_acquire_does_not_create_a_pin(local_scheduler, peer_confi
     channel = local_scheduler.channel
     with zmq.Context.instance().socket(zmq.DEALER) as dealer:
         dealer.connect(channel.endpoint)
-        header = Header(peer_config.credential, 807, channel.epoch, 1)
+        header = Header(peer_config.credential, ("reader", 0, 807), channel.epoch, 1)
         for request, kind in ((Release(), Queued), (Acquire(keys), Rejected)):
             dealer.send_multipart(
                 [msgspec.msgpack.encode(header), msgspec.msgpack.encode(request)]

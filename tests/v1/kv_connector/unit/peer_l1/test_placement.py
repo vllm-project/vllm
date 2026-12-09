@@ -18,6 +18,7 @@ from vllm.distributed.kv_events import (
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.placement import (
     PlacementListener,
     PlacementReplica,
+    PlacementSlot,
     placement_key,
 )
 from vllm.utils.network_utils import get_open_ports_list
@@ -35,7 +36,11 @@ def test_placement_follows_each_publishers_events_and_sequence():
         publisher = ZmqEventPublisher(0, endpoint=f"tcp://*:{ports[1]}")
         stack.callback(publisher.shutdown)
         listener = PlacementListener(
-            replica, [f"tcp://127.0.0.1:{port}" for port in ports], (1,)
+            tuple(
+                PlacementSlot(f"tcp://127.0.0.1:{port}", replica, i)
+                for i, port in enumerate(ports)
+            ),
+            (1,),
         )
         stack.callback(listener.close)
 

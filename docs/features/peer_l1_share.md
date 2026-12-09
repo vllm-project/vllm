@@ -7,7 +7,10 @@ prefix, such as the turns of one session, reach different DP ranks.
 
 Peer KV is an optional cache: if no rank holds the prefix, the request computes
 it as usual. All missing KV blocks of a hit must come from one source rank.
-DP ranks of the same instance copy through CUDA/HIP IPC.
+Ranks in one DP handshake on one host copy through CUDA/HIP IPC. Other
+owners use TCP control and an RDMA transport such as MoRI-IO. IPC sources
+are preferred. An RDMA source is used only when it
+provides a noticeably longer prefix.
 
 ## Requirements
 
@@ -17,6 +20,8 @@ DP ranks of the same instance copy through CUDA/HIP IPC.
 - `kv_role` set to `kv_both`.
 - TP, PP, DCP and PCP sizes of 1. Scale with DP and, optionally, expert
   parallelism.
+- For cross-instance sharing: an installed RDMA transport (MoRI-IO), working
+  RDMA devices, and network reachability between instances.
 
 On ROCm, set these variables before starting vLLM so that peer copies run on a
 high-priority queue:
@@ -40,10 +45,109 @@ vllm serve ibm-research/PowerMoE-3b \
   --kv-transfer-config '{"kv_connector":"PeerL1Connector","kv_role":"kv_both"}'
 ```
 
-All DP ranks of the instance must run on one host. Restrict the KV events
-ports (the base port plus each DP index) to a trusted network. Anyone who
-can reach these unauthenticated ports can read prompt token IDs, extra cache
-keys and session IDs from store events.
+Without `instance_id`, all DP ranks of the instance must run on one host.
+Restrict the KV events ports (the base port plus each DP index) to a trusted
+network. Anyone who can reach these unauthenticated ports can read prompt token
+IDs, extra cache keys and session IDs from store events.
+
+## Enable sharing across instances
+
+Give each instance its own `instance_id` and a
+numeric IPv4 control address reachable from its peers. Instances share KV only
+if they use the same `kv_compatibility_id`. Set the same value only on
+instances that serve the same weights and tokenizer with the same KV cache
+settings. vLLM checks the KV layout and prefix hash settings, but it cannot
+check the weights.
+
+This instance discovers the instance whose control endpoint is
+`10.0.0.1:28500`:
+
+```bash
+export PEER_L1_SECRET='replace-with-a-deployment-secret'
+vllm serve ibm-research/PowerMoE-3b \
+  --data-parallel-size 2 --enable-expert-parallel --enable-prefix-caching \
+  --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557"}' \
+  --kv-transfer-config '{
+    "kv_connector": "PeerL1Connector",
+    "kv_role": "kv_both",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+      "instance_id": "instance-b",
+      "kv_compatibility_id": "weights-and-config-v1",
+      "control_host": "10.0.0.2",
+      "control_port": 28600,
+      "peer_seeds": ["tcp://10.0.0.1:28500"],
+      "shared_secret_env": "PEER_L1_SECRET"
+    }
+  }'
+```
+
+- Every instance needs `"kv_load_failure_policy": "recompute"` and the same
+  secret.
+- An instance reads only from the instances it reaches through `peer_seeds`.
+  To share in both directions, list each instance in the other's seeds.
+- DP rank `r` listens on TCP port `control_port + r`.
+  Allow peers to reach this port and each KV events port (base port plus DP index).
+- All instances must use the same prefix-caching hash algorithm and the same
+  `PYTHONHASHSEED`. With an `xxhash` algorithm, `PYTHONHASHSEED` must be set.
+
+### MoRI-IO
+
+Install MoRI-IO to use the `mori` transport. The connector sets
+`MORI_DISABLE_AUTO_XGMI=1` for the whole process, which also applies to a
+MoRIIO PD connector in the same process. Startup fails if this variable is set
+to another value.
+
+### Prefill instances in PD disaggregation
+
+On the prefill instance, put the [PD producer](moriio_connector_usage.md)
+first in `MultiConnector`, followed by `PeerL1Connector` with the
+cross-instance options above:
+
+```json
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MoRIIOConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {"read_mode": true}
+      },
+      {
+        "kv_connector": "PeerL1Connector",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+          "instance_id": "prefill-a",
+          "kv_compatibility_id": "weights-and-config-v1",
+          "control_host": "10.0.0.1",
+          "control_port": 28500,
+          "peer_seeds": ["tcp://10.0.0.2:28600"],
+          "shared_secret_env": "PEER_L1_SECRET"
+        }
+      }
+    ]
+  }
+}
+```
+
+## Options
+
+Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `instance_id` | Empty | Unique name of this instance. Required across instances; omit for same-instance sharing. |
+| `kv_compatibility_id` | Empty | Instances share KV only if this value matches. Required across instances. |
+| `control_host` | Empty | Numeric IPv4 address that other instances use to reach this instance. Required across instances. |
+| `control_port` | `0` | Base TCP port. DP rank `r` uses `control_port + r`, which must be between 1 and 65535. |
+| `peer_seeds` | `[]` | Control endpoints of other instances, as `tcp://<IP>:<port>`. At most 128. |
+| `shared_secret_env` | Empty | Name of an environment variable that holds the shared secret. Required with `control_host`. The variable must be set and nonempty for every worker. The secret cannot be set directly. |
+| `rdma_transport` | Unset | RDMA transport name; `mori` is the only one provided. If unset, exactly one transport must be installed. |
+| `read_timeout_s` | `1.0` | RDMA only. A read that makes no progress for this many seconds fails, and the prefix is recomputed. |
 
 ## Limitations
 
@@ -53,6 +157,8 @@ keys and session IDs from store events.
 - With `MultiConnector`, each request loads from one child: the first child
   that reports a hit. Other prefix sources, such as offloading connectors or
   LMCache, are not supported together with `PeerL1Connector`.
+- One thread per worker posts all RDMA reads, so a slow source can delay reads
+  from other sources.
 
 ## Behavior under load and on failure
 
@@ -68,6 +174,12 @@ raises if peer pins are still held.
 
 If an IPC copy fails, the engine stops instead of recomputing, because the
 source blocks might still be in use.
+
+If an RDMA read fails, the request recomputes its prefix locally. For other
+requests, repeated failures extend the source cooldown to at most 30 seconds.
+If vLLM cannot confirm that a failed read has stopped writing, its target blocks stay
+reserved, possibly until the process exits. When too many blocks are reserved
+this way, vLLM stops starting RDMA reads until they are released.
 
 ## Cache sizing
 
@@ -89,5 +201,21 @@ Metrics use the `vllm:peer_l1_` prefix and vLLM's per-engine labels.
 | `reader_granted_blocks_total` | Counter | | KV blocks in selected peer reads. |
 | `reader_truncations_total` | Counter | `reason` | Peer hits shortened to a per-read block limit. |
 | `reader_deadline_fallbacks_total` | Counter | | Requests that stopped waiting for a busy source and computed the prefix. |
-| `worker_copy_bytes_total` | Counter | `transport` | Bytes submitted to peer copies. |
-| `owner_rejections_total` | Counter | `reason` | Reads refused because a key was unavailable or a capacity limit was reached. |
+| `worker_copy_bytes_total` | Counter | `transport` | Bytes submitted to peer copies, including RDMA reads that later fail. |
+| `worker_rdma_reads_total` | Counter | | RDMA reads that were posted. |
+| `worker_rdma_failures_total` | Counter | `reason` | Failed RDMA reads, counted once each. |
+| `reader_quarantine_refs` | Gauge | | KV blocks reserved because a failed RDMA read might still write to them. |
+| `reader_rdma_quarantine_disabled` | Gauge | | `1` while RDMA reads are stopped because too many blocks are reserved this way. |
+| `owner_rejections_total` | Counter | `reason` | Peer reads this rank refused as a source. |
+
+`worker_rdma_failures_total` reasons are `deadline_before_post`,
+`deadline_after_post`, `status_failed`, `exception`, `queue_full`,
+`owner_changed` and `cancelled`.
+
+## Security
+
+Cross-instance sharing requires `shared_secret_env`, and the secret
+authenticates peers without encrypting traffic, so keep the KV events, control, DP and
+RDMA ports on a trusted network. See
+[Peer L1 KV cache sharing](../usage/security.md#peer-l1-kv-cache-sharing) in
+the security guide and the [design document](../design/peer_l1_share.md).

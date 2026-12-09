@@ -11,6 +11,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
 )
 
+RDMA_LEASE_S = 30.0
+
+
+@dataclass(frozen=True)
+class Grant:
+    endpoint: str
+    epoch: int
+    sequence: int
+    sent_at: float
+    remaining_s: float
+
+
 # Group, then layer in spec order, then (offset, block stride, length) in bytes.
 Geometry = tuple[tuple[tuple[tuple[int, int, int], ...], ...], ...]
 
@@ -27,7 +39,13 @@ class PeerMemory:
     geometry: Geometry
     # IPC handles are exported once per receiver, then removed before scheduling.
     handles: dict[int, tuple[Any, ...]] = field(repr=False)
+    ipc_endpoint: str = ""
+    instance_id: str = ""
+    kv_compatibility_id: str = ""
     hash_settings: str = ""
+    rdma: bytes = field(default=b"", repr=False)
+    rdma_transport: str = ""
+    lease_s: float = RDMA_LEASE_S
     layout: str = "LBNHC"
     backing_bytes: int = 0
 
@@ -43,6 +61,9 @@ class CopyJob:
     peer: int
     # (cache group, source block, destination block).
     blocks: tuple[tuple[int, int, int], ...]
+    grant: Grant | None = None
+    request_id: str = ""
+    memory: PeerMemory | None = None
 
 
 @dataclass
@@ -54,10 +75,26 @@ class PeerMetadata(KVConnectorMetadata):
 @dataclass
 class PeerWorkerMetadata(KVConnectorWorkerMetadata):
     completed_step: int
+    quarantined: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    retired: list[tuple[str, int, int]] = field(default_factory=list)
+    drained: set[str] = field(default_factory=set)
+    failed_peers: set[str] = field(default_factory=set)
+    successful_peers: dict[str, float] = field(default_factory=dict)
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> "PeerWorkerMetadata":
         if not isinstance(other, PeerWorkerMetadata):
             raise TypeError("Peer L1 can only aggregate PeerWorkerMetadata.")
         return PeerWorkerMetadata(
             completed_step=min(self.completed_step, other.completed_step),
+            quarantined={**self.quarantined, **other.quarantined},
+            retired=self.retired + other.retired,
+            drained=self.drained | other.drained,
+            failed_peers=self.failed_peers | other.failed_peers,
+            successful_peers={
+                key: max(
+                    self.successful_peers.get(key, float("-inf")),
+                    other.successful_peers.get(key, float("-inf")),
+                )
+                for key in self.successful_peers.keys() | other.successful_peers.keys()
+            },
         )

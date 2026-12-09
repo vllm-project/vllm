@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
     SupportsHMA,
 )
@@ -35,7 +36,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from .config import kv_events_endpoint, validate_options
+from .config import PeerL1Config, kv_events_endpoint
 from .data import PeerHandshake, PeerMetadata
 from .scheduler import PeerScheduler
 from .stats import PeerL1PromMetrics, PeerL1Stats
@@ -97,7 +98,7 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
-        return KVCacheAccess.LEGACY_IPC
+        return KVCacheAccess.LEGACY_IPC | KVCacheAccess.REGISTERS
 
     @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: KVTransferConfig) -> bool:
@@ -123,8 +124,10 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
                 "PeerL1Connector requires a MoE model because independent dense-model "
                 "ranks have no worker DP group."
             )
-        validate_options(self._kv_transfer_config.kv_connector_extra_config)
-        kv_events_endpoint(vllm_config)
+        peer_config = PeerL1Config.from_options(
+            self._kv_transfer_config.kv_connector_extra_config
+        )
+        kv_events_endpoint(vllm_config, peer_config.host)
         parallel = vllm_config.parallel_config
         if (
             parallel.tensor_parallel_size != 1
@@ -141,6 +144,14 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("PeerL1Connector requires prefix caching.")
         if self._kv_transfer_config.kv_role != "kv_both":
             raise ValueError("PeerL1Connector requires kv_role=kv_both.")
+        if (
+            peer_config.instance_id
+            and self._kv_transfer_config.kv_load_failure_policy != "recompute"
+        ):
+            raise ValueError(
+                "PeerL1Connector requires kv_load_failure_policy=recompute for "
+                "cross-instance reads."
+            )
         supported_group_ids = supported_groups(kv_cache_config)
         self._supported_group_ids = supported_group_ids
         self._scheduler: PeerScheduler | None = None
@@ -150,9 +161,12 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
                 vllm_config,
                 kv_cache_config,
                 supported_group_ids,
+                peer_config=peer_config,
             )
         else:
-            self._worker = PeerWorker(vllm_config, kv_cache_config)
+            self._worker = PeerWorker(
+                vllm_config, kv_cache_config, peer_config=peer_config
+            )
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         super().bind_kv_cache_manager(kv_cache_manager)
@@ -223,6 +237,12 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         assert self._worker is not None
         self._worker.register_kv_caches(kv_caches)
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if self._worker is not None:
+            assert isinstance(connector_metadata, PeerMetadata)
+            self._worker.bind(connector_metadata)
+
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         assert self._worker is not None
         meta = self._get_connector_metadata()
@@ -250,6 +270,12 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self._worker is not None
         return self._worker.build_connector_worker_meta()
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        assert self._worker is not None
+        return self._worker.get_transfer_results(finished_req_ids)
 
     def shutdown(self) -> None:
         if self._scheduler is not None:

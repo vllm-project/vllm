@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Same-host peer control messages and scheduler channels."""
+"""Peer control messages and scheduler channels."""
 
 import hmac
 import os
@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, suppress
+from itertools import count
 from math import ceil
 from pathlib import Path
 from threading import Event, Lock, Thread, Timer
@@ -26,21 +27,35 @@ MAX_KEYS = 65536
 _IN_FLIGHT = 64
 _RETRY_S = 0.1
 
+RPC_TIMEOUT_MS = 50
+_MAX_DESCRIPTOR_BYTES = 512 << 10
+_sequences = count(1)
+Reader = tuple[str, int, int]  # Instance, rank, epoch.
+
 Key = tuple[bytes, Annotated[int, msgspec.Meta(ge=0, le=0xFFFFFFFF)]]
 
 
 class Header(msgspec.Struct, array_like=True):
     credential: bytes
-    reader: int
+    reader: Reader
     epoch: int
     sequence: int
 
 
 class Acquire(msgspec.Struct, tag=True):
     keys: Annotated[list[Key], msgspec.Meta(min_length=1, max_length=MAX_KEYS)]
+    leased: bool = False
 
 
 class Release(msgspec.Struct, tag=True):
+    pass
+
+
+class Hello(msgspec.Struct, tag=True):
+    pass
+
+
+class Members(msgspec.Struct, tag=True):
     pass
 
 
@@ -50,6 +65,10 @@ Request = Acquire | Release
 class _Reply(msgspec.Struct, tag=True):
     epoch: int
     sequence: int
+
+
+class Descriptor(_Reply):
+    data: bytes
 
 
 class Granted(_Reply):
@@ -75,8 +94,9 @@ class Queued(_Reply):
 
 Reply = Granted | Missed | Busy | Rejected | Queued
 
+_decode_descriptor = msgspec.msgpack.Decoder(Descriptor | Rejected).decode
 _decode_header = msgspec.msgpack.Decoder(Header).decode
-_decode_request = msgspec.msgpack.Decoder(Request).decode
+_decode_request = msgspec.msgpack.Decoder(Request | Hello | Members).decode
 _decode_reply = msgspec.msgpack.Decoder(Reply).decode
 _encode = msgspec.msgpack.encode
 
@@ -108,14 +128,27 @@ def _socket(kind: int) -> zmq.Socket:
 
 
 class OwnerServer:
-    def __init__(self, endpoint: str, epoch: int, credential: bytes):
+    def __init__(
+        self,
+        endpoint: str,
+        epoch: int,
+        credential: bytes,
+        *,
+        tcp_endpoint: str = "",
+        descriptor: bytes = b"",
+        members: bytes = b"",
+    ):
+        if max(len(descriptor), len(members)) > _MAX_DESCRIPTOR_BYTES - 8:
+            raise ValueError("Peer L1 descriptor and length field exceed 512 KiB.")
+        self.descriptor = descriptor
+        self.members = members
+        self.deadline: float | None = None
         if len(credential) != CREDENTIAL_BYTES:
             raise ValueError("Peer owner requires a 32-byte handshake credential.")
-        self.deadline: float | None = None
         self.epoch = epoch
         self._path = _ipc_path(endpoint)
         self._requests: deque[tuple[bytes, Header, Request]] = deque()
-        self._cleanups: set[tuple[int, int]] = set()
+        self._cleanups: set[tuple[Reader, int]] = set()
         self._lock = Lock()
         self._stop = Event()
         self.wakeup: Callable[[], None] | None = None
@@ -125,7 +158,7 @@ class OwnerServer:
         ready: Future[None] = Future()
         self._thread = Thread(
             target=self._run,
-            args=(endpoint, address, credential, ready),
+            args=(endpoint, tcp_endpoint, address, credential, ready),
             daemon=True,
             name="peer-l1-owner",
         )
@@ -136,12 +169,21 @@ class OwnerServer:
             self._replies.close()
             raise
 
-    def _run(self, endpoint: str, address: str, credential: bytes, ready: Future):
+    def _run(
+        self,
+        endpoint: str,
+        tcp_endpoint: str,
+        address: str,
+        credential: bytes,
+        ready: Future,
+    ):
         with ExitStack() as stack:
             try:
                 router = stack.enter_context(_socket(zmq.ROUTER))
                 replies = stack.enter_context(_socket(zmq.PULL))
                 router.bind(endpoint)
+                if tcp_endpoint:
+                    router.bind(tcp_endpoint)
                 replies.connect(address)
             except Exception as exc:
                 ready.set_exception(exc)
@@ -183,16 +225,22 @@ class OwnerServer:
 
     def _receive(
         self, route: bytes, header: Header, body: bytes, credential: bytes
-    ) -> Reply | None:
+    ) -> Reply | Descriptor | None:
         identity = self.epoch, header.sequence
         if not hmac.compare_digest(header.credential, credential):
             return Rejected(*identity, "credential")
-        if header.epoch != self.epoch:
-            return Rejected(*identity, "epoch", header.epoch)
         try:
             request = _decode_request(body)
         except msgspec.DecodeError:
             return Rejected(*identity, "invalid request")
+        if header.epoch != self.epoch and not (
+            isinstance(request, Members) and header.epoch == 0
+        ):
+            return Rejected(*identity, "epoch", header.epoch)
+        if isinstance(request, Hello):
+            return Descriptor(*identity, self.descriptor)
+        if isinstance(request, Members):
+            return Descriptor(*identity, self.members)
         key = header.reader, header.sequence
         with self._lock:
             if isinstance(request, Acquire):
@@ -234,30 +282,79 @@ class OwnerServer:
         self._path.unlink(missing_ok=True)
 
 
+def fetch_descriptor(
+    endpoint: str,
+    epoch: int,
+    *,
+    credential: bytes,
+    members: bool = False,
+    timeout_ms: int = RPC_TIMEOUT_MS,
+) -> bytes:
+    if not endpoint.startswith("tcp://"):
+        raise ValueError("Peer discovery requires a TCP endpoint.")
+    with suppress(zmq.ZMQError, msgspec.DecodeError), _socket(zmq.DEALER) as sock:
+        # Leave room for the tagged reply around the descriptor payload.
+        sock.maxmsgsize = _MAX_DESCRIPTOR_BYTES + 128
+        sock.connect(endpoint)
+        sock.send_multipart(
+            [
+                _encode(Header(credential, ("", 0, 0), epoch, 0)),
+                _encode(Members() if members else Hello()),
+            ],
+            zmq.NOBLOCK,
+        )
+        if sock.poll(timeout_ms):
+            reply = _decode_descriptor(sock.recv())
+            if (
+                isinstance(reply, Descriptor)
+                and reply.data
+                and (not epoch or reply.epoch == epoch)
+            ):
+                return reply.data
+    raise ConnectionError("Peer descriptor unavailable or unauthorized.")
+
+
 class ReaderChannel:
     def __init__(
         self,
         endpoint: str,
         epoch: int,
-        reader: int,
+        reader: Reader,
         credential: bytes,
         wakeup: Callable[[], None],
+        lease_s: float | None = None,
     ):
-        _ipc_path(endpoint)
+        if lease_s is None:
+            _ipc_path(endpoint)
+        elif not endpoint.startswith("tcp://"):
+            raise ValueError("Leased peer reads require a TCP endpoint.")
         self.endpoint = endpoint
         self.epoch = epoch
         self._reader = reader
         self._credential = credential
         self._socket = _socket(zmq.DEALER)
-        self._socket.connect(endpoint)
+        try:
+            self._socket.connect(endpoint)
+        except BaseException:
+            self._socket.close(0)
+            raise
         self.retired = False
-        self._sequence = 0
-        self._active: set[int] = set()
+        self.lease_s = lease_s
+        self._active: dict[int, float] = {}
         self._received: dict[int, Reply] = {}
         self._cleanups: dict[int, list[bytes]] = {}
         self._timer: Timer | None = None
         self._due = Event()
         self._wakeup = wakeup
+
+    def retire(self) -> None:
+        self.retired = True
+        self._active.clear()
+        self._received.clear()
+        self._cleanups.clear()
+
+    def active(self) -> bool:
+        return bool(self._active)
 
     def _frames(self, sequence: int, request: Request) -> list[bytes]:
         header = Header(self._credential, self._reader, self.epoch, sequence)
@@ -266,16 +363,23 @@ class ReaderChannel:
     def acquire(self, keys: list[Key]) -> int | None:
         if self.retired or len(self._active) >= _IN_FLIGHT:
             return None
-        self._sequence += 1
-        self._socket.send_multipart(
-            self._frames(self._sequence, Acquire(keys)), zmq.NOBLOCK
+        # A reconnected channel can still target the same live owner epoch.
+        sequence = next(_sequences)
+        expiry = (
+            monotonic() + self.lease_s if self.lease_s is not None else float("inf")
         )
-        self._active.add(self._sequence)
-        return self._sequence
+        self._socket.send_multipart(
+            self._frames(sequence, Acquire(keys, self.lease_s is not None)), zmq.NOBLOCK
+        )
+        self._active[sequence] = expiry
+        return sequence
 
     def cleanup(self, sequence: int) -> None:
         if sequence in self._active and sequence not in self._cleanups:
             self._received.pop(sequence, None)
+            if monotonic() >= self._active[sequence]:
+                del self._active[sequence]
+                return
             frames = self._cleanups[sequence] = self._frames(sequence, Release())
             with suppress(zmq.Again):
                 self._socket.send_multipart(frames, zmq.NOBLOCK)
@@ -308,15 +412,12 @@ class ReaderChannel:
                 continue
             if reply.epoch != self.epoch:
                 if isinstance(reply, Rejected) and reply.requested_epoch == self.epoch:
-                    self.retired = True
-                    self._active.clear()
-                    self._received.clear()
-                    self._cleanups.clear()
+                    self.retire()
                 continue
             if seq in self._cleanups:
                 if isinstance(reply, Queued):
                     del self._cleanups[seq]
-                    self._active.remove(seq)
+                    del self._active[seq]
             elif not isinstance(reply, Queued):
                 self._received[seq] = reply
         if self._due.is_set():
@@ -326,14 +427,17 @@ class ReaderChannel:
             self._arm_retry()
 
     def _resend_cleanups(self) -> None:
-        for frames in self._cleanups.values():
+        for sequence, frames in list(self._cleanups.items()):
+            if monotonic() >= self._active[sequence]:
+                del self._cleanups[sequence], self._active[sequence]
+                continue
             with suppress(zmq.Again):
                 self._socket.send_multipart(frames, zmq.NOBLOCK)
 
     def collect(self, sequence: int) -> Reply | None:
         reply = self._received.pop(sequence, None)
         if reply is not None and not isinstance(reply, Granted):
-            self._active.remove(sequence)
+            del self._active[sequence]
         return reply
 
     def close(self) -> None:

@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from .data import RDMA_LEASE_S
 from .session import (
     Acquire,
     Busy,
@@ -22,6 +23,7 @@ from .session import (
     Header,
     Missed,
     OwnerServer,
+    Reader,
     Rejected,
     Reply,
 )
@@ -68,11 +70,12 @@ class PeerOwner:
         self.completed_step = 0
         self._last_staged = 0
         self._staged: dict[int, dict[BlockHashWithGroupId, int]] = {}
-        self._grants: dict[tuple[int, int], list[KVCacheBlock]] = {}
+        self._grants: dict[tuple[Reader, int], list[KVCacheBlock]] = {}
         self._step_budget: int | None = None
         self._refs = 0
-        self._parked: dict[tuple[int, int], _Parked] = {}
-        self._last_sequence: dict[int, int] = {}
+        self._parked: dict[tuple[Reader, int], _Parked] = {}
+        self._leases: dict[tuple[Reader, int], float] = {}
+        self._last_sequence: dict[Reader, int] = {}
 
     def bind(self, pool: BlockPool) -> None:
         if pool.on_block_cached is not None:
@@ -94,9 +97,15 @@ class PeerOwner:
             self._last_staged = self.step + 1
             self._staged.setdefault(block_id, {})[key] = self._last_staged
 
+    @property
+    def next_expiry(self) -> float | None:
+        # All leases have the same duration and grants are inserted in order.
+        return next(iter(self._leases.values()), None)
+
     def pending(self) -> bool:
         return (
             bool(self._parked)
+            or (self.next_expiry is not None and monotonic() >= self.next_expiry)
             or self._last_staged > self.completed_step
             or bool(self.server and self.server.pending())
         )
@@ -105,6 +114,12 @@ class PeerOwner:
         if new_step:
             self._step_budget = None
         server = self.server
+        while self._leases:
+            key, expiry = next(iter(self._leases.items()))
+            if monotonic() < expiry:
+                break
+            del self._leases[key]
+            self._release(self._grants.pop(key))
         if server is None or (not self._parked and not server.pending()):
             return
         assert self.pool is not None
@@ -141,13 +156,14 @@ class PeerOwner:
                         continue
                     reply = Missed(header.epoch, header.sequence)
                 else:
-                    reply, cost = self._grant(header, resolved, budget)
+                    reply, cost = self._grant(header, resolved, budget, request.leased)
                     budget -= cost
                     self._step_budget -= cost
                 server.reply(route, reply)
             elif self._parked.pop(identity, None) is not None:
                 continue
             elif blocks := self._grants.pop(identity, None):
+                self._leases.pop(identity, None)
                 self._release(blocks)
 
         for identity, parked in list(self._parked.items()):
@@ -157,7 +173,9 @@ class PeerOwner:
                 if resolved is None or resolved.latest_step > self.completed_step:
                     reply = Missed(header.epoch, header.sequence)
                 else:
-                    reply, cost = self._grant(header, resolved, budget)
+                    reply, cost = self._grant(
+                        header, resolved, budget, parked.request.leased
+                    )
                     budget -= cost
                     self._step_budget -= cost
             elif monotonic() >= parked.expiry:
@@ -186,7 +204,7 @@ class PeerOwner:
         return _Resolved(tuple(ids), distinct, latest_step)
 
     def _grant(
-        self, header: Header, resolved: _Resolved, budget: int
+        self, header: Header, resolved: _Resolved, budget: int, leased: bool
     ) -> tuple[Reply, int]:
         assert self.pool is not None
         identity = header.epoch, header.sequence
@@ -199,6 +217,8 @@ class PeerOwner:
             return Busy(*identity), 0
         self.pool.touch(blocks)
         self._grants[header.reader, header.sequence] = blocks
+        if leased:
+            self._leases[header.reader, header.sequence] = monotonic() + RDMA_LEASE_S
         self._refs += len(blocks)
         return Granted(*identity, resolved.ids), cost
 

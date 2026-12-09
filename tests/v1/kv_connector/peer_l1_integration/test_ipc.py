@@ -95,7 +95,7 @@ def _copy_rank(rank, rendezvous, group_bytes):
             channel = ReaderChannel(
                 member.endpoint,
                 member.epoch,
-                local.epoch,
+                (local.instance_id, local.rank, local.epoch),
                 handshake.credential,
                 lambda: None,
             )

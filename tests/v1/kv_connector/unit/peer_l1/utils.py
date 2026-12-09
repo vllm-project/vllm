@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.placement import placement_key
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import RangePlan
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.rdma import RdmaReadSession
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import PeerScheduler
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import ipc_endpoint
 from vllm.utils.hashing import sha256
@@ -76,7 +77,8 @@ def make_member(
     return PeerMemory(
         rank=rank,
         endpoint=endpoint or ipc_endpoint(),
-        kv_events_endpoint=f"inproc://{uuid4().hex}",
+        kv_events_endpoint=fields.pop("kv_events_endpoint", None)
+        or f"inproc://{uuid4().hex}",
         epoch=epoch,
         host=host,
         compatibility=compatibility,
@@ -92,6 +94,10 @@ def complete(peer, step):
 
 
 def publish_for_reader(reader, source, hashes, block_ids, slot=0):
+    publish_to_column(reader._replica, source, hashes, block_ids, slot)
+
+
+def publish_to_column(replica, source, hashes, block_ids, slot):
     pool = source.owner.pool
     for h, i in zip(hashes, block_ids, strict=True):
         group = get_group_id(h)
@@ -100,7 +106,7 @@ def publish_for_reader(reader, source, hashes, block_ids, slot=0):
         pool.touch([block])
         pool._insert_block_hash(h, block, num_tokens=size)
         pool.free_blocks([block])
-        reader._replica.slots[slot].add(placement_key(get_block_hash(h), group))
+        replica.slots[slot].add(placement_key(get_block_hash(h), group))
     complete(source, source.build().step)
 
 
@@ -118,6 +124,27 @@ def collect_match(reader, request, local_tokens, *sources):
 
     wait_until(collect)
     return result
+
+
+def make_session(backend, member, *, credential, transport, plan=None):
+    return RdmaReadSession(
+        session=backend,
+        plan=plan if plan is not None else RangePlan.pair(member, member),
+        remote=member,
+        credential=credential,
+        transport=transport,
+    )
+
+
+def wait_remote_snapshot(scheduler, condition):
+    resolver = scheduler._resolver
+    assert resolver is not None
+
+    def ready():
+        snapshot = resolver.snapshot()
+        return snapshot is not None and condition(snapshot)
+
+    wait_until(ready)
 
 
 def cached_prefix_hashes(cache, config, span):

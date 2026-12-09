@@ -10,6 +10,7 @@ import pytest
 import zmq
 
 from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import session
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     Acquire,
     Busy,
@@ -34,7 +35,7 @@ def test_replies_match_sequence_and_epoch_and_cleanup_retries(close_before_ack):
     with ExitStack() as stack:
         router = stack.enter_context(zmq.Context.instance().socket(zmq.ROUTER))
         router.bind(endpoint)
-        channel = ReaderChannel(endpoint, 17, 2, bytes(32), wake.set)
+        channel = ReaderChannel(endpoint, 17, ("reader", 0, 2), bytes(32), wake.set)
         stack.callback(channel.close)
         one, two = [channel.acquire([(b"k", 0)]) for _ in range(2)]
         assert one is not None and two is not None
@@ -98,7 +99,9 @@ def test_owner_authenticates_and_bounds_acquires_and_cleanups():
         def send(seq, body, epoch=5, credential=bytes(32)):
             dealer.send_multipart(
                 [
-                    msgspec.msgpack.encode(Header(credential, 1, epoch, seq)),
+                    msgspec.msgpack.encode(
+                        Header(credential, ("reader", 0, 1), epoch, seq)
+                    ),
                     msgspec.msgpack.encode(body),
                 ]
             )
@@ -141,7 +144,9 @@ def test_reader_refuses_public_ipc_directory():
     with TemporaryDirectory(dir="/tmp") as directory:
         Path(directory).chmod(0o755)
         with pytest.raises(ValueError, match="0700"):
-            ReaderChannel(f"ipc://{directory}/owner", 1, 2, bytes(32), lambda: None)
+            ReaderChannel(
+                f"ipc://{directory}/owner", 1, ("reader", 0, 2), bytes(32), lambda: None
+            )
 
 
 def test_replacement_owner_retires_unacknowledged_cleanup():
@@ -149,7 +154,7 @@ def test_replacement_owner_retires_unacknowledged_cleanup():
     with ExitStack() as stack:
         server = OwnerServer(endpoint, 2, bytes(32))
         stack.callback(server.close)
-        channel = ReaderChannel(endpoint, 1, 3, bytes(32), lambda: None)
+        channel = ReaderChannel(endpoint, 1, ("reader", 0, 3), bytes(32), lambda: None)
         stack.callback(channel.close)
         seq = channel.acquire([(b"key", 0)])
         assert seq is not None
@@ -162,3 +167,30 @@ def test_replacement_owner_retires_unacknowledged_cleanup():
         wait_until(retired)
         assert not channel.retry_due() and not server.pending()
         assert channel.acquire([(b"key", 0)]) is None
+
+
+def test_leased_cleanup_stops_at_expiry(clock, monkeypatch):
+    monkeypatch.setattr(session, "monotonic", clock)
+    wake = Event()
+    with ExitStack() as stack:
+        router = stack.enter_context(zmq.Context.instance().socket(zmq.ROUTER))
+        port = router.bind_to_random_port("tcp://127.0.0.1")
+        ch = ReaderChannel(
+            f"tcp://127.0.0.1:{port}",
+            1,
+            ("reader", 0, 1),
+            bytes(32),
+            wake.set,
+            lease_s=30,
+        )
+        stack.callback(ch.close)
+        seq = ch.acquire([(b"k", 0)])
+        ch.cleanup(seq)
+        for _ in range(2):
+            assert router.poll(2000)
+            router.recv_multipart()
+        clock.advance(30)
+        assert wake.wait(2) and ch.retry_due()
+        ch.drain()
+        assert not ch.active() and not ch.retry_due()
+        assert not router.poll(0)
