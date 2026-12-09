@@ -550,3 +550,12 @@ def test_block_attention_graph_replays_new_lengths(is_local):
         block_decode_attention(q, k, inputs["value_cache"], expected, **kwargs)
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
         assert (out[-_DRAFT_BLOCK:] == 0).all()
+
+
+@pytest.mark.parametrize("max_query_len", [1, 8])
+def test_plan_decode_attention_full_layers_never_fall_back_to_prefill(max_query_len):
+    """Decode/verify batches on full layers keep the split decode kernel past
+    6 programs per compute unit: the plan is at least one split, never 0."""
+    for num_reqs in range(1, 2049):
+        splits = plan_decode_attention(False, num_reqs, max_query_len, 24, 8, 0)
+        assert splits >= 1, (num_reqs, splits)

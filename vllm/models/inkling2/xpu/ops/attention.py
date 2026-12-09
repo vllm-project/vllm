@@ -141,9 +141,9 @@ def plan_decode_attention(
     gated output without the combine kernel); decode keeps one block per
     split up to twice the work of verify. Full layers give each request and
     KV head `num_cus / 8` splits, fewer once that exceeds 6 programs per
-    compute unit, but never less than one program per compute unit. The
-    count depends only on the batch, not the KV lengths, so it holds for
-    every replay of a graph.
+    compute unit, but never less than one program per compute unit and
+    never less than one split. The count depends only on the batch, not the
+    KV lengths, so it holds for every replay of a graph.
     """
     if max_query_len > _VERIFY_BLOCK_M // (num_heads // num_kv_heads):
         return 0
@@ -153,7 +153,7 @@ def plan_decode_attention(
         if work <= (16 if max_query_len <= 2 else 8):
             return triton.cdiv(rel_extent - 1, _REL_BLOCK_N) + 1
         return 5 if work <= 16 else 3 if work <= 32 else 2 if work <= 64 else 1
-    return max(num_cus // work, min(num_cus // 8, 6 * num_cus // work))
+    return max(1, num_cus // work, min(num_cus // 8, 6 * num_cus // work))
 
 
 # `num_tokens` (the batch's rows, padded to a graph size) and
