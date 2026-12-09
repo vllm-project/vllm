@@ -5,7 +5,8 @@ import ctypes
 import time
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from secrets import randbelow
 from uuid import uuid4
 
 import msgspec
@@ -15,6 +16,7 @@ import torch
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import worker
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
     supported_groups,
 )
@@ -24,6 +26,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import NativeOwner
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import RangePlan
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.rdma import RdmaReadSession
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import compatible
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import PeerScheduler
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
@@ -108,6 +112,29 @@ def drain(cleanup):
     wait_until(lambda: not cleanup.pending)
 
 
+def bind_control_pair(bind):
+    # Only the final native owner binds the sockets. Its subscription listener
+    # needs the port immediately after the control listener.
+    for _ in range(100):
+        port = 20000 + randbelow(40000)
+        try:
+            return bind(port)
+        except RuntimeError as error:
+            if "Address already in use" not in str(error):
+                raise
+    pytest.fail("Could not bind a control/subscription port pair")
+
+
+def make_session(backend, member, *, credential, transport, plan=None):
+    return RdmaReadSession(
+        session=backend,
+        plan=plan if plan is not None else RangePlan.pair(member, member),
+        remote=member,
+        credential=credential,
+        transport=transport,
+    )
+
+
 def owner_of(scheduler):
     # The scheduler exposes its cached reserve. Inspect the native owner to
     # distinguish an RPC-side pin from pool state observed at the last build.
@@ -153,6 +180,17 @@ def scheduler_of(connector):
     scheduler = connector._scheduler
     assert scheduler is not None
     return scheduler
+
+
+def wait_remote_snapshot(scheduler, condition):
+    resolver = scheduler._resolver
+    assert resolver is not None
+
+    def ready():
+        snapshot = resolver.snapshot()
+        return snapshot is not None and condition(snapshot)
+
+    wait_until(ready)
 
 
 @contextmanager
@@ -233,13 +271,22 @@ def copy_example(peer_config, *, layout_name, single_layer):
         for _, src_block_id, dst_block_id in COPY_BLOCKS:
             dst[dst_block_id].copy_(src[src_block_id])
 
+    domain = PeerL1Config(
+        instance_id="test", kv_compatibility_id="weights", host="127.0.0.1", port=29000
+    )
+
     def set_descriptors(cache, rank):
         config.parallel_config.data_parallel_rank = rank
-        return worker.memory_descriptor(config, cache)
+        return replace(
+            worker.memory_descriptor(config, cache, domain),
+            rdma=b"test memory",
+            rdma_transport="test",
+        )
 
     remote, local = set_descriptors(source, 1), set_descriptors(target, 0)
-    assert worker.validated_members([local, remote], rank=0)
+    assert worker.validated_members([local, remote], rank=0, derive_instance_id=False)
     remote = msgspec.json.decode(msgspec.json.encode(remote), type=PeerMemory)
+    assert compatible(local, remote)
 
     return CopyExample(
         remote, RangePlan.pair(remote, local), src_backing, dst_backing, expected

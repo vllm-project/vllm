@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Peer L1 operator counters and latest per-engine gauges."""
 
+from enum import StrEnum
 from itertools import product
 from typing import Any
 
@@ -16,9 +17,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 Definitions = dict[str, tuple[str, dict[str, tuple[str, ...]]]]
 
 
+class ReadFailure(StrEnum):
+    DEADLINE_BEFORE_POST = "deadline_before_post"
+    DEADLINE_AFTER_POST = "deadline_after_post"
+    STATUS_FAILED = "status_failed"
+    EXCEPTION = "exception"
+    QUEUE_FULL = "queue_full"
+    OWNER_CHANGED = "owner_changed"
+    CANCELLED = "cancelled"
+
+
+RDMA_FAILURE_REASONS = tuple(reason.value for reason in ReadFailure)
 OWNER_ROLES = ("full",)
 TRANSPORT_LABELS: dict[str, tuple[str, ...]] = {
-    "transport": ("ipc",),
+    "transport": ("ipc", "rdma"),
     "owner_role": OWNER_ROLES,
 }
 # Label vocabularies are closed; peer identities never enter the payload.
@@ -37,6 +49,14 @@ COUNTERS: Definitions = {
     ),
     "reader_deadline_fallbacks": ("Requests falling back at the busy deadline.", {}),
     "worker_copy_bytes": ("Bytes submitted to peer copies.", TRANSPORT_LABELS),
+    "worker_rdma_reads": ("RDMA receive grants submitted.", {}),
+    "worker_rdma_failures": (
+        "Failed asynchronous receive requests.",
+        {
+            "reason": RDMA_FAILURE_REASONS,
+            "owner_role": OWNER_ROLES,
+        },
+    ),
     "owner_rejections": (
         "Owner authorization rejections.",
         {
@@ -44,12 +64,17 @@ COUNTERS: Definitions = {
                 "pin_window",
                 "pin_cap",
                 "frozen",
+                "lease_expiry",
                 "missing_peer_key",
                 "budget",
             ),
             "stage": ("immediate", "deferred"),
         },
     ),
+}
+GAUGES: Definitions = {
+    "reader_quarantine_refs": ("Target block references held for uncertain DMA.", {}),
+    "reader_rdma_quarantine_disabled": ("RDMA selection disabled by quarantine.", {}),
 }
 
 
@@ -70,6 +95,10 @@ class PeerL1Stats(KVConnectorStats):
         counters = self.data.setdefault("counters", {})
         counters[key] = counters.get(key, 0) + value
 
+    def gauge(self, name: str, value: int) -> None:
+        key = stat_key(name, {}, GAUGES)
+        self.data.setdefault("gauges", {})[key] = value
+
     def reset(self) -> None:
         self.data = {}
 
@@ -85,10 +114,12 @@ class PeerL1Stats(KVConnectorStats):
             name, *values = key.split(",")
             labels = dict(zip(COUNTERS[name][1], values, strict=True))
             self.inc(name, value, **labels)
+        for name, value in other.data.get("gauges", {}).items():
+            self.gauge(name, value)
         return self
 
     def reduce(self) -> dict[str, int | float]:
-        result: dict[str, int | float] = {}
+        result = dict(self.data.get("gauges", {}))
         for key, value in self.data.get("counters", {}).items():
             name = key.split(",", 1)[0]
             result[name] = result.get(name, 0) + value
@@ -108,9 +139,14 @@ class PeerL1PromMetrics(KVConnectorPromMetrics):
     ):
         super().__init__(vllm_config, metric_types, labelnames, per_engine_labelvalues)
         self.metrics: dict[tuple[int, str], Any] = {}
-        for definitions, cls, suffix in ((COUNTERS, self._counter_cls, "_total"),):
+        for definitions, cls, suffix in (
+            (COUNTERS, self._counter_cls, "_total"),
+            (GAUGES, self._gauge_cls, ""),
+        ):
             for name, (documentation, vocabulary) in definitions.items():
                 kwargs: dict[str, Any] = {}
+                if not suffix:
+                    kwargs["multiprocess_mode"] = "mostrecent"
                 family = cls(
                     name=f"vllm:peer_l1_{name}{suffix}",
                     documentation=documentation,
@@ -127,3 +163,5 @@ class PeerL1PromMetrics(KVConnectorPromMetrics):
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         for key, value in transfer_stats_data.get("counters", {}).items():
             self.metrics[engine_idx, key].inc(value)
+        for key, value in transfer_stats_data.get("gauges", {}).items():
+            self.metrics[engine_idx, key].set(value)

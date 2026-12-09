@@ -351,6 +351,37 @@ def test_native_closed_handles_raise_python_errors(operation):
     assert result.returncode == 0, result.stderr
 
 
+def test_maintenance_clock_failure_reaches_owner(native_allocation_probe):
+    lib = native_allocation_probe
+    published = (ctypes.c_uint8 * 17)()
+    handle = lib.l1_owner_start(
+        f"maintenance/{uuid4().hex}".encode(),
+        1,
+        16,
+        8,
+        4,
+        1000,
+        16,
+        4,
+        ctypes.addressof(published),
+        None,
+        ctypes.cast(lib.failing_clock, ctypes.c_void_p),
+    )
+    assert handle > 0
+    try:
+
+        def failed():
+            result = lib.l1_owner_pending(handle)
+            if result < 0:
+                assert lib.l1_owner_error() == b"maintenance clock failed"
+                return True
+            return False
+
+        wait_until(failed)
+    finally:
+        lib.l1_owner_stop(handle)
+
+
 @dataclass
 class ControlGrant(OwnerSession):
     key: bytes
@@ -373,6 +404,7 @@ def native_control_owner():
         cleanup = CleanupQueue(credential=auth)
         stack.callback(cleanup.close)
         channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 91, cleanup)
+        owner.set_descriptors(b"hello state", b"member state")
         peer_key = make_peer_key(b"native-control-block")
         owner.publish([peer_key], [1])
         grant = channel.acquire_exact([peer_key])
@@ -472,6 +504,8 @@ def test_native_refuses_other_uid(native_control_owner, subscription):
     [
         (Operation.RELEASE, 0),
         (Operation.ACQUIRE_EXACT, 1),
+        (Operation.HELLO, 16),
+        (Operation.MEMBERS, 16),
         (Operation.SUBSCRIBE, 0),
     ],
 )
@@ -620,12 +654,14 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
         (Operation.ACQUIRE_EXACT, 64, False),
         (Operation.CLEANUPS, 65, True),
         (Operation.ACQUIRE_EXACT, 65, True),
+        (Operation.HELLO, 65537, True),
         (Operation.RELEASE, 1, True),
     ],
     ids=[
         "unauthenticated",
         "cleanup-cap",
         "pin-cap",
+        "description-cap",
         "release-body",
     ],
 )
@@ -642,10 +678,12 @@ def test_native_rejects_unsafe_counts_before_body_allocation(
         128,
         64,
         10,
+        1000,
         16,
         10,
         ctypes.addressof(published),
         auth.ctypes.data,
+        None,
     )
     assert handle > 0
     try:

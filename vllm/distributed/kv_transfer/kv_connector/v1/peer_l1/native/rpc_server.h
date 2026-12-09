@@ -18,12 +18,15 @@ class RpcServer {
   using Handler = std::function<std::vector<int64_t>(
       const Request&, const std::vector<WireRecord>&)>;
   RpcServer(const char* endpoint, uint64_t epoch, Handler handler,
-            const Credential& credential, uint64_t max_acquire_keys)
+            const Credential& credential, uint64_t max_acquire_keys,
+            std::function<void()> maintenance = {})
       : epoch_(epoch),
         credential_(credential),
         max_acquire_keys_(std::min(max_acquire_keys, kMaxAcquireKeys)),
-        handler_(std::move(handler)) {
+        handler_(std::move(handler)),
+        maintenance_(std::move(maintenance)) {
     auto addr = address(endpoint);
+    family_ = addr.storage.ss_family;
     fd_ = make_listener(addr);
     try {
       thread_ = std::thread([this] { run(); });
@@ -64,11 +67,17 @@ class RpcServer {
     uint64_t limit = 0;
     switch (r.op) {
       case Operation::AcquireExact:
+      case Operation::AcquireLeased:
       case Operation::AcquireDeferred:
+      case Operation::AcquireDeferredLeased:
         limit = max_acquire_keys_;
         break;
       case Operation::Cleanups:
         limit = kMaxCleanupRecords;
+        break;
+      case Operation::Hello:
+      case Operation::Members:
+        limit = kMaxDescriptorWords;
         break;
       case Operation::Release:
       case Operation::Cancel:
@@ -77,7 +86,8 @@ class RpcServer {
         return false;
     }
     if (r.n > limit) return false;
-    size_t num_records = r.n;
+    size_t num_records =
+        r.op == Operation::Hello || r.op == Operation::Members ? 0 : r.n;
     // Authenticate and bound the header before allocating a caller-sized body.
     c.records.resize(num_records);
     if (!transfer_part(fd, c.records.data(), num_records * sizeof(WireRecord),
@@ -85,7 +95,9 @@ class RpcServer {
       return false;
     if (c.body < num_records * sizeof(WireRecord)) return true;
     auto reply_words =
-        r.epoch == epoch_ ? handler_(r, c.records) : std::vector<int64_t>{};
+        (r.epoch == epoch_ || (r.op == Operation::Members && !r.epoch))
+            ? handler_(r, c.records)
+            : std::vector<int64_t>{};
     Reply reply{epoch_, reply_words.size()};
     c.response.resize(sizeof(reply) + reply_words.size() * sizeof(int64_t));
     memcpy(c.response.data(), &reply, sizeof(reply));
@@ -109,6 +121,7 @@ class RpcServer {
   void run() noexcept {
     try {
       while (!stop_.load()) {
+        if (maintenance_) maintenance_();
         std::vector<pollfd> ready{{fd_, POLLIN, 0}};
         for (auto& [fd, c] : clients_)
           ready.push_back(
@@ -131,17 +144,20 @@ class RpcServer {
             clients_.erase(event.fd);
           }
         }
-        if (ready[0].revents & POLLIN) accept_batch(fd_, clients_);
+        if (ready[0].revents & POLLIN)
+          accept_batch(fd_, clients_,
+                       [this](int fd) { return no_delay(fd, family_); });
       }
     } catch (...) {
       error_.capture();
     }
   }
-  int fd_;
+  int fd_, family_;
   uint64_t epoch_;
   Credential credential_;
   uint64_t max_acquire_keys_;
   Handler handler_;
+  std::function<void()> maintenance_;
   ThreadError error_;
   std::atomic<bool> stop_{false};
   std::thread thread_;

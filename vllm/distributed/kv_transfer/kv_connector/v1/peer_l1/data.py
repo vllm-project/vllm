@@ -35,7 +35,12 @@ class PeerMemory:
     geometry: tuple[tuple[TensorGeometry, ...], ...]
     # IPC handles are exported once per receiver, then removed before scheduling.
     handles: dict[int, tuple[Any, ...]] = field(repr=False)
+    instance_id: str = ""
+    kv_compatibility_id: str = ""
     hash_settings: str = ""
+    rdma: bytes = field(default=b"", repr=False)
+    rdma_transport: str = ""
+    lease_s: float = 1.0
     layout: str = "LBNHC"
     backing_bytes: int = 0
 
@@ -48,10 +53,12 @@ class PeerHandshake(KVConnectorHandshakeMetadata):
 
 @dataclass(frozen=True)
 class CopyJob:
-    peer: int
+    peer: int | str
     grant: Grant
     # (cache group, source block, destination block).
     blocks: tuple[tuple[int, int, int], ...]
+    request_id: str = ""
+    memory: PeerMemory | None = None
 
 
 @dataclass
@@ -63,10 +70,24 @@ class PeerMetadata(KVConnectorMetadata):
 @dataclass
 class PeerWorkerMetadata(KVConnectorWorkerMetadata):
     completed_step: int
+    quarantined: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    drained: set[str] = field(default_factory=set)
+    failed_peers: set[str] = field(default_factory=set)
+    successful_peers: dict[str, float] = field(default_factory=dict)
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> "PeerWorkerMetadata":
         if not isinstance(other, PeerWorkerMetadata):
             raise TypeError("Peer L1 can only aggregate PeerWorkerMetadata.")
         return PeerWorkerMetadata(
             completed_step=min(self.completed_step, other.completed_step),
+            quarantined={**self.quarantined, **other.quarantined},
+            drained=self.drained | other.drained,
+            failed_peers=self.failed_peers | other.failed_peers,
+            successful_peers={
+                key: max(
+                    self.successful_peers.get(key, float("-inf")),
+                    other.successful_peers.get(key, float("-inf")),
+                )
+                for key in self.successful_peers.keys() | other.successful_peers.keys()
+            },
         )

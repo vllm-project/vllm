@@ -49,7 +49,9 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         ((),),
         {peer: storage._share_cuda_() for peer in range(world) if peer != rank},
     )
-    handshake = exchange_handshake(local, group=dist.group.WORLD)
+    handshake = exchange_handshake(
+        local, b"", derive_instance_id=True, group=dist.group.WORLD
+    )
     cleanup = CleanupQueue(credential=handshake.credential)
     owner = NativeOwner(
         local.endpoint, local.epoch, 32, pin_window=16, credential=handshake.credential

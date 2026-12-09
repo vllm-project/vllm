@@ -3,19 +3,21 @@
 """Share cached KV blocks between peer schedulers.
 
 A grant authorizes a reader to copy source blocks. Each pin keeps a source
-block from being reused. At absorb, the scheduler reconciles pins with
-block-pool references. A withheld block was popped while pinned and stays
-out of the free queue. The reserve keeps free capacity for new pins until
-the next absorb.
+block from being reused. A lease limits how long a grant holds its pins.
+At absorb, the scheduler reconciles pins with block-pool references. A
+withheld block was popped while pinned and stays out of the free queue.
+The reserve keeps free capacity for new pins until the next absorb.
+Quarantine holds destination blocks until a failed read has drained.
 """
 
 import heapq
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate, islice, repeat
 from time import monotonic
 from typing import NamedTuple
 
+import msgspec
 import numpy as np
 
 from vllm.config import VllmConfig
@@ -26,6 +28,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
+    KVCacheBlock,
     make_block_hash_with_group_id,
     resolve_kv_cache_block_sizes,
 )
@@ -37,6 +40,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from .config import MIN_GAIN_BLOCKS, PeerL1Config
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
 from .lookup import ExternalKVCacheLookup
 from .native import (
@@ -46,6 +50,12 @@ from .native import (
     PlacementReplica,
 )
 from .owner import PeerOwner
+from .registry import (
+    MANIFEST_VERSION,
+    CandidateReplicas,
+    Manifest,
+    Resolver,
+)
 from .session import (
     Grant,
     NativeOwnerChannel,
@@ -63,6 +73,12 @@ PIN_CAP = 65536
 CONTROL_BACKOFF_S = 0.05
 MATCH_CHUNK = 128
 BUSY_TIMEOUT_S = 1.0
+RDMA_COOLDOWN_S = 1.0
+RDMA_COOLDOWN_MAX_S = 30.0
+RDMA_QUARANTINE_FRACTION = 1 / 16
+
+
+_MAX_BACKOFF_EXPONENT = 30
 
 
 class _Selected(NamedTuple):
@@ -96,6 +112,7 @@ class _Queued:
     tokens: int
     local_tokens: int
     positions: tuple[tuple[int, int], ...]
+    acquired_before: float
 
 
 @dataclass
@@ -107,6 +124,12 @@ class _Waiting:
     deadline_reported: bool = False
     queued: _Queued | None = None
     terminal: bool = False
+
+
+@dataclass
+class _Cooldown:
+    failures: int
+    retry_after: float
 
 
 class _LookupExpired(Exception):
@@ -132,7 +155,7 @@ class _BlockPresence:
     def __init__(
         self,
         scheduler: "PeerScheduler",
-        replica: PlacementReplica,
+        replica: PlacementReplica | CandidateReplicas,
         local_tokens: int,
     ):
         self.scheduler = scheduler
@@ -184,7 +207,7 @@ class _PeerMatch:
     scheduler: "PeerScheduler"
     request: Request
     local_tokens: int
-    replica: PlacementReplica
+    replica: PlacementReplica | CandidateReplicas
     waiting: _Waiting | None
     limit: int
     selected: _Selected | None = None
@@ -209,7 +232,14 @@ class _PeerMatch:
             return None
         eligible = []
         for peer in available:
-            if scheduler._control_blocked(peer):
+            if scheduler._rdma_blocked(peer, self.request.request_id):
+                if scheduler._rdma_failed.get(self.request.request_id, False):
+                    self.fallback_reason = "rdma_request_failed"
+                elif scheduler._rdma_disabled:
+                    self.fallback_reason = "rdma_quarantine_budget"
+                else:
+                    self.fallback_reason = "rdma_cooldown"
+            elif scheduler._control_blocked(peer):
                 self.fallback_reason = "control_backoff"
             else:
                 eligible.append(peer)
@@ -268,6 +298,7 @@ class _PeerMatch:
         order = sorted(
             bounds.items(),
             key=lambda item: (
+                int(scheduler._channels[item[0]].lease_s is not None),
                 -item[1],
                 (item[0] - scheduler._round_robin) % len(scheduler._channels),
             ),
@@ -341,6 +372,11 @@ class _PeerMatch:
         )
         if length <= best:
             return None
+        if (
+            scheduler._channels[peer].lease_s is not None
+            and length - best < MIN_GAIN_BLOCKS * scheduler.alignment
+        ):
+            return None
         peer_key_for = blocks.peer_key_for
         peer_keys = []
         for group, index in positions:
@@ -410,6 +446,7 @@ class _PeerMatch:
                 tokens=plan.length,
                 local_tokens=self.local_tokens,
                 positions=plan.positions,
+                acquired_before=deferred.acquired_before,
             )
             return True
         except OwnerBusy as busy:
@@ -466,12 +503,20 @@ class PeerScheduler:
         kv_cache_config: KVCacheConfig,
         supported_group_ids: tuple[int, ...],
         *,
+        peer_config: PeerL1Config | None = None,
         pin_window: int = PIN_WINDOW,
         pin_cap: int = PIN_CAP,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.supported_group_ids = supported_group_ids
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        self.peer_config = (
+            peer_config
+            if peer_config is not None
+            else PeerL1Config.from_options(transfer.kv_connector_extra_config)
+        )
         self.rank = vllm_config.parallel_config.data_parallel_rank
         self.pin_window = pin_window
         self.pin_cap = pin_cap
@@ -486,14 +531,29 @@ class PeerScheduler:
             pin_cap,
             self._stats,
         )
+        self._quarantine_limit = int(
+            max(0, kv_cache_config.num_blocks - 1) * RDMA_QUARANTINE_FRACTION
+        )
+        self._quarantined: dict[str, tuple[KVCacheBlock, ...]] = {}
+        self._num_quarantined_blocks = 0
+        self._rdma_disabled = False
+        self._cooldowns: dict[str, _Cooldown] = {}
         self._control_backoffs: dict[tuple[str, int], float] = {}
         self._reads: dict[str, _Read] = {}
+        # Late worker results must not reinsert finished requests.
+        self._rdma_failed: dict[str, bool] = {}
         self._waiting: dict[str, _Waiting] = {}
         self._round_robin = 0
-        self._replica: PlacementReplica | None = None
+        self._replica: PlacementReplica | CandidateReplicas | None = None
+        self._local_replica: PlacementReplica | None = None
+        self._local_count = 0
+        self._resolver: Resolver | None = None
+        self._remote_version = 0
+        self._members: list[PeerMemory] = []
         self._cleanup: CleanupQueue | None = None
         self._channels: list[NativeOwnerChannel] = []
-        self._members: list[PeerMemory] = []
+        self._remote_channels: dict[tuple[str, int], NativeOwnerChannel] = {}
+        self._ranks: list[int | str] = []
         block_size, self.hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
@@ -548,23 +608,25 @@ class PeerScheduler:
     def handshake(self, metadata: PeerHandshake) -> None:
         if self.owner.native is not None:
             raise RuntimeError("Peer L1 cannot replace a live memory session.")
-        credential = metadata.credential
-        if len(credential) != CREDENTIAL_BYTES:
+        credential = self.peer_config.credential or metadata.credential
+        if len(credential) != CREDENTIAL_BYTES or (
+            metadata.credential and metadata.credential != credential
+        ):
             raise ValueError(
                 "Peer L1 requires the credential from its memory handshake."
             )
+        self.peer_config = replace(self.peer_config, credential=credential)
         self._cleanup = CleanupQueue(RPC_TIMEOUT_MS, credential=credential)
         local = next(member for member in metadata.members if member.rank == self.rank)
-        self.owner.handshake(local, credential)
+        native = self.owner.handshake(local, self.peer_config)
         peers = [member for member in metadata.members if member.rank != self.rank]
-        self._members = peers
-        self._replica = PlacementReplica(
-            [
-                (m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
-                for m in peers
-            ],
-            credential=credential,
+        self._ranks = [member.rank for member in peers]
+        self._local_count = len(peers)
+        self._local_replica = PlacementReplica.for_members(
+            peers, self.peer_config.credential
         )
+        self._replica = self._local_replica
+        self._members = peers
         self._channels = [
             NativeOwnerChannel(
                 m.endpoint,
@@ -572,9 +634,68 @@ class PeerScheduler:
                 local.epoch,
                 self._cleanup,
                 RPC_TIMEOUT_MS,
+                lease_s=m.lease_s if m.host != local.host else None,
             )
             for m in peers
         ]
+        native.set_descriptors(
+            msgspec.json.encode(local),
+            msgspec.json.encode(
+                Manifest(
+                    schema_version=MANIFEST_VERSION,
+                    instance_id=local.instance_id,
+                    members=tuple(metadata.members),
+                    world_size=len(metadata.members),
+                )
+            ),
+        )
+        if self.peer_config.instance_id and self.peer_config.seeds:
+            self._resolver = Resolver(self.peer_config, local, RPC_TIMEOUT_MS)
+            self._resolver.start()
+
+    def _adopt_remotes(self) -> None:
+        if self._resolver is None or self._reads:
+            return
+        snapshot = self._resolver.snapshot()
+        if snapshot is None or snapshot.version == self._remote_version:
+            return
+        for waiting in self._waiting.values():
+            if waiting.queued is not None and waiting.queued.peer >= self._local_count:
+                self._cancel_queued(waiting)
+            waiting.generations = {
+                p: g for p, g in waiting.generations.items() if p < self._local_count
+            }
+        self._channels = self._channels[: self._local_count]
+        self._ranks = self._ranks[: self._local_count]
+        self._members = self._members[: self._local_count]
+        assert self.owner.native is not None and self._local_replica is not None
+        assert self._cleanup is not None
+        for member in snapshot.members:
+            identity = f"{member.instance_id}/{member.rank}/{member.epoch}"
+            self._ranks.append(identity)
+            self._members.append(member)
+            key = member.endpoint, member.epoch
+            channel = self._remote_channels.get(key)
+            if channel is None:
+                channel = NativeOwnerChannel(
+                    member.endpoint,
+                    member.epoch,
+                    self.owner.native.epoch,
+                    self._cleanup,
+                    RPC_TIMEOUT_MS,
+                    lease_s=member.lease_s,
+                )
+                self._remote_channels[key] = channel
+            self._channels.append(channel)
+        active = {(channel.endpoint, channel.epoch) for channel in self._channels}
+        self._control_backoffs = {
+            key: until for key, until in self._control_backoffs.items() if key in active
+        }
+        self._replica = CandidateReplicas(
+            self._local_replica, self._local_count, snapshot.instances
+        )
+        self._remote_version = snapshot.version
+        self._resolver.acknowledge(snapshot.version)
 
     def _local(self, block_hash: BlockHash, group: int, local_tokens: int) -> bool:
         pool = self.owner.pool
@@ -607,7 +728,7 @@ class PeerScheduler:
         self._stats.inc(
             "reader_tokens",
             length - local_tokens,
-            transport="ipc",
+            transport="ipc" if grant.lease_s is None else "rdma",
             owner_role="full",
         )
         self._stats.inc("reader_granted_blocks", len(grant.block_ids))
@@ -616,7 +737,18 @@ class PeerScheduler:
         self._reads[request.request_id] = _Read(
             peer=peer, grant=grant, tokens=length - local_tokens, positions=positions
         )
-        return length - local_tokens, False
+        return length - local_tokens, grant.lease_s is not None
+
+    def _rdma_blocked(self, peer: int, request_id: str) -> bool:
+        channel = self._channels[peer]
+        if channel.lease_s is None:
+            return False
+        cooldown = self._cooldowns.get(channel.endpoint)
+        return (
+            self._rdma_failed.get(request_id, False)
+            or self._rdma_disabled
+            or (cooldown is not None and monotonic() < cooldown.retry_after)
+        )
 
     def _deadline_fallback(
         self, request: Request, waiting: _Waiting
@@ -664,6 +796,7 @@ class PeerScheduler:
         *,
         defer: bool,
         sequence: int | None = None,
+        acquired_before: float | None = None,
     ) -> Grant | None:
         remaining_ms = int((deadline - monotonic()) * 1000)
         if remaining_ms <= 0:
@@ -674,10 +807,14 @@ class PeerScheduler:
                 peer_keys,
                 defer=defer,
                 sequence=sequence,
+                acquired_before=acquired_before,
                 timeout_ms=min(RPC_TIMEOUT_MS, remaining_ms),
             )
         except OwnerTransportError as error:
-            if not error.epoch_changed:
+            if error.epoch_changed:
+                if self._resolver is not None:
+                    self._resolver.invalidate(channel.endpoint)
+            else:
                 self._control_backoffs[channel.endpoint, channel.epoch] = (
                     monotonic() + CONTROL_BACKOFF_S
                 )
@@ -766,9 +903,11 @@ class PeerScheduler:
         waiting: _Waiting,
         queued: _Queued,
         local_tokens: int,
-        replica: PlacementReplica,
+        replica: PlacementReplica | CandidateReplicas,
     ) -> tuple[int | None, bool] | None:
-        if self._control_blocked(queued.peer):
+        if self._rdma_blocked(queued.peer, request.request_id) or self._control_blocked(
+            queued.peer
+        ):
             self._cancel_queued(waiting)
             waiting.generations.pop(queued.peer, None)
             return None
@@ -789,6 +928,7 @@ class PeerScheduler:
                 rpc_deadline,
                 defer=True,
                 sequence=queued.sequence,
+                acquired_before=queued.acquired_before,
             )
         except OwnerDeferred as deferred:
             waiting.generations[queued.peer] = deferred.generation
@@ -825,10 +965,11 @@ class PeerScheduler:
     ) -> _PeerMatch | tuple[int | None, bool]:
         if request.skip_reading_external_kv:
             return 0, False
+        self._adopt_remotes()
         self._stats.inc("reader_lookups")
         saved = self._reads.get(request.request_id)
         if saved is not None:
-            return saved.tokens, False
+            return saved.tokens, saved.grant.lease_s is not None
         limit = (
             min(
                 get_reusable_prefix_length(
@@ -910,17 +1051,22 @@ class PeerScheduler:
             raise RuntimeError(
                 "Peer L1 acquired prefix maps to a null destination block."
             )
-        identity = self._members[read.peer].rank
+        identity = self._ranks[read.peer]
         read.job = CopyJob(
             peer=identity,
             grant=read.grant,
             blocks=plan,
+            request_id=request.request_id,
+            memory=self._members[read.peer] if read.grant.lease_s is not None else None,
         )
+        if read.grant.lease_s is not None:
+            self._rdma_failed.setdefault(request.request_id, False)
 
     def build(self) -> PeerMetadata:
         """Collect copy jobs and reconcile peer pins with pool references before the
         next allocation.
         """
+        self._stats.gauge("reader_rdma_quarantine_disabled", int(self._rdma_disabled))
         jobs = []
         for read in self._reads.values():
             if read.job is None:
@@ -928,17 +1074,82 @@ class PeerScheduler:
             else:
                 jobs.append(read.job)
         self._reads.clear()
+        self._adopt_remotes()
         self.owner.apply_owner_actions()
         self.owner.step += 1
         return PeerMetadata(self.owner.step, tuple(jobs))
 
     def update(self, output: KVConnectorOutput) -> None:
+        """Publish completed writes and protect failed receive targets before the
+        scheduler frees their blocks.
+        """
+        for request_id in output.failed_recving or ():
+            if request_id in self._rdma_failed:
+                self._rdma_failed[request_id] = True
         meta = output.kv_connector_worker_meta
         if not isinstance(meta, PeerWorkerMetadata):
             return
+        if meta.failed_peers or meta.successful_peers:
+            self._update_cooldowns(meta)
+        self._update_quarantine(meta)
         self.owner.publish_completed(meta.completed_step)
 
+    def _update_cooldowns(self, meta: PeerWorkerMetadata) -> None:
+        if self._resolver is not None:
+            for endpoint in meta.failed_peers:
+                self._resolver.invalidate(endpoint)
+        for endpoint, acquired_before in meta.successful_peers.items():
+            cooldown = self._cooldowns.get(endpoint)
+            if (
+                endpoint not in meta.failed_peers
+                and cooldown is not None
+                and acquired_before >= cooldown.retry_after
+            ):
+                del self._cooldowns[endpoint]
+        for endpoint in meta.failed_peers:
+            previous = self._cooldowns.get(endpoint)
+            failures = 1 if previous is None else previous.failures + 1
+            delay = min(
+                RDMA_COOLDOWN_MAX_S,
+                RDMA_COOLDOWN_S * 2 ** min(failures - 1, _MAX_BACKOFF_EXPONENT),
+            )
+            self._cooldowns[endpoint] = _Cooldown(failures, monotonic() + delay)
+
+    def _update_quarantine(self, meta: PeerWorkerMetadata) -> None:
+        pool = self.owner.pool
+        assert pool is not None
+        for transfer, quarantined_block_ids in meta.quarantined.items():
+            if transfer not in self._quarantined:
+                blocks = tuple(
+                    pool.blocks[block_id] for block_id in set(quarantined_block_ids)
+                )
+                pool.touch(blocks)
+                self._quarantined[transfer] = blocks
+                self._num_quarantined_blocks += len(blocks)
+                logger.error(
+                    "Peer L1 quarantined the targets until the transfer drains. "
+                    "transfer=%s num_blocks=%d",
+                    transfer,
+                    len(blocks),
+                )
+        for transfer in meta.drained:
+            blocks = self._quarantined.pop(transfer, ())
+            pool.free_blocks(blocks)
+            self._num_quarantined_blocks -= len(blocks)
+        self._stats.gauge("reader_quarantine_refs", self._num_quarantined_blocks)
+        disabled = self._num_quarantined_blocks > self._quarantine_limit
+        if disabled and not self._rdma_disabled:
+            logger.error(
+                "Peer L1 disabled RDMA after exceeding the quarantine limit. "
+                "num_quarantined_blocks=%d limit=%d",
+                self._num_quarantined_blocks,
+                self._quarantine_limit,
+            )
+        self._rdma_disabled = disabled
+        self._stats.gauge("reader_rdma_quarantine_disabled", int(self._rdma_disabled))
+
     def finished(self, request_id: str) -> None:
+        self._rdma_failed.pop(request_id, None)
         waiting = self._waiting.pop(request_id, None)
         self._cancel_queued(waiting)
         read = self._reads.pop(request_id, None)
@@ -949,8 +1160,10 @@ class PeerScheduler:
         self.owner.stop_wakeup()
         for request_id in self._reads.keys() | self._waiting.keys():
             self.finished(request_id)
-        if self._replica is not None:
-            self._replica.close()
+        if self._resolver is not None:
+            self._resolver.close()
+        if self._local_replica is not None:
+            self._local_replica.close()
         try:
             if self._cleanup is not None:
                 self._cleanup.close(drain=True)

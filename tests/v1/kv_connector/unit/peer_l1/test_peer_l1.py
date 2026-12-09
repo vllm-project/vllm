@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from uuid import uuid4
 
+import msgspec
 import pytest
 import torch
 import torch.distributed as dist
@@ -40,8 +41,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
     MultiKVConnectorHandshakeMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import native, worker
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import scheduler as policy
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import worker
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
     PeerL1Connector,
     supported_groups,
@@ -50,6 +52,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
     PeerHandshake,
     PeerMetadata,
     PeerWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
+    ExternalKVCacheLookup,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     CleanupQueue,
@@ -145,7 +150,7 @@ def test_worker_rejects_per_process_hash_seed(peer_config, monkeypatch):
     config = peer_config.vllm_config
     config.cache_config.prefix_caching_hash_algo = "xxhash"
     with pytest.raises(ValueError, match="Set PYTHONHASHSEED"):
-        PeerWorker(config, peer_config.kv_cache_config)
+        PeerWorker(config, peer_config.kv_cache_config, peer_config=PeerL1Config())
 
 
 @pytest.mark.parametrize("remote_scheduler", [1], indirect=True)
@@ -166,7 +171,9 @@ def test_out_of_range_grant_recomputes_and_returns_pins(remote_scheduler):
 def test_worker_metadata_reports_the_newest_completed_step(peer_config, monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", torch.cpu.Event)
     monkeypatch.setattr(torch.cuda, "current_stream", torch.cpu.current_stream)
-    worker = PeerWorker(peer_config.vllm_config, peer_config.kv_cache_config)
+    worker = PeerWorker(
+        peer_config.vllm_config, peer_config.kv_cache_config, peer_config=PeerL1Config()
+    )
     worker.wait_for_save(PeerMetadata(step=1))
     worker.wait_for_save(PeerMetadata(step=2))
 
@@ -898,9 +905,12 @@ def native_dp_credential_rank(rank, rendezvous, endpoint_prefix):
             epoch=rank + 37,
             host=socket.gethostname(),
             compatibility="geometry",
+            instance_id=f"engine_dp{rank}",
         )
         handshake = exchange_handshake(
             member,
+            b"",
+            derive_instance_id=True,
             group=dist.group.WORLD,
         )
         assert len(handshake.credential) == 32
@@ -918,8 +928,16 @@ def native_dp_credential_rank(rank, rendezvous, endpoint_prefix):
             stack.callback(cleanup.close)
             peer_key = make_peer_key(b"default DP credential")
             owner.publish([peer_key], [1])
+            owner.set_descriptors(msgspec.json.encode(member), b"members")
             dist.barrier()
             remote = handshake.members[1 - rank]
+            public = native.fetch_descriptor(
+                remote.endpoint,
+                remote.epoch,
+                credential=handshake.credential,
+                timeout_ms=1000,
+            )
+            assert "credential" not in msgspec.json.decode(public)
             channel = NativeOwnerChannel(
                 remote.endpoint,
                 remote.epoch,
@@ -950,9 +968,14 @@ def test_exchange_handshake_generates_fresh_credentials():
     member = make_member(
         endpoint="bootstrap", epoch=37, host="host", compatibility="geometry"
     )
-    first = exchange_handshake(member)
-    second = exchange_handshake(member)
+    first = exchange_handshake(member, b"", derive_instance_id=True)
+    second = exchange_handshake(member, b"", derive_instance_id=True)
     assert len(first.credential) == 32 and first.credential != second.credential
+    configured = make_peer_key(b"configured secret")
+    assert (
+        exchange_handshake(member, configured, derive_instance_id=False).credential
+        == configured
+    )
 
 
 @pytest.fixture
@@ -963,7 +986,7 @@ def handshake_peer(peer_config):
         cache = get_kv_cache_config_from_groups(
             config, cache.kv_cache_groups, cache.num_blocks
         )
-        yield peer, memory_descriptor(config, cache)
+        yield peer, memory_descriptor(config, cache, PeerL1Config())
 
 
 def test_scheduler_requires_a_handshake_credential(handshake_peer):
@@ -974,8 +997,15 @@ def test_scheduler_requires_a_handshake_credential(handshake_peer):
 
 def test_scheduler_installs_handshake_credential(handshake_peer):
     peer, local = handshake_peer
-    metadata = exchange_handshake(local)
+    metadata = exchange_handshake(local, b"", derive_instance_id=True)
     peer.handshake(metadata)
+    assert peer.peer_config.credential == metadata.credential
+    public = native.fetch_descriptor(
+        local.endpoint,
+        local.epoch,
+        credential=metadata.credential,
+    )
+    assert public and metadata.credential not in public
     owner = owner_of(peer)
     key = make_peer_key(b"cleanup")
     owner.publish([key], [1])
@@ -1054,6 +1084,86 @@ def test_peer_extends_local_prefix_with_only_the_missing_blocks(remote_scheduler
     assert reader.match(request, local_tokens) == (256, False)
     assert source.refs == 2
     reader.finished(request.request_id)
+
+
+@pytest.mark.parametrize("planning_delay", [0.0, 0.1])
+@pytest.mark.parametrize("authorized", [False, True])
+def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
+    peer_config, monkeypatch, clock, authorized, planning_delay
+):
+    monkeypatch.setattr(policy, "monotonic", clock)
+    auth = peer_config.credential
+    request = make_request("rpc-deadline", list(range(129)), 4, sha256)
+    with ExitStack() as stack:
+        sources = [
+            NativeOwner(f"budget/{uuid4().hex}", epoch, 128, credential=auth)
+            for epoch in (1, 2)
+        ]
+        for owner in sources:
+            stack.callback(owner.close)
+        reader, _ = stack.enter_context(bound_scheduler(peer_config))
+        members = [
+            make_member(
+                endpoint=f"reader/{uuid4().hex}",
+                epoch=37,
+                host="local",
+                num_blocks=32,
+                geometry=((), ()),
+            ),
+            *(
+                make_member(
+                    rank=rank,
+                    endpoint=owner.endpoint,
+                    epoch=owner.epoch,
+                    host=host,
+                    geometry=((), ()),
+                )
+                for rank, owner, host in zip((1, 2), sources, ("local", "remote"))
+            ),
+        ]
+        reader.handshake(PeerHandshake(members, credential=auth))
+        for i, length in enumerate((32, 128)):
+            peer_keys = prefix_keys(request, length)
+            sources[i].publish(peer_keys, list(range(1, len(peer_keys) + 1)))
+            wait_published(reader, peer_keys, column=i)
+        planning = True
+        rpc = NativeOwnerChannel._rpc
+        lookup = ExternalKVCacheLookup.find_longest_cache_hit
+
+        def plan(self, *args, **kwargs):
+            result = lookup(self, *args, **kwargs)
+            if planning:
+                clock.advance(planning_delay)
+            return result
+
+        monkeypatch.setattr(ExternalKVCacheLookup, "find_longest_cache_hit", plan)
+
+        def delayed(channel, op, seq, peer_keys, timeout_ms):
+            nonlocal planning
+            planning = False
+            n, result = rpc(channel, op, seq, peer_keys, max(50, timeout_ms))
+            assert n == len(peer_keys)
+            if channel.endpoint == sources[1].endpoint:
+                assert sources[1].refs > 0
+                clock.advance(0.030)
+                return (n if authorized or timeout_ms >= 30 else -1), result
+            clock.advance(0.030)
+            return n, result
+
+        monkeypatch.setattr(NativeOwnerChannel, "_rpc", delayed)
+        assert reader.match(request, 0) == ((128, True) if authorized else (32, False))
+        loser = sources[0 if authorized else 1]
+        winner = sources[1 if authorized else 0]
+        wait_until(lambda: loser.refs == 0)
+        assert winner.refs == (40 if authorized else 10)
+        reader.finished(request.request_id)
+        wait_until(lambda: winner.refs == 0)
+        monkeypatch.setattr(NativeOwnerChannel, "_rpc", rpc)
+        probe = make_request("after-rpc", request.prompt_token_ids, 4, sha256)
+        assert reader.match(probe, 0) == ((128, True) if authorized else (32, False))
+        reader.finished(probe.request_id)
+        reader.close()
+        assert winner.refs == 0
 
 
 @pytest.mark.parametrize(

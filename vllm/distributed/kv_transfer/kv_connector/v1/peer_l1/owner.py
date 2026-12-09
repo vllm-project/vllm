@@ -10,6 +10,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock, get_group_id
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from .config import PeerL1Config
 from .data import PeerMemory
 from .native import (
     RETIRE_ADOPT_REFERENCE,
@@ -62,7 +63,7 @@ class PeerOwner:
         self.pool = pool
         pool.lease_guard = self
 
-    def handshake(self, local: PeerMemory, credential: bytes) -> NativeOwner:
+    def handshake(self, local: PeerMemory, peer_config: PeerL1Config) -> NativeOwner:
         assert self.pool is not None
         self._reserve = min(
             self.pin_window,
@@ -75,7 +76,8 @@ class PeerOwner:
             pin_window=self.pin_window,
             pin_cap=self.pin_cap,
             initial_pin_window=self._reserve,
-            credential=credential,
+            lease_ms=peer_config.lease_ms,
+            credential=peer_config.credential,
         )
         return self.native
 

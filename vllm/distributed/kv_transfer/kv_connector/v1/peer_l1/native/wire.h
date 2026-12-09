@@ -38,18 +38,24 @@ class ThreadError {
 inline constexpr uint64_t kMaxAcquireKeys = 65536;  // Keys per acquire request.
 inline constexpr uint64_t kMaxCleanupRecords =
     64;  // Records per cleanup request.
+inline constexpr uint64_t kMaxDescriptorWords =
+    65536;  // Words per descriptor reply.
 // Subscribers that fall behind the event log need a full snapshot.
 inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
 // Allow time for another subscriber to build a snapshot before dropping a
 // stalled stream.
 inline constexpr auto kSubscriptionStall = std::chrono::seconds(5);
 enum class Operation : uint64_t {
-  Release = 3,       // Finish a grant.
-  Cancel = 4,        // Cancel an unsubmitted grant.
-  Cleanups = 6,      // Finish a batch of (reader, sequence, consumed) records.
-  AcquireExact = 7,  // Pin all requested blocks or return none.
-  Subscribe = 10,    // Stream placement changes.
-  AcquireDeferred = 11,  // Allow the owner to queue an acquire.
+  Release = 3,        // Finish a grant.
+  Cancel = 4,         // Cancel an unsubmitted grant.
+  Cleanups = 6,       // Finish a batch of (reader, sequence, consumed) records.
+  AcquireExact = 7,   // Pin all requested blocks or return none.
+  Hello = 8,          // Read this owner's memory descriptor.
+  AcquireLeased = 9,  // Pin with a time-limited lease.
+  Subscribe = 10,     // Stream placement changes.
+  AcquireDeferred = 11,        // Allow the owner to queue an acquire.
+  AcquireDeferredLeased = 12,  // Queue a time-limited acquire.
+  Members = 13,                // Read the instance membership.
 };
 
 enum class RetireMode : int {
@@ -78,7 +84,7 @@ inline int64_t control_reply_head(int64_t generation) {
 }
 
 // Host-endian wire fields. Acquires count peer keys and cleanups count records
-// in n. For Subscribe, reader
+// in n. Hello and Members supply reply capacity in words. For Subscribe, reader
 // indicates an applied base at (epoch, sequence). For grants, (reader,
 // sequence) identifies the grant.
 struct Request {

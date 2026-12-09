@@ -14,8 +14,10 @@
 
 namespace vllm::peer_l1 {
 // A grant authorizes a reader to copy blocks. A pin prevents source block
-// reuse. Absorb reconciles pins
+// reuse, and a lease limits the lifetime of a grant. Absorb reconciles pins
 // with the pool. A withheld block stays out of the free queue while pinned.
+// The reserve leaves room for new pins. Quarantine holds destination blocks
+// on the reader until a failed read has drained.
 
 // Counters come first: absorb clears every entry before owner_reserve.
 #define PEER_L1_OWNER_STATS(X)                                                \
@@ -25,6 +27,8 @@ namespace vllm::peer_l1 {
     "immediate")                                                              \
   X(owner_deferred_reject_frozen, "counter", "owner_rejections", "frozen",    \
     "deferred")                                                               \
+  X(owner_deferred_reject_lease_expiry, "counter", "owner_rejections",        \
+    "lease_expiry", "deferred")                                               \
   X(owner_deferred_reject_missing_peer_key, "counter", "owner_rejections",    \
     "missing_peer_key", "deferred")                                           \
   X(owner_deferred_reject_pin_cap, "counter", "owner_rejections", "pin_cap",  \
@@ -52,12 +56,21 @@ inline constexpr const char* owner_stat_schema =
 // The scheduler owns the block pool. RPC and subscription threads share the
 // directory under mutex_ and perform socket I/O after releasing it.
 class Owner {
+  // Tests may supply a clock for lease expiry. Production uses steady_clock.
+  int64_t (*clock_ns_)() = nullptr;
+  Clock::time_point lease_now() const {
+    return clock_ns_ ? Clock::time_point(std::chrono::nanoseconds(clock_ns_()))
+                     : Clock::now();
+  }
   using GrantId = std::pair<uint64_t, uint64_t>;
   struct Grant {
     std::vector<int64_t> block_ids;
     std::vector<int64_t> unique_block_ids;
+    Clock::time_point created;
+    bool leased = false;
     std::vector<PeerKey> pending_peer_keys;
     uint64_t queued_at = 0;
+    bool deferred_leased = false;
   };
   struct BlockState {
     uint64_t pins = 0;
@@ -76,6 +89,7 @@ class Owner {
   std::map<GrantId, Grant> grants_;
   // Reject replayed acquires after their grants have finished.
   std::map<uint64_t, uint64_t> completed_;
+  std::set<std::pair<Clock::time_point, GrantId>> expirations_;
   std::vector<int64_t> dirty_;
   std::vector<int64_t> pin_window_block_ids_;
   std::map<uint64_t, size_t> peer_key_prefix_counts_;
@@ -98,8 +112,12 @@ class Owner {
   uint64_t num_queued_peer_keys_ = 0;
   uint64_t deferred_serial_ = 0;
   bool frozen_ = false;
+  // Lifetime of a leased grant in milliseconds.
+  int lease_ms_;
   int wake_;
   size_t log_capacity_;
+  std::vector<int64_t> descriptor_;
+  std::vector<int64_t> members_;
   Credential credential_{};
   std::unique_ptr<RpcServer> server_;
   int subscription_fd_ = -1;
@@ -341,7 +359,7 @@ class Owner {
         // Serve every socket between scan chunks without waiting for traffic.
         poll(ready.data(), ready.size(), scan ? 0 : kSubscriptionPollMs);
         if (ready[0].revents & POLLIN) {
-          accept_batch(subscription_fd_, clients);
+          accept_batch(subscription_fd_, clients, [](int) { return true; });
         }
         for (size_t i = 1; i < ready.size(); ++i) {
           auto fd = ready[i].fd;
@@ -432,6 +450,9 @@ class Owner {
       auto& grant = saved->second;
       num_queued_peer_keys_ -= grant.pending_peer_keys.size();
       deferred_pending_flag_locked() = num_queued_peer_keys_ != 0;
+      if (grant.leased)
+        expirations_.erase(
+            {grant.created + std::chrono::milliseconds(lease_ms_), id});
       for (auto block_id : grant.unique_block_ids) {
         auto& state = blocks_[block_id];
         --state.pins;
@@ -446,9 +467,22 @@ class Owner {
     }
     completed_[id.first] = std::max(completed_[id.first], id.second);
   }
+  void expire() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto now = lease_now();
+    while (!expirations_.empty() && expirations_.begin()->first <= now) {
+      auto id = expirations_.begin()->second;
+      finish_locked(id);
+    }
+  }
   std::vector<int64_t> dispatch(const Request& request,
                                 const std::vector<WireRecord>& records) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (request.op == Operation::Hello)
+      return descriptor_.size() <= request.n ? descriptor_
+                                             : std::vector<int64_t>{};
+    if (request.op == Operation::Members)
+      return members_.size() <= request.n ? members_ : std::vector<int64_t>{};
     GrantId id{request.reader, request.sequence};
     if (request.op == Operation::Cleanups) {
       for (const auto& record : records)
@@ -480,7 +514,8 @@ class Owner {
     size_t extra = 0;
     for (auto block_id : unique)
       extra += !blocks_[block_id].absorbed && !blocks_[block_id].in_pin_window;
-    if (request.op == Operation::AcquireDeferred &&
+    if ((request.op == Operation::AcquireDeferred ||
+         request.op == Operation::AcquireDeferredLeased) &&
         (num_newly_pinned_blocks_ + extra > pin_window_ ||
          refs_ + unique.size() > pin_cap_)) {
       if (num_queued_peer_keys_ + peer_keys.size() > pin_cap_) {
@@ -489,8 +524,10 @@ class Owner {
                 static_cast<int64_t>(pin_window_)};
       }
       Grant grant;
+      grant.created = lease_now();
       grant.pending_peer_keys = peer_keys;
       grant.queued_at = ++deferred_serial_;
+      grant.deferred_leased = request.op == Operation::AcquireDeferredLeased;
       grants_.emplace(id, std::move(grant));
       num_queued_peer_keys_ += peer_keys.size();
       deferred_pending_flag_locked() = 1;
@@ -505,10 +542,23 @@ class Owner {
       return {control_reply_head(generation_),
               static_cast<int64_t>(pin_window_)};
     }
+    auto created = lease_now();
+    bool leased = request.op == Operation::AcquireLeased ||
+                  request.op == Operation::AcquireDeferredLeased;
     Grant grant;
     grant.block_ids = result;
     grant.unique_block_ids.assign(unique.begin(), unique.end());
-    grants_.emplace(id, std::move(grant));
+    grant.created = created;
+    grant.leased = leased;
+    auto inserted = grants_.emplace(id, std::move(grant));
+    try {
+      if (leased)
+        expirations_.emplace(created + std::chrono::milliseconds(lease_ms_),
+                             id);
+    } catch (...) {
+      grants_.erase(inserted.first);
+      throw;
+    }
     for (auto block_id : unique) {
       auto& state = blocks_[block_id];
       if (!state.absorbed && !state.in_pin_window) {
@@ -527,6 +577,9 @@ class Owner {
       const Grant& grant, size_t found, size_t unique, uint64_t cost,
       uint64_t free_block_budget) const {
     if (frozen_) return owner_deferred_reject_frozen;
+    if (grant.deferred_leased &&
+        lease_now() >= grant.created + std::chrono::milliseconds(lease_ms_))
+      return owner_deferred_reject_lease_expiry;
     if (found != grant.pending_peer_keys.size())
       return owner_deferred_reject_missing_peer_key;
     if (refs_ + unique > pin_cap_) return owner_deferred_reject_pin_cap;
@@ -560,16 +613,18 @@ class Owner {
 
  public:
   Owner(const char* endpoint, uint64_t epoch, size_t num_blocks,
-        uint64_t pin_cap, uint64_t pin_window, size_t log_capacity,
-        uint64_t initial_pin_window, uint8_t* published,
-        const Credential* credential)
-      : blocks_(num_blocks),
+        uint64_t pin_cap, uint64_t pin_window, int lease_ms,
+        size_t log_capacity, uint64_t initial_pin_window, uint8_t* published,
+        const Credential* credential, int64_t (*clock_ns)() = nullptr)
+      : clock_ns_(clock_ns),
+        blocks_(num_blocks),
         directory_(num_blocks),
         epoch_(epoch),
         pin_cap_(pin_cap),
         max_pin_window_(pin_window),
         pin_window_(std::min(pin_window, initial_pin_window)),
         published_(published),
+        lease_ms_(lease_ms),
         wake_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
         log_capacity_(std::min(log_capacity, kMaxDeltaEvents)) {
     auto sub_endpoint = subscription_endpoint(endpoint);
@@ -586,7 +641,7 @@ class Owner {
                  const std::vector<WireRecord>& records) {
             return dispatch(request, records);
           },
-          credential_, pin_cap_);
+          credential_, pin_cap_, [this] { expire(); });
       subscription_thread_ = std::thread([this] { serve_subscriptions(); });
     } catch (...) {
       server_.reset();
@@ -607,6 +662,12 @@ class Owner {
     server_->check_error();
   }
   int wake_fd() const { return wake_; }
+  void set_descriptors(const int64_t* descriptor, size_t descriptor_words,
+                       const int64_t* members, size_t n_members) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    descriptor_.assign(descriptor, descriptor + descriptor_words);
+    members_.assign(members, members + n_members);
+  }
   void publish(const PeerKey* peer_keys, const int64_t* block_ids, size_t n) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < n; ++i) {
@@ -697,8 +758,12 @@ class Owner {
         finish_locked(id);
         continue;
       }
+      if (grant.deferred_leased)
+        expirations_.emplace(
+            grant.created + std::chrono::milliseconds(lease_ms_), id);
       num_queued_peer_keys_ -= grant.pending_peer_keys.size();
       std::vector<PeerKey>().swap(grant.pending_peer_keys);
+      grant.leased = grant.deferred_leased;
       grant.block_ids = std::move(result);
       grant.unique_block_ids.assign(unique.begin(), unique.end());
       free_block_budget -= cost;

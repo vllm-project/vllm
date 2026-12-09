@@ -229,7 +229,7 @@ class Replica {
               if (peer.fd < 0 ||
                   (connect(peer.fd, addr.data(), addr.length) &&
                    errno != EINPROGRESS) ||
-                  !same_user(peer.fd))
+                  !same_user(peer.fd, addr.storage.ss_family))
                 disconnect(peer);
               peer.progress = Clock::now();
             } catch (...) {

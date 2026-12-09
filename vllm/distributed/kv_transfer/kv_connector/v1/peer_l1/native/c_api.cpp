@@ -34,18 +34,29 @@ const char* l1_owner_error() noexcept { return last_error; }
 const char* l1_owner_stat_schema() noexcept { return owner_stat_schema; }
 int64_t l1_owner_start(const char* endpoint, uint64_t epoch,
                        uint64_t num_blocks, uint64_t pin_cap,
-                       uint64_t pin_window, uint64_t log_capacity,
+                       uint64_t pin_window, int lease_ms, uint64_t log_capacity,
                        uint64_t initial_pin_window, uint8_t* published,
-                       const Credential* credential) noexcept {
+                       const Credential* credential,
+                       int64_t (*clock_ns)()) noexcept {
   return checked([&] {
-    return reinterpret_cast<int64_t>(
-        new Owner(endpoint, epoch, num_blocks, pin_cap, pin_window,
-                  log_capacity, initial_pin_window, published, credential));
+    return reinterpret_cast<int64_t>(new Owner(
+        endpoint, epoch, num_blocks, pin_cap, pin_window, lease_ms,
+        log_capacity, initial_pin_window, published, credential, clock_ns));
   });
 }
 int64_t l1_owner_stop(void* owner) noexcept {
   return checked([&] {
     delete static_cast<Owner*>(owner);
+    return 0;
+  });
+}
+int64_t l1_owner_set_descriptors(void* owner, const int64_t* descriptor,
+                                 size_t descriptor_words,
+                                 const int64_t* members,
+                                 size_t n_members) noexcept {
+  return checked([&] {
+    handle<Owner>(owner)->set_descriptors(descriptor, descriptor_words, members,
+                                          n_members);
     return 0;
   });
 }
@@ -192,7 +203,8 @@ int64_t l1_cleanup_pending(void* queue) noexcept {
 }
 int64_t l1_cleanup_create(void* queue, const char* endpoint, uint64_t op,
                           uint64_t epoch, uint64_t reader, uint64_t sequence,
-                          void* next, const Credential* credential) noexcept {
+                          uint64_t lease_ms, void* next,
+                          const Credential* credential) noexcept {
   return checked([&] {
     Request request;
     request.op = static_cast<Operation>(op);
@@ -203,6 +215,8 @@ int64_t l1_cleanup_create(void* queue, const char* endpoint, uint64_t op,
     if (credential) request.credential = *credential;
     auto* item = new Cleanup{handle<CleanupQueue>(queue), endpoint, request};
     item->batch_next = static_cast<Cleanup*>(next);
+    if (lease_ms)
+      item->expires = Clock::now() + std::chrono::milliseconds(lease_ms);
     return reinterpret_cast<int64_t>(item);
   });
 }

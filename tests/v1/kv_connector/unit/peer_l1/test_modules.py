@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import validate_options
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import TensorGeometry
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
     Run,
@@ -22,14 +22,38 @@ pytestmark = pytest.mark.cpu_test
     "options,message",
     [
         ({"unexpected": 1}, "does not support the following options: unexpected"),
+        (
+            {"shared_secret": "plain-text-secret"},
+            "does not support the following options: shared_secret",
+        ),
+        ({"read_timeout_s": 0}, "read_timeout_s must be finite and positive"),
+        (
+            {"read_timeout_s": float("inf")},
+            "read_timeout_s must be finite and positive",
+        ),
+        ({"rdma_transport": "missing"}, "rdma_transport='missing' is unknown"),
+        (
+            {
+                "instance_id": "instance",
+                "kv_compatibility_id": "geometry",
+                "control_host": "127.0.0.1",
+                "control_port": 28500,
+            },
+            "control_host requires shared_secret_env",
+        ),
     ],
     ids=[
         "options4-does not support the following options: unexpected",
+        "options5-does not support the following options: shared_secret",
+        "options6-read_timeout_s must be finite and positive",
+        "options7-read_timeout_s must be finite and positive",
+        "options8-rdma_transport='missing' is unknown",
+        "options9-control_host requires shared_secret_env",
     ],
 )
 def test_peer_options_reject_invalid_settings(options, message):
     with pytest.raises(ValueError, match=message):
-        validate_options(options)
+        PeerL1Config.from_options(options)
 
 
 @pytest.mark.parametrize("block_first", [True, False])

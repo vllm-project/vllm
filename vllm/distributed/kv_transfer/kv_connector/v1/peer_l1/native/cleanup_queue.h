@@ -20,6 +20,7 @@ struct Cleanup {
   Cleanup* batch_next = nullptr;
   Clock::time_point retry{};
   int delay_ms = 1;
+  Clock::time_point expires = kNoDeadline;
 };
 
 // GPU callbacks push preallocated nodes onto head_. Stop callbacks before
@@ -108,6 +109,12 @@ class CleanupQueue {
         }
         for (size_t i = 0; i < pending_nodes_.size(); ++i) {
           auto* first = pending_nodes_[i].get();
+          if (first && first->expires != kNoDeadline &&
+              Clock::now() >= first->expires) {
+            pending_nodes_[i].reset();
+            pending_.fetch_sub(1);
+            continue;
+          }
           if (!first || Clock::now() < first->retry) continue;
           std::vector<size_t> positions;
           std::vector<WireRecord> requests;
@@ -139,6 +146,7 @@ class CleanupQueue {
           for (auto position : positions) {
             auto* item = pending_nodes_[position].get();
             // A refused Unix connection during drain means the owner is gone.
+            // A TCP connection failure can be temporary.
             if (result == 0 || result == kRpcEpochChanged ||
                 (owner_absent && drain_timeout() >= 0)) {
               pending_nodes_[position].reset();
@@ -158,7 +166,7 @@ class CleanupQueue {
         for (const auto& item : pending_nodes_) {
           auto left = std::max<int64_t>(
               0, std::chrono::duration_cast<std::chrono::milliseconds>(
-                     item->retry - Clock::now())
+                     std::min(item->retry, item->expires) - Clock::now())
                      .count());
           timeout = timeout < 0 ? left : std::min<int64_t>(timeout, left);
         }

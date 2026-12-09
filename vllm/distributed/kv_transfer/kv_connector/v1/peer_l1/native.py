@@ -6,16 +6,20 @@ import ctypes
 import hashlib
 import shlex
 import shutil
-from collections.abc import Sequence
+import struct
+from collections.abc import Callable, Sequence
 from enum import IntEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
 from vllm import envs
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from .data import PeerMemory
 
 logger = init_logger(__name__)
 
@@ -26,8 +30,12 @@ class Operation(IntEnum):
     CANCEL = 4
     CLEANUPS = 6
     ACQUIRE_EXACT = 7
+    HELLO = 8
+    ACQUIRE_LEASED = 9
     SUBSCRIBE = 10
     ACQUIRE_DEFERRED = 11
+    ACQUIRE_DEFERRED_LEASED = 12
+    MEMBERS = 13
 
 
 # Must match RetireMode in native/wire.h.
@@ -65,11 +73,15 @@ class AbsorbActions(NamedTuple):
 
 
 RPC_TIMEOUT_MS = 50
+# Retain IPC pins long enough for a reader to finish its local copy.
+IPC_LEASE_MS = 1000
 _DEFAULT_PIN_CAP = 4096
 _DEFAULT_PIN_WINDOW = 512
 _DEFAULT_LOG_CAPACITY = 1 << 20
 # One native key holds a SHA-256 credential.
 CREDENTIAL_BYTES = 32
+# The HELLO and MEMBERS buffer includes an eight-byte length word.
+_MAX_DESCRIPTOR_BYTES = 512 << 10
 # The native owner uses UINT64_MAX for an unbounded budget.
 _NO_LIMIT = (1 << 64) - 1
 # Converting short batches once costs less than building four NumPy masks.
@@ -121,12 +133,15 @@ def library():
             u64,
             u64,
             u64,
+            integer,
             u64,
             u64,
+            ptr,
             ptr,
             ptr,
         ],
         "owner_stop": [ptr],
+        "owner_set_descriptors": [ptr, ptr, size, ptr, size],
         "owner_publish": [ptr, ptr, ptr, size],
         "owner_retire": [ptr, ctypes.c_int64, integer],
         "owner_retire_popped": [ptr, ptr, size],
@@ -152,7 +167,7 @@ def library():
         "cleanup_stop": [ptr],
         "cleanup_drain": [ptr],
         "cleanup_pending": [ptr],
-        "cleanup_create": [ptr, string, u64, u64, u64, u64, ptr, ptr],
+        "cleanup_create": [ptr, string, u64, u64, u64, u64, u64, ptr, ptr],
     }
     lib.l1_owner_stat_schema.argtypes = []
     lib.l1_owner_stat_schema.restype = ctypes.c_char_p
@@ -185,6 +200,43 @@ def credential_array(credential: bytes) -> np.ndarray:
     return np.frombuffer(credential, dtype=np.uint64)
 
 
+def fetch_descriptor(
+    endpoint: str,
+    epoch: int,
+    *,
+    members: bool = False,
+    credential: bytes,
+    timeout_ms: int = RPC_TIMEOUT_MS,
+) -> bytes:
+    out = np.empty(_MAX_DESCRIPTOR_BYTES // 8, dtype=np.int64)
+    auth = credential_array(credential)
+    n = library().l1_owner_rpc(
+        endpoint.encode(),
+        Operation.MEMBERS if members else Operation.HELLO,
+        epoch,
+        0,
+        0,
+        0,
+        out.ctypes.data,
+        len(out),
+        timeout_ms,
+        auth.ctypes.data,
+    )
+    if n <= 0 or not 0 <= out[0] <= (n - 1) * 8:
+        raise ConnectionError(
+            "Peer L1 descriptor is unavailable or the request is unauthorized."
+        )
+    return out[1:n].tobytes()[: int(out[0])]
+
+
+def _blob_words(data: bytes) -> np.ndarray:
+    if len(data) > _MAX_DESCRIPTOR_BYTES - 8:
+        raise ValueError("Peer L1 descriptor and length field exceed 512 KiB.")
+    return np.frombuffer(
+        struct.pack("<Q", len(data)) + data + bytes(-len(data) % 8), dtype=np.int64
+    )
+
+
 class NativeOwner:
     """The scheduler owns the block pool.
 
@@ -199,11 +251,13 @@ class NativeOwner:
         *,
         pin_cap: int = _DEFAULT_PIN_CAP,
         pin_window: int = _DEFAULT_PIN_WINDOW,
+        lease_ms: int = IPC_LEASE_MS,
         log_capacity: int = _DEFAULT_LOG_CAPACITY,
         initial_pin_window: int | None = None,
         credential: bytes,
+        clock: Callable[[], float] | None = None,
     ):
-        if min(num_blocks, pin_cap, pin_window, log_capacity) <= 0:
+        if min(num_blocks, pin_cap, pin_window, lease_ms, log_capacity) <= 0:
             raise ValueError("Peer L1 owner limits must be positive.")
         if initial_pin_window is not None and not 0 <= initial_pin_window <= pin_window:
             raise ValueError("initial_pin_window must be between zero and pin_window.")
@@ -217,16 +271,23 @@ class NativeOwner:
         )
         self.published_blocks = memoryview(self._published)[:num_blocks].toreadonly()
         auth = credential_array(credential)
+        self._clock = (
+            ctypes.CFUNCTYPE(ctypes.c_int64)(lambda: int(clock() * 1_000_000_000))
+            if clock is not None
+            else None
+        )
         self._handle = self._lib.l1_owner_start(
             endpoint.encode(),
             epoch,
             num_blocks,
             pin_cap,
             pin_window,
+            lease_ms,
             log_capacity,
             pin_window if initial_pin_window is None else initial_pin_window,
             ctypes.addressof(self._published_buffer),
             auth.ctypes.data,
+            self._clock,
         )
         self._absorbed = np.empty(num_blocks * 2, dtype=np.int64)
         self.stat_schema = [
@@ -239,6 +300,12 @@ class NativeOwner:
     @property
     def wake_fd(self) -> int:
         return self._lib.l1_owner_wake_fd(self._handle)
+
+    def set_descriptors(self, descriptor: bytes, members: bytes) -> None:
+        h, m = _blob_words(descriptor), _blob_words(members)
+        self._lib.l1_owner_set_descriptors(
+            self._handle, h.ctypes.data, len(h), m.ctypes.data, len(m)
+        )
 
     @property
     def refs(self) -> int:
@@ -366,11 +433,29 @@ class NativeOwner:
             self._handle = 0
 
 
+class ReplicaPeer(NamedTuple):
+    endpoint: str
+    epoch: int
+    peer_key_limit: int
+
+
 class PlacementReplica:
     """A subscription thread updates the placement hints used by the scheduler.
 
     Readers must obtain a grant from the owner before copying.
     """
+
+    @classmethod
+    def for_members(
+        cls, members: Sequence["PeerMemory"], credential: bytes
+    ) -> "PlacementReplica":
+        return cls(
+            [
+                ReplicaPeer(m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
+                for m in members
+            ],
+            credential=credential,
+        )
 
     def __init__(self, peers: Sequence[tuple[str, int, int]], *, credential: bytes):
         self._lib = library()
@@ -487,6 +572,7 @@ class CleanupQueue:
         *,
         consumed: bool = False,
         next_node: int = 0,
+        lease_ms: int = 0,
     ) -> int:
         return self._lib.l1_cleanup_create(
             self._handle,
@@ -495,6 +581,7 @@ class CleanupQueue:
             epoch,
             reader,
             sequence,
+            lease_ms,
             next_node,
             self._credential.ctypes.data,
         )

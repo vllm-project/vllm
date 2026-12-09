@@ -3,6 +3,7 @@
 """Acquire and release peer grants for cached prefix blocks."""
 
 import hashlib
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -34,6 +35,8 @@ class Grant:
     reader: int
     sequence: int
     block_ids: tuple[int, ...]
+    acquired_before: float
+    lease_s: float | None = None
 
 
 def _enqueue_release(
@@ -42,6 +45,7 @@ def _enqueue_release(
     epoch: int,
     reader: int,
     sequence: int,
+    lease_s: float | None,
     *,
     consumed: bool = False,
 ) -> None:
@@ -52,6 +56,7 @@ def _enqueue_release(
             reader,
             sequence,
             consumed=consumed,
+            lease_ms=int((lease_s or 0) * 1000),
         )
     )
 
@@ -63,6 +68,7 @@ def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) ->
         grant.epoch,
         grant.reader,
         grant.sequence,
+        grant.lease_s,
         consumed=consumed,
     )
 
@@ -75,10 +81,11 @@ class OwnerBusy(Exception):
 
 
 class OwnerDeferred(Exception):
-    def __init__(self, generation: int, sequence: int):
+    def __init__(self, generation: int, sequence: int, acquired_before: float):
         super().__init__(generation, sequence)
         self.generation = generation
         self.sequence = sequence
+        self.acquired_before = acquired_before
 
 
 class OwnerTransportError(ConnectionError):
@@ -98,12 +105,15 @@ class NativeOwnerChannel:
         reader: int,
         cleanup: CleanupQueue,
         timeout_ms: int = RPC_TIMEOUT_MS,
+        *,
+        lease_s: float | None = None,
     ):
         self.endpoint = endpoint
         self.epoch = epoch
         self.reader = reader
         self.cleanup = cleanup
         self.timeout_ms = timeout_ms
+        self.lease_s = lease_s
         self._sequence = 0
         self._lib = library()
         self._credential = credential_array(cleanup.credential)
@@ -133,16 +143,29 @@ class NativeOwnerChannel:
         *,
         defer: bool = False,
         sequence: int | None = None,
+        acquired_before: float | None = None,
         timeout_ms: int | None = None,
     ) -> Grant | None:
         """Acquire every requested block or return no grant.
 
         Retry a deferred request with its original sequence and acquisition time.
         """
+        started = time.monotonic() if acquired_before is None else acquired_before
         if sequence is None:
             self._sequence += 1
             sequence = self._sequence
-        op = Operation.ACQUIRE_DEFERRED if defer else Operation.ACQUIRE_EXACT
+        if defer:
+            op = (
+                Operation.ACQUIRE_DEFERRED_LEASED
+                if self.lease_s is not None
+                else Operation.ACQUIRE_DEFERRED
+            )
+        else:
+            op = (
+                Operation.ACQUIRE_LEASED
+                if self.lease_s is not None
+                else Operation.ACQUIRE_EXACT
+            )
         n, out = self._rpc(
             op,
             sequence,
@@ -152,7 +175,7 @@ class NativeOwnerChannel:
         if n == CONTROL_REPLY_WORDS and out[0] <= CONTROL_REPLY_BASE:
             generation = CONTROL_REPLY_BASE - int(out[0])
             if out[1] == GRANT_QUEUED:
-                raise OwnerDeferred(generation, sequence)
+                raise OwnerDeferred(generation, sequence, started)
             raise OwnerBusy(generation, int(out[1]))
         if n != len(peer_keys):
             if n == RpcResult.FAILED:
@@ -166,7 +189,11 @@ class NativeOwnerChannel:
             reader=self.reader,
             sequence=sequence,
             block_ids=tuple(int(block_id) for block_id in out[:n]),
+            acquired_before=started,
+            lease_s=self.lease_s,
         )
 
     def cancel_unsubmitted(self, sequence: int) -> None:
-        _enqueue_release(self.cleanup, self.endpoint, self.epoch, self.reader, sequence)
+        _enqueue_release(
+            self.cleanup, self.endpoint, self.epoch, self.reader, sequence, self.lease_s
+        )
