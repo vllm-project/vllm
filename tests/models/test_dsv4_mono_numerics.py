@@ -472,7 +472,6 @@ def _check_layer(rank: int, tp: int, device) -> None:
         moe_backend="aiter",
         load_format="dummy",
         max_model_len=65536,
-        trust_remote_code=True,
     ).create_engine_config()
     cfg = vc.model_config.hf_config
     eps = cfg.rms_norm_eps
@@ -502,6 +501,7 @@ def _check_layer(rank: int, tp: int, device) -> None:
         exact = _ExactMoE(moe)  # the weights as loaded, before processing
         process_weights_after_loading(moe, vc.model_config, device)
         exact.shared(moe.shared_experts)
+        assert moe.shared_experts is not None
         moe.shared_experts.prepare_gateup_preshuffle()
         assert moe.shared_experts._gateup_scale is not None
         return moe, exact
@@ -742,7 +742,7 @@ def _check_layer(rank: int, tp: int, device) -> None:
 
         def step(mw=mw, x0=x0, res0=res0, post0=post0, comb0=comb0,
                  args=args, meta=meta, outs=outs):  # fmt: skip
-            runner.forward(mw, x0, res0, post0, comb0, *args, **meta, outs=outs)
+            runner.forward(mw, x0, res0, post0, comb0, *args, **meta, outs=outs)  # type: ignore[misc]
             return list(outs)
 
         steps.append(step)

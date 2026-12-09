@@ -16,40 +16,54 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 
 
-@dataclass
+@dataclass(slots=True)
 class _AttentionConfig:
     backend: str | None = None
     use_non_causal: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class _KernelConfig:
     moe_backend: str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class _CacheConfig:
     cache_dtype: str = "auto"
 
 
-@dataclass
+@dataclass(slots=True)
 class _SpeculativeConfig:
     attention_backend: str | None = None
     moe_backend: str | None = None
     kv_cache_dtype: str | None = None
+    draft_enable_eplb: bool = True
+    resolved_draft_num_redundant_experts: int | None = None
     draft_model_config: object = None
     draft_load_config: object = None
 
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
+    apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
 
 
-@dataclass
+@dataclass(slots=True)
+class _EPLBConfig:
+    initial_placement: str | None = None
+
+
+@dataclass(slots=True)
+class _ParallelConfig:
+    eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
+
+
+@dataclass(slots=True)
 class _VllmConfig:
     attention_config: _AttentionConfig
     kernel_config: _KernelConfig
     cache_config: _CacheConfig
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
+    parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
 
 
 def _config(target_backend: str, draft_backend: str | None) -> _VllmConfig:

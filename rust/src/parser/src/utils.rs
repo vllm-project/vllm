@@ -16,7 +16,7 @@ pub(crate) mod marker;
 pub(crate) mod recursion;
 
 pub use marker::{
-    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, SpecialToken,
+    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, MarkerToken,
     attributed_with_markers,
 };
 
@@ -74,7 +74,7 @@ pub(crate) enum Scan {
 ///
 /// Candidates come from the stream ([`MarkerStream::next_candidate`]): text
 /// occurrences for plain markers, visible anchors for markers guarded by a
-/// special token. Each candidate is decided by probing the marker's own parser
+/// marker token. Each candidate is decided by probing the marker's own parser
 /// on a cloned cursor, so the scanner and the consuming `alt` branch can never
 /// disagree; a rejected candidate (an ordinary lookalike) is skipped and the
 /// scan continues.
@@ -119,7 +119,7 @@ pub fn safe_text_len<'i, I: MarkerStream<'i>, M: MarkerLike>(
 /// This is the multi-marker variant of [`safe_text_len`].
 ///
 /// Text that may still grow into a marker is held back: a partial spelling at
-/// the end of the input for plain markers, and only a genuine special token's
+/// the end of the input for plain markers, and only a genuine marker token's
 /// incomplete marker for guarded ones.
 ///
 /// Returns the text length in bytes, and advances the input. Fails with
@@ -183,26 +183,32 @@ pub fn take_until_marker<'i, 'a, I: MarkerStream<'i>, M: MarkerLike + 'a>(
     marker: M,
     state: &'a mut MarkerScanState,
 ) -> impl Parser<I, &'i str, ErrMode<ContextError>> + 'a {
-    move |input: &mut I| take_until_marker_(input, &marker, state)
+    move |input: &mut I| take_until_marker_(input, std::slice::from_ref(&marker), state)
+}
+
+/// Parse text until the earliest of `markers`, resuming from the last safe
+/// scan checkpoint.
+/// This is the multi-marker variant of [`take_until_marker`].
+pub fn take_until_marker_mul<'i, 'a, I: MarkerStream<'i>, M: MarkerLike + 'a>(
+    markers: &'a [M],
+    state: &'a mut MarkerScanState,
+) -> impl Parser<I, &'i str, ErrMode<ContextError>> + 'a {
+    move |input: &mut I| take_until_marker_(input, markers, state)
 }
 
 fn take_until_marker_<'i, I: MarkerStream<'i>, M: MarkerLike>(
     input: &mut I,
-    marker: &M,
+    markers: &[M],
     state: &mut MarkerScanState,
 ) -> ModalResult<&'i str> {
-    debug_assert!(!marker.as_marker().as_str().is_empty());
+    debug_assert!(markers.iter().all(|marker| !marker.as_marker().as_str().is_empty()));
 
     if input.eof_offset() == 0 {
         return incomplete();
     }
 
     let start = input.offset();
-    match scan_markers(
-        input,
-        std::slice::from_ref(marker),
-        start + state.scan_start,
-    )? {
+    match scan_markers(input, markers, start + state.scan_start)? {
         Scan::Found { at, .. } => {
             state.reset();
             Ok(input.next_slice(at - start))
@@ -484,7 +490,7 @@ mod tests {
     use super::{
         JsonObjectScanState, JsonStringScanState, MarkerScanState, json_str, parse_buffered_event,
         partial_prefix_len, safe_text_len, safe_text_len_mul, take_json_object, take_json_string,
-        take_until_marker,
+        take_until_marker, take_until_marker_mul,
     };
 
     #[test]
@@ -631,6 +637,18 @@ mod tests {
         assert_eq!(body, "body");
         assert_eq!(*input, "</tool_call>tail");
         assert_eq!(state, MarkerScanState::default());
+    }
+
+    #[test]
+    fn take_until_marker_mul_stops_before_earliest_marker() {
+        let mut state = MarkerScanState::default();
+        let markers = ["</b>", "</a>"];
+        let mut input = Partial::new("body</a></b>");
+
+        let body = take_until_marker_mul(&markers, &mut state).parse_next(&mut input).unwrap();
+
+        assert_eq!(body, "body");
+        assert_eq!(*input, "</a></b>");
     }
 
     #[test]

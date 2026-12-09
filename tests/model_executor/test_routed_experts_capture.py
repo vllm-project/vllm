@@ -753,9 +753,12 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
 
     connector = Mock()
     constructor = Mock(return_value=connector)
-    monkeypatch.setattr(aux_output_worker, "AuxOutputWorkerConnector", constructor)
+    monkeypatch.setattr(
+        aux_output_worker, "InlineAuxOutputWorkerConnector", constructor
+    )
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32)
+        aux_output_config=SimpleNamespace(object_key_prefix=None),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
 
@@ -786,7 +789,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=model
     )
     connector.initialize_output_storage(
@@ -805,6 +808,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
 
 
 def test_aux_output_worker_connector_default_capacity(monkeypatch):
+    import vllm.distributed.aux_output_connector.connector as aux_output_connector
     import vllm.distributed.aux_output_connector.worker as aux_output_worker
 
     tp_group = SimpleNamespace(is_first_rank=True, world_size=1)
@@ -817,9 +821,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     )
     monkeypatch.setattr(aux_output_worker, "bind_routed_experts_capturer", Mock())
     monkeypatch.setattr(
-        aux_output_worker,
-        "resolve_kv_cache_block_sizes",
-        lambda *_: (32, 16),
+        aux_output_connector, "resolve_kv_cache_block_sizes", lambda *_: (32, 16)
     )
     monkeypatch.setattr(aux_output_worker, "BlockObjectStore", store_constructor)
     monkeypatch.setattr(
@@ -835,7 +837,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
         max_concurrent_batches=2,
     )
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=Mock()
     )
     store_constructor.assert_not_called()
@@ -874,7 +876,7 @@ def test_model_runner_accepts_routed_experts(monkeypatch):
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         cache_config=SimpleNamespace(
             kv_sharing_fast_prefill=False,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
         ec_transfer_config=None,
     )

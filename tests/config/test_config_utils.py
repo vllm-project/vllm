@@ -6,8 +6,15 @@ from enum import Enum
 
 import pytest
 
-from vllm.config.cache import CacheConfig
-from vllm.config.scheduler import SchedulerConfig
+from vllm.config import (
+    CacheConfig,
+    FaultToleranceConfig,
+    LoRAConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.config.utils import (
     get_attr_docs,
     get_compile_factors,
@@ -35,7 +42,7 @@ def expected_path(p_str: str = ".") -> str:
 
 # Minimal dataclass to test get_compile_factors.
 # Avoid importing heavy vLLM configs.
-@dataclass
+@dataclass(slots=True)
 class SimpleConfig:
     a: object
     b: object | None = None
@@ -162,7 +169,7 @@ def test_enum_vs_int_disambiguation():
     assert isinstance(h_enum, str) and len(h_enum) == 64
 
 
-@dataclass
+@dataclass(slots=True)
 class NestedConfig:
     graph_field: int = 0
     runtime_field: int = 0
@@ -226,18 +233,78 @@ def test_ir_config_hash_initializes_provider_and_tracks_implementation(monkeypat
     assert hash_config(config) != first_hash
 
 
+def test_eager_fingerprint_avoids_compiler_source_reads():
+    import subprocess
+    import sys
+
+    # Check the hashing step in isolation from config construction and from
+    # kernels already registered by earlier tests in this process.
+    code = """
+import builtins
+from pathlib import Path
+from unittest.mock import patch
+
+from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+from vllm.config.utils import hash_config
+from vllm.platforms import current_platform
+
+config = VllmConfig(compilation_config=CompilationConfig(mode=CompilationMode.NONE))
+original_import = builtins.__import__
+def guard_import(name, *args, **kwargs):
+    assert not name.startswith("vllm.ir"), name
+    return original_import(name, *args, **kwargs)
+
+with (
+    patch.object(current_platform, "import_ir_kernels", side_effect=AssertionError),
+    patch("vllm.ir.op.hash_source", side_effect=AssertionError),
+    patch("builtins.__import__", guard_import),
+    patch.object(Path, "read_text", side_effect=AssertionError),
+):
+    class UnusedPass:
+        def uuid(self):
+            raise AssertionError("hashed an unused compiler pass")
+    options = config.compilation_config.inductor_compile_config
+    options["post_grad_custom_post_pass"] = UnusedPass()
+    digest = hash_config(config)
+    assert len(bytes.fromhex(digest)) == 32
+    assert hash_config(config) == digest
+    config.kernel_config.ir_op_priority.rms_norm = ["other"]
+    assert hash_config(config) != digest
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("mode,encoder", [("VLLM_COMPILE", False), ("NONE", True)])
+def test_compiled_config_hash_tracks_ir_implementation(mode, encoder, monkeypatch):
+    from vllm.config import CompilationConfig, CompilationMode
+    from vllm.ir.op import IrOp
+
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode[mode], compile_mm_encoder=encoder
+        ),
+    )
+    # CPU platform defaults may select DYNAMO_TRACE_ONCE at construction.
+    config.compilation_config.mode = CompilationMode[mode]
+    config.kernel_config.ir_op_priority.rms_norm = ["native"]
+    implementation = IrOp.registry["rms_norm"].impls["native"]
+    first = hash_config(config)
+    monkeypatch.setattr(implementation, "uuid", lambda: "changed")
+    assert hash_config(config) != first
+
+
 def test_get_attr_docs_includes_inherited_fields():
     """get_attr_docs must collect attribute docstrings inherited from base
     classes, not just those declared in the class's own body."""
 
-    @dataclass
+    @dataclass(slots=True)
     class Base:
         inherited: object = None
         """doc for inherited (base)."""
         overridden: object = None
         """base version of overridden."""
 
-    @dataclass
+    @dataclass(slots=True)
     class Derived(Base):
         own: object = None
         """doc for own (derived)."""
@@ -286,6 +353,22 @@ print(hash_factors(envs.compile_factors()))
         "compile_factors hash differs between fresh initializations - "
         "dynamic env vars may not be properly ignored"
     )
+
+
+def test_expert_lora_slot_rank_affects_compile_factors():
+    default = LoRAConfig(max_lora_rank=16)
+    same_shape = LoRAConfig(max_lora_rank=16, max_expert_lora_rank=16)
+    compact = LoRAConfig(max_lora_rank=16, max_expert_lora_rank=4)
+
+    assert same_shape.compile_factors() == default.compile_factors()
+    assert compact.compile_factors() != default.compile_factors()
+    assert compact.max_lora_rank == 16
+
+
+@pytest.mark.parametrize("rank", [0, 17])
+def test_expert_lora_slot_rank_must_fit_global_rank(rank):
+    with pytest.raises(ValueError, match="max_expert_lora_rank"):
+        LoRAConfig(max_lora_rank=16, max_expert_lora_rank=rank)
 
 
 def test_cache_config_hash_ignores_kv_cache_sizing_knobs():
@@ -339,13 +422,67 @@ def test_cache_config_hash_ignores_prefix_cache_retention_interval():
     assert hash_config(CacheConfig(prefix_cache_retention_interval=64)) == base_hash
 
 
-def test_cache_config_hash_ignores_runtime_offload_sizing():
-    config = CacheConfig()
-    base_hash = hash_config(config)
+def test_model_config_hash_ignores_renderer_and_quantization_validation(tmp_path):
+    """Host-only frontend and deprecation-warning flags must not bust compile
+    or tuning caches."""
+    from transformers import LlamaConfig
 
-    config.simple_cpu_offload_num_blocks = 42
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    model_path = str(tmp_path)
 
-    assert hash_config(config) == base_hash
+    def key(**kwargs) -> str:
+        return hash_config(VllmConfig(model_config=ModelConfig(model_path, **kwargs)))
+
+    base_hash = key(dtype="float16")
+    assert key(dtype="float16", renderer_num_workers=4) == base_hash
+    assert key(dtype="float16", allow_deprecated_quantization=True) == base_hash
+    assert key(dtype="float32") != base_hash
+
+
+def test_parallel_config_hash_ignores_timeouts_and_recovery_policy():
+    """Distributed timeouts and host-side FT recovery policy do not change
+    compiled graphs or collective patterns."""
+    base_hash = hash_config(ParallelConfig())
+    assert hash_config(ParallelConfig(distributed_timeout_seconds=42)) == base_hash
+    assert hash_config(ParallelConfig(cpu_distributed_timeout_seconds=30)) == base_hash
+    assert hash_config(ParallelConfig(all2all_timeout_seconds=5)) == base_hash
+    assert (
+        hash_config(
+            ParallelConfig(
+                fault_tolerance_config=FaultToleranceConfig(
+                    engine_recovery_timeout_sec=60
+                )
+            )
+        )
+        == base_hash
+    )
+    assert (
+        hash_config(
+            ParallelConfig(
+                fault_tolerance_config=FaultToleranceConfig(
+                    request_failure_policy="recompute"
+                )
+            )
+        )
+        == base_hash
+    )
+    assert (
+        hash_config(
+            ParallelConfig(tensor_parallel_size=2, distributed_executor_backend="mp")
+        )
+        != base_hash
+    )
+    assert hash_config(ParallelConfig(enable_fault_tolerance=True)) != base_hash
+
+
+def test_scheduler_config_hash_includes_async_scheduling_depth():
+    """async_scheduling_depth derives max_concurrent_batches for KV and GPU
+    buffer allocation, so it must stay in the compile key."""
+    base_hash = hash_config(SchedulerConfig.default_factory())
+    assert (
+        hash_config(SchedulerConfig.default_factory(async_scheduling_depth=3))
+        != base_hash
+    )
 
 
 def test_envs_compile_factors_relocation_invariant(tmp_path):
