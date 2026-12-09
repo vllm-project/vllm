@@ -484,7 +484,7 @@ class HiSparseConnectorWorker:
         for layer_name, handle in self._group_leaders:
             backend = attn_backends.get(layer_name)
             if backend is not None:
-                handle.prepare_group_for_batch(backend.forward_context_entry)
+                handle.prepare_group_for_batch(backend)
 
     def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
         """Snapshot the rows this forward will write, off the compute stream.

@@ -471,16 +471,19 @@ class DsaAttentionStage:
         self.stock = w.forward
         w.forward = self.forward
 
-    def supports(self, md, m: int) -> bool:
+    def supports(self, backend, m: int) -> bool:
         return (
             m <= MAX_TOKENS
-            and md is not None
-            and md.num_actual_tokens == m
-            and md.num_decode_tokens == m
+            and backend is not None
+            and backend.num_actual_tokens == m
+            and backend.num_decode_tokens == m
         )
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
         from vllm.forward_context import get_forward_context
+        from vllm.model_executor.layers.attention.mla_attention import (
+            MLACommonBackend,
+        )
         from vllm.platforms import current_platform
 
         from .linear import planned
@@ -490,9 +493,12 @@ class DsaAttentionStage:
         if not planned() or llama_4_scaling is not None:
             return self.stock(positions, hidden_states, llama_4_scaling)
         context = get_forward_context()
-        md = context.attn_metadata[mla.layer_name]
-        if not self.supports(md, m):
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        backend = (attn_backends or {}).get(mla.layer_name)
+        if not self.supports(backend, m):
             return self.stock(positions, hidden_states, llama_4_scaling)
+        assert isinstance(backend, MLACommonBackend)
         w = self.wrapper
         qkv = w.fused_qkv_a_proj(hidden_states)[0]
         q_c, kv_c = norm(
@@ -519,7 +525,7 @@ class DsaAttentionStage:
             # SM100 flashinfer sparse MLA, SM90 we use bf16
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
         decode_query = (q_absorbed, q[..., :0]) if self.split_query else q_absorbed
-        latent, _ = self.impl.forward_mqa(decode_query, kv_cache, md, mla)
+        latent, _ = backend.forward_mqa(mla, self.impl, decode_query, kv_cache)
         out = torch.empty(
             (m, self.heads, self.w_uv.shape[2]), dtype=q.dtype, device=q.device
         )

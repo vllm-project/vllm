@@ -518,10 +518,12 @@ class PreparedDsa:
             metadata.block_size,
             self.fused.page,
         )
-        decode: Any = get_forward_context().attn_metadata[self.indexer.k_cache.prefix]
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        indexer_backend: Any = (attn_backends or {}).get(self.indexer.k_cache.prefix)
         _, block_rows = flat_kv_row_view(cache, metadata.block_size)
         stage = self.query_stage
-        args = stage.q_fp8, stage.head_w, decode.decode, metadata.block_table
+        args = stage.q_fp8, stage.head_w, indexer_backend.decode, metadata.block_table
         rows, valid = self.fused.run(*args, block_rows, batch, q)
         assert self.fi is not None
         if join is not None:

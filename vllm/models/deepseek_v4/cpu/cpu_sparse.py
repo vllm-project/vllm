@@ -7,7 +7,7 @@ ids and calls the fused `flash_mla_with_kvcache_cpu` kernel. `_o_proj`
 stays eager -- not on the attention hot path.
 """
 
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -25,9 +25,10 @@ from vllm.models.deepseek_v4.cpu.cpu_compressor import DeepseekV4CPUCompressor
 from vllm.models.deepseek_v4.cpu.cpu_mla import (
     DeepseekV4CPUIndexerBackend,
     DeepseekV4CPUSparseBackend,
+    DeepseekV4CPUSparseSWABackend,
 )
 from vllm.models.deepseek_v4.cpu.cpu_utils import map_local_to_global_slots_cpu
-from vllm.models.deepseek_v4.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -35,8 +36,11 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
+
+if TYPE_CHECKING:
+    from vllm.forward_context import AttnBackends
 
 _ROPE_DIM = 64
 
@@ -60,7 +64,7 @@ def _deepseek_v4_cpu_prepare_and_attn(
     state), which torch.compile can't otherwise track as mutations -- one
     opaque call sidesteps that. `_o_proj` is folded in too because CPU's
     `DYNAMO_TRACE_ONCE` mode traces exactly once, during warmup when
-    `attn_metadata` is `None`; tracing `_o_proj` separately would bake
+    `attn_backends` is `None`; tracing `_o_proj` separately would bake
     that warmup branch into the compiled graph permanently, dead-code-
     eliminating the whole attention computation upstream.
     """
@@ -208,17 +212,18 @@ class DeepseekV4CPUIndexer(DeepseekV4Indexer):
         here)."""
         compressor = self.compressor
 
-        attn_metadata = get_forward_context().attn_metadata
-        if isinstance(attn_metadata, dict):
-            indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
-            if indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is not None:
+            assert isinstance(attn_backends, dict)
+            indexer_backend = cast(Any, attn_backends[self.k_cache.prefix])
+            if indexer_backend.max_seq_len // self.compress_ratio <= self.topk_tokens:
                 # Fewer candidates than topk: all are selected, but the K
                 # cache still needs to be built.
                 compressor(compressed_kv_score, positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 num_tokens = (
-                    indexer_metadata.num_decode_tokens
-                    + indexer_metadata.num_prefill_tokens
+                    indexer_backend.num_decode_tokens
+                    + indexer_backend.num_prefill_tokens
                 )
                 if num_tokens > 0:
                     self._fill_short_context_topk(positions, num_tokens)
@@ -265,6 +270,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
     """CPU sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4CPUSparseBackend
+    swa_backend_cls = DeepseekV4CPUSparseSWABackend
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -386,14 +392,12 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
         q: torch.Tensor,
         kv: torch.Tensor,
         positions: torch.Tensor,
-        attn_metadata: (
-            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
-        ),
+        attn_backends: "AttnBackends | None",
     ) -> torch.Tensor:
         """CPU override: only the fp8_ds_mla (uint8) SWA cache layout is
         supported here, so the base method's bf16/per-tensor-fp8 branches
         are dropped."""
-        if not isinstance(attn_metadata, dict):
+        if attn_backends is None:
             # Profile run: kernel doesn't fire; produce a padded tensor so
             # downstream FlashMLA gets the right shape.
             if self.n_local_heads < self.padded_heads:
@@ -404,11 +408,10 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
                 )
             return q
 
-        swa_metadata = cast(
-            "DeepseekSparseSWAMetadata | None",
-            attn_metadata.get(self.swa_cache_layer.prefix),
+        assert isinstance(attn_backends, dict)
+        swa_backend = cast(
+            DeepseekSparseSWABackend, attn_backends[self.swa_cache_layer.prefix]
         )
-        assert swa_metadata is not None
 
         swa_kv_cache = self.swa_cache_layer.kv_cache
         # positions is already int64 (the runner's buffer), no cast needed.
@@ -425,11 +428,11 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
             kv,
             positions,
             swa_kv_cache_2d,
-            swa_metadata.slot_mapping,
+            swa_backend.slot_mapping,
             self.rotary_emb.cos_sin_cache,
             self.padded_heads,
             self.eps,
-            swa_metadata.block_size,
+            swa_backend.block_size,
         )
 
     def _split_qkv_and_norm(
@@ -456,12 +459,12 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
         """CPU override: no aux streams, so query-projection+KV-insert, the
         indexer, and the compressor run straight-line instead of through
         execute_in_parallel/maybe_execute_in_parallel."""
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         indexer = self.indexer
         compressor = self.compressor
 
         q = self._wq_b_proj(qr, qr_scale).view(-1, self.n_local_heads, self.head_dim)
-        q = self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+        q = self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_backends)
 
         index_q: torch.Tensor | None = None
         index_q_scale: torch.Tensor | None = None
@@ -519,8 +522,8 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
         return num_heads
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        if get_forward_context().attn_metadata is None:
-            # Warmup/profile run: no real metadata, o is a zeroed placeholder.
+        if get_forward_context().attn_backends is None:
+            # Warmup/profile run: no attention state, o is a zeroed placeholder.
             return torch.zeros(
                 (o.shape[0], self.hidden_size), dtype=o.dtype, device=o.device
             )
@@ -557,25 +560,22 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
         positions: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
-        forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-        if attn_metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             # Warmup/profile run: reserve nothing extra, skip real kernels.
             output.zero_()
             return
 
-        assert isinstance(attn_metadata, dict)
-        swa_metadata = cast(
-            DeepseekSparseSWAMetadata,
-            attn_metadata.get(self.swa_cache_layer.prefix),
+        assert isinstance(attn_backends, dict)
+        swa_backend = cast(
+            DeepseekSparseSWABackend, attn_backends[self.swa_cache_layer.prefix]
         )
-        assert swa_metadata is not None
-        assert swa_metadata.token_to_req_indices is not None
-        req_idx = swa_metadata.token_to_req_indices
+        assert swa_backend.token_to_req_indices is not None
+        req_idx = swa_backend.token_to_req_indices
 
         swa_only = self.compress_ratio <= 1
-        flashmla_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None, attn_metadata.get(self.prefix)
+        mla_backend = cast(
+            DeepseekV4SparseMLABackend | None, attn_backends.get(self.prefix)
         )
 
         num_tokens = q.shape[0]
@@ -589,7 +589,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
         valid_win = local_pos <= positions.unsqueeze(-1)
         win_local = torch.where(valid_win, local_pos, torch.full_like(local_pos, -1))
         window_slots = map_local_to_global_slots_cpu(
-            win_local, req_idx, swa_metadata.block_table, swa_metadata.block_size
+            win_local, req_idx, swa_backend.block_table, swa_backend.block_size
         )
         window_cache_2d = self.swa_cache_layer.kv_cache.view(
             self.swa_cache_layer.kv_cache.shape[0], -1
@@ -603,8 +603,8 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
             compressed_cache_2d = window_cache_2d
             compressed_block_size = 1
         else:
-            assert flashmla_metadata is not None
-            main_block_size = flashmla_metadata.block_size // self.compress_ratio
+            assert mla_backend is not None
+            main_block_size = mla_backend.block_size // self.compress_ratio
             if self.compress_ratio == 4:
                 assert self.topk_indices_buffer is not None
                 local_topk = self.topk_indices_buffer[:num_tokens]
@@ -622,7 +622,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
                     ),
                 )
             compressed_slots = map_local_to_global_slots_cpu(
-                local_topk, req_idx, flashmla_metadata.block_table, main_block_size
+                local_topk, req_idx, mla_backend.block_table, main_block_size
             )
             compressed_cache_2d = self.kv_cache.view(self.kv_cache.shape[0], -1)
             compressed_block_size = main_block_size
@@ -632,7 +632,7 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
             q,
             window_cache_2d,
             window_slots,
-            swa_metadata.block_size,
+            swa_backend.block_size,
             compressed_cache_2d,
             compressed_slots,
             compressed_block_size,

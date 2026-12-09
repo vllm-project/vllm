@@ -102,7 +102,7 @@ def run(monkeypatch):
     def _run(mode=CUDAGraphMode.FULL, metadata=DEFAULT, layer=None, **inputs):
         if metadata is DEFAULT:
             metadata = {"swa": _swa(), "comp": _comp()}
-        fc = SimpleNamespace(cudagraph_runtime_mode=mode, attn_metadata=metadata)
+        fc = SimpleNamespace(cudagraph_runtime_mode=mode, attn_backends=metadata)
         runner = _Runner()
         monkeypatch.setattr(md, "is_forward_context_available", lambda: True)
         monkeypatch.setattr(md, "get_forward_context", lambda: fc)

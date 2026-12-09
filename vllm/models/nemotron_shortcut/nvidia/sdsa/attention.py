@@ -29,7 +29,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SdsaAttentionBackend,
     SdsaAttentionImpl,
     SdsaIndexerBackend,
-    SdsaIndexerMetadata,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     MAX_EXCHANGE_ROWS,
@@ -116,7 +115,7 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
     Each PAGE-key page holds its keys, then their scales (`indexer_pages`).
     This class is vLLM's indexer key cache (DeepseekV32IndexerCache). Thus vLLM
     sizes, allocates and binds it as it does there. It holds the layer's
-    SdsaConfig, which the indexer's metadata builder reads."""
+    SdsaConfig, which the indexer's backend reads."""
 
     def __init__(
         self, sdsa_config: SdsaConfig, prefix: str, cache_config: CacheConfig
@@ -152,22 +151,22 @@ def nemotron_shortcut_sdsa_indexer(
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
     if layer.skip_topk:
         if layer.sdsa_config.mtp_include_draft_tokens:
-            attn_metadata = get_forward_context().attn_metadata
-            if attn_metadata is not None:
-                assert isinstance(attn_metadata, dict)
-                metadata = attn_metadata[layer.indexer_cache.prefix]
-                assert isinstance(metadata, SdsaIndexerMetadata)
+            attn_backends = get_forward_context().attn_backends
+            if attn_backends is not None:
+                assert isinstance(attn_backends, dict)
+                backend = attn_backends[layer.indexer_cache.prefix]
+                assert isinstance(backend, SdsaIndexerBackend)
                 rows = min(
-                    metadata.num_actual_tokens,
-                    metadata.num_decodes * metadata.decode_rows,
+                    backend.num_actual_tokens,
+                    backend.num_decodes * backend.decode_rows,
                 )
                 if rows:
                     _include_mtp_draft_token[(rows,)](
                         topk_indices,
-                        metadata.dense_lens,
-                        metadata.fused_lens,
+                        backend.dense_lens,
+                        backend.fused_lens,
                         topk_indices.stride(0),
-                        metadata.decode_rows,
+                        backend.decode_rows,
                         topk_indices.shape[1],
                     )
         return
@@ -455,35 +454,35 @@ class SdsaAttention(nn.Module):
             torch.int32,
             zero_init=True,
         )
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         gather_buffer = None
         if self.dcp_world > 1:  # the prefill gather's, counted when profiling
             gather_buffer = prefill_gather_buffer(
                 self.dcp_gather_capacity, DCP_GATHER_PAGE_BYTES, self.dcp_world
             )
-        if attn_metadata is None and self.dcp_world > 1:
+        if attn_backends is None and self.dcp_world > 1:
             # DCP: every decode row its own Top-K length, in panels of up to the
             # scratch's rows: the Top-K for every row count, compiled now.
             scores, top = self._dcp_scratch()[:2]
-            key = (scores.shape, top.shape)
-            if key not in _DCP_TOP_K_COMPILED:
+            compiled_key = (scores.shape, top.shape)
+            if compiled_key not in _DCP_TOP_K_COMPILED:
                 lengths = self.decode_requests.new_zeros(len(scores))
                 for count in range(1, len(scores) + 1):
                     _top_k(scores[:count], lengths[:count], top[:count], topk_workspace)
-                _DCP_TOP_K_COMPILED.add(key)
-        elif attn_metadata is None:
+                _DCP_TOP_K_COMPILED.add(compiled_key)
+        elif attn_backends is None:
             # The decode Top-K for every decode row count, compiled now (see
             # reserve): one row per request, and 1 + k.
-            (rows, _), _ = self.decode_scores
+            (num_rows, _), _ = self.decode_scores
             scores, top = manager.get_simultaneous(
-                self.decode_scores, ((rows, self.sdsa_config.top_k), torch.int32)
+                self.decode_scores, ((num_rows, self.sdsa_config.top_k), torch.int32)
             )
-            for rows in {1, self.decode_rows}:
-                for count in range(1, len(scores) // rows + 1):
+            for num_rows in {1, self.decode_rows}:
+                for count in range(1, len(scores) // num_rows + 1):
                     lengths = self.decode_requests.new_zeros(count)
-                    out = top[: count * rows]
-                    _top_k(scores[: len(out)], lengths, out, topk_workspace, rows)
-        if attn_metadata is None:
+                    out = top[: count * num_rows]
+                    _top_k(scores[: len(out)], lengths, out, topk_workspace, num_rows)
+        if attn_backends is None:
             reserve(
                 len(self.decode_requests),
                 len(self.valid_counts),
@@ -492,13 +491,19 @@ class SdsaAttention(nn.Module):
                 self.sdsa_config,
             )
             return
-        assert isinstance(attn_metadata, dict)
-        metadata = attn_metadata[self.indexer_cache.prefix]
-        assert isinstance(metadata, SdsaIndexerMetadata)
+        assert isinstance(attn_backends, dict)
+        indexer_backend = attn_backends[self.indexer_cache.prefix]
+        assert isinstance(indexer_backend, SdsaIndexerBackend)
         # The indexer cache and the core share one block table and slot mapping.
-        block_table = metadata.block_table
-        num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
-        num_decode_rows, prefill = num_decodes * rows_per_decode, metadata.prefill
+        block_table = indexer_backend.block_table
+        num_decodes, rows_per_decode = (
+            indexer_backend.num_decodes,
+            indexer_backend.decode_rows,
+        )
+        num_decode_rows, prefill = (
+            num_decodes * rows_per_decode,
+            indexer_backend.prefill,
+        )
 
         # Cache the step's keys, and write its query tokens to their query rows
         # in the keys' format. NVFP4's scales share the keys' pages and table.
@@ -507,13 +512,15 @@ class SdsaAttention(nn.Module):
         )
         slot_mapping = get_forward_context().slot_mapping
         assert isinstance(slot_mapping, dict)
-        num_keys = metadata.num_actual_tokens
+        num_keys = indexer_backend.num_actual_tokens
         slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
-        query_slots = metadata.query_slots  # the query tokens' rows
+        query_slots = indexer_backend.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
-        if metadata.dcp_rounds is not None:  # DCP: each gather round's tiles
-            num_query_rows += sum(len(r.plan.query_rows) for r in metadata.dcp_rounds)
+        if indexer_backend.dcp_rounds is not None:  # DCP: each gather round's tiles
+            num_query_rows += sum(
+                len(r.plan.query_rows) for r in indexer_backend.dcp_rounds
+            )
         elif prefill is not None:
             num_query_rows += len(prefill.query_rows)
         # Prefill tiles' padding rows hold no query; zeroed, their scores are 0.
@@ -547,7 +554,7 @@ class SdsaAttention(nn.Module):
 
         if self.dcp_world > 1:
             self._select_dcp(
-                metadata,
+                indexer_backend,
                 packed_query,
                 query_scales,
                 key_cache,
@@ -573,7 +580,7 @@ class SdsaAttention(nn.Module):
             rows = slice(first * rows_per_decode, mine.stop * rows_per_decode)
             out = self.topk_indices[rows]
             count = mine.stop - first
-            if count > 0 and metadata.dense_lens is not None:
+            if count > 0 and indexer_backend.dense_lens is not None:
                 # Score and select whole requests' rows, a chunk at a time.
                 buffer = manager.get_simultaneous(self.decode_scores)[0]
                 per_chunk = max(1, len(buffer) // rows_per_decode)
@@ -585,7 +592,7 @@ class SdsaAttention(nn.Module):
                         rows.start + end * rows_per_decode,
                     )
                     scores = buffer[: chunk.stop - chunk.start]
-                    lengths = metadata.dense_lens[requests]
+                    lengths = indexer_backend.dense_lens[requests]
                     indexer_scores(
                         packed_query[chunk],
                         key_cache,
@@ -603,11 +610,11 @@ class SdsaAttention(nn.Module):
                         topk_workspace,
                         rows_per_decode,
                     )
-            if count > 0 and metadata.fused_lens is not None:
+            if count > 0 and indexer_backend.fused_lens is not None:
                 query_rows = packed_query[rows], _rows(query_scales, rows)
                 keys = key_cache, key_scales
                 self._fused_decode(
-                    metadata, mine, *query_rows, *keys, out, topk_workspace
+                    indexer_backend, mine, *query_rows, *keys, out, topk_workspace
                 )
             if tp.world_size > 1:  # the last rank's tail is padding
                 own = self.topk_indices[
@@ -636,7 +643,7 @@ class SdsaAttention(nn.Module):
 
     def _select_dcp(
         self,
-        metadata: SdsaIndexerMetadata,
+        indexer_backend: SdsaIndexerBackend,
         packed_query: torch.Tensor,
         query_scales: torch.Tensor | None,
         key_cache: torch.Tensor,
@@ -651,18 +658,18 @@ class SdsaAttention(nn.Module):
         token's. Each decode row then keeps its share of its exact global
         Top-K: its local key positions at the front of its Top-K row (-1 after
         them) and their number in the valid counts, which the core reads."""
-        assert metadata.dcp_row_lens is not None
-        assert metadata.dcp_group_requests is not None
-        assert metadata.dense_lens is not None
+        assert indexer_backend.dcp_row_lens is not None
+        assert indexer_backend.dcp_group_requests is not None
+        assert indexer_backend.dense_lens is not None
         comm = get_sdsa_dcp_comm(*self.dcp_comm_args, packed_query.device)
-        num_decode_rows = metadata.num_decodes * metadata.decode_rows
-        if metadata.dcp_rounds is not None:
+        num_decode_rows = indexer_backend.num_decodes * indexer_backend.decode_rows
+        if indexer_backend.dcp_rounds is not None:
             assert gather_buffer is not None
             _, key_bytes, scale_bytes = INDEXER_FORMATS[self.sdsa_config.indexer_dtype]
             cache = self.indexer_cache.kv_cache.view(torch.uint8)
             cache = cache.view(-1, PAGE * (key_bytes + scale_bytes))
             union_row = num_decode_rows
-            for round_ in metadata.dcp_rounds:
+            for round_ in indexer_backend.dcp_rounds:
                 pages = gather_prefill_pages(
                     comm,
                     cache,
@@ -694,11 +701,11 @@ class SdsaAttention(nn.Module):
             query_scales=query_scales,
             key_cache=key_cache,
             key_scales=key_scales,
-            block_table=metadata.block_table,
-            group_lengths=metadata.dense_lens,
-            group_requests=metadata.dcp_group_requests,
-            rows_per_group=metadata.decode_rows,
-            row_lengths=metadata.dcp_row_lens,
+            block_table=indexer_backend.block_table,
+            group_lengths=indexer_backend.dense_lens,
+            group_requests=indexer_backend.dcp_group_requests,
+            rows_per_group=indexer_backend.decode_rows,
+            row_lengths=indexer_backend.dcp_row_lens,
             scores=scores,
             local_top=local_top,
             keys=keys,
@@ -724,7 +731,7 @@ class SdsaAttention(nn.Module):
 
     def _fused_decode(
         self,
-        metadata: SdsaIndexerMetadata,
+        indexer_backend: SdsaIndexerBackend,
         mine: slice,
         query: torch.Tensor,
         query_scales: torch.Tensor | None,
@@ -736,16 +743,16 @@ class SdsaAttention(nn.Module):
         """The fused selector on decode requests `mine` (query: their rows), one
         128-row tile each, into the rows of `out` of the requests it routes."""
         manager = current_workspace_manager()
-        count, rows = mine.stop - mine.start, metadata.decode_rows
-        fused_lens = metadata.fused_lens
+        count, rows = mine.stop - mine.start, indexer_backend.decode_rows
+        fused_lens = indexer_backend.fused_lens
         assert fused_lens is not None  # the caller routes requests here
         tiles = SdsaTiles(
             self.decode_requests[:count],
-            metadata.fused_ends[128 * mine.start : 128 * mine.stop],
+            indexer_backend.fused_ends[128 * mine.start : 128 * mine.stop],
             fused_lens[mine],
-            metadata.block_table[mine],
+            indexer_backend.block_table[mine],
             max_context=self.max_model_len,
-            sample_offsets=metadata.sample_offsets,
+            sample_offsets=indexer_backend.sample_offsets,
         )
         tiled = []  # the query rows and scales in their requests' tiles
         for x in query, query_scales:
@@ -787,7 +794,7 @@ class SdsaAttention(nn.Module):
             )
             keys = keys.view(end - begin, 128, self.sdsa_config.top_k)[:, :rows]
             requests = out.view(count, rows, self.sdsa_config.top_k)[begin:end]
-            if metadata.dense_lens is not None:  # only the requests routed here
+            if indexer_backend.dense_lens is not None:  # only the requests routed here
                 routed = fused_lens[mine][begin:end] > 0
                 keys = torch.where(routed[:, None, None], keys, requests)
             requests.copy_(keys)

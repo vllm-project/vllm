@@ -13,7 +13,6 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v41.decoder_replay_layers import ReplayBatch
 from vllm.sequence import IntermediateTensors
@@ -60,7 +59,7 @@ class _RocmKvInsert:
         self.metadata = {
             prefix: SimpleNamespace(slot_mapping=slot_mapping, block_size=_BLOCK)
         }
-        self.context = ForwardContext({}, legacy_attn_backends(self.metadata), {})
+        self.context = ForwardContext({}, self.metadata, {})
         inv_freq = 1.0 / (
             10000 ** (torch.arange(0, 64, 2, dtype=torch.float32, device=DEVICE) / 64)
         )

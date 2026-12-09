@@ -159,21 +159,21 @@ class FlashNgramHashState(nn.Module):
 
     @eager_break_during_capture
     def prepare_hashes_with_output(self, input_ids, lookback, layer_name, output):
-        metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         self.prepare_hashes(
             input_ids,
             lookback,
-            metadata[layer_name] if isinstance(metadata, dict) else None,
+            attn_backends[layer_name] if isinstance(attn_backends, dict) else None,
             output,
         )
 
-    def prepare_hashes(self, input_ids, lookback, metadata, output):
+    def prepare_hashes(self, input_ids, lookback, backend, output):
         """Fill `output` (`[layers, T, columns]`) with each token's buckets."""
         if (
-            metadata is None
+            backend is None
             or input_ids.numel() == 0
-            or metadata.num_actual_tokens == 0
-            or metadata.seq_lens.numel() == 0
+            or backend.num_actual_tokens == 0
+            or backend.seq_lens.numel() == 0
         ):
             output.fill_(-1)
             return
@@ -184,9 +184,9 @@ class FlashNgramHashState(nn.Module):
         ngram_hashes(
             input_ids,
             lookback,
-            metadata.query_start_loc,
-            metadata.seq_lens,
-            metadata.num_actual_tokens,
+            backend.query_start_loc,
+            backend.seq_lens,
+            backend.num_actual_tokens,
             self.token_map,
             self.multipliers,
             self.primes,

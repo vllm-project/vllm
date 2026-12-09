@@ -14,7 +14,7 @@ import torch
 
 from vllm.config import CUDAGraphMode
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -78,12 +78,11 @@ def _prepare(state, batch):
     state.prepare_attn(
         batch, CUDAGraphMode.NONE, (), slot_mappings, [], KV_CACHE_CONFIG
     )
-    swa_builder = MagicMock(spec=DeepseekSparseSWAMetadataBuilder)
+    swa = MagicMock(spec=DeepseekSparseSWABackend)
+    other = MagicMock()
     extra = state.seen["extra"]
-    replay_start = extra.get_extra_attn_kwargs(swa_builder, batch.num_reqs)[
-        "replay_start"
-    ]
-    assert extra.get_extra_attn_kwargs(MagicMock(), batch.num_reqs) == {}
+    replay_start = extra.get_extra_attn_kwargs(swa, batch.num_reqs)["replay_start"]
+    assert extra.get_extra_attn_kwargs(other, batch.num_reqs) == {}
     return replay_start.tolist(), state.seen["slot_mappings"]
 
 

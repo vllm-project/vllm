@@ -7,7 +7,7 @@ FlyDSL kernels, so pages are not interchangeable with NVIDIA's.
 """
 
 from dataclasses import replace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -16,8 +16,6 @@ from vllm.forward_context import get_forward_context
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
-    MiniMaxM3SparseMetadata,
-    MiniMaxM3SparseMetadataBuilder,
     minimax_m3_query_token_positions,
 )
 from vllm.utils.torch_utils import get_dtype_size, nvfp4_kv_cache_full_dim
@@ -25,37 +23,16 @@ from vllm.v1.attention.backend import AttentionLayer, CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
 
-class MiniMaxM3SparseRocmNvfp4MetadataBuilder(MiniMaxM3SparseMetadataBuilder):
-    """Adds each prefill token's request and absolute position."""
+class MiniMaxM3SparseRocmNvfp4Backend(MiniMaxM3SparseBackend):
+    """MiniMax M3 sparse attend over NVFP4 K/V pages (ROCm, gfx950). Its step
+    state adds each prefill token's request and absolute position."""
+
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["nvfp4"]
 
     @classmethod
     def supports_varlen_decode(cls) -> bool:
         # The NVFP4 decode kernel scores uniform per-request query rows.
         return False
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3SparseMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        p = metadata.prefill
-        if p is not None and p.query_req_id is None:
-            p.query_req_id, p.query_abs_pos = minimax_m3_query_token_positions(
-                p.cu_seqlens_q, p.context_lens, metadata.num_prefill_tokens
-            )
-        return metadata
-
-
-class MiniMaxM3SparseRocmNvfp4Backend(MiniMaxM3SparseBackend):
-    """MiniMax M3 sparse attend over NVFP4 K/V pages (ROCm, gfx950)."""
-
-    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["nvfp4"]
-
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3SparseRocmNvfp4MetadataBuilder"]:
-        return MiniMaxM3SparseRocmNvfp4MetadataBuilder
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -74,6 +51,19 @@ class MiniMaxM3SparseRocmNvfp4Backend(MiniMaxM3SparseBackend):
         # The kernels read the page stride from stride(0) and address pages in
         # 64 bits, so block-outer packing works too (opt in with BLHNC).
         return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture)
+        p = self.prefill
+        if p is not None and p.query_req_id is None:
+            p.query_req_id, p.query_abs_pos = minimax_m3_query_token_positions(
+                p.cu_seqlens_q, p.context_lens, self.num_prefill_tokens
+            )
 
 
 def rocm_nvfp4_unsupported_reason(
@@ -125,14 +115,15 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             minimax_m3_nvfp4_sparse_decode_fly,
         )
 
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        backend = (attn_backends or {}).get(layer.layer_name)
+        if backend is None:
             return output  # profiling run; caches unbound
-        md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(md, MiniMaxM3SparseMetadata)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = md.num_decode_tokens
-        num_tokens = md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         q = query[:num_tokens].view(-1, self.num_heads, self.head_size)
@@ -140,8 +131,8 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
         k_scale = layer._k_scale  # type: ignore[attr-defined]
         v_scale = layer._v_scale  # type: ignore[attr-defined]
 
-        if md.num_decodes > 0:
-            d = md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert d is not None
             minimax_m3_nvfp4_sparse_decode_fly(
                 q[:nd].contiguous(),
@@ -155,8 +146,8 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
                 v_scale=v_scale,
                 decode_query_len=d.decode_query_len,
             )
-        if md.num_prefills > 0:
-            p = md.prefill
+        if backend.num_prefills > 0:
+            p = backend.prefill
             assert p is not None
             assert p.query_req_id is not None and p.query_abs_pos is not None
             minimax_m3_nvfp4_sparse_prefill(
@@ -190,12 +181,14 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             minimax_m3_nvfp4_sparse_decode_fly,
         )
 
-        md = get_forward_context().attn_metadata[layer.layer_name]  # type: ignore[attr-defined,index]
-        assert isinstance(md, MiniMaxM3SparseMetadata)
-        assert md.num_prefills == 0 and md.num_decodes > 0
-        d = md.decode
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        backend = (attn_backends or {}).get(layer.layer_name)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
+        assert backend.num_prefills == 0 and backend.num_decodes > 0
+        d = backend.decode
         assert d is not None
-        nd = md.num_decode_tokens
+        nd = backend.num_decode_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         q = query[:nd].view(-1, self.num_heads, self.head_size)

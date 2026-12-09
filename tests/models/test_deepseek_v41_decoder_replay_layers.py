@@ -49,9 +49,7 @@ def _set_replay_batch(layers, rows, attn_backends):
     layers.replay_batch = ReplayBatch(
         torch.tensor(rows, device=DEVICE),
         ForwardContext(
-            no_compile_layers={},
-            attn_backends=attn_backends,
-            slot_mapping={},
+            no_compile_layers={}, attn_backends=attn_backends, slot_mapping={}
         ),
     )
 

@@ -8,7 +8,8 @@ import torch
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     should_skip_indexer_scoring,
@@ -187,24 +188,18 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         output: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
-        if isinstance(attn_metadata_raw, dict):
-            attn_metadata = attn_metadata_raw.get(self.layer_name)
-        elif isinstance(attn_metadata_raw, list):
-            attn_metadata = attn_metadata_raw[0].get(self.layer_name)
-        else:
-            attn_metadata = attn_metadata_raw
-
-        attn_metadata = cast(MLACommonMetadata | None, attn_metadata)
+        backend = cast(
+            MLACommonBackend | None, get_attention_context(self.layer_name)[0]
+        )
         if (
-            attn_metadata is not None
+            backend is not None
             and self.use_pcp
             and not self.pcp_shard_decode_requests
-            and attn_metadata.num_decode_tokens > 0
+            and backend.num_decode_tokens > 0
         ):
             sync_replicated_decode_rows(
                 (q_c, kv_c, k_pe, index_k, index_weights),
-                attn_metadata.num_decode_tokens,
+                backend.num_decode_tokens,
             )
 
         slot_mapping = forward_context.slot_mapping
@@ -218,7 +213,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             else None
         )
         hisparse_cache = self.hisparse_cache
-        self.impl.prepare_for_batch(attn_metadata)
+        self.impl.prepare_for_batch(backend)
 
         if self.indexer is not None and not self.skip_topk:
             has_indexer = True
@@ -244,7 +239,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             indexer_n_head_scale = 0.0
 
         # PCP writes the caches after all-gathering every rank's tokens.
-        if attn_metadata is None or self.use_pcp:
+        if backend is None or self.use_pcp:
             mla_kv_cache = None
             mla_k_scale = None
             indexer_k_cache = None
@@ -255,14 +250,14 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
             mla_k_scale = self._k_scale
 
-        use_mha = attn_metadata is not None and self._use_sparse_mha(attn_metadata)
+        use_mha = backend is not None and self._use_sparse_mha(backend)
         # The indexer K cache is still written by fused_norm_rope below.
         skip_scoring = (
             has_indexer
             and use_mha
             and bool(self._dense_mha_metadata_layer_name)
             and should_skip_indexer_scoring(
-                attn_metadata, forward_context.cudagraph_runtime_mode
+                backend, forward_context.cudagraph_runtime_mode
             )
         )
         need_kv_out = use_mha or self.use_pcp or hisparse_cache is not None
@@ -307,7 +302,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 k_pe_out,
                 self.kv_cache,
                 mla_slot,
-                attn_metadata,
+                backend,
                 self.kv_cache_dtype,
                 self._k_scale,
             )
@@ -347,7 +342,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             self._run_indexer(q_c, index_q_fp8, index_k_out, index_weights_out)
         self.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
-        if attn_metadata is None:
+        if backend is None:
             output.zero_()
             return
 
@@ -358,11 +353,11 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 k_pe_out.unsqueeze(1),
                 self.kv_cache,
                 slot_mapping.get(self.layer_name),
-                attn_metadata,
+                backend,
                 self.kv_cache_dtype,
                 self._k_scale,
             )
-            if attn_metadata.num_actual_tokens == 0:
+            if backend.num_actual_tokens == 0:
                 output.zero_()
                 return
 
@@ -374,18 +369,18 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 kv_c_out,
                 k_pe_out.unsqueeze(1),
                 self.kv_cache,
-                attn_metadata,
+                backend,
                 output,
             )
             return
 
-        num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
+        num_actual = backend.num_actual_tokens
         kv_cache = self.kv_cache
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
         q_for_attn = self._build_q_for_attn(ql_nope, mqa_q, num_actual)
-        attn_out = self._forward_sparse_mqa(q_for_attn, kv_cache, attn_metadata)
+        attn_out = self._forward_sparse_mqa(q_for_attn, kv_cache, backend)
 
         self._compute_uv_out(attn_out, output, num_actual)
         if self.use_pcp and num_actual < output.shape[0]:

@@ -174,12 +174,12 @@ class StockIndexScore(IndexScoreStage):
         )
 
         impl = attn.indexer.impl
-        md = _indexer_metadata(attn)
-        num_tokens = md.num_actual_tokens
-        nd = md.num_decode_tokens
-        d = md.decode
+        indexer_backend = _indexer_backend(attn)
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
+        d = indexer_backend.decode
         assert d is not None and nd == num_tokens, "executor steps are pure decode"
-        unified_scores = md.unified_scores
+        unified_scores = indexer_backend.unified_scores
         assert unified_scores is not None
         q = index_q[:num_tokens].view(-1, impl.num_index_heads, impl.index_head_dim)
         decode_score = (
@@ -213,14 +213,14 @@ class StockPageTopK(PageTopKStage):
         from vllm.third_party.fmha_sm100.api import sparse_topk_select
 
         impl = attn.indexer.impl
-        md = _indexer_metadata(attn)
-        num_tokens = md.num_actual_tokens
+        indexer_backend = _indexer_backend(attn)
+        num_tokens = indexer_backend.num_actual_tokens
         buf = impl.topk_indices_buffer
         assert buf is not None
         sparse_topk_select(
             scores,
             impl.topk_blocks,
-            num_valid_pages=md.topk_num_valid_pages,
+            num_valid_pages=indexer_backend.topk_num_valid_pages,
             force_begin_blocks=impl.init_blocks,
             force_end_blocks=impl.local_blocks,
             output=buf[:num_tokens],
@@ -370,16 +370,16 @@ class StockDenseMLP(DenseMLPStage):
         return mlp(hidden)
 
 
-def _indexer_metadata(attn: "MiniMaxM3SparseAttention"):
+def _indexer_backend(attn: "MiniMaxM3SparseAttention"):
     from vllm.models.minimax_m3.nvidia.indexer_msa import (
-        MiniMaxM3IndexerMSAMetadata,
+        MiniMaxM3IndexerMSABackend,
     )
 
-    attn_metadata = get_forward_context().attn_metadata
-    assert isinstance(attn_metadata, dict)
-    md = attn_metadata[attn.indexer.index_cache.prefix]
-    assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
-    return md
+    attn_backends = get_forward_context().attn_backends
+    assert not isinstance(attn_backends, list)
+    indexer_backend = (attn_backends or {}).get(attn.indexer.index_cache.prefix)
+    assert isinstance(indexer_backend, MiniMaxM3IndexerMSABackend)
+    return indexer_backend
 
 
 def stock_stages() -> Stages:

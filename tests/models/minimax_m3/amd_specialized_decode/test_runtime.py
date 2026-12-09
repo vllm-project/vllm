@@ -32,8 +32,8 @@ from vllm.models.minimax_m3.amd.specialized_decode.runtime.weights import (
     MonoLayerWeights,
 )
 from vllm.models.minimax_m3.common.sparse_attention import (
+    MiniMaxM3SparseBackend,
     MiniMaxM3SparseDecodeMetadata,
-    MiniMaxM3SparseMetadata,
 )
 
 
@@ -42,7 +42,8 @@ def _metadata(rows, *, decode_tokens=None, prefills=0, query_len=1, padded=0):
     rows each (an EAGLE3 verify step: 1 + num_speculative_tokens)."""
     decode_tokens = rows if decode_tokens is None else decode_tokens
     requests = decode_tokens // query_len
-    metadata = MiniMaxM3SparseMetadata(
+    metadata = object.__new__(MiniMaxM3SparseBackend)
+    vars(metadata).update(
         seq_lens=torch.ones(requests, dtype=torch.int32),
         max_seq_len=1,
         slot_mapping=torch.arange(rows),
@@ -51,6 +52,8 @@ def _metadata(rows, *, decode_tokens=None, prefills=0, query_len=1, padded=0):
         num_decode_tokens=decode_tokens,
         num_prefills=prefills,
         num_prefill_tokens=prefills,
+        page16_slot_mapping=None,
+        prefill=None,
         decode=MiniMaxM3SparseDecodeMetadata(
             seq_lens=torch.ones(requests, dtype=torch.int32),
             block_table=torch.zeros(requests, 1, dtype=torch.int32),
@@ -338,7 +341,7 @@ def decode(monkeypatch):
 def test_plan_maps_every_sparse_layer_once_per_forward(decode, monkeypatch):
     instance, executor = decode
     context = SimpleNamespace(
-        attn_metadata={"layer.3": _metadata(1)},
+        attn_backends={"layer.3": _metadata(1)},
         cudagraph_runtime_mode=NONE,
     )
     monkeypatch.setattr(runtime, "is_forward_context_available", lambda: True)

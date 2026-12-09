@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
@@ -215,7 +214,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
         MagicMock(return_value=HiSparseConnectorMetadata(None, (), (), {}, True, {})),
     )
     req_id_per_token = torch.tensor([0, 1], dtype=torch.int32)
-    attn_metadata = SimpleNamespace(
+    backend = SimpleNamespace(
         num_actual_tokens=2,
         num_decode_tokens=2,
         num_reqs=2,
@@ -227,7 +226,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
         SimpleNamespace(),
         request_state_indices=None,
         request_ids=[],
-        attn_backends=legacy_attn_backends({"layer": attn_metadata}),
+        attn_backends={"layer": backend},
     )
 
     worker._enqueue_host_mirror()
@@ -363,7 +362,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         ),
     )
     # A verification step: four query tokens of one request fill the page.
-    attn_metadata = SimpleNamespace(
+    backend = SimpleNamespace(
         num_actual_tokens=block_size,
         num_decode_tokens=0,
         num_reqs=1,
@@ -376,9 +375,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         request_state_indices=None,
         request_ids=["req"],
         num_tokens=block_size,
-        attn_backends=legacy_attn_backends(
-            {"target": attn_metadata, "draft": attn_metadata}
-        ),
+        attn_backends={"target": backend, "draft": backend},
     )
     assert target.view is not None
     target.view.cache[resident_block] = 1.0
@@ -389,7 +386,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
 
     # The drafter writes the draft layer's rows for the same positions.
     if cg_mode != CUDAGraphMode.FULL:
-        draft.prepare_group_for_batch(attn_metadata)
+        draft.prepare_group_for_batch(backend)
     draft.view.cache[resident_block] = 2.0
     if cg_mode != CUDAGraphMode.FULL:
         draft.finish_kv_update()

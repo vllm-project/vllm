@@ -236,11 +236,11 @@ class WholeLayer(_Layer):
 
         layer, runner = self.layer, self.runner
         attn = layer.self_attn
-        m: Any = step.attn_metadata[attn.prefix]
+        kda_backend: Any = step.attn_backends[attn.prefix]
         if self.first:
             runner.step_begin()
         conv_state, rstate = self.caches()
-        qlen, state_indices, num_accepted = _k1_metadata(m, runner)
+        qlen, state_indices, num_accepted = _k1_metadata(kda_backend, runner)
         s = prefix_sum.size(0)
         core = prefix_sum.new_empty(s, kda.PROJ)
         kda.kda_pre(

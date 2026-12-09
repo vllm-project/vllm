@@ -14,7 +14,6 @@ from tests.kernels.test_hy_v4_flash_kernels import (
     _fwht_quantize_reference,
     _rotate_reference,
 )
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 
@@ -145,23 +144,31 @@ class _IndexerHarness:
         return hidden, q_c, positions, starts, seq_lens
 
     def metadata(self, starts, seq_lens, num_tokens, max_seq_len):
-        from vllm.models.hy_v4_flash.common.indexpool_cache import IndexPoolMetadata
+        from vllm.models.hy_v4_flash.common.indexpool_cache import IndexPoolBackend
 
-        starts_t = torch.tensor(starts, dtype=torch.int32, device=DEVICE)
-        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE)
-        return {
-            prefix: IndexPoolMetadata(
-                query_start_loc=starts_t,
-                seq_lens=seq_lens_t,
-                block_table=table,
-                num_actual_tokens=num_tokens,
-                max_seq_len=max_seq_len,
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=_MAX_MODEL_LEN)
+        )
+        metadata = {}
+        for prefix, table in (
+            (self.module.k_cache.prefix, self.pool_table),
+            (self.module.tail_cache.prefix, self.tail_table),
+        ):
+            backend = IndexPoolBackend(None, [prefix], config, DEVICE)
+            backend.prepare(
+                SimpleNamespace(
+                    query_start_loc=torch.tensor(
+                        starts, dtype=torch.int32, device=DEVICE
+                    ),
+                    seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE),
+                    block_table_tensor=table,
+                    num_reqs=len(seq_lens),
+                    num_actual_tokens=num_tokens,
+                    max_seq_len=max_seq_len,
+                )
             )
-            for prefix, table in (
-                (self.module.k_cache.prefix, self.pool_table),
-                (self.module.tail_cache.prefix, self.tail_table),
-            )
-        }
+            metadata[prefix] = backend
+        return metadata
 
     def run(self, chunks, rows):
         from vllm.config import VllmConfig
@@ -169,7 +176,7 @@ class _IndexerHarness:
 
         hidden, q_c, positions, starts, seq_lens = self.inputs(chunks, rows)
         metadata = self.metadata(starts, seq_lens, starts[-1], max(seq_lens))
-        with set_forward_context(legacy_attn_backends(metadata), VllmConfig()):
+        with set_forward_context(metadata, VllmConfig()):
             return self.module(hidden, q_c, positions).clone()
 
     @torch.no_grad()
@@ -327,9 +334,7 @@ def test_compressed_indexer_cuda_graph_replay(
 
     def forward():
         with set_forward_context(
-            legacy_attn_backends(metadata),
-            VllmConfig(),
-            cudagraph_runtime_mode=CUDAGraphMode.FULL,
+            metadata, VllmConfig(), cudagraph_runtime_mode=CUDAGraphMode.FULL
         ):
             return harness.module(hidden, q_c, positions)
 
@@ -364,7 +369,7 @@ def test_compressed_indexer_without_tokens_returns_dead_rows(
     with set_forward_context(None, VllmConfig()):
         assert bool((harness.module(hidden, q_c, positions) == -1).all())
     metadata = harness.metadata([0, 0, 0], [0, 0], 0, 0)
-    with set_forward_context(legacy_attn_backends(metadata), VllmConfig()):
+    with set_forward_context(metadata, VllmConfig()):
         assert bool((harness.module(hidden, q_c, positions) == -1).all())
     assert not harness.pool.any() and not harness.tail.any()
 

@@ -416,7 +416,7 @@ def msa_cutlass_sparse_decode(
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
 ) -> None:
-    """Run CUTLASS sparse decode with metadata prepared by the MSA builder.
+    """Run CUTLASS sparse decode with metadata prepared by the MSA backend.
 
     NVFP4 caches are uint8 head-slot pages (see `nvfp4_kv_cache_views`) and
     take the device global scales `k_scale`/`v_scale`.

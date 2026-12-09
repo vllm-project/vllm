@@ -2,72 +2,43 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Engine-owned pool pages and speculative tail rings for Flash IndexPool."""
 
-from dataclasses import dataclass, replace
 from math import lcm
+from typing import Any, Final
 
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.utils.math_utils import cdiv, next_power_of_2
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
-from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerBackend,
-    KpoolTailBackend,
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    CommonAttentionMetadata,
+    MultipleOf,
 )
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 POOL_PAGE_SIZE = 64
 
 
-@dataclass
-class IndexPoolMetadata:
-    query_start_loc: torch.Tensor
-    seq_lens: torch.Tensor
-    block_table: torch.Tensor
-    num_actual_tokens: int
-    max_seq_len: int
+class IndexPoolBackend(AttentionBackend):
+    """The step's requests' query starts, lengths and pages of an IndexPool
+    cache."""
 
-
-class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
-    _cudagraph_support = AttentionCGSupport.ALWAYS
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.max_model_len = vllm_config.model_config.max_model_len
-
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        cm = common_attn_metadata
-        return IndexPoolMetadata(
-            query_start_loc=cm.query_start_loc[: cm.num_reqs + 1],
-            seq_lens=cm.seq_lens[: cm.num_reqs],
-            block_table=cm.block_table_tensor[: cm.num_reqs],
-            num_actual_tokens=cm.num_actual_tokens,
-            max_seq_len=cm.max_seq_len,
-        )
-
-    def build_for_cudagraph_capture(self, common_attn_metadata):
-        """Reserve scoring width for replay beyond the dummy's short context."""
-        metadata = self.build(0, common_attn_metadata)
-        return replace(metadata, max_seq_len=self.max_model_len)
-
-
-class IndexPoolBackend(DeepseekV32IndexerBackend):
     @staticmethod
     def get_name():
         return "HYV4_FLASH_INDEXPOOL"
-
-    @staticmethod
-    def get_builder_cls():
-        return IndexPoolMetadataBuilder
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None):
@@ -86,19 +57,57 @@ class IndexPoolBackend(DeepseekV32IndexerBackend):
     def supports_pcp(cls):
         return False
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return DeepseekV32IndexerBackend.supports_device_cpu_query_lens_mismatch()
 
-class IndexPoolTailBackend(KpoolTailBackend):
+    def __init__(
+        self,
+        kv_cache_spec: KVCacheSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.max_model_len: Final = vllm_config.model_config.max_model_len
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        self.query_start_loc = cm.query_start_loc[: cm.num_reqs + 1]
+        self.seq_lens = cm.seq_lens[: cm.num_reqs]
+        self.block_table = cm.block_table_tensor[: cm.num_reqs]
+        self.num_actual_tokens = cm.num_actual_tokens
+        # Reserve scoring width for replay beyond the dummy's short context.
+        self.max_seq_len = (
+            self.max_model_len if for_cudagraph_capture else cm.max_seq_len
+        )
+
+
+class IndexPoolTailBackend(IndexPoolBackend):
     @staticmethod
     def get_name():
         return "HYV4_FLASH_INDEXPOOL_TAIL"
 
     @staticmethod
-    def get_builder_cls():
-        return IndexPoolMetadataBuilder
+    def get_supported_kernel_block_sizes(kv_cache_spec=None):
+        return [MultipleOf(1)]
 
     @classmethod
-    def supports_pcp(cls):
-        return False
+    def get_supported_head_sizes(cls):
+        return []
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.BLHNC,)
 
 
 def tail_ring_size(ratio: int, speculative_tokens: int) -> int:

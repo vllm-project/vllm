@@ -9,13 +9,11 @@ Run: pytest -v tests/models/deepseek_v41/nvidia/specialized_decode/test_kernels.
 """
 
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 import torch
 from torch import nn
 
-from tests.v1.attention.utils import backend_instance, legacy_attn_backends
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
@@ -982,9 +980,7 @@ class SideBuildStep:
         then its indexer writes the top-k indices; the executor joins after
         its layers. Returns copies of each layer's table."""
         out = []
-        context = ForwardContext(
-            {}, legacy_attn_backends(self.by_layer), {}, cudagraph_runtime_mode=mode
-        )
+        context = ForwardContext({}, self.by_layer, {}, cudagraph_runtime_mode=mode)
         with override_forward_context(context):
             if tables is not None:
                 tables.reset()
@@ -1168,10 +1164,7 @@ def test_sparse_mla_decode_launches_the_stock_decode(
     layer._forward(q, *step.lookup_args(layer), out)
     step.clear_tables()
     context = ForwardContext(
-        {},
-        legacy_attn_backends(step.by_layer),
-        {},
-        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+        {}, step.by_layer, {}, cudagraph_runtime_mode=CUDAGraphMode.FULL
     )
     with override_forward_context(context):
         decode = SparseMlaDecode(SparseIndexTables([layer]), TOKENS * padded_heads)
@@ -1191,12 +1184,12 @@ def test_sparse_mla_decode_launches_the_stock_decode(
 # ------------------------------------------------ metadata-build graphs
 
 
-class _ChainBuilder:
-    """A metadata builder that, like the DeepSeek-V4.1 builders, launches a
-    short dependent chain into persistent buffers: the shared token-to-request
-    map, an in-place block-table clamp, then gathers."""
+class _ChainBackend(AttentionBackend):
+    """A backend that, like the DeepSeek-V4.1 backends, launches a short
+    dependent chain into persistent buffers: the shared token-to-request map,
+    an in-place block-table clamp, then gathers."""
 
-    supports_update_block_table = False
+    get_name = staticmethod(lambda: "CHAIN")
 
     def __init__(self, offset: int, max_tokens: int, delay: int = 0):
         self.offset = offset
@@ -1206,7 +1199,7 @@ class _ChainBuilder:
         self.token_to_req = torch.zeros(max_tokens, dtype=torch.int32, device=DEVICE)
         self.out = torch.zeros(max_tokens, dtype=torch.int64, device=DEVICE)
 
-    def build(self, common_prefix_len, common_attn_metadata):
+    def prepare(self, common_attn_metadata, for_cudagraph_capture=False, **kwargs):
         cm = common_attn_metadata
         token_to_req = cm.token_to_req_indices(self.token_to_req)
         if self.delay:
@@ -1219,14 +1212,19 @@ class _ChainBuilder:
             value = value * 3 + cm.positions + self.offset
         out = self.out[: cm.num_actual_tokens]
         torch.add(value, cm.slot_mapping, out=out)
-        return {"out": out, "token_to_req": token_to_req, "block_table": block_table}
+        self.step = {
+            "out": out,
+            "token_to_req": token_to_req,
+            "block_table": block_table,
+        }
+        self.first_query_len = int(cm.query_start_loc_cpu[1])
 
 
-class _ReaderBuilder(_ChainBuilder):
-    """A builder that, like the indexer's, only reads its block table: it
+class _ReaderBackend(_ChainBackend):
+    """A backend that, like the indexer's, only reads its block table: it
     must see the table its group's writers clamped."""
 
-    def build(self, common_prefix_len, common_attn_metadata):
+    def prepare(self, common_attn_metadata, for_cudagraph_capture=False, **kwargs):
         cm = common_attn_metadata
         token_to_req = cm.token_to_req_indices(self.token_to_req)
         req = token_to_req.long()
@@ -1235,27 +1233,19 @@ class _ReaderBuilder(_ChainBuilder):
             value = value * 3 + cm.positions + self.offset
         out = self.out[: cm.num_actual_tokens]
         torch.add(value, cm.slot_mapping, out=out)
-        return {"out": out, "token_to_req": token_to_req}
-
-
-class _ChainBackend(AttentionBackend):
-    @staticmethod
-    def get_name() -> str:
-        return "CHAIN"
-
-    @staticmethod
-    def get_builder_cls() -> Any:
-        return _ChainBuilder
+        self.step = {"out": out, "token_to_req": token_to_req}
+        self.first_query_len = int(cm.query_start_loc_cpu[1])
 
 
 @pytest.mark.parametrize("readers", [False, True])
 def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
     """A recorded metadata build of five KV-cache groups (two sharing a block
     table, so the build forks into four branches) refreshes, on replay, every
-    buffer the FULL forward graphs read to the eager build's values, also
-    after an eager build of another batch left other values there. With
-    readers, the two groups sharing a table each add a builder that only reads
-    it, which builds on a branch of its own after the table's clamps."""
+    buffer the FULL forward graphs read, and every backend's step state, to
+    the eager build's values, also after an eager build of another batch left
+    other values there. With readers, the two groups sharing a table each add
+    a backend that only reads it, which builds on a branch of its own after
+    the table's clamps."""
     from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime import (
         metadata_graphs,
     )
@@ -1274,8 +1264,8 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
         torch.zeros(num_reqs, 8, dtype=torch.int32, device=DEVICE) for _ in range(4)
     ]
     block_tables = [tables[0], tables[1], tables[2], tables[3], tables[1]]
-    builders = [
-        _ChainBuilder(i, 64, delay=1_000_000 if readers else 0) for i in range(groups)
+    backends = [
+        _ChainBackend(i, 64, delay=1_000_000 if readers else 0) for i in range(groups)
     ]
     attn_groups = [
         [
@@ -1284,14 +1274,14 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
                 layer_names=[f"g{i}.l{j}" for j in range(2)],
                 kv_cache_spec=None,
                 kv_cache_group_id=i,
-                instances=[backend_instance(_ChainBackend, builder)],
+                instances=[backend],
             )
         ]
-        for i, builder in enumerate(builders)
+        for i, backend in enumerate(backends)
     ]
     if readers:
         monkeypatch.setattr(
-            metadata_graphs, "_BLOCK_TABLE_READERS", frozenset({_ReaderBuilder})
+            metadata_graphs, "_BLOCK_TABLE_READERS", frozenset({_ReaderBackend})
         )
         for i in (1, 4):
             attn_groups[i].append(
@@ -1300,9 +1290,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
                     layer_names=[f"g{i}.r{j}" for j in range(2)],
                     kv_cache_spec=None,
                     kv_cache_group_id=i,
-                    instances=[
-                        backend_instance(_ChainBackend, _ReaderBuilder(10 + i, 64))
-                    ],
+                    instances=[_ReaderBackend(10 + i, 64)],
                 )
             )
 
@@ -1331,7 +1319,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
         return {
             (name, k): v
             for name, backend in attn_backends.items()
-            for k, v in backend.forward_context_entry.items()
+            for k, v in backend.step.items()
         }
 
     graphs = AttnMetadataCudaGraphs(
@@ -1351,7 +1339,14 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
         inputs = [t.clone() for t in tables]
         # An eager step of another batch leaves its values in the buffers.
         build(attn_groups, other_query_start, other_query_start.to(DEVICE))
-        replayed = {k: v.clone() for k, v in tensors(graphs.replay(key)).items()}
+        replayed_backends = graphs.replay(key)
+        assert replayed_backends is not None
+        # The replay restores the host-side step state the recorded build set.
+        assert all(
+            isinstance(backend, _ChainBackend) and backend.first_query_len == query_len
+            for backend in replayed_backends.values()
+        )
+        replayed = {k: v.clone() for k, v in tensors(replayed_backends).items()}
         seen = {k: v.clone() for k, v in forward_view.items()}
         for table, saved in zip(tables, inputs):
             table.copy_(saved)

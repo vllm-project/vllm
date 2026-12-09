@@ -1310,7 +1310,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 elif decode_q.shape[0]:
                     # Decode tokens attend head-sharded.
                     decode_out, _ = self._forward_mqa(decode_q, kv_cache, entry)
-                mqa_entry = shardq.attn_metadata
+                mqa_entry = shardq.backend
                 if gathered_context is not None:
                     mqa_kv_cache = gathered_context.mla_view(kv_cache)
 

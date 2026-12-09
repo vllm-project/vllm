@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono import swa_group_meta
 from vllm.models.deepseek_v41.amd.mono.glue import step_glue_on
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.v1.attention.backend import AttentionBackend
 
 logger = init_logger(__name__)
 
@@ -24,10 +25,10 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._zero_replay_start: torch.Tensor | None = None
-        # the batch of the step whose attention metadata was built last
+        # the batch of the step whose attention backends were prepared last
         self._step_batch: Any | None = None
 
-    def _build_attn_metadata(
+    def _prepare_attn_backends(
         self,
         input_batch: Any,
         cudagraph_mode: Any,
@@ -38,7 +39,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: Any | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         prelaunched: list[Any] = []
         if not for_capture:
             self._step_batch = input_batch
@@ -52,10 +53,10 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
                     ubatch_idx,
                     model_specific_attn_metadata,
                 )
-        for builder in prelaunched:
-            builder.decode_meta_prelaunched = True
+        for backend in prelaunched:
+            backend.decode_meta_prelaunched = True
         try:
-            return super()._build_attn_metadata(
+            return super()._prepare_attn_backends(
                 input_batch,
                 cudagraph_mode,
                 block_tables,
@@ -67,8 +68,8 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
                 model_specific_attn_metadata=model_specific_attn_metadata,
             )
         finally:
-            for builder in prelaunched:
-                builder.decode_meta_prelaunched = False
+            for backend in prelaunched:
+                backend.decode_meta_prelaunched = False
 
     def _upload_replay_start(self, values: Any, num_reqs: int) -> Any:
         # No replaying request: skip the host-to-device copy (unread then).

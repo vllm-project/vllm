@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, Final, cast
 
 import torch
 from torch import nn
@@ -24,7 +23,6 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
     max_decode_query_len,
@@ -50,23 +48,142 @@ class CompressorBackend(AttentionBackend):
     def get_supported_head_sizes(cls) -> list[int]:
         return [512, 1024]
 
-    @staticmethod
-    def get_builder_cls() -> type["CompressorMetadataBuilder"]:
-        return CompressorMetadataBuilder
+    def __init__(
+        self,
+        kv_cache_spec: KVCacheSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        assert isinstance(kv_cache_spec, AttentionSpec)
+        self.capacity: Final = kv_cache_spec.block_size
+        self.pcp_size: Final = vllm_config.parallel_config.prefill_context_parallel_size
+        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self._token_to_req_indices_buf: Final = torch.zeros(
+            max_num_batched_tokens, dtype=torch.int32, device=device
+        )
+        self._slot_mapping_buf: Final = torch.empty(
+            max_num_batched_tokens, dtype=torch.int64, device=device
+        )
+        # Speculative rejection can resume before the chunk's last row, so
+        # every PCP rank needs the full ring tail. Ordinary decode only needs
+        # the latest open row to complete the next ratio-2 pair.
+        self.tail_size: Final = self.capacity if vllm_config.speculative_config else 1
 
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
 
-@dataclass
-class CompressorMetadata:
-    # [num_tokens] ring slot of every token: block * capacity + pos % capacity.
-    slot_mapping: torch.Tensor
-    query_start_loc: torch.Tensor  # [num_reqs + 1]
-    token_to_req_indices: torch.Tensor  # [num_tokens]
-    # PCP gathers chunk tails, including rollback rows for speculative decoding.
-    gather_tokens: torch.Tensor | None = None  # [rows] this rank's rows
-    # [pcp * rows] ring slots to publish, or -1 for unused/duplicate rows.
-    ring_write_slots: torch.Tensor | None = None
-    # [num_reqs] gathered row preceding each local chunk, or -1 to use the ring.
-    prev_row_indices: torch.Tensor | None = None
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        # Decode replays use device request boundaries; prefill state is not
+        # graph-safe.
+        return max_decode_query_len(self.vllm_config)
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        num_tokens = cm.slot_mapping.numel() // self.pcp_size
+        positions = cm.positions
+        assert positions is not None
+        token_to_req_indices = cm.token_to_req_indices(self._token_to_req_indices_buf)
+        slot_mapping = self._slot_mapping_buf[:num_tokens]
+        block_table = cm.block_table_tensor
+        _ring_slot_mapping_kernel[(triton.cdiv(num_tokens, 256),)](
+            slot_mapping,
+            block_table,
+            block_table.stride(0),
+            token_to_req_indices,
+            positions,
+            cm.num_actual_tokens,
+            num_tokens,
+            CAPACITY=self.capacity,
+            BLOCK=256,
+        )
+        # [num_tokens] ring slot of every token: block * capacity + pos % capacity.
+        self.slot_mapping = slot_mapping
+        self.query_start_loc = cm.query_start_loc  # [num_reqs + 1]
+        self.token_to_req_indices = token_to_req_indices  # [num_tokens]
+        # PCP gathers chunk tails, including rollback rows for speculative
+        # decoding: [rows] this rank's rows.
+        self.gather_tokens: torch.Tensor | None = None
+        # [pcp * rows] ring slots to publish, or -1 for unused/duplicate rows.
+        self.ring_write_slots: torch.Tensor | None = None
+        # [num_reqs] gathered row preceding each local chunk, or -1 to use the
+        # ring.
+        self.prev_row_indices: torch.Tensor | None = None
+        if self.pcp_size > 1:
+            self._link_pcp_chunks(cm.num_reqs, positions)
+
+    def _link_pcp_chunks(self, num_reqs: int, positions: torch.Tensor) -> None:
+        """Link ratio-2 groups split across PCP chunks and pick the ring writes.
+
+        Gather chunk tails to find predecessors and the newest ring rows. With
+        speculative decoding, retain a full ring so rejected tokens can roll back.
+        """
+        num_tokens = self.slot_mapping.numel()
+        # Equal on every rank, so the gathers line up.
+        num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
+        num_reqs = min(num_reqs, num_rows)
+        query_start_loc = self.query_start_loc.long()
+        starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)
+        last = (query_start_loc[1 : num_reqs + 1] - 1).clamp(min=0)
+        nonempty = query_start_loc[1 : num_reqs + 1] > query_start_loc[:num_reqs]
+
+        def key(slots: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+            return torch.where(slots >= 0, (slots // self.capacity) << 32 | pos, -1)
+
+        tokens = last[:, None] - torch.arange(self.tail_size, device=self.device)
+        valid = nonempty[:, None] & (tokens >= starts[:, None])
+        tokens = tokens.clamp(min=0)
+        gather_tokens = torch.zeros(
+            (num_rows, self.tail_size), dtype=torch.int64, device=self.device
+        )
+        gather_tokens[:num_reqs] = tokens
+        local_keys = torch.full_like(gather_tokens, -1)
+        local_keys[:num_reqs] = key(
+            torch.where(valid, self.slot_mapping[tokens], -1), positions[tokens]
+        )
+        local_keys = local_keys.flatten()
+        sorted_keys, order = get_pcp_group().all_gather(local_keys, dim=0).sort()
+
+        blocks, sorted_positions = sorted_keys >> 32, sorted_keys & 0xFFFFFFFF
+        if self.tail_size > 1:
+            ends = torch.searchsorted(sorted_keys, (blocks << 32) | 0xFFFFFFFF)
+            newest_positions = sorted_positions[(ends - 1).clamp(min=0)]
+            unique = torch.ones_like(sorted_keys, dtype=torch.bool)
+            unique[:-1] = sorted_keys[:-1] != sorted_keys[1:]
+            is_open = (
+                (sorted_keys >= 0)
+                & unique
+                & (sorted_positions > newest_positions - self.capacity)
+            )
+        else:
+            newest = torch.ones_like(sorted_keys, dtype=torch.bool)
+            newest[:-1] = blocks[:-1] != blocks[1:]
+            is_open = (sorted_keys >= 0) & newest & (sorted_positions % 2 == 0)
+        ring_write_slots = torch.empty_like(sorted_keys)
+        ring_write_slots[order] = torch.where(
+            is_open, blocks * self.capacity + sorted_positions % self.capacity, -1
+        )
+
+        first_positions = positions[starts]
+        wanted = key(self.slot_mapping[starts], first_positions - 1)
+        found = torch.searchsorted(sorted_keys, wanted).clamp_(max=order.numel() - 1)
+        has_prev = (
+            nonempty
+            & (wanted >= 0)
+            & (first_positions % 2 == 1)
+            & (sorted_keys[found] == wanted)
+        )
+
+        self.gather_tokens = gather_tokens.flatten()
+        self.ring_write_slots = ring_write_slots
+        self.prev_row_indices = torch.where(has_prev, order[found], -1)
 
 
 @triton.jit(do_not_specialize=["block_table_stride", "num_actual_tokens", "num_tokens"])
@@ -94,141 +211,6 @@ def _ring_slot_mapping_kernel(
         tl.where(valid & (block != 0), slot, -1),
         mask=offsets < num_tokens,
     )
-
-
-class CompressorMetadataBuilder(AttentionMetadataBuilder):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
-        # Decode replays use device request boundaries; prefill metadata is
-        # not graph-safe.
-        return max_decode_query_len(vllm_config)
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        assert isinstance(self.kv_cache_spec, AttentionSpec)
-        self.capacity = self.kv_cache_spec.block_size
-        self.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
-        max_num_batched_tokens = (
-            self.vllm_config.scheduler_config.max_num_batched_tokens
-        )
-        self.token_to_req_indices = torch.zeros(
-            max_num_batched_tokens, dtype=torch.int32, device=self.device
-        )
-        self.slot_mapping_buffer = torch.empty(
-            max_num_batched_tokens, dtype=torch.int64, device=self.device
-        )
-        # Speculative rejection can resume before the chunk's last row, so
-        # every PCP rank needs the full ring tail. Ordinary decode only needs
-        # the latest open row to complete the next ratio-2 pair.
-        self.tail_size = self.capacity if self.vllm_config.speculative_config else 1
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> CompressorMetadata:
-        num_tokens = common_attn_metadata.slot_mapping.numel() // self.pcp_size
-        positions = common_attn_metadata.positions
-        assert positions is not None
-        token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices
-        )
-        slot_mapping = self.slot_mapping_buffer[:num_tokens]
-        block_table = common_attn_metadata.block_table_tensor
-        _ring_slot_mapping_kernel[(triton.cdiv(num_tokens, 256),)](
-            slot_mapping,
-            block_table,
-            block_table.stride(0),
-            token_to_req_indices,
-            positions,
-            common_attn_metadata.num_actual_tokens,
-            num_tokens,
-            CAPACITY=self.capacity,
-            BLOCK=256,
-        )
-        metadata = CompressorMetadata(
-            slot_mapping=slot_mapping,
-            query_start_loc=common_attn_metadata.query_start_loc,
-            token_to_req_indices=token_to_req_indices,
-        )
-        if self.pcp_size > 1:
-            self._link_pcp_chunks(metadata, common_attn_metadata.num_reqs, positions)
-        return metadata
-
-    def _link_pcp_chunks(
-        self, metadata: CompressorMetadata, num_reqs: int, positions: torch.Tensor
-    ) -> None:
-        """Link ratio-2 groups split across PCP chunks and pick the ring writes.
-
-        Gather chunk tails to find predecessors and the newest ring rows. With
-        speculative decoding, retain a full ring so rejected tokens can roll back.
-        """
-        num_tokens = metadata.slot_mapping.numel()
-        # Equal on every rank, so the gathers line up.
-        num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
-        num_reqs = min(num_reqs, num_rows)
-        query_start_loc = metadata.query_start_loc.long()
-        starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)
-        last = (query_start_loc[1 : num_reqs + 1] - 1).clamp(min=0)
-        nonempty = query_start_loc[1 : num_reqs + 1] > query_start_loc[:num_reqs]
-
-        def key(slots: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-            return torch.where(slots >= 0, (slots // self.capacity) << 32 | pos, -1)
-
-        tokens = last[:, None] - torch.arange(self.tail_size, device=self.device)
-        valid = nonempty[:, None] & (tokens >= starts[:, None])
-        tokens = tokens.clamp(min=0)
-        gather_tokens = torch.zeros(
-            (num_rows, self.tail_size), dtype=torch.int64, device=self.device
-        )
-        gather_tokens[:num_reqs] = tokens
-        local_keys = torch.full_like(gather_tokens, -1)
-        local_keys[:num_reqs] = key(
-            torch.where(valid, metadata.slot_mapping[tokens], -1), positions[tokens]
-        )
-        local_keys = local_keys.flatten()
-        sorted_keys, order = get_pcp_group().all_gather(local_keys, dim=0).sort()
-
-        blocks, sorted_positions = sorted_keys >> 32, sorted_keys & 0xFFFFFFFF
-        if self.tail_size > 1:
-            ends = torch.searchsorted(sorted_keys, (blocks << 32) | 0xFFFFFFFF)
-            newest_positions = sorted_positions[(ends - 1).clamp(min=0)]
-            unique = torch.ones_like(sorted_keys, dtype=torch.bool)
-            unique[:-1] = sorted_keys[:-1] != sorted_keys[1:]
-            is_open = (
-                (sorted_keys >= 0)
-                & unique
-                & (sorted_positions > newest_positions - self.capacity)
-            )
-        else:
-            newest = torch.ones_like(sorted_keys, dtype=torch.bool)
-            newest[:-1] = blocks[:-1] != blocks[1:]
-            is_open = (sorted_keys >= 0) & newest & (sorted_positions % 2 == 0)
-        ring_write_slots = torch.empty_like(sorted_keys)
-        ring_write_slots[order] = torch.where(
-            is_open, blocks * self.capacity + sorted_positions % self.capacity, -1
-        )
-
-        first_positions = positions[starts]
-        wanted = key(metadata.slot_mapping[starts], first_positions - 1)
-        found = torch.searchsorted(sorted_keys, wanted).clamp_(max=order.numel() - 1)
-        has_prev = (
-            nonempty
-            & (wanted >= 0)
-            & (first_positions % 2 == 1)
-            & (sorted_keys[found] == wanted)
-        )
-
-        metadata.gather_tokens = gather_tokens.flatten()
-        metadata.ring_write_slots = ring_write_slots
-        metadata.prev_row_indices = torch.where(has_prev, order[found], -1)
 
 
 class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
@@ -366,43 +348,44 @@ class DeepseekCompressor(nn.Module):
         its own rows and gathers chunk tails to close cross-rank groups and
         keep every rank's rollback ring equal.
         """
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             return None
         if self.akr is not None:
             from vllm.models.deepseek_v41.amd import akr_attn
 
             # amd_kernels route `compressor` (attention.compressor_insert): one
             # launch saves the state and inserts the main and indexer keys
-            if akr_attn.compress_insert(self, kv_score, positions, attn_metadata):
+            if akr_attn.compress_insert(self, kv_score, positions, attn_backends):
                 return None
 
+        assert isinstance(attn_backends, dict)
         prev_rows = prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
             state_cache = query_start_loc = token_to_req_indices = None
-            slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+            slot_mapping = cast(Any, attn_backends[self.k_cache_prefix]).slot_mapping
             if self.pcp_size > 1:
                 slot_mapping = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
         else:
-            state_metadata = cast(
-                CompressorMetadata, attn_metadata[self.state_cache.prefix]
+            state_backend = cast(
+                CompressorBackend, attn_backends[self.state_cache.prefix]
             )
             state_cache = self.state_cache.kv_cache
-            slot_mapping = state_metadata.slot_mapping
-            query_start_loc = state_metadata.query_start_loc
-            token_to_req_indices = state_metadata.token_to_req_indices
+            slot_mapping = state_backend.slot_mapping
+            query_start_loc = state_backend.query_start_loc
+            token_to_req_indices = state_backend.token_to_req_indices
             if self.pcp_size > 1:
-                assert state_metadata.gather_tokens is not None
+                assert state_backend.gather_tokens is not None
                 prev_rows = get_pcp_group().all_gather(
-                    kv_score[state_metadata.gather_tokens], dim=0
+                    kv_score[state_backend.gather_tokens], dim=0
                 )
-                prev_row_indices = state_metadata.prev_row_indices
-                ring_write_slots = state_metadata.ring_write_slots
+                prev_row_indices = state_backend.prev_row_indices
+                ring_write_slots = state_backend.ring_write_slots
 
         kv_cache = kv_slot_mapping = cos_sin_cache = None
         if rotary_emb is not None and self.pcp_size == 1:
             main_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
-            main_slots = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+            main_slots = cast(Any, attn_backends[self.k_cache_prefix]).slot_mapping
             if main_cache.dtype == torch.uint8 and main_cache.shape[-1] == 584:
                 kv_cache, kv_slot_mapping = main_cache, main_slots
                 cos_sin_cache = rotary_emb.cos_sin_cache
@@ -446,9 +429,10 @@ class DeepseekCompressor(nn.Module):
         """Publish compressed main-cache rows after the latent becomes ready."""
         if latent is None:
             return
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        k_cache_backend = cast(Any, (attn_backends or {}).get(self.k_cache_prefix))
+        assert k_cache_backend is not None
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
         # Plain-row per-tensor fp8 caches (FlashInfer) carry the layer's scale;
@@ -464,7 +448,7 @@ class DeepseekCompressor(nn.Module):
             positions,
             rotary_emb.cos_sin_cache,
             kv_cache,
-            k_cache_metadata.slot_mapping,
+            k_cache_backend.slot_mapping,
             self.compress_ratio,
             fp8_scale=fp8_scale,
         )

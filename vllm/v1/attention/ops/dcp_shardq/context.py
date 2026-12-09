@@ -33,10 +33,10 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV32IndexerPrefillChunkMetadata,
     build_prefill_chunk_metadata,
     get_max_prefill_buffer_size,
+    split_indexer_prefill_chunks,
 )
 from vllm.v1.attention.ops.cp_common import symm_mem
 from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
@@ -340,7 +340,7 @@ def build_dcp_shardq_context(
     compact_qsl_gpu = to_device(compact_qsl, torch.int32)
     positions_gpu = to_device(positions, torch.int32)
     seq_lens_gpu = common_attn_metadata.seq_lens[:num_reqs]
-    chunk_specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
+    chunk_specs = split_indexer_prefill_chunks(
         seq_lens_cpu[num_decodes:],
         torch.diff(compact_qsl_cpu[num_decodes:]),
         max_indexer_keys,
@@ -386,7 +386,7 @@ def build_dcp_shardq_context(
 def make_dcp_shardq_planner(
     spec: KVCacheSpec, mla_layer: "MLAAttention", device: torch.device
 ) -> DcpShardQPlanner | None:
-    """The step planner of a sparse MLA metadata builder under DCP, or None
+    """The step planner of a sparse MLA backend under DCP, or None
     when DCP ShardQ cannot gather the layer's caches."""
     mla_bytes, index_bytes = _token_bytes(spec, mla_layer)
     if not mla_bytes:

@@ -486,6 +486,7 @@ def test_sparse_mla_sink_forward_mqa_preserves_split_query(dtype):
     """The public sparse forward joins latent/RoPE queries in the model dtype."""
     _require_aiter()
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
         ROCMAiterMLASparseImpl,
     )
 
@@ -509,7 +510,8 @@ def test_sparse_mla_sink_forward_mqa_preserves_split_query(dtype):
     impl.index_epoch = 0
     impl.dcp_world_size = 1
     impl.q_concat_buffer = torch.empty_like(q)
-    metadata = SimpleNamespace(
+    metadata = ROCMAiterMLASparseBackend.__new__(ROCMAiterMLASparseBackend)
+    metadata.__dict__.update(
         attn_out_dtype=dtype,
         num_actual_tokens=num_tokens,
         num_prefills=0,
@@ -530,11 +532,11 @@ def test_sparse_mla_sink_forward_mqa_preserves_split_query(dtype):
         paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32, device="cuda"),
         work_meta_data=None,
     )
-    actual, _ = impl.forward_mqa(
+    actual, _ = metadata.forward_mqa(
+        SimpleNamespace(_q_scale=None, _k_scale=None),
+        impl,
         (q[..., :V_HEAD_DIM], q[..., V_HEAD_DIM:]),
         kv,
-        metadata,
-        SimpleNamespace(_q_scale=None, _k_scale=None),
     )
     references = [
         _sink_reference(q[i], kv.flatten(0, 1)[selected[i].long()], sinks, SM_SCALE)

@@ -18,7 +18,7 @@ from tests.models.nemotron_shortcut.sdsa.test_sdsa_backend import (
     grid_keys,
     worker_config,
 )
-from tests.v1.attention.utils import BatchSpec, legacy_attn_backends
+from tests.v1.attention.utils import BatchSpec
 from vllm.config import set_current_vllm_config
 from vllm.distributed import parallel_state
 from vllm.forward_context import set_forward_context
@@ -318,7 +318,7 @@ def test_gather_prefill_pages_byte_exact(world, token_bytes) -> None:
 def test_dcp_union_warm_up_covers_its_keys(monkeypatch) -> None:
     """Under DCP a rank's block table covers its own positions, a W-th of the
     context, but the union core reads a step's context gathered into TP's
-    paging: the indexer builder registers the core's JIT warm-up with a table
+    paging: the indexer backend registers the core's JIT warm-up with a table
     that covers every key count the warm-up compiles, and the largest one
     compiles."""
     world, max_model_len = 4, 65536
@@ -339,7 +339,7 @@ def test_dcp_union_warm_up_covers_its_keys(monkeypatch) -> None:
         )
     spec = cache.get_kv_cache_config(config).spec
     local_pages = cdiv(max_model_len, PAGE * world)  # a rank's block table
-    backend.SdsaIndexerMetadataBuilder(
+    backend.SdsaIndexerBackend(
         spec, [prefix], config, torch.device("cuda"), block_table_width=local_pages
     )
     (shapes,) = registered
@@ -362,6 +362,12 @@ class DcpRankFixture(SdsaFixture):
         slot = self.table[:, local // PAGE].long() * PAGE + local % PAGE
         self.slot = slot.masked_fill(~self.owned, -1)
 
+    @property
+    def indexer(self) -> backend.SdsaIndexerBackend:
+        indexer = self.attn_backends[self.names[0]]
+        assert isinstance(indexer, backend.SdsaIndexerBackend)
+        return indexer
+
     def write_cached_keys(self, cached: torch.Tensor) -> None:
         super().write_cached_keys(cached & self.owned)
 
@@ -374,7 +380,8 @@ class DcpRankFixture(SdsaFixture):
         their mask rows. With TP of one rank each rank selects them itself, so
         ties are its own."""
         selected = []
-        for round_ in self.metadata[self.names[0]].dcp_rounds:
+        assert self.indexer.dcp_rounds is not None
+        for round_ in self.indexer.dcp_rounds:
             plan, gather = round_.plan, round_.gather
             position_of_slot = torch.full(
                 (gather.num_pages * PAGE,), 2**40, dtype=torch.long, device="cuda"
@@ -408,7 +415,7 @@ def select_all(fixtures: list[DcpRankFixture]) -> None:
     selection buffers are then poisoned: a later step must not read them."""
     first = fixtures[0]
     world, top_k = first.world, first.sdsa.top_k
-    indexer = first.metadata[first.names[0]]
+    indexer = first.indexer
     decodes = indexer.num_decodes * indexer.decode_rows
     columns = torch.arange(top_k, device="cuda")
     kept = []
@@ -424,7 +431,7 @@ def select_all(fixtures: list[DcpRankFixture]) -> None:
             rows.append(fixture.prefill_positions(decodes))
         fixture.selection = torch.cat(rows).sort(1, descending=True).values
     for fixture in fixtures:
-        layer, mask = fixture.layer, fixture.builders[0].mask
+        layer, mask = fixture.layer, fixture.backends[0].mask
         for buffer in (layer.topk_indices, layer.valid_counts, mask):
             buffer.fill_(-0x5A5A5A5B)
 
@@ -468,7 +475,7 @@ def run_layer(
 
     fixtures = ranks.run(setup)
     workspace.lock_workspace()
-    rounds = []
+    rounds, fallbacks = [], 0
     for spec in steps:
         tokens = sum(spec.query_lens)
         index_query = grid_keys(tokens, 128).bfloat16().cuda()
@@ -481,20 +488,20 @@ def run_layer(
             fixture.inputs[:tokens, 1:-2] = q[:, rank * mine : (rank + 1) * mine]
             mapping = fixture.slot_mapping
             with set_forward_context(
-                legacy_attn_backends(fixture.metadata),
-                fixture.config,
-                slot_mapping=mapping,
+                fixture.attn_backends, fixture.config, slot_mapping=mapping
             ):
                 return inputs, fixture.layer(*inputs).clone()
 
         results = ranks.run(run_step)
-        rounds.append(len(fixtures[0].metadata[fixtures[0].names[0]].dcp_rounds or []))
+        indexers = [f.indexer for f in fixtures]
+        rounds.append(len(indexers[0].dcp_rounds or []))
+        fallback = {indexer.dcp_gather_fallback for indexer in indexers}
+        assert len(fallback) == 1
+        fallbacks += fallback.pop()
         select_all(fixtures)
         for fixture, (inputs, output) in zip(fixtures, results):
             fixture.check(inputs, output)
-    fallbacks = {f.builders[0].dcp_gather_fallbacks for f in fixtures}
-    assert len(fallbacks) == 1
-    return rounds, fallbacks.pop()
+    return rounds, fallbacks
 
 
 @pytest.mark.parametrize(

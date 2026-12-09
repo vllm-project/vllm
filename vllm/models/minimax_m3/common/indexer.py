@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MiniMax M3 lightning indexer: side cache, metadata, and impl.
+"""MiniMax M3 lightning indexer: side cache, backend, and impl.
 
 The indexer scores KV blocks with the index heads and selects the top-k blocks
 (plus fixed init/local blocks) that the main block-sparse attention
 (`sparse_attention.py`) then attends to. It owns its own side cache
-(`MiniMaxM3IndexerCache`, one index-key vector per token), metadata, and
-metadata builder, mirroring how DeepSeek V4 keeps the indexer separate from the
-main attention.
+(`MiniMaxM3IndexerCache`, one index-key vector per token) and backend,
+mirroring how DeepSeek V4 keeps the indexer separate from the main attention.
 
 `MiniMaxM3Indexer` is the `nn.Module` the attention layer holds (like
 `DeepseekV4Indexer`); it picks a kernel impl in `__init__` (via
@@ -15,7 +14,7 @@ main attention.
 """
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 from torch import nn
@@ -42,16 +41,9 @@ else:
         minimax_m3_index_topk,
     )
 
-from vllm.models.minimax_m3.common.varlen_decode import (
-    VarlenDecodeBuilderMixin,
-    build_decode_query_layout,
-    make_token_to_req_buffer,
-)
+from vllm.models.minimax_m3.common.varlen_decode import VarlenDecodeBackend
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionCGSupport,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
 )
@@ -67,8 +59,10 @@ from vllm.v1.kv_cache_interface import (
 logger = init_logger(__name__)
 
 
-class MiniMaxM3IndexerBackend(AttentionBackend):
-    """Indexer side-cache backend (key-only)."""
+class MiniMaxM3IndexerBackend(VarlenDecodeBackend):
+    """Indexer side-cache backend (key-only), with the Triton indexer's step
+    state. Other indexers' backends subclass it and own their full `prepare`
+    (no shared code)."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # bf16 today; mirrors the main backend to keep spec validation permissive.
@@ -79,6 +73,18 @@ class MiniMaxM3IndexerBackend(AttentionBackend):
         "fp8_e5m2",
     ]
 
+    seq_lens: torch.Tensor
+    max_seq_len: int
+    slot_mapping: torch.Tensor
+    num_actual_tokens: int  # total query tokens (decode-first batch)
+    # Split counts; identical to the main backend's (same decode threshold).
+    num_decodes: int
+    num_decode_tokens: int
+    num_prefills: int
+    num_prefill_tokens: int
+    prefill: "MiniMaxM3IndexerPrefillMetadata | None"
+    decode: "MiniMaxM3IndexerDecodeMetadata | None"
+
     @staticmethod
     def get_name() -> str:
         return "MINIMAX_M3_SPARSE_INDEXER"
@@ -88,22 +94,13 @@ class MiniMaxM3IndexerBackend(AttentionBackend):
         # Concrete impl chosen by select_indexer_impl_cls; base for introspection.
         return MiniMaxM3IndexerImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3IndexerMetadataBuilder"]:
-        return MiniMaxM3IndexerTritonMetadataBuilder
-
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
         return [128]
 
     @classmethod
-    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
-        # Only builders with ragged decode kernels read per-request query
-        # lengths from the device; the others assume uniform rows.
-        return (
-            super().supports_device_cpu_query_lens_mismatch()
-            and cls.get_builder_cls().supports_varlen_decode()
-        )
+    def supports_varlen_decode(cls) -> bool:
+        return current_platform.is_rocm()
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
@@ -112,6 +109,121 @@ class MiniMaxM3IndexerBackend(AttentionBackend):
     @classmethod
     def is_sparse(cls) -> bool:
         return True
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        hf_config = vllm_config.model_config.hf_config
+        text_config = getattr(hf_config, "text_config", hf_config)
+        # Index-query head count from model config (cache spec has 1 vec/token).
+        total_index_heads = text_config.index_n_heads
+        tp_size = get_tensor_model_parallel_world_size()
+        if total_index_heads >= tp_size:
+            assert total_index_heads % tp_size == 0
+        else:
+            assert tp_size % total_index_heads == 0
+        self.num_index_heads: Final = max(1, total_index_heads // tp_size)
+
+        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # Stable context-length buffer for decode cudagraph replays.
+        self.context_len_buffer: Final = torch.empty(
+            max_num_batched_tokens, dtype=torch.int32, device=device
+        )
+        # Stable per-token causal page-count buffer for decode cudagraph replays
+        # (consumed by the MSA top-k path's sparse_topk_select num_valid_pages).
+        self.num_valid_pages_buffer: Final = torch.empty(
+            max_num_batched_tokens, dtype=torch.int32, device=device
+        )
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        num_reqs = common_attn_metadata.num_reqs
+        num_tokens = common_attn_metadata.num_actual_tokens
+        query_start_loc = common_attn_metadata.query_start_loc
+        seq_lens = common_attn_metadata.seq_lens
+        block_table = common_attn_metadata.block_table_tensor
+
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+            split_decodes_and_prefills(
+                common_attn_metadata,
+                decode_threshold=self.decode_threshold,
+                require_uniform=not self.varlen_decode,
+            )
+        )
+        assert num_decodes + num_prefills == num_reqs
+        assert num_decode_tokens + num_prefill_tokens == num_tokens
+
+        # Decode-first batch: context lengths into the stable cudagraph buffer.
+        context_lens = self.context_len_buffer[:num_reqs]
+        context_lens.copy_(
+            common_attn_metadata.compute_num_computed_tokens(), non_blocking=True
+        )
+
+        prefill: MiniMaxM3IndexerPrefillMetadata | None = None
+        if num_prefills > 0:
+            prefill = MiniMaxM3IndexerPrefillMetadata(
+                cu_seqlens_q=(query_start_loc[num_decodes:] - num_decode_tokens).to(
+                    torch.int32
+                ),
+                seq_lens=seq_lens[num_decodes:],
+                context_lens=context_lens[num_decodes:],
+                block_table=block_table[num_decodes:],
+                max_query_len=common_attn_metadata.max_query_len,
+                max_seq_len=common_attn_metadata.max_seq_len,
+            )
+
+        decode: MiniMaxM3IndexerDecodeMetadata | None = None
+        if num_decodes > 0:
+            decode_query_len, decode_qsl, token_to_req = self._decode_query_layout(
+                common_attn_metadata, num_decodes, num_decode_tokens
+            )
+            decode = MiniMaxM3IndexerDecodeMetadata(
+                seq_lens=seq_lens[:num_decodes],
+                block_table=block_table[:num_decodes],
+                max_seq_len=common_attn_metadata.max_seq_len,
+                decode_query_len=decode_query_len,
+                max_decode_query_len=self.decode_threshold,
+                query_start_loc=decode_qsl,
+                token_to_req_indices=token_to_req,
+            )
+
+        self._prepare_common(
+            common_attn_metadata,
+            num_decodes,
+            num_decode_tokens,
+            num_prefills,
+            num_prefill_tokens,
+        )
+        self.prefill = prefill
+        self.decode = decode
+
+    def _prepare_common(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_decodes: int,
+        num_decode_tokens: int,
+        num_prefills: int,
+        num_prefill_tokens: int,
+    ) -> None:
+        """Set the step state every indexer shares."""
+        self.seq_lens = common_attn_metadata.seq_lens
+        self.max_seq_len = common_attn_metadata.max_seq_len
+        self.slot_mapping = common_attn_metadata.slot_mapping
+        self.num_actual_tokens = common_attn_metadata.num_actual_tokens
+        self.num_decodes = num_decodes
+        self.num_decode_tokens = num_decode_tokens
+        self.num_prefills = num_prefills
+        self.num_prefill_tokens = num_prefill_tokens
 
 
 class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
@@ -156,7 +268,7 @@ class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.query_dtype = query_dtype
         self.prefix = prefix
         self.cache_config = cache_config
-        # Impl-chosen backend -> each impl gets its own builder (get_attn_backend).
+        # Impl-chosen backend -> each impl gets its own state (get_attn_backend).
         self.backend_cls = backend_cls
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -211,171 +323,16 @@ class MiniMaxM3IndexerDecodeMetadata:
     token_to_req_indices: torch.Tensor | None = None
 
 
-@dataclass
-class MiniMaxM3IndexerMetadata(AttentionMetadata):
-    """Indexer metadata, split into prefill and decode sub-metadata."""
-
-    seq_lens: torch.Tensor
-    max_seq_len: int
-    slot_mapping: torch.Tensor
-
-    num_actual_tokens: int  # total query tokens (decode-first batch)
-
-    # Split counts; identical to the main metadata's (same reorder threshold).
-    num_decodes: int
-    num_decode_tokens: int
-    num_prefills: int
-    num_prefill_tokens: int
-
-    prefill: MiniMaxM3IndexerPrefillMetadata | None = None
-    decode: MiniMaxM3IndexerDecodeMetadata | None = None
-
-
-class MiniMaxM3IndexerMetadataBuilder(
-    VarlenDecodeBuilderMixin, AttentionMetadataBuilder[MiniMaxM3IndexerMetadata]
-):
-    """Abstract base: shared setup only. The Triton and MSA builders are
-    parallel subclasses that each own their full `build` (no shared code)."""
-
-    # Full cudagraphs for uniform decode batches (incl. spec-decode verify).
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    # Raised to 1 + num_speculative_tokens by _init_reorder_batch_threshold when
-    # spec decode is on; matches the main builder so the splits agree.
-    reorder_batch_threshold: int = 1
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        hf_config = vllm_config.model_config.hf_config
-        text_config = getattr(hf_config, "text_config", hf_config)
-        # Index-query head count from model config (cache spec has 1 vec/token).
-        total_index_heads = text_config.index_n_heads
-        tp_size = get_tensor_model_parallel_world_size()
-        if total_index_heads >= tp_size:
-            assert total_index_heads % tp_size == 0
-        else:
-            assert tp_size % total_index_heads == 0
-        self.num_index_heads = max(1, total_index_heads // tp_size)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-        assert self.reorder_batch_threshold is not None
-        self.max_decode_query_len = self.reorder_batch_threshold
-
-        # Stable context-length buffer for decode cudagraph replays.
-        self.context_len_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            dtype=torch.int32,
-            device=device,
-        )
-        # Stable per-token causal page-count buffer for decode cudagraph replays
-        # (consumed by the MSA top-k path's sparse_topk_select num_valid_pages).
-        self.num_valid_pages_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            dtype=torch.int32,
-            device=device,
-        )
-        self.varlen_decode = self._use_varlen_decode(vllm_config)
-        self.token_to_req_buffer = make_token_to_req_buffer(
-            vllm_config, device, self.varlen_decode
-        )
-
-
-class MiniMaxM3IndexerTritonMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
-    """Triton indexer metadata: no SM100 fmha_sm100 plan."""
-
-    @classmethod
-    def supports_varlen_decode(cls) -> bool:
-        return current_platform.is_rocm()
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3IndexerMetadata:
-        num_reqs = common_attn_metadata.num_reqs
-        num_tokens = common_attn_metadata.num_actual_tokens
-        query_start_loc = common_attn_metadata.query_start_loc
-        seq_lens = common_attn_metadata.seq_lens
-        block_table = common_attn_metadata.block_table_tensor
-
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
-                require_uniform=not self.varlen_decode,
-            )
-        )
-        assert num_decodes + num_prefills == num_reqs
-        assert num_decode_tokens + num_prefill_tokens == num_tokens
-
-        # Decode-first batch: context lengths into the stable cudagraph buffer.
-        context_lens = self.context_len_buffer[:num_reqs]
-        context_lens.copy_(
-            common_attn_metadata.compute_num_computed_tokens(), non_blocking=True
-        )
-
-        prefill_metadata: MiniMaxM3IndexerPrefillMetadata | None = None
-        if num_prefills > 0:
-            prefill_metadata = MiniMaxM3IndexerPrefillMetadata(
-                cu_seqlens_q=(query_start_loc[num_decodes:] - num_decode_tokens).to(
-                    torch.int32
-                ),
-                seq_lens=seq_lens[num_decodes:],
-                context_lens=context_lens[num_decodes:],
-                block_table=block_table[num_decodes:],
-                max_query_len=common_attn_metadata.max_query_len,
-                max_seq_len=common_attn_metadata.max_seq_len,
-            )
-
-        decode_metadata: MiniMaxM3IndexerDecodeMetadata | None = None
-        if num_decodes > 0:
-            decode_query_len, decode_qsl, token_to_req = build_decode_query_layout(
-                common_attn_metadata,
-                query_start_loc,
-                num_decodes,
-                num_decode_tokens,
-                self.token_to_req_buffer,
-                self.varlen_decode,
-            )
-            decode_metadata = MiniMaxM3IndexerDecodeMetadata(
-                seq_lens=seq_lens[:num_decodes],
-                block_table=block_table[:num_decodes],
-                max_seq_len=common_attn_metadata.max_seq_len,
-                decode_query_len=decode_query_len,
-                max_decode_query_len=self.max_decode_query_len,
-                query_start_loc=decode_qsl,
-                token_to_req_indices=token_to_req,
-            )
-
-        return MiniMaxM3IndexerMetadata(
-            seq_lens=seq_lens,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            num_actual_tokens=num_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            prefill=prefill_metadata,
-            decode=decode_metadata,
-        )
-
-
 class MiniMaxM3IndexerImpl(nn.Module):
     """Abstract base for the indexer kernel impls.
 
     Each impl owns its side cache and reports its backend via
-    `indexer_backend_cls` (so each gets its own builder). The Triton and MSA
+    `indexer_backend_cls` (so each gets its own step state). The Triton and MSA
     subclasses each own a full `forward` returning `(decode_topk,
     prefill_topk)` -- no shared forward code.
     """
 
-    # Set by each impl so the side cache reports the matching backend + builder.
+    # Set by each impl so the side cache reports the matching backend.
     indexer_backend_cls: ClassVar[type[AttentionBackend]] = MiniMaxM3IndexerBackend
 
     def __init__(
@@ -455,13 +412,14 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         sparse_context_lens_out: torch.Tensor | None = None,
         block_page_stride: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        indexer_backend = (attn_backends or {}).get(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        index_md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(index_md, MiniMaxM3IndexerMetadata)
-        num_tokens = index_md.num_actual_tokens
-        nd = index_md.num_decode_tokens
+        assert isinstance(indexer_backend, MiniMaxM3IndexerBackend)
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
         iq = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
@@ -476,8 +434,8 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         )
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
-        if index_md.num_decodes > 0:
-            d = index_md.decode
+        if indexer_backend.num_decodes > 0:
+            d = indexer_backend.decode
             assert d is not None
             fused_sparse_kwargs = {}
             if attention_block_table is not None:
@@ -516,8 +474,8 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
                     }
                 ),
             )
-        if index_md.num_prefills > 0:
-            p = index_md.prefill
+        if indexer_backend.num_prefills > 0:
+            p = indexer_backend.prefill
             assert p is not None
             score = minimax_m3_index_score(
                 iq[nd:],
@@ -576,8 +534,8 @@ def select_indexer_impl_cls(
                 "attention_config.minimax_m3_indexer_cp requires a bf16 index "
                 f"cache, got indexer_kv_dtype={indexer_kv_dtype!r}"
             )
-        # The CP impl reuses the Triton builder, which emits ragged decode
-        # metadata under adaptive verification; CP decode scores uniform rows.
+        # The CP impl reuses the Triton backend, which emits ragged decode
+        # state under adaptive verification; CP decode scores uniform rows.
         spec_config = get_current_vllm_config().speculative_config
         if spec_config is not None and spec_config.enable_adaptive_verification:
             raise ValueError(

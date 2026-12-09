@@ -315,7 +315,7 @@ class AttentionStep:
             q = attn._wq_b_proj(qr, qr_scale)
         q = q.view(-1, attn.n_local_heads, attn.head_dim)
         q = attn._fused_qnorm_rope_kv_insert(
-            q, kv, positions, get_forward_context().attn_metadata
+            q, kv, positions, get_forward_context().attn_backends
         )
         # The plan reads neither the index query nor the keys: this stream
         # would otherwise wait for them here.
@@ -342,18 +342,18 @@ class AttentionStep:
         """`indexer._produce_k`; up to `LOW_BATCH_MAX_ROWS` rows, `wk` on
         `ll_bf16` and the FP32 key store."""
         rotary_emb = self.attn.indexer_rotary_emb
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         if (
             not self.key_gemm
             or not step.low_batch
             or latent is None
-            or not isinstance(attn_metadata, dict)
+            or not isinstance(attn_backends, dict)
             or latent.dtype != torch.bfloat16
             or not latent.is_contiguous()
         ):
             indexer._produce_k(latent, positions, rotary_emb)
             return
-        indexer_metadata = cast(Any, attn_metadata[indexer.k_cache.prefix])
+        indexer_backend = cast(Any, attn_backends[indexer.k_cache.prefix])
         indexer_k_norm_rope_store_fp32(
             aux_projection_gemm(latent, indexer.wk.weight),
             positions,
@@ -361,7 +361,7 @@ class AttentionStep:
             indexer.k_norm.weight,
             indexer.k_norm.variance_epsilon,
             indexer.k_cache.kv_cache,
-            indexer_metadata.slot_mapping,
+            indexer_backend.slot_mapping,
             indexer.compress_ratio,
         )
 

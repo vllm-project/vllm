@@ -7,7 +7,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v41 import attention as attention_module
 from vllm.models.deepseek_v41.amd import model as amd_model_module
@@ -147,7 +146,7 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     )
     context = ForwardContext(
         no_compile_layers={},
-        attn_backends=legacy_attn_backends({"swa": metadata}),  # type: ignore[dict-item]
+        attn_backends={"swa": metadata},  # type: ignore[dict-item]
         slot_mapping={},
     )
     with override_forward_context(context):

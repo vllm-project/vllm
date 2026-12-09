@@ -3,9 +3,9 @@
 """The decode SWA metadata of every SWA group of a --monokernel decode step in
 one launch (gfx950).
 
-`prelaunch_swa` writes all target groups ahead of the metadata builders, with the
-same outputs as their `swa_decode_meta.launch`, and returns those builders; while
-their `decode_meta_prelaunched` is set, `swa_decode_meta.build` skips that launch.
+`prelaunch_swa` writes all target groups ahead of the backends' prepare, with the
+same outputs as their `swa_decode_meta.launch`, and returns those backends; while
+their `decode_meta_prelaunched` is set, `swa_decode_meta.prepare` skips that launch.
 """
 
 from dataclasses import dataclass
@@ -227,13 +227,13 @@ def prelaunch_swa(
     ubatch_idx: int,
     model_specific_attn_metadata: Any | None,
 ) -> list[Any]:
-    """Write every group's decode SWA metadata in one launch; return the
-    groups' metadata builders (empty when the batch is not taken)."""
+    """Write every group's decode SWA state in one launch; return the groups'
+    backends (empty when the batch is not taken)."""
     from vllm.config.compilation import CUDAGraphMode
     from vllm.models.deepseek_v41.amd.rocm import (
-        DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
+        DeepseekV41ROCMAiterSparseSWABackend,
     )
-    from vllm.v1.worker.gpu.attn_utils import groups_with_instances
+    from vllm.v1.worker.utils import groups_with_instances
 
     num_tokens = input_batch.num_tokens
     if (
@@ -245,35 +245,34 @@ def prelaunch_swa(
     full = cudagraph_mode == CUDAGraphMode.FULL
     num_reqs = input_batch.num_reqs_after_padding if full else input_batch.num_reqs
     max_query_len = int(input_batch.num_scheduled_tokens.max())
-    groups, builders = [], []
+    groups, backends = [], []
     for i, kv_groups in enumerate(attn_groups):
         for group in groups_with_instances(kv_groups):
-            instance = group.instances[ubatch_idx]
-            builder = getattr(instance, "metadata_builder", None)
+            backend = group.instances[ubatch_idx]
             if (
-                type(builder) is not DeepseekV41ROCMAiterSparseSWAMetadataBuilder
-                or max_query_len > builder.decode_threshold
-                or builder.decode_swa_indices.shape[-1] != builder.window_size
+                type(backend) is not DeepseekV41ROCMAiterSparseSWABackend
+                or max_query_len > backend.decode_threshold
+                or backend._decode_swa_indices_buf.shape[-1] != backend.window_size
             ):
                 continue
             extra = (
-                model_specific_attn_metadata.get_extra_attn_kwargs(instance, num_reqs)
+                model_specific_attn_metadata.get_extra_attn_kwargs(backend, num_reqs)
                 if model_specific_attn_metadata is not None
                 else {}
             )
-            builders.append(builder)
+            backends.append(backend)
             groups.append(
                 SwaGroup(
                     slot_mapping=slot_mappings[i],
                     block_table=block_tables[i],
-                    replay_start=extra.get("replay_start", builder.no_replay_start),
-                    is_valid=builder.is_valid_token,
-                    indices=builder.decode_swa_indices,
-                    lens=builder.decode_swa_lens,
-                    ragged=builder.decode_swa_ragged_indices_buffer,
-                    indptr=builder.decode_swa_ragged_indptr_buffer,
-                    window_size=builder.window_size,
-                    block_size=builder.block_size,
+                    replay_start=extra.get("replay_start", backend.no_replay_start),
+                    is_valid=backend._is_valid_token_buf,
+                    indices=backend._decode_swa_indices_buf,
+                    lens=backend._decode_swa_lens_buf,
+                    ragged=backend.decode_swa_ragged_indices_buffer,
+                    indptr=backend.decode_swa_ragged_indptr_buffer,
+                    window_size=backend.window_size,
+                    block_size=backend.block_size,
                 )
             )
     if len(groups) > 1 and all(
@@ -287,5 +286,5 @@ def prelaunch_swa(
             input_batch.seq_lens,
             num_tokens,
         )
-        return builders
+        return backends
     return []

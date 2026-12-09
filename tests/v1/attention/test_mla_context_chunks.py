@@ -21,7 +21,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     reorg_kvcache,
 )
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
-    SparseMLACommonMetadataBuilder,
+    SparseMLACommonBackend,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -77,7 +77,7 @@ def test_sparse_context_lengths_do_not_force_gpu_sync(monkeypatch):
     monkeypatch.setattr(gsd, "_sync_check_enabled", True)
     gsd._install_copy_checkers()
     metadata = gsd.with_gpu_sync_check(
-        SparseMLACommonMetadataBuilder._build_chunked_context_fields
+        SparseMLACommonBackend._build_chunked_context_fields
     )(
         builder,
         common_metadata,

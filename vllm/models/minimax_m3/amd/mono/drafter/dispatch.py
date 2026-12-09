@@ -107,7 +107,7 @@ class DrafterDecode:
             return None
         if not is_forward_context_available():
             return None
-        if get_forward_context().attn_metadata is None:
+        if get_forward_context().attn_backends is None:
             return None
         if not self._ensure_runner():
             return None

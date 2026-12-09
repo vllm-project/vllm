@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from dataclasses import dataclass
+from typing import Any, Final
 
 import torch
 from transformers import DeepseekV4Config
@@ -25,7 +25,6 @@ from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
     max_decode_query_len,
@@ -52,7 +51,7 @@ _LAYER_TYPE_C4A = "c4a"
 _LAYER_TYPE_C128A = "c128a"
 # v4.1 ratio-1 / ratio-2 indexer layers: same indexer-path shape as C4A, but
 # their compressed page block is block_size // ratio, so each gets its own plan.
-# v4.1 builders classify layer types themselves (ratio 0 is SWA-only there); see
+# v4.1 backends classify layer types themselves (ratio 0 is SWA-only there); see
 # deepseek_v41/sparse_mla.py.
 _LAYER_TYPE_C1A = "c1a"
 _LAYER_TYPE_C2A = "c2a"
@@ -154,6 +153,18 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
 
 
 class DeepseekSparseSWABackend(AttentionBackend):
+    """The DeepseekV4 SWA cache's per-step state.
+
+    Similar to the indexer, this handles mixed batches by:
+    1. Using split_decodes_and_prefills() to determine the boundary
+    2. Building separate state for the decode and prefill portions
+
+    Supports:
+    - Mixed decode/prefill batches
+    - MTP (Multi-Token Prediction) where decode has query_len > 1
+    - Chunked prefill (aligns with the indexer's chunking)
+    """
+
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_SPARSE_SWA"
@@ -170,99 +181,501 @@ class DeepseekSparseSWABackend(AttentionBackend):
     def get_supported_head_sizes(cls) -> list[int]:
         return [512]
 
-    @staticmethod
-    def get_builder_cls() -> type["DeepseekSparseSWAMetadataBuilder"]:
-        if current_platform.is_xpu():
-            from vllm.models.deepseek_v4.xpu.xpu_sparse import (
-                DeepseekV4XPUSparseSWAMetadataBuilder,
+    def __init__(
+        self,
+        kv_cache_spec: MLAAttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        assert isinstance(kv_cache_spec, MLAAttentionSpec)
+        self.head_size: Final = kv_cache_spec.head_size  # Already quantized.
+        assert isinstance(kv_cache_spec.tokens_per_state, int)
+        self.compress_ratio: Final = kv_cache_spec.tokens_per_state
+        self.block_size: Final = kv_cache_spec.block_size
+        scheduler_config = vllm_config.scheduler_config
+        self.max_model_len: Final = vllm_config.model_config.max_model_len
+        self.max_num_batched_tokens: Final = scheduler_config.max_num_batched_tokens
+
+        spec_config = vllm_config.speculative_config
+        self.num_speculative_tokens: Final = (
+            spec_config.num_speculative_tokens if spec_config else 0
+        )
+        # sparse_swa has no MQA-vs-dense-MHA routing, so multi-token queries take
+        # the prefill path and the decode/prefill split stays at the widest
+        # decode.
+        self.decode_threshold: Final = max_decode_query_len(vllm_config)
+
+        hf_config = vllm_config.model_config.hf_config
+        assert hasattr(hf_config, "sliding_window")
+        window_size = hf_config.sliding_window
+        self.window_size: Final = window_size
+
+        # V4 vision variant: image spans (up to vision_max_n_token tokens) are
+        # visible bidirectionally, so prefill index rows widen from
+        # window_size to window_size + max_image_tokens. V4.1 image tokens use
+        # the plain causal window, and text-only models keep
+        # max_image_tokens == 0 everywhere.
+        max_image_tokens = (
+            getattr(hf_config, "vision_max_n_token", 0)
+            if isinstance(hf_config, DeepseekV4Config)
+            and getattr(hf_config, "vision_n_layers", 0) > 0
+            else 0
+        )
+        self.max_image_tokens: Final = max_image_tokens
+        self.prefill_index_width: Final = window_size + max_image_tokens
+
+        # Only plan FlashMLA tile schedules for the layer types the model uses.
+        self._layer_types: Final = self._decode_layer_types()
+
+        max_tokens = scheduler_config.max_num_batched_tokens
+        max_reqs = scheduler_config.max_num_seqs
+
+        def int32_buffer(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.int32, device=device)
+
+        self._token_to_req_indices_buf: Final = int32_buffer(max_tokens)
+        self._decode_swa_indices_buf: Final = int32_buffer(max_tokens, 1, window_size)
+        self._decode_swa_lens_buf: Final = int32_buffer(max_tokens)
+        # Allocated unconditionally: the consumer picks paged-direct vs dequant
+        # at call time.
+        self._prefill_swa_indices_buf: Final = int32_buffer(
+            max_tokens, 1, self.prefill_index_width
+        )
+        self._prefill_swa_lens_buf: Final = int32_buffer(max_tokens)
+        # In-image visibility side buffers (vision variant only). The span
+        # CSR is uploaded per step from mm_req_doc_ranges; span capacity is
+        # bounded by max_tokens since each span holds at least one token.
+        has_image = max_image_tokens > 0
+        self.left_visible: Final = int32_buffer(max_tokens) if has_image else None
+        self.right_visible: Final = int32_buffer(max_tokens) if has_image else None
+        self.span_indptr: Final = int32_buffer(max_reqs + 1) if has_image else None
+        self.span_starts: Final = int32_buffer(max_tokens) if has_image else None
+        self.span_ends: Final = int32_buffer(max_tokens) if has_image else None
+        self._is_valid_token_buf: Final = torch.zeros(
+            max_tokens, dtype=torch.bool, device=device
+        )
+
+        # DSpark draft: the block is non-causal (every query attends to the
+        # trailing window of context PLUS all query tokens, including future ones),
+        # so its per-token index list is wider than `window_size`. The kernel pads
+        # the q-head count to B_TOPK. Pad to a kernel-supported width; the logical
+        # SWA window remains unchanged when the padded matrix is built.
+        self.is_dspark: Final = spec_config is not None and spec_config.use_dspark()
+        self.noncausal_index_width: Final = (
+            get_dspark_swa_index_width(window_size, self.num_speculative_tokens)
+            if self.is_dspark
+            else 0
+        )
+        self._decode_swa_indices_noncausal_buf: Final = (
+            int32_buffer(max_tokens, 1, self.noncausal_index_width)
+            if self.is_dspark
+            else None
+        )
+        # replay_start when no group replays: no lower bound.
+        self.no_replay_start: Final = int32_buffer(max_reqs + 1)
+
+    def _decode_layer_types(self) -> set[str]:
+        """The DeepseekV4 decode layer types the model uses, each of which
+        gets its own FlashMLA tile-scheduler plan. Models without
+        compress_ratios (pure SWA) use swaonly."""
+        hf_config = self.vllm_config.model_config.hf_config
+        compress_ratios = get_compress_ratios(hf_config) or [1]
+        return {_layer_type_for(int(ratio)) for ratio in compress_ratios}
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        return True
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        replay_start: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Build the SWA state for mixed decode/prefill batches.
+
+        The batch is assumed to be reordered with decodes first (by vLLM scheduler).
+        We use split_decodes_and_prefills() to find the boundary, then build
+        separate window_topk_idxs for each portion.
+
+        For prefill, we use chunked prefill to align with the indexer's chunking.
+
+        `replay_start` ([num_reqs], SWA bounded replay): the position from
+        which each request holds window KV; the model state passes it for every
+        batch of a replaying group, graph captures pass nothing.
+        """
+        cm = common_attn_metadata
+        seq_lens = cm.seq_lens
+        query_start_loc = cm.query_start_loc
+        block_table = cm.block_table_tensor
+        slot_mapping = cm.slot_mapping
+
+        # Split into decode and prefill portions using configurable threshold
+        (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
+            split_decodes_and_prefills(cm, decode_threshold=self.decode_threshold)
+        )
+
+        # NOTE: Ensure all state tensors maintain fixed memory addresses
+        # for CUDA graph compatibility.
+        token_to_req_indices = cm.token_to_req_indices(self._token_to_req_indices_buf)
+
+        is_valid_token = self._is_valid_token_buf[: slot_mapping.shape[0]]
+        torch.ge(slot_mapping, 0, out=is_valid_token)
+        if replay_start is None:
+            # Graph captures build without it; their dummy batches replay nothing.
+            replay_start = self.no_replay_start
+
+        non_causal = not cm.causal
+        decode_swa_indices = self._decode_swa_indices_buf
+        if num_decode_tokens > 0:
+            self._decode_swa_lens_buf[num_decode_tokens:] = 0
+            if non_causal:
+                assert self._decode_swa_indices_noncausal_buf is not None, (
+                    "Non-causal DeepseekV4 SWA is only supported for the DSpark "
+                    "speculation mode, but causal=False was set without DSpark."
+                )
+                decode_swa_indices = self._decode_swa_indices_noncausal_buf
+                # No replay_start: decode rows sit above the hit, so a
+                # request's replayed window never reaches them.
+                _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
+                    decode_swa_indices,
+                    self._decode_swa_lens_buf,
+                    self.window_size,
+                    self.noncausal_index_width,
+                    query_start_loc,
+                    seq_lens,
+                    token_to_req_indices,
+                    is_valid_token,
+                    block_table,
+                    self.block_size,
+                    num_tokens=num_decode_tokens,
+                    token_offset=0,
+                )
+            else:
+                _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+                    decode_swa_indices,
+                    self._decode_swa_lens_buf,
+                    self.window_size,
+                    decode_swa_indices.shape[-1],
+                    self._decode_swa_lens_buf,  # unused (HAS_IMAGE=False)
+                    self._decode_swa_lens_buf,  # unused (HAS_IMAGE=False)
+                    query_start_loc,
+                    seq_lens,
+                    token_to_req_indices,
+                    is_valid_token,
+                    block_table,
+                    self.block_size,
+                    replay_start,
+                    num_tokens=num_decode_tokens,
+                    token_offset=0,
+                )
+
+        # Vision variant: per-token in-image visibility for prefill tokens.
+        # Decode tokens are always past the image spans (spans are prefilled
+        # atomically), so the decode path above never needs them.
+        prefill_left_visible: torch.Tensor | None = None
+        prefill_right_visible: torch.Tensor | None = None
+        mm_ranges = cm.mm_req_doc_ranges
+        if (
+            self.max_image_tokens > 0
+            and num_prefill_tokens > 0
+            and mm_ranges
+            and any(mm_ranges.values())
+        ):
+            prefill_left_visible, prefill_right_visible = self._build_image_visibility(
+                cm.num_reqs,
+                mm_ranges,
+                num_decode_tokens,
+                num_prefill_tokens,
+                seq_lens,
+                query_start_loc,
+                token_to_req_indices,
             )
 
-            return DeepseekV4XPUSparseSWAMetadataBuilder
-        if current_platform.is_rocm():
-            from vllm.models.deepseek_v4.amd.rocm import (
-                DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
+        # Prefill SWA indices live in paged coordinates. `token_offset` lets
+        # the kernel read is_valid_token / token_to_req_indices at absolute
+        # prefill positions while writing output starting at index 0.
+        prefill_swa_indices = prefill_swa_lens = None
+        if num_prefill_tokens > 0:
+            has_image = prefill_left_visible is not None
+            prefill_swa_indices = self._prefill_swa_indices_buf[:num_prefill_tokens]
+            prefill_swa_lens = self._prefill_swa_lens_buf[:num_prefill_tokens]
+            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+                prefill_swa_indices,
+                prefill_swa_lens,
+                self.window_size,
+                self.prefill_index_width,
+                prefill_left_visible if has_image else prefill_swa_lens,
+                prefill_right_visible if has_image else prefill_swa_lens,
+                query_start_loc,
+                seq_lens,
+                token_to_req_indices,
+                is_valid_token,
+                block_table,
+                self.block_size,
+                replay_start,
+                num_tokens=num_prefill_tokens,
+                token_offset=num_decode_tokens,
+                has_image=has_image,
             )
 
-            return DeepseekV4ROCMAiterSparseSWAMetadataBuilder
-        if current_platform.is_cpu():
-            from vllm.models.deepseek_v4.cpu.cpu_mla import (
-                DeepseekV4CPUSparseSWAMetadataBuilder,
+        self.seq_lens = seq_lens
+        self.query_start_loc = query_start_loc
+        self.query_start_loc_cpu = cm.query_start_loc_cpu
+        self.block_table = block_table
+        self.slot_mapping = slot_mapping
+        # PCP cache writes use the gathered slots; queries use rank-local slots.
+        self.cache_slot_mapping: torch.Tensor | None = None
+        self.cache_positions: torch.Tensor | None = None
+        self.is_valid_token = is_valid_token
+        self.token_to_req_indices = token_to_req_indices
+        self.decode_swa_indices = decode_swa_indices[:num_decode_tokens]
+        self.decode_swa_lens = self._decode_swa_lens_buf[:num_decode_tokens]
+        # window_size (causal) or noncausal_index_width (DSpark non-causal).
+        self.decode_swa_width = (
+            self.noncausal_index_width if non_causal else self.window_size
+        )
+        # Paged-coordinate prefill SWA indices/lens (FP8 paged-direct prefill):
+        # [num_prefill_tokens, 1, prefill_index_width] and [num_prefill_tokens].
+        self.prefill_swa_indices = prefill_swa_indices
+        self.prefill_swa_lens = prefill_swa_lens
+        # In-image bidirectional visibility (vision variant): per-token counts
+        # of extra visible tokens to the left/right inside an image span,
+        # indexed by absolute (decode-first) token position; only prefill rows
+        # are written. None when the model is text-only or the batch has no
+        # image spans.
+        self.prefill_left_visible = prefill_left_visible
+        self.prefill_right_visible = prefill_right_visible
+        # [num_reqs] lower bound of the positions a request's window attention
+        # may read (SWA bounded replay); zeros when nothing replays.
+        self.replay_start = replay_start
+        # Batch is reordered: decodes first.
+        self.num_decodes = num_decodes
+        self.num_prefills = num_prefills
+        self.num_decode_tokens = num_decode_tokens
+        self.num_prefill_tokens = num_prefill_tokens
+        # Upper bound on decode-split rows for the kernel's max_q_len hint.
+        # common max_query_len bounds every row (scheduled max under adaptive
+        # verification), clamped to what the split can admit so a mixed
+        # batch's prefill max does not inflate decode scheduling.
+        self.max_decode_query_len = min(cm.max_query_len, self.decode_threshold)
+        # Filled by the first decode layer that needs them, then shared.
+        self.flashinfer_decode_topk_lens: torch.Tensor | None = None
+        self.flashinfer_decode_seq_lens: torch.Tensor | None = None
+        self.flashinfer_sparse_index_cache: dict[
+            str, tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._prepare_prefill(cm, num_decodes, num_prefills, replay_start)
+        self._set_tile_schedulers(num_decode_tokens)
+
+    def _prepare_prefill(
+        self,
+        cm: CommonAttentionMetadata,
+        num_decodes: int,
+        num_prefills: int,
+        replay_start: torch.Tensor,
+    ) -> None:
+        """Pre-compute the DeepseekV4 prefill state shared across all attention
+        layers.
+
+        Note: C128A sparse state is computed by the FlashMLASparse backend
+        (which owns the C128A block_table), not here.
+        """
+        self.prefill_seq_lens: torch.Tensor | None = None
+        self.prefill_seq_lens_cpu: torch.Tensor | None = None
+        self.prefill_gather_lens: torch.Tensor | None = None
+        self.prefill_query_lens_cpu: torch.Tensor | None = None
+        if num_prefills == 0:
+            return
+        seq_lens = cm.seq_lens
+        seq_lens_cpu = cm.seq_lens_cpu_upper_bound
+        query_start_loc_cpu = cm.query_start_loc_cpu
+        assert seq_lens_cpu is not None
+        # --- Prefill query metadata (single Triton kernel + CPU slicing) ---
+        prefill_gather_lens = torch.empty(
+            num_prefills, dtype=torch.int32, device=seq_lens.device
+        )
+        _COMPUTE_PREFILL_METADATA_KERNEL(
+            prefill_gather_lens,
+            seq_lens,
+            cm.query_start_loc,
+            replay_start,
+            num_prefills,
+            num_decodes,
+            self.window_size,
+        )
+        self.prefill_seq_lens = seq_lens[num_decodes:]
+        self.prefill_seq_lens_cpu = seq_lens_cpu[num_decodes:]
+        self.prefill_gather_lens = prefill_gather_lens
+        self.prefill_query_lens_cpu = (
+            query_start_loc_cpu[num_decodes + 1 : num_decodes + num_prefills + 1]
+            - query_start_loc_cpu[num_decodes : num_decodes + num_prefills]
+        ).to(dtype=torch.int32)
+
+    def _set_tile_schedulers(self, num_decode_tokens: int) -> None:
+        # Per-layer-type FlashMLA tile-scheduler state. One FlashMLASchedMeta
+        # per present DeepseekV4 layer type, shared across all ~60 layers of
+        # that type within a decode step; None for layer types the model does
+        # not use (or when there are no decode tokens). The first forward call
+        # of a given type triggers the in-kernel planner (which also allocates
+        # tile_scheduler_metadata and num_splits via PyTorch's graph-aware
+        # allocator); subsequent same-type calls skip planning and reuse the
+        # plan. They are fresh every step, so have_initialized is always False
+        # at the start of a step and the plan is re-derived from current
+        # seq_lens / topk_length on replay.
+        tile_sched = self.build_tile_scheduler(num_decode_tokens)
+        self.tile_sched_swaonly = tile_sched[_LAYER_TYPE_SWAONLY]
+        self.tile_sched_c4a = tile_sched[_LAYER_TYPE_C4A]
+        self.tile_sched_c128a = tile_sched[_LAYER_TYPE_C128A]
+        self.tile_sched_c1a = tile_sched[_LAYER_TYPE_C1A]
+        self.tile_sched_c2a = tile_sched[_LAYER_TYPE_C2A]
+
+    def _build_image_visibility(
+        self,
+        num_reqs: int,
+        mm_ranges: dict[int, list[tuple[int, int]]],
+        num_decode_tokens: int,
+        num_prefill_tokens: int,
+        seq_lens: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        token_to_req_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Upload image spans and compute per-token in-image visibility.
+
+        Returns (left, right) int32 tensors indexed by absolute (decode-first)
+        token position; only prefill rows are meaningful.
+        """
+        assert self.left_visible is not None and self.right_visible is not None
+        assert self.span_indptr is not None
+        assert self.span_starts is not None and self.span_ends is not None
+        indptr = [0] * (num_reqs + 1)
+        starts: list[int] = []
+        ends: list[int] = []
+        for req_idx in range(num_reqs):
+            for span_start, span_end in mm_ranges.get(req_idx, ()):
+                starts.append(span_start)
+                ends.append(span_end)
+            indptr[req_idx + 1] = len(starts)
+        num_spans = len(starts)
+        assert num_spans <= self.span_starts.shape[0]
+        self.span_indptr[: num_reqs + 1].copy_(torch.tensor(indptr, dtype=torch.int32))
+        if num_spans > 0:
+            self.span_starts[:num_spans].copy_(torch.tensor(starts, dtype=torch.int32))
+            self.span_ends[:num_spans].copy_(torch.tensor(ends, dtype=torch.int32))
+        _compute_image_visibility_kernel[(num_prefill_tokens,)](
+            self.left_visible,
+            self.right_visible,
+            self.span_indptr,
+            self.span_starts,
+            self.span_ends,
+            query_start_loc,
+            seq_lens,
+            token_to_req_indices,
+            self.max_image_tokens,
+            token_offset=num_decode_tokens,
+        )
+        end = num_decode_tokens + num_prefill_tokens
+        return self.left_visible[:end], self.right_visible[:end]
+
+    def update_draft_decode(self) -> None:
+        num_tokens = self.num_decode_tokens
+        if num_tokens == 0:
+            return
+
+        # Recompute the validity mask and token->request map from the device
+        # buffers. Their padding differs from the dummy batch the graph was
+        # captured with.
+        torch.ge(self.slot_mapping, 0, out=self.is_valid_token)
+        compute_token_to_req_indices(
+            self.query_start_loc,
+            self.token_to_req_indices,
+            num_tokens,
+            num_tokens,
+        )
+
+        # prepare() points non-causal (DSpark draft) state at its own buffer.
+        noncausal = self._decode_swa_indices_noncausal_buf
+        if (
+            noncausal is not None
+            and self.decode_swa_indices.data_ptr() == noncausal.data_ptr()
+        ):
+            _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
+                self.decode_swa_indices,
+                self.decode_swa_lens,
+                self.window_size,
+                self.noncausal_index_width,
+                self.query_start_loc,
+                self.seq_lens,
+                self.token_to_req_indices,
+                self.is_valid_token,
+                self.block_table,
+                self.block_size,
+                num_tokens=num_tokens,
+                token_offset=0,
             )
+        else:
+            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
+                self.decode_swa_indices,
+                self.decode_swa_lens,
+                self.decode_swa_indices.shape[-1],
+                self.decode_swa_indices.shape[-1],
+                self.decode_swa_lens,  # unused (HAS_IMAGE=False)
+                self.decode_swa_lens,  # unused (HAS_IMAGE=False)
+                self.query_start_loc,
+                self.seq_lens,
+                self.token_to_req_indices,
+                self.is_valid_token,
+                self.block_table,
+                self.block_size,
+                self.replay_start,
+                num_tokens=num_tokens,
+                token_offset=0,
+            )
+        self._set_tile_schedulers(num_tokens)
+        self.flashinfer_sparse_index_cache.clear()
 
-            return DeepseekV4CPUSparseSWAMetadataBuilder
-        return DeepseekSparseSWAMetadataBuilder
+    def build_tile_scheduler(
+        self, num_decode_tokens: int
+    ) -> dict[str, FlashMLASchedMeta | None]:
+        """Allocate one empty `FlashMLASchedMeta` per present DeepseekV4 layer type.
 
+        Returned instances have `tile_scheduler_metadata` / `num_splits`
+        set to `None`; the FlashMLA C++ decode path will allocate them and
+        run the tile-scheduler planner on the first `flash_mla_with_kvcache`
+        call of each type. Subsequent same-type calls reuse the plan because
+        the tensors (and `have_initialized`) are populated on the struct.
 
-@dataclass
-class DeepseekSparseSWAMetadata:
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-    block_size: int
-    seq_lens: torch.Tensor | None = None  # [num_seqs]
-    query_start_loc: torch.Tensor | None = None  # [num_seqs + 1]
-    query_start_loc_cpu: torch.Tensor | None = None  # [num_seqs + 1]
-
-    is_valid_token: torch.Tensor | None = None  # [num_tokens]
-    token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
-    decode_swa_indices: torch.Tensor | None = None  # [num_decode_tokens, width]
-    decode_swa_lens: torch.Tensor | None = None  # [num_decode_tokens]
-    # window_size (causal) or noncausal_index_width (DSpark non-causal).
-    decode_swa_width: int = 0
-    # Paged-coordinate prefill SWA indices/lens (FP8 paged-direct prefill).
-    prefill_swa_indices: torch.Tensor | None = (
-        None  # [num_prefill_tokens, 1, prefill_index_width]
-    )
-    prefill_swa_lens: torch.Tensor | None = None  # [num_prefill_tokens]
-    # In-image bidirectional visibility (vision variant): per-token counts of
-    # extra visible tokens to the left/right inside an image span. Indexed by
-    # absolute (decode-first) token position; only prefill rows are written.
-    # None when the model is text-only or the batch has no image spans.
-    prefill_left_visible: torch.Tensor | None = None
-    prefill_right_visible: torch.Tensor | None = None
-    # SWA bounded replay: [num_reqs] lower bound of the positions a request's
-    # window attention may read (SWA bounded replay);
-    # zeros when nothing replays.
-    replay_start: torch.Tensor | None = None
-    # PCP cache writes use the gathered slots; queries use rank-local slots.
-    cache_slot_mapping: torch.Tensor | None = None
-    cache_positions: torch.Tensor | None = None
-
-    # Number of decode/prefill requests/tokens (batch is reordered: decodes first)
-    num_decodes: int = 0
-    num_prefills: int = 0
-    num_decode_tokens: int = 0
-    num_prefill_tokens: int = 0
-    max_decode_query_len: int = 1
-    flashinfer_decode_topk_lens: torch.Tensor | None = None
-    flashinfer_decode_seq_lens: torch.Tensor | None = None
-
-    # Pre-computed prefill metadata shared across all DeepseekV4 attention layers.
-    prefill_seq_lens: torch.Tensor | None = None
-    prefill_seq_lens_cpu: torch.Tensor | None = None
-    prefill_gather_lens: torch.Tensor | None = None
-    prefill_query_lens_cpu: torch.Tensor | None = None
-    prefill_window_size: int = 0
-    prefill_max_model_len: int = 0
-    prefill_max_num_batched_tokens: int = 0
-
-    # Per-layer-type FlashMLA tile-scheduler metadata. One FlashMLASchedMeta
-    # per present DeepseekV4 layer type, shared across all ~60 layers of that type
-    # within a decode step. The first forward call of a given type triggers
-    # the in-kernel planner (which also allocates tile_scheduler_metadata and
-    # num_splits via PyTorch's graph-aware allocator); subsequent same-type
-    # calls skip planning and reuse the plan. Fresh instance per build(), so
-    # have_initialized is always False at the start of a step and the plan
-    # is re-derived from current seq_lens / topk_length on replay.
-    # None for layer types the model does not use (or when num_decode_tokens
-    # is zero).
-    tile_sched_swaonly: "FlashMLASchedMeta | None" = None
-    tile_sched_c4a: "FlashMLASchedMeta | None" = None
-    tile_sched_c128a: "FlashMLASchedMeta | None" = None
-    tile_sched_c1a: "FlashMLASchedMeta | None" = None
-    tile_sched_c2a: "FlashMLASchedMeta | None" = None
-    flashinfer_sparse_index_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
-        default_factory=dict
-    )
+        Returns all-`None` when there are no decode tokens this step, so
+        `_forward_decode` sees a clean sentinel.
+        """
+        out: dict[str, FlashMLASchedMeta | None] = {
+            _LAYER_TYPE_SWAONLY: None,
+            _LAYER_TYPE_C4A: None,
+            _LAYER_TYPE_C128A: None,
+            _LAYER_TYPE_C1A: None,
+            _LAYER_TYPE_C2A: None,
+        }
+        if (
+            num_decode_tokens == 0
+            or current_platform.is_rocm()
+            or current_platform.is_xpu()
+            or current_platform.is_device_capability_family(120)
+        ):
+            return out
+        for layer_type in self._layer_types:
+            # get_mla_metadata() is the official FlashMLA entry point that
+            # returns a fresh empty FlashMLASchedMeta; using it keeps this
+            # call site aligned with the rest of the vLLM FlashMLA backends
+            # that already go through the same stub.
+            out[layer_type] = get_mla_metadata()[0]
+        return out
 
     def get_prefill_chunk_plan(
         self,
@@ -291,13 +704,13 @@ class DeepseekSparseSWAMetadata:
         # CPU gather lengths below are this upper bound, for chunk planning
         # only; the kernels use the exact per-request values.
         max_workspace_area = prefill_chunk_size * (
-            (cdiv(self.prefill_max_model_len, compress_ratio) if has_compressed else 0)
-            + self.prefill_window_size
-            + self.prefill_max_num_batched_tokens
+            (cdiv(self.max_model_len, compress_ratio) if has_compressed else 0)
+            + self.window_size
+            + self.max_num_batched_tokens
         )
         prefix_lens_cpu = self.prefill_seq_lens_cpu - self.prefill_query_lens_cpu
         gather_lens_cpu = self.prefill_query_lens_cpu + torch.clamp(
-            prefix_lens_cpu, min=0, max=self.prefill_window_size - 1
+            prefix_lens_cpu, min=0, max=self.window_size - 1
         )
         compressed_lens_cpu = (
             torch.div(
@@ -439,566 +852,6 @@ class ComputePrefillMetadataKernel(
         return (1,), dict(
             BLOCK_SIZE=compile_key.block_size,
         )
-
-
-class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
-    """Builds metadata for DeepseekV4 SWA cache.
-
-    Similar to the indexer, this handles mixed batches by:
-    1. Using split_decodes_and_prefills() to determine the boundary
-    2. Building separate metadata for decode and prefill portions
-
-    Supports:
-    - Mixed decode/prefill batches
-    - MTP (Multi-Token Prediction) where decode has query_len > 1
-    - Chunked prefill (aligns with the indexer's chunking)
-    """
-
-    reorder_batch_threshold: int | None = None
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    supports_draft_decode_metadata_update = True
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        assert isinstance(self.kv_cache_spec, MLAAttentionSpec)
-        mla_spec = self.kv_cache_spec
-        self.head_size = mla_spec.head_size  # Already considered quantization.
-        assert isinstance(mla_spec.tokens_per_state, int)
-        self.compress_ratio = mla_spec.tokens_per_state
-        self.block_size = mla_spec.block_size
-        self.max_model_len = self.vllm_config.model_config.max_model_len
-        self.max_num_batched_tokens = (
-            self.vllm_config.scheduler_config.max_num_batched_tokens
-        )
-
-        # Handle MTP: adjust decode_threshold like the indexer does
-        spec_config = self.vllm_config.speculative_config
-        self.num_speculative_tokens = (
-            spec_config.num_speculative_tokens if spec_config else 0
-        )
-        # sparse_swa has no MQA-vs-dense-MHA routing, so multi-token queries take
-        # the prefill path and the decode/prefill split stays at the widest
-        # decode.
-        self.decode_threshold = max_decode_query_len(self.vllm_config)
-        self.reorder_batch_threshold = None
-
-        hf_config = self.vllm_config.model_config.hf_config
-        assert hasattr(hf_config, "sliding_window")
-        self.window_size = hf_config.sliding_window
-
-        # V4 vision variant: image spans (up to vision_max_n_token tokens) are
-        # visible bidirectionally, so prefill index rows widen from
-        # window_size to window_size + max_image_tokens. V4.1 image tokens use
-        # the plain causal window, and text-only models keep
-        # max_image_tokens == 0 everywhere.
-        self.max_image_tokens = (
-            getattr(hf_config, "vision_max_n_token", 0)
-            if isinstance(hf_config, DeepseekV4Config)
-            and getattr(hf_config, "vision_n_layers", 0) > 0
-            else 0
-        )
-        self.prefill_index_width = self.window_size + self.max_image_tokens
-
-        # Detect which DeepseekV4 layer types this model uses so we only build a
-        # FlashMLA tile-scheduler plan for types that will actually be called.
-        # Models without compress_ratios (pure SWA) fall back to swaonly.
-        compress_ratios = get_compress_ratios(hf_config) or [1]
-        self._layer_types: set[str] = set()
-        for ratio in compress_ratios:
-            self._layer_types.add(_layer_type_for(int(ratio)))
-
-        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
-        self.token_to_req_indices = torch.zeros(
-            max_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.decode_swa_indices = torch.zeros(
-            max_tokens,
-            1,
-            self.window_size,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.decode_swa_lens = torch.zeros(
-            max_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        # Allocated unconditionally — consumer picks paged-direct vs dequant
-        # at call time.
-        self.prefill_swa_indices = torch.zeros(
-            max_tokens,
-            1,
-            self.prefill_index_width,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.prefill_swa_lens = torch.zeros(
-            max_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        # In-image visibility side buffers (vision variant only). The span
-        # CSR is uploaded per step from mm_req_doc_ranges; span capacity is
-        # bounded by max_tokens since each span holds at least one token.
-        if self.max_image_tokens > 0:
-            self.left_visible = torch.zeros(
-                max_tokens, dtype=torch.int32, device=self.device
-            )
-            self.right_visible = torch.zeros(
-                max_tokens, dtype=torch.int32, device=self.device
-            )
-            self.span_indptr = torch.zeros(
-                self.vllm_config.scheduler_config.max_num_seqs + 1,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            self.span_starts = torch.zeros(
-                max_tokens, dtype=torch.int32, device=self.device
-            )
-            self.span_ends = torch.zeros(
-                max_tokens, dtype=torch.int32, device=self.device
-            )
-        self.is_valid_token = torch.zeros(
-            max_tokens,
-            dtype=torch.bool,
-            device=self.device,
-        )
-
-        # DSpark draft: the block is non-causal (every query attends to the
-        # trailing window of context PLUS all query tokens, including future ones),
-        # so its per-token index list is wider than `window_size`. The kernel pads
-        # the q-head count to B_TOPK. Pad to a kernel-supported width; the logical
-        # SWA window remains unchanged when the padded matrix is built.
-        self.is_dspark = spec_config is not None and spec_config.use_dspark()
-        self.noncausal_index_width = (
-            get_dspark_swa_index_width(
-                self.window_size,
-                self.num_speculative_tokens,
-            )
-            if self.is_dspark
-            else 0
-        )
-        self.decode_swa_indices_noncausal: torch.Tensor | None = None
-        self._max_tokens = max_tokens
-        # replay_start when no group replays: no lower bound.
-        self.no_replay_start = torch.zeros(
-            self.vllm_config.scheduler_config.max_num_seqs + 1,
-            dtype=torch.int32,
-            device=self.device,
-        )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-        replay_start: torch.Tensor | None = None,
-    ) -> DeepseekSparseSWAMetadata:
-        """Build SWA metadata for mixed decode/prefill batches.
-
-        The batch is assumed to be reordered with decodes first (by vLLM scheduler).
-        We use split_decodes_and_prefills() to find the boundary, then build
-        separate window_topk_idxs for each portion.
-
-        For prefill, we use chunked prefill to align with the indexer's chunking.
-
-        `replay_start` ([num_reqs], SWA bounded replay): the position from
-        which each request holds window KV; the model state passes it for every
-        batch of a replaying group, graph captures pass nothing.
-        """
-        seq_lens = common_attn_metadata.seq_lens
-        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-        query_start_loc = common_attn_metadata.query_start_loc
-        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-        block_table = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
-
-        # Split into decode and prefill portions using configurable threshold
-        (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens) = (
-            split_decodes_and_prefills(
-                common_attn_metadata, decode_threshold=self.decode_threshold
-            )
-        )
-
-        # NOTE: Ensure all metadata tensors maintain fixed memory addresses
-        # for CUDA graph compatibility.
-        token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices
-        )
-
-        is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
-        torch.ge(slot_mapping, 0, out=is_valid_token)
-        if replay_start is None:
-            # Graph captures build without it; their dummy batches replay nothing.
-            replay_start = self.no_replay_start
-
-        non_causal = not common_attn_metadata.causal
-        decode_swa_width = (
-            self.noncausal_index_width if non_causal else self.window_size
-        )
-        decode_swa_indices = self.decode_swa_indices
-        if num_decode_tokens > 0:
-            self.decode_swa_lens[num_decode_tokens:] = 0
-            if non_causal:
-                assert self.is_dspark, (
-                    "Non-causal DeepseekV4 SWA is only supported for the DSpark "
-                    "speculation mode, but causal=False was set without DSpark."
-                )
-                if self.decode_swa_indices_noncausal is None:
-                    self.decode_swa_indices_noncausal = torch.zeros(
-                        self._max_tokens,
-                        1,
-                        self.noncausal_index_width,
-                        dtype=torch.int32,
-                        device=self.device,
-                    )
-                decode_swa_indices = self.decode_swa_indices_noncausal
-                # No replay_start: decode rows sit above the hit, so a
-                # request's replayed window never reaches them.
-                _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
-                    decode_swa_indices,
-                    self.decode_swa_lens,
-                    self.window_size,
-                    self.noncausal_index_width,
-                    query_start_loc,
-                    seq_lens,
-                    token_to_req_indices,
-                    is_valid_token,
-                    block_table,
-                    self.block_size,
-                    num_tokens=num_decode_tokens,
-                    token_offset=0,
-                )
-            else:
-                _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
-                    decode_swa_indices,
-                    self.decode_swa_lens,
-                    self.window_size,
-                    decode_swa_indices.shape[-1],
-                    self.decode_swa_lens,  # unused (HAS_IMAGE=False)
-                    self.decode_swa_lens,  # unused (HAS_IMAGE=False)
-                    query_start_loc,
-                    seq_lens,
-                    token_to_req_indices,
-                    is_valid_token,
-                    block_table,
-                    self.block_size,
-                    replay_start,
-                    num_tokens=num_decode_tokens,
-                    token_offset=0,
-                )
-
-        # Vision variant: per-token in-image visibility for prefill tokens.
-        # Decode tokens are always past the image spans (spans are prefilled
-        # atomically), so the decode path above never needs them.
-        prefill_left_visible: torch.Tensor | None = None
-        prefill_right_visible: torch.Tensor | None = None
-        mm_ranges = common_attn_metadata.mm_req_doc_ranges
-        if (
-            self.max_image_tokens > 0
-            and num_prefill_tokens > 0
-            and mm_ranges
-            and any(mm_ranges.values())
-        ):
-            prefill_left_visible, prefill_right_visible = self._build_image_visibility(
-                common_attn_metadata.num_reqs,
-                mm_ranges,
-                num_decode_tokens,
-                num_prefill_tokens,
-                seq_lens,
-                query_start_loc,
-                token_to_req_indices,
-            )
-
-        # Prefill SWA indices live in paged coordinates. `token_offset` lets
-        # the kernel read is_valid_token / token_to_req_indices at absolute
-        # prefill positions while writing output starting at index 0.
-        if num_prefill_tokens > 0:
-            has_image = prefill_left_visible is not None
-            prefill_swa_indices = self.prefill_swa_indices[:num_prefill_tokens]
-            prefill_swa_lens = self.prefill_swa_lens[:num_prefill_tokens]
-            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
-                prefill_swa_indices,
-                prefill_swa_lens,
-                self.window_size,
-                self.prefill_index_width,
-                prefill_left_visible if has_image else prefill_swa_lens,
-                prefill_right_visible if has_image else prefill_swa_lens,
-                query_start_loc,
-                seq_lens,
-                token_to_req_indices,
-                is_valid_token,
-                block_table,
-                self.block_size,
-                replay_start,
-                num_tokens=num_prefill_tokens,
-                token_offset=num_decode_tokens,
-                has_image=has_image,
-            )
-
-        # Pre-compute DeepseekV4 prefill metadata shared across all attention layers.
-        deepseek_v4_fields = self._build_deepseek_v4_metadata(
-            num_decodes,
-            num_prefills,
-            seq_lens,
-            seq_lens_cpu,
-            query_start_loc,
-            query_start_loc_cpu,
-            replay_start,
-        )
-
-        # Per-layer-type tile-scheduler plan holders. Empty FlashMLASchedMeta
-        # per present DeepseekV4 layer type; the first flash_mla_with_kvcache call of
-        # each type triggers the planner and all same-type layers reuse the
-        # resulting plan for the rest of the step.
-        tile_sched = self.build_tile_scheduler(num_decode_tokens)
-
-        return DeepseekSparseSWAMetadata(
-            seq_lens=seq_lens,
-            query_start_loc=query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-            block_table=block_table,
-            slot_mapping=slot_mapping,
-            is_valid_token=is_valid_token,
-            token_to_req_indices=token_to_req_indices,
-            decode_swa_indices=decode_swa_indices[:num_decode_tokens],
-            decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
-            decode_swa_width=decode_swa_width,
-            prefill_swa_indices=(
-                self.prefill_swa_indices[:num_prefill_tokens]
-                if num_prefill_tokens > 0
-                else None
-            ),
-            prefill_swa_lens=(
-                self.prefill_swa_lens[:num_prefill_tokens]
-                if num_prefill_tokens > 0
-                else None
-            ),
-            prefill_left_visible=prefill_left_visible,
-            prefill_right_visible=prefill_right_visible,
-            replay_start=replay_start,
-            block_size=self.block_size,
-            num_decodes=num_decodes,
-            num_prefills=num_prefills,
-            num_decode_tokens=num_decode_tokens,
-            num_prefill_tokens=num_prefill_tokens,
-            # Upper bound on decode-split rows for the kernel's max_q_len
-            # hint. common max_query_len bounds every row (scheduled max under
-            # adaptive verification), clamped to what the split can admit so a
-            # mixed batch's prefill max does not inflate decode scheduling.
-            max_decode_query_len=min(
-                common_attn_metadata.max_query_len, self.decode_threshold
-            ),
-            tile_sched_swaonly=tile_sched[_LAYER_TYPE_SWAONLY],
-            tile_sched_c4a=tile_sched[_LAYER_TYPE_C4A],
-            tile_sched_c128a=tile_sched[_LAYER_TYPE_C128A],
-            tile_sched_c1a=tile_sched[_LAYER_TYPE_C1A],
-            tile_sched_c2a=tile_sched[_LAYER_TYPE_C2A],
-            **deepseek_v4_fields,  # type: ignore[arg-type]
-        )
-
-    def _build_image_visibility(
-        self,
-        num_reqs: int,
-        mm_ranges: dict[int, list[tuple[int, int]]],
-        num_decode_tokens: int,
-        num_prefill_tokens: int,
-        seq_lens: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        token_to_req_indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Upload image spans and compute per-token in-image visibility.
-
-        Returns (left, right) int32 tensors indexed by absolute (decode-first)
-        token position; only prefill rows are meaningful.
-        """
-        indptr = [0] * (num_reqs + 1)
-        starts: list[int] = []
-        ends: list[int] = []
-        for req_idx in range(num_reqs):
-            for span_start, span_end in mm_ranges.get(req_idx, ()):
-                starts.append(span_start)
-                ends.append(span_end)
-            indptr[req_idx + 1] = len(starts)
-        num_spans = len(starts)
-        assert num_spans <= self.span_starts.shape[0]
-        self.span_indptr[: num_reqs + 1].copy_(torch.tensor(indptr, dtype=torch.int32))
-        if num_spans > 0:
-            self.span_starts[:num_spans].copy_(torch.tensor(starts, dtype=torch.int32))
-            self.span_ends[:num_spans].copy_(torch.tensor(ends, dtype=torch.int32))
-        _compute_image_visibility_kernel[(num_prefill_tokens,)](
-            self.left_visible,
-            self.right_visible,
-            self.span_indptr,
-            self.span_starts,
-            self.span_ends,
-            query_start_loc,
-            seq_lens,
-            token_to_req_indices,
-            self.max_image_tokens,
-            token_offset=num_decode_tokens,
-        )
-        end = num_decode_tokens + num_prefill_tokens
-        return self.left_visible[:end], self.right_visible[:end]
-
-    def update_draft_decode_metadata(
-        self,
-        metadata: DeepseekSparseSWAMetadata,
-    ) -> None:
-        num_tokens = metadata.num_decode_tokens
-        if num_tokens == 0:
-            return
-        assert metadata.query_start_loc is not None
-        assert metadata.seq_lens is not None
-        assert metadata.token_to_req_indices is not None
-        assert metadata.is_valid_token is not None
-        assert metadata.decode_swa_indices is not None
-        assert metadata.decode_swa_lens is not None
-        assert metadata.replay_start is not None
-
-        # Recompute the validity mask and token->request map from the device
-        # buffers. Their padding differs from the dummy batch the graph was
-        # captured with.
-        torch.ge(metadata.slot_mapping, 0, out=metadata.is_valid_token)
-        compute_token_to_req_indices(
-            metadata.query_start_loc,
-            metadata.token_to_req_indices,
-            num_tokens,
-            num_tokens,
-        )
-
-        # build() points non-causal (DSpark draft) metadata at its own buffer.
-        noncausal = self.decode_swa_indices_noncausal
-        if (
-            noncausal is not None
-            and metadata.decode_swa_indices.data_ptr() == noncausal.data_ptr()
-        ):
-            _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
-                metadata.decode_swa_indices,
-                metadata.decode_swa_lens,
-                self.window_size,
-                self.noncausal_index_width,
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                metadata.token_to_req_indices,
-                metadata.is_valid_token,
-                metadata.block_table,
-                self.block_size,
-                num_tokens=num_tokens,
-                token_offset=0,
-            )
-        else:
-            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
-                metadata.decode_swa_indices,
-                metadata.decode_swa_lens,
-                metadata.decode_swa_indices.shape[-1],
-                metadata.decode_swa_indices.shape[-1],
-                metadata.decode_swa_lens,  # unused (HAS_IMAGE=False)
-                metadata.decode_swa_lens,  # unused (HAS_IMAGE=False)
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                metadata.token_to_req_indices,
-                metadata.is_valid_token,
-                metadata.block_table,
-                self.block_size,
-                metadata.replay_start,
-                num_tokens=metadata.num_decode_tokens,
-                token_offset=0,
-            )
-        tile_sched = self.build_tile_scheduler(metadata.num_decode_tokens)
-        metadata.tile_sched_swaonly = tile_sched[_LAYER_TYPE_SWAONLY]
-        metadata.tile_sched_c4a = tile_sched[_LAYER_TYPE_C4A]
-        metadata.tile_sched_c128a = tile_sched[_LAYER_TYPE_C128A]
-        metadata.tile_sched_c1a = tile_sched[_LAYER_TYPE_C1A]
-        metadata.tile_sched_c2a = tile_sched[_LAYER_TYPE_C2A]
-        metadata.flashinfer_sparse_index_cache.clear()
-
-    def build_tile_scheduler(
-        self, num_decode_tokens: int
-    ) -> dict[str, FlashMLASchedMeta | None]:
-        """Allocate one empty `FlashMLASchedMeta` per present DeepseekV4 layer type.
-
-        Returned instances have `tile_scheduler_metadata` / `num_splits`
-        set to `None`; the FlashMLA C++ decode path will allocate them and
-        run the tile-scheduler planner on the first `flash_mla_with_kvcache`
-        call of each type. Subsequent same-type calls reuse the plan because
-        the tensors (and `have_initialized`) are populated on the struct.
-
-        Returns all-`None` when there are no decode tokens this step, so
-        `_forward_decode` sees a clean sentinel.
-        """
-        out: dict[str, FlashMLASchedMeta | None] = {
-            _LAYER_TYPE_SWAONLY: None,
-            _LAYER_TYPE_C4A: None,
-            _LAYER_TYPE_C128A: None,
-            _LAYER_TYPE_C1A: None,
-            _LAYER_TYPE_C2A: None,
-        }
-        if (
-            num_decode_tokens == 0
-            or current_platform.is_rocm()
-            or current_platform.is_xpu()
-            or current_platform.is_device_capability_family(120)
-        ):
-            return out
-        for layer_type in self._layer_types:
-            # get_mla_metadata() is the official FlashMLA entry point that
-            # returns a fresh empty FlashMLASchedMeta; using it keeps this
-            # call site aligned with the rest of the vLLM FlashMLA backends
-            # that already go through the same stub.
-            out[layer_type] = get_mla_metadata()[0]
-        return out
-
-    def _build_deepseek_v4_metadata(
-        self,
-        num_decodes: int,
-        num_prefills: int,
-        seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor | None,
-        query_start_loc: torch.Tensor,
-        query_start_loc_cpu: torch.Tensor,
-        replay_start: torch.Tensor,
-    ) -> dict[str, torch.Tensor | int | None]:
-        """Pre-compute DeepseekV4 prefill metadata during the metadata build phase.
-
-        Returns a dict of keyword arguments to pass to the
-        DeepseekSparseSWAMetadata constructor.
-
-        Note: C128A sparse metadata is computed by the FlashMLASparse builder
-        (which owns the C128A block_table), not here.
-        """
-        result: dict[str, torch.Tensor | int | None] = {}
-
-        # --- Prefill query metadata (single Triton kernel + CPU slicing) ---
-        if num_prefills > 0:
-            assert seq_lens_cpu is not None
-            pfx_gather_lens = torch.empty(
-                num_prefills, dtype=torch.int32, device=seq_lens.device
-            )
-            _COMPUTE_PREFILL_METADATA_KERNEL(
-                pfx_gather_lens,
-                seq_lens,
-                query_start_loc,
-                replay_start,
-                num_prefills,
-                num_decodes,
-                self.window_size,
-            )
-
-            result["prefill_seq_lens"] = seq_lens[num_decodes:]
-            result["prefill_seq_lens_cpu"] = seq_lens_cpu[num_decodes:]
-            result["prefill_gather_lens"] = pfx_gather_lens
-            result["prefill_query_lens_cpu"] = (
-                query_start_loc_cpu[num_decodes + 1 : num_decodes + num_prefills + 1]
-                - query_start_loc_cpu[num_decodes : num_decodes + num_prefills]
-            ).to(dtype=torch.int32)
-            result["prefill_window_size"] = self.window_size
-            result["prefill_max_model_len"] = self.max_model_len
-            result["prefill_max_num_batched_tokens"] = self.max_num_batched_tokens
-
-        return result
 
 
 @triton.jit(do_not_specialize=["token_offset"])

@@ -21,6 +21,7 @@ page and the block-table width).
 from __future__ import annotations
 
 import math
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -298,7 +299,9 @@ class MonoRunner:
             hidden = tensor_model_parallel_all_reduce(hidden)
         torch.add(hidden, residual, out=self.x[0][:rows])
         fwd = get_forward_context()
-        block_table = fwd.attn_metadata[self.layer_name].block_table  # type: ignore[union-attr]
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        block_table = cast(Any, (attn_backends or {}).get(self.layer_name)).block_table
         slots = fwd.slot_mapping[self.layer_name]
         # keys per row (cumulative): the whole context up to top-k, none for a
         # padded row

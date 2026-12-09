@@ -155,15 +155,17 @@ class DepAttention:
         local = self.local[:b]
         attention = self.attention
         slots = slot_mapping[attention.mla_attn.mla_attn.layer_name]
-        index: Any = get_forward_context().attn_metadata[
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        indexer_backend: Any = (attn_backends or {}).get(
             attention.dsa_indexer.k_cache.prefix
-        ]
+        )
         self.core.run(
             projected,
             local,
             cache=caches[0],
             slots=slots,
-            index_slots=index.slot_mapping,
+            index_slots=indexer_backend.slot_mapping,
             metadata=metadata,
             q=q,
         )

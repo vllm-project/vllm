@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CSA region summaries, kept as a compressed KV cache layer."""
 
-from typing import Any, ClassVar
+from typing import Any
 
 import torch
 from torch import nn
@@ -12,11 +12,10 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from .csa_tail_ring import Step5CSATailRing
 
@@ -41,7 +40,7 @@ class Step5SparseSummaryCache:
             z,
             slots,
             positions,
-            ring.metadata().base[:n],
+            ring.backend().base[:n],
             self.mean,
             ring.rows,
             ring.capacity,
@@ -58,7 +57,7 @@ class Step5SparseSummaryCache:
             slots,
             query_start_loc,
             seq_lens,
-            ring.metadata().base[: slots.shape[0]],
+            ring.backend().base[: slots.shape[0]],
             self.mean,
             ring.rows,
             ring.capacity,
@@ -68,51 +67,37 @@ class Step5SparseSummaryCache:
         from .ops.summary_update import update_prefill
 
         n = metadata.shape[0]
-        ring_metadata = ring.metadata()
+        ring_backend = ring.backend()
         update_prefill(
             key,
             z,
             metadata,
             positions,
-            ring_metadata.base[:n],
-            ring_metadata.slot_mapping[:n],
+            ring_backend.base[:n],
+            ring_backend.slot_mapping[:n],
             self.mean,
             ring.rows,
             ring.capacity,
         )
 
 
-class Step5SparseSummaryMetadataBuilder(AttentionMetadataBuilder):
-    """Summaries are addressed through the DSA layer's own metadata."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
-
-    def __init__(
-        self,
-        kv_cache_spec: KVCacheSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> None:
-        return None
-
-
 class Step5SparseSummaryBackend(AttentionBackend):
+    """Summaries are addressed through the DSA layer's own state."""
+
     @staticmethod
     def get_name() -> str:
         return "STEP5_CSA_SUMMARY"
 
-    @staticmethod
-    def get_builder_cls() -> type[Step5SparseSummaryMetadataBuilder]:
-        return Step5SparseSummaryMetadataBuilder
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        return
 
 
 class Step5SparseSummaryCacheLayer(nn.Module, AttentionLayerBase):

@@ -34,7 +34,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     dsa_indexer_uses_fp4,
 )
 from vllm.v1.attention.backends.mla.sparse_indexer import (
-    DeepseekV41SparseIndexerMetadata,
+    DeepseekV41SparseIndexerBackend,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -135,14 +135,15 @@ class SparseMQAIndexer(nn.Module):
         k: torch.Tensor | None,
         weights: torch.Tensor,
     ) -> torch.Tensor:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             self._reserve_workspaces(hidden_states.device)
             return self.topk_indices_buffer
 
-        metadata = attn_metadata[self.k_cache.prefix]
-        assert isinstance(metadata, DeepseekV41SparseIndexerMetadata), (
-            "SparseMQAIndexer needs DeepseekV41SparseIndexerBackend metadata"
+        assert isinstance(attn_backends, dict)
+        indexer_backend = attn_backends[self.k_cache.prefix]
+        assert isinstance(indexer_backend, DeepseekV41SparseIndexerBackend), (
+            "SparseMQAIndexer needs a DeepseekV41SparseIndexerBackend"
         )
         assert k is None, "the model writes the indexer K cache"
         if self.use_fp4_cache:
@@ -161,11 +162,11 @@ class SparseMQAIndexer(nn.Module):
         topk_tokens = self.topk_tokens
         topk_indices_buffer = self.topk_indices_buffer
         topk_indices_buffer[: hidden_states.shape[0]] = -1
-        sparse_block_kv = metadata.sparse_block_kv
+        sparse_block_kv = indexer_backend.sparse_block_kv
 
-        if metadata.num_prefills > 0:
-            prefill = metadata.prefill
-            sparse_chunks = metadata.sparse_prefill
+        if indexer_backend.num_prefills > 0:
+            prefill = indexer_backend.prefill
+            sparse_chunks = indexer_backend.sparse_prefill
             assert prefill is not None and sparse_chunks is not None
             k_quant_full, k_scale_full = _prefill_k_workspaces(
                 self.max_total_seq_len, self.head_dim, self.use_fp4_cache
@@ -196,8 +197,8 @@ class SparseMQAIndexer(nn.Module):
                     kernel_metadata=rows.kernel_metadata,
                 )
 
-        if metadata.num_decodes > 0:
-            decode_rows = metadata.sparse_decode
+        if indexer_backend.num_decodes > 0:
+            decode_rows = indexer_backend.sparse_decode
             assert decode_rows is not None and decode_rows.block_table is not None
             assert decode_rows.row_indices is not None
             num_rows = decode_rows.row_ke.shape[0]

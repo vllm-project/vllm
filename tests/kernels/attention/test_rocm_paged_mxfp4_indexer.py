@@ -21,6 +21,7 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("ROCm-only", allow_module_level=True)
 
+from vllm import forward_context
 from vllm.config import CUDAGraphMode
 from vllm.models.deepseek_v41.amd.rocm import (
     _compute_global_topk_ragged_indices_and_indptr_old,
@@ -37,7 +38,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     DecodeRowShard,
-    RocmMxfp4IndexerMetadata,
+    RocmMxfp4IndexerBackend,
     native_decode,
     plan_gather_launches,
     plan_prefill_chunks,
@@ -206,11 +207,11 @@ def _block_maxima(scores):
 
 def _forward_context(monkeypatch, metadata):
     context = types.SimpleNamespace(
-        attn_metadata={"indexer": metadata},
+        attn_backends={"indexer": metadata},
         no_compile_layers={"indexer": types.SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
-    for module in (ops, rocm_aiter_mla_sparse):
+    for module in (forward_context, ops, rocm_aiter_mla_sparse):
         monkeypatch.setattr(module, "get_forward_context", lambda: context)
 
 
@@ -232,7 +233,8 @@ def _decode_metadata(case, rows, ratio, query_lens, world=1, rank=0):
         dtype=torch.int32,
         device=DEVICE,
     )
-    return RocmMxfp4IndexerMetadata(
+    state = object.__new__(RocmMxfp4IndexerBackend)
+    vars(state).update(
         seq_lens=None,
         max_seq_len=max(case.seq_lens),
         slot_mapping=None,
@@ -249,7 +251,14 @@ def _decode_metadata(case, rows, ratio, query_lens, world=1, rank=0):
             lens, HEADS, HEAD_DIM, entries, schedule, MAX_LEN // ratio, native
         ),
         decode_shard=shard,
+        prefill=None,
+        block_table=None,
+        decode_gather=None,
+        prefill_plans=[],
+        gather_launches=[],
+        decode_use_gather=False,
     )
+    return state
 
 
 def _prefill_metadata(
@@ -289,7 +298,8 @@ def _prefill_metadata(
         0.0 if gather else None,
         torch.tensor(query_start_loc, dtype=torch.int32, device=DEVICE),
     )
-    return RocmMxfp4IndexerMetadata(
+    state = object.__new__(RocmMxfp4IndexerBackend)
+    vars(state).update(
         seq_lens=None,
         max_seq_len=max(case.seq_lens),
         slot_mapping=None,
@@ -305,7 +315,18 @@ def _prefill_metadata(
         ),
         prefill_plans=plans,
         gather_launches=plan_gather_launches(chunks, plans, gather_rows),
+        decode=None,
+        block_table=None,
+        decode_row_lens=None,
+        decode_step_row_lens=None,
+        decode_block_ends=None,
+        decode_native=None,
+        decode_schedule=None,
+        decode_shard=None,
+        decode_gather=None,
+        decode_use_gather=False,
     )
+    return state
 
 
 # The kernel prefers 128-token pages.

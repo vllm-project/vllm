@@ -12,9 +12,8 @@ shared by the generic cache-layout planner.
 """
 
 import math
-from dataclasses import dataclass
 from functools import cache
-from typing import ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 from torch import nn
@@ -33,10 +32,9 @@ from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    decode_threshold,
 )
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -615,192 +613,11 @@ build_qsa_metadata = (
 )
 
 
-@dataclass
-class QSAIndexerMetadata(AttentionMetadata):
-    """Per-forward metadata for one raw or compressed QSA indexer cache."""
-
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-    seq_lens: torch.Tensor
-    query_start_loc: torch.Tensor
-    token_to_req: torch.Tensor
-    # Positions in the original uncompressed sequence, padded with -1.
-    logical_positions: torch.Tensor  # [num_tokens]
-    # Complete compression groups visible to each query.
-    visible_blocks: torch.Tensor  # [num_tokens]
-    # K compression work items: (request index, local task index), -1 for padding.
-    # Task 0 per request also saves the raw-K suffix, even without a complete group.
-    # Empty for raw or uncompressed caches.
-    k_work_metadata: torch.Tensor  # [num_k_work, 2]
-    common_slot_mapping: torch.Tensor
-    num_actual_tokens: int
-    num_decodes: int
-    num_decode_tokens: int
-    num_prefills: int
-    num_prefill_tokens: int
-    max_query_len: int
-    decode_query_len: int
-    max_seq_len: int
-    # Key rows per physical cache block.
-    storage_block_size: int
-    compress_ratio: int
-
-
-class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
-    """Build QSA metadata from vLLM's cache-group-specific common metadata."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    supports_draft_decode_metadata_update = HAS_TRITON
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-        assert self.reorder_batch_threshold is not None
-        # The raw-key ring is the only QSA cache with an uncompressed spec.
-        self.is_circular_buffer = not isinstance(kv_cache_spec, MLAAttentionSpec)
-        if isinstance(kv_cache_spec, MLAAttentionSpec):
-            compress_ratio = kv_cache_spec.tokens_per_state
-            assert isinstance(compress_ratio, int), (
-                "QSA compression requires an integer tokens_per_state"
-            )
-            self.compress_ratio = compress_ratio
-        else:
-            self.compress_ratio = 1
-        self.storage_block_size = kv_cache_spec.num_states
-        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.token_to_req_buffer = torch.empty(
-            max_tokens, dtype=torch.int32, device=device
-        )
-        self.slot_mapping_buffer = torch.empty(
-            max_tokens, dtype=torch.int64, device=device
-        )
-        self.logical_positions_buffer = torch.empty(
-            max_tokens, dtype=torch.int64, device=device
-        )
-        self.visible_blocks_buffer = torch.empty(
-            max_tokens, dtype=torch.int32, device=device
-        )
-        max_requests = vllm_config.scheduler_config.max_num_seqs
-        self.request_capacity = max_requests
-        if not self.is_circular_buffer and self.compress_ratio != 1:
-            max_k_work = (
-                max_tokens + (self.compress_ratio - 1) * max_requests
-            ) // self.compress_ratio
-            self.k_work_metadata_buffer = torch.empty(
-                max_k_work, 2, dtype=torch.int32, device=device
-            )
-        else:
-            self.k_work_metadata_buffer = torch.empty(
-                0, 2, dtype=torch.int32, device=device
-            )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> QSAIndexerMetadata:
-        del common_prefix_len, fast_build
-        num_tokens = common_attn_metadata.num_actual_tokens
-        decode_threshold = self.reorder_batch_threshold
-        assert decode_threshold is not None
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=decode_threshold,
-                require_uniform=True,
-            )
-        )
-        assert num_decodes + num_prefills == common_attn_metadata.num_reqs
-        assert num_decode_tokens + num_prefill_tokens == num_tokens
-        decode_query_len = 0
-        if num_decodes > 0:
-            query_lens_cpu = torch.diff(
-                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
-            )
-            nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
-            if nonzero_query_lens.numel() > 0:
-                decode_query_len = int(nonzero_query_lens[0].item())
-                assert torch.all(nonzero_query_lens == decode_query_len)
-        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
-        k_work_metadata = self.k_work_metadata_buffer
-        request_capacity = None
-        if build_k_work:
-            num_requests = common_attn_metadata.query_start_loc.shape[0] - 1
-            request_capacity = self.request_capacity
-            max_num_work = (
-                num_tokens + (self.compress_ratio - 1) * num_requests
-            ) // self.compress_ratio
-            k_work_metadata = self.k_work_metadata_buffer[:max_num_work]
-        token_to_req, logical_positions, visible_blocks, slot_mapping = (
-            build_qsa_metadata(
-                common_attn_metadata,
-                self.token_to_req_buffer,
-                self.logical_positions_buffer,
-                self.visible_blocks_buffer,
-                self.slot_mapping_buffer,
-                storage_block_size=self.storage_block_size,
-                compress_ratio=self.compress_ratio,
-                circular_buffer_size=(
-                    self.kv_cache_spec.block_size if self.is_circular_buffer else 0
-                ),
-                k_work_metadata_buffer=k_work_metadata if build_k_work else None,
-                request_capacity=request_capacity,
-            )
-        )
-        return QSAIndexerMetadata(
-            block_table=common_attn_metadata.block_table_tensor,
-            slot_mapping=slot_mapping,
-            seq_lens=common_attn_metadata.seq_lens,
-            query_start_loc=common_attn_metadata.query_start_loc,
-            token_to_req=token_to_req,
-            logical_positions=logical_positions,
-            visible_blocks=visible_blocks,
-            k_work_metadata=k_work_metadata,
-            common_slot_mapping=common_attn_metadata.slot_mapping,
-            num_actual_tokens=num_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            max_query_len=common_attn_metadata.max_query_len,
-            decode_query_len=decode_query_len,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            storage_block_size=self.storage_block_size,
-            compress_ratio=self.compress_ratio,
-        )
-
-    def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
-        if metadata.num_actual_tokens == 0:
-            return
-        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
-        _launch_qsa_metadata_kernel(
-            metadata.query_start_loc,
-            metadata.seq_lens,
-            metadata.common_slot_mapping,
-            metadata.block_table,
-            metadata.token_to_req,
-            metadata.logical_positions,
-            metadata.visible_blocks,
-            metadata.slot_mapping,
-            metadata.k_work_metadata if build_k_work else None,
-            storage_block_size=self.storage_block_size,
-            compress_ratio=self.compress_ratio,
-            circular_buffer_size=(
-                self.kv_cache_spec.block_size if self.is_circular_buffer else 0
-            ),
-            request_capacity=self.request_capacity if build_k_work else None,
-        )
-
-
 class QSAIndexerBackend(AttentionBackend):
-    """Key-only dummy backend for out-of-band QSA indexer cache operations."""
+    """Key-only dummy backend for out-of-band QSA indexer cache operations.
+
+    The step state serves one raw or compressed QSA indexer cache.
+    """
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # fp8 entries allow the optional e4m3 compressed indexer cache.
@@ -821,9 +638,149 @@ class QSAIndexerBackend(AttentionBackend):
             "QSA indexer caches run out-of-band and have no attention impl"
         )
 
-    @staticmethod
-    def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
-        return QSAIndexerMetadataBuilder
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.decode_threshold: Final = decode_threshold(
+            vllm_config, kv_cache_spec, supports_spec_as_decode=True
+        )
+        # The raw-key ring is the only QSA cache with an uncompressed spec.
+        self.is_circular_buffer: Final = not isinstance(kv_cache_spec, MLAAttentionSpec)
+        compress_ratio = (
+            1 if self.is_circular_buffer else kv_cache_spec.tokens_per_state
+        )
+        assert isinstance(compress_ratio, int), (
+            "QSA compression requires an integer tokens_per_state"
+        )
+        # Key rows per physical cache block.
+        self.storage_block_size: Final = kv_cache_spec.num_states
+        self.compress_ratio: Final = compress_ratio
+        self.circular_buffer_size: Final = (
+            kv_cache_spec.block_size if self.is_circular_buffer else 0
+        )
+        self.builds_k_work: Final = not self.is_circular_buffer and compress_ratio != 1
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self.request_capacity: Final = vllm_config.scheduler_config.max_num_seqs
+        self._token_to_req_buf: Final = torch.empty(
+            max_tokens, dtype=torch.int32, device=device
+        )
+        self._slot_mapping_buf: Final = torch.empty(
+            max_tokens, dtype=torch.int64, device=device
+        )
+        self._logical_positions_buf: Final = torch.empty(
+            max_tokens, dtype=torch.int64, device=device
+        )
+        self._visible_blocks_buf: Final = torch.empty(
+            max_tokens, dtype=torch.int32, device=device
+        )
+        max_k_work = (
+            (max_tokens + (compress_ratio - 1) * self.request_capacity)
+            // compress_ratio
+            if self.builds_k_work
+            else 0
+        )
+        self._k_work_metadata_buf: Final = torch.empty(
+            max_k_work, 2, dtype=torch.int32, device=device
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        return HAS_TRITON
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        num_tokens = cm.num_actual_tokens
+        assert self.decode_threshold is not None
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+            split_decodes_and_prefills(
+                cm, decode_threshold=self.decode_threshold, require_uniform=True
+            )
+        )
+        assert num_decodes + num_prefills == cm.num_reqs
+        assert num_decode_tokens + num_prefill_tokens == num_tokens
+        decode_query_len = 0
+        if num_decodes > 0:
+            query_lens_cpu = torch.diff(cm.query_start_loc_cpu[: num_decodes + 1])
+            nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
+            if nonzero_query_lens.numel() > 0:
+                decode_query_len = int(nonzero_query_lens[0].item())
+                assert torch.all(nonzero_query_lens == decode_query_len)
+        k_work_metadata = self._k_work_metadata_buf
+        if self.builds_k_work:
+            num_requests = cm.query_start_loc.shape[0] - 1
+            max_num_work = (
+                num_tokens + (self.compress_ratio - 1) * num_requests
+            ) // self.compress_ratio
+            k_work_metadata = k_work_metadata[:max_num_work]
+        token_to_req, logical_positions, visible_blocks, slot_mapping = (
+            build_qsa_metadata(
+                cm,
+                self._token_to_req_buf,
+                self._logical_positions_buf,
+                self._visible_blocks_buf,
+                self._slot_mapping_buf,
+                storage_block_size=self.storage_block_size,
+                compress_ratio=self.compress_ratio,
+                circular_buffer_size=self.circular_buffer_size,
+                k_work_metadata_buffer=k_work_metadata if self.builds_k_work else None,
+                request_capacity=self.request_capacity if self.builds_k_work else None,
+            )
+        )
+        self.block_table = cm.block_table_tensor
+        self.slot_mapping = slot_mapping
+        self.seq_lens = cm.seq_lens
+        self.query_start_loc = cm.query_start_loc
+        self.token_to_req = token_to_req
+        # Positions in the original uncompressed sequence, padded with -1.
+        self.logical_positions = logical_positions  # [num_tokens]
+        # Complete compression groups visible to each query.
+        self.visible_blocks = visible_blocks  # [num_tokens]
+        # K compression work items: (request index, local task index), -1 for
+        # padding. Task 0 per request also saves the raw-K suffix, even without
+        # a complete group. Empty for raw or uncompressed caches.
+        self.k_work_metadata = k_work_metadata  # [num_k_work, 2]
+        self.common_slot_mapping = cm.slot_mapping
+        self.num_actual_tokens = num_tokens
+        self.num_decodes = num_decodes
+        self.num_decode_tokens = num_decode_tokens
+        self.num_prefills = num_prefills
+        self.num_prefill_tokens = num_prefill_tokens
+        self.max_query_len = cm.max_query_len
+        self.decode_query_len = decode_query_len
+        self.max_seq_len = cm.max_seq_len
+
+    def update_draft_decode(self) -> None:
+        if self.num_actual_tokens == 0:
+            return
+        _launch_qsa_metadata_kernel(
+            self.query_start_loc,
+            self.seq_lens,
+            self.common_slot_mapping,
+            self.block_table,
+            self.token_to_req,
+            self.logical_positions,
+            self.visible_blocks,
+            self.slot_mapping,
+            self.k_work_metadata if self.builds_k_work else None,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
+            circular_buffer_size=self.circular_buffer_size,
+            request_capacity=self.request_capacity if self.builds_k_work else None,
+        )
 
     @classmethod
     def get_supported_kernel_block_sizes(
@@ -979,9 +936,7 @@ class QSACompressedKeyCache(_QSAIndexerCache):
 
 __all__ = [
     "QSACompressedKeyCache",
-    "QSAIndexerMetadata",
     "QSARawKeyCache",
-    "QSAIndexerMetadataBuilder",
     "QSAIndexerBackend",
     "canonical_qsa_rope_positions",
     "circular_qsa_slot_mapping",

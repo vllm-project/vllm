@@ -15,8 +15,9 @@ runs that sparse MLA; on SM80 this layer does, with the same records:
   window and selected compressed keys, and writes the output already
   inverse-RoPE'd, so `_o_proj` is a BF16 grouped `wo_a` and `wo_b`.
 
-The metadata is the stock one, minus FlashMLA's tile scheduler and DeepGEMM's
-paged-logits schedule: the SWA and indexer builders here plan neither.
+The per-step state is the stock one, minus FlashMLA's tile scheduler and
+DeepGEMM's paged-logits schedule: the SWA and indexer backends here plan
+neither.
 Prefill context parallelism is not supported.
 """
 
@@ -34,13 +35,10 @@ from vllm.models.deepseek_v41.attention import (
 )
 from vllm.models.deepseek_v41.common.ops import compute_global_topk_indices_and_lens
 from vllm.models.deepseek_v41.compressor import DeepseekCompressor
-from vllm.models.deepseek_v41.nvidia.flashmla import (
-    DeepseekSparseSWAFlashMLABackend,
-    DeepseekSparseSWAFlashMLAMetadataBuilder,
-)
+from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekSparseSWAFlashMLABackend
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLABackend,
-    DeepseekV4FlashMLAMetadata,
+    DeepseekV4SparseMLABackend,
 )
 from vllm.platforms.interface import DeviceCapability
 
@@ -50,31 +48,24 @@ from .quantize import store_compressed_records
 from .sparse_mla import sparse_mla
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 
 
-class AmpereSWAMetadataBuilder(DeepseekSparseSWAFlashMLAMetadataBuilder):
-    """SWA metadata without FlashMLA's tile-scheduler plans."""
+class AmpereSWABackend(DeepseekSparseSWAFlashMLABackend):
+    """The SWA cache backend of the SM80 layer, without FlashMLA's
+    tile-scheduler plans."""
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return False
 
     def build_tile_scheduler(self, num_decode_tokens: int) -> dict[str, Any]:
         """No plans: the base builds none for a step without decode tokens."""
         return super().build_tile_scheduler(0)
 
 
-class AmpereSWABackend(DeepseekSparseSWAFlashMLABackend):
-    """The SWA cache backend of the SM80 layer."""
-
-    @classmethod
-    def supports_pcp(cls) -> bool:
-        return False
-
-    @staticmethod
-    def get_builder_cls() -> type[AmpereSWAMetadataBuilder]:
-        return AmpereSWAMetadataBuilder
-
-
 class AmpereSparseMLABackend(DeepseekV4FlashMLABackend):
-    """The compressed-cache backend of the SM80 layer: FlashMLA's metadata
+    """The compressed-cache backend of the SM80 layer: FlashMLA's state
     and paging, with the NVFP4 compressed record."""
 
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -108,9 +99,11 @@ class AmpereCompressor(DeepseekCompressor):
         """Publish the group-boundary latents as NVFP4 compressed records."""
         if latent is None:
             return
-        attn_metadata = get_forward_context().attn_metadata
-        assert isinstance(attn_metadata, dict)
-        slot_mapping = cast(Any, attn_metadata[self.k_cache_prefix]).slot_mapping
+        attn_backends = get_forward_context().attn_backends
+        assert not isinstance(attn_backends, list)
+        k_cache_backend = cast(Any, (attn_backends or {}).get(self.k_cache_prefix))
+        assert k_cache_backend is not None
+        slot_mapping = k_cache_backend.slot_mapping
         kv_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
         store_compressed_records(
             latent,
@@ -180,61 +173,62 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         output: torch.Tensor,
     ) -> None:
         """Sparse MLA of every token over its window and selected keys."""
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
-            # Profile run: no metadata and nothing to read.
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
+            # Profile run: no attention state and nothing to read.
             output.zero_()
             return
-        swa_metadata = cast(
-            "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
+        assert isinstance(attn_backends, dict)
+        swa_backend = cast(
+            "DeepseekSparseSWABackend", attn_backends[self.swa_cache_layer.prefix]
         )
-        compressed_metadata = (
+        mla_backend = (
             cast(
-                DeepseekV4FlashMLAMetadata, attn_metadata[self.compressed_cache_prefix]
+                DeepseekV4SparseMLABackend, attn_backends[self.compressed_cache_prefix]
             )
             if self.compressed_cache_prefix is not None
             else None
         )
-        num_decode = swa_metadata.num_decode_tokens
-        num_prefill = swa_metadata.num_prefill_tokens
+        num_decode = swa_backend.num_decode_tokens
+        num_prefill = swa_backend.num_prefill_tokens
         output[num_decode + num_prefill :].zero_()
         segments = []
         if num_decode > 0:
-            assert swa_metadata.decode_swa_indices is not None
-            assert swa_metadata.decode_swa_lens is not None
+            assert swa_backend.decode_swa_indices is not None
+            assert swa_backend.decode_swa_lens is not None
             segments.append(
                 (
                     0,
                     num_decode,
-                    swa_metadata.decode_swa_indices.view(num_decode, -1),
-                    swa_metadata.decode_swa_lens,
+                    swa_backend.decode_swa_indices.view(num_decode, -1),
+                    swa_backend.decode_swa_lens,
                 )
             )
         if num_prefill > 0:
-            assert swa_metadata.prefill_swa_indices is not None
-            assert swa_metadata.prefill_swa_lens is not None
+            assert swa_backend.prefill_swa_indices is not None
+            assert swa_backend.prefill_swa_lens is not None
             segments.append(
                 (
                     num_decode,
                     num_prefill,
-                    swa_metadata.prefill_swa_indices.view(num_prefill, -1),
-                    swa_metadata.prefill_swa_lens,
+                    swa_backend.prefill_swa_indices.view(num_prefill, -1),
+                    swa_backend.prefill_swa_lens,
                 )
             )
         for start, count, swa_indices, swa_lens in segments:
             rows = slice(start, start + count)
             compressed_cache = compressed_indices = compressed_lens = None
-            if compressed_metadata is not None:
+            if mla_backend is not None:
                 assert self.topk_indices_buffer is not None
-                assert swa_metadata.token_to_req_indices is not None
-                assert swa_metadata.is_valid_token is not None
+                assert swa_backend.token_to_req_indices is not None
+                assert swa_backend.is_valid_token is not None
                 compressed_indices, compressed_lens = (
                     compute_global_topk_indices_and_lens(
                         self.topk_indices_buffer[rows],
-                        swa_metadata.token_to_req_indices[rows],
-                        compressed_metadata.block_table,
-                        compressed_metadata.block_size // self.compress_ratio,
-                        swa_metadata.is_valid_token[rows],
+                        swa_backend.token_to_req_indices[rows],
+                        mla_backend.block_table,
+                        mla_backend.block_size // self.compress_ratio,
+                        swa_backend.is_valid_token[rows],
                     )
                 )
                 compressed_cache = self._compressed_kv_cache()

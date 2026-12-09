@@ -14,7 +14,11 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 from vllm.model_executor.layers.mhc import hc_contract, hc_expand
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    KpoolTailBackend,
+)
 
 from ..linear import planned_step
 from ..policy import Policy
@@ -55,30 +59,30 @@ def _swap(obj, name: str, value):
 class Step(NamedTuple):
     q: int  # tokens per request
     positions: torch.Tensor
-    metadata: dict[str, Any]  # by layer name
+    attn_backends: dict[str, AttentionBackend]
 
 
-def is_decode(md, q: int, b: int) -> bool:
+def is_decode(backend, q: int, b: int) -> bool:
     """Whether one layer's metadata is a pure decode (q = 1) or a uniform verify of
     b tokens. FULL graphs pad whole requests, so every row verifies q tokens.
 
     The DSA indexer metadata files q-token verify rows either as decodes or as
     short prefills (the stock indexer runs them that way inside FULL verify
     graphs too); both are uniform verify steps."""
-    if q > 1 and isinstance(md, DeepseekV32IndexerMetadata):
-        if md.num_prefills:
-            rows = md.num_prefills * q
-            return not md.num_decodes and rows == md.num_prefill_tokens == b
-        return md.num_decode_tokens == md.num_decodes * q == b
-    if md.num_prefills:
+    if q > 1 and isinstance(backend, (DeepseekV32IndexerBackend, KpoolTailBackend)):
+        if backend.num_prefills:
+            rows = backend.num_prefills * q
+            return not backend.num_decodes and rows == backend.num_prefill_tokens == b
+        return backend.num_decode_tokens == backend.num_decodes * q == b
+    if backend.num_prefills:
         return False
     if q == 1:
-        return not getattr(md, "num_spec_decodes", 0)
-    if not hasattr(md, "num_spec_decodes"):
-        return md.num_decode_tokens == md.num_decodes * q == b
-    rows, tokens = md.spec_state_indices_tensor, md.num_spec_decode_tokens
+        return not getattr(backend, "num_spec_decodes", 0)
+    if not hasattr(backend, "num_spec_decodes"):
+        return backend.num_decode_tokens == backend.num_decodes * q == b
+    rows, tokens = backend.spec_state_indices_tensor, backend.num_spec_decode_tokens
     full = rows is not None and rows.shape[0] * q == b
-    return full and not md.num_decodes and tokens == md.num_spec_decodes * q
+    return full and not backend.num_decodes and tokens == backend.num_spec_decodes * q
 
 
 def _fp32_scales(scale: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -318,8 +322,8 @@ class LayerStages:
         partial = self.partial(x.shape[0])
         stage = self.kda.get(layer.layer_idx)
         if stage is not None and stage.supports(x.shape[0], step.q):
-            md = step.metadata[layer.self_attn.prefix]
-            return stage.run(x, md, step.q, reduce=not partial), partial
+            backend = step.attn_backends[layer.self_attn.prefix]
+            return stage.run(x, backend, step.q, reduce=not partial), partial
         o_proj = layer.self_attn.o_proj
         with _override(o_proj, "reduce_results", False, partial):
             return layer.self_attn(hidden_states=x, positions=step.positions), partial
@@ -589,12 +593,12 @@ class SpecializedDecode(LayerStages):
         if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             logger.info_once("Specialized decode skips a PIECEWISE %d-token capture", b)
             return None
-        by_layer = context.attn_metadata
-        if not isinstance(by_layer, dict) or not by_layer:
+        attn_backends = context.attn_backends
+        if not isinstance(attn_backends, dict) or not attn_backends:
             return None
-        rows: list[Any] = list(by_layer.values())
-        q = self.q if any(getattr(md, "num_spec_decodes", 0) for md in rows) else 1
-        bad = next((md for md in rows if not is_decode(md, q, b)), None)
+        rows: list[Any] = list(attn_backends.values())
+        q = self.q if any(getattr(r, "num_spec_decodes", 0) for r in rows) else 1
+        bad = next((r for r in rows if not is_decode(r, q, b)), None)
         if b % q or bad is not None:
             if bad is not None:
                 fields = (
@@ -620,7 +624,7 @@ class SpecializedDecode(LayerStages):
                 )
             return None
         logger.info_once("GLM-5.3-Flash specialized decode captures %d-token steps", b)
-        return Step(q, positions, by_layer)
+        return Step(q, positions, attn_backends)
 
     def layer(self, layer, x, partial, residual, post, comb, step: Step):
         """`Glm5NextDecoderLayer.forward` for a decode step (mHC, no SP).

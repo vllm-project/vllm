@@ -163,10 +163,10 @@ class MonoProbe:
         lens = sorted(lens)
 
         def decode_only(layer) -> bool:
-            md = get_forward_context().attn_metadata
-            if not isinstance(md, dict):
+            attn_backends = get_forward_context().attn_backends
+            if not isinstance(attn_backends, dict):
                 return False
-            swa = md.get(layer.attn.swa_cache_layer.prefix)
+            swa = attn_backends.get(layer.attn.swa_cache_layer.prefix)
             return swa is not None and swa.num_prefills == 0  # type: ignore[attr-defined]
 
         def keys(layer_id, pos):

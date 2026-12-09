@@ -52,7 +52,7 @@ CUDA graph capture, so its Python chooses the path at every step; a FULL graph
 replays the path of its capture, a decode step.
 """
 
-import dataclasses
+import copy
 
 import torch
 
@@ -63,7 +63,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     as_fp32_logits,
     kv_cache_as_quant_view,
-    sparse_attn_indexer,
+    sparse_attn_indexer_with_backend,
 )
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Indexer,
@@ -84,7 +84,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerBackend,
     DeepseekV41IndexerBackend,
 )
 
@@ -132,10 +132,10 @@ def dsv41_hopper_sparse_attn_indexer(
     two-level calls on steps of only decode rows bound their candidate work
     by each row's length (`_candidate_source`, `_compact_consumer`), and
     whose other calls score only this rank's prefill rows on a split step."""
-    attn_metadata = get_forward_context().attn_metadata
-    layer_name = _resolve_layer_name(k_cache_prefix)
-    meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
-    if not isinstance(attn_metadata, dict):
+    attn_backends = get_forward_context().attn_backends
+    assert not isinstance(attn_backends, list)
+    indexer_backend = (attn_backends or {}).get(_resolve_layer_name(k_cache_prefix))
+    if indexer_backend is None:
         # The memory profile's dummy run, which never reaches the exchange.
         reserve_exchange_memory(topk_indices_buffer, hidden_states.device)
     if (
@@ -147,11 +147,11 @@ def dsv41_hopper_sparse_attn_indexer(
         and dcp_world_size == 1
         and topk_backend == "auto"
         and not mqa_logits_use_mx_scales()
-        and isinstance(meta, DeepseekV32IndexerMetadata)
+        and isinstance(indexer_backend, DeepseekV32IndexerBackend)
     ):
         if candidate_write:
             done = _candidate_source(
-                meta,
+                indexer_backend,
                 hidden_states.shape[0],
                 kv_cache,
                 q_quant,
@@ -166,7 +166,7 @@ def dsv41_hopper_sparse_attn_indexer(
             )
         else:
             done = _compact_consumer(
-                meta,
+                indexer_backend,
                 hidden_states.shape[0],
                 kv_cache,
                 q_quant,
@@ -181,58 +181,54 @@ def dsv41_hopper_sparse_attn_indexer(
     row_shard = None
     if (
         candidate_blocks is None
-        and isinstance(meta, DeepseekV32IndexerMetadata)
-        and meta.prefill is not None
+        and isinstance(indexer_backend, DeepseekV32IndexerBackend)
+        and indexer_backend.prefill is not None
     ):
-        row_shard = PrefillRowShard.from_metadata(meta.prefill, meta.num_decode_tokens)
-    if row_shard is not None:
-        # The stock op reads this layer's metadata from the forward context:
-        # give it this rank's rows for the call.
-        assert isinstance(attn_metadata, dict) and meta is not None
-        assert meta.prefill is not None
-        attn_metadata[layer_name] = dataclasses.replace(
-            meta, prefill=row_shard.narrow_prefill(meta.prefill)
+        row_shard = PrefillRowShard.from_metadata(
+            indexer_backend.prefill, indexer_backend.num_decode_tokens
         )
-    try:
-        sparse_attn_indexer(
-            hidden_states,
-            k_cache_prefix,
-            kv_cache,
-            q_quant,
-            q_scale,
-            k,
-            weights,
-            quant_block_size,
-            scale_fmt,
-            topk_tokens,
-            head_dim,
-            max_model_len,
-            total_seq_lens,
-            topk_indices_buffer,
-            skip_k_cache_insert,
-            use_pcp,
-            pcp_shard_decode_requests,
-            dense_mha_metadata_layer_name,
-            use_fp4_cache,
-            dcp_rank,
-            dcp_world_size,
-            cp_kv_cache_interleave_size,
-            skip_topk_buffer_clear,
-            candidate_blocks=candidate_blocks,
-            candidate_block_size=candidate_block_size,
-            candidate_write=candidate_write,
-            topk_backend=topk_backend,
-        )
-    finally:
         if row_shard is not None:
-            attn_metadata[layer_name] = meta
+            # Score only this rank's prefill rows.
+            rank_backend = copy.copy(indexer_backend)
+            rank_backend.prefill = row_shard.narrow_prefill(indexer_backend.prefill)
+            indexer_backend = rank_backend
+    sparse_attn_indexer_with_backend(
+        indexer_backend,
+        hidden_states,
+        k_cache_prefix,
+        kv_cache,
+        q_quant,
+        q_scale,
+        k,
+        weights,
+        quant_block_size,
+        scale_fmt,
+        topk_tokens,
+        head_dim,
+        max_model_len,
+        total_seq_lens,
+        topk_indices_buffer,
+        skip_k_cache_insert,
+        use_pcp,
+        pcp_shard_decode_requests,
+        dense_mha_metadata_layer_name,
+        use_fp4_cache,
+        dcp_rank,
+        dcp_world_size,
+        cp_kv_cache_interleave_size,
+        skip_topk_buffer_clear,
+        candidate_blocks=candidate_blocks,
+        candidate_block_size=candidate_block_size,
+        candidate_write=candidate_write,
+        topk_backend=topk_backend,
+    )
     if row_shard is not None:
         row_shard.exchange_topk(topk_indices_buffer, topk_tokens)
     return topk_indices_buffer
 
 
 def _candidate_source(
-    meta: DeepseekV32IndexerMetadata,
+    indexer_backend: DeepseekV32IndexerBackend,
     num_tokens: int,
     kv_cache: torch.Tensor,
     q_fp8: torch.Tensor,
@@ -248,10 +244,14 @@ def _candidate_source(
     """The source's top-k and candidate blocks of a step of only decode rows,
     as vLLM's op computes them but for the length-bounded block selection;
     False (nothing written) for any other step."""
-    decode = meta.decode
-    if meta.num_prefills > 0 or meta.num_decodes == 0 or decode is None:
+    decode = indexer_backend.decode
+    if (
+        indexer_backend.num_prefills > 0
+        or indexer_backend.num_decodes == 0
+        or decode is None
+    ):
         return False
-    rows = meta.num_decode_tokens
+    rows = indexer_backend.num_decode_tokens
     batch_size = decode.decode_lens.shape[0]
     seq_lens = decode.seq_lens[:batch_size]
     candidates = candidate_blocks[:rows]
@@ -297,13 +297,13 @@ def _candidate_source(
         next_n,
         topk_indices_buffer[:rows, :topk_tokens],
         topk_tokens,
-        meta.max_seq_len,
+        indexer_backend.max_seq_len,
     )
     return True
 
 
 def _compact_consumer(
-    meta: DeepseekV32IndexerMetadata,
+    indexer_backend: DeepseekV32IndexerBackend,
     num_tokens: int,
     kv_cache: torch.Tensor,
     q_fp8: torch.Tensor,
@@ -315,10 +315,14 @@ def _compact_consumer(
 ) -> bool:
     """A consumer's top-k of a step of only decode rows, from its candidate
     keys; False (nothing written) for any other step."""
-    decode = meta.decode
-    if meta.num_prefills > 0 or meta.num_decodes == 0 or decode is None:
+    decode = indexer_backend.decode
+    if (
+        indexer_backend.num_prefills > 0
+        or indexer_backend.num_decodes == 0
+        or decode is None
+    ):
         return False
-    rows = meta.num_decode_tokens
+    rows = indexer_backend.num_decode_tokens
     batch_size = decode.decode_lens.shape[0]
     seq_lens = decode.seq_lens[:batch_size]
     # As vLLM's op: a padded decode layout (short prefills counted as

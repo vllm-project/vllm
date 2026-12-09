@@ -218,7 +218,7 @@ def _weights_out(layer, m: int, device) -> torch.Tensor:
 # ---------------------------------------------------------------- compressor
 
 
-def compress_insert(compressor, kv_score, positions, md) -> bool:
+def compress_insert(compressor, kv_score, positions, backends) -> bool:
     """Everything after the compressor GEMM of a kv-source layer in one launch;
     True if it ran."""
     from amd_kernels.attention import compressor_insert, compressor_insert_blocker
@@ -229,20 +229,20 @@ def compress_insert(compressor, kv_score, positions, md) -> bool:
     n = kv_score.shape[0]
     if st.wk is None or not decode_rows(n):
         return False
-    main_md = md[compressor.k_cache_prefix]
-    idx_md = md[indexer.k_cache.prefix]
+    main_backend = backends[compressor.k_cache_prefix]
+    idx_backend = backends[indexer.k_cache.prefix]
     if compressor.compress_ratio == 2:
-        state_md = md[compressor.state_cache.prefix]
-        ring, ring_slots = compressor.state_cache.kv_cache, state_md.slot_mapping
-        query_start_loc = state_md.query_start_loc
-        token_to_req = state_md.token_to_req_indices
+        state_backend = backends[compressor.state_cache.prefix]
+        ring, ring_slots = compressor.state_cache.kv_cache, state_backend.slot_mapping
+        query_start_loc = state_backend.query_start_loc
+        token_to_req = state_backend.token_to_req_indices
     else:
-        ring, ring_slots = None, main_md.slot_mapping
+        ring, ring_slots = None, main_backend.slot_mapping
         query_start_loc = token_to_req = None
     # padded rows past the slot mappings carry no group boundary
-    n = min(n, main_md.slot_mapping.numel(), idx_md.slot_mapping.numel())
+    n = min(n, main_backend.slot_mapping.numel(), idx_backend.slot_mapping.numel())
     n = min(n, ring_slots.numel())
-    main_slots, idx_slots = main_md.slot_mapping[:n], idx_md.slot_mapping[:n]
+    main_slots, idx_slots = main_backend.slot_mapping[:n], idx_backend.slot_mapping[:n]
     if any(
         t.dtype != torch.int64 or not t.is_contiguous()
         for t in (positions, ring_slots, main_slots, idx_slots)
@@ -278,23 +278,23 @@ def compress_insert(compressor, kv_score, positions, md) -> bool:
 # ---------------------------------------------------------------- rope_insert
 
 
-def rope_insert(layer, q, kv, positions, attn_metadata) -> torch.Tensor | None:
+def rope_insert(layer, q, kv, positions, attn_backends) -> torch.Tensor | None:
     """fp8 q `[T, H, D]`, having inserted the fp8 KV rows; None for the stock
     kernel."""
     from amd_kernels.attention import rope_fp8_kv_insert, rope_fp8_kv_insert_blocker
 
     if not layer.akr.rope_insert or not decode_rows(q.shape[0]):
         return None
-    swa_md = attn_metadata.get(layer.swa_cache_layer.prefix)
+    swa_backend = attn_backends.get(layer.swa_cache_layer.prefix)
     cache = layer.swa_cache_layer.kv_cache
     if (
-        swa_md is None
+        swa_backend is None
         or cache.dtype != torch.float8_e4m3fn
         or q.dtype != torch.bfloat16
         or not q.is_contiguous()
         or not kv.is_contiguous()
-        or swa_md.slot_mapping.numel() < q.shape[0]
-        or swa_md.slot_mapping.dtype != torch.int64
+        or swa_backend.slot_mapping.numel() < q.shape[0]
+        or swa_backend.slot_mapping.dtype != torch.int64
     ):
         return None
     q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
@@ -303,7 +303,7 @@ def rope_insert(layer, q, kv, positions, attn_metadata) -> torch.Tensor | None:
         kv,
         q_fp8,
         cache,
-        swa_md.slot_mapping,
+        swa_backend.slot_mapping,
         positions,
         layer.rotary_emb.cos_sin_cache,
         layer._flashinfer_fp8_kv_scale,

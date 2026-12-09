@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DeepSeek-V4.1 indexer metadata on SM80.
+"""The DeepSeek-V4.1 indexer state on SM80.
 
-Each step, the indexer metadata builder tells the indexer which tokens are
-decodes and which are prefills, which compressed keys each one may score,
-and where the key cache pages of each request are. The stock builder also
-plans DeepGEMM's paged-logits schedule for every decode step, and DeepGEMM
-has no SM80 kernels (a vLLM install bundles it, so it is present but fails).
-This builder keeps the stock one's state and its prefill chunk planning, and
-builds the decode part the SM80 logits kernel reads:
+Each step, the indexer backend tells the indexer which tokens are decodes and
+which are prefills, which compressed keys each one may score, and where the
+key cache pages of each request are. The stock backend also plans DeepGEMM's
+paged-logits schedule for every decode step, and DeepGEMM has no SM80
+kernels (a vLLM install bundles it, so it is present but fails). This backend
+keeps the stock one's state and its prefill chunk planning, and builds the
+decode part the SM80 logits kernel reads:
 
 * one row per decode token, holding that token's causal compressed length
   and a copy of its request's block table (the stock flattening kernel);
@@ -21,19 +21,20 @@ K cache is always MXFP4 (`indexer_uses_fp4`).
 import torch
 
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
-from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
+    _use_flattening,
     build_prefill_chunk_metadata,
 )
-from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.metadata import _indexer_decode_metadata_kernel
+from vllm.v1.attention.ops.shardq import ShardQSplit
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from . import indexer_uses_fp4
 from .row_shard import (
@@ -52,88 +53,61 @@ logger = init_logger(__name__)
 _ROW_SHARD_MIN_WORK = 1 << 22
 
 
-class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
-    """The stock indexer metadata on the MXFP4 cache, with one decode row per
-    token and no DeepGEMM schedule."""
+class AmpereIndexerBackend(DeepseekV41IndexerBackend):
+    """The index K cache backend of the SM80 layer: the stock indexer state on
+    the MXFP4 cache, with one decode row per token and no DeepGEMM schedule."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
         if self.dcp_world_size > 1 or self.use_pcp:
             raise NotImplementedError(
                 "The DeepSeek-V4.1 SM80 indexer supports no context parallelism."
             )
-        self.indexer_uses_fp4 = indexer_uses_fp4(self.vllm_config)
-        # The fused MQA+top-k kernel takes no MXFP4 cache.
-        self.fused_mqa_topk_eligible = False
         logger.info_once("DSA indexer on SM80: MXFP4 cache, one decode row per token")
 
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> DeepseekV32IndexerMetadata:
-        """Decode rows per token, stock prefill chunks."""
-        m = common_attn_metadata
-        num_tokens = m.num_actual_tokens
-        # As in the stock builder, an index cache without compression (a layer
-        # of compress ratio 1) keeps the token slots.
-        slot_mapping = m.slot_mapping
-        if self.compress_ratio > 1:
-            slot_mapping = get_compressed_slot_mapping(
-                num_tokens,
-                m.slot_mapping,
-                m.query_start_loc,
-                m.seq_lens,
-                m.block_table_tensor,
-                self.kv_cache_spec.num_states,
-                self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
-            )
-        metadata = DeepseekV32IndexerMetadata(
-            seq_lens=m.seq_lens,
-            max_seq_len=m.max_seq_len,
-            slot_mapping=slot_mapping,
-            num_decodes=0,
-            num_decode_tokens=0,
-            num_prefills=0,
-            num_prefill_tokens=0,
-            block_table=m.block_table_tensor,
-        )
-        if num_tokens == 0:
-            return metadata
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                m, decode_threshold=self.decode_threshold, require_uniform=False
-            )
-        )
-        metadata.num_decodes = num_decodes
-        metadata.num_decode_tokens = num_decode_tokens
-        metadata.num_prefills = num_prefills
-        metadata.num_prefill_tokens = num_prefill_tokens
-        if num_prefills > 0:
-            metadata.prefill = self._build_prefill(m, num_decodes, num_prefills)
-        if num_decodes > 0:
-            metadata.decode = self._build_decode(m, num_decodes, num_decode_tokens)
-        return metadata
+    def _indexer_uses_fp4(self) -> bool:
+        # MXFP4 also rules out the fused MQA+top-k kernel.
+        return indexer_uses_fp4(self.vllm_config)
+
+    def _uses_flattening(self) -> bool:
+        return True
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # The stock support level; one decode row per token does not change it.
+        if self.supports_varlen or _use_flattening(self.vllm_config):
+            return AttentionCGSupport.ALWAYS
+        return AttentionCGSupport.UNIFORM_BATCH
 
     def _build_prefill(
-        self, m: CommonAttentionMetadata, num_decodes: int, num_prefills: int
+        self,
+        cm: CommonAttentionMetadata,
+        num_decodes: int,
+        num_prefills: int,
+        split: ShardQSplit | None,
     ) -> RowShardedPrefillMetadata:
         """The stock prefill chunks under the logits budget, and the TP row
         shares once the step's scoring work reaches `_ROW_SHARD_MIN_WORK`."""
-        compressed_seq_lens = m.seq_lens // self.compress_ratio
+        compressed_seq_lens = cm.seq_lens // self.compress_ratio
         # An upper bound for async-spec extend rows, exact for prefill rows.
-        assert m.seq_lens_cpu_upper_bound is not None
-        seq_lens_cpu = m.seq_lens_cpu_upper_bound
+        assert cm.seq_lens_cpu_upper_bound is not None
+        seq_lens_cpu = cm.seq_lens_cpu_upper_bound
         compressed_seq_lens_cpu = seq_lens_cpu // self.compress_ratio
         query_lens_cpu = torch.diff(
-            m.query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
+            cm.query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
         )
-        chunk_specs = self._split_indexer_prefill_chunks(
-            self._prefill_split_seq_lens(compressed_seq_lens_cpu[num_decodes:]),
+        assert split is None
+        chunk_specs = self._split_prefill_chunks(
+            compressed_seq_lens_cpu[num_decodes:],
             query_lens_cpu,
-            self.max_prefill_buffer_size,
             envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
             request_offset=num_decodes,
         )
@@ -142,12 +116,12 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             chunk = build_prefill_chunk_metadata(
                 req_slice.start,
                 req_slice.stop,
-                m.query_start_loc,
-                m.query_start_loc_cpu,
-                m.seq_lens,
+                cm.query_start_loc,
+                cm.query_start_loc_cpu,
+                cm.seq_lens,
                 compressed_seq_lens,
                 compressed_seq_lens_cpu,
-                m.block_table_tensor,
+                cm.block_table_tensor,
                 self.compress_ratio,
                 query_slice=query_slice,
                 skip_kv_gather=query_slice.start > 0,
@@ -178,11 +152,11 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         )
 
     def _build_decode(
-        self, m: CommonAttentionMetadata, num_decodes: int, num_decode_tokens: int
+        self, cm: CommonAttentionMetadata, num_decodes: int, num_decode_tokens: int
     ) -> DeepSeekV32IndexerDecodeMetadata:
         """One row per decode token: its causal compressed length (zero for a
         CUDA-graph padding row) and its request's block table."""
-        block_table = m.block_table_tensor
+        block_table = cm.block_table_tensor
         capacity = self.decode_seq_lens_buffer.numel()
         # Token programs fill the rows; the others zero the lengths past them.
         grid = max(
@@ -190,8 +164,8 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             num_decode_tokens + triton.cdiv(capacity - num_decode_tokens, 256),
         )
         _indexer_decode_metadata_kernel[(grid,)](
-            m.query_start_loc,
-            m.seq_lens,
+            cm.query_start_loc,
+            cm.seq_lens,
             block_table,
             self.decode_seq_lens_buffer,
             self.expanded_block_table_buffer,
@@ -208,7 +182,7 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         )
         seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
         seq_lens //= self.compress_ratio
-        decode_lens_cpu = torch.diff(m.query_start_loc_cpu[: num_decodes + 1])
+        decode_lens_cpu = torch.diff(cm.query_start_loc_cpu[: num_decodes + 1])
         max_decode_len = int(decode_lens_cpu.max().item())
         uniform = max_decode_len == int(decode_lens_cpu.min().item())
         if self.use_adaptive_verification:
@@ -227,18 +201,15 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             write_max_decode_len=max_decode_len,
         )
 
-    def update_draft_decode_metadata(
-        self, metadata: DeepseekV32IndexerMetadata
-    ) -> None:
+    def update_draft_decode(self) -> None:
         """The stock draft-step update (one token per request), without the
         DeepGEMM schedule."""
-        decode = metadata.decode
-        if decode is None or metadata.num_decode_tokens == 0:
+        decode = self.decode
+        if decode is None or self.num_decode_tokens == 0:
             return
-        num_tokens = metadata.num_decode_tokens
-        assert metadata.num_prefills == 0 and metadata.num_decodes == num_tokens
-        assert metadata.block_table is not None
-        decode.block_table.copy_(metadata.block_table[:num_tokens])
+        num_tokens = self.num_decode_tokens
+        assert self.num_prefills == 0 and self.num_decodes == num_tokens
+        decode.block_table.copy_(self.block_table[:num_tokens])
         if decode.indices is not None:
             decode.indices.copy_(self.arange_buffer[:num_tokens])
         if decode.per_req_decode_lens is not None:
@@ -247,24 +218,16 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             num_tokens,
             self.arange_buffer[:num_tokens],
             self.arange_buffer[: num_tokens + 1],
-            metadata.seq_lens,
+            self.seq_lens,
             decode.block_table,
             self.kv_cache_spec.num_states,
             self.compress_ratio,
-            out=metadata.slot_mapping,
+            out=self.slot_mapping,
         )
         torch.div(
-            metadata.seq_lens,
+            self.seq_lens,
             self.compress_ratio,
             rounding_mode="floor",
             out=decode.seq_lens.view(-1),
         )
         decode.decode_lens.fill_(1)
-
-
-class AmpereIndexerBackend(DeepseekV41IndexerBackend):
-    """The index K cache backend of the SM80 layer."""
-
-    @staticmethod
-    def get_builder_cls() -> type[AmpereIndexerMetadataBuilder]:
-        return AmpereIndexerMetadataBuilder

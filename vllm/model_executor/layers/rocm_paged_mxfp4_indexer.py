@@ -5,7 +5,7 @@
 With `indexer_kv_dtype="mxfp4"` on gfx950, the model writes the indexer K
 cache in the order aiter's MQA-logits kernel reads (see
 `rocm_paged_mxfp4_cache_layout`), and the kernel scores the cache in place.
-Requires `RocmMxfp4IndexerMetadataBuilder` metadata.
+Requires a `RocmMxfp4IndexerBackend`.
 """
 
 import torch

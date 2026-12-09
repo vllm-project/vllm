@@ -5,8 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from typing import ClassVar, cast
+from typing import Any, ClassVar, Final, cast
 
 import torch
 from torch import nn
@@ -45,10 +44,10 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImplBase,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    decode_threshold,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -60,8 +59,8 @@ from vllm.v1.kv_cache_interface import (
     is_quantized_kv_cache,
 )
 
-from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
-from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
+from ..common.qsa import Qwen4ExpQSACommonBackend
+from ..common.qsa_indexer import QSAIndexerBackend, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_nvfp4 import qsa_store_nvfp4_cache
 from .qsa_indexer import QSAIndexer
@@ -133,47 +132,9 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
         return super().load_weights(remap_shards())
 
 
-@dataclass
-class Qwen4ExpQSAXPUMetadata(Qwen4ExpQSAMetadata):
-    # Decode requests lead the batch.
-    num_decode_tokens: int
-
-
-class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
-    """Order decodes first for separate decode and prefill launches."""
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> Qwen4ExpQSAXPUMetadata:
-        cm = common_attn_metadata
-        # Exact under adaptive verification, which trims drafts only on device.
-        _, _, num_decode_tokens, _ = split_decodes_and_prefills(
-            cm, decode_threshold=self.reorder_batch_threshold or 1
-        )
-        return Qwen4ExpQSAXPUMetadata(
-            num_actual_tokens=cm.num_actual_tokens,
-            max_query_len=cm.max_query_len,
-            block_table=cm.block_table_tensor,
-            slot_mapping=cm.slot_mapping,
-            num_decode_tokens=num_decode_tokens,
-        )
-
-
-class Qwen4ExpQSABackend(AttentionBackend):
-    """Full-attention backend used by the merged QSA owner."""
+class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
+    """Full-attention backend used by the merged QSA owner. Decodes lead the
+    batch, for separate decode and prefill launches."""
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
@@ -204,10 +165,6 @@ class Qwen4ExpQSABackend(AttentionBackend):
     def get_impl_cls() -> type[Qwen4ExpQSAImpl]:
         return Qwen4ExpQSAImpl
 
-    @staticmethod
-    def get_builder_cls() -> type[AttentionMetadataBuilder]:
-        return Qwen4ExpQSAXPUMetadataBuilder
-
     @classmethod
     def is_sparse(cls) -> bool:
         return True
@@ -216,8 +173,88 @@ class Qwen4ExpQSABackend(AttentionBackend):
     def supports_kv_connector(cls) -> bool:
         return False
 
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.decode_threshold: Final = decode_threshold(
+            vllm_config, kv_cache_spec, supports_spec_as_decode=True
+        )
 
-class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture)
+        assert self.decode_threshold is not None
+        # Exact under adaptive verification, which trims drafts only on device.
+        _, _, self.num_decode_tokens, _ = split_decodes_and_prefills(
+            common_attn_metadata, decode_threshold=self.decode_threshold
+        )
+
+    def forward_qsa(
+        self,
+        layer: Qwen4ExpQSAAttention,
+        impl: Qwen4ExpQSAImpl,
+        query: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        token_to_req: torch.Tensor,
+        output_gate: torch.Tensor,
+        block_indices: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        """Run sparse attention over the owner's indexer-selected K/V rows."""
+        num_tokens = self.num_actual_tokens
+        # No zero fill: the kernel writes every actual row (empty selections
+        # included), and padding rows only feed row-wise ops, never sampled
+        # outputs — same contract as the other attention backends.
+        if num_tokens == 0:
+            return
+
+        block_indices = block_indices[:num_tokens]
+        positions = positions[:num_tokens]
+        query = query[:num_tokens]
+        token_to_req = token_to_req[:num_tokens]
+        out = output[:num_tokens]
+        output_gate = output_gate[:num_tokens]
+        kv_cache = layer.kv_cache
+        num_decode_tokens = self.num_decode_tokens
+        impl.attend(
+            layer,
+            query[:num_decode_tokens],
+            kv_cache,
+            block_indices[:num_decode_tokens],
+            self.block_table,
+            token_to_req[:num_decode_tokens],
+            out[:num_decode_tokens],
+            output_gate[:num_decode_tokens],
+            positions=positions[:num_decode_tokens],
+        )
+        if num_decode_tokens == num_tokens:
+            return
+        prefill_rows = slice(num_decode_tokens, num_tokens)
+        impl.attend(
+            layer,
+            query[prefill_rows],
+            kv_cache,
+            block_indices[prefill_rows],
+            self.block_table,
+            token_to_req[prefill_rows],
+            out[prefill_rows],
+            output_gate[prefill_rows],
+            positions=positions[prefill_rows],
+        )
+
+
+class Qwen4ExpQSAImpl(AttentionImplBase):
     """Run paged sparse GQA with the QSA Triton kernel."""
 
     def __init__(
@@ -278,61 +315,6 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             layer._k_scale,
             layer._v_scale,
         )
-
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: Qwen4ExpQSAXPUMetadata,
-        output: torch.Tensor,
-        *,
-        token_to_req: torch.Tensor,
-        output_gate: torch.Tensor,
-        block_indices: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        """Run sparse attention over the owner's indexer-selected K/V rows."""
-        num_tokens = attn_metadata.num_actual_tokens
-        # No zero fill: the kernel writes every actual row (empty selections
-        # included), and padding rows only feed row-wise ops, never sampled
-        # outputs — same contract as the other attention backends.
-        if num_tokens == 0:
-            return output
-
-        block_indices = block_indices[:num_tokens]
-        positions = positions[:num_tokens]
-        query = query[:num_tokens]
-        token_to_req = token_to_req[:num_tokens]
-        out = output[:num_tokens]
-        output_gate = output_gate[:num_tokens]
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        self.attend(
-            layer,
-            query[:num_decode_tokens],
-            kv_cache,
-            block_indices[:num_decode_tokens],
-            attn_metadata.block_table,
-            token_to_req[:num_decode_tokens],
-            out[:num_decode_tokens],
-            output_gate[:num_decode_tokens],
-            positions=positions[:num_decode_tokens],
-        )
-        if num_decode_tokens == num_tokens:
-            return output
-        prefill_rows = slice(num_decode_tokens, num_tokens)
-        self.attend(
-            layer,
-            query[prefill_rows],
-            kv_cache,
-            block_indices[prefill_rows],
-            attn_metadata.block_table,
-            token_to_req[prefill_rows],
-            out[prefill_rows],
-            output_gate[prefill_rows],
-            positions=positions[prefill_rows],
-        )
-        return output
 
     def attend(
         self,
@@ -512,7 +494,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
             )
-        self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
 
@@ -615,10 +596,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         output: torch.Tensor,
         output_gate: torch.Tensor,
     ) -> None:
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if isinstance(attn_backends, list):
+            attn_backends = attn_backends[0]
+        if attn_backends is None:
             # Profiling/dummy run: the indexer allocates its selection scratch
             # on demand, so touch its peak here for the memory profiler (as
             # sparse_attn_indexer does): the prefill logits budget or the
@@ -644,20 +625,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
             output.zero_()
             return
-        main_metadata = cast(
-            Qwen4ExpQSAXPUMetadata,
-            metadata[self.layer_name],
-        )
+        backend = cast(Qwen4ExpQSABackend, attn_backends[self.layer_name])
         if self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
-        num_tokens = main_metadata.num_actual_tokens
-        indexer_metadata = cast(
-            QSAIndexerMetadata,
-            metadata[self.indexer.raw_key_cache.prefix],
+        num_tokens = backend.num_actual_tokens
+        indexer_backend = cast(
+            QSAIndexerBackend,
+            attn_backends[self.indexer.raw_key_cache.prefix],
         )
         main_kv_cache = self.kv_cache
-        slot_mapping = main_metadata.slot_mapping
+        slot_mapping = backend.slot_mapping
         selected = self.indexer(
             projected_qk,
             positions,
@@ -667,11 +645,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         positions_buffer = self.topk_positions_buffer
         if positions_buffer is None:
-            selected_positions = indexer_metadata.logical_positions[:num_tokens]
+            selected_positions = indexer_backend.logical_positions[:num_tokens]
         else:
             if not self.indexer.skip_topk:
                 positions_buffer[:num_tokens].copy_(
-                    indexer_metadata.logical_positions[:num_tokens]
+                    indexer_backend.logical_positions[:num_tokens]
                 )
             selected_positions = positions_buffer[:num_tokens]
         num_rows = slot_mapping.shape[0]
@@ -680,13 +658,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if query.dtype != self.q_dtype:
             query = query[:num_tokens].to(self.q_dtype)
-        self.impl.forward(
+        backend.forward_qsa(
             self,
+            self.impl,
             query,
-            self.kv_cache,
-            main_metadata,
             output,
-            token_to_req=indexer_metadata.token_to_req,
+            token_to_req=indexer_backend.token_to_req,
             output_gate=output_gate,
             block_indices=selected,
             positions=selected_positions,

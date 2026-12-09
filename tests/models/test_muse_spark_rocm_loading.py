@@ -292,6 +292,7 @@ def test_aiter_kv_workspace_only_for_cache_readers(
     monkeypatch, default_vllm_config, sharing, bypass
 ) -> None:
     from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backend import AttentionType, LayerConfig
     from vllm.v1.attention.backends.rocm_aiter_fa import (
         AiterFlashAttentionBackend,
         AiterFlashAttentionImpl,
@@ -309,7 +310,16 @@ def test_aiter_kv_workspace_only_for_cache_readers(
     layer.impl.alibi_slopes = None  # type: ignore[attr-defined]
     layer.impl.sinks = None  # type: ignore[attr-defined]
     layer.impl._fast_verify = False  # type: ignore[attr-defined]
-    layer.kv_sharing_target_layer_name = "source" if sharing else None
+    layer.layer_config = LayerConfig(
+        num_heads=1,
+        num_kv_heads=1,
+        head_size=64,
+        head_size_v=64,
+        scale=1.0,
+        attn_type=AttentionType.DECODER,
+        kv_cache_dtype="auto",
+        kv_sharing_target_layer_name="source" if sharing else None,
+    )
     layer.kv_cache_update_bypass = bypass
     monkeypatch.setattr(
         default_vllm_config.compilation_config,

@@ -20,7 +20,6 @@ import pytest
 import torch
 
 from tests.utils import create_new_process_for_each_test
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm import _custom_ops as ops
 from vllm.models.deepseek_v4.common.ops import (
     dequantize_and_gather_k_cache,
@@ -1265,15 +1264,25 @@ def test_v41_rope_insert_plain_row(compress_ratio: int, store_fp8: bool):
         )
 
 
+def _compressor_state(**state):
+    """A `CompressorBackend` holding `state` as its step state, without a
+    config to construct it from."""
+    from vllm.models.deepseek_v41.compressor import CompressorBackend
+
+    backend = object.__new__(CompressorBackend)
+    vars(backend).update(state)
+    return backend
+
+
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
 def test_v41_compressor_metadata_maps_tokens_to_their_ring():
     """The ring group's generic slot mapping is disabled (all PAD), so the
-    builder must map every real token to `ring_block * capacity + pos %
+    backend must map every real token to `ring_block * capacity + pos %
     capacity`. Padding tokens and requests on the null block (block 0, as in
     dummy batches) must stay at PAD."""
     from unittest.mock import MagicMock
 
-    from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
+    from vllm.models.deepseek_v41.compressor import CompressorBackend
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -1289,7 +1298,7 @@ def test_v41_compressor_metadata_maps_tokens_to_their_ring():
         dtype=torch.float32,
     )
     device = torch.device("cuda")
-    builder = CompressorMetadataBuilder(spec, ["state"], vllm_config, device)
+    metadata = CompressorBackend(spec, ["state"], vllm_config, device)
 
     # Three requests: 3 tokens at positions 13..15 on ring block 5, 2 tokens
     # at positions 7..8 on ring block 2, then 2 tokens on the null block;
@@ -1309,7 +1318,7 @@ def test_v41_compressor_metadata_maps_tokens_to_their_ring():
         slot_mapping=torch.full((10,), -1, dtype=torch.int64, device=device),
         positions=positions,
     )
-    metadata = builder.build(0, common)
+    metadata.prepare(common)
 
     ring = [5 * 8 + 5, 5 * 8 + 6, 5 * 8 + 7, 2 * 8 + 7, 2 * 8 + 0]
     assert metadata.slot_mapping.tolist() == ring + [-1] * 5
@@ -1321,10 +1330,7 @@ def test_v41_compressor_metadata_maps_tokens_to_their_ring():
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio):
     from vllm.forward_context import ForwardContext, override_forward_context
-    from vllm.models.deepseek_v41.compressor import (
-        CompressorMetadata,
-        DeepseekCompressor,
-    )
+    from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 
     torch.manual_seed(0)
     device = "cuda"
@@ -1366,7 +1372,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
     )
     metadata = {
         "k_cache": SimpleNamespace(slot_mapping=main_slots),
-        "state": CompressorMetadata(
+        "state": _compressor_state(
             slot_mapping=ring_slots,
             query_start_loc=query_start_loc,
             token_to_req_indices=req_ids,
@@ -1396,9 +1402,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
 
     separate = (state.clone(), cache.clone())
     fused = (state.clone(), cache.clone())
-    with override_forward_context(
-        ForwardContext({}, legacy_attn_backends(metadata), {})
-    ):
+    with override_forward_context(ForwardContext({}, metadata, {})):
         reference = make_compressor(*separate)
         expected = DeepseekCompressor.forward(reference, raw, positions)
         DeepseekCompressor.insert_cache(reference, expected, positions, rotary)
@@ -1425,10 +1429,7 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache_dtype):
     from vllm.forward_context import ForwardContext, override_forward_context
-    from vllm.models.deepseek_v41.compressor import (
-        CompressorMetadata,
-        DeepseekCompressor,
-    )
+    from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 
     torch.manual_seed(0)
     device = "cuda"
@@ -1459,7 +1460,7 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     )
     metadata = {
         "k_cache": SimpleNamespace(slot_mapping=main_slots),
-        "state": CompressorMetadata(
+        "state": _compressor_state(
             slot_mapping=8 + positions % 8,
             query_start_loc=torch.tensor(
                 [0, num_tokens], dtype=torch.int32, device=device
@@ -1471,9 +1472,7 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     }
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(64, 64, device=device))
     raw = torch.randn(num_tokens, 512 * compress_ratio, device=device)
-    with override_forward_context(
-        ForwardContext({}, legacy_attn_backends(metadata), {})
-    ):
+    with override_forward_context(ForwardContext({}, metadata, {})):
         latent = DeepseekCompressor.forward(compressor, raw, positions, rotary)
 
     assert len(calls) == 1
@@ -1529,9 +1528,7 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
     )
     rows = torch.zeros(2, 4)
     positions = torch.arange(2)
-    with override_forward_context(
-        ForwardContext({}, legacy_attn_backends(metadata), {})
-    ):
+    with override_forward_context(ForwardContext({}, metadata, {})):
         DeepseekV4Attention._prepare_and_attn(
             attention, rows, rows, rows, None, rows, rows, positions, rows
         )
@@ -1582,7 +1579,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         "main": SimpleNamespace(slot_mapping=cache_slots),
         "index": SimpleNamespace(slot_mapping=cache_slots),
     }
-    context = ForwardContext({}, legacy_attn_backends(metadata), {})
+    context = ForwardContext({}, metadata, {})
     compressor = DeepseekCompressor.__new__(DeepseekCompressor)
     torch.nn.Module.__init__(compressor)
     compressor.pcp_size = 1
@@ -1693,10 +1690,6 @@ def test_v41_pcp_ring_links_match_request_positions(
 ):
     """Cross-chunk predecessors and open ring writes must belong to the request."""
     from vllm.models.deepseek_v41 import compressor as compressor_module
-    from vllm.models.deepseek_v41.compressor import (
-        CompressorMetadata,
-        CompressorMetadataBuilder,
-    )
     from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
@@ -1733,10 +1726,16 @@ def test_v41_pcp_ring_links_match_request_positions(
         if not local_segments:
             local_query_start.append(0)
         metadata_by_rank.append(
-            CompressorMetadata(
+            _compressor_state(
                 slot_mapping=slots,
                 query_start_loc=torch.tensor(local_query_start, dtype=torch.int32),
                 token_to_req_indices=torch.empty(0, dtype=torch.int32),
+                capacity=capacity,
+                tail_size=1,
+                device=torch.device("cpu"),
+                vllm_config=SimpleNamespace(
+                    scheduler_config=SimpleNamespace(max_num_seqs=len(lengths))
+                ),
             )
         )
         positions_by_rank.append(positions)
@@ -1754,14 +1753,6 @@ def test_v41_pcp_ring_links_match_request_positions(
         "get_pcp_group",
         lambda: SimpleNamespace(all_gather=all_gather),
     )
-    builder = SimpleNamespace(
-        capacity=capacity,
-        tail_size=1,
-        device=torch.device("cpu"),
-        vllm_config=SimpleNamespace(
-            scheduler_config=SimpleNamespace(max_num_seqs=len(lengths))
-        ),
-    )
     expected_rows = {
         block: max(key for key in gathered_keys if key >> 32 == block)
         for block in blocks
@@ -1773,9 +1764,7 @@ def test_v41_pcp_ring_links_match_request_positions(
     ]
     for metadata, positions in zip(metadata_by_rank, positions_by_rank):
         num_reqs = metadata.query_start_loc.numel() - 1
-        CompressorMetadataBuilder._link_pcp_chunks(
-            builder, metadata, num_reqs, positions
-        )
+        metadata._link_pcp_chunks(num_reqs, positions)
         assert metadata.prev_row_indices is not None
         assert metadata.gather_tokens is not None
         assert metadata.ring_write_slots is not None
@@ -1805,7 +1794,7 @@ def test_v41_pcp_ring_links_match_request_positions(
 
 def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatch):
     from vllm.models.deepseek_v41 import compressor as compressor_module
-    from vllm.models.deepseek_v41.compressor import CompressorMetadataBuilder
+    from vllm.models.deepseek_v41.compressor import CompressorBackend
 
     monkeypatch.setattr(
         compressor_module,
@@ -1813,8 +1802,8 @@ def _build_pcp_ring_metadata(ranks, all_gather, spec, config, device, monkeypatc
         lambda: SimpleNamespace(all_gather=all_gather),
     )
     for local in ranks:
-        builder = CompressorMetadataBuilder(spec, ["ring"], config, device)
-        local.metadata = builder.build(0, local.common)
+        local.metadata = CompressorBackend(spec, ["ring"], config, device)
+        local.metadata.prepare(local.common)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
@@ -1969,9 +1958,7 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
                 norm=SimpleNamespace(weight=norm),
                 state_cache=SimpleNamespace(prefix="ring", kv_cache=rank_states[rank]),
             )
-            context = ForwardContext(
-                {}, legacy_attn_backends({"ring": local.metadata}), {}
-            )
+            context = ForwardContext({}, {"ring": local.metadata}, {})
             with override_forward_context(context):
                 actual = DeepseekCompressor.forward(
                     compressor, local.raw, local.positions
@@ -2363,10 +2350,7 @@ def test_c128_skip_is_not_baked_into_cuda_graph(monkeypatch):
     positions = torch.arange(num_tokens, device="cuda")
     rotary = SimpleNamespace(cos_sin_cache=torch.zeros(1, 64, device="cuda"))
     context = ForwardContext(
-        {},
-        legacy_attn_backends(metadata),
-        {},
-        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+        {}, metadata, {}, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
     )
 
     def run():
@@ -3430,7 +3414,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         streams["wq_b"] = torch.cuda.current_stream()
         return q
 
-    def qnorm_insert(q_, kv_, positions_, attn_metadata):
+    def qnorm_insert(q_, kv_, positions_, attn_backends):
         order.append("qnorm_insert")
         streams["qnorm_insert"] = torch.cuda.current_stream()
         return q_
@@ -3520,7 +3504,7 @@ def test_v41_rocm_csa2_reindex_pipeline():
         streams["wq_b"] = torch.cuda.current_stream()
         return q
 
-    def qnorm_insert(q_, kv_, positions_, attn_metadata):
+    def qnorm_insert(q_, kv_, positions_, attn_backends):
         order.append("qnorm_insert")
         streams["qnorm_insert"] = torch.cuda.current_stream()
         return q_
