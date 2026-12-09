@@ -240,3 +240,141 @@ def test_quantize_before_gather_matches_after(rows, hidden):
     assert torch.equal(
         s.view(gathered_s.dtype).view(torch.uint8), gathered_s.view(torch.uint8)
     )
+
+
+@pytest.mark.skipif(not _on_gfx950_with_aiter(), reason="needs gfx950 and AITER")
+# 160 is below AITER's fused quant + sort cut-over for topk 9 (227 rows), 256 and
+# 512 above it; all three are in the MXFP4 dispatch window.
+@pytest.mark.parametrize("num_tokens", [160, 256, 512])
+@pytest.mark.parametrize("block_m", [32, 64, 128])
+@torch.inference_mode()
+def test_pre_quantized_values_match_aiter_quant(num_tokens, block_m):
+    """The MXFP4 values the dispatch sends are the bytes AITER's fused MoE
+    computes from the BF16 input itself (`fused_dynamic_mxfp4_quant_moe_sort`,
+    stage 1), on both sides of its fused / split cut-over."""
+    from aiter.fused_moe import fused_dynamic_mxfp4_quant_moe_sort, moe_sorting
+
+    num_experts, topk, hidden = 257, 9, 6144
+    torch.manual_seed(num_tokens)
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device="cuda") * 3
+    ids = torch.stack(
+        [torch.randperm(num_experts, device="cuda")[:topk] for _ in range(num_tokens)]
+    ).to(torch.int32)
+    weights = torch.rand(num_tokens, topk, device="cuda")
+    sorted_ids, _, _, num_valid_ids, _ = moe_sorting(
+        ids, weights, num_experts, hidden, torch.bfloat16, block_m
+    )
+    aiter_q, _ = fused_dynamic_mxfp4_quant_moe_sort(
+        x,
+        sorted_ids=sorted_ids,
+        num_valid_ids=num_valid_ids,
+        token_num=num_tokens,
+        topk=topk,
+        block_size=block_m,
+    )
+    q, _ = rocm_aiter_moe.quantize_mxfp4_for_dispatch(x)
+    assert torch.equal(q.view(torch.uint8), aiter_q.view(torch.uint8))
+
+
+@pytest.mark.skipif(not _on_gfx950_with_aiter(), reason="needs gfx950 and AITER")
+@pytest.mark.parametrize("num_tokens", [160, 256, 512])
+@torch.inference_mode()
+def test_fused_experts_same_output_for_pre_quantized_input(
+    num_tokens, monkeypatch: pytest.MonkeyPatch
+):
+    """AITER's MXFP4 W4A4 fused MoE gives the same output for BF16 input, which
+    it quantizes itself, and for the MXFP4 values and scales the dispatch sends
+    (`quantize_mxfp4_for_dispatch`). The fused MoE is not bit-reproducible (its
+    accumulation order varies from run to run, about one BF16 ulp), so the
+    pre-quantized run is held to the spread of two BF16 runs."""
+    from aiter.ops.triton.quant import dynamic_mxfp4_quant
+
+    import vllm.distributed.parallel_state as ps
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
+        make_mxfp4_moe_quant_config,
+    )
+
+    monkeypatch.setattr(ps, "_TP", SimpleNamespace(world_size=1))
+    monkeypatch.setattr(rocm_aiter_moe.rocm_aiter_ops, "_AITER_ENABLED", True)
+    backend = Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+    # GLM-5.2's routing: 256 routed experts plus the fused shared expert, top 8 + 1.
+    num_experts, topk, hidden, inter = 257, 9, 6144, 512
+    dtype, device = torch.bfloat16, "cuda"
+
+    torch.manual_seed(0)
+    w13_q, w13_s = dynamic_mxfp4_quant(
+        torch.randn(num_experts * 2 * inter, hidden, dtype=dtype, device=device) / 8
+    )
+    w2_q, w2_s = dynamic_mxfp4_quant(
+        torch.randn(num_experts * hidden, inter, dtype=dtype, device=device) / 8
+    )
+    w13_q, w2_q, w13_s, w2_s, _, _ = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        mxfp4_backend=backend,
+        layer=SimpleNamespace(w13_input_scale=None, w2_input_scale=None),
+        w13_weight=w13_q.view(num_experts, 2 * inter, -1),
+        w2_weight=w2_q.view(num_experts, hidden, -1),
+        w13_weight_scale=w13_s.view(num_experts, 2 * inter, -1),
+        w2_weight_scale=w2_s.view(num_experts, hidden, -1),
+        w13_bias=None,
+        w2_bias=None,
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        mxfp4_backend=backend, w1_scale=w13_s, w2_scale=w2_s
+    )
+    assert quant_config is not None and quant_config.use_mxfp4_w4a4
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=dtype,
+        device=device,
+        routing_method=RoutingMethodType.Renormalize,
+    )
+
+    x = torch.randn(num_tokens, hidden, dtype=dtype, device=device) * 3
+    scores = torch.randn(num_tokens, num_experts - 1, device=device)
+    topk_weights, topk_ids = torch.topk(scores.softmax(-1), topk - 1, dim=-1)
+    shared = torch.full((num_tokens, 1), num_experts - 1, device=device)
+    topk_ids = torch.cat([topk_ids, shared], dim=1).to(torch.int32)
+    topk_weights = torch.cat(
+        [topk_weights, torch.ones(num_tokens, 1, device=device)], dim=1
+    )
+
+    def run(hidden_states, a1q_scale):
+        return rocm_aiter_moe.rocm_aiter_fused_experts(
+            hidden_states=hidden_states,
+            w1=w13_q,
+            w2=w2_q,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            moe_config=moe_config,
+            quant_type=rocm_aiter_moe.AiterMxfp4Experts._AITER_QUANT_TYPE,
+            quant_config=quant_config,
+            a1q_scale=a1q_scale,
+            output_dtype=dtype,
+        ).float()
+
+    def rel_l2(a, b):
+        return ((a - b).norm() / b.norm()).item()
+
+    from_bf16 = run(x, None)
+    q, scale = rocm_aiter_moe.quantize_mxfp4_for_dispatch(x)
+    from_fp4 = run(q, scale)
+    spread = rel_l2(run(x, None), from_bf16)
+    assert from_bf16.abs().sum() > 0
+    # The run-to-run spread is about 1e-3; a wrong value or scale moves the
+    # output by orders of magnitude more.
+    assert rel_l2(from_fp4, from_bf16) <= max(2 * spread, 5e-3)
