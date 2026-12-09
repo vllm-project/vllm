@@ -990,11 +990,11 @@ def test_xpu_block_fp8_linear_activation_scale_fmt(
 ):
     """XPU block-FP8 linears (Triton under VLLM_BATCH_INVARIANT) quantize
     activations with power-of-two scales only for `scale_fmt: "ue8m0"`."""
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
-        TritonFp8BlockScaledMMKernel,
+    from vllm.model_executor.kernels.linear.fp8.triton import (
+        TritonFp8BlockLinearKernel,
     )
-    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
-        XPUFp8BlockScaledMMKernel,
+    from vllm.model_executor.kernels.linear.fp8.xpu import (
+        XPUFp8BlockLinearKernel,
     )
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
@@ -1004,7 +1004,7 @@ def test_xpu_block_fp8_linear_activation_scale_fmt(
     # Block-FP8 models enable it through has_blocked_weights().
     default_vllm_config.compilation_config.custom_ops.append("+quant_fp8")
     kernel_cls = (
-        TritonFp8BlockScaledMMKernel if batch_invariant else XPUFp8BlockScaledMMKernel
+        TritonFp8BlockLinearKernel if batch_invariant else XPUFp8BlockLinearKernel
     )
     torch.manual_seed(0)
     m, n, k = 8, 256, 256
