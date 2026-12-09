@@ -2537,6 +2537,12 @@ def test_glm5next_read_frames_dense_walk_matches_stock(tmp_path):
     assert cap.seeks == 1
 
 
+def test_clef_omni_samples_low_fps_frames_once():
+    source = VideoSourceMetadata(total_frames_num=2, original_fps=1, duration=2)
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    assert ClefOmniVideoBackend.compute_frames_index_to_sample(source, target) == [0, 1]
+
+
 def test_clef_omni_backend_samples_reference_frames(tmp_path):
     """Clef-Omni samples the first frame at or after each 0.5 s boundary
     (the reference's 2 fps timestamp sampling), not uniform strides."""
