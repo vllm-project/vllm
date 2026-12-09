@@ -37,9 +37,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
     kE2M1ToFloat_handle,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
     QuantKey,
-    kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
 
@@ -594,11 +592,8 @@ def make_nvfp4_moe_quant_config(
     # The expert's process_weights_after_loading will fuse activation
     # scales in-place. Since the quant config references the same tensor
     # as the registered parameter, EPLB rearrangement stays in sync.
-    return FusedMoEQuantConfig.from_group_shapes(
-        quant_dtype="nvfp4",
-        weight_dtype="nvfp4",
-        activation_group_shape=GroupShape.PER_TENSOR,
-        activation_key=kNvfp4DynamicToken if per_token_activation else None,
+    return nvfp4_moe_quant_config(
+        per_token_activation=per_token_activation,
         g1_alphas=w13_scale_2,
         g2_alphas=w2_scale_2,
         a1_gscale=a1_gscale,

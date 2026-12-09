@@ -26,11 +26,18 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     ScaleDesc,
+    create_fp8_quant_key,
+    kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
+    kFp8StaticTensorSym,
     kInt4Static,
     kInt4Static32GroupScale,
     kInt4StaticGroupScale,
+    kInt4W4A8StaticChannelSym,
     kInt8Static,
     kInt8StaticGroupScale,
+    kMxfp8Static,
+    kNvfp4DynamicToken,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
@@ -545,6 +552,19 @@ def _fp8_scale_group_shape(
     return shape
 
 
+def _wna16_weight_key(
+    dtype: torch.dtype | str, group_size: int, *, symmetric: bool
+) -> QuantKey:
+    if dtype == "int4":
+        packed_dtype = INT4_DTYPE if symmetric else scalar_types.uint4
+        scale = kInt4Static32GroupScale if group_size == 32 else kInt4StaticGroupScale
+    else:
+        assert dtype == torch.int8
+        packed_dtype = INT8_DTYPE if symmetric else scalar_types.uint8
+        scale = kInt8StaticGroupScale
+    return QuantKey(packed_dtype, scale, symmetric=symmetric)
+
+
 def _static_quant_key(
     dtype: torch.dtype | str | None,
     shape: GroupShape | None,
@@ -559,11 +579,13 @@ def _static_quant_key(
     symmetric = desc.zp is None
     # WNA16 carries its tuning group size as [0, group_size]. The oracle uses
     # the packed weight dtype and canonical scale descriptors for selection.
-    wna16_group_size = (
-        shape.col
-        if not is_activation and shape is not None and shape.row == 0
-        else None
-    )
+    if (
+        not is_activation
+        and shape is not None
+        and shape.row == 0
+        and dtype in ("int4", torch.int8)
+    ):
+        return _wna16_weight_key(dtype, shape.col, symmetric=symmetric)
 
     if isinstance(dtype, str):
         if dtype == "nvfp4":
@@ -599,18 +621,11 @@ def _static_quant_key(
             )
         if dtype == "int4":
             int4_dtype = INT4_DTYPE if symmetric else scalar_types.uint4
-            if wna16_group_size is None:
-                scale = ScaleDesc(
-                    _tensor_scale_dtype(desc, torch.float16),
-                    static,
-                    shape or GroupShape.PER_TOKEN,
-                )
-            else:
-                scale = (
-                    kInt4Static32GroupScale
-                    if wna16_group_size == 32
-                    else kInt4StaticGroupScale
-                )
+            scale = ScaleDesc(
+                _tensor_scale_dtype(desc, torch.float16),
+                static,
+                shape or GroupShape.PER_TOKEN,
+            )
             return QuantKey(int4_dtype, scale, symmetric=symmetric)
         if dtype != "fp8":
             # Opaque checkpoint codecs cannot be represented by QuantKey yet.
@@ -630,9 +645,6 @@ def _static_quant_key(
             symmetric=symmetric,
         )
     if key_dtype == torch.int8:
-        if wna16_group_size is not None:
-            int8_dtype = INT8_DTYPE if symmetric else scalar_types.uint8
-            return QuantKey(int8_dtype, kInt8StaticGroupScale, symmetric=symmetric)
         if shape is not None:
             group_shape = (
                 GroupShape.PER_CHANNEL
@@ -1202,10 +1214,21 @@ def fp8_w8a8_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    use_deepgemm_weight_layout: bool = False,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and fp8 weights."""
-    return FusedMoEQuantConfig.make(
-        current_platform.fp8_dtype(),
+    fp8_dtype = current_platform.fp8_dtype()
+    activation_shape, weight_shape = _quant_flags_to_group_shape(
+        fp8_dtype, per_act_token_quant, per_out_ch_quant, block_shape
+    )
+    config = FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype=fp8_dtype,
+        weight_dtype=fp8_dtype,
+        activation_group_shape=activation_shape,
+        weight_group_shape=weight_shape,
+        # DeepGEMM may pack the FP32 scales into int32 for execution.
+        weight_key=kFp8Static128BlockSym if use_deepgemm_weight_layout else None,
         w1_scale=w1_scale,
         g1_alphas=g1_alphas,
         w2_scale=w2_scale,
@@ -1216,14 +1239,15 @@ def fp8_w8a8_moe_quant_config(
         a1_gscale=a1_gscale,
         a2_scale=a2_scale,
         a2_gscale=a2_gscale,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
-        block_shape=block_shape,
         is_scale_transposed=is_scale_transposed,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=gemm1_clamp_limit,
     )
+    assert config.per_act_token_quant == per_act_token_quant
+    assert config.per_out_ch_quant == per_out_ch_quant
+    assert config.block_shape == block_shape
+    return config
 
 
 def int8_w8a8_moe_quant_config(
@@ -1421,10 +1445,15 @@ def nvfp4_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    per_token_activation: bool = False,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for NVFP4 activations and weights."""
-    return FusedMoEQuantConfig.make(
-        "nvfp4",
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype="nvfp4",
+        weight_dtype="nvfp4",
+        activation_group_shape=GroupShape.PER_TENSOR,
+        activation_key=kNvfp4DynamicToken if per_token_activation else None,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         w1_bias=w1_bias,
@@ -1433,9 +1462,6 @@ def nvfp4_moe_quant_config(
         a2_gscale=a2_gscale,
         g1_alphas=g1_alphas,
         g2_alphas=g2_alphas,
-        per_act_token_quant=False,
-        per_out_ch_quant=False,
-        block_shape=None,
         is_scale_swizzled=is_scale_swizzled,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
@@ -1527,13 +1553,31 @@ def fp8_w8a16_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    checkpoint_per_out_ch_quant: bool | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for 16-bit float activations and fp8 weights."""
+    """Construct a config for 16-bit float activations and FP8 weights.
+
+    Supply the checkpoint's per-channel flag when a backend casts and expands
+    the weight scales. Otherwise the key is inferred from the scale tensors.
+    """
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
-    fp8_dtype = current_platform.fp8_dtype()
+    weight_key = None
+    if checkpoint_per_out_ch_quant is not None:
+        if block_shape == [1, 32]:
+            weight_key = kMxfp8Static
+        elif group_shape is not None:
+            weight_key = create_fp8_quant_key(static=True, group_shape=group_shape)
+        else:
+            weight_key = (
+                kFp8StaticChannelSym
+                if checkpoint_per_out_ch_quant
+                else kFp8StaticTensorSym
+            )
     return FusedMoEQuantConfig.from_group_shapes(
-        weight_dtype=fp8_dtype,
+        weight_dtype=current_platform.fp8_dtype(),
         weight_group_shape=group_shape,
+        weight_key=weight_key,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         w1_bias=w1_bias,
@@ -1575,6 +1619,66 @@ def int8_w8a16_moe_quant_config(
         gemm1_clamp_limit=gemm1_clamp_limit,
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
+    )
+
+
+def make_wna16_moe_quant_config(
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    group_size: int,
+    num_bits: int,
+    w1_zp: torch.Tensor | None = None,
+    w2_zp: torch.Tensor | None = None,
+    w1_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
+    gemm1_clamp_limit: float | None = None,
+    gemm1_alpha: float | None = None,
+    gemm1_beta: float | None = None,
+    *,
+    checkpoint_group_size: int | None = None,
+) -> FusedMoEQuantConfig:
+    """Build a WNA16 config, preserving the key when runtime groups are split."""
+    assert num_bits in (4, 8)
+    weight_dtype = "int4" if num_bits == 4 else torch.int8
+    group_shape = GroupShape(0, group_size)
+    key_group_size = (
+        group_size if checkpoint_group_size is None else checkpoint_group_size
+    )
+    return FusedMoEQuantConfig.from_group_shapes(
+        weight_dtype=weight_dtype,
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        weight_key=(
+            _wna16_weight_key(weight_dtype, key_group_size, symmetric=w1_zp is None),
+            _wna16_weight_key(weight_dtype, key_group_size, symmetric=w2_zp is None),
+        ),
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        w1_zp=w1_zp,
+        w2_zp=w2_zp,
+        w1_bias=w1_bias,
+        w2_bias=w2_bias,
+        gemm1_clamp_limit=gemm1_clamp_limit,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_beta=gemm1_beta,
+    )
+
+
+def make_w4a8_int8_moe_quant_config(
+    block_shape: tuple[int, int] | None = None,
+) -> FusedMoEQuantConfig:
+    """Build a W4A8 INT8 config for channelwise or groupwise prepacked weights."""
+    group_shape = GroupShape(*block_shape) if block_shape is not None else None
+    if group_shape is None or group_shape == GroupShape.PER_CHANNEL:
+        weight_key = kInt4W4A8StaticChannelSym
+    else:
+        weight_key = QuantKey(torch.int8, ScaleDesc(torch.bfloat16, True, group_shape))
+
+    # The kernel quantizes activations and consumes prepacked weights.
+    return FusedMoEQuantConfig.from_group_shapes(
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
+        weight_key=weight_key,
     )
 
 

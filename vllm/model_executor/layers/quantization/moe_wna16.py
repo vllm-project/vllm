@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     convert_to_wna16_moe_kernel_format,
     make_wna16_moe_kernel,
+    make_wna16_moe_quant_config,
     select_wna16_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
@@ -39,7 +40,6 @@ from vllm.model_executor.layers.quantization.utils.gptq_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     INT4_DTYPE,
     INT8_DTYPE,
-    GroupShape,
     QuantKey,
     kInt4Static32GroupScale,
     kInt4StaticGroupScale,
@@ -47,7 +47,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.scalar_type import scalar_types
 
 
 class MoeWNA16Config(QuantizationConfig):
@@ -263,11 +262,6 @@ class MoeWNA16Method(FusedMoEMethodBase):
             raise ValueError("MoeWNA16Method only supports int4 and int8 now.")
 
         weight_key = QuantKey(quant_type, scale)
-        self.weight_quant_key = weight_key
-        if self.quant_config.has_zp:
-            # The oracle takes the zero-point constraint separately.
-            dtype = scalar_types.uint4 if num_bits == 4 else scalar_types.uint8
-            self.weight_quant_key = QuantKey(dtype, scale, symmetric=False)
 
         # Select WNA16 MoE backend via oracle.
         # handle ZP?
@@ -417,16 +411,14 @@ class MoeWNA16Method(FusedMoEMethodBase):
             )
 
         has_zp = self.quant_config.has_zp
-        group_shape = GroupShape(0, layer.group_size)
-        return FusedMoEQuantConfig.from_group_shapes(
-            weight_dtype="int4" if self.quant_config.weight_bits == 4 else torch.int8,
-            weight_key=self.weight_quant_key,
-            activation_group_shape=group_shape,
-            weight_group_shape=group_shape,
+        return make_wna16_moe_quant_config(
             w1_scale=layer.w13_scales,
             w2_scale=layer.w2_scales,
+            group_size=layer.group_size,
+            num_bits=self.quant_config.weight_bits,
             w1_zp=layer.w13_qzeros if has_zp else None,
             w2_zp=layer.w2_qzeros if has_zp else None,
+            checkpoint_group_size=self.quant_config.group_size,
         )
 
     def _setup_kernel(self, layer: RoutedExperts):
