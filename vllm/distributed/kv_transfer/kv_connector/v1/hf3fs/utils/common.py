@@ -141,6 +141,9 @@ class HF3FSConnectorMetadata(KVConnectorMetadata):
         # was outstanding, or nothing was saved. The worker must not report
         # them as finished sending.
         self.unowned_finished_req_ids: set[str] = set()
+        # Requests preempted in this step.
+        # Their blocks may be reused by this step's forward.
+        self.preempted_req_ids: set[str] = set()
 
     def add_request(self, request_metadata: HF3FSRequestMetadata) -> None:
         """Add request to metadata."""

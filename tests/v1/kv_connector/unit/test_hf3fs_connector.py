@@ -792,6 +792,7 @@ class TestHF3FSRecomputeDoesNotReload:
             for signum, handler in saved_signals.items():
                 signal.signal(signum, handler)
 
+
 # ---------------------------------------------------------------------------
 # Pointer conversion (addresses >= 2**63, e.g. on XPU)
 # ---------------------------------------------------------------------------

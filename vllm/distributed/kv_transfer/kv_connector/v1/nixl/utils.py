@@ -6,14 +6,16 @@ import contextlib
 from collections.abc import Generator, Sequence
 from typing import Any
 
-import regex as re
 import zmq
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import TransferId
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheGroup,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
 )
 
@@ -68,9 +70,12 @@ def get_dcp_replicated_group_ids(groups: Sequence[KVCacheGroup]) -> set[int]:
     }
 
 
-# Trailing 8-hex randomization suffix appended by
-# ``input_processor.assign_request_id`` as ``-{random_uuid():.8}``.
-_RANDOM_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$", re.IGNORECASE)
+def _is_attention_spec(spec_type: type[KVCacheSpec]) -> bool:
+    return issubclass(spec_type, AttentionSpec)
+
+
+def _is_ssm_spec(spec_type: type[KVCacheSpec]) -> bool:
+    return issubclass(spec_type, MambaSpec)
 
 
 def kv_lease_extension(kv_lease_duration: int) -> int:
@@ -78,6 +83,9 @@ def kv_lease_extension(kv_lease_duration: int) -> int:
     return kv_lease_duration * 2 // 3
 
 
-def get_base_request_id(request_id: str) -> str:
-    """Strip the per-request `-<8 hex>` randomization suffix, if present."""
-    return _RANDOM_SUFFIX_RE.sub("", request_id)
+def get_transfer_id(kv_transfer_params: dict[str, Any]) -> TransferId | None:
+    """Id the router sets on the prefill and decode request of one dispatch."""
+    transfer_id = kv_transfer_params.get("transfer_id")
+    if isinstance(transfer_id, str) and transfer_id:
+        return transfer_id
+    return None

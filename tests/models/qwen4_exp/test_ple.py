@@ -1627,6 +1627,7 @@ def test_cpu_offload_without_uva_uses_host_memory_table(
     assert type(module.ngram_embedding) is Qwen4ExpPLEHostMemoryEmbedding
     assert module.ngram_embedding.weight.device.type == "cpu"
     assert not module.ngram_embedding.supports_prefetch
+    assert module.ngram_embedding.quant_method.supports_pre_processed_weights is False
 
 
 def test_dilated_ple_spec_state_rolls_back_before_next_forward() -> None:
@@ -1797,7 +1798,10 @@ def _ngram_hash_params(device: torch.device, context_len: int) -> dict:
     }
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="fused PLE needs CUDA")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or current_platform.is_xpu()),
+    reason="fused PLE needs CUDA, ROCm or XPU",
+)
 @pytest.mark.parametrize(
     ("query_lens", "eos_offsets", "contexts", "first_token_id"),
     [
@@ -1862,7 +1866,7 @@ def test_fused_ngram_ids_correctness(
 ) -> None:
     from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
 
-    device = torch.device("cuda")
+    device = torch.device(current_platform.device_type)
     query_start_loc = torch.tensor(
         [0, *accumulate(query_lens)], dtype=torch.int32, device=device
     )
