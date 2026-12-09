@@ -1611,10 +1611,6 @@ class ModelConfig:
                     "is not quantized, so it would have no effect. Give a weight "
                     "spec in `linear`, `moe` or `targets`, or set `quantization`."
                 )
-            logger.info(
-                "Using online quantization: quantization_config quantizes "
-                "weights of an unquantized checkpoint."
-            )
             self.quantization = "online"
             self.quantization_config = online_args
 
