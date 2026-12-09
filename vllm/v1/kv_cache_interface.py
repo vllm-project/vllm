@@ -719,6 +719,16 @@ def get_reusable_prefix_length(
     return token_limit // alignment_tokens * alignment_tokens
 
 
+def get_mamba_prefill_fallback_boundary(
+    num_prompt_tokens: int, num_hash_lookahead_tokens: int, block_size: int
+) -> int:
+    """Return the aligned boundary immediately before the replay checkpoint."""
+    replay_boundary = get_reusable_prefix_length(
+        num_prompt_tokens, num_hash_lookahead_tokens, block_size
+    )
+    return max(0, replay_boundary - block_size)
+
+
 def is_mamba_prefill_checkpoint_valid(
     query_start: int,
     query_end: int,

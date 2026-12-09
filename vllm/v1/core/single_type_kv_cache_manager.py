@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     ManagerConfig,
     MLAAttentionSpec,
+    get_mamba_prefill_fallback_boundary,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -2624,6 +2625,19 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        if (
+            retention_interval == 0
+            and self.cache_hit_alignment_tokens == self.block_size
+            and request.num_output_tokens == 0
+            and request.num_preemptions == 0
+        ):
+            fallback_boundary = get_mamba_prefill_fallback_boundary(
+                request.num_prompt_tokens,
+                self.block_pool.num_hash_lookahead_tokens,
+                self.block_size,
+            )
+            if fallback_boundary and num_tokens == fallback_boundary:
+                replay_boundaries = (*replay_boundaries, fallback_boundary)
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,

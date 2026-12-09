@@ -73,6 +73,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    get_mamba_prefill_fallback_boundary,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -471,6 +472,17 @@ class Scheduler(SchedulerInterface):
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        self.mamba_prefill_fallback = (
+            self.need_mamba_block_aligned_split
+            and self.kv_cache_manager.coordinator.retention_interval == 0
+            and self.connector is None
+            and self.hash_block_size == self.block_size
+            and all(
+                group.block_size == self.block_size
+                for group in kv_cache_config.kv_cache_groups
+                if isinstance(group.manager_config.params, MambaManager.Params)
+            )
+        )
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
         )
@@ -600,6 +612,8 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
+        *,
+        retain_mamba_fallback: bool = False,
     ) -> int:
         """Clip a prefill chunk so it ends where Mamba state must be cached.
 
@@ -686,6 +700,16 @@ class Scheduler(SchedulerInterface):
             and junction <= request.num_prompt_tokens
             else block_floored
         )
+        fallback_boundary = (
+            get_mamba_prefill_fallback_boundary(
+                request.num_prompt_tokens, self.num_hash_lookahead_tokens, block_size
+            )
+            if retain_mamba_fallback
+            and request.num_output_tokens == 0
+            and request.num_preemptions == 0
+            and request.num_prompt_tokens > self.max_num_scheduled_tokens
+            else 0
+        )
         stops = (
             # Same invariant: a chunk starting mid-block stops at the boundary
             # rather than running past it.
@@ -694,6 +718,8 @@ class Scheduler(SchedulerInterface):
             else 0,
             # Never run past the last cacheable block boundary mid-chunk.
             last_cache_position,
+            # Materialize an earlier state for a first return with an edited suffix.
+            fallback_boundary,
             # Stop at the prompt checkpoint unless the backend saves it internally.
             tail_boundary
             if last_cache_position < tail_boundary < request.num_prompt_tokens
@@ -869,7 +895,9 @@ class Scheduler(SchedulerInterface):
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
-                    request, num_new_tokens
+                    request,
+                    num_new_tokens,
+                    retain_mamba_fallback=self.mamba_prefill_fallback,
                 )
 
             # Schedule encoder inputs.
@@ -1458,6 +1486,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
+                            retain_mamba_fallback=self.mamba_prefill_fallback,
                         )
                         if num_new_tokens == 0:
                             break
