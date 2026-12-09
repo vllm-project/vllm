@@ -3130,14 +3130,8 @@ class Scheduler(SchedulerInterface):
             return
 
         # Deepest cached prefix first, arrival order breaking ties.
-        cached = dict(
-            zip(
-                slots,
-                self.kv_cache_manager.get_num_cached_tokens_batch(
-                    [head[i] for i in slots]
-                ),
-            )
-        )
+        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
+        cached = {i: get_num_cached(head[i]) for i in slots}
         order = sorted(slots, key=lambda i: (-cached[i], i))
         if order == slots:
             return

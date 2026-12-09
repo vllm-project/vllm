@@ -743,8 +743,8 @@ def test_rust_deepseek_v41_bounded_replay_and_batch_scheduler_parity(monkeypatch
 
 
 def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch):
-    """Guard parity and FFI call collapse on AsyncScheduler batch decode +
-    cache-aware waiting queue + WaitingPrefillEstimator."""
+    """Guard parity on AsyncScheduler decode + cache-aware waiting queue +
+    WaitingPrefillEstimator."""
     pytest.importorskip("vllm._rust_kv_cache")
 
     kvc, sbs, hbs = _make_target_model_layout("deepseek-v4.1-flash", num_blocks=4096)
@@ -880,15 +880,10 @@ def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch
     assert rs_cold == py_cold
     assert rs_warm == py_warm
     assert rs_order == py_order
-    # Both Python and Rust execute the same Scheduler <-> KVCacheManager API,
-    # using batched cache-aware probing without per-request probe calls.
+    # Both Python and Rust execute the exact same Scheduler <-> KVCacheManager API.
     assert rs_calls == py_calls
-    assert "get_num_cached_tokens_batch" in py_methods
-    assert "get_num_cached_tokens_batch" in rs_methods
-    assert (
-        "get_num_cached_tokens" not in py_methods
-        and "get_num_cached_tokens" not in rs_methods
-    )
+    assert "get_num_cached_tokens" in py_methods
+    assert "get_num_cached_tokens" in rs_methods
 
 
 @pytest.mark.parametrize(
@@ -1549,51 +1544,6 @@ def test_rust_kv_cache_build_wiring():
     assert ext.py_limited_api is expected_limited
     if expected_limited:
         assert "pyo3/abi3-py310" in (ext.features or ())
-
-
-def test_batch_probe_kv_cache_manager_api_parity(monkeypatch: pytest.MonkeyPatch):
-    """Verify get_num_cached_tokens_batch behaves identically on Python
-    KVCacheManager and RustKVCacheManager, including lookup-disabled requests
-    and monkeypatched get_num_cached_tokens."""
-    pytest.importorskip("vllm._rust_kv_cache")
-    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
-
-    bs = 16
-    cfg = _make_hybrid_kv_cache_config(bs, num_blocks=6, spec_types=["full"])
-    kwargs = dict(
-        kv_cache_config=cfg,
-        max_model_len=256,
-        scheduler_block_size=bs,
-        hash_block_size=bs,
-        enable_caching=True,
-    )
-    py_mgr, rs_mgr = KVCacheManager(**kwargs), RustKVCacheManager(**kwargs)
-
-    # Seed one 32-token prefix into both managers.
-    for mgr in (py_mgr, rs_mgr):
-        seed = make_request("seed", list(range(32)), bs, sha256)
-        assert mgr.allocate_slots(seed, seed.num_tokens) is not None
-        mgr.free(seed)
-
-    # Probe batch: empty, hit, partial hit, miss, and lookup-disabled request.
-    assert py_mgr.get_num_cached_tokens_batch([]) == []
-    assert rs_mgr.get_num_cached_tokens_batch([]) == []
-
-    probe_reqs = [
-        make_request("p0", list(range(40)), bs, sha256),
-        make_request("p1", list(range(16)) + [999] * 16, bs, sha256),
-        make_request("p2", [888] * 32, bs, sha256),
-        make_request("p3", list(range(40)), bs, sha256),
-    ]
-    probe_reqs[3].prefix_cache_hit_limit = 0
-    py_hits = py_mgr.get_num_cached_tokens_batch(tuple(probe_reqs))
-    rs_hits = rs_mgr.get_num_cached_tokens_batch(tuple(probe_reqs))
-    assert py_hits == rs_hits == [32, 16, 0, 0]
-
-    # Monkeypatching single-request get_num_cached_tokens is honored on both.
-    for mgr in (py_mgr, rs_mgr):
-        monkeypatch.setattr(mgr, "get_num_cached_tokens", lambda _req: 42)
-        assert mgr.get_num_cached_tokens_batch(probe_reqs[:2]) == [42, 42]
 
 
 def test_rust_connector_unhashed_and_hashed_block_queries_parity():

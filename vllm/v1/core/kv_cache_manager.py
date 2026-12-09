@@ -323,10 +323,6 @@ class KVCacheManager:
         )
         return num_computed_tokens
 
-    def get_num_cached_tokens_batch(self, requests: Sequence[Request]) -> list[int]:
-        """Batch version of `get_num_cached_tokens`."""
-        return [self.get_num_cached_tokens(request) for request in requests]
-
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
         """Extends `num_tokens`, a cached prefix length of the request, by the
         full-attention blocks cached after it (if any such groups)."""

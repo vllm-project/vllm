@@ -1194,16 +1194,6 @@ class RustKVCacheManager:
         max_len = max(0, request.num_tokens - 1)
         return self._core.probe_prefix(request.block_hashes, max_len) if max_len else 0
 
-    def get_num_cached_tokens_batch(self, requests: Sequence[Request]) -> list[int]:
-        if not requests:
-            return []
-        if "get_num_cached_tokens" in self.__dict__:
-            return [self.get_num_cached_tokens(request) for request in requests]
-        if not self.enable_caching:
-            return [0] * len(requests)
-        req_list = requests if isinstance(requests, list) else list(requests)
-        return self._core.probe_prefix_batch(req_list)
-
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
         if not self.enable_caching or request.prefix_cache_hit_limit == 0:
             return num_tokens

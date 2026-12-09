@@ -1093,39 +1093,6 @@ impl KVCacheEngine {
         )
     }
 
-    fn probe_prefix_batch(
-        &self,
-        py: Python<'_>,
-        requests: &Bound<'_, PyList>,
-    ) -> PyResult<Vec<usize>> {
-        let batch_len = requests.len();
-        let mut hits = Vec::with_capacity(batch_len);
-        if !self.prefix_index.enable_caching {
-            hits.resize(batch_len, 0);
-            return Ok(hits);
-        }
-        let attr_hit_limit = intern!(py, "prefix_cache_hit_limit");
-        let attr_num_tokens = intern!(py, "num_tokens");
-        let attr_block_hashes = intern!(py, "block_hashes");
-        for i in 0..batch_len {
-            let req = requests.get_item(i)?;
-            let hit_limit: Option<usize> = req.getattr(attr_hit_limit)?.extract()?;
-            if hit_limit == Some(0) {
-                hits.push(0);
-                continue;
-            }
-            let block_hashes = req.getattr(attr_block_hashes)?;
-            let num_tokens: usize = req.getattr(attr_num_tokens)?.extract()?;
-            let max_len = num_tokens.saturating_sub(1);
-            if max_len == 0 || block_hashes.len()? == 0 {
-                hits.push(0);
-                continue;
-            }
-            hits.push(self.prefix_index.probe_prefix(&self.pool, &block_hashes, max_len, None)?);
-        }
-        Ok(hits)
-    }
-
     fn extend_cached_prefix(
         &self,
         block_hashes: &Bound<'_, PyAny>,
