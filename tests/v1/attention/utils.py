@@ -3,7 +3,7 @@
 """Utility functions for attention-related v1 tests."""
 
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -177,7 +177,7 @@ def registered_attention_layers(
     layer_names: list[str],
     attn_type: str = AttentionType.DECODER,
     sliding_window: int | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Register stand-in `Attention` layers for builders that read the
     attention type or window from their group's layers."""
     from vllm.model_executor.layers.attention import Attention
@@ -197,15 +197,20 @@ def registered_attention_layers(
 
 
 class CheckpointingMambaLayer(MambaBase):
-    """Stand-in Mamba layer whose KV cache reserves prefill checkpoints at
-    a fixed alignment."""
+    """Stand-in Mamba layer that exports prefill checkpoints at a fixed alignment."""
 
     mamba_type = MambaAttentionBackendEnum.GDN_ATTN
 
-    def __init__(self, checkpoint_alignment: int | None):
+    def __init__(
+        self,
+        checkpoint_alignment: int | None,
+        *,
+        requires_grid: bool = False,
+    ):
         self.checkpoint_alignment = checkpoint_alignment
+        self.requires_grid_checkpoint_alignment = requires_grid
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         return self.checkpoint_alignment
 
     def get_state_shape(self):

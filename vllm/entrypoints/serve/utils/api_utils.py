@@ -21,8 +21,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-logger = init_logger(__name__)
-
 
 def create_json_response(
     result: BaseModel | Sequence[BaseModel] | dict[str, Any],
