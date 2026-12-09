@@ -3099,3 +3099,39 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m", [1, 16, 32, 64, 128, 512, 1024])
+@pytest.mark.parametrize("fp32_dtype", ["float32", "fp32", torch.float32])
+def test_fused_moe_default_config_float32(
+    m: int, fp32_dtype: str | torch.dtype
+) -> None:
+    """Verify float32 MoE configs fit within SM89 shared memory limits."""
+    config = fused_moe_module.get_default_config(
+        M=m,
+        E=8,
+        N=1792,
+        K=2048,
+        topk=2,
+        dtype=fp32_dtype,
+    )
+    assert config["num_stages"] == 2
+    assert config["BLOCK_SIZE_K"] <= 64
+    assert config["BLOCK_SIZE_M"] <= 64
+    assert config["BLOCK_SIZE_N"] <= 64
+
+    element_size = 4
+    bytes_per_stage = (
+        config["BLOCK_SIZE_M"] * config["BLOCK_SIZE_K"]
+        + config["BLOCK_SIZE_K"] * config["BLOCK_SIZE_N"]
+    ) * element_size
+    assert bytes_per_stage * config["num_stages"] <= 101376
+
+
+def test_fused_moe_default_config_preserves_bf16() -> None:
+    """Verify non-float32 MoE configs preserve full tile sizes."""
+    small = fused_moe_module.get_default_config(32, 8, 1792, 2048, 2, "bfloat16")
+    large = fused_moe_module.get_default_config(1024, 8, 1792, 2048, 2, "bfloat16")
+    assert small["BLOCK_SIZE_K"] == 128
+    assert large["BLOCK_SIZE_M"] == 128
+    assert large["BLOCK_SIZE_N"] == 128
