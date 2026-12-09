@@ -30,7 +30,7 @@ class TorchEngineConfig:
     copy_fn: Callable[..., None]
     ptr_dtype: torch.dtype = torch.int64
     clear_error: Callable[[], None] | None = None
-    stream_factory: Callable[[], Any] | None = None
+    stream_factory: Callable[[], torch.Stream] | None = None
 
 
 class TorchCopyStream(CopyStream):
