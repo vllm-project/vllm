@@ -263,9 +263,6 @@ steps:
     - vllm/platforms/xpu.py
   commands:
     - UCX_PROTO_INFO=y bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
-    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=1 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
-    - PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=2 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
-    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
 
 - label: ":intel: (BMG) Hybrid SSM NixlConnector PD prefix cache (2 GPUs)"
   key: xpu-hybrid-ssm-nixlconnector-pd-prefix-cache-2-gpus
@@ -356,6 +353,23 @@ steps:
     - vllm/platforms/xpu.py
   commands:
     - bash tests/v1/kv_connector/nixl_integration/config_sweep_spec_decode_test.sh xpu
+
+- label: ":intel: (BMG) Push NixlConnector PP prefill PD accuracy (4 GPUs)"
+  key: xpu-push-nixlconnector-pp-prefill-pd-accuracy-4-gpus
+  timeout_in_minutes: 45
+  device: intel_gpu_k8s
+  num_devices: 4
+  resource_claim_template: b70-4
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - tests/v1/kv_connector/nixl_integration/
+    - tests/v1/kv_connector/nixl_push_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
 
 - label: ":intel: (BMG) EPD Correctness (4 GPUs)"
   key: epd-correctness-4-gpus
