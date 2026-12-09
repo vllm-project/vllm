@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     LookupResult,
+    ReqContext,
     get_offload_block_hash,
     make_offload_key,
 )
@@ -373,4 +374,38 @@ def test_a_reservation_flushes_the_store_that_still_owns_the_block(request_runne
     assert pending <= flushed, (
         "a store that still owns a reserved block has to be flushed with it, "
         "or the load overwrites the block before the store reads it"
+    )
+
+
+def test_a_hint_is_opened_and_closed_with_the_manager(request_runner):
+    """A hint's context is a request as far as the manager is concerned.
+
+    `TieringOffloadingManager` keys its per-request state by `req_id` and reads
+    it unguarded in `lookup()` and `on_request_finished()`, so a context it was
+    never told about raises KeyError on the first hinted chunk it finds.
+    """
+    runner = make_runner(request_runner)
+    calls = record_loads(runner)
+    hashes = warm_and_offload(runner, calls)
+    tier_with(runner, hashes)
+
+    run_carrier(runner, hashes)
+
+    names = [
+        entry[0]
+        for entry in runner.manager.mock_calls
+        if entry[1]
+        and isinstance(entry[1][-1], ReqContext)
+        and entry[1][-1].req_id.startswith(f"{PREFETCH_REQ_ID}-")
+    ]
+    assert "lookup" in names, "the hint should have asked the tier for its chunks"
+    assert names[0] == "on_new_request", (
+        "the manager has to be told about a hint's context before it is asked "
+        "to look anything up for it"
+    )
+    assert names[-1] == "on_request_finished", (
+        "a settled hint closes the context it opened"
+    )
+    assert names.count("on_request_finished") == 1, (
+        "closing it twice would drop the references of a hint still in flight"
     )

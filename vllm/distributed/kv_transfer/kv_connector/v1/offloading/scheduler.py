@@ -1983,9 +1983,18 @@ class OffloadingConnectorScheduler:
                 continue
             self._prefetch_seq += 1
             req_context = ReqContext(req_id=f"{PREFETCH_REQ_ID}-{self._prefetch_seq}")
-            if not self._start_prefetch(
-                plan, req_context, group_ids, first_group
-            ):
+            # The manager keys its per-request state by req_id and reads it
+            # unguarded in lookup() and on_request_finished(), so a hint's
+            # context is opened and closed like a request's.
+            self.manager.on_new_request(req_context)
+            try:
+                started = self._start_prefetch(
+                    plan, req_context, group_ids, first_group
+                )
+            except Exception:
+                self.manager.on_request_finished(req_context)
+                raise
+            if not started:
                 # Nothing will settle this hint, so its lookup references
                 # have to go now: a tier keeps a key's verdict until the
                 # request that asked for it finishes, and a miss pinned by
