@@ -83,8 +83,8 @@ class KVConnector:
         """When poll() is next due (time.monotonic()), or None if not needed."""
         return None
 
-    def poll(self, step_bound: bool = False) -> dict[int, int] | None:
-        return None
+    def poll(self) -> None:
+        pass
 
     def init_channel(self, rank: int, engine_id: bytes) -> str | None:
         """Start sending transfer results through the connector channel;
@@ -137,14 +137,13 @@ class ActiveKVConnector(KVConnector):
         # they are found.
         self._channel: KVConnectorChannelSender | None = None
         self._polls = self.kv_connector.supports_transfer_polling
-        # Steps reported by post_forward(), the last one whose report is
-        # step-bound, and the fence of the last step-bound report sent.
+        # Steps reported by post_forward(), and the last one whose report is
+        # step-bound.
         self._num_steps = 0
         self._last_bound_step = 0
-        self._fence: dict[int, int] | None = None
+        # The results of a step's sync loads are reported by its post_forward(),
+        # and polls wait until then.
         self._has_sync_loads = False
-        # The results of a step's sync loads are reported by its post_forward().
-        self._polls_paused = False
         # Raised by the next post_forward(); polls have no RPC to fail.
         self._poll_error: Exception | None = None
         self._has_pending_transfers = False
@@ -181,8 +180,6 @@ class ActiveKVConnector(KVConnector):
 
         self._has_sync_loads = scheduler_output.has_sync_kv_loads
         if self._has_sync_loads:
-            # Leave the loads' failures to this step's post_forward().
-            self._polls_paused = True
             # Sync loads need to run before this step's forward.
             self._start_load_kv()
         # Otherwise start the async load after forward to keep submission
@@ -235,7 +232,7 @@ class ActiveKVConnector(KVConnector):
         if self._pending_load_kwargs is not None:
             self._start_load_kv()
 
-        self._polls_paused = False
+        has_sync_loads, self._has_sync_loads = self._has_sync_loads, False
         if self._poll_error is not None:
             error, self._poll_error = self._poll_error, None
             raise error
@@ -251,14 +248,13 @@ class ActiveKVConnector(KVConnector):
             if not report.is_empty():
                 # Results of this step's sync loads, or of a connector that
                 # does not poll, are applied with this step's output.
-                step_bound = self._has_sync_loads or not self._polls
-                fence = self._channel.send(report, step_bound)
+                step_bound = has_sync_loads or not self._polls
+                self._channel.send(report, step_bound)
                 if step_bound:
                     self._last_bound_step = self._num_steps
-                    self._fence = fence
             # Every output names the last step-bound report sent so far, so an
             # output that never reaches the scheduler holds up no report.
-            output.kv_report_fence = self._fence
+            output.kv_report_fence = self._channel.fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
         if self._mrope_position_deltas:
@@ -289,7 +285,9 @@ class ActiveKVConnector(KVConnector):
         return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
 
     def init_channel(self, rank: int, engine_id: bytes) -> str | None:
-        self._channel = KVConnectorChannelSender(self.vllm_config, rank, engine_id)
+        self._channel = KVConnectorChannelSender(
+            self.vllm_config.parallel_config, rank, engine_id
+        )
         return self._channel.address
 
     def close(self) -> None:
@@ -299,15 +297,15 @@ class ActiveKVConnector(KVConnector):
     def next_poll_time(self) -> float | None:
         if (
             (self._channel is None or not self._polls or self._disabled)
-            or (not self._has_pending_transfers or self._polls_paused)
+            or (not self._has_pending_transfers or self._has_sync_loads)
             or self._poll_error is not None
             or time.monotonic() - self._last_step_time > _POLL_ACTIVE_WINDOW_S
         ):
             return None
         return self._next_poll_time
 
-    def poll(self, step_bound: bool = False) -> dict[int, int] | None:
-        """Report what has finished; returns the fence of the report sent."""
+    def poll(self, step_bound: bool = False) -> None:
+        """Report what has finished."""
         try:
             with torch.inference_mode():
                 results = self._get_transfer_results(set())
@@ -320,14 +318,13 @@ class ActiveKVConnector(KVConnector):
         except Exception as e:
             logger.exception("Polling for finished KV transfers failed")
             self._poll_error = e
-            return None
+            return
         finally:
             # From the end of a poll, so that slow polls don't run back to back.
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
-        if results.is_empty():
-            return None
-        assert self._channel is not None
-        return self._channel.send(results, step_bound)
+        if not results.is_empty():
+            assert self._channel is not None
+            self._channel.send(results, step_bound)
 
     def output_poller(self) -> Callable[[ModelRunnerOutput], None] | None:
         if not self._polls or self._disabled:
@@ -343,11 +340,10 @@ class ActiveKVConnector(KVConnector):
         if threading.get_ident() != self._model_thread or self.next_poll_time() is None:
             return
         step_bound = self._last_bound_step <= step
-        if (fence := self.poll(step_bound)) is not None and step_bound:
-            self._fence = fence
-            if output.kv_connector_output is None:
-                output.kv_connector_output = KVConnectorOutput()
-            output.kv_connector_output.kv_report_fence = fence
+        self.poll(step_bound)
+        if step_bound:
+            assert self._channel is not None and output.kv_connector_output is not None
+            output.kv_connector_output.kv_report_fence = self._channel.fence
 
     def _get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorOutput:
         results = self.kv_connector.get_transfer_results(finished_req_ids)

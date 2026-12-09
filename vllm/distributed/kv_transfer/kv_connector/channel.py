@@ -18,26 +18,25 @@ decodes messages from connections it opened, and other peers that connect to a
 worker receive nothing.
 """
 
+import os
 import pickle
 import queue
 import threading
 import time
 from collections import defaultdict, deque
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import zmq
 
-from vllm.config import VllmConfig
-from vllm.utils.network_utils import (
-    get_ip,
-    get_open_zmq_ipc_path,
-    get_tcp_uri,
-    make_zmq_socket,
-)
-from vllm.v1.outputs import KVConnectorOutput
+import vllm.envs as envs
+from vllm.config import ParallelConfig
+from vllm.utils.network_utils import close_sockets, get_ip, make_zmq_socket
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.utils import get_engine_client_zmq_addr
 
-# How long to wait for the reports a step output names.
-_FENCE_TIMEOUT_S = 300.0
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+    from vllm.v1.executor.abstract import Executor
 
 
 class KVReport(NamedTuple):
@@ -89,15 +88,14 @@ class KVReportStreams:
 class KVConnectorChannelSender:
     """Worker end. Not thread-safe: used only by the thread that runs the model."""
 
-    def __init__(self, vllm_config: VllmConfig, rank: int, engine_id: bytes):
-        parallel_config = vllm_config.parallel_config
+    def __init__(self, parallel_config: ParallelConfig, rank: int, engine_id: bytes):
         local_only = (
             parallel_config.nnodes_within_dp == 1
             and parallel_config.distributed_executor_backend != "ray"
         )
         self._socket = make_zmq_socket(
             zmq.Context.instance(),
-            get_open_zmq_ipc_path() if local_only else get_tcp_uri(get_ip(), 0),
+            get_engine_client_zmq_addr(local_only, get_ip()),
             zmq.ROUTER,
             bind=True,
             linger=0,
@@ -110,19 +108,19 @@ class KVConnectorChannelSender:
         self._engine_id = engine_id
         self._rank = rank
         self._seq = 0
+        self._timeout_s = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+        # The fence that names the last step-bound report sent.
+        self.fence: dict[int, int] | None = None
 
-    def send(
-        self, report: KVConnectorOutput, step_bound: bool = False
-    ) -> dict[int, int]:
-        """Send a report; returns the fence that names it."""
+    def send(self, report: KVConnectorOutput, step_bound: bool = False) -> None:
         self._seq += 1
         message = KVReport(self._rank, self._seq, step_bound, report)
-        payload = pickle.dumps(tuple(message), protocol=pickle.HIGHEST_PROTOCOL)
-        deadline = time.monotonic() + _FENCE_TIMEOUT_S
+        payload = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
+        deadline = time.monotonic() + self._timeout_s
         while True:
             try:
                 self._socket.send_multipart([self._engine_id, payload], copy=False)
-                return {self._rank: self._seq}
+                break
             except zmq.ZMQError as e:
                 if e.errno != zmq.EHOSTUNREACH:
                     raise
@@ -132,9 +130,11 @@ class KVConnectorChannelSender:
             if not self._socket.poll(timeout_ms):
                 raise RuntimeError(
                     f"The engine core did not connect to the KV connector "
-                    f"channel within {_FENCE_TIMEOUT_S} s"
+                    f"channel within {self._timeout_s} s"
                 )
             self._socket.recv_multipart()
+        if step_bound:
+            self.fence = {self._rank: self._seq}
 
     def close(self) -> None:
         self._socket.close()
@@ -142,9 +142,29 @@ class KVConnectorChannelSender:
 
 class KVConnectorChannelReceiver:
     """Engine-core end. A background thread receives the reports; the engine
-    core takes them on its own thread."""
+    core adds them to step outputs on its own thread."""
 
-    def __init__(self, worker_addresses: list[str], engine_id: bytes):
+    @classmethod
+    def connect(cls, executor: "Executor") -> "KVConnectorChannelReceiver | None":
+        """Have the workers open their ends and connect to them; None if no
+        worker opens one."""
+        engine_id = os.urandom(16)
+        addresses = executor.collective_rpc(
+            "init_kv_connector_channel", args=(engine_id,)
+        )
+        if not (worker_addresses := [a for a in addresses if a is not None]):
+            return None
+        assert executor.kv_output_aggregator is not None
+        return cls(worker_addresses, engine_id, executor.kv_output_aggregator)
+
+    def __init__(
+        self,
+        worker_addresses: list[str],
+        engine_id: bytes,
+        aggregator: "KVOutputAggregator",
+    ):
+        self._aggregator = aggregator
+        self._timeout_s = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
         self._ctx = zmq.Context()
         # Only the receiver thread uses the sockets once it starts.
         sockets = [
@@ -175,30 +195,38 @@ class KVConnectorChannelReceiver:
         try:
             while True:
                 for socket, _ in poller.poll():
-                    message = socket.recv(copy=False)
-                    self._incoming.put(KVReport(*pickle.loads(message.buffer)))
+                    self._incoming.put(pickle.loads(socket.recv()))
         except zmq.ContextTerminated:
-            for socket in sockets:
-                socket.close()
+            close_sockets(sockets)
 
     def close(self) -> None:
         """Stop the receiver thread and close its sockets."""
         self._ctx.term()
 
+    def add_reports(self, model_output: ModelRunnerOutput) -> ModelRunnerOutput:
+        """Add the reports to apply with a step's output, counted across
+        workers, waiting for those its fence names."""
+        kv_output = model_output.kv_connector_output
+        reports = self.take(kv_output.kv_report_fence if kv_output else None)
+        if not reports:
+            return model_output
+        results = self._aggregator.combine(reports)
+        if kv_output is None:
+            return ModelRunnerOutput.with_kv_conn_output(model_output, results)
+        kv_output.merge_transfer_results(results)
+        return model_output
+
     def take(self, fence: dict[int, int] | None = None) -> list[KVConnectorOutput]:
         """Reports to apply with a step output whose fence is `fence`, waiting
         for the ones it names."""
-        while True:
-            try:
-                self._streams.add(self._incoming.get_nowait())
-            except queue.Empty:
-                break
+        while not self._incoming.empty():
+            self._streams.add(self._incoming.get_nowait())
         while fence and self._streams.missing(fence):
             try:
-                self._streams.add(self._incoming.get(timeout=_FENCE_TIMEOUT_S))
+                self._streams.add(self._incoming.get(timeout=self._timeout_s))
             except queue.Empty:
                 raise RuntimeError(
                     f"No KV connector report named by a step output after "
-                    f"{_FENCE_TIMEOUT_S} s"
+                    f"{self._timeout_s} s"
                 ) from None
         return self._streams.take(fence)

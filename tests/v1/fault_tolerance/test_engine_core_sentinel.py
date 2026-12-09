@@ -4,7 +4,6 @@
 
 from collections import deque
 from concurrent.futures import Future
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from vllm.config import ParallelConfig
@@ -45,9 +44,6 @@ def _make_sentinel(
     engine.scheduler = scheduler = MagicMock()
     engine.deferred_step = None
     engine.kv_channel = kv_channel
-    engine.model_executor = SimpleNamespace(
-        kv_output_aggregator=KVOutputAggregator(expected_finished_count=1)
-    )
     sentinel = EngineCoreSentinel.__new__(EngineCoreSentinel)
     sentinel.engine = engine
     return sentinel, scheduler
@@ -73,12 +69,12 @@ def test_drain_batch_queue_applies_the_reports_its_outputs_name():
     """Workers send transfer results through the connector channel and a step
     output only names them; the drain must apply them like a step does."""
     engine_id = b"engine-core"
-    sender = KVConnectorChannelSender(
-        SimpleNamespace(parallel_config=ParallelConfig()), 0, engine_id
+    sender = KVConnectorChannelSender(ParallelConfig(), 0, engine_id)
+    kv_channel = KVConnectorChannelReceiver(
+        [sender.address], engine_id, KVOutputAggregator(expected_finished_count=1)
     )
-    kv_channel = KVConnectorChannelReceiver([sender.address], engine_id)
-    fence = sender.send(KVConnectorOutput(finished_sending={"req1"}), step_bound=True)
-    kv_output = KVConnectorOutput(kv_report_fence=fence)
+    sender.send(KVConnectorOutput(finished_sending={"req1"}), step_bound=True)
+    kv_output = KVConnectorOutput(kv_report_fence=sender.fence)
     batch_queue = deque([(_done_future(_model_output(kv_output)), None, None)])
     sentinel, scheduler = _make_sentinel(batch_queue, kv_channel)
 

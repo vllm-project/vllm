@@ -382,12 +382,25 @@ class ModelRunnerOutput:
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
     ) -> "ModelRunnerOutput":
-        """Return ModelRunnerOutput containing the provided KVConnectorOutput,
-        otherwise empty. Returns None if kv_connector_output is passed as None.
+        """Return an otherwise-empty output carrying `kv_connector_output`."""
+        return ModelRunnerOutput.with_kv_conn_output(
+            EMPTY_MODEL_RUNNER_OUTPUT, kv_connector_output
+        )
+
+    @staticmethod
+    def with_kv_conn_output(
+        output: "ModelRunnerOutput",
+        kv_connector_output: KVConnectorOutput | None,
+    ) -> "ModelRunnerOutput":
+        """Return `output` carrying `kv_connector_output`.
+
+        The shared empty output is copied rather than written to, so callers
+        must use the return value.
         """
         if kv_connector_output is None or kv_connector_output.is_empty():
-            return EMPTY_MODEL_RUNNER_OUTPUT
-        output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+            return output
+        if output is EMPTY_MODEL_RUNNER_OUTPUT:
+            output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.kv_connector_output = kv_connector_output
         return output
 

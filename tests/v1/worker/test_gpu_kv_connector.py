@@ -3,6 +3,7 @@
 
 import socket
 import threading
+import time
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from vllm.config import KVTransferConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.channel import (
     KVConnectorChannelReceiver,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
@@ -166,12 +168,15 @@ class _WorkerMeta(KVConnectorWorkerMetadata):
 _ENGINE_ID = b"engine-core"
 
 
-def _connector_with_channel(
+def _worker_end(
     monkeypatch: pytest.MonkeyPatch,
     *results: KVConnectorTransferResults,
     polls: bool = True,
-) -> tuple[ActiveKVConnector, KVConnectorChannelReceiver]:
-    connector = _make_connector(monkeypatch, [], polls=polls)
+    parallel_config: ParallelConfig | None = None,
+) -> tuple[ActiveKVConnector, str]:
+    """A connector whose transfer checks return `results`, then nothing, with
+    its end of the channel open."""
+    connector = _make_connector(monkeypatch, [], polls, parallel_config)
     backend = connector.kv_connector
     assert isinstance(backend, Mock)
     backend.get_transfer_results.side_effect = [
@@ -180,7 +185,22 @@ def _connector_with_channel(
     ]
     address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
     assert address is not None
-    return connector, KVConnectorChannelReceiver([address], _ENGINE_ID)
+    return connector, address
+
+
+def _engine_end(address: str) -> KVConnectorChannelReceiver:
+    return KVConnectorChannelReceiver(
+        [address], _ENGINE_ID, KVOutputAggregator(expected_finished_count=1)
+    )
+
+
+def _connector_with_channel(
+    monkeypatch: pytest.MonkeyPatch,
+    *results: KVConnectorTransferResults,
+    polls: bool = True,
+) -> tuple[ActiveKVConnector, KVConnectorChannelReceiver]:
+    connector, address = _worker_end(monkeypatch, *results, polls=polls)
+    return connector, _engine_end(address)
 
 
 def _empty_output():
@@ -214,26 +234,38 @@ def test_results_reach_the_engine_through_the_channel(
     )
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.post_forward(set()) == KVConnectorOutput()
-    fence = connector.poll()
-    assert fence == {0: 2}
+    connector.poll()
 
-    reports = channel.take(fence)
+    reports = channel.take({0: 2})
     assert [r.finished_recving for r in reports] == [{"a"}, {"b"}]
     assert reports[1].finished_sending == {"c"}
+
+
+def test_reports_join_the_shared_empty_output(monkeypatch: pytest.MonkeyPatch):
+    """A step that runs nothing returns the shared empty output; reports that
+    arrive meanwhile are added to a copy of it."""
+    connector, channel = _connector_with_channel(
+        monkeypatch, KVConnectorTransferResults(finished_recving={"a"})
+    )
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    connector.poll()
+
+    deadline = time.monotonic() + 10
+    while (output := channel.add_reports(EMPTY_MODEL_RUNNER_OUTPUT)) is (
+        EMPTY_MODEL_RUNNER_OUTPUT
+    ):
+        assert time.monotonic() < deadline
+    assert output.kv_connector_output is not None
+    assert output.kv_connector_output.finished_recving == {"a"}
+    assert EMPTY_MODEL_RUNNER_OUTPUT.kv_connector_output is None
 
 
 def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
     """A report sent before the engine core connects waits for it, and another
     peer connected to the worker's end receives nothing."""
-    connector = _make_connector(monkeypatch, [], polls=True)
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
-    backend.get_transfer_results.side_effect = None
-    backend.get_transfer_results.return_value = KVConnectorTransferResults(
-        finished_recving={"a"}
+    connector, address = _worker_end(
+        monkeypatch, KVConnectorTransferResults(finished_recving={"a"})
     )
-    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
-    assert address is not None
     stranger = zmq.Context.instance().socket(zmq.DEALER)
     stranger.setsockopt(zmq.PROBE_ROUTER, 1)
     stranger.connect(address)
@@ -244,15 +276,15 @@ def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
 
     def connect_engine_core():
         sending.wait()
-        channels.append(KVConnectorChannelReceiver([address], _ENGINE_ID))
+        channels.append(_engine_end(address))
 
     thread = threading.Thread(target=connect_engine_core)
     thread.start()
     sending.set()
-    fence = connector.poll()
+    connector.poll()
     thread.join()
 
-    [report] = channels[0].take(fence)
+    [report] = channels[0].take({0: 1})
     assert report.finished_recving == {"a"}
     assert not stranger.poll(0)
     stranger.close(linger=0)
@@ -267,37 +299,28 @@ def test_reports_reach_the_engine_core_over_ipv6(monkeypatch: pytest.MonkeyPatch
     except OSError:
         pytest.skip("IPv6 loopback is not available")
     monkeypatch.setenv("VLLM_HOST_IP", "::1")
-    connector = _make_connector(
+    connector, address = _worker_end(
         monkeypatch,
-        [],
-        polls=True,
+        KVConnectorTransferResults(finished_recving={"a"}),
         parallel_config=ParallelConfig(
             nnodes=2, tensor_parallel_size=2, distributed_executor_backend="mp"
         ),
     )
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
-    backend.get_transfer_results.side_effect = None
-    backend.get_transfer_results.return_value = KVConnectorTransferResults(
-        finished_recving={"a"}
-    )
-    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
-    assert address is not None and address.startswith("tcp://[::1]:")
-    channel = KVConnectorChannelReceiver([address], _ENGINE_ID)
+    assert address.startswith("tcp://[::1]:")
+    channel = _engine_end(address)
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    connector.poll()
 
-    [report] = channel.take(connector.poll())
+    [report] = channel.take({0: 1})
     assert report.finished_recving == {"a"}
 
 
 def test_close_ends_the_receiver_thread(monkeypatch: pytest.MonkeyPatch):
     """Shutdown ends the engine core's receiver thread, so an engine run
     in-process leaves no thread behind."""
-    connector = _make_connector(monkeypatch, [])
-    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
-    assert address is not None
+    connector, address = _worker_end(monkeypatch)
     threads = set(threading.enumerate())
-    channel = KVConnectorChannelReceiver([address], _ENGINE_ID)
+    channel = _engine_end(address)
     (receiver_thread,) = set(threading.enumerate()) - threads
 
     channel.close()
@@ -323,12 +346,12 @@ def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch
     ]
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     connector.post_forward(set())
-    fence = connector.poll()
+    connector.poll()
     # Polls that find nothing leave worker metadata to the next step.
-    assert connector.poll() is None
+    connector.poll()
     assert backend.build_connector_worker_meta.call_count == 2
 
-    step_report, poll_report = channel.take(fence)
+    step_report, poll_report = channel.take({0: 2})
     assert step_report.kv_connector_worker_meta == _WorkerMeta("step")
     assert poll_report.finished_recving == {"a"}
     assert poll_report.kv_connector_worker_meta == _WorkerMeta("poll")
@@ -343,8 +366,9 @@ def test_failures_stay_with_completions(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(backend, Mock)
     backend.get_block_ids_with_load_errors.return_value = {7}
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    connector.poll()
 
-    [report] = channel.take(connector.poll())
+    [report] = channel.take({0: 1})
     assert report.finished_recving == {"a"}
     assert report.failed_recving == {"a"}
     assert report.invalid_block_ids == {7}
@@ -404,10 +428,10 @@ def test_consecutive_sync_load_steps_name_their_own_reports(
     backend.get_transfer_results.side_effect = [
         KVConnectorTransferResults(finished_recving={"async"})
     ]
-    last = connector.poll()
-    assert fences == [{0: 1}, {0: 2}] and last == {0: 3}
+    connector.poll()
+    assert fences == [{0: 1}, {0: 2}]
 
-    reports = channel.take(last)
+    reports = channel.take({0: 3})
     assert [r.invalid_block_ids for r in reports] == [{1}, {2}, set()]
     assert reports[2].finished_recving == {"async"}
 
@@ -437,7 +461,7 @@ def test_poll_error_fails_next_step(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(backend, Mock)
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     backend.get_transfer_results.side_effect = RuntimeError("lost transfer")
-    assert connector.poll() is None
+    connector.poll()
     assert connector.next_poll_time() is None
     backend.get_transfer_results.side_effect = None
     backend.get_transfer_results.return_value = KVConnectorTransferResults()
