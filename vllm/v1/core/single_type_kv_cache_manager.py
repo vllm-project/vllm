@@ -543,11 +543,6 @@ class SingleTypeKVCacheManager(ABC):
         leave null beyond the attention skip."""
         return 0
 
-    def note_shared_prefix_boundary(self, request_id: str, boundary: int) -> None:
-        """Called before allocating for a request with a shared-prefix junction,
-        so a manager leaving blocks null can back those a hit there reads."""
-        return
-
     @property
     def records_new_block_ids(self) -> bool:
         """Whether this manager's new blocks are zeroed by the worker."""
