@@ -1431,11 +1431,11 @@ def test_rocm_profiler_sees_child_gpu_kernels():
     reach torch.profiler (see env_override)."""
     torch.ones(1, device="cuda").sum().item()
     # No env=: rocprofiler-sdk exports the variable via setenv(), not os.environ.
-    out = subprocess.run(
+    result = subprocess.run(
         [sys.executable, "-c", _CHILD_PROFILE],
         capture_output=True,
         text=True,
-        check=True,
         timeout=300,
-    ).stdout
-    assert int(out.split()[-1]) > 0
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert int(result.stdout.split()[-1]) > 0
