@@ -2310,14 +2310,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-token replica routing expression, e.g. "static", "lplb",
     # "static+waterfill", "ultraep+waterfill". Empty keeps vLLM's built-in
     # behaviour. The L2 value is also the default of eplb_config.l2_algorithm.
-    "VLLM_EVENMOE_L1_ALGORITHM": lambda: os.getenv("VLLM_EVENMOE_L1_ALGORITHM", "").strip(),
-    "VLLM_EVENMOE_L2_ALGORITHM": lambda: os.getenv("VLLM_EVENMOE_L2_ALGORITHM", "").strip(),
+    "VLLM_EVENMOE_L1_ALGORITHM": lambda: os.getenv(
+        "VLLM_EVENMOE_L1_ALGORITHM", ""
+    ).strip(),
+    "VLLM_EVENMOE_L2_ALGORITHM": lambda: os.getenv(
+        "VLLM_EVENMOE_L2_ALGORITHM", ""
+    ).strip(),
     # How UltraEP's fast refresh moves re-solved replica weights between EP
     # ranks: "direct" (pairwise send/recv over the EPLB communicator),
     # "symm" (one-sided puts through torch symmetric memory; needs one host
     # or a multi-node NVLink fabric) or "auto" (symm when every rank agrees
     # it can, otherwise direct).
-    "EVENMOE_ULTRAEP_MOVER": lambda: os.getenv("EVENMOE_ULTRAEP_MOVER", "direct").strip(),
+    "EVENMOE_ULTRAEP_MOVER": lambda: os.getenv(
+        "EVENMOE_ULTRAEP_MOVER", "direct"
+    ).strip(),
     # 1: a plan solved on one forward lands on the layer's next forward, which
     # avoids a per-layer device sync at the price of one step of staleness.
     "EVENMOE_ULTRAEP_LAGGED_APPLY": lambda: (
@@ -2346,15 +2352,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Give the EP group a custom all-reduce so the per-layer EvenMoE count
     # collective (EVENMOE_FRESH_COUNTS) takes the one-shot NVLink kernel
     # instead of NCCL ring LL.
-    "EVENMOE_EP_CUSTOM_ALLREDUCE": lambda: os.getenv("EVENMOE_EP_CUSTOM_ALLREDUCE", "0")
-    == "1",
+    "EVENMOE_EP_CUSTOM_ALLREDUCE": lambda: (
+        os.getenv("EVENMOE_EP_CUSTOM_ALLREDUCE", "0") == "1"
+    ),
     # Keep shared-expert overlap on with EPLB for the EvenMoE policy. EvenMoE
     # placements are static between commits, so the weight-shuffle hazard that
     # makes EPLB disable overlap on non-safe backends does not apply.
-    "EVENMOE_EPLB_SHARED_EXPERTS_OVERLAP": lambda: os.getenv(
-        "EVENMOE_EPLB_SHARED_EXPERTS_OVERLAP", "0"
-    )
-    == "1",
+    "EVENMOE_EPLB_SHARED_EXPERTS_OVERLAP": lambda: (
+        os.getenv("EVENMOE_EPLB_SHARED_EXPERTS_OVERLAP", "0") == "1"
+    ),
     "EVENMOE_DUMP_LP": lambda: os.getenv("EVENMOE_DUMP_LP") or None,
     "EVENMOE_DUMP_LP_N": lambda: int(os.getenv("EVENMOE_DUMP_LP_N", "120")),
     "EVENMOE_DUMP_LP_SKIP": lambda: int(os.getenv("EVENMOE_DUMP_LP_SKIP", "0")),

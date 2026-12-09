@@ -5,7 +5,7 @@
 These run on CPU and need no distributed group: the placement contract is a
 pure function of the load statistics and the topology.
 
-They are skipped unless the ``evenmoe`` package is importable.
+They are skipped unless the `evenmoe` package is importable.
 """
 
 import numpy as np
@@ -187,7 +187,7 @@ def test_per_rank_statistics_follow_the_planners_declaration(
     monkeypatch, algorithm, per_rank
 ):
     """Whether `rearrange` gathers or sum-reduces the load windows is the
-    planner's own declaration (``logical_count`` = "per_source_rank"), read
+    planner's own declaration (`logical_count` = "per_source_rank"), read
     through the balancer -- not a name this module compares against, which
     would have to be kept in step with every planner making the same choice."""
     monkeypatch.setenv("VLLM_EVENMOE_L1_ALGORITHM", algorithm)

@@ -2,34 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """vLLM-owned glue for EvenMoE (the framework-decoupled MoE Load Balancer).
 
-EvenMoE (``evenmoe``) implements expert-placement and token-routing
+EvenMoE (`evenmoe`) implements expert-placement and token-routing
 policies once, framework-neutrally, and each serving framework keeps a thin
 adapter.  This module is that adapter for vLLM's L1 placement slot: it
-translates :class:`AbstractEplbPolicy` arguments into an EvenMoE
-``PlacementRequest``, runs the selected EvenMoE policy, and translates the result
-back into the ``physical_to_logical_map`` vLLM expects.
+translates `AbstractEplbPolicy` arguments into an EvenMoE
+`PlacementRequest`, runs the selected EvenMoE policy, and translates the result
+back into the `physical_to_logical_map` vLLM expects.
 
-Enable with ``--eplb-config '{"policy": "evenmoe", "use_async": false}'``.
-The EvenMoE placement algorithm is selected with ``VLLM_EVENMOE_L1_ALGORITHM``
-(default ``auto``); see ``evenmoe`` for the supported names.
+Enable with `--eplb-config '{"policy": "evenmoe", "use_async": false}'`.
+The EvenMoE placement algorithm is selected with `VLLM_EVENMOE_L1_ALGORITHM`
+(default `auto`); see `evenmoe` for the supported names.
 
-Note that ``use_async`` must be disabled: vLLM's async rearrangement path is
-validated only against the built-in policy (see ``EPLBConfig``), and EvenMoE's
+Note that `use_async` must be disabled: vLLM's async rearrangement path is
+validated only against the built-in policy (see `EPLBConfig`), and EvenMoE's
 planner runs synchronously on the caller's thread.
 
-Two optional hooks let a placement policy ask ``EplbState`` for more than the
+Two optional hooks let a placement policy ask `EplbState` for more than the
 built-in contract offers, and both are answered by EvenMoE's own declarations
 rather than by this module knowing which algorithm is which:
 
-* :meth:`wants_per_rank_weight` -- a planner that solves from each source
-  rank's own counts (``ultraep`` places redundant replicas by which *rank* is
-  overloaded, not just which logical expert is hot) makes ``rearrange`` gather
+* `wants_per_rank_weight` -- a planner that solves from each source
+  rank's own counts (`ultraep` places redundant replicas by which *rank* is
+  overloaded, not just which logical expert is hot) makes `rearrange` gather
   instead of reduce and hand the per-rank breakdown back through
-  ``per_rank_weight`` together with the caller's own ``ep_rank`` (its placement
-  kernel solves once per rank and validates ``rank`` is in range).
-* :meth:`initial_placement` -- a planner whose placement before any
-  statistics is its own layout (``ultraep``: each rank's block of master
-  experts followed by its redundant slots) supplies it, and ``EplbState``
+  `per_rank_weight` together with the caller's own `ep_rank` (its placement
+  kernel solves once per rank and validates `rank` is in range).
+* `initial_placement` -- a planner whose placement before any
+  statistics is its own layout (`ultraep`: each rank's block of master
+  experts followed by its redundant slots) supplies it, and `EplbState`
   moves the loaded weights into it at start-up the way it installs a
   checkpoint, so the first traffic-driven solve only has to touch the
   redundant slots.
@@ -47,14 +47,13 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 DEFAULT_ALGORITHM = "auto"
-ALGORITHM_ENV = "VLLM_EVENMOE_L1_ALGORITHM"
 
 
 def l1_algorithm() -> str:
-    """The L1 planner vLLM runs: ``VLLM_EVENMOE_L1_ALGORITHM``, else ``auto``.
+    """The L1 planner vLLM runs: `VLLM_EVENMOE_L1_ALGORITHM`, else `auto`.
 
     Public because the L2 side checks the pairing against it: a routing
-    pipeline that works from state its own planner publishes (``ultraep``)
+    pipeline that works from state its own planner publishes (`ultraep`)
     names the planner it requires, and only this module knows which one is
     selected.
     """
@@ -66,10 +65,10 @@ class EvenMoeEplbPolicy(AbstractEplbPolicy):
 
     @classmethod
     def wants_per_rank_weight(cls) -> bool:
-        """Whether the selected planner needs ``[ranks, layers, experts]`` counts.
+        """Whether the selected planner needs `[ranks, layers, experts]` counts.
 
         Asked of the balancer, which reads the planner's own declaration
-        (``PlacementPlanner.logical_count``, "global" or "per_source_rank"): a
+        (`PlacementPlanner.logical_count`, "global" or "per_source_rank"): a
         name comparison here would have to be kept in step with every planner
         that makes the same choice, and would miss one spelled differently.
         """
@@ -90,8 +89,8 @@ class EvenMoeEplbPolicy(AbstractEplbPolicy):
     ) -> torch.Tensor | None:
         """The selected planner's own start-up layout, or None to keep vLLM's.
 
-        Returns ``[num_moe_layers, num_physical_experts]`` on the CPU, the
-        shape ``EplbState`` installs a placement checkpoint from. Every rank
+        Returns `[num_moe_layers, num_physical_experts]` on the CPU, the
+        shape `EplbState` installs a placement checkpoint from. Every rank
         computes it from the geometry alone, so the result is identical EP-wide
         without a collective.
         """

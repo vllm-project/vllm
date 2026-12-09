@@ -222,7 +222,7 @@ class EPLBConfig:
     l2_algorithm: str = ""
     """EvenMoE routing expression for the L2 stage, which decides
     which *replica* of a logical expert each token goes to. Empty leaves vLLM's
-    built-in choice in place. Defaults to ``$VLLM_EVENMOE_L2_ALGORITHM``."""
+    built-in choice in place. Defaults to `$VLLM_EVENMOE_L2_ALGORITHM`."""
 
     communicator: EPLBCommunicatorBackend | str | None = None
     """
@@ -244,11 +244,11 @@ class EPLBConfig:
 
     When set, the initial physical_to_logical_map is loaded from this file
     instead of using the trivial (uniform) assignment.  This is the vLLM
-    equivalent of SGLang's ``--init-expert-location``: profile once, save the
+    equivalent of SGLang's `--init-expert-location`: profile once, save the
     EvenMoE-optimised placement, then start production with that placement pre-loaded
     so LPLB has hot experts already replicated.
 
-    The file must have been written by ``save_placement_path`` on a model with
+    The file must have been written by `save_placement_path` on a model with
     the same topology (num_moe_layers, num_physical_experts).
     """
 
@@ -257,7 +257,7 @@ class EPLBConfig:
     If set, write the current physical_to_logical_map to this path after every
     rearrangement.  The most recent rearrangement overwrites the previous file.
     Use in a short profiling run to capture a good placement, then pass the
-    result to ``init_placement_path`` in the serving run.
+    result to `init_placement_path` in the serving run.
     """
 
     enable_migration_batching: bool = False
@@ -825,13 +825,16 @@ class ParallelConfig:
         # from the field defaults carries an algorithm while its redundancy is
         # still zero; gating on enable_eplb keeps such instances quiet, and a
         # run without EPLB has no routing boundary for the policy to sit in.
-        if self.enable_eplb and self.eplb_config.l2_algorithm:
-            # Upstream now leaves num_redundant_experts at None until the
-            # model's expert count is known (compute_eplb_num_redundant_experts
-            # resolves the minimum valid value). A None here is "not decided
-            # yet", not "zero", so the decision waits for that call.
-            if self.eplb_config.num_redundant_experts is not None:
-                self._decide_l2_applicability(num_logical_experts=None)
+        # Upstream leaves num_redundant_experts at None until the model's
+        # expert count is known (compute_eplb_num_redundant_experts resolves the
+        # minimum valid value). A None here is "not decided yet", not "zero",
+        # so the decision waits for that call.
+        if (
+            self.enable_eplb
+            and self.eplb_config.l2_algorithm
+            and self.eplb_config.num_redundant_experts is not None
+        ):
+            self._decide_l2_applicability(num_logical_experts=None)
 
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
@@ -853,7 +856,7 @@ class ParallelConfig:
     def _decide_l2_applicability(self, *, num_logical_experts: int | None) -> None:
         """Switch off an L2 routing expression the deployment cannot use.
 
-        ``num_logical_experts`` is None while only the configuration is known;
+        `num_logical_experts` is None while only the configuration is known;
         the policy then skips the preconditions that need it.
         """
         from vllm.distributed.eplb.evenmoe_runtime import l2_inapplicable_reason

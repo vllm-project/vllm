@@ -1368,7 +1368,7 @@ class FusedMoEConfig:
     router_logits_dtype: torch.dtype | None = None
 
     num_local_shared_experts: int = 0
-    """How many of ``num_local_experts`` are this rank's shared-expert copies.
+    """How many of `num_local_experts` are this rank's shared-expert copies.
 
     They sit at the end of the local range and are outside EPLB's jurisdiction:
     EPLB permutes logical experts among physical slots, and a shared-expert copy

@@ -4,13 +4,13 @@
 
 vLLM's built-in replica choice is a Knuth hash of the token index, fused into
 the same Triton kernel that records expert load
-(``fused_moe/router/base_router.py``).  When an EvenMoE routing algorithm is
+(`fused_moe/router/base_router.py`).  When an EvenMoE routing algorithm is
 selected the kernel is kept: EvenMoE supplies the per-expert replica shares it
 solved for, and the kernel samples from them instead of hashing.  Recording,
 the record gate and the padding mask therefore stay where vLLM put them, with
 nothing reimplemented alongside.
 
-Enable with ``VLLM_EVENMOE_L2_ALGORITHM``, e.g. ``lplb``, ``dynamic``, ``static``.
+Enable with `VLLM_EVENMOE_L2_ALGORITHM`, e.g. `lplb`, `dynamic`, `static`.
 Unset (the default) leaves vLLM's fused kernel in charge, so this module costs
 nothing when it is not used.
 
@@ -20,7 +20,7 @@ silently degrading:
 * **Waterfill / shared-expert routing.**  On vLLM's CUDA path the shared expert
   is a per-rank replicated MLP that never enters EP dispatch, so there is no
   destination-rank decision to write back.
-* **DBO (dual-batch overlap).**  EvenMoE's ``RoutingRequest`` carries a single
+* **DBO (dual-batch overlap).**  EvenMoE's `RoutingRequest` carries a single
   token count and its policies keep one solver state per layer, so two
   concurrently-executing micro-batches would clobber each other.
 """
@@ -42,8 +42,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-ALGORITHM_ENV = "VLLM_EVENMOE_L2_ALGORITHM"
-
 _runtime: EvenMoeRoutingRuntime | None = None
 
 
@@ -56,8 +54,8 @@ def _routing_selection(algorithm: str) -> str | None:
     """The value EvenMoE takes for a vLLM L2 selection.
 
     vLLM writes "no L2 routing" as the empty string -- the default of both
-    ``EPLBConfig.l2_algorithm`` and ``VLLM_EVENMOE_L2_ALGORITHM`` -- while
-    EvenMoE takes ``None`` for it and requires every string to name a policy.
+    `EPLBConfig.l2_algorithm` and `VLLM_EVENMOE_L2_ALGORITHM` -- while
+    EvenMoE takes `None` for it and requires every string to name a policy.
     The translation happens here, where a selection crosses into EvenMoE, so
     an empty selection builds a balancer with no routing step instead of
     being parsed as a policy name.
@@ -69,7 +67,7 @@ class VllmRoutingCollectives:
     """Expose vLLM's EP process group through EvenMoE's generic transport API.
 
     Validated to be CUDA-graph capturable: vLLM routes EP collectives through
-    pynccl, and capture happens inside vLLM's own ``graph_capture()`` context.
+    pynccl, and capture happens inside vLLM's own `graph_capture()` context.
     """
 
     @property
@@ -84,7 +82,10 @@ class VllmRoutingCollectives:
 
         return get_ep_group().world_size
 
-    def all_reduce_sum(self, payload: torch.Tensor) -> torch.Tensor:
+    # EvenMoE calls this through its RoutingCollectives protocol.
+    def all_reduce_sum(  # unref: ignore[unused-method]
+        self, payload: torch.Tensor
+    ) -> torch.Tensor:
         from vllm.distributed.parallel_state import get_ep_group
 
         return get_ep_group().all_reduce(payload)
@@ -93,10 +94,10 @@ class VllmRoutingCollectives:
 def _algorithm_places_with_ultraep(algorithm: str) -> bool:
     """Whether this L2 expression puts UltraEP in charge of placement.
 
-    ``RoutingPipeline`` reports that as ``placement_policy``, which is exactly
+    `RoutingPipeline` reports that as `placement_policy`, which is exactly
     the question the fast-refresh path needs answered: it owns the placement
     solve and the weight movement that follows it, and it must run for every
-    expression UltraEP places for -- ``ultraep`` and ``ultraep+waterfill``
+    expression UltraEP places for -- `ultraep` and `ultraep+waterfill`
     alike. An unparsable expression is not UltraEP's to claim; the caller
     reports that separately.
     """
@@ -169,14 +170,14 @@ def _dp_token_counts() -> torch.Tensor | None:
 
     vLLM computes this once per step -- real batch or dummy -- and publishes
     it to every rank before any MoE layer's forward runs
-    (``set_forward_context(num_tokens_across_dp=...)``, both in
-    ``execute_model`` and in ``_dummy_run``). Every rank sees the identical
+    (`set_forward_context(num_tokens_across_dp=...)`, both in
+    `execute_model` and in `_dummy_run`). Every rank sees the identical
     array regardless of whether it personally has real requests this step,
-    which is exactly the property ``_ultraep_fast_refresh`` needs from its
+    which is exactly the property `_ultraep_fast_refresh` needs from its
     own "is this worth a refresh" check: reading this instead of a per-rank
     local token count means every rank reaches the same verdict even when
-    some ranks are running a dummy batch and never see real ``topk_ids`` at
-    all. ``None`` outside DP (single rank, or TP/PP-only) -- the caller falls
+    some ranks are running a dummy batch and never see real `topk_ids` at
+    all. `None` outside DP (single rank, or TP/PP-only) -- the caller falls
     back to a local check there, where no dummy-batch peer exists to
     disagree with.
     """
@@ -219,9 +220,9 @@ def _count_logical_rows_kernel(
 
 
 def _count_logical_into(topk_ids: torch.Tensor, out: torch.Tensor) -> None:
-    """Write the per-logical-expert count of ``topk_ids`` into ``out`` (float32).
+    """Write the per-logical-expert count of `topk_ids` into `out` (float32).
 
-    Same result as EvenMoE's ``count_logical_experts`` (valid ids only, -1 padding
+    Same result as EvenMoE's `count_logical_experts` (valid ids only, -1 padding
     ignored), as a single launch into a stable row.
     """
     flat = topk_ids.reshape(-1)
@@ -559,7 +560,9 @@ class EvenMoeRoutingRuntime:
         # placement to noise and keeps it there. It bites only where batches
         # are genuinely small: a prefill-shaped step is orders of magnitude
         # above either threshold.
-        self._ultraep_min_representative_tokens = envs.EVENMOE_ULTRAEP_REFRESH_MIN_TOKENS
+        self._ultraep_min_representative_tokens = (
+            envs.EVENMOE_ULTRAEP_REFRESH_MIN_TOKENS
+        )
         # Parsed, not compared as a string. `algorithm` is the whole L2
         # expression, so an equality test here silently misses every
         # composition that merely *contains* ultraep -- `ultraep+waterfill`
@@ -580,19 +583,19 @@ class EvenMoeRoutingRuntime:
     ) -> None:
         """One-time setup for the traffic-driven placement refresh.
 
-        Holds on to the model's own expert weight tensors plus ``EplbState``'s
+        Holds on to the model's own expert weight tensors plus `EplbState`'s
         staging buffer and P2P communicator -- the same three things vLLM's own
         periodic rearrangement moves weight with. This policy re-plans placement
         far more often than that cadence, but it re-plans it into the same
         memory using the same machinery; it brings no mover of its own.
 
         Weights are taken eagerly rather than on first use: vLLM hands this
-        runtime ``model.expert_weights`` at the same call site that constructs
+        runtime `model.expert_weights` at the same call site that constructs
         it, so there is no "not loaded yet" window to defer past.
 
         Assumes the per-layer weight tensors are each shaped
-        ``[num_local_physical_experts, ...]`` -- true for the unquantized case
-        this was verified against. A model whose ``expert_weights`` also carries
+        `[num_local_physical_experts, ...]` -- true for the unquantized case
+        this was verified against. A model whose `expert_weights` also carries
         separate quantization-scale tensors would need those moved too; not
         attempted here.
         """
@@ -676,9 +679,6 @@ class EvenMoeRoutingRuntime:
         if self._count_scratch is None:
             self._count_scratch = torch.zeros_like(self._logical_count_local)
         get_ep_group().all_reduce(self._count_scratch)
-
-    def set_physical_to_logical_map(self, mapping: torch.Tensor) -> None:
-        self.physical_to_logical_map = mapping
 
     def _snapshot(
         self,
@@ -782,7 +782,7 @@ class EvenMoeRoutingRuntime:
         """Synthesize the per-rank default replica table vLLM does not keep.
 
         Only `static` replica routing reads it (EvenMoE reports that through
-        ``requires_rank_dispatch_map``), and it is recomputed only when a
+        `requires_rank_dispatch_map`), and it is recomputed only when a
         placement is committed -- never per forward.
         """
         if not self.requires_rank_dispatch_map:
@@ -822,7 +822,7 @@ class EvenMoeRoutingRuntime:
         ):
             current.copy_(defaults)
         else:
-            self._default_replicas = defaults
+            current = self._default_replicas = defaults
 
         if not self.dispatch_fixed_by_placement:
             self._fixed_map = None
@@ -834,9 +834,7 @@ class EvenMoeRoutingRuntime:
         # width of MAX_EXPERT_REDUNDANCY + 1, and reads a table small enough to
         # stay cached.
         fixed_map = (
-            self._default_replicas.to(self._logical_to_physical_map.dtype)
-            .unsqueeze(-1)
-            .contiguous()
+            current.to(self._logical_to_physical_map.dtype).unsqueeze(-1).contiguous()
         )
         # Same in-place rule as the default table above. The fused mapping
         # kernel runs inside captured CUDA graphs, which hold this tensor's
@@ -862,14 +860,14 @@ class EvenMoeRoutingRuntime:
         current_counts = getattr(self, "_fixed_counts", None)
         if (
             current_counts is None
-            or current_counts.shape[0] != self._default_replicas.shape[1]
+            or current_counts.shape[0] != current.shape[1]
             or current_counts.dtype != self._logical_replica_count.dtype
-            or current_counts.device != self._default_replicas.device
+            or current_counts.device != current.device
         ):
             self._fixed_counts = torch.ones(
-                self._default_replicas.shape[1],
+                current.shape[1],
                 dtype=self._logical_replica_count.dtype,
-                device=self._default_replicas.device,
+                device=current.device,
             ).contiguous()
 
     def fixed_dispatch_maps(
@@ -891,7 +889,7 @@ class EvenMoeRoutingRuntime:
     ) -> None:
         """Keep the model-level maps so snapshots can be built without a layer.
 
-        vLLM commits a rearrangement with in-place ``copy_`` into these
+        vLLM commits a rearrangement with in-place `copy_` into these
         tensors, so holding them here observes every future placement without
         re-registration.
         """
@@ -923,7 +921,7 @@ class EvenMoeRoutingRuntime:
 
         The contract is "after initial weight loading **and** after each
         committed update"; SGLang does the first half in
-        ``ModelRunner._prepare_moe_topk``.  Skipping it leaves a policy to build
+        `ModelRunner._prepare_moe_topk`.  Skipping it leaves a policy to build
         its per-layer state lazily inside the first forward, from whatever
         placement that forward happens to see.
         """
@@ -967,14 +965,14 @@ class EvenMoeRoutingRuntime:
             )
 
     def _refresh_collapsed_candidates(self, layer_ids: list[int] | None = None) -> None:
-        """Rewrite cached ``collapse_candidates_to_local`` results in place.
+        """Rewrite cached `collapse_candidates_to_local` results in place.
 
         A CUDA graph captured after the cache was filled reads these tensors by
         address. Dropping them on a placement change would leave every replay
         routing by the old placement through memory the allocator may have
         reused. vLLM commits a placement with in-place copies into the maps each
         layer state views, so recomputing from them into the same storage lets
-        captured graphs follow the new placement. ``layer_ids`` limits the
+        captured graphs follow the new placement. `layer_ids` limits the
         rewrite to those layers; None rewrites every cached layer.
         """
         if not self._collapsed_candidates:
@@ -1007,13 +1005,13 @@ class EvenMoeRoutingRuntime:
         Must be called after vLLM has moved weights and updated its live
         metadata -- never from an uncommitted plan.
 
-        ``changed_layer_ids`` matters for cost, not just tidiness.  A policy
+        `changed_layer_ids` matters for cost, not just tidiness.  A policy
         whose per-layer state layout changes has to rebuild it, and for `lplb`
         that means a JIT build plus warmup -- about 14.5 s per layer measured
         here.  Refreshing all 40 layers stalled the worker for ~102 s, long
         enough for the peer's collective to time out and kill it.  SGLang
-        avoids this by passing the framework's own ``update_layer_ids``
-        (``ModelRunner._notify_evenmoe_placement_committed``); vLLM does not track
+        avoids this by passing the framework's own `update_layer_ids`
+        (`ModelRunner._notify_evenmoe_placement_committed`); vLLM does not track
         them, so Glue diffs the maps before committing and passes the result.
         """
         # The nearest-replica table is *this* side's derived state, not the
@@ -1050,10 +1048,10 @@ class EvenMoeRoutingRuntime:
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Ask EvenMoE to route.
 
-        Returns ``(replica_shares, physical_ids)``. Every replica policy
-        resolves its own ids now, so the first element is always ``None`` --
+        Returns `(replica_shares, physical_ids)`. Every replica policy
+        resolves its own ids now, so the first element is always `None` --
         kept in the return shape because the caller's fused kernel still has a
-        share-table mode (``HAS_REPLICA_PROB``) it did not stop supporting,
+        share-table mode (`HAS_REPLICA_PROB`) it did not stop supporting,
         even though nothing on the EvenMoE side asks for it any more.
         """
         shares = self.replica_shares(
@@ -1072,7 +1070,7 @@ class EvenMoeRoutingRuntime:
         """The per-token home rank for the shared expert, or None.
 
         Reads what the pipeline just decided rather than running it again:
-        ``resolve_routing`` has already crossed the routing boundary for this
+        `resolve_routing` has already crossed the routing boundary for this
         layer, and Waterfill's answer came back in the same decision. Calling
         EvenMoE twice would double the only per-layer cost this integration has.
 
@@ -1093,27 +1091,27 @@ class EvenMoeRoutingRuntime:
         Not CUDA-graph-safe: issues real collectives (all_gather, a
         distributed weight transfer, a barrier) whenever it actually
         refreshes, so it must never run under capture -- same reason
-        ``finalize_step_counts`` guards on the same check.
+        `finalize_step_counts` guards on the same check.
 
-        Gated on ``_ultraep_rank_quota_prefix`` already being allocated:
-        those whole-model buffers are only created by ``plan_placement()``'s
-        slow-path solve (see ``evenmoe_runtime.py``'s ``plan_placement``), which
+        Gated on `_ultraep_rank_quota_prefix` already being allocated:
+        those whole-model buffers are only created by `plan_placement()`'s
+        slow-path solve (see `evenmoe_runtime.py`'s `plan_placement`), which
         still owns this model's *initial* placement. This refresh writes
         only a per-layer slice into buffers that solve already allocated; it
         does nothing before that first solve has run.
 
         Writes its result directly into the same whole-model buffers
-        ``_snapshot()`` reads every forward (``physical_to_logical_map``,
-        ``_ultraep_logical_to_physical``, ``_ultraep_replica_counts``,
-        ``_ultraep_rank_quota_prefix``) rather than a separate pending store:
-        ``replica_shares()`` calls ``_snapshot()`` again immediately after
+        `_snapshot()` reads every forward (`physical_to_logical_map`,
+        `_ultraep_logical_to_physical`, `_ultraep_replica_counts`,
+        `_ultraep_rank_quota_prefix`) rather than a separate pending store:
+        `replica_shares()` calls `_snapshot()` again immediately after
         this returns, on its way to dispatch, so there is no window where a
         separate "pending" representation could go stale relative to what
         this just wrote.
 
         The placement solve is this file's own (EvenMoE's L1, through
-        ``self._evenmoe.plan_placement``); physically moving weight data to match
-        it is ``_commit_placement_weights`` below, over ``EplbState``'s own P2P
+        `self._evenmoe.plan_placement`); physically moving weight data to match
+        it is `_commit_placement_weights` below, over `EplbState`'s own P2P
         mover. The bridge between the two is explicit and is the solve's actual
         output: the before/after physical-to-logical map pair. No second
         component re-derives placement from raw routing to arrive at the same
@@ -1259,7 +1257,7 @@ class EvenMoeRoutingRuntime:
         self._timed_commit(layer_id, placement_change[0], placement_change[1])
 
     def _timed_commit(self, layer_id: int, old_np: Any, new_np: Any) -> None:
-        """``_commit_placement_weights``, wrapped in the EVENMOE_TIME_REFRESH timing
+        """`_commit_placement_weights`, wrapped in the EVENMOE_TIME_REFRESH timing
         when it is armed: host issue time and device completion time of each
         commit, reported once with the solve times and then disarmed. Shared by
         the same-forward and the next-forward (lagged) apply paths."""
@@ -1326,10 +1324,10 @@ class EvenMoeRoutingRuntime:
         solve just decided.
 
         Both arrays are logical-expert ids per physical slot, EP-wide -- exactly
-        the pair ``EplbState`` hands its own periodic rearrangement, so this is
+        the pair `EplbState` hands its own periodic rearrangement, so this is
         that same P2P move driven at this policy's cadence instead of at the
-        rearrangement interval. ``move_to_buffer`` talks to the other ranks and
-        ``move_from_buffer`` lands the result locally; both run here, in order,
+        rearrangement interval. `move_to_buffer` talks to the other ranks and
+        `move_from_buffer` lands the result locally; both run here, in order,
         on the calling stream.
         """
         if (old_np == new_np).all():
@@ -1425,11 +1423,11 @@ class EvenMoeRoutingRuntime:
         self._timed_commit(layer_id, old_np, new_np)
 
     def _replica_changes(self, layer_id: int, old_np: Any, new_np: Any) -> list | None:
-        """Replica slots that acquired a new expert, as ``(dst_rank, k)`` pairs
-        with ``k`` the slot's index among that rank's replica slots -- or None
+        """Replica slots that acquired a new expert, as `(dst_rank, k)` pairs
+        with `k` the slot's index among that rank's replica slots -- or None
         when either placement is not on the fixed-master layout.
 
-        Both fast movers rest on one assumption: the first ``masters_per_rank``
+        Both fast movers rest on one assumption: the first `masters_per_rank`
         slots of every rank hold that rank's own logical experts, in order, on
         both sides of the change. The first refresh after loading a
         checkpointed (EPLB-permuted) placement breaks it -- that refresh moves
@@ -1506,9 +1504,9 @@ class EvenMoeRoutingRuntime:
         EP group, so every rank must reach its first commit together -- they do,
         the refresh runs in lockstep).
 
-        Layout: ``[2 sets, replica slots per rank, expert bytes]``. An expert's
+        Layout: `[2 sets, replica slots per rank, expert bytes]`. An expert's
         tensors (weights and scales) are packed back to back as raw bytes in the
-        order ``expert_weights[layer]`` lists them; every layer has the same
+        order `expert_weights[layer]` lists them; every layer has the same
         shapes, so one layout serves all layers. Two sets alternate with the
         layer index: the unpack of layer L is stream-ordered before this rank's
         all-gather for layer L+1, and every peer's puts for layer L+1 are issued
@@ -1518,7 +1516,7 @@ class EvenMoeRoutingRuntime:
         The decision to use symmetric memory is collective. Each rank first
         judges locally whether it can take part -- the module imports, and the
         EP group either sits on one host or runs on Blackwell-class devices
-        (taken as a multi-node NVLink fabric; ``EVENMOE_ULTRAEP_MOVER=symm`` skips
+        (taken as a multi-node NVLink fabric; `EVENMOE_ULTRAEP_MOVER=symm` skips
         that heuristic) -- and the verdicts are combined with an all-reduce
         (min) over the EP group, so every rank either enters the rendezvous or
         none does. Without that step a rank whose handle exchange failed fell
@@ -1558,7 +1556,8 @@ class EvenMoeRoutingRuntime:
         )
         if int(verdict.item()) == 0:
             logger.info(
-                "EvenMoE weight sync: %s; using the direct send/recv mover on every rank",
+                "EvenMoE weight sync: %s; using the direct send/recv "
+                "mover on every rank",
                 reason or "another EP rank cannot use symmetric memory",
             )
             self._ultraep_mover = "direct"
@@ -1685,12 +1684,12 @@ class EvenMoeRoutingRuntime:
     ) -> torch.Tensor | None:
         """Ask EvenMoE to route this layer, recording resolved ids as a side effect.
 
-        Always returns ``None``: every replica policy resolves its own ids
-        (``self._last_physical_ids``) rather than answering with a share table
+        Always returns `None`: every replica policy resolves its own ids
+        (`self._last_physical_ids`) rather than answering with a share table
         for this method to hand back. The resolved ids are what
-        ``resolve_routing`` reads after this call returns.
+        `resolve_routing` reads after this call returns.
 
-        ``routed_scaling_factor`` is plumbed but left at its default: EvenMoE only
+        `routed_scaling_factor` is plumbed but left at its default: EvenMoE only
         reads it when it materializes a shared-expert decision into expanded
         ids, which is SGLang's contract. vLLM takes back the *rank* and builds
         the extra top-k column itself, applying 1/routed_scaling_factor as that
@@ -1896,11 +1895,11 @@ class VllmEvenMoeIntegration:
     def _l1_policy() -> str:
         """The L1 planner vLLM selected, told to every balancer this engine builds.
 
-        vLLM picks L1 (``VLLM_EVENMOE_L1_ALGORITHM``) separately from the L2
+        vLLM picks L1 (`VLLM_EVENMOE_L1_ALGORITHM`) separately from the L2
         expression, so the balancer is constructed with it: its defaults
-        (``plan_initial_placement``, ``placement_logical_count``) then answer
+        (`plan_initial_placement`, `placement_logical_count`) then answer
         for the planner that will run, and EvenMoE's own L1/L2 compatibility
-        check sees the real pairing. ``l2_inapplicable_reason`` has already
+        check sees the real pairing. `l2_inapplicable_reason` has already
         refused a mismatch at configuration time, so the check here is a
         backstop, not the first line.
         """
@@ -1963,12 +1962,6 @@ def get_evenmoe_integration() -> VllmEvenMoeIntegration:
     return _integration
 
 
-def set_evenmoe_integration(integration: VllmEvenMoeIntegration | None) -> None:
-    global _integration, _runtime
-    _integration = integration
-    _runtime = None if integration is None else integration.routing
-
-
 def l2_pipeline_capabilities(algorithm: str):
     """Capabilities the named L2 pipeline declares, or None if unknown.
 
@@ -1997,13 +1990,13 @@ def l2_inapplicable_reason(
 
     The reason is the policy's own words. What this side supplies is what only
     it knows: that the L1 plan's metadata reaches the committed snapshot
-    (``to_placement_snapshot`` carries it, which is how ultraep's quota gets
+    (`to_placement_snapshot` carries it, which is how ultraep's quota gets
     to its router), and whether the shared expert is dispatched at all: with
     VLLM_FUSE_SHARED_EXPERTS off it is a per-rank replicated MLP, so there is
     no rank for a shared-expert policy to choose and the policy says so
     itself.
 
-    ``ep_size`` and ``num_logical_experts`` are passed when the caller knows
+    `ep_size` and `num_logical_experts` are passed when the caller knows
     them, so a policy with a layout precondition (ultraep's rank-local
     redundancy needs the EP group, the logical experts and the redundant
     experts to all split evenly across ranks) can state it before the server
@@ -2061,7 +2054,7 @@ def placement_logical_count(algorithm: str) -> str:
     """The data view the named L1 planner solves from: "global" or "per_source_rank".
 
     Read from the planner's declaration through the engine's balancer, which
-    is what ``EplbState.rearrange`` acts on when it chooses between a
+    is what `EplbState.rearrange` acts on when it chooses between a
     sum-reducing all-reduce ("global") and an all-gather that keeps the
     source-rank axis ("per_source_rank") of the load windows.
     """
@@ -2083,7 +2076,7 @@ def plan_initial_placement(
 
     None means the planner has no layout of its own (every EPLB variant) and
     vLLM keeps its trivial initial placement. The plan is uncommitted, exactly
-    like :func:`plan_placement`'s: the caller moves the loaded weights into it
+    like `plan_placement`'s: the caller moves the loaded weights into it
     and commits the maps. No quota is stashed for the router here -- the
     initial plan publishes none, and the router keeps routing by the committed
     maps until the first solve does.
@@ -2163,12 +2156,12 @@ def _reject_graphs_with_rearranging_placement_state(rearranges: bool) -> None:
 
     A policy that keeps per-layer state rebuilds it when a committed placement
     changes that state's layout, and LPLB *replaces* the tensors in that case
-    rather than updating them in place -- its own ``prepare_layer`` docstring
+    rather than updating them in place -- its own `prepare_layer` docstring
     notes that keeping a previously captured graph valid across such a change
     "requires a future fixed-shape LPLB state representation".
 
     A CUDA graph captures pointers. Once the solver's buffers move, replaying
-    the graph reads freed memory: observed as ``Xid 43`` on two devices and a
+    the graph reads freed memory: observed as `Xid 43` on two devices and a
     dead worker. It is intermittent -- it needs a rearrangement that actually
     changes the layout, so a short benchmark can pass and a long serving run
     can fault. That is worth failing loudly for.
@@ -2217,15 +2210,15 @@ def init_evenmoe_routing(
 ) -> EvenMoeRoutingRuntime | None:
     """Create the routing runtime for a configured L2 algorithm.
 
-    ``algorithm`` comes from ``EPLBConfig.l2_algorithm``, which has already
+    `algorithm` comes from `EPLBConfig.l2_algorithm`, which has already
     resolved the environment default and cleared itself for placements no L2
     policy can act on. Passing it in rather than re-reading the environment is
     what makes that decision binding.
 
-    ``expert_weights`` is the model's own ``expert_weights`` (one entry per
-    MoE layer, present at this same call site); ``expert_buffer`` and
-    ``communicator`` are ``EplbState``'s own staging buffer and P2P backend
-    for moving expert weight between ranks. Only ``ultraep`` reads them -- it
+    `expert_weights` is the model's own `expert_weights` (one entry per
+    MoE layer, present at this same call site); `expert_buffer` and
+    `communicator` are `EplbState`'s own staging buffer and P2P backend
+    for moving expert weight between ranks. Only `ultraep` reads them -- it
     is the one policy that re-plans placement often enough to need weight
     moved mid-run rather than at the rearrangement cadence -- and it moves it
     with this framework machinery rather than any of its own. Every other

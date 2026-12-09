@@ -827,8 +827,8 @@ class EplbState:
     ) -> None:
         """Rearrange the freshly loaded weights into a chosen placement.
 
-        The target is a checkpoint (``init_placement_path``) or the layout the
-        placement policy asked for (``initial_placement``). The weights sit in
+        The target is a checkpoint (`init_placement_path`) or the layout the
+        placement policy asked for (`initial_placement`). The weights sit in
         the trivial layout after loading, so either can only be honoured by
         physically moving them; writing its map into the live state without the
         move makes every slot claim an expert it does not hold. That is invisible
@@ -838,8 +838,8 @@ class EplbState:
 
         Args:
             model_state: The model whose experts should be moved.
-            target_physical_to_logical_map: ``[num_moe_layers,
-                num_physical_experts]`` placement the weights must end up in.
+            target_physical_to_logical_map: `[num_moe_layers,
+                num_physical_experts]` placement the weights must end up in.
 
         """
         ep_group = get_ep_group().device_group
@@ -878,6 +878,9 @@ class EplbState:
             ubatch_slices: When DBO is active, a list of
                 `UBatchSlice` objects describing each micro-batch's
                 token range.  When `None`, only `tensors[0]` is filled.
+            routing_hooks: Whether to run the EvenMoE routing hooks, which can
+                issue EP collectives. False for warmup and capture forwards,
+                which are not in step with any peer.
 
         """
         # Finalise LPLB count cache from the previous forward pass.
@@ -1463,7 +1466,9 @@ class EplbState:
                         # Weights have moved and the live maps are updated, so
                         # a pluggable routing policy may now rebuild any
                         # placement-derived state.
-                        from vllm.distributed.eplb.evenmoe_runtime import get_evenmoe_routing
+                        from vllm.distributed.eplb.evenmoe_runtime import (
+                            get_evenmoe_routing,
+                        )
 
                         routing = get_evenmoe_routing()
                         if routing is not None:
@@ -1776,14 +1781,14 @@ class EplbLayerState:
     Index of this layer among the model's MoE layers.
 
     The built-in mapping kernel is stateless and does not need it, but a
-    pluggable routing policy (see ``evenmoe_runtime``) keys its per-layer state by
-    it.  Recording it here is free: ``set_layer_state`` already receives it.
+    pluggable routing policy (see `evenmoe_runtime`) keys its per-layer state by
+    it.  Recording it here is free: `set_layer_state` already receives it.
 
     Note that the layer state deliberately does *not* carry
-    ``physical_to_logical_map``: threading it down would change
-    ``MixtureOfExperts.set_eplb_state``, a public interface implemented by
+    `physical_to_logical_map`: threading it down would change
+    `MixtureOfExperts.set_eplb_state`, a public interface implemented by
     every MoE model.  A policy that needs the physical->logical direction takes
-    the model-level tensor from :class:`EplbState` and slices it by this index.
+    the model-level tensor from `EplbState` and slices it by this index.
     """
 
     def set_layer_state(

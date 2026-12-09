@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for EvenMoE-backed L2 token routing.
 
-Run on a single device without a process group: ``static`` and ``dynamic``
+Run on a single device without a process group: `static` and `dynamic`
 replica policies make a local decision, so no EP collective is issued.  The
-``lplb`` policy does issue one and is covered by the multi-rank CUDA-graph
+`lplb` policy does issue one and is covered by the multi-rank CUDA-graph
 probe instead.
 
 The important property under test is the accuracy-preserving invariant: EvenMoE
@@ -92,7 +92,7 @@ def test_every_replica_policy_resolves_ids_rather_than_going_silent():
 
 def test_ultraep_fast_refresh_degrades_gracefully_without_a_mover():
     """The refresh makes memory match the placement it solves by moving expert
-    weight with ``EplbState``'s own staging buffer and P2P communicator. A
+    weight with `EplbState`'s own staging buffer and P2P communicator. A
     caller that does not supply them has given the policy nothing to move
     weight with, so the fast-refresh path must stay off and leave placement and
     routing working on the slow rearrange cadence alone -- not fail, and not
@@ -324,6 +324,7 @@ def test_snapshot_ignores_uncommitted_ultraep_tables():
     assert rt._ultraep_committed_layers == set()
 
     snap = rt._snapshot(state, 0)
+    assert state.logical_to_physical_map is not None
     # Uncommitted: the framework's candidates, which always agree with
     # physical_to_logical_map.
     assert torch.equal(
@@ -693,6 +694,7 @@ def test_the_nearest_replica_table_is_rewritten_in_place_on_commit():
         num_local_physical_experts=NUM_PHYSICAL // EP_SIZE,
         ep_size=EP_SIZE,
     )
+    assert rt._default_replicas is not None
     assert torch.equal(rt._default_replicas[0], expected.to(table.dtype))
     assert not torch.equal(rt._default_replicas, old_table)
 
@@ -758,7 +760,7 @@ def test_replica_routing_sees_every_replica_not_just_the_local_one():
     LPLB is there to decide, and on a rank that holds a copy of everything it
     sees it removes the redundancy entirely, so the LP is skipped. It also
     keeps the returned shares indexable by vLLM's own map, since
-    ``replica_shares`` passes on the probabilities without the candidates.
+    `replica_shares` passes on the probabilities without the candidates.
     """
     rt = _runtime("lplb")
     assert not rt.requires_rank_dispatch_map
@@ -877,7 +879,7 @@ def test_graphs_plus_rearranging_placement_state_is_refused(monkeypatch):
         compilation_config = _Compilation()
 
     stub = types.ModuleType("vllm.config")
-    stub.get_current_vllm_config = lambda: _Cfg()  # type: ignore[attr-defined]
+    monkeypatch.setattr(stub, "get_current_vllm_config", lambda: _Cfg(), raising=False)
     monkeypatch.setitem(sys.modules, "vllm.config", stub)
 
     with pytest.raises(ValueError, match="freed memory|Xid 43"):
@@ -1043,9 +1045,9 @@ def test_placement_and_routing_share_one_balancer():
 
 
 def test_an_empty_l2_selection_reaches_evenmoe_as_no_routing():
-    """vLLM writes "no L2 routing" as "", which EvenMoE no longer accepts.
+    """The "" vLLM writes for "no L2 routing" is no longer accepted by EvenMoE.
 
-    EvenMoE takes ``None`` for it and requires every string to name a policy,
+    EvenMoE takes `None` for it and requires every string to name a policy,
     so the empty selection has to be translated where it crosses over; a
     balancer built from it then has no routing step.
     """

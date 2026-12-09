@@ -548,9 +548,6 @@ class MiniMaxM3MoE(nn.Module):
             )
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
-            self.physical_expert_start + self.n_local_physical_experts
-        )
 
         # Sigmoid routing uses a per-expert score-correction bias for selection.
         self.e_score_correction_bias = nn.Parameter(
@@ -1759,7 +1756,7 @@ class MiniMaxM3MixtureOfExperts(MixtureOfExperts):
 def _collect_minimax_moe_layers(
     moe_model: MiniMaxM3MixtureOfExperts, layers: Iterable[nn.Module]
 ) -> None:
-    """Populate the ``MixtureOfExperts`` fields from the decoder layers."""
+    """Populate the `MixtureOfExperts` fields from the decoder layers."""
     moe_model.num_expert_groups = 1
     moe_model.moe_layers = []
     moe_model.moe_mlp_layers = []

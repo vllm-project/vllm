@@ -7,7 +7,7 @@ By default vLLM runs a MoE layer's shared expert as a plain MLP replicated on
 every rank: every rank computes it for its own tokens and nothing crosses the
 all-to-all. That is cheap, but it means a shared-expert token has no *choice*
 of rank, so a load balancer has nothing to decide -- which is why EvenMoE's
-Waterfill L2 policy (``RoutingPhase.SHARED_EXPERT``) is inapplicable on vLLM
+Waterfill L2 policy (`RoutingPhase.SHARED_EXPERT`) is inapplicable on vLLM
 today.
 
 This module gives the shared expert a home rank so it can travel through the
@@ -19,18 +19,18 @@ everything downstream depends on:
         ids [r*S + R,  (r+1)*S)  -- that rank's *own copy* of the shared expert
 
 i.e. every rank gets its own distinct global id for the shared expert. That is
-what keeps DeepEP's rank derivation (``expert_id // (num_experts // ep_size)``,
+what keeps DeepEP's rank derivation (`expert_id // (num_experts // ep_size)`,
 hard-coded in its CUDA kernels) correct, and it is why this cannot reuse
-vLLM's existing ``num_fused_shared_experts`` machinery: that one gives the
+vLLM's existing `num_fused_shared_experts` machinery: that one gives the
 shared expert a *single* global id that every rank maps to a local slot, and
 de-duplicates the resulting replication with a token-level round-robin mask.
 That layout suits AITER's "every rank computes the full batch locally, then
 reduce" model and is unroutable under dispatch/combine -- ROCm's own MoRI
 backend asserts it off for exactly this reason.
 
-Because the routed experts no longer occupy a contiguous ``[0, R*ep_size)``
+Because the routed experts no longer occupy a contiguous `[0, R*ep_size)`
 range, their physical ids must be re-mapped into the widened space before
-dispatch. ``remap_routed_ids`` does that; ``append_shared_expert`` does both
+dispatch. `remap_routed_ids` does that; `append_shared_expert` does both
 the re-map and the extra top-k column in one go.
 """
 
@@ -49,16 +49,16 @@ class SharedExpertFusion:
     """Geometry of the widened expert layout, and the ops that use it.
 
     Immutable and built once per MoE layer: every field is fixed at load time,
-    which matters because ``num_local_experts`` sizes the weight tensors and
-    ``global_num_experts`` is baked into the DeepEP call.
+    which matters because `num_local_experts` sizes the weight tensors and
+    `global_num_experts` is baked into the DeepEP call.
     """
 
     ep_size: int
     ep_rank: int
     num_shared_experts: int
-    """Shared experts per rank -- ``config.n_shared_experts``, not times ep_size."""
+    """Shared experts per rank -- `config.n_shared_experts`, not times ep_size."""
     routed_slots_per_rank: int
-    """Physical routed experts per rank: ``(n_routed + n_redundant) // ep_size``."""
+    """Physical routed experts per rank: `(n_routed + n_redundant) // ep_size`."""
     shared_expert_weight: float
     """Top-k weight for the shared slot. 1/routed_scaling_factor when the runner
     scales the combined output, so the shared expert's net contribution stays
@@ -70,24 +70,19 @@ class SharedExpertFusion:
 
     @property
     def global_num_experts(self) -> int:
-        """Widened physical expert count handed to DeepEP and ``expert_map``."""
+        """Widened physical expert count handed to DeepEP and `expert_map`."""
         return self.slots_per_rank * self.ep_size
 
-    @property
-    def num_routed_physical_experts(self) -> int:
-        """Expert count in the *un-widened* space the router still works in."""
-        return self.routed_slots_per_rank * self.ep_size
-
     def shared_expert_global_ids(self, ep_rank: int) -> list[int]:
-        """Global ids of the shared-expert slots owned by ``ep_rank``."""
+        """Global ids of the shared-expert slots owned by `ep_rank`."""
         base = ep_rank * self.slots_per_rank + self.routed_slots_per_rank
         return [base + j for j in range(self.num_shared_experts)]
 
     def remap_routed_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
         """Lift routed physical ids into the widened space.
 
-        ``id -> id + (id // R) * n_shared``: rank r's block ``[r*R, r*R+R)``
-        slides to ``[r*S, r*S+R)``, leaving its shared slots free at the end.
+        `id -> id + (id // R) * n_shared`: rank r's block `[r*R, r*R+R)`
+        slides to `[r*S, r*S+R)`, leaving its shared slots free at the end.
         Negative (invalid) ids are passed through untouched.
         """
         shifted = topk_ids + (topk_ids // self.routed_slots_per_rank) * (
@@ -103,8 +98,8 @@ class SharedExpertFusion:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Re-map the routed columns and add the shared-expert column(s).
 
-        ``shared_expert_rank`` is the per-token home rank, as chosen by an L2
-        policy. ``None`` means "this rank", which reproduces the replicated
+        `shared_expert_rank` is the per-token home rank, as chosen by an L2
+        policy. `None` means "this rank", which reproduces the replicated
         MLP's placement exactly while still routing through dispatch -- that is
         the configuration to A/B against, since it isolates the cost of the
         detour from the effect of the balancing decision.
@@ -174,7 +169,7 @@ def maybe_build_shared_expert_fusion(
 ) -> SharedExpertFusion | None:
     """Build the geometry when this layer can and should dispatch its shared expert.
 
-    Returns ``None`` -- meaning "nothing changes" -- for every configuration
+    Returns `None` -- meaning "nothing changes" -- for every configuration
     the widened layout cannot serve, rather than raising: a shared expert is
     not required to be fusible, and the caller falls back to the replicated
     MLP. The one case worth a log is an uneven split, because that one looks
@@ -244,7 +239,7 @@ def shared_expert_fusion_enabled() -> bool:
     silent cancellation of one.
 
     Says nothing about whether any particular layer *can* fuse -- that is
-    ``maybe_build_shared_expert_fusion``'s answer, and it needs a layer's
+    `maybe_build_shared_expert_fusion`'s answer, and it needs a layer's
     geometry to give it.
     """
     if envs.VLLM_FUSE_SHARED_EXPERTS:

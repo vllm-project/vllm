@@ -989,7 +989,7 @@ def test_eplb_replica_shares_steer_routing_from_a_narrow_table():
     """A supplied share table decides the replica, and it may be narrower than
     the candidate map.
 
-    vLLM pads the map to ``MAX_EXPERT_REDUNDANCY + 1`` (1024) columns whatever
+    vLLM pads the map to `MAX_EXPERT_REDUNDANCY + 1` (1024) columns whatever
     the redundancy, and the table is walked by a compile-time loop, so a table
     as wide as the map cannot be compiled in reasonable time. Only the width
     that can hold real replicas is needed, and the map is still indexed at its
