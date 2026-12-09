@@ -4,7 +4,7 @@
 
 import functools
 import math
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 import torch.nn.functional as F
@@ -39,7 +39,11 @@ from vllm.model_executor.layers.quantization.online.base import (
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsLoRA
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsDraftCombine,
+    SupportsLoRA,
+)
 from vllm.model_executor.models.llama import LlamaForCausalLM, LlamaMLP, LlamaModel
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -1448,6 +1452,10 @@ class MuseSparkModel(LlamaModel):
             vllm_config, self.token_shard_min_tokens
         )
         self.ulysses_output_only = self.ulysses_prefill and usp.output_only(vllm_config)
+        # The draft's fc, bound by set_draft_combine: every step then returns the
+        # combined rows as its only aux state, and token-sharded steps run it on
+        # each rank's rows and gather the result.
+        self.draft_combine: Callable[..., torch.Tensor] | None = None
         if self.ulysses_prefill:
             for layer in self.layers[self.start_layer : self.end_layer]:
                 usp.require_bf16_o_proj(
@@ -1509,6 +1517,10 @@ class MuseSparkModel(LlamaModel):
         ):
             shard = (UlyssesShard if self.ulysses_prefill else TokenShard)(num_tokens)
             x = shard.local(x)
+        combine_on_shard = shard is not None and self.draft_combine is not None
+        if combine_on_shard:
+            assert shard is not None
+            aux_hidden_states = [shard.local(h) for h in aux_hidden_states]
         for idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer] if mono_out is None else [],
             start=self.start_layer,
@@ -1522,7 +1534,7 @@ class MuseSparkModel(LlamaModel):
                     if isinstance(x, MuseSparkResidualStream)
                     else x
                 )
-                if shard is not None:
+                if shard is not None and not combine_on_shard:
                     state = shard.gather(state)
                 aux_hidden_states.append(state)
         if mono_out is not None:
@@ -1545,12 +1557,28 @@ class MuseSparkModel(LlamaModel):
             )
         if shard is not None:
             output = shard.gather(output)
+        if self.draft_combine is not None and aux_hidden_states:
+            combined = self.draft_combine(
+                torch.cat(aux_hidden_states, dim=-1),
+                rows_replicated=not combine_on_shard,
+            )
+            if combine_on_shard:
+                assert shard is not None
+                logger.info_once(
+                    "Muse Spark token-sharded steps combine the draft's aux hidden "
+                    "states on each rank's rows.",
+                    scope="process",
+                )
+                combined = shard.gather(combined)
+            aux_hidden_states = [combined]
         if aux_hidden_states:
             return output, aux_hidden_states
         return output
 
 
-class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+class MuseSparkForCausalLM(
+    LlamaForCausalLM, SupportsLoRA, MixtureOfExperts, SupportsDraftCombine
+):
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -1568,6 +1596,9 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     }
 
     hf_to_vllm_mapper = WeightsMapper()
+
+    def set_draft_combine(self, combine: Callable[..., torch.Tensor]) -> None:
+        self.model.draft_combine = combine
 
     def __init__(
         self,

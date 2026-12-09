@@ -419,6 +419,9 @@ def _load_draft_with_map(monkeypatch, spec: DSparkSpeculator, d2t_offset: int):
     monkeypatch.setattr(
         "vllm.models.muse_spark.amd.dspark.maybe_attach_drafter", lambda lm: None
     )
+    monkeypatch.setattr(
+        MuseSparkDSparkForCausalLM, "_bind_fc_columns", lambda self: None
+    )
     draft = MuseSparkDSparkForCausalLM.__new__(MuseSparkDSparkForCausalLM)
     nn.Module.__init__(draft)
     draft.model = spec.model.model
