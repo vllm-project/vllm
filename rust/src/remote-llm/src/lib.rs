@@ -6,6 +6,8 @@
 mod convert;
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use asynk_strim_attr::{TryYielder, try_stream};
@@ -28,7 +30,11 @@ use vllm_llm::{
 
 use vllm_proto as pb;
 
+use self::pb::control_client::ControlClient;
 use self::pb::inference_client::InferenceClient;
+
+/// How long `GrpcLlm` waits for the worker's `ModelInfo` when it turns serving.
+const MODEL_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 1 << 30;
@@ -40,6 +46,9 @@ pub struct GrpcLlm {
     channel: Channel,
     info: LlmInfo,
     health: watch::Sender<bool>,
+    /// Whether the worker matches stop strings, which needs a tokenizer. Read
+    /// from its `ModelInfo` whenever it turns serving; `false` while unknown.
+    worker_matches_stop_strings: Arc<AtomicBool>,
 }
 
 impl GrpcLlm {
@@ -66,7 +75,10 @@ impl GrpcLlm {
             fingerprint: None,
         };
         let (ready, readiness) = watch::channel(false);
+        let worker_matches_stop_strings = Arc::new(AtomicBool::new(false));
+        let matches_stop_strings = Arc::clone(&worker_matches_stop_strings);
         let mut health = HealthClient::new(channel.clone());
+        let mut control = ControlClient::new(channel.clone());
         let readiness_task = tokio::spawn(async move {
             let set_ready = |serving| {
                 ready.send_if_modified(|current| std::mem::replace(current, serving) != serving);
@@ -78,7 +90,31 @@ impl GrpcLlm {
                 if let Ok(response) = health.watch(request).await {
                     let mut statuses = response.into_inner();
                     while let Some(Ok(status)) = statuses.next().await {
-                        set_ready(status.status == ServingStatus::Serving as i32);
+                        let serving = status.status == ServingStatus::Serving as i32;
+                        if serving && !*ready.borrow() {
+                            let info = tokio::time::timeout(
+                                MODEL_INFO_TIMEOUT,
+                                control.get_model_info(pb::GetModelInfoRequest {}),
+                            )
+                            .await
+                            .unwrap_or_else(|_| Err(Status::deadline_exceeded("no ModelInfo")));
+                            // Readiness follows the worker's health alone; without
+                            // `ModelInfo`, the text layer matches stop strings itself.
+                            let has_tokenizer = tokenizer_from_model_info(
+                                info.map(tonic::Response::into_inner),
+                            )
+                            .unwrap_or_else(|status| {
+                                tracing::warn!(
+                                    error = %status.as_report(),
+                                    "cannot read the remote worker's ModelInfo; until it turns \
+                                     serving again, the frontend matches stop strings itself and \
+                                     cancels the request on a match"
+                                );
+                                false
+                            });
+                            matches_stop_strings.store(has_tokenizer, Ordering::Relaxed);
+                        }
+                        set_ready(serving);
                     }
                 }
                 set_ready(false);
@@ -91,6 +127,7 @@ impl GrpcLlm {
             _readiness_task: AbortOnDropHandle::new(readiness_task),
             info,
             health: watch::channel(true).0,
+            worker_matches_stop_strings,
         }
     }
 }
@@ -127,6 +164,12 @@ impl Llm for GrpcLlm {
             return Err(Error::Unsupported { field: "n > 1" });
         }
         reject_unsupported_fields(&request)?;
+        if !self.worker_matches_stop_strings.load(Ordering::Relaxed) {
+            // A worker without a tokenizer would reject them, and one not known
+            // to have it may. The text layer above matches them instead and
+            // drops the stream on a match.
+            request.stop_strings = None;
+        }
         let external_request_id = std::mem::take(&mut request.request_id);
         let rpc_request_id = Uuid::new_v4();
         let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;
@@ -176,11 +219,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "extra_args",
         });
     }
-    if sampling_params.structured_outputs.is_some() {
-        return Err(Error::Unsupported {
-            field: "structured_outputs",
-        });
-    }
     if sampling_params.prompt_logprob_token_ids.is_some() {
         return Err(Error::Unsupported {
             field: "prompt_logprob_token_ids",
@@ -189,11 +227,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
     if sampling_params.prompt_logprob_start.is_some_and(|start| start != 0) {
         return Err(Error::Unsupported {
             field: "prompt_logprob_start",
-        });
-    }
-    if sampling_params.stream_interval.is_some() {
-        return Err(Error::Unsupported {
-            field: "stream_interval",
         });
     }
     if sampling_params.routed_experts_prompt_start != 0 {
@@ -320,6 +353,24 @@ fn remote_error(message: impl Into<String>) -> Error {
     }
 }
 
+/// Whether the worker has the tokenizer that matching stop strings needs, from
+/// its answer to `GetModelInfo`, or the error that leaves it unknown.
+fn tokenizer_from_model_info(
+    info: std::result::Result<pb::ModelInfo, Status>,
+) -> std::result::Result<bool, Status> {
+    match info {
+        Ok(info) => Ok(info.supports_text_input),
+        // Workers serve `vllm.Control`. A gateway may not route it or may deny
+        // it, and a server that itself generates over gRPC does not serve it.
+        // Assume a tokenizer then, so that the worker still ends requests on
+        // stop strings; one without a tokenizer would reject them.
+        Err(status) if matches!(status.code(), Code::Unimplemented | Code::PermissionDenied) => {
+            Ok(true)
+        }
+        Err(status) => Err(status),
+    }
+}
+
 fn status_to_llm_error(status: Status) -> Error {
     let message = status.to_report_string();
     match status.code() {
@@ -333,6 +384,7 @@ fn status_to_llm_error(status: Status) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use tonic_health::server::HealthReporter;
     use vllm_llm::GenerateOutputStreamExt as _;
 
     use super::*;
@@ -385,8 +437,36 @@ mod tests {
         ]
     }
 
-    #[tokio::test]
-    async fn health_generate_follows_the_remote_inference_health() {
+    /// A `vllm.Control` that fails every call with `Internal`.
+    #[derive(Clone)]
+    struct FailingControl;
+
+    impl tonic::server::NamedService for FailingControl {
+        const NAME: &'static str = "vllm.Control";
+    }
+
+    impl<B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for FailingControl {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<std::result::Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: tonic::codegen::http::Request<B>) -> Self::Future {
+            std::future::ready(Ok(Status::internal("control failed").into_http()))
+        }
+    }
+
+    /// A server whose `vllm.Inference` health serves, with `FailingControl`
+    /// only with `failing_control`, and a `GrpcLlm` on it.
+    async fn serving_remote(
+        failing_control: bool,
+    ) -> (GrpcLlm, HealthReporter, AbortOnDropHandle<()>) {
         let (reporter, health) = tonic_health::server::health_reporter();
         reporter.set_service_status("vllm.Inference", ServingStatus::Serving).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -395,13 +475,20 @@ mod tests {
             let stream = listener.accept().await.map(|(stream, _)| stream);
             Some((stream, listener))
         });
-        let server = AbortOnDropHandle::new(tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(health)
-                .serve_with_incoming(incoming),
-        ));
+        let router = tonic::transport::Server::builder()
+            .add_service(health)
+            .add_optional_service(failing_control.then_some(FailingControl));
+        let server = AbortOnDropHandle::new(tokio::spawn(async move {
+            router.serve_with_incoming(incoming).await.unwrap();
+        }));
         let llm =
             GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(16).unwrap()).unwrap();
+        (llm, reporter, server)
+    }
+
+    #[tokio::test]
+    async fn health_generate_follows_the_remote_inference_health() {
+        let (llm, reporter, server) = serving_remote(false).await;
         let mut readiness = llm.subscribe_readiness();
         let timeout = Duration::from_secs(1);
 
@@ -414,6 +501,44 @@ mod tests {
             Err(NotReady::RemoteNotServing)
         );
         drop(server);
+    }
+
+    /// A worker whose `ModelInfo` cannot be read still turns ready, and the
+    /// frontend keeps the stop strings, as for a worker without a tokenizer.
+    #[tokio::test]
+    async fn unreadable_model_info_keeps_stop_strings_in_the_frontend() {
+        let (llm, _reporter, server) = serving_remote(true).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            llm.subscribe_readiness().wait_for(|ready| *ready),
+        )
+        .await
+        .expect("the worker turns ready")
+        .unwrap();
+        assert!(!llm.worker_matches_stop_strings.load(Ordering::Relaxed));
+        drop(server);
+    }
+
+    /// The worker's `ModelInfo` decides. A server without `vllm.Control` in
+    /// front of it counts as having a tokenizer, and any other failure leaves
+    /// it unknown.
+    #[test]
+    fn tokenizer_from_model_info_assumes_one_without_control() {
+        let info = |supports_text_input| {
+            Ok(pb::ModelInfo {
+                supports_text_input,
+                ..Default::default()
+            })
+        };
+        let tokenizer = |info| tokenizer_from_model_info(info).ok();
+        assert_eq!(tokenizer(info(true)), Some(true));
+        assert_eq!(tokenizer(info(false)), Some(false));
+        for code in [Code::Unimplemented, Code::PermissionDenied] {
+            assert_eq!(tokenizer(Err(Status::new(code, ""))), Some(true));
+        }
+        for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Internal] {
+            assert_eq!(tokenizer(Err(Status::new(code, ""))), None);
+        }
     }
 
     #[tokio::test]
@@ -452,6 +577,34 @@ mod tests {
         assert!(first.prompt_info.is_some());
         let last = output.try_next().await.unwrap().unwrap();
         assert!(last.prompt_info.is_none());
+    }
+
+    /// The prompt frame's counts reach the first output, for a consumer that
+    /// stops reading before the terminal frame.
+    #[tokio::test]
+    async fn first_output_carries_the_prompt_frame_counts() {
+        let [prompt, _] = terminal_frames(1);
+        let mut prompt = prompt.unwrap();
+        let info = prompt.prompt_info.as_mut().unwrap();
+        (info.num_cached_tokens, info.num_cache_creation_tokens) = (Some(2), Some(3));
+        let delta = Ok(pb::GenerateResponse {
+            outputs: Some(pb::SequenceOutput {
+                token_ids: vec![31],
+                num_tokens: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let frames = futures::stream::iter([Ok(prompt), delta]);
+        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let first = output.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            first.prompt_cache_usage,
+            PromptCacheUsage {
+                cached_token_count: 2,
+                cache_creation_token_count: 3,
+            }
+        );
     }
 
     /// A worker without the prompt-frame counts reports the cached count on
