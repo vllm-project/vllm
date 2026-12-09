@@ -214,7 +214,7 @@ _TEXT_GENERATION_MODELS = {
     "SolarForCausalLM": ("solar", "SolarForCausalLM"),
     "UnlimitedOCR2TextForCausalLM": ("unlimited_ocr", "UnlimitedOCR2TextForCausalLM"),
     "Zamba2ForCausalLM": ("zamba2", "Zamba2ForCausalLM"),
-    "ZayaForCausalLM": ("zaya", "ZayaForCausalLM"),
+    "ZayaForCausalLM": ("vllm.models.zaya", "ZayaForCausalLM"),
 }
 
 _EMBEDDING_MODELS = {

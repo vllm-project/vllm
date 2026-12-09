@@ -149,6 +149,13 @@ class SpeculatorConfig:
         return None
 
     @property
+    def num_canvas_tokens_per_req(self) -> int:
+        """single_forward and double_forward only: canvas (draft) rows the target
+        model appends to each request in its own forward pass, beyond
+        max_num_batched_tokens."""
+        return 0
+
+    @property
     def num_prefill_lookahead_tokens(self) -> int:
         """See `VllmConfig.num_prefill_lookahead_tokens`."""
         # Hidden-state drafters read only the immediate next token.
@@ -377,6 +384,12 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
+    "single_forward": _builtin(
+        "single_forward.config", "SingleForwardSpeculatorConfig"
+    ),
+    "double_forward": _builtin(
+        "single_forward.config", "DoubleForwardSpeculatorConfig"
+    ),
 }
 
 # Combined checkpoints need a model-specific transform before the draft's

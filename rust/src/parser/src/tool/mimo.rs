@@ -15,6 +15,7 @@ const MIMO_CONFIG: QwenCoderConfig = QwenCoderConfig {
     first_tool_call_framing: "",
     next_tool_call_framing: "",
     tool_call_end: "</tool_call>",
+    consume_trailing_framing: false,
     trim_parameter_newlines: false,
     // MiMo's template emits compact tags without the newlines Qwen3-Coder uses.
     structural_tag_builder: Some(&Model::Mimo),
