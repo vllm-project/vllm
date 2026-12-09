@@ -8,12 +8,13 @@ mod encoding;
 mod tests;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::DynTokenizer;
 
-use super::{ChatRenderer, RenderedPrompt};
+use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::Result;
 use crate::request::ChatRequest;
 
@@ -30,6 +31,13 @@ impl Qwen4ChatRenderer {
             tokenizer,
             default_template_kwargs,
         }
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(Self::new(
+            ctx.tokenizer,
+            ctx.default_chat_template_kwargs,
+        )))
     }
 }
 
