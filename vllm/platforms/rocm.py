@@ -477,6 +477,11 @@ if (
 # https://github.com/ROCm/rocm-systems/issues/13572
 if torch.version.hip:
     os.environ.setdefault("NCCL_RAS_ENABLE", "0")
+    # In CUDA-graph capture, RCCL's graph buffer registration probes large
+    # collective buffers with hipMemRetainAllocationHandle, which fails on
+    # hipMalloc memory. RCCL falls back to unregistered buffers but leaves the
+    # failure as HIP's last error, so the next kernel launch aborts the capture.
+    os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
 
 
 @cache

@@ -201,6 +201,40 @@ def test_pynccl_all_gather():
 
 
 @worker_fn_wrapper
+def all_gather_cudagraph_large_worker_fn():
+    pynccl_comm = PyNcclCommunicator(
+        get_world_group().cpu_group, device=get_world_group().device
+    )
+    rank, world_size = pynccl_comm.rank, pynccl_comm.world_size
+    device = f"cuda:{rank}"
+    # Large enough (64 MiB per rank) for RCCL to try registering it in capture.
+    tensor = torch.full((32, 1 << 20), rank, dtype=torch.bfloat16, device=device)
+    result = torch.empty(
+        (world_size * 32, 1 << 20), dtype=torch.bfloat16, device=device
+    )
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        pynccl_comm.all_gather(result, tensor)
+        # A kernel launch after the collective: it checks HIP's last error.
+        out = result + 1
+    graph.replay()
+    torch.accelerator.synchronize()
+    expected = torch.arange(world_size, device=device).repeat_interleave(32) + 1
+    assert torch.equal(out[:, 0], expected.to(out.dtype))
+
+
+@pytest.mark.skipif(
+    torch.accelerator.device_count() < 4, reason="Need at least 4 GPUs to run the test."
+)
+def test_pynccl_all_gather_cudagraph_large():
+    """A large all_gather captured in a graph, followed by a kernel, must
+    capture and replay (ROCm: RCCL graph registration left a stale HIP error)."""
+    # On ROCm this only reproduced with 4 ranks.
+    distributed_run(all_gather_cudagraph_large_worker_fn, 4)
+
+
+@worker_fn_wrapper
 def cuda_communicator_all_gather_dim_worker_fn():
     with ensure_current_vllm_config():
         ensure_model_parallel_initialized(2, 1)
