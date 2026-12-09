@@ -87,7 +87,9 @@ class DummyRouter(BaseRouter):
         topk_weights = torch.ones_like(topk_ids, dtype=torch.float32)
         return topk_weights, topk_ids
 
-    def _apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
+    def _apply_eplb_mapping(
+        self, topk_ids: torch.Tensor, topk_weights: torch.Tensor | None = None
+    ) -> torch.Tensor:
         # Make mapping observable without requiring CUDA EPLB path.
         return topk_ids + 10
 
