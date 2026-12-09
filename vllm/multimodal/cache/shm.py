@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Implementation of Shared Memory Cache (see docs/configuration/optimization.md)."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from multiprocessing.synchronize import Lock as LockType
 from typing import TYPE_CHECKING, TypeAlias
@@ -12,6 +13,7 @@ from typing_extensions import override
 from vllm.config import VllmConfig
 from vllm.distributed.device_communicators.shm_object_storage import (
     MsgpackSerde,
+    ShmObjectReference,
     SingleWriterShmObjectStorage,
     SingleWriterShmRingBuffer,
 )
@@ -59,6 +61,18 @@ def _get_shm_handle(mm_item: MultiModalKwargsItem) -> ShmHandle | None:
         raise ValueError("Invalid SHM handle signature for cache key.")
 
     return address, monotonic_id, signature
+
+
+def get_shm_references(
+    mm_features: list[MultiModalFeatureSpec] | None,
+) -> list[ShmObjectReference]:
+    references: list[ShmObjectReference] = []
+    for feature in mm_features or ():
+        if feature.skip_mm_cache or feature.data is None:
+            continue
+        if (handle := _get_shm_handle(feature.data)) is not None:
+            references.append((*handle, feature.mm_hash or feature.identifier))
+    return references
 
 
 class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
@@ -176,6 +190,36 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     @override
     def release_sender_touches(self) -> None:
         self._shm_cache.release_touches()
+
+    @contextmanager
+    def reserve_fanout_references(
+        self, mm_features: list[MultiModalFeatureSpec], n: int
+    ) -> Generator[Callable[[], None] | None, None, None]:
+        references = get_shm_references(mm_features)
+        if not references:
+            yield None
+            return
+
+        # The processor already issued one reference per media occurrence.
+        self._shm_cache.retain_references(references, n - 1)
+        attempted = 0
+
+        def mark_attempted() -> None:
+            nonlocal attempted
+            attempted += 1
+
+        try:
+            yield mark_attempted
+        finally:
+            # Return extra reservations for sends that were never attempted.
+            unused = n - max(attempted, 1)
+            if unused:
+                self._shm_cache.release_references(references, unused)
+
+    def release_fanout_references(
+        self, references: Sequence[ShmObjectReference]
+    ) -> None:
+        self._shm_cache.release_references(references, 1)
 
     @override
     def validate_input_item(

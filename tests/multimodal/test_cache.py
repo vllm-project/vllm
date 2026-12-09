@@ -3,10 +3,11 @@
 import asyncio
 import multiprocessing as mp
 import threading
-from contextlib import suppress
+from contextlib import closing, suppress
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -977,8 +978,48 @@ def _small_shm_vllm_config() -> VllmConfig:
             mm_processor_cache_type="shm",
             mm_shm_cache_max_object_size_mb=1,
             mm_processor_cache_gb=2 * MiB_bytes / GiB_bytes,
+            mm_shm_cache_buffer_name=f"vllm_test_{uuid4().hex[:20]}",
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("attempted", "expected_reads"),
+    [
+        pytest.param(0, 1, id="before-first-send"),
+        pytest.param(2, 2, id="after-uncertain-send"),
+    ],
+)
+def test_shm_fanout_releases_unattempted_reservations(attempted, expected_reads):
+    vllm_config = _small_shm_vllm_config()
+    with closing(ShmObjectStoreSenderCache(vllm_config)) as sender:
+        receiver = ShmObjectStoreReceiverCache(vllm_config, mp.Lock())
+        with closing(receiver._shm_cache):
+            key = "image"
+            item = MultiModalKwargsItem.dummy(1024)
+            handle, _ = sender.get_and_update_item((item, []), key)
+            feature = MultiModalFeatureSpec(
+                data=handle,
+                modality="image",
+                identifier=key,
+                mm_position=PlaceholderRange(offset=0, length=1),
+            )
+            with (
+                pytest.raises(RuntimeError, match="submission interrupted"),
+                sender.reserve_fanout_references([feature], 4) as mark_attempted,
+            ):
+                assert mark_attempted is not None
+                for _ in range(attempted):
+                    mark_attempted()
+                raise RuntimeError("submission interrupted")
+
+            for _ in range(expected_reads):
+                sender._shm_cache.free_unused()
+                assert sender.is_cached_item(key)
+                assert receiver.get_and_update_item(handle, key) == item
+
+            sender._shm_cache.free_unused()
+            assert not sender.is_cached_item(key)
 
 
 def _with_elem(item: MultiModalKwargsItem, key: str, data) -> MultiModalKwargsItem:

@@ -6,8 +6,10 @@ import random
 import time
 import traceback
 import unittest
+from contextlib import closing, suppress
 from multiprocessing import Lock
 
+import pytest
 import torch
 
 # Assuming these are imported from your module
@@ -403,6 +405,77 @@ class TestShmObjectStorageReferenceCounting(unittest.TestCase):
         self.assertFalse(self._is_evictable("image"))
         self.writer.release_touches()
         self.assertTrue(self._is_evictable("image"))
+
+
+def _read_parallel_child(handle, references, expected, ready=None):
+    if ready is not None:
+        assert ready.wait(timeout=60)
+    with closing(SingleWriterShmObjectStorage.create_from_handle(handle)) as reader:
+        for reference in references:
+            assert reader.get(*reference) == expected
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+@pytest.mark.parametrize("occurrences", [1, 2])
+def test_parallel_child_shm_references(warm, occurrences):
+    ctx = multiprocessing.get_context("spawn")
+    ring = SingleWriterShmRingBuffer(data_buffer_size=1024, create=True)
+    with closing(SingleWriterShmObjectStorage(1024, 1, ring)) as writer:
+        media = b"original" * 90
+        handle = writer.handle()
+        handle.reader_lock = ctx.Lock()
+        address, monotonic_id = writer.put("image", media)
+        reference = (address, monotonic_id, writer.get_signature("image"), "image")
+        tail_address, tail_id = writer.put("tail", b"keep")
+        if warm:
+            _read_parallel_child(handle, [reference], media)
+            assert writer.get_cached("image") == (address, monotonic_id)
+        if occurrences == 2:
+            assert writer.get_cached("image") == (address, monotonic_id)
+
+        references = [reference] * occurrences
+        writer.retain_references(references, 1)
+        read_second = ctx.Event()
+        children = [
+            ctx.Process(target=_read_parallel_child, args=(handle, references, media)),
+            ctx.Process(
+                target=_read_parallel_child,
+                args=(handle, references, media, read_second),
+            ),
+        ]
+        try:
+            for child in children:
+                child.start()
+            children[0].join(timeout=60)
+            assert children[0].exitcode == 0
+
+            pressure = b"another!" * 90
+            with suppress(MemoryError):
+                writer.put("pressure", pressure)
+
+            read_second.set()
+            children[1].join(timeout=60)
+            assert children[1].exitcode == 0
+            assert writer.is_cached("image")
+
+            new_address, new_id = writer.put("pressure", pressure)
+            assert not writer.is_cached("image")
+            assert new_address == address + ring.data_buffer_size
+            assert new_id != monotonic_id
+            tail = (tail_address, tail_id, writer.get_signature("tail"), "tail")
+            new = (new_address, new_id, writer.get_signature("pressure"), "pressure")
+            _read_parallel_child(handle, [tail], b"keep")
+            _read_parallel_child(handle, [new], pressure)
+            writer.free_unused()
+            assert not writer.is_cached("tail")
+            assert not writer.is_cached("pressure")
+        finally:
+            for child in children:
+                if child.pid is not None:
+                    if child.is_alive():
+                        child.terminate()
+                    child.join(timeout=10)
+                child.close()
 
 
 # Reader process function

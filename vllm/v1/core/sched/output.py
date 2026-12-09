@@ -76,6 +76,9 @@ class NewRequestData:
             offset = min(request.num_computed_tokens, len(prompt_embeds))
             prompt_embeds = prompt_embeds[offset:]
             is_token_ids = is_token_ids and is_token_ids[offset:]
+
+        # The descriptors can now reach workers and must use their read ACKs.
+        request.pending_shm_fanout = False
         return cls(
             req_id=request.request_id,
             prompt_token_ids=request.prompt_token_ids,

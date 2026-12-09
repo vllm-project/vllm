@@ -84,6 +84,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        pending_shm_fanout: bool = False,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -200,6 +201,7 @@ class Request:
 
         # Multi-modal related
         self.mm_features = mm_features or []
+        self.pending_shm_fanout = pending_shm_fanout
 
         # Read-only views
         # Prevent directly appending to these lists since
@@ -289,6 +291,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            pending_shm_fanout=request.pending_shm_fanout,
         )
 
     def append_output_token_ids(
