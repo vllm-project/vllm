@@ -24,16 +24,12 @@ from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
     sparse_mqa_logits_prefill_chunk,
 )
 from vllm.model_executor.layers.sparse_attn_indexer import (
-    CandidateStream,
+    DeferredCandidateSelection,
     _gather_workspace_shapes,
     kv_cache_as_quant_view,
 )
 from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import (
-    get_paged_sparse_mqa_logits_metadata,
-    has_deep_gemm_sparse_mqa,
-    mqa_logits_mx_inputs,
-)
+from vllm.utils.deep_gemm import has_deep_gemm_sparse_mqa, mqa_logits_mx_inputs
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerPrefillChunkMetadata,
     dsa_indexer_uses_fp4,
@@ -126,13 +122,13 @@ class SparseMQAIndexer(nn.Module):
         self.candidate_block_size = candidate_block_size
         vllm_config = get_current_vllm_config()
         self.use_fp4_cache = dsa_indexer_uses_fp4(vllm_config)
-        # Micro-batch threads would share the candidate stream.
+        # Micro-batch threads would share the selection's stream.
         if (
-            CandidateStream.current is None
+            DeferredCandidateSelection.instance is None
             and not vllm_config.parallel_config.use_ubatching
             and vllm_config.speculative_config is None
         ):
-            CandidateStream.current = CandidateStream()
+            DeferredCandidateSelection.instance = DeferredCandidateSelection()
         # Set by a caller that has already reset the step's top-k rows.
         self.skip_topk_buffer_clear = False
 
@@ -159,8 +155,8 @@ class SparseMQAIndexer(nn.Module):
         assert isinstance(metadata, DeepseekV41SparseIndexerMetadata), (
             "SparseMQAIndexer needs DeepseekV41SparseIndexerBackend metadata"
         )
-        candidates = CandidateStream.current
-        expanded = candidates.join() if candidates is not None else None
+        if DeferredCandidateSelection.instance is not None:
+            DeferredCandidateSelection.instance.wait()
         assert k is None, "the model writes the indexer K cache"
         if self.use_fp4_cache:
             # MXFP4 values go to DeepGEMM as int8 (its packed-FP4 tag).
@@ -220,26 +216,10 @@ class SparseMQAIndexer(nn.Module):
             assert decode_rows.row_indices is not None
             num_rows = decode_rows.row_ke.shape[0]
             if num_rows > 0:
-                decode_kv = kv_cache_as_quant_view(
-                    kv_cache, self.head_dim, self.use_fp4_cache
-                )
-                if decode_rows is expanded:
-                    # The candidate stream expanded the candidates. DeepGEMM
-                    # cannot create that stream's workspace in a capture, so the
-                    # schedule is built here.
-                    decode_rows.kernel_metadata = get_paged_sparse_mqa_logits_metadata(
-                        decode_rows.row_ke,
-                        decode_rows.block_table,
-                        decode_rows.row_indices,
-                        decode_kv.shape[1],
-                        decode_rows.sparse_indices,
-                        k_dtype,
-                        sparse_block_kv,
-                    )
                 decode_rows.kernel_metadata = sparse_mqa_logits_paged_decode(
                     q_values[:num_rows].unsqueeze(1),
                     q_scale[:num_rows].unsqueeze(1),
-                    decode_kv,
+                    kv_cache_as_quant_view(kv_cache, self.head_dim, self.use_fp4_cache),
                     weights[:num_rows],
                     decode_rows.row_ke,
                     decode_rows.block_table,
