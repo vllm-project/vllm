@@ -706,6 +706,7 @@ class LLM(
                 prompts and it is paired one by one with the prompt.
             chat_template: The template to use for structuring the chat.
                 Defaults to the configured template, then the model's template.
+                An empty string raises a validation error.
             chat_template_content_format: The format to render message content.
 
                 - "auto" uses the configured format or detects it from the
@@ -802,6 +803,8 @@ class LLM(
                 When it is a list, the list must have the same length as the
                 prompts and it is paired one by one with the prompt.
             chat_template: The template to use for structuring the chat.
+                Defaults to the configured template, then the model's template.
+                An empty string raises a validation error.
             chat_template_content_format: The format to render message content.
             add_generation_prompt: If True, adds a generation template
                 to each message. If None, uses the configured template kwarg,

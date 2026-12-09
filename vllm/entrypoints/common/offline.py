@@ -381,6 +381,12 @@ class OfflineInferenceMixin:
         tokenization_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> list[str]:
+        if chat_template == "":
+            raise VLLMValidationError(
+                "chat_template cannot be empty. Pass None to use the default template.",
+                parameter="chat_template",
+            )
+
         seq_convs = conversation_to_seq(messages)
         seq_params = self._params_to_seq(params, len(seq_convs))
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))

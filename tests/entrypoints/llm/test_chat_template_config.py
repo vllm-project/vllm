@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.utils import create_new_process_for_each_test
+from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
@@ -207,18 +208,11 @@ class TestChatTemplateDefaultsAndOverrides:
         )
 
     @pytest.mark.parametrize("method", ["chat", "enqueue_chat"])
-    def test_empty_template_uses_configured_template(self, llm, method):
+    def test_rejects_empty_chat_template(self, llm, method):
         chat = getattr(llm, method)
         params = SamplingParams(max_tokens=1, temperature=0)
-        result = chat(
-            self.messages, params, chat_template="", continue_final_message=False
-        )
-        if method == "enqueue_chat":
-            result = llm.wait_for_completion()
-        (output,) = result
-        assert output.prompt_token_ids == llm.get_tokenizer().encode(
-            "Hello default", add_special_tokens=False
-        )
+        with pytest.raises(VLLMValidationError, match="chat_template cannot be empty"):
+            chat(self.messages, params, chat_template="", continue_final_message=False)
 
 
 # =============================================================================

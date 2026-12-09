@@ -9,6 +9,7 @@ import torch
 
 from tests.models.utils import softmax
 from vllm import LLM, PoolingParams
+from vllm.exceptions import VLLMValidationError
 
 MODEL_NAME = "vllm/Qwen3-Reranker-0.6B-seq-cls"
 PROMPT = "The chef prepared a delicious meal."
@@ -156,6 +157,12 @@ def test_score_content_format_override_matches_classify(llm: LLM, content_format
     )
     assert scored.prompt_token_ids == classified.prompt_token_ids
     assert scored.outputs.score == pytest.approx(classified.outputs.probs[0])
+
+
+@pytest.mark.skip_global_cleanup
+def test_score_rejects_empty_chat_template(llm: LLM):
+    with pytest.raises(VLLMValidationError, match="chat_template cannot be empty"):
+        llm.score(TEXTS_1[0], TEXTS_2[0], chat_template="", use_tqdm=False)
 
 
 @pytest.mark.skip_global_cleanup

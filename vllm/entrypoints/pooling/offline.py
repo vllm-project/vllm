@@ -7,6 +7,7 @@ from typing import Any
 from tqdm.auto import tqdm
 
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import DataPrompt, PromptType
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -373,10 +374,11 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
             lora_request: LoRA request to use for generation, if any.
             chat_template: The template used to render messages for this request.
                 Defaults to the template in `LLM(chat_template_config=...)`,
-                then to the checkpoint template when available. A per-call
-                template inherits the default template kwargs. Request kwargs
-                override configured kwargs, which override checkpoint kwargs
-                when the checkpoint supplies the default template.
+                then to the checkpoint template when available. An empty string
+                raises a validation error. A per-call template inherits the
+                default template kwargs. Request kwargs override configured
+                kwargs, which override checkpoint kwargs when the checkpoint
+                supplies the default template.
             chat_template_content_format: The format of message content passed
                 to the template. Use "string" for plain text, "openai" for
                 structured content blocks, or "auto" to use the configured
@@ -399,6 +401,12 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 "LLM.score() is only supported for pooling models. "
                 "Try passing `--runner pooling` to use the model as a "
                 "pooling model."
+            )
+
+        if chat_template == "":
+            raise VLLMValidationError(
+                "chat_template cannot be empty. Pass None to use the default template.",
+                parameter="chat_template",
             )
 
         if chat_template_content_format not in ("auto", "string", "openai"):
