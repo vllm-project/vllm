@@ -35,11 +35,6 @@ _installed: bool = False
 _layout_ok: bool | None = None
 
 
-def is_installed() -> bool:
-    """Return whether the TP-synced autotune patch is currently installed."""
-    return _installed
-
-
 _deps: tuple | None = None
 
 
