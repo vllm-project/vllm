@@ -11193,3 +11193,35 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def test_hybrid_ssm_prefill_chunk_alignment():
+    """Intermediate chunked-prefill chunks on hybrid SSM models align to
+    64-token multiples without clipping final chunks or short budgets."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=False,
+        max_num_batched_tokens=1940,
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=False,
+        ),
+    )
+    assert scheduler.has_mamba_layers
+    assert not scheduler.need_mamba_block_aligned_split
+
+    # 1. Partial chunk (budget 1940 for 4096-token prompt) rounds down to 1920.
+    req = create_requests(num_requests=1, num_tokens=4096)[0]
+    assert scheduler._align_hybrid_ssm_prefill_chunk(req, 0, 1940) == 1920
+
+    # 2. Final chunk completing the prompt is never clipped.
+    req_odd = create_requests(num_requests=1, num_tokens=2013)[0]
+    assert scheduler._align_hybrid_ssm_prefill_chunk(req_odd, 1920, 93) == 93
+
+    # 3. Short budget <= 64 is never clipped to 0 (no starvation).
+    assert scheduler._align_hybrid_ssm_prefill_chunk(req, 0, 48) == 48
+    assert scheduler._align_hybrid_ssm_prefill_chunk(req, 0, 64) == 64
+
+    # 4. Non-Mamba scheduler leaves chunk lengths untouched.
+    non_mamba_sched = create_scheduler(enable_prefix_caching=False)
+    assert not non_mamba_sched.has_mamba_layers
+    assert non_mamba_sched._align_hybrid_ssm_prefill_chunk(req, 0, 1940) == 1940

@@ -720,6 +720,29 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
+    # Hybrid SSM/GDN/KDA chunk kernels process 64-token tiles. Aligning
+    # intermediate prefill chunks avoids wasted tail padding without clipping
+    # final chunks or starving short budgets.
+    _HYBRID_SSM_CHUNK_ALIGNMENT = 64
+
+    def _align_hybrid_ssm_prefill_chunk(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+    ) -> int:
+        if not self.has_mamba_layers or self.need_mamba_block_aligned_split:
+            return num_new_tokens
+        align = self._HYBRID_SSM_CHUNK_ALIGNMENT
+        if (
+            num_new_tokens > align
+            and num_computed_tokens + num_new_tokens < request.num_tokens
+        ):
+            aligned = (num_new_tokens // align) * align
+            if aligned > 0:
+                return aligned
+        return num_new_tokens
+
     def _reserve_prefill_lookahead(
         self,
         request: Request,
@@ -870,6 +893,10 @@ class Scheduler(SchedulerInterface):
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
+                )
+            elif self.has_mamba_layers:
+                num_new_tokens = self._align_hybrid_ssm_prefill_chunk(
+                    request, request.num_computed_tokens, num_new_tokens
                 )
 
             # Schedule encoder inputs.
@@ -1473,6 +1500,10 @@ class Scheduler(SchedulerInterface):
                             # so drop the padding instead of shortening it.
                             num_new_tokens = 1
                             pad_spec_decode = False
+                    elif self.has_mamba_layers and not pad_spec_decode:
+                        num_new_tokens = self._align_hybrid_ssm_prefill_chunk(
+                            request, num_computed_tokens, num_new_tokens
+                        )
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
