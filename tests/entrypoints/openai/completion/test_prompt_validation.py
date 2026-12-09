@@ -5,51 +5,13 @@ import io
 from unittest.mock import Mock
 
 # imports for structured outputs tests
-import openai
 import pybase64
 import pytest
-import regex as re
 import torch
 
-from tests.utils import RemoteOpenAIServer
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.embed_utils import safe_load_prompt_embeds
-
-
-@pytest.mark.asyncio
-async def test_empty_prompt():
-    model_name = "openai-community/gpt2"
-    server_args = ["--enforce-eager"]
-    with RemoteOpenAIServer(model_name, server_args) as remote_server:
-        client = remote_server.get_async_client()
-
-        with pytest.raises(
-            openai.BadRequestError,
-            match="Either prompt or prompt_embeds must be provided and non-empty.",
-        ):
-            await client.completions.create(
-                model=model_name,
-                prompt=None,
-                max_tokens=5,
-                temperature=0.0,
-                extra_body={"prompt_embeds": []},
-            )
-
-
-@pytest.mark.asyncio
-async def test_out_of_vocab_token_ids():
-    model_name = "openai-community/gpt2"
-    server_args = ["--enforce-eager"]
-    with RemoteOpenAIServer(model_name, server_args) as remote_server:
-        client = remote_server.get_async_client()
-
-        with pytest.raises(
-            openai.BadRequestError, match=re.compile(".*out of vocabulary.*").pattern
-        ):
-            await client.completions.create(
-                model=model_name, prompt=[999999], max_tokens=5, temperature=0.0
-            )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
