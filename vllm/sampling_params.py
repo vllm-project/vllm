@@ -381,9 +381,6 @@ class SamplingParams(
     NOTE: GC costs of FlatLogprobs is significantly smaller than
     list[dict[int, Logprob]]. After enabled, PromptLogprobs and
     SampleLogprobs would populated as FlatLogprobs."""
-    return_activation_scores: bool = False
-    """Whether to return activation monitor scores for each generated token.
-    Requires the engine to be started with `activation_monitor_config`."""
     # NOTE: This parameter is only exposed at the engine level for now.
     # It is not exposed in the OpenAI API server, as the OpenAI API does
     # not support returning only a list of token IDs.
@@ -464,6 +461,10 @@ class SamplingParams(
     token IDs during decoding instead of sampling randomly. Real logprobs are
     still computed. Conflict checking is performed at the engine level."""
 
+    return_activation_scores: bool = False
+    """Whether to return activation monitor scores for each generated token.
+    Requires the engine to be started with `activation_monitor_config`."""
+
     @staticmethod
     def from_optional(
         n: int | None = 1,
@@ -500,10 +501,10 @@ class SamplingParams(
         skip_clone: bool = False,
         repetition_detection: RepetitionDetectionParams | None = None,
         logprob_token_ids: list[int] | None = None,
-        return_activation_scores: bool = False,
         routed_experts_prompt_start: int = 0,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
+        return_activation_scores: bool = False,
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
