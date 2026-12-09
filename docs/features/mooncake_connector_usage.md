@@ -119,6 +119,37 @@ At the start of each step, P can send complete cached-prefix blocks, including b
 
 For multimodal Encode-Prefill-Decode with encoder embeddings, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
 
+## Decode context parallelism (DCP)
+
+Request mode supports block-aligned DCP for uncompressed, full-attention MLA
+KV caches, including multiple latent/index-cache groups. Each transfer group
+uses its `dcp_sharded` property: sharded groups are routed by sequence-block
+ownership, while replicated groups keep the existing TP routing.
+
+On each endpoint, set `--decode-context-parallel-size` to either 1 or its
+`--tensor-parallel-size`. P and D may use different DCP degrees, including DCP
+on only one side; the larger degree must be divisible by the smaller.
+
+Both endpoints must run a connector version with DCP support. Corresponding
+transfer groups must have the same block size and sharding policy, with matching
+kernel block sizes and logical-to-kernel block ratios. For every DCP-sharded
+group on an endpoint with DCP enabled, `--cp-kv-cache-interleave-size` must equal
+that group's block size. When interleave is unspecified, vLLM resolves it from
+the sharded groups; groups with incompatible block sizes are rejected.
+Interleave does not affect ownership on a DCP=1 endpoint.
+
+For example, an MLA P endpoint with TP=4/DCP=1 can transfer to a D endpoint with
+TP=4/DCP=4. P rank 0 supplies the sharded payload and the remaining replicas
+acknowledge completion. With P DCP enabled, each producer sends the sequence
+blocks it owns. Prefix hits retain their logical sequence offset, and P keeps
+its blocks until all participating D workers complete the transfer.
+
+This path requires PCP=1 and matching P/D transfer-group partitioning. Layerwise
+transfer, HiSparse, windowed/recurrent caches, compressed caches, and independent
+prefix progress for each group are outside its scope. MLA-style index caches
+are supported only when they meet these same requirements; this is not general
+support for every DSA model variant.
+
 ## HiSparse decoding (experimental)
 
 Keep the prefiller's `MooncakeConnector` configuration above. On the decoder,

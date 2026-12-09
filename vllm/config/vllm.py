@@ -3783,8 +3783,7 @@ class VllmConfig:
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
-        """Resolve the NIXL and MoRIIO P/D DCP interleave from the global KV
-        cache groups.
+        """Resolve the P/D DCP interleave from the global KV cache groups.
 
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
@@ -3821,6 +3820,10 @@ class VllmConfig:
                 return
             # Recurrent-state groups are not split by DCP and can have block
             # sizes that do not divide the attention block size.
+            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
+            if not kv_cache_groups:
+                return
+        elif self.kv_transfer_config.has_connector("MooncakeConnector"):
             kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
             if not kv_cache_groups:
                 return
