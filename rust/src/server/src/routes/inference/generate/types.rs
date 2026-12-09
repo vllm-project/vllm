@@ -135,8 +135,8 @@ pub(super) struct GenerateResponseChoice {
     pub routed_experts: Option<String>,
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
-    /// `(key, start, end)` listing of the auxiliary outputs in the object
-    /// store, set when the engine writes them there.
+    /// Listing of the auxiliary outputs in the object store, set when the
+    /// engine writes them there.
     pub aux_objects: Option<Vec<AuxObject>>,
 }
 
@@ -157,8 +157,8 @@ pub(super) struct GenerateResponseStreamChoice {
     pub sampling_mask: Option<Vec<Vec<u32>>>,
     /// Set on the final chunk only; covers the whole output.
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
-    /// `(key, start, end)` listing of the auxiliary outputs in the object
-    /// store, set on the final chunk when the engine writes them there.
+    /// Listing of the auxiliary outputs in the object store, set on the final
+    /// chunk when the engine writes them there.
     pub aux_objects: Option<Vec<AuxObject>>,
 }
 

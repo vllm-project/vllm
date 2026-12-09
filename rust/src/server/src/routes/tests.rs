@@ -42,8 +42,8 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem, MmModality,
 };
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
-    StopReason, UtilityCallOutput,
+    AuxObject, EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    RequestError, StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
@@ -6165,7 +6165,11 @@ async fn generate_returns_aux_objects_of_each_sample_on_final_choice() {
                             vec![b'i' as u32],
                             Some(EngineCoreFinishReason::Length),
                         );
-                        terminal.aux_objects = Some(vec![(format!("job/{request_id}"), 0, 3)]);
+                        terminal.aux_objects = Some(vec![AuxObject {
+                            key: format!("job/{request_id}"),
+                            start: 0,
+                            end: 3,
+                        }]);
                         let outputs = vec![
                             request_output(&request_id, vec![b'h' as u32], None),
                             terminal,
