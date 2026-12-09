@@ -403,7 +403,7 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
 
 For multi-node deployment, add these EPLB flags to each node's command. We recommend setting `--eplb-config '{"num_redundant_experts":32}'` to 32 in large scale use cases so the most popular experts are always available.
 
-### Hot-Expert Replicas
+### Expert Replicas
 
 `--expert-replica-config` gives each EP rank static copies of `num_replicas` other ranks' hot experts per MoE layer, chosen at load time from an expert load profile. Unlike EPLB, the owners' placement stays linear and no weights move while serving; the model decides per step which copies compute (at decode sizes it moves whole experts off the busiest rank; on large token-sharded prefill steps it splits their routes). It is off by default and cannot be combined with EPLB, sleep mode, weight transfer or weight reloads. Models opt in (currently Muse Spark on ROCm gfx950, EP over 2, 4 or 8 ranks, without `--monokernel` or micro-batching); other models refuse it at startup. `num_replicas` counts copies per rank (EPLB's `num_redundant_experts` is a global count). Each copy is one expert of every MoE layer per rank and comes out of the KV cache. Every rank reads the profile, so multi-node deployments need it at the same path on each node.
 
@@ -414,6 +414,12 @@ Build a profile from the server's own routing, then serve with it:
 python tools/expert_load_profile.py --num-experts 256 -o profile.npy responses.jsonl
 vllm serve ... --enable-expert-parallel \
     --expert-replica-config '{"num_replicas": 4, "load_profile": "profile.npy"}'
+```
+
+With `"placement": "ring1"` each rank instead copies every expert of the next rank (rank r holds rank r + 1's, the last rank rank 0's), without a profile, and each decode step hands ranks' highest-indexed used experts to the rank below when that brings every rank within a few experts' cost of the mean (otherwise the step stays on the owners). The copies are as large as the rank's own experts, so it gives up the most KV cache; it does not split prefill routes, and it can be combined with `--monokernel` (whose calls keep the owners).
+
+```bash
+vllm serve ... --enable-expert-parallel --expert-replica-config '{"placement": "ring1"}'
 ```
 
 ## Advanced Configuration

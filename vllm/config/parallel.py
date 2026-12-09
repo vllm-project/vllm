@@ -266,21 +266,31 @@ class EPLBConfig:
 
 @config
 class ExpertReplicaConfig:
-    """Static copies of hot experts for small expert-parallel MoE calls.
+    """Static copies of experts for small expert-parallel MoE calls.
 
     With expert parallelism every rank waits for the busiest rank. Each rank
-    holds copies of `num_replicas` of other ranks' experts per MoE layer, chosen
-    once from `load_profile`; the model decides per step which copies compute.
-    Unlike EPLB's redundant experts the owners' placement stays linear and no
-    weights move after loading. Models opt in with `SupportsExpertReplicas`
-    and check their parallel layout; other models, sleep mode and weight
-    transfer are refused at startup."""
+    also holds copies of other ranks' experts per MoE layer, placed once at
+    load; the model decides per step which copies compute. Unlike EPLB's
+    redundant experts the owners' placement stays linear and no weights move
+    after loading. Models opt in with `SupportsExpertReplicas` and check their
+    parallel layout; other models, sleep mode and weight transfer are refused
+    at startup."""
+
+    placement: Literal["hot", "ring1"] = "hot"
+    """Which experts each rank copies:
+
+    - "hot": `num_replicas` hot experts of other ranks per layer, chosen from
+      `load_profile`.
+    - "ring1": every expert of the next rank (rank r copies rank r + 1's, the
+      last rank rank 0's), without a profile. The copies are as large as the
+      rank's own experts, so this trades the most KV cache for the widest
+      choice of moves."""
 
     num_replicas: int = Field(default=0, ge=0)
     """Copies of other ranks' experts each expert-parallel rank holds per MoE
-    layer (per rank, unlike EPLB's global `num_redundant_experts`); 0
-    (default) disables replicas. Each copy is allocated after the weights, so
-    it comes out of the KV cache."""
+    layer with the "hot" placement (per rank, unlike EPLB's global
+    `num_redundant_experts`); 0 (default) disables replicas. Each copy is
+    allocated after the weights, so it comes out of the KV cache."""
 
     load_profile: str | None = None
     """Path of a `.npy` float array `[num_hidden_layers, num_experts]` of
@@ -288,6 +298,10 @@ class ExpertReplicaConfig:
     `num_replicas`. Only the order and relative size within a layer matter.
     `tools/expert_load_profile.py` builds one from responses served with
     `--enable-return-routed-experts`."""
+
+    @property
+    def enabled(self) -> bool:
+        return self.num_replicas > 0 or self.placement == "ring1"
 
 
 @config
@@ -845,16 +859,19 @@ class ParallelConfig:
             self.eplb_config.num_redundant_experts = 0
 
         replicas = self.expert_replica_config
-        if replicas.num_replicas > 0:
+        if replicas.placement == "ring1" and (
+            replicas.num_replicas or replicas.load_profile is not None
+        ):
+            raise ValueError(
+                "expert_replica_config placement 'ring1' copies every expert of "
+                "the next rank: num_replicas and load_profile must be unset."
+            )
+        if replicas.enabled:
             if not self.enable_expert_parallel:
-                raise ValueError(
-                    "expert_replica_config.num_replicas needs enable_expert_parallel."
-                )
+                raise ValueError("expert_replica_config needs enable_expert_parallel.")
             if self.enable_eplb:
-                raise ValueError(
-                    "expert_replica_config.num_replicas cannot be combined with EPLB."
-                )
-            if not replicas.load_profile:
+                raise ValueError("expert_replica_config cannot be combined with EPLB.")
+            if replicas.placement == "hot" and not replicas.load_profile:
                 raise ValueError(
                     "expert_replica_config.num_replicas needs a load_profile."
                 )

@@ -23,7 +23,8 @@ With expert replicas (`ReplicaTable`), `_route_quant_replica_kernel` replaces
 step 1: it also decides, from the step's routes, which replicated experts run
 on their copy instead of their owner (`_replica_assignment`). The expert
 kernels then read the rank's `[local + R]`-expert storages, whose rows after
-the own experts hold the copies.
+the own experts hold the copies. With the "ring1" placement (every expert
+copied to its owner's lower ring neighbour) `_ring1_assignment` decides instead.
 """
 
 import functools
@@ -57,6 +58,8 @@ REPLICA_COST_EXTRA_BLOCK = 3
 REPLICA_ROUNDS = 3
 # The assignment packs per-rank costs in 16-bit fields of two int64 words.
 REPLICA_MAX_RANKS = 8
+# Max-cost candidates of the "ring1" assignment, from the mean up.
+RING1_CANDIDATES = 8
 
 
 class TileConfig(NamedTuple):
@@ -234,6 +237,9 @@ class ReplicaTable(NamedTuple):
 
     Entries are in priority order: when two moves compete for a rank, the
     lower entry wins.
+
+    `ring1`: the "ring1" placement (entry `e` is expert `e`, copied to its
+    owner's lower ring neighbour), assigned by `_ring1_assignment`.
     """
 
     table: torch.Tensor
@@ -243,6 +249,7 @@ class ReplicaTable(NamedTuple):
     num_slots: int
     entries_padded: int
     slots_padded: int
+    ring1: bool = False
 
 
 def replica_table(
@@ -252,13 +259,19 @@ def replica_table(
     ranks: int,
     slot_expert: list[int],
     device: torch.device,
+    ring1: bool = False,
 ) -> ReplicaTable:
     """The `ReplicaTable` of one layer on `rank`. `entries`: `(expert, copy rank,
     copy slot)` in priority order, identical on every rank; `slot_expert`: the
     global expert of each local slot (own experts, then replica slots, each
-    expert at most once)."""
+    expert at most once). `ring1`: `entries` are the "ring1" placement's."""
     assert 1 < ranks <= REPLICA_MAX_RANKS
     num_experts = len(owner)
+    if ring1:
+        local = num_experts // ranks
+        assert [(e, c) for e, c, _ in entries] == [
+            (e, (e // local - 1) % ranks) for e in range(num_experts)
+        ]
     nep = max(16, triton.next_power_of_2(max(1, len(entries))))
     nsp = triton.next_power_of_2(len(slot_expert))
     entry = [-1] * num_experts
@@ -281,7 +294,9 @@ def replica_table(
         + [-1] * (nsp - len(slot_expert)),
     ]
     table = torch.tensor(sum(fields, []), dtype=torch.int32, device=device)
-    return ReplicaTable(table, ranks, rank, len(entries), len(slot_expert), nep, nsp)
+    return ReplicaTable(
+        table, ranks, rank, len(entries), len(slot_expert), nep, nsp, ring1
+    )
 
 
 # Per-rank quantities of up to 8 ranks are packed in two int64 words, 16 bits
@@ -403,6 +418,173 @@ def _replica_assignment(
     return on_copy
 
 
+_LDS_I32 = tl.constexpr(tl.pointer_type(tl.int32, 3))
+
+
+@triton.jit
+def _lds_at(i):
+    """An int32 LDS pointer at word `i` (int or int tensor), outside Triton's
+    allocator: use only between barriers, within the kernel's shared size."""
+    return (tl.zeros([], tl.int64) + i * 4).to(_LDS_I32)
+
+
+@triton.jit
+def _lds_row(base: tl.constexpr, NW: tl.constexpr):
+    """LDS words `[base, base + NW)`, as a tuple of scalars."""
+    t = ()
+    for i in tl.static_range(NW):
+        t = t + (tl.load(_lds_at(base + i)),)
+    return t
+
+
+@triton.jit
+def _order(x):
+    """Keeps the memory operations before it above it (an empty asm with side
+    effects), so that the scheduler does not sink a prefetch to its use."""
+    return tl.inline_asm_elementwise(
+        "; order", "=v,0", [x], dtype=tl.int32, is_pure=False, pack=1
+    )
+
+
+@triton.jit
+def _ring1_chain(
+    g0, m, zero, NL: tl.constexpr, P: tl.constexpr, LE: tl.constexpr, NW: tl.constexpr
+):
+    """The ring from rank P - 1 down to 1 for every candidate lane, against the
+    first `NW` words of each rank's LDS row (its used experts' suffix costs,
+    then zeros): a rank hands off the smallest suffix cost >= its excess
+    `need`, found as `need` + the unsigned min of `s - need` (wraps below).
+    Rank r - 1's row is read before rank r's step. Rank r's need comes from its
+    cost at LDS word `NL + r`; each rank's hand-off is kept as 16-bit halves of
+    four words (rank r: word r // 2)."""
+    L = _lds_row(NL, P)
+    ok = zero == 0
+    nxt = g0
+    w0 = g0
+    w1 = zero
+    w2 = zero
+    w3 = zero
+    row = _lds_row((P - 1) * LE, NW)
+    zero = _order(zero)
+    for r in tl.static_range(P - 1, 0, -1):
+        row_next = _lds_row((r - 1) * LE, NW)
+        zero = _order(zero)
+        need = L[r] + nxt - m
+        d0 = (zero - 1).to(tl.uint32, bitcast=True)
+        d1 = d0
+        for i in tl.static_range(0, NW, 2):
+            d0 = tl.minimum(d0, (row[i] - need).to(tl.uint32, bitcast=True))
+            d1 = tl.minimum(d1, (row[i + 1] - need).to(tl.uint32, bitcast=True))
+        dmin = tl.minimum(d0, d1)
+        fits = (need <= 0) | (dmin < 0x80000000)
+        g = tl.where(need <= 0, 0, need + dmin.to(tl.int32, bitcast=True))
+        ok = ok & fits
+        nxt = tl.where(fits, g, 0)
+        if r // 2 == 0:
+            w0 = w0 | (nxt << 16)
+        elif r // 2 == 1:
+            w1 = w1 | (nxt << (16 * (r % 2)))
+        elif r // 2 == 2:
+            w2 = w2 | (nxt << (16 * (r % 2)))
+        else:
+            w3 = w3 | (nxt << (16 * (r % 2)))
+        row = row_next
+    return ok, nxt, w0, w1, w2, w3
+
+
+@triton.jit
+def _ring1_assignment(
+    cnt,
+    E: tl.constexpr,
+    P: tl.constexpr,
+    LE: tl.constexpr,
+    BM: tl.constexpr,
+    UNIT: tl.constexpr,
+    EXTRA: tl.constexpr,
+    MC: tl.constexpr,
+):
+    """`_replica_assignment` for the "ring1" placement (entry `e` = expert `e`,
+    copied to rank `owner - 1`): rank r hands a suffix of its experts in index
+    order (the highest-indexed used ones, from its cut on) to rank r - 1.
+    Candidates: each max cost m of the `MC` from the mean (rounded up) times
+    each cut of rank 0 that hands it less than all, one a lane; going round the
+    ring from rank P - 1 down to 1, each rank hands off the smallest suffix cost
+    that keeps it within m, and the candidate holds if rank 0 then does too.
+    The smallest m wins, then the smallest hand-off from rank 0; with none,
+    every expert stays on its owner.
+
+    The rank rows live in LDS: one reverse scan per rank gives each expert's
+    suffix cost and the used experts from it on; rank r's row holds its used
+    experts' suffix costs, then zeros, so the ring scans only the widest row.
+    LDS words: `[0, E)` rows; `E + r` used count; `E + P + r` rank cost;
+    `E + 2P + i` rank 0's suffix cost at cut i (`i = LE`: 0); `E + 2P + LE + 1
+    + j` the winner's hand-offs (two ranks a word). No barrier interval may
+    hold both these raw accesses and Triton's own LDS use, and the kernel's
+    shared size must cover these words (checked on the compiled kernel by the
+    tests)."""
+    CN: tl.constexpr = MC * LE
+    NU: tl.constexpr = E
+    NL: tl.constexpr = E + P
+    G0: tl.constexpr = E + 2 * P
+    GW: tl.constexpr = E + 2 * P + LE + 1
+    e = tl.arange(0, E)
+    own = e // LE
+    i_e = e % LE
+    used = cnt > 0
+    w = tl.where(used, UNIT + EXTRA * ((cnt + BM - 1) // BM - 1), 0)
+    sc = tl.reshape(
+        tl.cumsum(
+            tl.reshape(w + (used.to(tl.int32) << 16), [P, LE]), axis=1, reverse=True
+        ),
+        [E],
+    )
+    suffix = sc & 0xFFFF
+    a = sc >> 16
+    word = own * LE + tl.where(used, a - 1, i_e + a)
+    tl.debug_barrier()
+    tl.store(_lds_at(word), tl.where(used, suffix, 0))
+    tl.store(_lds_at(NU + own), a, mask=i_e == 0)
+    tl.store(_lds_at(NL + own), suffix, mask=i_e == 0)
+    tl.store(_lds_at(G0 + i_e), suffix, mask=own == 0)
+    tl.store(_lds_at(G0 + LE + e * 0), e * 0, mask=e == 0)
+    tl.debug_barrier()
+    L = _lds_row(NL, P)
+    tot = L[0]
+    for p in tl.static_range(1, P):
+        tot = tot + L[p]
+    lo = (tot + P - 1) // P
+    widest = tl.load(_lds_at(NU + 1))
+    for p in tl.static_range(2, P):
+        widest = tl.maximum(widest, tl.load(_lds_at(NU + p)))
+    c = tl.arange(0, CN)
+    m = lo + c // LE
+    cut0 = LE - c % LE
+    g0 = tl.load(_lds_at(G0 + cut0))
+    zero = c * 0
+    if widest <= 8:
+        ok, nxt, w0, w1, w2, w3 = _ring1_chain(g0, m, zero, NL, P, LE, 8)
+    elif widest <= 16:
+        ok, nxt, w0, w1, w2, w3 = _ring1_chain(g0, m, zero, NL, P, LE, 16)
+    elif widest <= 24:
+        ok, nxt, w0, w1, w2, w3 = _ring1_chain(g0, m, zero, NL, P, LE, 24)
+    else:
+        ok, nxt, w0, w1, w2, w3 = _ring1_chain(g0, m, zero, NL, P, LE, LE)
+    ok = ok & (L[0] - g0 + nxt <= m)
+    # Every warp's row reads finish before Triton's reduction scratch is used.
+    tl.debug_barrier()
+    win = tl.min(tl.where(ok, c, CN), axis=0)
+    tl.debug_barrier()
+    first = c == win
+    tl.store(_lds_at(GW + 0 + zero), w0, mask=first)
+    tl.store(_lds_at(GW + 1 + zero), w1, mask=first)
+    tl.store(_lds_at(GW + 2 + zero), w2, mask=first)
+    tl.store(_lds_at(GW + 3 + zero), w3, mask=first)
+    tl.debug_barrier()
+    give = (tl.load(_lds_at(GW + own // 2)) >> (16 * (own % 2))) & 0xFFFF
+    tl.debug_barrier()
+    return ((win < CN) & used & (suffix <= give)).to(tl.int32)
+
+
 @triton.jit(do_not_specialize=["M", "NB"])
 def _route_quant_replica_kernel(
     ids_ptr,
@@ -426,6 +608,8 @@ def _route_quant_replica_kernel(
     UNIT: tl.constexpr,
     EXTRA: tl.constexpr,
     ROUNDS: tl.constexpr,
+    RING1: tl.constexpr,
+    RING1_MC: tl.constexpr,
     HAS_PAD: tl.constexpr,
     S: tl.constexpr,
     PER_E: tl.constexpr,
@@ -456,7 +640,12 @@ def _route_quant_replica_kernel(
         # (a masked tl.histogram miscounts on ROCm Triton).
         h2 = tl.reshape(tl.histogram(tl.where(gid >= 0, key, 2 * E - 1), 2 * E), [2, E])
         cnt = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, h2, 0), axis=0)
-        on_copy = _replica_assignment(cnt, tab_ptr, E, NEP, P, BM, UNIT, EXTRA, ROUNDS)
+        if RING1:
+            on_copy = _ring1_assignment(cnt, E, P, LE, BM, UNIT, EXTRA, RING1_MC)
+        else:
+            on_copy = _replica_assignment(
+                cnt, tab_ptr, E, NEP, P, BM, UNIT, EXTRA, ROUNDS
+            )
         if HAS_PAD:
             # The slots' route counts for the block layout include padding rows,
             # not the lanes without a route.
@@ -757,6 +946,11 @@ def compact_moe_experts(
         )
     else:
         num_experts = local_index.numel()
+        if replicas.ring1:
+            # One "ring1" candidate a lane.
+            cands = RING1_CANDIDATES * num_experts // replicas.ranks
+            assert cands % 64 == 0, f"ring1 needs a multiple of 64 candidates: {cands}"
+            common["num_warps"] = cands // 64
         _route_quant_replica_kernel[(num_local + T * (H // dc),)](
             topk_ids,
             replicas.table,
@@ -779,6 +973,8 @@ def compact_moe_experts(
             UNIT=REPLICA_COST_UNIT,
             EXTRA=REPLICA_COST_EXTRA_BLOCK,
             ROUNDS=REPLICA_ROUNDS,
+            RING1=replicas.ring1,
+            RING1_MC=RING1_CANDIDATES,
             HAS_PAD=padding is not None,
             **common,
         )

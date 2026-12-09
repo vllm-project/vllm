@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Hot-expert replicas of the Muse Spark ROCm MoE (`--expert-replica-config`).
+"""Expert replicas of the Muse Spark ROCm MoE (`--expert-replica-config`).
 
 With expert parallelism every rank waits at the MoE reduction for the rank
 whose experts cost the most in the step. Each rank here also holds copies of
-`R` other ranks' experts per MoE layer, chosen once from an expert load profile
-(`plan_layer`). The copies and the rank's own experts share one `[local + R]`
-storage per expert tensor: the parameters are views of its first rows, the
-copies its last `R` rows in slot order.
+`R` other ranks' experts per MoE layer: the hot experts of an expert load
+profile (`plan_layer`), or with the "ring1" placement every expert of the next
+rank (`plan_ring1`, `R` = experts per rank). The copies and the rank's own
+experts share one `[local + R]` storage per expert tensor: the parameters are
+views of its first rows, the copies its last `R` rows in slot order.
 
 * Decode: in a decode-size call an expert's cost is reading its weights, once
   per block of its routes, so a rank's cost follows the number of distinct
@@ -16,11 +17,14 @@ copies its last `R` rows in slot order.
   helps only when the expert moves whole. In every compact-expert call
   (`ops/compact_moe.py`) the routing kernel computes from the step's routes,
   identically in every program of every rank, which replicated experts move to
-  their copy.
-* Prefill: on token-sharded steps of at least `PREFILL_SPLIT_MIN_TOKENS` tokens
-  that take the pre-quantized native-routes experts, an expert's cost follows
-  its route count, and each replicated expert's routes are split between owner
-  and copy (`ops/prefill_replicas.py`).
+  their copy. With "ring1", ranks hand their highest-indexed used experts to
+  the rank below when that brings every rank within a few experts' cost of
+  the mean (`ops/compact_moe._ring1_assignment`); otherwise the step stays on
+  the owners.
+* Prefill (hot placement): on token-sharded steps of at least
+  `PREFILL_SPLIT_MIN_TOKENS` tokens that take the pre-quantized native-routes
+  experts, an expert's cost follows its route count, and each replicated
+  expert's routes are split between owner and copy (`ops/prefill_replicas.py`).
 
 Every route is computed exactly once, by one rank, with the expert's own
 weights; only the rank whose partial sum carries it changes. Other calls run on
@@ -57,15 +61,17 @@ PREFILL_SPLIT_MIN_TOKENS = 8192
 @dataclass(frozen=True)
 class ExpertReplicaPlan:
     replicas: int
-    # [num_hidden_layers, num_experts] float64 expert loads.
-    profile: np.ndarray
+    # [num_hidden_layers, num_experts] float64 expert loads (None for ring1).
+    profile: np.ndarray | None
+    # Every rank holds all of the next rank's experts (`replicas` = local).
+    ring1: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: "VllmConfig") -> "ExpertReplicaPlan | None":
         """`parallel_config.expert_replica_config`, validated against the model
         and the deployment; None when replicas are off."""
         config = vllm_config.parallel_config.expert_replica_config
-        if config.num_replicas == 0:
+        if not config.enabled:
             return None
         parallel = vllm_config.parallel_config
         world = parallel.tensor_parallel_size * parallel.data_parallel_size
@@ -74,10 +80,11 @@ class ExpertReplicaPlan:
                 f"Muse Spark expert replicas need 2 to {REPLICA_MAX_RANKS} "
                 f"expert-parallel ranks, got {world}."
             )
-        if vllm_config.kernel_config.monokernel:
+        ring1 = config.placement == "ring1"
+        if vllm_config.kernel_config.monokernel and not ring1:
             raise ValueError(
-                "Muse Spark expert replicas apply to the layer-wise MoE and cannot "
-                "be combined with --monokernel."
+                "Muse Spark hot-expert replicas apply to the layer-wise MoE and "
+                "cannot be combined with --monokernel."
             )
         if parallel.use_ubatching:
             # Each layer's copies keep one per-step expert index.
@@ -93,6 +100,8 @@ class ExpertReplicaPlan:
                 f"Muse Spark expert replicas need the {num_experts} experts to "
                 f"divide over the {world} expert-parallel ranks."
             )
+        if ring1:
+            return cls(num_experts // world, None, ring1=True)
         if config.num_replicas > num_experts // world:
             raise ValueError(
                 f"expert_replica_config.num_replicas={config.num_replicas} exceeds "
@@ -133,6 +142,8 @@ class LayerExpertReplicas:
     split: SplitTable
     mask: torch.Tensor
     local_index: torch.Tensor
+    # The copies are all of rank r + 1's experts in its slot order.
+    ring1: bool = False
 
 
 def plan_layer(
@@ -161,6 +172,13 @@ def plan_layer(
     return plan
 
 
+def plan_ring1(num_experts: int, world: int) -> list[tuple[int, int, int]]:
+    """The "ring1" placement as `plan_layer` entries, in expert order: every
+    expert is copied to its owner's lower ring neighbour, at its own slot."""
+    local = num_experts // world
+    return [(e, (e // local - 1) % world, e % local) for e in range(num_experts)]
+
+
 def layer_table(
     plan: list[tuple[int, int, int]],
     rank: int,
@@ -168,6 +186,7 @@ def layer_table(
     num_experts: int,
     replicas: int,
     device: torch.device,
+    ring1: bool = False,
 ) -> ReplicaTable:
     local = num_experts // world
     owner = [e // local for e in range(num_experts)]
@@ -176,7 +195,7 @@ def layer_table(
     slot_expert = list(range(rank * local, (rank + 1) * local)) + [e for _, e in copies]
     slot_expert += [-1] * (replicas - len(copies))
     entries = [(e, c, local + s) for e, c, s in plan]
-    return replica_table(owner, entries, rank, world, slot_expert, device)
+    return replica_table(owner, entries, rank, world, slot_expert, device, ring1)
 
 
 def layer_replicas(
@@ -186,6 +205,7 @@ def layer_replicas(
     num_experts: int,
     replicas: int,
     storages: ExpertTensors,
+    ring1: bool = False,
 ) -> LayerExpertReplicas:
     """One layer's replica state on `rank` for `plan` and the rank's `[local +
     R]` storages."""
@@ -203,11 +223,12 @@ def layer_replicas(
     ).to(torch.int32)
     return LayerExpertReplicas(
         storages=storages,
-        table=layer_table(plan, rank, world, num_experts, replicas, device),
+        table=layer_table(plan, rank, world, num_experts, replicas, device, ring1),
         step_index=step_index.to(device),
         split=split_table(plan, num_experts, world, replicas, device),
         mask=mask.to(device),
         local_index=local_index.to(device),
+        ring1=ring1,
     )
 
 
@@ -327,7 +348,7 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
     ep = get_ep_group()
     rank, world = ep.rank_in_group, ep.world_size
     replicas = plan_config.replicas
-    nbytes = 0
+    nbytes = own_bytes = 0
     layers = 0
     allocated = torch.accelerator.memory_allocated()
     for layer in model.model.layers[model.model.start_layer : model.model.end_layer]:
@@ -347,7 +368,11 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
         index = routed._expert_map
         if index is None or not torch.equal(index.cpu().to(torch.int32), linear):
             raise ValueError("Muse Spark expert replicas need the linear placement.")
-        plan = plan_layer(plan_config.profile[moe.layer_idx], world, replicas)
+        if plan_config.ring1:
+            plan = plan_ring1(num_experts, world)
+        else:
+            assert plan_config.profile is not None
+            plan = plan_layer(plan_config.profile[moe.layer_idx], world, replicas)
         if not plan:
             continue
         moe_kernel = routed.quant_method.moe_kernel
@@ -373,8 +398,9 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
         )
         nbytes += sum(t.nbytes // (local + replicas) * replicas for t in storages)
         moe.expert_replicas = layer_replicas(
-            plan, rank, world, num_experts, replicas, storages
+            plan, rank, world, num_experts, replicas, storages, plan_config.ring1
         )
+        own_bytes += sum(t.nbytes // (local + replicas) * local for t in storages)
         layers += 1
     if layers == 0:
         raise ValueError(
@@ -385,13 +411,23 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
     # The own experts' previous storages must be gone: the copies are the only
     # extra memory.
     grown = torch.accelerator.memory_allocated() - allocated
-    if grown > 2 * nbytes + 2**30:
+    if grown > nbytes + own_bytes / 2 + 2**30:
         raise RuntimeError(
             f"Muse Spark expert replicas: the expert storages grew by "
             f"{grown / 2**30:.2f} GiB for {nbytes / 2**30:.2f} GiB of copies; "
             "another tensor still holds the previous expert storages."
         )
     torch.accelerator.empty_cache()
+    if plan_config.ring1:
+        logger.info(
+            "Muse Spark expert replicas (ring1): rank %d holds rank %d's experts "
+            "on %d layers (%.2f GiB).",
+            rank,
+            (rank + 1) % world,
+            layers,
+            nbytes / 2**30,
+        )
+        return
     logger.info(
         "Muse Spark expert replicas: %d per rank on %d layers (%.2f GiB); prefill "
         "steps of >= %d tokens split their routes over them.",

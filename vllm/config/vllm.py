@@ -1688,7 +1688,7 @@ class VllmConfig:
         """Expert replicas are copied once at load, so weights replaced later
         (sleep mode, weight transfer) would leave them stale. Models refuse
         weight reloads themselves."""
-        if self.parallel_config.expert_replica_config.num_replicas and (
+        if self.parallel_config.expert_replica_config.enabled and (
             self.model_config.enable_sleep_mode or self.weight_transfer_config
         ):
             raise ValueError(
