@@ -5,9 +5,10 @@
 import hashlib
 import sys
 import threading
+from collections.abc import Callable
 from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import ModuleType
 from uuid import uuid4
 
@@ -18,7 +19,16 @@ from transformers import DeepseekV3Config, OPTConfig
 
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.core.utils import new_kv_cache_group
-from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
+from tests.v1.kv_connector.unit.peer_l1.utils import (
+    bind_control_pair,
+    bound_scheduler,
+    cached_prefix_keys,
+    make_member,
+    scheduler_of,
+    wait_published,
+    wait_remote_snapshot,
+    wait_until,
+)
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -32,11 +42,9 @@ from vllm.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
     PeerL1Connector,
-    supported_groups,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
     PeerHandshake,
-    PeerMemory,
     TensorGeometry,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
@@ -44,7 +52,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     NativeOwner,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-    MIN_GAIN_BLOCKS,
     Manifest,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import PeerScheduler
@@ -54,10 +61,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import init_none_hash, make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -77,24 +85,39 @@ def clock():
     return ManualClock()
 
 
-@pytest.fixture
-def scheduler_resources(tmp_path, request):
+@dataclass
+class PeerConfig:
+    vllm_config: VllmConfig
+    kv_cache_config: KVCacheConfig
+    credential: bytes = make_peer_key(b"scheduler")
 
-    settings = getattr(request, "param", {})
-    flash = settings.get("flash", False)
-    mtp = settings.get("mtp", False)
-    replay = settings.get("replay", False)
-    large = flash or mtp or replay
-    max_length = settings.get("max_model_len", 33024 if large else 256)
-    OPTConfig(
-        hidden_size=64,
-        num_attention_heads=2,
-        ffn_dim=128,
-        num_hidden_layers=1,
-        vocab_size=128,
-        max_position_embeddings=max_length,
-    ).save_pretrained(tmp_path)
-    if mtp or settings.get("moe", False):
+
+@dataclass
+class LocalScheduler:
+    scheduler: PeerScheduler
+    manager: KVCacheManager
+    channel: NativeOwnerChannel
+
+
+@dataclass
+class RemoteScheduler:
+    scheduler: PeerScheduler
+    manager: KVCacheManager
+    owner: NativeOwner
+
+
+def make_config(
+    tmp_path,
+    *,
+    mtp=False,
+    bounded_replay=False,
+    compressed=False,
+    moe=False,
+    max_model_len=None,
+):
+    large = mtp or bounded_replay or compressed
+    max_length = max_model_len or (33024 if large else 256)
+    if mtp or moe:
         DeepseekV3Config(
             architectures=["DeepseekV3ForCausalLM"],
             hidden_size=64,
@@ -110,6 +133,15 @@ def scheduler_resources(tmp_path, request):
             qk_nope_head_dim=8,
             v_head_dim=8,
             num_nextn_predict_layers=2,
+            max_position_embeddings=max_length,
+        ).save_pretrained(tmp_path)
+    else:
+        OPTConfig(
+            hidden_size=64,
+            num_attention_heads=2,
+            ffn_dim=128,
+            num_hidden_layers=1,
+            vocab_size=128,
             max_position_embeddings=max_length,
         ).save_pretrained(tmp_path)
     model = ModelConfig(
@@ -143,124 +175,133 @@ def scheduler_resources(tmp_path, request):
             kv_role="kv_both",
         ),
     )
-    spec = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-    )
-    cache = KVCacheConfig(
-        32,
-        [],
-        [
-            new_kv_cache_group(["full"], spec),
-            new_kv_cache_group(
-                ["fine"],
-                AttentionSpec(
-                    block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-                ),
-            ),
-        ],
-        hash_block_size=4,
-        cache_hit_alignment_tokens=16,
-    )
     if large:
         groups = []
         for group, size in enumerate(
-            (32, 32, 32, 32, 128) if flash else (64, 64, 256, 8, 4)
+            (32, 32, 32, 32, 128) if bounded_replay else (64, 64, 256, 8, 4)
         ):
             spec = AttentionSpec(
                 block_size=size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
             )
             policy = (
                 spec
-                if group == (4 if flash else 2)
+                if group == (4 if bounded_replay else 2)
                 else SlidingWindowManager.layer_config(
                     spec,
                     sliding_window=8 if group == 4 else 128,
-                    bounded_replay=flash or (replay and group < 2),
-                    rebuilt_by_replay=replay and group > 2,
+                    bounded_replay=bounded_replay or (compressed and group < 2),
+                    rebuilt_by_replay=compressed and group > 2,
                     extra_retained_tokens=config.num_reprefillable_tokens,
                 )
             )
             cache_group = new_kv_cache_group([f"layer{group}"], policy)
             groups.append(cache_group)
         cache = KVCacheConfig(
-            20000 if mtp or flash else 4096,
+            20000 if mtp or bounded_replay else 4096,
             [],
             groups,
-            hash_block_size=128 if flash else 256 if replay else 4,
-            cache_hit_alignment_tokens=128 if flash else 256,
+            hash_block_size=128 if bounded_replay else 256 if compressed else 4,
+            cache_hit_alignment_tokens=128 if bounded_replay else 256,
             prefix_cache_retention_interval=0,
         )
-    manager = KVCacheManager(
-        cache,
-        max_model_len=max_length,
-        enable_caching=True,
-        scheduler_block_size=128 if flash else 256 if large else 16,
-        hash_block_size=128 if flash else 256 if replay else 4,
-        num_hash_lookahead_tokens=config.num_hash_lookahead_tokens,
-    )
-    scheduler = PeerScheduler(
-        config,
-        cache,
-        supported_groups(cache),
-        pin_window=settings.get("pin_window", 512 if large else 2),
-        pin_cap=settings.get("pin_cap", 4096),
-    )
-
+    else:
+        cache = KVCacheConfig(
+            32,
+            [],
+            [
+                new_kv_cache_group(
+                    [name],
+                    AttentionSpec(
+                        block_size=size,
+                        num_kv_heads=1,
+                        head_size=8,
+                        dtype=torch.bfloat16,
+                    ),
+                )
+                for name, size in (("full", 16), ("fine", 4))
+            ],
+            hash_block_size=4,
+            cache_hit_alignment_tokens=16,
+        )
     init_none_hash(sha256)
-    scheduler.bind(manager)
-    endpoint = f"vllm-peer-l1/scheduler/{uuid4().hex}"
-    member = PeerMemory(0, endpoint, 101, "test", "same", cache.num_blocks, ((),), {})
-    owners = []
-    members = [member]
-    if large:
-        rank = 1
-        owner = NativeOwner(
-            f"vllm-peer-l1/large/{uuid4().hex}",
-            rank,
-            cache.num_blocks,
-            pin_window=scheduler.pin_window,
-            pin_cap=scheduler.pin_cap,
-            credential=make_peer_key(b"scheduler"),
-        )
-        owners.append(owner)
-        members.append(
-            PeerMemory(
-                rank,
-                owner.endpoint,
-                rank,
-                "test",
-                "same",
-                cache.num_blocks,
-                ((),),
-                {},
-            )
-        )
-    scheduler.handshake(PeerHandshake(members, credential=make_peer_key(b"scheduler")))
-    cleanup = CleanupQueue(credential=make_peer_key(b"scheduler"))
-    channel = NativeOwnerChannel(endpoint, 101, 9, cleanup)
-    try:
-        yield scheduler, manager, owners if large else channel
-    finally:
-        cleanup.close()
-        scheduler.close()
-        for owner in owners:
-            owner.close()
+    return PeerConfig(config, cache)
 
 
 @pytest.fixture
-def adaptive_peer(scheduler_resources):
+def peer_config(tmp_path, request):
+    return make_config(tmp_path, **getattr(request, "param", {}))
 
-    base, _, _ = scheduler_resources
+
+@pytest.fixture
+def async_config(tmp_path, request):
+    bounded = getattr(request, "param", False)
+    return make_config(tmp_path, mtp=not bounded, bounded_replay=bounded, moe=bounded)
+
+
+@pytest.fixture
+def local_scheduler(peer_config):
+    with (
+        bound_scheduler(peer_config, pin_window=2, pin_cap=4096) as (
+            scheduler,
+            manager,
+        ),
+        ExitStack() as stack,
+    ):
+        local = make_member(
+            endpoint=f"scheduler/{uuid4().hex}",
+            epoch=101,
+            num_blocks=peer_config.kv_cache_config.num_blocks,
+        )
+        scheduler.handshake(PeerHandshake([local], credential=peer_config.credential))
+        cleanup = CleanupQueue(credential=peer_config.credential)
+        stack.callback(cleanup.close)
+        yield LocalScheduler(
+            scheduler,
+            manager,
+            NativeOwnerChannel(local.endpoint, local.epoch, 9, cleanup),
+        )
+
+
+@pytest.fixture
+def remote_scheduler(peer_config):
+    capacity = peer_config.kv_cache_config.num_blocks
+    with ExitStack() as stack:
+        owner = NativeOwner(
+            f"source/{uuid4().hex}",
+            1,
+            capacity,
+            pin_window=512,
+            pin_cap=4096,
+            credential=peer_config.credential,
+        )
+        stack.callback(owner.close)
+        scheduler, manager = stack.enter_context(
+            bound_scheduler(peer_config, pin_window=512, pin_cap=4096)
+        )
+        members = [
+            make_member(
+                endpoint=f"reader/{uuid4().hex}", epoch=101, num_blocks=capacity
+            ),
+            make_member(
+                rank=1, endpoint=owner.endpoint, epoch=owner.epoch, num_blocks=capacity
+            ),
+        ]
+        scheduler.handshake(PeerHandshake(members, credential=peer_config.credential))
+        yield RemoteScheduler(scheduler, manager, owner)
+
+
+@pytest.fixture
+def adaptive_peer(peer_config):
     with ExitStack() as stack:
 
         def create(free, maximum, *, max_model_len=1024, watermark=0.0, **options):
-            config = deepcopy(base.vllm_config)
+            config = deepcopy(peer_config.vllm_config)
             config.model_config.max_model_len = max_model_len
             config.kv_transfer_config.kv_connector_extra_config.update(options)
             cache = KVCacheConfig(
                 free + 1,
                 [],
-                [base.kv_cache_config.kv_cache_groups[0]],
+                [peer_config.kv_cache_config.kv_cache_groups[0]],
                 hash_block_size=16,
                 cache_hit_alignment_tokens=16,
             )
@@ -275,31 +316,33 @@ def adaptive_peer(scheduler_resources):
             peer = PeerScheduler(config, cache, (0,), pin_window=maximum)
             stack.callback(peer.close)
             peer.bind(manager)
-            member = PeerMemory(
-                0,
-                f"vllm-peer-l1/adaptive/{uuid4().hex}",
-                19,
-                "test",
-                "same",
-                free + 1,
-                ((),),
-                {},
+            member = make_member(
+                endpoint=f"vllm-peer-l1/adaptive/{uuid4().hex}",
+                epoch=19,
+                num_blocks=free + 1,
                 role=config.kv_transfer_config.kv_connector_extra_config.get(
                     "role", "full"
                 ),
             )
-            peer.handshake(
-                PeerHandshake([member], credential=base.peer_config.credential)
-            )
-            channel = NativeOwnerChannel(member.endpoint, 19, 91, peer._cleanup)
-            return peer, manager, channel
+            peer.handshake(PeerHandshake([member], credential=peer_config.credential))
+            cleanup = CleanupQueue(credential=peer_config.credential)
+            stack.callback(cleanup.close)
+            channel = NativeOwnerChannel(member.endpoint, member.epoch, 91, cleanup)
+            return LocalScheduler(peer, manager, channel)
 
         yield create
 
 
-@pytest.fixture
-def tcp_members(unused_tcp_port_factory, clock):
+@dataclass
+class TcpMembers:
+    create: Callable
+    publish: Callable
+    cleanup: CleanupQueue
+    credential: bytes
 
+
+@pytest.fixture
+def tcp_members(clock):
     auth = hashlib.sha256(b"deployment secret").digest()
     with ExitStack() as stack:
         cleanup = CleanupQueue(credential=auth)
@@ -313,40 +356,32 @@ def tcp_members(unused_tcp_port_factory, clock):
             lease_ms=1000,
             protected_cap=None,
         ):
-            for _ in range(100):
-                selected = endpoint or f"tcp://127.0.0.1:{unused_tcp_port_factory()}"
-                if selected.endswith(":65535"):
-                    continue
-                try:
-                    owner = NativeOwner(
-                        selected,
-                        epoch,
-                        128,
-                        pin_window=pin_window,
-                        credential=auth,
-                        lease_ms=lease_ms,
-                        clock=clock,
-                        protected_cap=protected_cap,
-                    )
-                    break
-                except RuntimeError as error:
-                    if endpoint is not None or "Address already in use" not in str(
-                        error
-                    ):
-                        raise
-            else:
-                pytest.fail("Could not bind a control/subscription port pair")
-            endpoint = selected
+            def start(address):
+                return NativeOwner(
+                    address,
+                    epoch,
+                    128,
+                    pin_window=pin_window,
+                    credential=auth,
+                    lease_ms=lease_ms,
+                    clock=clock,
+                    protected_cap=protected_cap,
+                )
+
+            owner = (
+                start(endpoint)
+                if endpoint
+                else bind_control_pair(lambda port: start(f"tcp://127.0.0.1:{port}"))
+            )
+            endpoint = owner.endpoint
             stack.callback(owner.close)
-            member = PeerMemory(
-                rank,
-                endpoint,
-                epoch,
-                "owner",
-                "geometry",
-                128,
-                ((TensorGeometry((0,), 0, 128, 1, (1, 1, 1), 1),),),
-                {},
+            member = make_member(
+                rank=rank,
+                endpoint=endpoint,
+                epoch=epoch,
+                host="owner",
+                compatibility="geometry",
+                geometry=((TensorGeometry((0,), 0, 128, 1, (1, 1, 1), 1),),),
                 instance_id="source",
                 kv_compatibility_id="weights",
                 hash_settings="sha256-seed-fixed",
@@ -366,21 +401,33 @@ def tcp_members(unused_tcp_port_factory, clock):
                     msgspec.json.encode(member), msgspec.json.encode(manifest)
                 )
 
-        yield create, publish, cleanup, auth, replace
+        yield TcpMembers(create, publish, cleanup, auth)
+
+
+@dataclass
+class AsyncScheduler:
+    scheduler: Scheduler
+    request: Request
+    remote: NativeOwner
+    ipc: NativeOwner | None
+
+    def schedule(self, expected):
+        connector = self.scheduler.connector
+        assert isinstance(connector, PeerL1Connector)
+        wait_until(
+            lambda: connector.get_num_new_matched_tokens(self.request, 0) == expected
+        )
+        return self.scheduler.schedule()
 
 
 @pytest.fixture
-def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
-
+def async_scheduler(async_config, tcp_members, monkeypatch):
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "deployment secret")
 
-    base, _, _ = scheduler_resources
-    create, publish, _, _, replace_member = tcp_members
     with ExitStack() as stack:
 
         def start(
             *,
-            flash=False,
             ipc_tokens=0,
             remote_role="full",
             remote_cap=None,
@@ -388,120 +435,98 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
             prompt_tokens=1024,
             num_blocks=None,
         ):
-            config = deepcopy(base.vllm_config)
-            if flash:
-                config = VllmConfig(
-                    model_config=config.model_config,
-                    cache_config=config.cache_config,
-                    parallel_config=config.parallel_config,
-                    device_config=config.device_config,
-                    scheduler_config=config.scheduler_config,
-                    kv_transfer_config=config.kv_transfer_config,
-                )
-            remote, member = create(
+            config = async_config.vllm_config
+            cache = async_config.kv_cache_config
+            remote, member = tcp_members.create(
                 pin_window=512, lease_ms=30000, protected_cap=remote_cap
             )
-            member = replace_member(member, role=remote_role)
-            publish([(remote, member)])
-            prepared, local = create(epoch=911, pin_window=512, lease_ms=30000)
-            prepared.close()
-            local = replace_member(local, instance_id="reader", host="reader")
-            config.kv_transfer_config.kv_load_failure_policy = "recompute"
-            config.kv_transfer_config.kv_connector_extra_config.update(
-                instance_id="reader",
-                kv_compatibility_id="weights",
-                control_host="127.0.0.1",
-                control_port=int(local.endpoint.rsplit(":", 1)[1]),
-                peer_seeds=[member.endpoint],
-                shared_secret_env="PEER_L1_TEST_SECRET",
-            )
-            cache = (
-                base.kv_cache_config
-                if num_blocks is None
-                else replace(base.kv_cache_config, num_blocks=num_blocks)
-            )
-            config.cache_config.num_gpu_blocks = cache.num_blocks
-            scheduler = Scheduler(
-                config,
-                cache,
-                StructuredOutputManager(config),
-                block_size=128 if flash else 256,
-                hash_block_size=128 if flash else 4,
-                collect_stats=True,
-            )
-            stack.callback(scheduler.shutdown)
-            members = [local]
+            member = replace(member, role=remote_role)
+            tcp_members.publish([(remote, member)])
             ipc = None
             if ipc_tokens:
-                ipc, ipc_member = create(rank=1, pin_window=512, lease_ms=30000)
-                members.append(
-                    replace_member(ipc_member, instance_id="reader", host="reader")
+                ipc, ipc_member = tcp_members.create(
+                    rank=1, pin_window=512, lease_ms=30000
                 )
+                ipc_member = replace(ipc_member, instance_id="reader", host="reader")
+
+            def bind(port):
+                local = replace(
+                    member,
+                    endpoint=f"tcp://127.0.0.1:{port}",
+                    epoch=911,
+                    instance_id="reader",
+                    host="reader",
+                    role="full",
+                )
+                config.kv_transfer_config.kv_load_failure_policy = "recompute"
+                config.kv_transfer_config.kv_connector_extra_config.update(
+                    instance_id="reader",
+                    kv_compatibility_id="weights",
+                    control_host="127.0.0.1",
+                    control_port=port,
+                    peer_seeds=[member.endpoint],
+                    shared_secret_env="PEER_L1_TEST_SECRET",
+                )
+                cache = (
+                    async_config.kv_cache_config
+                    if num_blocks is None
+                    else replace(async_config.kv_cache_config, num_blocks=num_blocks)
+                )
+                config.cache_config.num_gpu_blocks = cache.num_blocks
+                scheduler = Scheduler(
+                    config,
+                    cache,
+                    StructuredOutputManager(config),
+                    block_size=cache.cache_hit_alignment_tokens,
+                    hash_block_size=cache.hash_block_size,
+                    collect_stats=True,
+                )
+                members = [local]
+                if ipc is not None:
+                    members.append(ipc_member)
+                connector = scheduler.connector
+                assert isinstance(connector, PeerL1Connector)
+                try:
+                    connector.set_xfer_handshake_metadata({0: PeerHandshake(members)})
+                except BaseException:
+                    scheduler.shutdown()
+                    raise
+                return scheduler
+
+            scheduler = bind_control_pair(bind)
+            stack.callback(scheduler.shutdown)
             connector = scheduler.connector
-            assert isinstance(connector, PeerL1Connector)
-            connector.set_xfer_handshake_metadata({0: PeerHandshake(members)})
             init_none_hash(sha256)
             request = make_request(
                 "real-async",
                 list(range(prompt_tokens + 3)),
-                128 if flash else 4,
+                cache.hash_block_size,
                 sha256,
-                num_hash_lookahead_tokens=0 if flash else 2,
+                num_hash_lookahead_tokens=config.num_hash_lookahead_tokens,
             )
-            policy = connector._scheduler
-            assert policy is not None
+            policy = scheduler_of(connector)
 
-            def seed(owner, length):
-                peer_keys: list[bytes] = []
-                lengths = (length, remote_tokens) if owner is remote else (length,)
-                for span in dict.fromkeys(lengths):
-                    _, hashes = policy._lookup.find_longest_cache_hit(
-                        request.block_hashes, span, lambda h, g: True
+            def seed(owner, *spans):
+                peer_keys = list(
+                    dict.fromkeys(
+                        key
+                        for span in dict.fromkeys(spans)
+                        for key in cached_prefix_keys(
+                            async_config.kv_cache_config, config, span
+                        )
                     )
-                    peer_keys.extend(
-                        make_peer_key(make_block_hash_with_group_id(h, g))
-                        for g, group in enumerate(hashes)
-                        for h in group
-                        if h is not None
-                    )
-                peer_keys = list(dict.fromkeys(peer_keys))
+                )
                 owner.publish(peer_keys, list(range(1, len(peer_keys) + 1)))
                 return peer_keys
 
-            peer_keys = seed(remote, prompt_tokens)
+            peer_keys = seed(remote, prompt_tokens, remote_tokens)
             if ipc is not None:
-                ipc_keys = seed(ipc, ipc_tokens)
-                replica = policy._replica
-                assert replica is not None
-                wait_until(lambda: replica.query(ipc_keys)[:, 0].all())
-            resolver = policy._resolver
-            assert resolver is not None
-
-            def remote_ready():
-                snapshot = resolver.snapshot()
-                return (
-                    snapshot is not None
-                    and snapshot.instances[0].replica.query(peer_keys).all()
-                )
-
-            wait_until(remote_ready)
-            scheduler.add_request(request)
-            expected = (
-                (ipc_tokens, False)
-                if ipc_tokens
-                and remote_tokens - ipc_tokens < MIN_GAIN_BLOCKS * policy.alignment
-                else (remote_tokens, True)
+                wait_published(policy, seed(ipc, ipc_tokens), column=0)
+            wait_remote_snapshot(
+                policy, lambda view: view.instances[0].replica.query(peer_keys).all()
             )
-
-            def matched():
-                if remote_cap is not None and remote.pending():
-                    remote.deferred_block_ids()
-                    remote.absorb(num_free_blocks=128)
-                return connector.get_num_new_matched_tokens(request, 0) == expected
-
-            wait_until(matched)
-            scheduled = scheduler.schedule()
-            return scheduler, request, scheduled, remote, ipc
+            scheduler.add_request(request)
+            return AsyncScheduler(scheduler, request, remote, ipc)
 
         yield start
 
@@ -591,7 +616,7 @@ def mori_sdk(monkeypatch):
     package.__dict__.update(io=io, cpp=cpp)
     for name, module in (("mori", package), ("mori.io", io), ("mori.cpp", cpp)):
         monkeypatch.setitem(sys.modules, name, module)
-    # These are SDK imports already bound when moriio_engine was imported.
+    # The CPU image can lack the optional SDK, leaving these imports unbound.
     for name in (
         "BackendType",
         "PollCqMode",
@@ -599,5 +624,5 @@ def mori_sdk(monkeypatch):
         "EngineDesc",
         "MemoryDesc",
     ):
-        monkeypatch.setattr(moriio_engine, name, getattr(io, name), raising=False)
+        monkeypatch.setitem(vars(moriio_engine), name, getattr(io, name))
     return io

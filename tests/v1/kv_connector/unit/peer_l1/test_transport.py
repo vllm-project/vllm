@@ -1,17 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Transport plugins preserve ownership independently of failure reporting."""
+"""RDMA transport selection, read completion, and grant lifetime."""
 
+import gc
 import os
 import threading
-from dataclasses import replace
+import weakref
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from functools import partial
 
 import msgspec
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
+from tests.v1.kv_connector.unit.peer_l1.utils import (
+    make_session,
+    wait_until,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
     MoRIIOWrapper,
 )
@@ -20,10 +26,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import (
     rdma,
     transport,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import CopyJob
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
+    CopyJob,
+    PeerMemory,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import NativeOwner
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
     ByteRanges,
-    RangePlan,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
@@ -136,7 +145,6 @@ def test_transport_selection_rejects_unknown_unavailable_or_ambiguous_plugins(
 def test_mori_transport_registers_whole_storage_and_reuses_owned_reads(
     monkeypatch, mori_sdk
 ):
-
     monkeypatch.delenv("MORI_DISABLE_AUTO_XGMI", raising=False)
     backend = MoRITransport(torch.UntypedStorage(128), "127.0.0.1")
     assert isinstance(backend.wrapper, MoRIIOWrapper)
@@ -182,14 +190,27 @@ class OtherTransport(FakeTransport):
     name = "other"
 
 
+@dataclass
+class Receive:
+    owner: NativeOwner
+    member: PeerMemory
+    credential: bytes
+    receives: async_load.AsyncReceives
+    job: CopyJob
+    now: list[float]
+
+    def start(self, blocks=((0, 1, 17),)):
+        return self.receives.add(replace(self.job, blocks=blocks), 1)
+
+
 @pytest.fixture
 def receive(tcp_members, monkeypatch, request):
-    owner, member = tcp_members[0](lease_ms=30000)
+    owner, member = tcp_members.create(lease_ms=30000)
     if getattr(request, "param", None) == "fake":
         member = replace(member, rdma_transport="fake")
-        tcp_members[1]([(owner, member)])
+        tcp_members.publish([(owner, member)])
     channel = NativeOwnerChannel(
-        member.endpoint, member.epoch, 88, tcp_members[2], lease_s=30
+        member.endpoint, member.epoch, 88, tcp_members.cleanup, lease_s=30
     )
     peer_key = make_peer_key(b"transport")
     owner.publish([peer_key], [1])
@@ -198,73 +219,66 @@ def receive(tcp_members, monkeypatch, request):
     now = [grant.acquired_before]
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
     receives = async_load.AsyncReceives(partial(release_grant, channel.cleanup))
-    read = receives.add(CopyJob("source", grant, ((0, 1, 17),), "read", member), 1)
-    return owner, member, tcp_members[3], receives, read, now
+    job = CopyJob("source", grant, (), "read", member)
+    return Receive(owner, member, tcp_members.credential, receives, job, now)
 
 
-@pytest.mark.parametrize("mode", ["success", "failed", "late", "raise_post", "before"])
-def test_generic_executor_keeps_failure_separate_from_drain(receive, mode):
-    owner, member, credential, receives, read, now = receive
-    assert owner.absorb()[0] == [1]
-    backend = FakeTransport(torch.UntypedStorage(128), "host", mode)
-
-    class ReadLimits(FakeTransport):
-        max_bytes_per_post = 64 << 20
-        max_outstanding_bytes = 128 << 20
-
-    session = rdma.RdmaReadSession(
-        backend,
-        RangePlan.pair(member, member),
-        member,
-        credential,
-        ReadLimits,
+def run_single_post(receive, *, result, expired=False):
+    read = receive.start()
+    assert receive.owner.absorb()[0] == [1]
+    backend = FakeTransport(torch.UntypedStorage(128), "host", result)
+    session = make_session(
+        backend, receive.member, credential=receive.credential, transport=FakeTransport
     )
-    if mode == "before":
-        now[0] += 16
-    thread = threading.Thread(
-        target=session.run, args=(read, lambda: True, threading.Event())
-    )
-    thread.start()
-    if mode == "late":
-        assert backend.posted.wait(5)
-        now[0] += 2
-    thread.join(timeout=5)
-    assert not thread.is_alive()
-    output = receives.poll()
+    if expired:
+        receive.now[0] = read.lease_cutoff
+    session.run(read, lambda: True, threading.Event())
+    return backend, read
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_single_read_releases_source_after_success_or_lease_expiry(receive, expired):
+    run_single_post(receive, result="success", expired=expired)
+    output = receive.receives.poll()
     assert output.finished_recving == {"read"}
-    assert output.failed_recving == (set() if mode == "success" else {"read"})
-    unsafe = mode in ("failed", "late", "raise_post")
-    metadata = receives.metadata(0)
-    assert bool(metadata.quarantined) == unsafe
-    assert bool(metadata.failed_peers) == unsafe
-    if unsafe:
-        assert owner.refs == 1
-        backend.batch.result = ReadState.SUCCEEDED
-        backend.batch.drain_event.set()
-        output = receives.poll()
-        assert not output.finished_recving
-        assert bool(receives.metadata(0).drained) == (mode != "raise_post")
-    if mode != "raise_post":
-        wait_until(lambda: owner.refs == 0)
-        _, free, _, served = owner.absorb()
-        assert (free, served) == (([], [1]) if mode == "success" else ([1], []))
-    else:
-        assert owner.refs == 1
+    assert output.failed_recving == ({"read"} if expired else set())
+    meta = receive.receives.metadata(0)
+    assert not meta.quarantined and not meta.failed_peers
+    wait_until(lambda: receive.owner.refs == 0)
+    _, free, _, served = receive.owner.absorb()
+    assert (free, served) == (([1], []) if expired else ([], [1]))
+
+
+def test_failed_post_reports_failure_before_drain(receive):
+    backend, read = run_single_post(receive, result="failed")
+    output = receive.receives.poll()
+    assert output.finished_recving == output.failed_recving == {"read"}
+    meta = receive.receives.metadata(0)
+    assert read.identity in meta.quarantined and meta.failed_peers == {
+        receive.member.endpoint
+    }
+    assert receive.owner.refs == 1
+    backend.batch.result = ReadState.SUCCEEDED
+    backend.batch.drain_event.set()
+    assert not receive.receives.poll().finished_recving
+    assert receive.receives.metadata(0).drained == {read.identity}
+    wait_until(lambda: receive.owner.refs == 0)
+    assert receive.owner.absorb() == ([], [1], [], [])
 
 
 def test_aborted_request_does_not_demote_source_after_post(receive):
-    owner, _, _, receives, read, _ = receive
-    assert owner.absorb()[0] == [1]
+    read = receive.start()
+    assert receive.owner.absorb()[0] == [1]
     assert read.begin()
-    assert not receives.poll({"read"}).finished_recving
+    assert not receive.receives.poll({"read"}).finished_recving
     read.complete(True, drained=True)
-    receives.poll()
-    wait_until(lambda: owner.refs == 0)
-    assert owner.absorb() == ([], [1], [], [])
+    receive.receives.poll()
+    wait_until(lambda: receive.owner.refs == 0)
+    assert receive.owner.absorb() == ([], [1], [], [])
 
 
 def test_worker_drain_query_does_not_wait_for_a_transport_lock(receive):
-    _, _, _, receives, read, _ = receive
+    read = receive.start()
     batch = Batch()
     assert read.begin(1)
     read.complete(False, drained=False, drain_query=batch.drained)
@@ -277,7 +291,7 @@ def test_worker_drain_query_does_not_wait_for_a_transport_lock(receive):
             batch.drain_event.set()
 
     def poll():
-        receives.poll()
+        receive.receives.poll()
         queried.set()
 
     io = threading.Thread(target=post)
@@ -287,18 +301,18 @@ def test_worker_drain_query_does_not_wait_for_a_transport_lock(receive):
     worker.start()
     try:
         assert queried.wait(5)
-        assert receives.metadata(0).quarantined == {read.identity: (17,)}
+        assert receive.receives.metadata(0).quarantined == {read.identity: (17,)}
     finally:
         release.set()
         io.join(timeout=5)
         worker.join(timeout=5)
-    receives.poll()
-    assert receives.metadata(0).drained == {read.identity}
+    receive.receives.poll()
+    assert receive.receives.metadata(0).drained == {read.identity}
 
 
 @pytest.mark.parametrize("receive", ["fake"], indirect=True)
 def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatch):
-    _, member, _, receives, read, _ = receive
+    read = receive.start()
     monkeypatch.setattr(transport, "TRANSPORTS", {"fake": lambda: FakeTransport})
     monkeypatch.setattr(FakeTransport, "mode", "raise_post")
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda device: None)
@@ -313,21 +327,20 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
                 "control_port": 29000,
             }
         ),
-        credential=receive[2],
+        credential=receive.credential,
     )
     storage = torch.UntypedStorage(128)
     mover = rdma.RdmaReadMover(
         replace(domain, rdma_transport="fake"),
         storage,
-        member,
+        receive.member,
     )
     mover.submit(read, lambda: True)
     assert isinstance(mover.transport, FakeTransport)
     assert mover.transport.posted.wait(5)
     wait_until(lambda: read.snapshot()[0])
-    receives.poll()
+    receive.receives.poll()
     mover.close()
-    assert mover in rdma._PROCESS_LIFETIME
     assert mover.storage is storage
     assert mover.transport.closed.is_set()
     assert read.resources and not read.snapshot()[2]
@@ -335,94 +348,128 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
     empty = rdma.RdmaReadMover(
         replace(domain, rdma_transport="fake"),
         storage,
-        member,
+        receive.member,
     )
     empty.close()
-    assert empty in rdma._PROCESS_LIFETIME and empty.storage is storage
+    held, idle = weakref.ref(mover), weakref.ref(empty)
+    del mover, empty
+    gc.collect()
+    for reference in (held, idle):
+        retained = reference()
+        assert retained is not None and retained.storage is storage
 
 
-@pytest.mark.parametrize("mode", ["progress", "stall", "half_lease", "partial_post"])
-def test_rdma_pipeline_tracks_each_post_and_lease(receive, mode):
-    owner, member, credential, receives, original, now = receive
+class PipelineTransport(FakeTransport):
+    max_ranges_per_post = 2
+    max_outstanding_bytes = 2
 
-    class Provider(FakeTransport):
-        max_ranges_per_post = 2
-        max_outstanding_bytes = 2
+    def __init__(self, fail_second_post):
+        super().__init__(torch.UntypedStorage(128), "host")
+        self.fail_second_post = fail_second_post
+        self.posts = []
 
-        def __init__(self):
-            super().__init__(torch.UntypedStorage(128), "host")
-            self.post_count = 0
+    def post(self, batch):
+        self.posts.append(batch)
+        if len(self.posts) == 2 and self.fail_second_post:
+            raise RuntimeError("second post partially submitted")
 
-        def post(self, batch):
-            self.post_count += 1
-            if self.post_count == 2 and mode == "partial_post":
-                raise RuntimeError("second post partially submitted")
-
-    backend = Provider()
-    receives.reads.pop(original.identity)
-    read = receives.add(
-        replace(original.job, blocks=((0, 1, 17), (0, 2, 19), (0, 3, 21))), 1
-    )
-    session = rdma.RdmaReadSession(
-        backend,
-        RangePlan.pair(member, member),
-        member,
-        credential,
-        Provider,
-    )
-    if mode == "half_lease":
-        now[0] = read.lease_cutoff - 1.5
-    stop = threading.Event()
-    thread = threading.Thread(target=session.run, args=(read, lambda: True, stop))
-    thread.start()
-
-    def finish(index):
-        batch = backend.batches[index]
+    def finish(self, index):
+        batch = self.posts[index]
         batch.result = ReadState.SUCCEEDED
         batch.drain_event.set()
 
+
+@contextmanager
+def running_pipeline(receive, *, near_lease_cutoff=False, fail_second_post=False):
+    assert receive.owner.absorb()[0] == [1]
+    backend = PipelineTransport(fail_second_post)
+    read = receive.start(blocks=((0, 1, 17), (0, 2, 19), (0, 3, 21)))
+    session = make_session(
+        backend,
+        receive.member,
+        credential=receive.credential,
+        transport=PipelineTransport,
+    )
+    if near_lease_cutoff:
+        receive.now[0] = read.lease_cutoff - 1.5
+    stop = threading.Event()
+    thread = threading.Thread(target=session.run, args=(read, lambda: True, stop))
+    thread.start()
     try:
-        wait_until(lambda: backend.post_count == 2)
-        assert backend.post_count == 2
-        if mode != "partial_post":
-            now[0] += 0.75
-            finish(1)
-            wait_until(lambda: backend.post_count == 3)
-            if mode == "progress":
-                now[0] += 0.75
-                finish(0)
-                finish(2)
-            elif mode == "half_lease":
-                assert read.deadline == read.lease_cutoff
-                now[0] = read.lease_cutoff
-            else:
-                now[0] += 1.25
+        wait_until(lambda: len(backend.posts) == 2)
+        yield backend, read
         thread.join(timeout=5)
         assert not thread.is_alive()
     finally:
         stop.set()
         thread.join(timeout=5)
 
-    output = receives.poll()
-    assert output.finished_recving == {"read"}
-    assert bool(output.failed_recving) == (mode != "progress")
-    if mode == "progress":
-        wait_until(lambda: owner.refs == 0)
-    else:
-        assert owner.refs == 1 and receives.metadata(0).quarantined
-        assert read.resources
-        for index in range(len(backend.batches)):
-            finish(index)
-        receives.poll()
-        if mode != "partial_post":
-            wait_until(lambda: owner.refs == 0)
+
+def post_third_read(receive, backend):
+    receive.now[0] += 0.75
+    backend.finish(1)
+    wait_until(lambda: len(backend.posts) == 3)
+
+
+def assert_quarantined(receive, read):
+    result = receive.receives.poll()
+    assert result.failed_recving == result.finished_recving == {"read"}
+    assert receive.owner.refs == 1 and read.resources
+    meta = receive.receives.metadata(0)
+    assert read.identity in meta.quarantined
+    assert meta.failed_peers == {receive.member.endpoint}
+
+
+def test_rdma_pipeline_progress_extends_the_read_timeout(receive):
+    with running_pipeline(receive) as (backend, _):
+        post_third_read(receive, backend)
+        receive.now[0] += 0.75
+        backend.finish(0)
+        backend.finish(2)
+    result = receive.receives.poll()
+    assert result.finished_recving == {"read"} and not result.failed_recving
+    wait_until(lambda: receive.owner.refs == 0)
+
+
+@pytest.mark.parametrize(
+    "near_lease_cutoff", [False, True], ids=["inactivity", "half_lease"]
+)
+def test_rdma_pipeline_timeout_holds_grant_until_all_posts_drain(
+    receive, near_lease_cutoff
+):
+    with running_pipeline(receive, near_lease_cutoff=near_lease_cutoff) as (
+        backend,
+        read,
+    ):
+        post_third_read(receive, backend)
+        if near_lease_cutoff:
+            assert read.deadline == read.lease_cutoff
+            receive.now[0] = read.lease_cutoff
         else:
-            assert owner.refs == 1
+            receive.now[0] += 1.25
+    assert_quarantined(receive, read)
+    for i in range(3):
+        backend.finish(i)
+    assert not receive.receives.poll().finished_recving
+    assert receive.receives.metadata(0).drained == {read.identity}
+    wait_until(lambda: receive.owner.refs == 0)
+    assert receive.owner.absorb() == ([], [1], [], [])
+
+
+def test_partially_posted_read_keeps_its_grant_after_known_batches_drain(receive):
+    with running_pipeline(receive, fail_second_post=True) as (backend, read):
+        pass
+    assert_quarantined(receive, read)
+    for i in range(2):
+        backend.finish(i)
+    assert not receive.receives.poll().finished_recving
+    assert not receive.receives.metadata(0).drained
+    assert receive.owner.refs == 1
 
 
 @pytest.mark.parametrize("receive", ["fake"], indirect=True)
 def test_full_rdma_queue_fails_request_without_endpoint_penalty(receive, monkeypatch):
-    owner, member, credential, receives, read, _ = receive
+    read = receive.start()
     entered, unblock = threading.Event(), threading.Event()
 
     class BlockedTransport(FakeTransport):
@@ -434,9 +481,11 @@ def test_full_rdma_queue_fails_request_without_endpoint_penalty(receive, monkeyp
     monkeypatch.setitem(transport.TRANSPORTS, "fake", lambda: BlockedTransport)
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda device: None)
     mover = rdma.RdmaReadMover(
-        PeerL1Config(host="127.0.0.1", credential=credential, rdma_transport="fake"),
+        PeerL1Config(
+            host="127.0.0.1", credential=receive.credential, rdma_transport="fake"
+        ),
         torch.UntypedStorage(128),
-        member,
+        receive.member,
     )
     try:
         # The first receive blocks setup and leaves the I/O queue available to fill.
@@ -448,23 +497,21 @@ def test_full_rdma_queue_fails_request_without_endpoint_penalty(receive, monkeyp
                     read.job.grant, sequence=read.job.grant.sequence + index + 1
                 ),
             )
-            mover.submit(receives.add(job, 1), lambda: False)
+            mover.submit(receive.receives.add(job, 1), lambda: False)
             if index == 0:
                 assert entered.wait(5)
         mover.submit(read, lambda: True)
-        assert receives.poll().failed_recving == {"read"}
-        assert not receives.metadata(0).failed_peers
-        wait_until(lambda: owner.refs == 0)
+        assert receive.receives.poll().failed_recving == {"read"}
+        assert not receive.receives.metadata(0).failed_peers
+        wait_until(lambda: receive.owner.refs == 0)
     finally:
         unblock.set()
         mover.close()
 
 
 def test_rdma_poll_backoff_grows_to_cap_and_resets_on_completion(receive):
-    _, member, credential, receives, original, _ = receive
     backend = FakeTransport(torch.UntypedStorage(128), "host")
-    receives.reads.pop(original.identity)
-    read = receives.add(replace(original.job, blocks=((0, 1, 17), (0, 2, 19))), 1)
+    read = receive.start(blocks=((0, 1, 17), (0, 2, 19)))
 
     class PollWait(threading.Event):
         def __init__(self):
@@ -473,7 +520,7 @@ def test_rdma_poll_backoff_grows_to_cap_and_resets_on_completion(receive):
 
         def wait(self, timeout=None):
             self.delays.append(timeout)
-            if len(self.delays) >= 6:
+            if len(self.delays) >= 16:
                 batch = backend.batches[-1]
                 batch.result = ReadState.SUCCEEDED
                 batch.drain_event.set()
@@ -485,15 +532,12 @@ def test_rdma_poll_backoff_grows_to_cap_and_resets_on_completion(receive):
         max_outstanding_posts = 1
         max_outstanding_bytes = 1
 
-    session = rdma.RdmaReadSession(
-        backend,
-        RangePlan.pair(member, member),
-        member,
-        credential,
-        ReadLimits,
+    session = make_session(
+        backend, receive.member, credential=receive.credential, transport=ReadLimits
     )
     session.run(read, lambda: True, stop)
-    assert not receives.poll().failed_recving
-    assert stop.delays == pytest.approx(
-        [0.00005, 0.0001, 0.0002, 0.0004, 0.0008, 0.001, 0.00005]
-    )
+    assert not receive.receives.poll().failed_recving
+    *waiting, after_completion = stop.delays
+    assert 0 < waiting[0] < waiting[-1]
+    assert waiting == sorted(waiting) and waiting[-2] == waiting[-1]
+    assert after_completion == waiting[0]

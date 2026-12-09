@@ -545,6 +545,7 @@ steps:
     - vllm/distributed/kv_transfer/kv_connector/v1/base.py
     - vllm/config/kv_transfer.py
     - tests/v1/kv_connector/peer_l1_integration/
+    - tests/v1/kv_connector/unit/peer_l1/utils.py
     - tests/models/utils.py
     - tests/utils.py
   commands:

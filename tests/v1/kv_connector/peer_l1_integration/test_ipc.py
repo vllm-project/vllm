@@ -3,8 +3,6 @@
 """Three processes batch IPC reads from two owners and release their grants."""
 
 import secrets
-import threading
-import time
 from uuid import uuid4
 
 import pytest
@@ -12,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     CleanupQueue,
@@ -108,10 +107,7 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
             expected = (peer << 50) + (block_id << 32) + columns[:words]
             assert torch.equal(source[block_id + 16, :words], expected)
             assert torch.all(source[block_id + 16, words:] == -1)
-        deadline = time.monotonic() + 5
-        while not transfer.query() or owner.refs or cleanup.pending:
-            assert time.monotonic() < deadline
-            threading.Event().wait(0.001)
+        wait_until(lambda: transfer.query() and not owner.refs and not cleanup.pending)
         dist.barrier()
     finally:
         stream.synchronize()
@@ -164,10 +160,7 @@ def _descriptor_rank(rank):
             ),
         )
         assert torch.equal(source, target)
-        deadline = time.monotonic() + 5
-        while not transfer.query() or owner.refs or cleanup.pending:
-            assert time.monotonic() < deadline
-            threading.Event().wait(0.001)
+        wait_until(lambda: transfer.query() and not owner.refs and not cleanup.pending)
         assert owner.absorb() == ([], [], [], [1])
     finally:
         stream.synchronize()

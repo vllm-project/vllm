@@ -23,7 +23,7 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize(
-    "sizes,full_group,flash,lookahead",
+    "sizes,full_group,bounded_replay,lookahead",
     [
         ([64, 64, 256, 8, 4], 2, False, 2),
         ([32, 32, 32, 32, 128], 4, True, 0),
@@ -31,12 +31,11 @@ pytestmark = pytest.mark.cpu_test
     ],
 )
 def test_external_hit_matches_core_at_sparse_replay_boundaries(
-    sizes, full_group, flash, lookahead
+    sizes, full_group, bounded_replay, lookahead
 ):
-    """Sparse replay tails may exist below the full-attention prefix upper bound."""
     init_none_hash(sha256)
     groups = []
-    hash_size = 128 if flash else 4
+    hash_size = 128 if bounded_replay else 4
     for i, size in enumerate(sizes):
         spec = AttentionSpec(
             block_size=size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
@@ -47,13 +46,13 @@ def test_external_hit_matches_core_at_sparse_replay_boundaries(
             else SlidingWindowManager.layer_config(
                 spec,
                 sliding_window=8 if i == 4 else 128,
-                bounded_replay=flash,
+                bounded_replay=bounded_replay,
                 extra_retained_tokens=max(0, lookahead - 1),
             )
         )
         group = new_kv_cache_group([f"layer{i}"], config)
         groups.append(group)
-    if flash:
+    if bounded_replay:
         spec = AttentionSpec(
             block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
         )
@@ -64,7 +63,7 @@ def test_external_hit_matches_core_at_sparse_replay_boundaries(
     options = dict(
         max_model_len=4096,
         max_in_flight_tokens=4096,
-        scheduler_block_size=128 if flash else 256,
+        scheduler_block_size=128 if bounded_replay else 256,
         hash_block_size=hash_size,
         num_hash_lookahead_tokens=lookahead,
     )
@@ -92,7 +91,7 @@ def test_external_hit_matches_core_at_sparse_replay_boundaries(
             request, blocks, 0, count, manager.block_size, group_id
         )
     pool = core.block_pool
-    if not flash:
+    if not bounded_replay:
         to_remove = {
             b.block_id
             for b in pool.blocks
