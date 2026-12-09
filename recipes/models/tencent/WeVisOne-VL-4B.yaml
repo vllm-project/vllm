@@ -99,3 +99,4 @@ guide: |
   - [Inference code](https://github.com/Tencent/WeVisOne-VL) and [task prompts](https://github.com/Tencent/WeVisOne-VL/blob/HEAD/wevisone_vl/prompts.py)
   - [Paper](https://huggingface.co/papers/2610.31329) and [project page](https://tencent.github.io/WeVisOne-VL)
   - [Interactive demo](https://huggingface.co/spaces/hugging-apps/wevisone-vl-4b) and [2B checkpoint](https://huggingface.co/tencent/WeVisOne-VL-2B)
+  - [vLLM PR #24727: Qwen3-VL architecture support](https://github.com/vllm-project/vllm/pull/24727) and [WeVisOne-VL-4B architecture configuration](https://huggingface.co/tencent/WeVisOne-VL-4B/blob/main/config.json)
