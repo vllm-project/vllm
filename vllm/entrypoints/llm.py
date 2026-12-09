@@ -500,7 +500,9 @@ class LLM(
                 When it is a list, the list must have the same length as the
                 prompts and it is paired one by one with the prompt.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
-            mm_processor_kwargs: Overrides for `processor.__call__`.
+            mm_processor_kwargs: Overrides for `processor.__call__`, merged into
+                each prompt's own `mm_processor_kwargs` (these values take
+                precedence).
 
         Returns:
             A list of `RequestOutput` objects containing the
@@ -556,7 +558,9 @@ class LLM(
                 prompts and it is paired one by one with the prompt.
             use_tqdm: If True, shows a tqdm progress bar while adding requests.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
-            mm_processor_kwargs: Overrides for `processor.__call__`.
+            mm_processor_kwargs: Overrides for `processor.__call__`, merged into
+                each prompt's own `mm_processor_kwargs` (these values take
+                precedence).
 
         Returns:
             A list of request IDs for the enqueued requests.
