@@ -500,6 +500,19 @@ def test_skip_special_tokens_resolves_before_decoding(
     )
 
 
+@pytest.mark.parametrize("request_cls", [ChatCompletionRequest, CompletionRequest])
+@pytest.mark.parametrize("conversion", ["to_sampling_params", "to_beam_search_params"])
+def test_stop_token_ids_survive_conversion(request_cls, conversion):
+    inputs = (
+        {"messages": [{"role": "user", "content": "hello"}]}
+        if request_cls is ChatCompletionRequest
+        else {"prompt": "hello"}
+    )
+    request = request_cls(model="test", stop_token_ids=[11], **inputs)
+    params = getattr(request, conversion)(max_tokens=1, default_sampling_params={})
+    assert params.stop_token_ids == [11]
+
+
 # --- DeepSeek encoders: the last-user scan runs once per conversation ------
 
 

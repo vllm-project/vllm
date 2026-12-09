@@ -1842,6 +1842,36 @@ async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
     assert ranks == [expected_rank] * 3
 
 
+@pytest.mark.asyncio
+async def test_beam_search_honors_stop_token_ids():
+    """`stop_token_ids` end beams the same way they end sampled sequences."""
+    engine = _build_mock_engine()
+
+    async def generate(*args, **kwargs):
+        output = _make_metrics_request_output()
+        output.outputs[0].logprobs = [{100: Logprob(-0.1), 101: Logprob(-0.2)}]
+        yield output
+
+    engine.generate = generate
+    serving = _build_serving_chat(engine)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test"}],
+        use_beam_search=True,
+        n=2,
+        max_tokens=4,
+        stop_token_ids=[100],
+        watermarking=False,
+    )
+    response = await serving.create_chat_completion(
+        request, Request({"type": "http", "headers": []})
+    )
+
+    assert isinstance(response, ChatCompletionResponse)
+    assert [choice.finish_reason for choice in response.choices] == ["stop"] * 2
+    assert [choice.stop_reason for choice in response.choices] == [100] * 2
+
+
 async def _render_chat_prompt_token_ids(
     serving_chat: OpenAIServingChat,
     messages: list[dict[str, str]],
