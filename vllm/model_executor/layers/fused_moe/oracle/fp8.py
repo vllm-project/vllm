@@ -14,8 +14,8 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
+    _quant_flags_to_group_shape,
     fp8_w8a8_moe_quant_config,
-    fp8_w8a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
@@ -617,26 +617,26 @@ def make_fp8_moe_quant_config(
 
     # MARLIN and CPU (W8A16) are mixed precision W8A16 configs.
     if fp8_backend == Fp8MoeBackend.MARLIN or fp8_backend == Fp8MoeBackend.CPU:
+        weight_shape = GroupShape(*block_shape) if block_shape is not None else None
         weight_key = None
         if fp8_backend == Fp8MoeBackend.MARLIN:
             # Marlin casts and expands scales for its kernel layout.
             if block_shape == [1, 32]:
                 weight_key = kMxfp8Static
-            elif block_shape is not None:
-                weight_key = create_fp8_quant_key(
-                    static=True, group_shape=GroupShape(*block_shape)
-                )
+            elif weight_shape is not None:
+                weight_key = create_fp8_quant_key(static=True, group_shape=weight_shape)
             else:
                 weight_key = (
                     kFp8StaticChannelSym if per_out_ch_quant else kFp8StaticTensorSym
                 )
-        return fp8_w8a16_moe_quant_config(
+        return FusedMoEQuantConfig.from_group_shapes(
+            weight_dtype=current_platform.fp8_dtype(),
+            weight_group_shape=weight_shape,
             weight_key=weight_key,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_bias=w1_bias,
             w2_bias=w2_bias,
-            block_shape=block_shape,
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
@@ -705,17 +705,21 @@ def make_fp8_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
 
-    # All other backends use normal config.
-    return fp8_w8a8_moe_quant_config(
+    fp8_dtype = current_platform.fp8_dtype()
+    activation_shape, weight_shape = _quant_flags_to_group_shape(
+        fp8_dtype, per_act_token_quant, per_out_ch_quant, block_shape
+    )
+    return FusedMoEQuantConfig.from_group_shapes(
+        quant_dtype=fp8_dtype,
+        weight_dtype=fp8_dtype,
+        activation_group_shape=activation_shape,
+        weight_group_shape=weight_shape,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         w1_bias=w1_bias,
         w2_bias=w2_bias,
         a1_scale=a1_scale,
         a2_scale=a2_scale,
-        block_shape=block_shape,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_out_ch_quant,
         # DeepGEMM may pack the FP32 scales into int32 for execution.
         weight_key=(
             kFp8Static128BlockSym

@@ -592,21 +592,26 @@ def test_opaque_legacy_weight_dtype_is_not_dropped(codec: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "weight_key", [kInt4W4A8StaticChannelSym, kInt4W4A8StaticGroup128Sym]
+    ("group_shape", "weight_key"),
+    [
+        (None, kInt4W4A8StaticChannelSym),
+        (GroupShape.PER_CHANNEL, kInt4W4A8StaticChannelSym),
+        (GroupShape(1, 128), kInt4W4A8StaticGroup128Sym),
+    ],
 )
-def test_prepacked_w4a8_preserves_weight_key_and_legacy_layout(
+def test_prepacked_w4a8_derives_weight_key_and_preserves_legacy_layout(
+    group_shape: GroupShape | None,
     weight_key: QuantKey,
 ) -> None:
-    group_shape = weight_key.scale.group_shape
-    config = make_w4a8_int8_moe_quant_config(
-        block_shape=group_shape, weight_key=weight_key
-    )
+    config = make_w4a8_int8_moe_quant_config(block_shape=group_shape)
 
     assert config.quant_schema.a1.key is None
     assert config.quant_schema.weight_key == weight_key
     assert config.quant_schema.a1.group_shape == group_shape
-    assert config.quant_schema.w1.group_shape == group_shape
-    assert config.block_shape == list(group_shape)
+    assert config.quant_schema.w1.legacy_group_shape == group_shape
+    assert config.block_shape == (
+        list(group_shape) if group_shape is not None else None
+    )
     assert config.is_quantized is False
     assert config.weight_quant_dtype is None
     assert config.use_int8_w8a16 is False

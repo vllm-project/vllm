@@ -988,7 +988,6 @@ class FusedMoEQuantConfig:
         gemm1_beta: float | None = None,
         gemm1_clamp_limit: float | None = None,
         *,
-        weight_key: QuantKey | None = None,
         deferred_activation_key: QuantKey | None = None,
         mx_alignment: int = 0,
     ) -> "FusedMoEQuantConfig":
@@ -1030,8 +1029,6 @@ class FusedMoEQuantConfig:
         - gemm1_alpha: Optional MXFP4 TRTLLM SwiGLU alpha parameter.
         - gemm1_beta: Optional MXFP4 TRTLLM SwiGLU beta parameter.
         - gemm1_clamp_limit: Optional MXFP4 TRTLLM SwiGLU clamp limit.
-        - weight_key: Optional schema key for weights. When omitted, infer it
-          from the legacy dtype, group shape, and scales.
         - deferred_activation_key: Optional quantization applied to unquantized
           input by the experts or before dispatch.
         - mx_alignment: Padding alignment for MX activation scales.
@@ -1078,7 +1075,6 @@ class FusedMoEQuantConfig:
             w2_zp=w2_zp,
             w1_bias=w1_bias,
             w2_bias=w2_bias,
-            weight_key=weight_key,
             deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
             is_scale_transposed=is_scale_transposed,
@@ -1206,13 +1202,10 @@ def fp8_w8a8_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
-    *,
-    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and fp8 weights."""
     return FusedMoEQuantConfig.make(
         current_platform.fp8_dtype(),
-        weight_key=weight_key,
         w1_scale=w1_scale,
         g1_alphas=g1_alphas,
         w2_scale=w2_scale,
@@ -1504,14 +1497,11 @@ def int4_w4a16_moe_quant_config(
     gemm1_clamp_limit: float | None = None,
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
-    *,
-    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for 16-bit float activations and int4 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
     return FusedMoEQuantConfig.from_group_shapes(
         weight_dtype="int4",
-        weight_key=weight_key,
         activation_group_shape=group_shape,
         weight_group_shape=group_shape,
         a1_gscale=a1_gscale,
@@ -1537,15 +1527,12 @@ def fp8_w8a16_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
-    *,
-    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for 16-bit float activations and fp8 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
     fp8_dtype = current_platform.fp8_dtype()
     return FusedMoEQuantConfig.from_group_shapes(
         weight_dtype=fp8_dtype,
-        weight_key=weight_key,
         weight_group_shape=group_shape,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
@@ -1570,14 +1557,11 @@ def int8_w8a16_moe_quant_config(
     gemm1_clamp_limit: float | None = None,
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
-    *,
-    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for 16-bit float activations and int8 weights."""
     group_shape = GroupShape(*block_shape) if block_shape is not None else None
     return FusedMoEQuantConfig.from_group_shapes(
         weight_dtype=torch.int8,
-        weight_key=weight_key,
         activation_group_shape=group_shape,
         weight_group_shape=group_shape,
         a1_gscale=a1_gscale,

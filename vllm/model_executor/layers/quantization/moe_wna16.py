@@ -20,7 +20,6 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     convert_to_wna16_moe_kernel_format,
     make_wna16_moe_kernel,
-    make_wna16_moe_quant_config,
     select_wna16_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
@@ -40,6 +39,7 @@ from vllm.model_executor.layers.quantization.utils.gptq_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     INT4_DTYPE,
     INT8_DTYPE,
+    GroupShape,
     QuantKey,
     kInt4Static32GroupScale,
     kInt4StaticGroupScale,
@@ -417,14 +417,16 @@ class MoeWNA16Method(FusedMoEMethodBase):
             )
 
         has_zp = self.quant_config.has_zp
-        return make_wna16_moe_quant_config(
+        group_shape = GroupShape(0, layer.group_size)
+        return FusedMoEQuantConfig.from_group_shapes(
+            weight_dtype="int4" if self.quant_config.weight_bits == 4 else torch.int8,
             weight_key=self.weight_quant_key,
+            activation_group_shape=group_shape,
+            weight_group_shape=group_shape,
             w1_scale=layer.w13_scales,
             w2_scale=layer.w2_scales,
             w1_zp=layer.w13_qzeros if has_zp else None,
             w2_zp=layer.w2_qzeros if has_zp else None,
-            group_size=layer.group_size,
-            num_bits=self.quant_config.weight_bits,
         )
 
     def _setup_kernel(self, layer: RoutedExperts):

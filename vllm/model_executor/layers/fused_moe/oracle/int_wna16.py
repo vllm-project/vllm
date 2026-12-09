@@ -536,13 +536,10 @@ def make_wna16_moe_quant_config(
     gemm1_clamp_limit: float | None = None,
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
-    *,
-    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Create the FusedMoEQuantConfig for 4 or 8-bit WNA16 MoE."""
     if num_bits == 4:
         return int4_w4a16_moe_quant_config(
-            weight_key=weight_key,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_zp=w1_zp,
@@ -557,7 +554,6 @@ def make_wna16_moe_quant_config(
     else:
         assert num_bits == 8
         return int8_w8a16_moe_quant_config(
-            weight_key=weight_key,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_zp=w1_zp,

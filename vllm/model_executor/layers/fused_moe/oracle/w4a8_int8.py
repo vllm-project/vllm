@@ -16,7 +16,12 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
+    QuantKey,
+    ScaleDesc,
+    kInt4W4A8StaticChannelSym,
+)
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -129,8 +134,6 @@ def select_w4a8_int8_moe_backend(
 
 def make_w4a8_int8_moe_quant_config(
     block_shape: tuple[int, int] | None = None,
-    *,
-    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Create FusedMoEQuantConfig for W4A8 Int8 MoE.
 
@@ -138,15 +141,21 @@ def make_w4a8_int8_moe_quant_config(
         block_shape: Quantization block shape (row, col).
                     For channel-wise: (-1, 1) or None
                     For group-wise: (1, group_size)
-        weight_key: Logical quantization key used for backend selection.
 
     Returns:
         FusedMoEQuantConfig with appropriate settings for W4A8 Int8
 
     """
+    group_shape = GroupShape(*block_shape) if block_shape is not None else None
+    if group_shape is None or group_shape == GroupShape.PER_CHANNEL:
+        weight_key = kInt4W4A8StaticChannelSym
+    else:
+        weight_key = QuantKey(torch.int8, ScaleDesc(torch.bfloat16, True, group_shape))
+
     # The kernel quantizes activations and consumes prepacked weights.
-    return FusedMoEQuantConfig.make(
-        block_shape=list(block_shape) if block_shape is not None else None,
+    return FusedMoEQuantConfig.from_group_shapes(
+        activation_group_shape=group_shape,
+        weight_group_shape=group_shape,
         weight_key=weight_key,
     )
 

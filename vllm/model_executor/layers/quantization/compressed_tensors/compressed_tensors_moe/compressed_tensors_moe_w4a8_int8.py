@@ -24,11 +24,7 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa E501
     CompressedTensorsMoEMethod,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
-    QuantKey,
-    ScaleDesc,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.model_executor.utils import (
     move_parameter,
     replace_parameter,
@@ -74,23 +70,18 @@ class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 f"partition ({moe.intermediate_size_per_partition})."
             )
 
-        # Construct QuantKey for weights from QuantizationArgs
-        # W4A8 INT4: 4-bit weights (stored as int8), static quantization
-        if self.group_size == -1:
-            # Channel-wise quantization
-            group_shape = GroupShape(-1, 1)
-            scale_dtype = torch.float32
-        else:
-            # Group-wise quantization
-            group_shape = GroupShape(1, self.group_size)
-            scale_dtype = torch.bfloat16
-
-        weight_scale_desc = ScaleDesc(scale_dtype, static=True, group_shape=group_shape)
-        self.weight_quant_key = QuantKey(torch.int8, weight_scale_desc, symmetric=True)
+        group_shape = (
+            GroupShape.PER_CHANNEL
+            if self.group_size == -1
+            else GroupShape(1, self.group_size)
+        )
+        # The kernel consumes packed weights directly, so the config can be
+        # built before loading any weight tensors.
+        self.moe_quant_config = make_w4a8_int8_moe_quant_config(group_shape)
 
         self.backend, self.experts_cls = select_w4a8_int8_moe_backend(
             moe,
-            self.weight_quant_key,
+            self.moe_quant_config.quant_schema.weight_key,
             activation_key=None,  # unquantized inputs
         )
 
@@ -230,10 +221,7 @@ class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
-        return make_w4a8_int8_moe_quant_config(
-            block_shape=self.weight_quant_key.scale.group_shape,
-            weight_key=self.weight_quant_key,
-        )
+        return self.moe_quant_config
 
     def apply_monolithic(
         self,
