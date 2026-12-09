@@ -104,7 +104,7 @@ def _decode_swa_meta_body(
     rank = tl.cumsum(keep.to(tl.int32), axis=1) - 1
     tl.store(ragged_ptr + (ends - counts)[:, None] + rank, slots, mask=keep)
 
-    # Zero the lengths past the batch, as DeepseekSparseSWAMetadataBuilder.
+    # Zero the lengths past the batch, as DeepseekSparseSWABackend.prepare.
     for i in range(num_tokens, lens_size, TAIL):
         offs = i + tl.arange(0, TAIL)
         tl.store(lens_ptr + offs, 0, mask=offs < lens_size)
