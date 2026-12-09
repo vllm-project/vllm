@@ -28,6 +28,7 @@ def _producer(global_dp_rank: int, dp_size: int, dp_size_local: int):
     s = SimpleNamespace(
         pd_replay=None,
         is_producer=True,
+        _unfinished_write_sends=set(),
         _is_hma_required=False,
         _has_mamba=False,
         blocks_per_sw=[0],
