@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from collections.abc import Iterator
+from types import MethodType
+from weakref import WeakMethod
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -25,6 +27,10 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
+    _log_bf16_fallback,
+    _resolve_activation_key,
+    _resolve_humming_activation_key,
+    _user_moe_activation_override_is_set,
     backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
@@ -50,6 +56,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     is_layer_skipped,
+    kMxfp4Dynamic,
 )
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
@@ -57,7 +64,6 @@ from vllm.model_executor.utils import (
     replace_parameter,
     set_weight_attrs,
 )
-from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -165,12 +171,12 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig):
         super().__init__(moe)
         self.weight_dtype = "gpt_oss_mxfp4"
+        self.activation_key = _resolve_activation_key(None)
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
 
         self.max_capture_size = moe.max_capture_size
 
         self._cache_permute_indices: dict[torch.Size, torch.Tensor] = {}
-        self.moe_kernel: mk.FusedMoEKernel | None = None
 
         # Used for triton kernel precision configs
         self.w13_precision_config = None
@@ -365,6 +371,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
                 _cache_permute_indices=self._cache_permute_indices,
+                activation=self.moe.activation,
+                activation_quant_key=self.activation_key,
             )
         )
 
@@ -523,38 +531,31 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
-        # Activation quantization the checkpoint declares or defaults to, with
-        # any user override applied. Only backends that pick their activation
-        # format from the layer (Humming, AITER w4a16) consume it.
-        self.activation_key = activation_key
-        # A requantization source only dequantizes its weights.
-        self.is_k3_situ_aiter = (
-            _use_k3_situ_aiter(moe) and not is_requantization_source()
-        )
-        self.experts_cls: type[mk.FusedMoEExperts] | None
-        if self.is_k3_situ_aiter:
-            from vllm._aiter_ops import rocm_aiter_ops
-
-            self.mxfp4_backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
-            self.experts_cls = backend_to_kernel_cls(self.mxfp4_backend)[0]
-            logger.info_once(
-                "Using AITER_MXFP4_BF16 for Kimi-K3 SiTU MXFP4 MoE, SiTUv2 "
-                "activation mode %s (VLLM_ROCM_USE_AITER_MOE_SITUV2).",
-                rocm_aiter_ops.get_fused_moe_situv2_activation(),
+        self.activation_key = _resolve_activation_key(activation_key)
+        self.is_k3_situ_aiter = False
+        self.mxfp4_backend, self.experts_cls = self._select_backend()
+        if self.mxfp4_backend == Mxfp4MoeBackend.HUMMING:
+            self.activation_key = _resolve_humming_activation_key(
+                self.activation_key,
+                activation_override_is_set=_user_moe_activation_override_is_set(),
             )
-
-            if rocm_aiter_ops.is_fused_moe_situv2_enabled():
-                # a16w4 does not read this bound. Force 0 so leftover a8w4
-                # config cannot keep bf16 activations.
-                # TODO: Remove once AITER takes this as a kernel argument.
-                os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
-        else:
-            self.mxfp4_backend, self.experts_cls = self._select_backend()
+        elif (
+            self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+            and self.activation_key is not None
+            and self.activation_key != kMxfp4Dynamic
+        ):
+            if envs.VLLM_STRICT_QUANT_SCHEME or _user_moe_activation_override_is_set():
+                raise ValueError(
+                    "moe_backend='emulation' does not support "
+                    f"activation={self.activation_key}. Use a backend that "
+                    "supports it, or request unquantized activations."
+                )
+            _log_bf16_fallback(self.mxfp4_backend, self.activation_key)
+            self.activation_key = None
 
         self.max_capture_size = moe.max_capture_size
 
         self._cache_permute_indices: dict[torch.Size, torch.Tensor] = {}
-        self.moe_kernel: mk.FusedMoEKernel | None = None
 
         # Used for triton kernel precision configs
         self.w13_precision_config = None
@@ -563,7 +564,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
-        return select_deepseek_v4_mxfp4_moe_backend(self.moe)
+        moe = self.moe
+        # A requantization source only dequantizes its weights.
+        self.is_k3_situ_aiter = (
+            _use_k3_situ_aiter(moe) and not is_requantization_source()
+        )
+        if self.is_k3_situ_aiter:
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
+            logger.info_once(
+                "Using AITER_MXFP4_BF16 for Kimi-K3 SiTU MXFP4 MoE, SiTUv2 "
+                "activation mode %s (VLLM_ROCM_USE_AITER_MOE_SITUV2).",
+                rocm_aiter_ops.get_fused_moe_situv2_activation(),
+            )
+            return backend, backend_to_kernel_cls(backend)[0]
+        return select_deepseek_v4_mxfp4_moe_backend(moe)
 
     @property
     def supports_eplb(self) -> bool:
@@ -615,6 +631,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def get_scale_weight_loader(weight_loader):
+        # Reload metadata stores this closure, so holding the bound loader
+        # strongly would keep its expert layer and GPU weights alive.
+        resolve_loader = (
+            WeakMethod(weight_loader)
+            if isinstance(weight_loader, MethodType)
+            else lambda: weight_loader
+        )
+
         def mxfp4_weight_loader(
             param: torch.nn.Parameter,
             loaded_weight: torch.Tensor,
@@ -623,8 +647,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             expert_id: int,
             return_success: bool = False,
         ) -> bool | None:
+            loader = resolve_loader()
+            if loader is None:
+                raise ReferenceError("The MXFP4 scale loader's layer has been freed.")
             loaded_weight = Mxfp4MoEMethod._encode_mxfp4_weight_scale(loaded_weight)
-            return weight_loader(
+            return loader(
                 param,
                 loaded_weight,
                 weight_name,
@@ -807,22 +834,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 _cache_permute_indices=self._cache_permute_indices,
                 activation=self.moe.activation,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
-                activation_key=self.activation_key,
+                activation_quant_key=self.activation_key,
             )
         )
 
         # For TRITON backends, weights are wrapped tensors from triton_kernels
         # that don't support .detach(). Manually assign parameters.
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        uses_triton_weight_format = self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        )
-        if not uses_triton_weight_format:
+        if self.mxfp4_backend not in TRITON_BACKENDS:
             replace_parameter(layer, "w13_weight", w13)
             replace_parameter(layer, "w2_weight", w2)
             replace_parameter(layer, "w13_weight_scale", w13_scale)
@@ -897,15 +915,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w2_bias = getattr(layer, "w2_bias", None)
         swiglu_limit = getattr(layer, "swiglu_limit", None)
 
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        if self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        ):
+        if self.mxfp4_backend in TRITON_BACKENDS:
             # TRITON backends free w13/w2_weight_scale after swizzling; the
             # swizzled scales live inside the precision configs instead.
             assert self.w13_precision_config is not None
@@ -916,10 +926,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w1_scale = layer.w13_weight_scale
             w2_scale = layer.w2_weight_scale
 
-        if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION:
-            # Canonical ``mxfp4`` checkpoints are weight-only W4A16. The
-            # generic EMULATION config is W4A4, so preserve BF16 activations
-            # while the fallback dequantizes only the weights.
+        if (
+            self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+            and self.activation_key is None
+        ):
             return mxfp4_w4a16_moe_quant_config(
                 w1_scale=w1_scale,
                 w2_scale=w2_scale,
@@ -1002,7 +1012,9 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
-        return select_mxfp4_moe_backend(self.moe, activation_key=self.activation_key)
+        return select_mxfp4_moe_backend(
+            self.moe, activation_key=self.activation_key, prefer_native_bf16=True
+        )
 
     @property
     def supports_eplb(self) -> bool:

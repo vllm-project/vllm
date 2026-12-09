@@ -23,13 +23,13 @@ use zeromq::util::PeerIdentity;
 use zeromq::{DealerSocket, PushSocket, SocketOptions, SubSocket, XPubSocket, ZmqMessage};
 
 use crate::metrics::SchedulerStatsRecorder;
-use crate::mock_engine::{MockEngineConfig, default_ready_response};
+use crate::mock_engine::{MockEngineConfig, default_ready_response, wait_for_endpoint};
 use crate::protocol::handshake::{
     EngineCoreReadyResponse, HandshakeInitMessage, HandshakeParallelConfig, PrefixHashConfig,
     ReadyMessage,
 };
 use crate::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
-use crate::protocol::logprobs::MaybeWireLogprobs;
+use crate::protocol::logprobs::{Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob};
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::multimodal::{
     MmFeatureSpec, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmModality, MmSlice,
@@ -2277,8 +2277,13 @@ async fn connect_times_out_without_ready_message() {
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let engine_handshake = handshake_address.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    // The engine sends HELLO as soon as the handshake socket accepts
+    // connections, so the client reaches the READY stage well within its
+    // timeout. It never sends READY and keeps its socket open until the client
+    // has given up, without depending on receiving INIT before then.
     let engine_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for_endpoint(&engine_handshake, Duration::from_secs(5)).await.unwrap();
 
         let mut options = SocketOptions::default();
         options.peer_identity(PeerIdentity::try_from(b"engine-timeout".to_vec()).unwrap());
@@ -2291,7 +2296,7 @@ async fn connect_times_out_without_ready_message() {
             .await
             .unwrap();
 
-        let _ = handshake.recv().await.unwrap();
+        let _ = shutdown_rx.await;
     });
 
     let result = EngineCoreClient::connect(
@@ -2313,8 +2318,9 @@ async fn connect_times_out_without_ready_message() {
     };
 
     let message = error.to_report_string();
-    assert!(message.contains("timed out"));
-    assert!(message.contains("READY"));
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("READY"), "{message}");
+    let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
 }
 
@@ -2554,6 +2560,107 @@ async fn client_decodes_multipart_logprob_outputs() {
         Some(EngineCoreFinishReason::Length)
     );
     expect_sample_logprobs(output.output.new_logprobs.as_ref().expect("logprobs decoded"));
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
+/// The engine gathers sample logprobs at the widest request in its batch, so
+/// each stream cuts the rows to what its own request asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_cut_batched_sample_logprobs_to_each_request_width() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = b"engine-logprobs-width".to_vec();
+    // (request ID, `logprobs`, `logprob_token_ids`, expected entries per row)
+    let cases = [
+        ("top-0", Some(0), None, 1),
+        ("token-ids-1", None, Some(vec![11]), 2),
+        ("top-2", Some(2), None, 3),
+        ("full-vocab", Some(-1), None, 3),
+    ];
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id.clone(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let mut outputs = Vec::new();
+                for _ in 0..4 {
+                    let add = recv_engine_message(dealer).await;
+                    let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                    // Every row is three entries wide: the sampled token plus
+                    // the two candidates of the widest request.
+                    let entries = [10, 11, 12].map(|token_id| TokenLogprob {
+                        token_id,
+                        logprob: -1.0,
+                        rank: 1,
+                    });
+                    outputs.push(EngineCoreOutput {
+                        new_logprobs: Some(MaybeWireLogprobs::Direct(Logprobs {
+                            positions: vec![
+                                PositionLogprobs {
+                                    entries: entries.to_vec()
+                                };
+                                2
+                            ],
+                        })),
+                        ..request_output(
+                            &request.request_id,
+                            vec![10, 10],
+                            Some(EngineCoreFinishReason::Length),
+                        )
+                    });
+                }
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs,
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            0,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let mut streams = Vec::new();
+    for (request_id, logprobs, logprob_token_ids, _) in &cases {
+        let mut request = sample_request_with_id(request_id);
+        let params = request.sampling_params.as_mut().unwrap();
+        params.logprobs = *logprobs;
+        params.logprob_token_ids = logprob_token_ids.clone();
+        streams.push(client.call(request).await.unwrap().into_outputs());
+    }
+    for (stream, (request_id, _, _, width)) in streams.into_iter().zip(&cases) {
+        let outputs = stream.collect::<Vec<_>>().await;
+        let [output] = outputs.try_into().unwrap();
+        let logprobs = output.unwrap().output.new_logprobs.expect("logprobs decoded");
+        let rows = (logprobs.positions.iter())
+            .map(|position| position.entries.iter().map(|entry| entry.token_id).collect())
+            .collect::<Vec<Vec<u32>>>();
+        assert_eq!(
+            rows,
+            vec![[10, 11, 12][..*width].to_vec(); 2],
+            "{request_id}"
+        );
+    }
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -4139,11 +4246,11 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         ),
                         aux_objects: Some(
                             [
-                                (
-                                    "job/@none/ab",
-                                    0,
-                                    16,
-                                ),
+                                AuxObject {
+                                    key: "job/@none/ab",
+                                    start: 0,
+                                    end: 16,
+                                },
                             ],
                         ),
                         spec_decode_delta: None,
@@ -4454,16 +4561,22 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
+    legacy_ready.as_object_mut().unwrap().remove("writes_aux_objects");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
+    legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
+    legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
     assert!(legacy_ready.supports_prompt_logprobs);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
     assert!(!legacy_ready.is_kv_consumer);
+    assert!(!legacy_ready.writes_aux_objects);
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
+    assert!(legacy_ready.kv_connectors.is_empty());
+    assert!(!legacy_ready.kv_cache_metrics);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
@@ -4479,8 +4592,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(!ready_response.supports_prompt_logprobs);
     assert!(ready_response.allow_missing_mm_embeddings);
     assert!(ready_response.is_kv_consumer);
+    assert!(ready_response.writes_aux_objects);
     assert_eq!(ready_response.max_mm_embeds_per_request, Some(16384));
     assert_eq!(ready_response.device_type.as_deref(), Some("cpu"));
+    assert_eq!(
+        ready_response.kv_connectors,
+        ["NixlConnector", "OffloadingConnector"]
+    );
+    assert!(ready_response.kv_cache_metrics);
     assert_eq!(ready_response.kv_cache_device(), "CPU");
     let cuda_ready = EngineCoreReadyResponse {
         device_type: Some("cuda".to_string()),
@@ -4870,4 +4989,17 @@ async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends
     assert!(final_output.is_some());
 
     client.shutdown().await.unwrap();
+}
+
+#[test]
+fn validates_profile_prefixes() {
+    use crate::client::valid_profile_prefix;
+
+    for prefix in ["benchmark", "sharegpt_run-1", "profile.2"] {
+        assert!(valid_profile_prefix(prefix), "{prefix}");
+    }
+    for prefix in ["", "../trace", "/tmp/trace", "trace name", "_trace"] {
+        assert!(!valid_profile_prefix(prefix), "{prefix}");
+    }
+    assert!(!valid_profile_prefix(&"a".repeat(129)));
 }
