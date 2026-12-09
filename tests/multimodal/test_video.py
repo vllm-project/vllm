@@ -2552,139 +2552,105 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
 
 
-@pytest.mark.parametrize(
-    ("backend", "extra_kwargs", "expected_options"),
-    [
-        ("opencv", {}, {}),
-        ("torchcodec", {"device": "cuda"}, {"device": "cuda"}),
-        ("pynvvideocodec", {"hw_decoders": 4}, {"hw_decoders": 4}),
-    ],
-)
-def test_molmo2_load_bytes_honors_backend(
-    monkeypatch, backend, extra_kwargs, expected_options
-):
-    import vllm.multimodal.video as video_module
+@pytest.mark.parametrize("backend", ["opencv", "torchcodec"])
+def test_molmo2_backend_honors_configured_decoder(tmp_path, backend):
+    """Molmo2VideoBackend must dispatch to the configured video decoder rather
+    than hardcoding OpenCV, while keeping identical frame sampling."""
+    if backend == "torchcodec":
+        pytest.importorskip("torchcodec")
 
-    captured: dict[str, Any] = {}
-    decoded_frames: np.ndarray | torch.Tensor = torch.zeros(
-        (3, 2, 2, 3), dtype=torch.uint8
-    )
-    if backend != "torchcodec":
-        decoded_frames = decoded_frames.numpy()
-
-    def fake_decode(
-        dec_backend, loader_cls, data, target, s_kw, b_kw, *, frame_recovery
-    ):
-        captured.update(
-            backend=dec_backend,
-            loader_cls=loader_cls,
-            target=target,
-            s_kw=s_kw,
-            b_kw=b_kw,
-            frame_recovery=frame_recovery,
-        )
-        src = VideoSourceMetadata(total_frames_num=10, original_fps=2.0, duration=5.0)
-        return decoded_frames, src, [0, 4, 9], [0, 4, 9]
-
-    monkeypatch.setattr(video_module, "decode_video", fake_decode)
+    path = _write_gray_video(tmp_path, total_frames=20, fps=10)
+    video_bytes = path.read_bytes()
 
     frames, metadata = Molmo2VideoBackend.load_bytes(
-        b"fake",
-        num_frames=3,
+        video_bytes,
+        num_frames=4,
         backend=backend,
-        frame_sample_mode="fps",
+        frame_sample_mode="uniform_last_frame",
         max_fps=4,
         sampling_fps=1,
-        **extra_kwargs,
     )
-    assert frames is decoded_frames
-    assert captured["backend"] == backend
-    assert captured["loader_cls"] is Molmo2VideoBackend
-    assert captured["target"] == VideoTargetMetadata(
-        num_frames=3, fps=1, max_duration=-1
-    )
-    assert captured["s_kw"] == {"frame_sample_mode": "fps", "max_fps": 4}
-    assert captured["frame_recovery"] is False
-    for key, value in expected_options.items():
-        assert captured["b_kw"][key] == value
+
     assert metadata["video_backend"] == backend
+    assert len(frames) == len(metadata["frames_indices"]) == 4
+    expected_type = torch.Tensor if backend == "torchcodec" else np.ndarray
+    assert isinstance(frames, expected_type)
+    for frame, idx in zip(frames, metadata["frames_indices"]):
+        assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
 
-
-def test_molmo2_load_bytes_opencv_wrapper(monkeypatch):
-    import vllm.multimodal.video as video_module
-
-    captured: dict[str, Any] = {}
-    decoded = np.zeros((2, 2, 2, 3), dtype=np.uint8)
-
-    def fake_decode(
-        dec_backend, loader_cls, data, target, s_kw, b_kw, *, frame_recovery
-    ):
-        captured.update(
-            backend=dec_backend,
-            target=target,
-            s_kw=s_kw,
-            frame_recovery=frame_recovery,
+    if backend == "opencv":
+        compat_frames, compat_meta = Molmo2VideoBackend.load_bytes_opencv(
+            video_bytes,
+            frame_sample_mode="uniform_last_frame",
+            num_frames=4,
+            max_fps=4,
+            sampling_fps=1,
         )
-        src = VideoSourceMetadata(total_frames_num=4, original_fps=2.0, duration=2.0)
-        return decoded, src, [0, 2], [0, 2]
-
-    monkeypatch.setattr(video_module, "decode_video", fake_decode)
-
-    frames, metadata = Molmo2VideoBackend.load_bytes_opencv(
-        b"fake",
-        frame_sample_mode="fps",
-        num_frames=2,
-        max_fps=4,
-        sampling_fps=1,
-        frame_recovery=True,
-    )
-    assert frames is decoded
-    assert captured["backend"] == "opencv"
-    assert captured["target"] == VideoTargetMetadata(
-        num_frames=2, fps=1, max_duration=-1
-    )
-    assert captured["s_kw"] == {"frame_sample_mode": "fps", "max_fps": 4}
-    assert captured["frame_recovery"] is True
-    assert metadata["video_backend"] == "opencv"
+        assert compat_meta["video_backend"] == "opencv"
+        assert compat_meta["frames_indices"] == metadata["frames_indices"]
+        assert np.array_equal(compat_frames, frames)
 
 
-def test_molmo2_load_bytes_rejects_invalid_backend_and_options():
+def test_molmo2_load_bytes_rejects_invalid_backend_and_options(tmp_path):
+    path = _write_gray_video(tmp_path, total_frames=6, fps=10)
+    video_bytes = path.read_bytes()
+
     with pytest.raises(ValueError, match="Unknown video codec backend"):
-        Molmo2VideoBackend.load_bytes(b"fake", backend="unknown")  # type: ignore[arg-type]
+        Molmo2VideoBackend.load_bytes(video_bytes, backend="unknown")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="hw_decoders is not supported"):
-        Molmo2VideoBackend.load_bytes(b"fake", backend="opencv", hw_decoders=4)
+        Molmo2VideoBackend.load_bytes(video_bytes, backend="opencv", hw_decoders=4)
 
 
-@pytest.mark.parametrize("as_tensor", [False, True])
-@pytest.mark.parametrize("num_frames", [3, 4])
-def test_glmga_load_bytes_preserves_frame_type(monkeypatch, as_tensor, num_frames):
-    import vllm.multimodal.video as video_module
+@pytest.mark.parametrize("backend", ["opencv", "torchcodec"])
+@pytest.mark.parametrize("max_frames", [3, 4])
+def test_glmga_load_bytes_preserves_frame_type_on_padding(
+    tmp_path, backend, max_frames
+):
+    """GLMGAVideoBackend even-frame padding must preserve torch.Tensor outputs
+    (CPU and CUDA) instead of converting them through np.concatenate."""
+    if backend == "torchcodec":
+        pytest.importorskip("torchcodec")
 
-    decoded: np.ndarray | torch.Tensor = torch.arange(
-        num_frames * 2 * 2 * 3, dtype=torch.uint8
-    ).reshape(num_frames, 2, 2, 3)
-    if not as_tensor:
-        decoded = decoded.numpy()
+    path = _write_gray_video(tmp_path, total_frames=20, fps=10)
+    frames, metadata = GLMGAVideoBackend.load_bytes(
+        path.read_bytes(), backend=backend, max_frames=max_frames
+    )
 
-    def fake_decode(*args, **kwargs):
-        src = VideoSourceMetadata(total_frames_num=10, original_fps=2.0, duration=5.0)
-        indices = list(range(num_frames))
-        return decoded, src, indices, indices
-
-    monkeypatch.setattr(video_module, "decode_video", fake_decode)
-
-    backend = "torchcodec" if as_tensor else "opencv"
-    frames, metadata = GLMGAVideoBackend.load_bytes(b"fake", backend=backend)
-
-    assert type(frames) is type(decoded)
-    assert frames.shape == (num_frames + num_frames % 2, 2, 2, 3)
+    expected_type = torch.Tensor if backend == "torchcodec" else np.ndarray
+    assert isinstance(frames, expected_type)
     assert metadata["video_backend"] == backend
-    if num_frames % 2:
-        if as_tensor:
-            assert isinstance(frames, torch.Tensor)
-            assert isinstance(decoded, torch.Tensor)
-            assert torch.equal(frames[-1], decoded[-1])
+    assert frames.shape[0] == max_frames + (max_frames % 2)
+    if max_frames % 2:
+        if isinstance(frames, torch.Tensor):
+            assert torch.equal(frames[-1], frames[-2])
         else:
-            assert np.array_equal(frames[-1], decoded[-1])
-    else:
-        assert frames is decoded
+            assert np.array_equal(frames[-1], frames[-2])
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_molmo2_and_glmga_torchcodec_cuda_decodes_on_gpu(dummy_video_path):
+    """Both Molmo2 and GLMGA (including odd-frame padding) must keep frames on
+    CUDA when decoding via torchcodec with device='cuda'."""
+    pytest.importorskip("torchcodec")
+    with open(dummy_video_path, "rb") as f:
+        video_data = f.read()
+
+    molmo_frames, molmo_meta = Molmo2VideoBackend.load_bytes(
+        video_data,
+        num_frames=4,
+        backend="torchcodec",
+        device="cuda",
+        frame_sample_mode="uniform_last_frame",
+    )
+    assert isinstance(molmo_frames, torch.Tensor)
+    assert molmo_frames.device.type == "cuda"
+    assert molmo_meta["video_backend"] == "torchcodec"
+
+    glmga_frames, glmga_meta = GLMGAVideoBackend.load_bytes(
+        video_data, backend="torchcodec", device="cuda", max_frames=3
+    )
+    assert isinstance(glmga_frames, torch.Tensor)
+    assert glmga_frames.device.type == "cuda"
+    assert glmga_frames.shape[0] == 4
+    assert torch.equal(glmga_frames[-1], glmga_frames[-2])
+    assert glmga_meta["video_backend"] == "torchcodec"
