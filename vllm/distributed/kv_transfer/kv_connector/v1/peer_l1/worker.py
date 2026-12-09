@@ -62,7 +62,7 @@ def memory_descriptor(
         if kv_cache_config.kv_cache_layout is not None
         else vllm_config.cache_config.get_resolved_kv_cache_layout()
     )
-    geometry = cache_geometry(kv_cache_config)
+    geometry = cache_geometry(kv_cache_config, layout)
     backing_bytes = max(
         (tensor.size for tensor in kv_cache_config.kv_cache_tensors), default=0
     )

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -464,6 +463,7 @@ def compute_layout_strides(
         num_layers,
         *compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size),
     )
+    order = layout.stride_order
     padded_page_size = getattr(spec, "page_size_padded", None)
     if padded_page_size is not None:
         blocks_per_page = shape[_DIM_B] // num_blocks
@@ -471,23 +471,9 @@ def compute_layout_strides(
             "Padded page size must divide into equal kernel pages."
         )
         padded_page_size //= blocks_per_page
-    return compute_layout_strides_from_shape(
-        shape, layout, fixed_strides, padded_page_size
-    )
-
-
-def compute_layout_strides_from_shape(
-    shape: tuple[int, ...],
-    layout: KVCacheLayout,
-    fixed_strides: tuple[int | None, ...],
-    padded_page_size: int | None = None,
-) -> tuple[int, ...]:
-    """Byte strides for a logical shape with rank-local layer and block strides."""
-    order = layout.stride_order
-    if padded_page_size is not None:
         page_grid_end = max(order.index(_DIM_L), order.index(_DIM_B)) + 1
         page_grid_shape = tuple(shape[dim] for dim in order[:page_grid_end])
-        assert prod(page_grid_shape) == shape[_DIM_L] * shape[_DIM_B], (
+        assert prod(page_grid_shape) == num_layers * shape[_DIM_B], (
             "Page padding requires dimensions outside the page tail to be L, B, "
             f"or singleton; got {layout.name} with shape {shape}."
         )
@@ -501,50 +487,6 @@ def compute_layout_strides_from_shape(
         strides[dim] = fixed_strides[dim] or current_stride
         current_stride = strides[dim] * shape[dim]
     return tuple(strides)
-
-
-def compute_page_segments(
-    spec: KVCacheSpec,
-    tensor: KVCacheTensor,
-    num_blocks: int,
-    layout: KVCacheLayout,
-) -> tuple[tuple[int, int], ...]:
-    """Byte `(offset, length)` runs of a layer's page from its block start.
-
-    Empty when the page is one contiguous run. LHBNC and BHLNC store each
-    head's tokens as a separate run.
-    """
-    if not spec.has_layer_views:
-        return ()
-    _, heads, states, content = compute_layer_kv_cache_shape_bytes(spec, num_blocks)
-    _, _, head_stride, state_stride, _ = compute_layout_strides(
-        spec,
-        num_blocks,
-        len(tensor.layers),
-        layout,
-        fixed_strides=(tensor.layer_stride, tensor.block_stride, None, None, None),
-    )
-    return compute_page_runs(heads, states, content, head_stride, state_stride)
-
-
-def compute_page_runs(
-    heads: int, states: int, content: int, head_stride: int, state_stride: int
-) -> tuple[tuple[int, int], ...]:
-    """Return byte offset and length per run, or empty for a contiguous page."""
-    dims = sorted(
-        (stride, size)
-        for stride, size in ((head_stride, heads), (state_stride, states))
-        if size > 1
-    )
-    run = content
-    while dims and dims[0][0] == run:
-        run *= dims.pop(0)[1]
-    if not dims:
-        return ()
-    return tuple(
-        (sum(i * stride for i, (stride, _) in zip(index, dims)), run)
-        for index in itertools.product(*(range(size) for _, size in dims))
-    )
 
 
 def create_kv_cache_views(

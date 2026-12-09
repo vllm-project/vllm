@@ -4,7 +4,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import prod
+from itertools import pairwise
 from typing import NamedTuple
 
 import numpy as np
@@ -12,15 +12,21 @@ import numpy as np
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
+    KVCacheTensor,
     compute_layer_kv_cache_shape_bytes,
-    compute_layout_strides_from_shape,
-    compute_page_runs,
+    compute_layout_strides,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from .data import PeerMemory, TensorGeometry
 
-GEOMETRY_VERSION = 1
+GEOMETRY_VERSION = 2
+_INVALID_ALLOCATION = (
+    "Peer L1 requires a positive block count and a nonnegative int64 backing size."
+)
+_INVALID_GEOMETRY = (
+    "Peer L1 layer geometry has an invalid shape, stride, offset, or page size."
+)
 
 
 class _Layer(NamedTuple):
@@ -29,10 +35,34 @@ class _Layer(NamedTuple):
     spec: KVCacheSpec
 
 
-def cache_geometry(cache: KVCacheConfig) -> tuple[tuple[TensorGeometry, ...], ...]:
-    """Group the transferable device layers by cache group and record their byte
-    offsets and strides.
-    """
+def _page_segments(
+    spec: KVCacheSpec, tensor: KVCacheTensor, num_blocks: int, layout: KVCacheLayout
+) -> tuple[tuple[int, int], ...]:
+    if num_blocks <= 0:
+        raise ValueError(_INVALID_ALLOCATION)
+    _, heads, states, run = compute_layer_kv_cache_shape_bytes(spec, num_blocks)
+    if min(heads, states, run, tensor.layer_stride, tensor.block_stride) <= 0 or (
+        heads * states * run > spec.page_size_bytes
+    ):
+        raise ValueError(_INVALID_GEOMETRY)
+    fixed = (tensor.layer_stride, tensor.block_stride, None, None, None)
+    _, _, head_stride, state_stride, _ = compute_layout_strides(
+        spec, num_blocks, len(tensor.layers), layout, fixed_strides=fixed
+    )
+    offsets = [0]
+    for stride, count in sorted(((head_stride, heads), (state_stride, states))):
+        if len(offsets) == 1 and stride == run:
+            run *= count
+        elif count > 1:
+            offsets = [base + i * stride for base in offsets for i in range(count)]
+    size = spec.page_size_bytes if len(offsets) == 1 else run
+    return tuple((offset, size) for offset in offsets)
+
+
+def cache_geometry(
+    cache: KVCacheConfig, layout: KVCacheLayout
+) -> tuple[tuple[TensorGeometry, ...], ...]:
+    """Describe each transferable tensor's page runs in its owner's allocation."""
     groups: list[list[TensorGeometry]] = [[] for _ in cache.kv_cache_groups]
     names = {
         name: _Layer(group_id, ordinal, spec)
@@ -41,31 +71,28 @@ def cache_geometry(cache: KVCacheConfig) -> tuple[tuple[TensorGeometry, ...], ..
         for ordinal, (name, spec) in enumerate(group.kv_cache_specs.items())
     }
     for tensor in cache.kv_cache_tensors:
-        if not any(name in names for name in tensor.layers):
+        layers = [names[name] for name in tensor.layers if name in names]
+        if not layers:
             continue
-        if any(name not in names for name in tensor.layers):
+        if len(layers) != len(tensor.layers):
             raise ValueError("Peer L1 KV tensor mixes transferable and private layers.")
-        group, _, spec = names[tensor.layers[0]]
+        group, _, spec = layers[0]
         if (
             tensor.host_resident
             or not spec.has_layer_views
-            or any(
-                names[name].group != group or names[name].spec != spec
-                for name in tensor.layers
-            )
+            or any(layer.group != group or layer.spec != spec for layer in layers)
         ):
             raise ValueError(
                 "Peer L1 requires device layer views with a single cache group and "
                 "spec per KV tensor."
             )
-        _, heads, states, content = compute_layer_kv_cache_shape_bytes(spec, 1)
         groups[group].append(
             TensorGeometry(
-                layers=tuple(names[name].ordinal for name in tensor.layers),
+                layers=tuple(layer.ordinal for layer in layers),
                 offset=tensor.offset,
                 layer_stride=tensor.layer_stride,
                 block_stride=tensor.block_stride,
-                shape=(heads, states, content),
+                runs=_page_segments(spec, tensor, cache.num_blocks, layout),
                 page_bytes=spec.page_size_bytes,
             )
         )
@@ -88,54 +115,36 @@ def expand_geometry(
     num_blocks: int,
     backing_bytes: int,
 ) -> tuple[tuple[Run, ...], ...]:
-    """Return the contiguous runs of one page for each layer.
-
-    Check that every block fits in the backing allocation.
-    """
+    """Validate the advertised page runs and expand them for each layer."""
     if num_blocks <= 0 or not 0 <= backing_bytes <= np.iinfo(np.int64).max:
-        raise ValueError(
-            "Peer L1 requires a positive block count and a nonnegative int64 backing "
-            "size."
-        )
+        raise ValueError(_INVALID_ALLOCATION)
     result = []
     for tensors in groups:
         runs: list[Run] = []
         ordinals: list[int] = []
         for tensor in tensors:
-            layers = len(tensor.layers)
-            heads, states, content = tensor.shape
+            segments = tensor.runs
             layer_stride, block_stride = tensor.layer_stride, tensor.block_stride
-            if (
-                min(layers, heads, states, content, layer_stride, block_stride) <= 0
-                or tensor.offset < 0
-                or tensor.page_bytes < prod(tensor.shape)
-            ):
-                raise ValueError(
-                    "Peer L1 layer geometry has an invalid shape, stride, offset, or "
-                    "page size."
-                )
-            shape = (layers, num_blocks, heads, states, content)
-            strides = compute_layout_strides_from_shape(
-                shape, layout, (layer_stride, block_stride, None, None, None)
-            )
-            segments = compute_page_runs(heads, states, content, strides[2], strides[3])
-            if not segments:
-                segments = ((0, tensor.page_bytes),)
-            elif sum(size for _, size in segments) != tensor.page_bytes:
+            if not segments or sum(size for _, size in segments) != tensor.page_bytes:
                 raise ValueError("Peer L1 KV runs do not cover the page.")
-
-            ordinals.extend(tensor.layers)
-            runs.extend(
-                Run(
-                    layer,
-                    run,
-                    tensor.offset + i * layer_stride + offset,
-                    block_stride,
-                    size,
+            first = segments[0][0]
+            last, last_size = segments[-1]
+            contiguous = last + last_size - first == tensor.page_bytes
+            if (
+                min(len(tensor.layers), layer_stride, block_stride) <= 0
+                or min(tensor.offset, first) < 0
+                or any(size <= 0 for _, size in segments)
+                or any(left > right for left, right in pairwise(segments))
+                or (contiguous and segments != ((0, tensor.page_bytes),))
+            ):
+                raise ValueError(_INVALID_GEOMETRY)
+            for i, layer in enumerate(tensor.layers):
+                ordinals.append(layer)
+                base = tensor.offset + i * layer_stride
+                runs.extend(
+                    Run(layer, run, base + offset, block_stride, size)
+                    for run, (offset, size) in enumerate(segments)
                 )
-                for i, layer in enumerate(tensor.layers)
-                for run, (offset, size) in enumerate(segments)
-            )
         # Block-outer runs share one stride and must fit in one block.
         # Layer-outer runs own their full extents across all blocks.
         block_outer = layout.is_block_outermost

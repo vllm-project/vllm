@@ -26,7 +26,7 @@ class TensorGeometry:
     offset: int
     layer_stride: int
     block_stride: int
-    shape: tuple[int, int, int]  # Heads, states per head, bytes per state.
+    runs: tuple[tuple[int, int], ...]  # (Offset from block zero, size in bytes).
     page_bytes: int
 
 

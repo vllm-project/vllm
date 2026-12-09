@@ -388,7 +388,7 @@ def tcp_members(clock):
                 epoch=epoch,
                 host="owner",
                 compatibility="geometry",
-                geometry=((TensorGeometry((0,), 0, 128, 1, (1, 1, 1), 1),),),
+                geometry=((TensorGeometry((0,), 0, 128, 1, ((0, 1),), 1),),),
                 instance_id="source",
                 kv_compatibility_id="weights",
                 hash_settings="sha256-seed-fixed",

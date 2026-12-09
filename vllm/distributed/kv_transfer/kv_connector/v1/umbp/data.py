@@ -10,6 +10,7 @@ will transfer.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -28,9 +29,48 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
-    compute_page_segments,
+    KVCacheTensor,
+    compute_layer_kv_cache_shape_bytes,
+    compute_layout_strides,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+
+def _page_segments(
+    spec: KVCacheSpec,
+    tensor: KVCacheTensor,
+    num_blocks: int,
+    layout: KVCacheLayout,
+) -> tuple[tuple[int, int], ...]:
+    """Byte `(offset, length)` runs of a layer's page from its block start.
+
+    Empty when the page is one contiguous run. LHBNC and BHLNC store each
+    head's tokens as a separate run.
+    """
+    if not spec.has_layer_views:
+        return ()
+    _, heads, states, content = compute_layer_kv_cache_shape_bytes(spec, num_blocks)
+    _, _, head_stride, state_stride, _ = compute_layout_strides(
+        spec,
+        num_blocks,
+        len(tensor.layers),
+        layout,
+        fixed_strides=(tensor.layer_stride, tensor.block_stride, None, None, None),
+    )
+    dims = sorted(
+        (stride, size)
+        for stride, size in ((head_stride, heads), (state_stride, states))
+        if size > 1
+    )
+    run = content
+    while dims and dims[0][0] == run:
+        run *= dims.pop(0)[1]
+    if not dims:
+        return ()
+    return tuple(
+        (sum(i * stride for i, (stride, _) in zip(index, dims)), run)
+        for index in itertools.product(*(range(size) for _, size in dims))
+    )
 
 
 def tp_replicated_group_ids(
@@ -428,7 +468,7 @@ class KVLayoutPlanner:
                 segments = (
                     ()
                     if layout is None
-                    else compute_page_segments(
+                    else _page_segments(
                         spec, tensor, config.num_blocks, KVCacheLayout[layout]
                     )
                 )

@@ -509,7 +509,7 @@ def test_async_read_starts_transfer_budget_after_the_step_event(
     num_blocks = scheduler.kv_cache_config.num_blocks
 
     geometry = tuple(
-        (TensorGeometry((0,), group * num_blocks, num_blocks, 1, (1, 1, 1), 1),)
+        (TensorGeometry((0,), group * num_blocks, num_blocks, 1, ((0, 1),), 1),)
         for group in range(5)
     )
     memory = replace(
