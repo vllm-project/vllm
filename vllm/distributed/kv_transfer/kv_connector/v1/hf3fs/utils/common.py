@@ -25,7 +25,7 @@ class AtomicCounter:
             return current
 
 
-@dataclass
+@dataclass(slots=True)
 class LoadBlockInfo:
     """Operation for loading blocks from external storage."""
 
@@ -34,14 +34,14 @@ class LoadBlockInfo:
     need_fetch_block_ids: list[int]
 
 
-@dataclass
+@dataclass(slots=True)
 class SaveBlockInfo:
     """Operation for saving blocks to external storage."""
 
     skip_leading_blocks: int
 
 
-@dataclass
+@dataclass(slots=True)
 class RequestSchedulingState:
     """Unified request scheduling state management."""
 
@@ -133,6 +133,9 @@ class HF3FSConnectorMetadata(KVConnectorMetadata):
 
     def __init__(self):
         self.requests: list[HF3FSRequestMetadata] = []
+        # Requests preempted in this step.
+        # Their blocks may be reused by this step's forward.
+        self.preempted_req_ids: set[str] = set()
 
     def add_request(self, request_metadata: HF3FSRequestMetadata) -> None:
         """Add request to metadata."""

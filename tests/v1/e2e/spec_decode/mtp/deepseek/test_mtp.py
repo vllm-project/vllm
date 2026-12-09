@@ -10,7 +10,7 @@ from vllm.platforms import current_platform
 from ...utils import assert_request_outputs_match, get_test_prompts
 from .._correctness import check_mtp_correctness
 
-DEEPSEEK_MTP_MODEL = "vllm-project/DeepSeek-V3-4layers-MTP-FP8"  # dummy model
+DEEPSEEK_MTP_MODEL = "vllm/DeepSeek-V3-4layers-MTP-FP8"  # dummy model
 skip_on_blackwell = pytest.mark.skipif(
     current_platform.is_device_capability_family(100),
     reason="DeepSeek MTP: TRTLLM MoE top_k check fails on Blackwell",

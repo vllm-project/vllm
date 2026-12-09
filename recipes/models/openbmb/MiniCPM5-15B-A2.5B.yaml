@@ -1,0 +1,101 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: MiniCPM5-15B-A2.5B
+  slug: minicpm5-15b-a2.5b
+  provider: MiniCPM (OpenBMB)
+  description: >-
+    A 15B-parameter mixture-of-experts language model with about 2.5B active
+    non-embedding parameters per token.
+  date_added: 2026-12-01
+  date_updated: 2026-12-01
+  tasks:
+    - text
+  related_recipes:
+    - openbmb/MiniCPM5-2B
+    - openbmb/MiniCPM5-1B
+
+model:
+  model_id: openbmb/MiniCPM5-15B-A2.5B
+  min_vllm_version: "0.36.0"
+  docker_image: vllm/vllm-openai:nightly
+  nightly_required: true
+  architecture: moe
+  parameter_count: "15B"
+  active_parameters: "2.5B"
+  context_length: 524288
+  base_args:
+    - --dtype
+    - bfloat16
+    - --max-model-len
+    - "32768"
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 36
+    description: BF16 weights.
+  int4:
+    model_id: openbmb/MiniCPM5-15B-A2.5B-GPTQ
+    precision: int4
+    vram_minimum_gb: 11
+    description: Asymmetric GPTQ weights packed in AWQ GEMM layout with group size 128.
+
+features:
+  tool_calling:
+    description: Parse XML tool calls with the built-in MiniCPM5 parser.
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - minicpm5
+  spec_decoding:
+    description: Enable DSpark with OpenBMB's separate draft checkpoint.
+    args:
+      - --speculative-config
+      - '{"method":"dspark","model":"openbmb/MiniCPM5-15B-A2.5B-DSpark","num_speculative_tokens":7}'
+
+opt_in_features:
+  - tool_calling
+  - spec_decoding
+
+compatible_strategies:
+  - single_node_tp
+  - single_node_tep
+
+strategy_overrides:
+  single_node_tp:
+    tp: 1
+  single_node_tep:
+    extra_args:
+      - --all2all-backend
+      - allgather_reducescatter
+
+guide: |
+  ## Overview
+
+  MiniCPM5-15B-A2.5B is a Mixture-of-Experts language model from OpenBMB.
+  The [BF16 checkpoint](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)
+  and [GPTQ INT4 checkpoint](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GPTQ)
+  use the native vLLM model implementation. vLLM reads the quantization
+  settings from the INT4 checkpoint and selects the kernels for the hardware.
+
+  ## Context length and parallelism
+
+  The model configuration allows up to 524,288 tokens. This recipe sets a
+  32,768-token limit as a starting point. The capacity available for longer
+  requests depends on GPU memory and concurrency. For tensor plus expert
+  parallelism, the strategy uses all GPUs in the selected hardware profile.
+  BF16 and INT4 were checked with expert parallelism on two and four
+  NVIDIA H800 GPUs.
+
+  ## Tool calling
+
+  Tool Calling is off by default. Enable it for Chat Completions requests
+  that provide a `tools` list. The command builder adds
+  `--enable-auto-tool-choice` and `--tool-call-parser minicpm5`. The built-in
+  parser returns the model's XML tool calls as structured `tool_calls`.
+
+  ## References
+
+  - [BF16 model card](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)
+  - [GPTQ INT4 model card](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GPTQ)
+  - [DSpark draft checkpoint](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark)
