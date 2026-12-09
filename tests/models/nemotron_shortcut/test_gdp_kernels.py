@@ -247,15 +247,19 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
 def test_prefill_replay_keeps_devices_apart():
     """Two GPUs in one process run a prefill of the same layout, each on its
     default stream, whose handle is 0 on every device. Each device records
-    its own FlashInfer call and replays it, with that call's bits."""
+    its own FlashInfer call and replays it, with that call's bits. The test
+    enters each default stream itself: an earlier test in the process may have
+    made another stream current (vLLM's current_stream() does)."""
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
     lengths, heads, n = (5, 67), 4, 2
     tokens = sum(lengths)
     for index in (0, 1):
         device = torch.device("cuda", index)
-        with torch.accelerator.device_index(index):
-            assert torch.cuda.current_stream() == torch.cuda.default_stream()
+        with (
+            torch.accelerator.device_index(index),
+            torch.cuda.stream(torch.cuda.default_stream(device)),
+        ):
             assert torch.cuda.current_stream().cuda_stream == 0
             torch.manual_seed(index)
             q = _normalize(torch.randn(tokens, heads, KEY, device=device)).bfloat16()
