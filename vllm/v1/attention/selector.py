@@ -244,7 +244,7 @@ def get_mamba_attn_backend(
 def _cached_get_mamba_attn_backend(
     mamba_type: MambaAttentionBackendEnum,
 ) -> type[AttentionBackend]:
-    assert mamba_type and isinstance(mamba_type, MambaAttentionBackendEnum)
+    assert isinstance(mamba_type, MambaAttentionBackendEnum)
 
     mamba_attn_backend = mamba_type.get_class()
     if envs.VLLM_BATCH_INVARIANT and not mamba_attn_backend.supports_batch_invariance():

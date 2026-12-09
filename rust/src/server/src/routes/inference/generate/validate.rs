@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use vllm_llm::LlmInfo;
+use vllm_text::TextDecodeOptions;
+
 use super::types::{GenerateOutputMode, GenerateRequest};
 use crate::error::{ApiError, bail_invalid_request};
 
@@ -43,6 +46,58 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
 
     reject_unsupported_fields(request)?;
 
+    Ok(())
+}
+
+/// Check that a request with metadata-only multimodal items has a transfer that
+/// covers them, as Python's `_require_transfer_for_metadata_only` and its
+/// serving-side KV consumer check do: EC transfer, or else a prefill
+/// instance's KV on a KV consumer that accepts missing multimodal embeddings.
+pub(crate) fn require_transfer_for_metadata_only(
+    request: &GenerateRequest,
+    info: &LlmInfo,
+) -> Result<(), ApiError> {
+    if request.ec_transfer_params.as_ref().is_some_and(|params| !params.is_empty()) {
+        return Ok(());
+    }
+    let remote_prefill = request
+        .kv_transfer_params
+        .as_ref()
+        .and_then(|params| params.get("do_remote_prefill"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if !remote_prefill {
+        bail_invalid_request!(
+            param = "ec_transfer_params",
+            "metadata-only multimodal items require ec_transfer_params or kv_transfer_params with do_remote_prefill=true"
+        );
+    }
+    // An EC-only consumer also accepts missing embeddings, but no KV reaches it.
+    if !(info.is_kv_consumer && info.allow_missing_mm_embeddings) {
+        bail_invalid_request!(
+            param = "kv_transfer_params",
+            "Metadata-only remote prefill requires a multimodal KV consumer."
+        );
+    }
+    Ok(())
+}
+
+/// Reject stop strings on an engine that writes auxiliary outputs to an object
+/// store, as Python's `prepare_object_request` does: a stop string finishes the
+/// request in the frontend, before the engine's terminal output lists the
+/// objects.
+pub(crate) fn reject_stop_strings_with_aux_objects(
+    decode_options: &TextDecodeOptions,
+    info: &LlmInfo,
+) -> Result<(), ApiError> {
+    if info.writes_aux_objects
+        && decode_options.stop_strings.as_ref().is_some_and(|stops| !stops.is_empty())
+    {
+        bail_invalid_request!(
+            param = "stop",
+            "An engine with AuxOutputConfig.object_key_prefix set does not support stop strings; use stop_token_ids."
+        );
+    }
     Ok(())
 }
 

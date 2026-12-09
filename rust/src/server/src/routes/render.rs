@@ -7,24 +7,32 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::from_fn;
 use axum::routing::{get, post};
+use serde::Deserialize;
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
-use crate::error::{ApiError, chat_request_error, text_request_error};
+use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
+use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
+use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
+use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
 };
-use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject, StreamOptions};
+use crate::routes::openai::responses::prepare_responses_request;
+use crate::routes::openai::responses::types::ResponsesRequest;
+use crate::routes::openai::utils::types::{
+    ListModelsResponse, ModelObject, StreamOptions, StringOrArray,
+};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
     ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
@@ -34,7 +42,9 @@ use crate::utils::{resolve_request_context, unix_timestamp};
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
+        .route("/metrics", get(super::metrics::scrape))
         .route("/v1/models", get(list_models))
         .route(
             "/v1/chat/completions/render",
@@ -44,12 +54,27 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
             "/v1/completions/render",
             post(render_completion::<RenderState>),
         )
+        .route("/v1/messages/render", post(render_messages::<RenderState>))
+        .route(
+            "/v1/responses/render",
+            post(render_responses::<RenderState>),
+        )
         .with_state(state)
-        .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
+        .layer(request_body_layer(Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))
+        .layer(from_fn(crate::middleware::track_http_metrics))
 }
 
 async fn health() -> StatusCode {
     StatusCode::OK
+}
+
+/// A render server has no engine, so it is ready whenever it is up; the query
+/// is still validated as on the serve router.
+async fn health_generate(
+    params: Result<Query<HealthGenerateParams>, QueryRejection>,
+) -> Result<StatusCode, ApiError> {
+    params?.0.timeout()?;
+    Ok(StatusCode::OK)
 }
 
 /// Base cards carry `max_model_len` and `root` = model path; LoRA cards carry
@@ -111,10 +136,17 @@ fn lower_render_request(
         token_ids,
         sampling_params: GenerateSamplingParams {
             n,
-            stop: None,
-            include_stop_str_in_output: None,
+            stop: text_request
+                .decode_options
+                .stop_strings
+                .filter(|stops| !stops.is_empty())
+                .map(StringOrArray::Array),
+            include_stop_str_in_output: text_request
+                .decode_options
+                .include_stop_str_in_output
+                .then_some(true),
             detokenize: None,
-            skip_special_tokens: None,
+            skip_special_tokens: text_request.decode_options.skip_special_tokens,
             trace_decode_token_ids: None,
             inner: text_request.sampling_params,
         },
@@ -206,10 +238,7 @@ pub(crate) async fn render_chat<S: RenderContext>(
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
     let return_token_ids = body.return_token_ids;
-    let mm_payload = body.mm_payload.unwrap_or(match body.return_mm_kwargs {
-        Some(false) => MmPayload::None,
-        _ => MmPayload::Tensors,
-    });
+    let mm_payload = resolve_mm_payload(body.mm_payload, body.return_mm_kwargs);
     let LoweredChatRender {
         chat_request,
         model,
@@ -231,6 +260,135 @@ pub(crate) async fn render_chat<S: RenderContext>(
         stream_options,
         return_token_ids,
         mm_payload,
+    )?))
+}
+
+/// Which multimodal payload render returns: `mm_payload`, else the deprecated
+/// `return_mm_kwargs` alias (`false` is `none`).
+fn resolve_mm_payload(mm_payload: Option<MmPayload>, return_mm_kwargs: Option<bool>) -> MmPayload {
+    mm_payload.unwrap_or(match return_mm_kwargs {
+        Some(false) => MmPayload::None,
+        _ => MmPayload::Tensors,
+    })
+}
+
+/// A Messages request plus the render options Python's Messages request also
+/// carries.
+#[derive(Deserialize)]
+pub(crate) struct MessagesRenderRequest {
+    #[serde(flatten)]
+    request: MessagesRequest,
+    mm_payload: Option<MmPayload>,
+    return_mm_kwargs: Option<bool>,
+}
+
+/// `/v1/messages/render` on both the render-only server and, with
+/// `--enable-scale-out`, the engine-backed server. The body is lowered by the
+/// `/v1/messages` route's own conversion, so the tokens are the ones that route
+/// prefills. Like Python, which renders the chat request that conversion
+/// produces, the request id has the chat prefix and a streamed request asks for
+/// usage.
+pub(crate) async fn render_messages<S: RenderContext>(
+    State(state): State<Arc<S>>,
+    headers: HeaderMap,
+    body: Result<Json<MessagesRenderRequest>, JsonRejection>,
+) -> Result<Json<GenerateRequest>, ApiError> {
+    let Json(MessagesRenderRequest {
+        request,
+        mm_payload,
+        return_mm_kwargs,
+    }) = body?;
+    let model = request.model().to_string();
+    let lora_resolution = state.resolve_model(Some(&model)).await;
+    let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
+    let chat_request = prepare_messages_request(request, &lora_resolution, request_context)?;
+    validate_max_output_tokens(
+        "max_tokens",
+        chat_request.sampling_params.max_tokens,
+        state.text_processor().max_model_len(),
+    )?;
+    let stream = chat_request.intermediate;
+    let text_request = state
+        .chat_processor()
+        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
+        .await
+        .map_err(|error| chat_request_error("failed to prepare render Messages request", error))?
+        .text_request;
+    Ok(Json(lower_render_request(
+        state.as_ref(),
+        text_request,
+        model,
+        None,
+        stream,
+        stream.then_some(StreamOptions {
+            include_usage: Some(true),
+            continuous_usage_stats: Some(true),
+        }),
+        None,
+        resolve_mm_payload(mm_payload, return_mm_kwargs),
+    )?))
+}
+
+/// A Responses request plus the render options Python's Responses request also
+/// carries.
+#[derive(Deserialize)]
+pub(crate) struct ResponsesRenderRequest {
+    #[serde(flatten)]
+    request: ResponsesRequest,
+    mm_payload: Option<MmPayload>,
+    return_mm_kwargs: Option<bool>,
+}
+
+/// `/v1/responses/render` on both the render-only server and, with
+/// `--enable-scale-out`, the engine-backed server. The body is lowered by the
+/// `/v1/responses` route's own conversion, so the tokens are the ones that
+/// route prefills. Like Python, the request id has the `resp_` prefix, a
+/// streamed request carries no `stream_options`, and `previous_response_id` is
+/// a 400 because render is stateless.
+pub(crate) async fn render_responses<S: RenderContext>(
+    State(state): State<Arc<S>>,
+    headers: HeaderMap,
+    body: Result<Json<ResponsesRenderRequest>, JsonRejection>,
+) -> Result<Json<GenerateRequest>, ApiError> {
+    let Json(ResponsesRenderRequest {
+        request,
+        mm_payload,
+        return_mm_kwargs,
+    }) = body?;
+    if request.previous_response_id.is_some() {
+        bail_invalid_request!(
+            param = "previous_response_id",
+            "previous_response_id is not supported by the stateless render endpoint."
+        );
+    }
+    let requested_model = request.model.as_deref().filter(|model| !model.is_empty());
+    let lora_resolution = state.resolve_model(requested_model).await;
+    let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
+    let request_context =
+        resolve_request_context(&headers, "resp_", request.request_id.as_deref())?;
+    let chat_request =
+        prepare_responses_request(request, &lora_resolution, request_context)?.chat_request;
+    validate_max_output_tokens(
+        "max_output_tokens",
+        chat_request.sampling_params.max_tokens,
+        state.text_processor().max_model_len(),
+    )?;
+    let stream = chat_request.intermediate;
+    let text_request = state
+        .chat_processor()
+        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
+        .await
+        .map_err(|error| chat_request_error("failed to prepare render Responses request", error))?
+        .text_request;
+    Ok(Json(lower_render_request(
+        state.as_ref(),
+        text_request,
+        model,
+        None,
+        stream,
+        None,
+        None,
+        resolve_mm_payload(mm_payload, return_mm_kwargs),
     )?))
 }
 
