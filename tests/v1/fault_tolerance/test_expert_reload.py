@@ -3,46 +3,7 @@
 
 import torch
 
-from tests.kernels.moe.utils import make_eplb_vllm_config, make_moe_layer
-from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-from vllm.config import ModelConfig, VllmConfig
-from vllm.model_executor.model_loader import base_loader, register_model_loader
-from vllm.model_executor.model_loader.base_loader import BaseModelLoader
-from vllm.model_executor.model_loader.reload import (
-    finish_reload,
-    record_metadata_for_reloading,
-    start_reload,
-)
-from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
-from vllm.v1.worker.sentinel.eplb_redistribute import reload_experts_from_disk
-
-
-@register_model_loader("expert_reload_test")
-class _CheckpointLoader(BaseModelLoader):
-    """Serves the checkpoint a test stores in `checkpoint`."""
-
-    checkpoint: dict[str, torch.Tensor] = {}
-
-    def download_model(self, model_config) -> None:
-        pass
-
-    def load_weights(self, model, model_config) -> None:
-        pass
-
-    def get_all_weights(self, model_config, model):
-        yield from self.checkpoint.items()
-
-
-class _SingleMoEModel(torch.nn.Module):
-    """A model of one MoE layer that does not implement `MixtureOfExperts`."""
-
-    def __init__(self, vllm_config: VllmConfig):
-        super().__init__()
-        self.experts = make_moe_layer(vllm_config, prefix="experts")
-
-    def load_weights(self, weights):
-        return AutoWeightsLoader(self).load_weights(weights)
 
 
 def test_reload_every_local_replica_before_deferred_processing():

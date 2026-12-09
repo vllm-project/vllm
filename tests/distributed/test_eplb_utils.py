@@ -29,7 +29,6 @@ from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
 )
-from vllm.distributed.eplb.weight_loading import _current_placement
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
@@ -888,8 +887,6 @@ def test_generic_registration_starts_from_the_placement_used_at_load(monkeypatch
     eplb_config.use_async = False
     eplb_config.communicator = "torch_gloo"
     model = _moe_stack(vllm_config)
-    placement_at_load = [_current_placement(layer) for layer in model]
-    assert placement_at_load == [[0, 1, 2, 3, 0, 1, 2, 3]] * 2
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
     monkeypatch.setattr(eplb_state_module, "get_eplb_group", SingleRankGroup)
     monkeypatch.setattr(
@@ -902,10 +899,13 @@ def test_generic_registration_starts_from_the_placement_used_at_load(monkeypatch
 
     assert controller.maybe_register_model(model, _EPLB_TEST_MODEL_CONFIGS[0])
 
-    for layer, placement in zip(model, placement_at_load):
+    # The loader fills slot `p` from expert `p % 4`.
+    for layer in model:
         assert layer.eplb_state.expert_load_view is not None
         assert layer.eplb_state.logical_replica_count.tolist() == [2] * 4
-        assert _current_placement(layer) == placement
+        assert layer.eplb_state.logical_to_physical_map.tolist() == [
+            [expert, expert + 4] for expert in range(4)
+        ]
 
 
 class _EplbTestMoEModelConfig(_EplbTestModelConfig):

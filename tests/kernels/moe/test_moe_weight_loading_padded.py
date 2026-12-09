@@ -15,22 +15,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
-from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-from vllm.model_executor.layers.fused_moe.router.router_factory import (
-    create_fused_moe_router,
-)
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
 )
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
-
-from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 
 from .utils import make_dummy_moe_config, make_eplb_vllm_config, make_moe_layer
 
