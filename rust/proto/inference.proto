@@ -206,6 +206,9 @@ message ResponseOptions {
   optional CandidateTokens output_candidates = 7;
   // Defaults to the model's generation config, else true, when omitted.
   optional bool skip_special_tokens = 8;
+  // Return `PromptInfo.media`: the prompt's media features with only the CPU
+  // kwargs, for reuse by an EC or KV consumer. Full kwargs are not returned.
+  bool prompt_media = 9;
 }
 
 message KVCacheParameters {
@@ -282,6 +285,12 @@ message PromptInfo {
   optional uint32 num_cached_tokens = 6;
   // Prompt tokens newly written to the prefix cache.
   optional uint32 num_cache_creation_tokens = 7;
+  // If requested: the prompt's media items, ordered by placeholder offset.
+  // Each has a `features` source with ranges in the expanded prompt (see
+  // `token_ids`) and `kwargs` always set to only the keep_on_cpu fields,
+  // possibly an empty map. Send them as `media`, with the prompt token IDs,
+  // to an EC or KV consumer.
+  repeated MediaItem media = 8;
 }
 
 // Finish info, returned in the final response
@@ -376,7 +385,9 @@ message MediaItem {
 // Engine-ready multimodal features produced by a version-compatible frontend.
 // `kwargs` is the MessagePack wire representation of one MmKwargsItem.
 message PreprocessedMediaFeatures {
-  // Required inline payload. Cache-only references are not accepted.
+  // Required inline payload. Cache-only references are not accepted. A
+  // payload without the encoder input, such as the keep_on_cpu fields in
+  // `PromptInfo.media` or an empty map, needs an EC or KV consumer engine.
   optional bytes kwargs = 1;
   string identifier = 2;
   uint64 offset = 3;
