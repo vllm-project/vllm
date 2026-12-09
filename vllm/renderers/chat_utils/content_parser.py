@@ -194,7 +194,10 @@ class MultiModalContentParser(BaseMultiModalContentParser):
 
     def parse_image(self, image_url: str | None, uuid: str | None = None) -> None:
         self._tracker._validate_add("image")
-        image = self._connector.fetch_image(image_url) if image_url else None
+        if image_url and self._tracker.image_loader is not None:
+            image = self._tracker.image_loader(self._connector, image_url)
+        else:
+            image = self._connector.fetch_image(image_url) if image_url else None
 
         placeholder = self._tracker.add("image", (image, uuid))
         self._add_placeholder("image", placeholder)
