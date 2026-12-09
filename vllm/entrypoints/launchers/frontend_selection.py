@@ -83,6 +83,7 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
     """Look the model up with a throwaway `ModelConfig`; the real one is built
     after the decision."""
     from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.multimodal import MULTIMODAL_REGISTRY
 
     args = _as_served(args)
     model_config = AsyncEngineArgs.from_cli_args(args).create_model_config()
@@ -91,17 +92,11 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
         runner_type=model_config.runner_type,
         supports_transcription=model_config._model_info.supports_transcription,
         supports_multimodal_inputs=supports_mm,
-        requires_rust_frontend=supports_mm and _processor_requires_rust(model_config),
+        requires_rust_frontend=(
+            supports_mm and MULTIMODAL_REGISTRY.requires_rust_frontend(model_config)
+        ),
         model_config=model_config,
     )
-
-
-def _processor_requires_rust(model_config: "ModelConfig") -> bool:
-    from vllm.model_executor.model_loader import get_model_architecture
-
-    model_cls, _ = get_model_architecture(model_config)
-    processor = model_cls._processor_factory.processor
-    return getattr(processor, "requires_rust_frontend", False)
 
 
 def requires_rust(args: argparse.Namespace, facts: ModelFacts) -> str | None:
