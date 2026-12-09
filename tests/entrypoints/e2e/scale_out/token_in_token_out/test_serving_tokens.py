@@ -13,7 +13,6 @@ import pytest_asyncio
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
 
-import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
 from vllm.config import ModelConfig
 from vllm.v1.engine.detokenizer import check_stop_strings
@@ -159,10 +158,7 @@ async def test_generate_rejects_min_tokens_above_server_cap(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="sampling mask output is not supported by the Rust frontend",
-)
+@pytest.mark.skip_rust_frontend("does not support sampling mask output")
 @pytest.mark.parametrize(
     "server",
     [["--return-sampling-mask", "--logprobs-mode", "processed_logprobs"]],
@@ -708,10 +704,7 @@ async def _render_then_generate(client, body) -> tuple[dict, list[int]]:
 # <think> tokens, so the engine gates structured outputs differently when
 # either reasoning field is dropped between render and generate.
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="the Rust frontend does not forward reasoning fields to the engine",
-)
+@pytest.mark.skip_rust_frontend("does not forward reasoning fields to the engine")
 @pytest.mark.parametrize(
     "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
 )
@@ -729,10 +722,7 @@ async def test_render_then_generate_forwards_reasoning_parser_kwargs(client, mes
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="the Rust frontend does not forward reasoning fields to the engine",
-)
+@pytest.mark.skip_rust_frontend("does not forward reasoning fields to the engine")
 @pytest.mark.parametrize(
     "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
 )
@@ -766,10 +756,7 @@ async def _usage(client, path: str, body: dict) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="output_mode is not supported by the Rust frontend",
-)
+@pytest.mark.skip_rust_frontend("does not support output_mode")
 @pytest.mark.parametrize(
     "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
 )
@@ -898,10 +885,7 @@ async def test_text_mode_invalid_requests_return_400(client, overrides, expected
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="output_mode is not supported by the Rust frontend",
-)
+@pytest.mark.skip_rust_frontend("does not support output_mode")
 async def test_derender_mode_without_parser_returns_text_message(
     client, tokenizer, messages
 ):
@@ -920,10 +904,7 @@ async def test_derender_mode_without_parser_returns_text_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="output_mode is not supported by the Rust frontend",
-)
+@pytest.mark.skip_rust_frontend("does not support output_mode")
 @pytest.mark.parametrize(
     "server",
     [["--tool-call-parser", "hermes", "--enable-auto-tool-choice"]],
@@ -1136,10 +1117,7 @@ async def test_generate_priority_is_bounded_to_int32(client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="The Rust frontend does not support /render",
-)
+@pytest.mark.skip_rust_frontend("does not serve /render")
 @pytest.mark.parametrize(
     ("server", "server_flag"),
     [

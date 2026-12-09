@@ -9,7 +9,6 @@ import pytest_asyncio
 import regex as re
 from openai import BadRequestError
 
-import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 
@@ -329,9 +328,8 @@ FRAGMENT_REQUEST = dict(
 
 # The Rust frontend keeps the last of the candidates with the same text until
 # #68488 lands, and decodes byte fragments to "\ufffd" until #63926 lands.
-skip_on_rust_frontend = pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="the Rust frontend does not keep the sampled top_logprobs entry yet",
+skip_on_rust_frontend = pytest.mark.skip_rust_frontend(
+    "does not keep the sampled top_logprobs entry yet"
 )
 
 

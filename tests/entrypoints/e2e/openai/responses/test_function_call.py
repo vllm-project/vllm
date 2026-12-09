@@ -6,8 +6,6 @@ import json
 import openai  # use the official client for correctness check
 import pytest
 
-import vllm.envs as envs
-
 from .conftest import retry_for_tool_call
 
 MODEL_NAME = "Qwen/Qwen3-1.7B"
@@ -554,10 +552,7 @@ JIRA = {
 }
 TOOL_SEARCH_PROMPT = "Find a tool that can search Jira, then list my open bugs."
 
-rust_frontend_skip = pytest.mark.skipif(
-    envs.VLLM_USE_RUST_FRONTEND,
-    reason="The Rust frontend does not support tool search yet.",
-)
+rust_frontend_skip = pytest.mark.skip_rust_frontend("does not support tool search yet")
 
 
 def _tool_search_history(call) -> list:

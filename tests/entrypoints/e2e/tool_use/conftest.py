@@ -71,10 +71,16 @@ async def client(server: RemoteOpenAIServer):
 
 
 def pytest_itemcollected(item):
-    # The mistral package has its own server configs.
-    if item.path.parent != Path(__file__).parent:
+    # The mistral package has its own server configs, and a test that does not
+    # take `server_config` runs on no server here.
+    callspec = getattr(item, "callspec", None)
+    if (
+        item.path.parent != Path(__file__).parent
+        or callspec is None
+        or "server_config" not in callspec.params
+    ):
         return
-    config = CONFIGS[item.callspec.params["server_config"]]
+    config = CONFIGS[callspec.params["server_config"]]
     tests = config.get("rust_frontend_tests", ())
     if tests != "all" and item.originalname not in tests:
         item.add_marker(

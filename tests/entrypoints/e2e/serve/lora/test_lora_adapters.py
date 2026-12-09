@@ -60,8 +60,12 @@ def server_with_lora_modules_json(request, qwen3_lora_files):
         "64",
     ]
 
-    # Enable the /v1/load_lora_adapter endpoint
-    envs = {"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True"}
+    envs = {
+        # Enable the /v1/load_lora_adapter endpoint
+        "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+        # The Rust frontend loads runtime LoRA paths only under these prefixes.
+        "VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES": "/",
+    }
 
     with RemoteOpenAIServer(MODEL_NAME, args, env_dict=envs) as remote_server:
         yield remote_server

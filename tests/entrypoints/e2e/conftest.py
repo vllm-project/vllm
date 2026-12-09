@@ -12,8 +12,6 @@ import os
 
 import pytest
 
-os.environ.setdefault("VLLM_USE_RUST_FRONTEND", "0")
-
 
 def pytest_configure(config):
     config.addinivalue_line(
@@ -24,5 +22,5 @@ def pytest_configure(config):
 
 def pytest_runtest_setup(item):
     marker = item.get_closest_marker("skip_rust_frontend")
-    if marker is not None and os.environ["VLLM_USE_RUST_FRONTEND"] == "1":
+    if marker is not None and os.environ.get("VLLM_USE_RUST_FRONTEND") == "1":
         pytest.skip(f"Rust frontend: {marker.args[0]}")

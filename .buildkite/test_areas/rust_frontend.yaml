@@ -14,8 +14,6 @@ steps:
   env:
     VLLM_USE_RUST_FRONTEND: "1"
     VLLM_WORKER_MULTIPROC_METHOD: spawn
-    # The Rust frontend loads runtime LoRA paths only under these prefixes.
-    VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES: /
   source_file_dependencies:
   - rust/
   - vllm/entrypoints/openai/
@@ -249,9 +247,10 @@ steps:
       - bash tools/install_torchcodec_rocm.sh || exit 1
       - pytest -s tests/entrypoints/e2e/openai/correctness/
 
-# Rust frontend runs of server tests outside tests/entrypoints/e2e, which run on
-# the Python frontend in their own areas. Remove these two steps once those
-# areas follow the default frontend.
+# Rust frontend runs of server tests whose Python frontend runs live in other
+# areas' steps (including the tensorizer test, which sits in
+# tests/entrypoints/e2e but runs in model_executor.yaml). Remove these two steps
+# once those areas follow the default frontend.
 
 - label: ":nvidia: (H200 MIG 18GB) Rust Frontend Other Server Tests"
   key: rust-frontend-other-server-tests
