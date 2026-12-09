@@ -453,12 +453,13 @@ async fn serve(
             )
             .max_decoding_message_size(message_limit)
         });
-        let kv_events_service = has_engine_core.then(|| {
-            grpc::KvEventsGrpcService::new(grpc::KvEventsServiceImpl::new(
-                state.clone(),
-                server_shutdown.clone(),
+        let kv_events_service = if has_engine_core {
+            Some(grpc::KvEventsGrpcService::new(
+                grpc::KvEventsServiceImpl::new(state.clone(), server_shutdown.clone()).await,
             ))
-        });
+        } else {
+            None
+        };
         let engine_health = grpc::EngineHealth::subscribe(state.llm());
         let health_monitor =
             grpc::HealthMonitor::register(health_reporter, engine_health, has_engine_core).await;

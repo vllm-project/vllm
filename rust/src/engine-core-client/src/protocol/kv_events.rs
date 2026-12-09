@@ -243,6 +243,7 @@ mod tests {
             block_size: 1,
             medium: Some("GPU".to_string()),
             extra_keys: Some(vec![Some(keys), None, None]),
+            reuse_report: true,
             ..Default::default()
         };
         let removed = BlockRemoved {
@@ -253,7 +254,9 @@ mod tests {
         let events = vec![
             KvCacheEvent::BlockStored(stored),
             KvCacheEvent::BlockRemoved(removed),
-            KvCacheEvent::AllBlocksCleared(AllBlocksCleared::default()),
+            KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
+                medium: Some("GPU".to_string()),
+            }),
         ];
         let batch = KvEventBatch::decode(&hex::decode(&vector.msgpack_hex).unwrap()).unwrap();
         assert_eq!(

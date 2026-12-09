@@ -37,6 +37,7 @@ pub struct KvEventsConfig {
     pub topic: String,
     /// Whether the frontend keeps the blocks the device cache holds, to serve
     /// snapshots of them.
+    #[serde(default)]
     pub grpc_snapshot: bool,
     /// The private events address this frontend asked the engine to bind, as
     /// bound.

@@ -112,9 +112,10 @@ impl KvEventRelays {
     }
 
     /// Registers an observer to run on a blocking thread before each batch of
-    /// `rank` is broadcast, and starts connecting the relay in the background.
+    /// `rank` is broadcast, connects the relay inline, and falls back to a
+    /// background retry loop only if the initial connect fails.
     /// Fails if an observer was already registered or the relay already connected.
-    pub(crate) fn start_observer(
+    pub(crate) async fn start_observer(
         &self,
         rank: u32,
         observer: KvEventObserver,
@@ -128,24 +129,31 @@ impl KvEventRelays {
                 ),
             });
         }
-        let weak = Arc::downgrade(entry);
-        let handle = runtime.clone();
-        let task = runtime.spawn(async move {
-            while let Some(entry) = weak.upgrade() {
-                match entry.connect(rank, &handle).await {
-                    Ok(_) => break,
-                    Err(error) => {
-                        warn!(
-                            rank,
-                            error = %error.as_report(),
-                            "failed to connect to the KV event publisher"
-                        );
-                        tokio::time::sleep(RETRY_DELAY).await;
+        if let Err(error) = entry.connect(rank, runtime).await {
+            warn!(
+                rank,
+                error = %error.as_report(),
+                "failed to connect to the KV event publisher; retrying in background"
+            );
+            let weak = Arc::downgrade(entry);
+            let handle = runtime.clone();
+            let task = runtime.spawn(async move {
+                while let Some(entry) = weak.upgrade() {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    match entry.connect(rank, &handle).await {
+                        Ok(_) => break,
+                        Err(error) => {
+                            warn!(
+                                rank,
+                                error = %error.as_report(),
+                                "failed to connect to the KV event publisher"
+                            );
+                        }
                     }
                 }
-            }
-        });
-        self.connect_tasks.lock().unwrap().push(AbortOnDropHandle::new(task));
+            });
+            self.connect_tasks.lock().unwrap().push(AbortOnDropHandle::new(task));
+        }
         Ok(())
     }
 
@@ -164,14 +172,17 @@ impl KvEventRelays {
         Ok(self.rank_entry(rank)?.connect(rank, runtime).await?.live.subscribe())
     }
 
-    /// The tasks of the relays and background connectors started so far.
-    pub(crate) fn into_tasks(self) -> impl Iterator<Item = AbortOnDropHandle<()>> {
-        let connect_tasks = self.connect_tasks.into_inner().unwrap();
-        let relay_tasks = self
-            .ranks
+    /// Background connector tasks, which must be aborted and awaited before
+    /// draining started relay tasks so a racing connect cannot escape shutdown.
+    pub(crate) fn take_connect_tasks(&self) -> Vec<AbortOnDropHandle<()>> {
+        std::mem::take(&mut *self.connect_tasks.lock().unwrap())
+    }
+
+    /// The tasks of the relays started so far.
+    pub(crate) fn into_relay_tasks(self) -> impl Iterator<Item = AbortOnDropHandle<()>> {
+        self.ranks
             .into_values()
-            .filter_map(|entry| entry.relay.get()?.task.lock().unwrap().take());
-        connect_tasks.into_iter().chain(relay_tasks)
+            .filter_map(|entry| entry.relay.get()?.task.lock().unwrap().take())
     }
 }
 
