@@ -568,38 +568,9 @@ class PeerScheduler:
             raise ValueError("peer L1: pin window and pin cap must be positive")
         self.step = 0
         self._stats = PeerL1Stats()
-        self._sliding_window_groups: dict[int, tuple[int, int]] = {}
-        max_num_prefix_blocks = 0
-        for group_id in supported_group_ids:
-            group = kv_cache_config.kv_cache_groups[group_id]
-            params = group.manager_config.params
-            width = None
-            if isinstance(params, SlidingWindowManager.Params):
-                width = cdiv(params.sliding_window - 1, group.block_size)
-                if group.prefix_cacheable:
-                    self._sliding_window_groups[group_id] = (
-                        group.block_size,
-                        max(1, width),
-                    )
-            if self.decode_only:
-                num_group_blocks = cdiv(
-                    vllm_config.model_config.max_model_len, group.block_size
-                )
-                if width is not None:
-                    num_group_blocks = min(num_group_blocks, 2 * width)
-                max_num_prefix_blocks += num_group_blocks
-        self.protected_cap = None
-        if self.decode_only:
-            self.protected_cap = self.peer_config.protected_cap_blocks
-            if self.protected_cap is None:
-                self.protected_cap = min(
-                    self.pin_cap, max(1, 2 * max_num_prefix_blocks)
-                )
-        self.decode_min_free = max(
-            1,
-            min(
-                _MAX_DECODE_MIN_FREE, kv_cache_config.num_blocks // _DECODE_FREE_DIVISOR
-            ),
+        self._sliding_window_groups, max_num_prefix_blocks = self._sliding_windows()
+        self.protected_cap, self.decode_min_free, self._quarantine_limit = (
+            self._pool_limits(max_num_prefix_blocks)
         )
         self._decode_requests: dict[str, Request] = {}
         self._decode_maintenance = False
@@ -614,9 +585,6 @@ class PeerScheduler:
         self._rdma_disabled = False
         self._cooldowns: dict[str, _Cooldown] = {}
         self._control_backoffs: dict[tuple[str, int], float] = {}
-        self._quarantine_limit = int(
-            max(0, kv_cache_config.num_blocks - 1) * RDMA_QUARANTINE_FRACTION
-        )
         self._reads: dict[str, _Read] = {}
         # Late worker results must not reinsert finished requests.
         self._rdma_failed: dict[str, bool] = {}
@@ -640,21 +608,8 @@ class PeerScheduler:
             kv_cache_config, vllm_config
         )
         self.alignment = kv_cache_config.cache_hit_alignment_tokens or block_size
-        self._full_groups = tuple(
-            group
-            for group in supported_group_ids
-            if issubclass(
-                kv_cache_config.kv_cache_groups[group].manager_config.manager_cls,
-                FullAttentionManager,
-            )
-        )
-        self._full_block_sizes = tuple(
-            (group, kv_cache_config.kv_cache_groups[group].block_size)
-            for group in self._full_groups
-        )
-        self._group_suffixes = tuple(
-            make_block_hash_with_group_id(BlockHash(b""), g)
-            for g in range(len(kv_cache_config.kv_cache_groups))
+        self._full_groups, self._full_block_sizes, self._group_suffixes = (
+            self._match_tables()
         )
         self._lookup = ExternalKVCacheLookup(
             kv_cache_config,
@@ -664,6 +619,60 @@ class PeerScheduler:
             hash_block_size=self.hash_block_size,
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
+
+    def _sliding_windows(self) -> tuple[dict[int, tuple[int, int]], int]:
+        sliding_windows: dict[int, tuple[int, int]] = {}
+        max_num_prefix_blocks = 0
+        for group_id in self.supported_group_ids:
+            group = self.kv_cache_config.kv_cache_groups[group_id]
+            params = group.manager_config.params
+            width = None
+            if isinstance(params, SlidingWindowManager.Params):
+                width = cdiv(params.sliding_window - 1, group.block_size)
+                if group.prefix_cacheable:
+                    sliding_windows[group_id] = group.block_size, max(1, width)
+            if self.decode_only:
+                num_group_blocks = cdiv(
+                    self.vllm_config.model_config.max_model_len, group.block_size
+                )
+                if width is not None:
+                    num_group_blocks = min(num_group_blocks, 2 * width)
+                max_num_prefix_blocks += num_group_blocks
+        return sliding_windows, max_num_prefix_blocks
+
+    def _pool_limits(self, max_num_prefix_blocks: int) -> tuple[int | None, int, int]:
+        num_blocks = self.kv_cache_config.num_blocks
+        protected_cap = None
+        if self.decode_only:
+            protected_cap = self.peer_config.protected_cap_blocks
+            if protected_cap is None:
+                protected_cap = min(self.pin_cap, max(1, 2 * max_num_prefix_blocks))
+        decode_min_free = max(
+            1,
+            min(_MAX_DECODE_MIN_FREE, num_blocks // _DECODE_FREE_DIVISOR),
+        )
+        quarantine_limit = int(max(0, num_blocks - 1) * RDMA_QUARANTINE_FRACTION)
+        return protected_cap, decode_min_free, quarantine_limit
+
+    def _match_tables(
+        self,
+    ) -> tuple[
+        tuple[int, ...], tuple[tuple[int, int], ...], tuple[BlockHashWithGroupId, ...]
+    ]:
+        groups = self.kv_cache_config.kv_cache_groups
+        full_groups = tuple(
+            group
+            for group in self.supported_group_ids
+            if issubclass(groups[group].manager_cls, FullAttentionManager)
+        )
+        full_block_sizes = tuple(
+            (group, groups[group].block_size) for group in full_groups
+        )
+        group_suffixes = tuple(
+            make_block_hash_with_group_id(BlockHash(b""), group)
+            for group in range(len(groups))
+        )
+        return full_groups, full_block_sizes, group_suffixes
 
     def bind(self, manager: KVCacheManager) -> None:
         pool = manager.block_pool
