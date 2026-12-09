@@ -47,7 +47,7 @@ class ExpertsLoRA(Protocol):
     may plug in instead (SkyRL's `Inkling2BF16Experts`) do.
     """
 
-    def add_w13(
+    def add_w13(  # unref: ignore[unused-method]
         self,
         gate_up: torch.Tensor,
         x: torch.Tensor,
@@ -56,7 +56,7 @@ class ExpertsLoRA(Protocol):
         topk: int,
     ) -> None: ...
 
-    def add_w2(
+    def add_w2(  # unref: ignore[unused-method]
         self,
         down: torch.Tensor,
         activated: torch.Tensor,

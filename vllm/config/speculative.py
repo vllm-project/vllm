@@ -125,6 +125,7 @@ DraftSampleMethod = Literal["greedy", "probabilistic"]
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
+    "draft_temperature_scale",
     "dspark_draft_topk",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
@@ -556,9 +557,9 @@ class SpeculativeConfig:
     parallel, and no other method supports it."""
 
     # required configuration params passed from engine
-    target_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    target_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the target model."""
-    target_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    target_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the target model."""
 
     # dynamic speculative decoding control
@@ -570,9 +571,9 @@ class SpeculativeConfig:
     """
 
     # params generated in the post-init stage
-    draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
-    draft_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    draft_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the draft model initialized internal."""
 
     # Suffix decoding configuration
@@ -628,6 +629,11 @@ class SpeculativeConfig:
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
+
+    prefill_skip_draft_verification: bool = False
+    """On a P/D prefill instance, schedule no draft tokens for the target.
+    Mamba layers then reserve no per-draft state blocks. Keep the configured
+    drafter and its KV cache layout for transfer to the decode instance."""
 
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
@@ -690,6 +696,18 @@ class SpeculativeConfig:
     distribution and uses the full draft logits for the probability ratio test
     during rejection sampling. This comes at the cost of additional GPU memory
     usage."""
+
+    draft_temperature_scale: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
+    """Scale each request's target temperature for draft proposals:
+    `T_draft = draft_temperature_scale * T_target`. Unset preserves existing
+    behavior: greedy drafts use argmax and probabilistic drafts inherit the
+    target temperature. Positive scales require draft_sample_method='probabilistic';
+    zero selects greedy drafting without caching draft logits. Positive resolved
+    draft temperatures have a minimum of 0.01, matching regular temperatures.
+    Only valid for model-based speculators. Target sampling parameters are
+    unchanged."""
 
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
@@ -755,6 +773,7 @@ class SpeculativeConfig:
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
             "draft_sample_method",
+            "draft_temperature_scale",
             "dspark_draft_topk",
             "xpress_topc",
             "fly_window_size",
@@ -1470,6 +1489,22 @@ class SpeculativeConfig:
         return None
 
     def __post_init__(self):
+        if self.draft_temperature_scale == 0.0:
+            if self.draft_sample_method == "probabilistic":
+                logger.info(
+                    "draft_temperature_scale=0 selects greedy drafting; "
+                    "overriding draft_sample_method='probabilistic'."
+                )
+            self.draft_sample_method = "greedy"
+        elif (
+            self.draft_temperature_scale is not None
+            and self.draft_sample_method != "probabilistic"
+        ):
+            raise ValueError(
+                "A positive draft_temperature_scale requires "
+                "draft_sample_method='probabilistic'."
+            )
+
         # Note: "method" is a new parameter that helps to extend the
         # configuration of non-model-based proposers, and the "model" parameter
         # will be used to set the draft model, eagle head, or additional weight
@@ -1534,23 +1569,23 @@ class SpeculativeConfig:
                 )
         config_cls.apply_options(self)
 
-        if self.prefill_context_kv_only:
-            if not config_cls.projects_context_kv:
-                raise ValueError(
-                    "prefill_context_kv_only is not supported with speculative "
-                    f"method {self.custom_method or self.method!r}."
-                )
-            if (
-                self.enable_adaptive_verification
-                or self.uses_dynamic_speculative_decoding()
-            ):
-                logger.warning_once(
-                    "prefill_context_kv_only schedules no drafts to verify. "
-                    "Disabling adaptive verification and dynamic speculative "
-                    "decoding."
-                )
-                self.enable_adaptive_verification = False
-                self.num_speculative_tokens_per_batch_size = None
+        if self.prefill_context_kv_only and not config_cls.projects_context_kv:
+            raise ValueError(
+                "prefill_context_kv_only is not supported with speculative "
+                f"method {self.custom_method or self.method!r}."
+            )
+
+        if (self.prefill_context_kv_only or self.prefill_skip_draft_verification) and (
+            self.enable_adaptive_verification
+            or self.uses_dynamic_speculative_decoding()
+        ):
+            logger.warning_once(
+                "prefill_context_kv_only or prefill_skip_draft_verification "
+                "schedules no drafts to verify. Disabling adaptive "
+                "verification and dynamic speculative decoding."
+            )
+            self.enable_adaptive_verification = False
+            self.num_speculative_tokens_per_batch_size = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1874,7 +1909,8 @@ class SpeculativeConfig:
     def _apply_draft_eplb_override(
         self, parallel_config: ParallelConfig
     ) -> ParallelConfig:
-        """Return the parallel config with the draft EPLB settings applied."""
+        """Return the parallel config with the draft EPLB settings applied.
+        The target's `initial_placement` never applies to the draft."""
         if not self.draft_enable_eplb:
             return replace(
                 parallel_config,
@@ -1883,21 +1919,29 @@ class SpeculativeConfig:
                 eplb_config=replace(
                     parallel_config.eplb_config,
                     num_redundant_experts=0,
+                    initial_placement=None,
                 ),
             )
-        if self.resolved_draft_num_redundant_experts is None:
-            return parallel_config
+        eplb_config = parallel_config.eplb_config
+        num_redundant = self.resolved_draft_num_redundant_experts
+        if num_redundant is None:
+            num_redundant = eplb_config.num_redundant_experts
         return replace(
             parallel_config,
             eplb_config=replace(
-                parallel_config.eplb_config,
-                num_redundant_experts=self.resolved_draft_num_redundant_experts,
+                eplb_config,
+                num_redundant_experts=num_redundant,
+                initial_placement=None,
             ),
         )
 
     def apply_draft_eplb_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Apply draft-only EPLB settings without changing the target config."""
-        if self.draft_enable_eplb and self.resolved_draft_num_redundant_experts is None:
+        if (
+            self.draft_enable_eplb
+            and self.resolved_draft_num_redundant_experts is None
+            and vllm_config.parallel_config.eplb_config.initial_placement is None
+        ):
             return vllm_config
         # VllmConfig retains the target ModelConfig here. Replacing it would
         # revalidate the draft count against the target model's expert count.
