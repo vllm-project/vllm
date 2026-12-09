@@ -244,7 +244,9 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
     assert isinstance(worker._invalidate_written_slots, MagicMock)
     worker._invalidate_written_slots.assert_called_once()
     assert worker._invalidate_written_slots.call_args.args[0] == [runtime]
-    assert worker._invalidate_written_slots.call_args.args[2].tolist() == [0, 1]
+    req_id_per_token = worker._invalidate_written_slots.call_args.args[2]
+    assert req_id_per_token.dtype == torch.int32
+    assert req_id_per_token.tolist() == [0, 1]
 
 
 def test_microbatches_keep_their_own_forward_state(monkeypatch: pytest.MonkeyPatch):

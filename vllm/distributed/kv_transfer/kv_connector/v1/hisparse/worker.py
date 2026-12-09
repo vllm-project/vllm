@@ -167,12 +167,13 @@ def _microbatched_step_metadata(
     """
     query_len, remainder = divmod(num_tokens, num_reqs)
     assert remainder == 0, "HiSparse microbatches only uniform decode steps."
+    rows = torch.arange(num_tokens, dtype=torch.int32, device=device)
     return SimpleNamespace(
         num_actual_tokens=num_tokens,
         num_decode_tokens=num_tokens,
         max_query_len=query_len,
         num_reqs=num_reqs,
-        req_id_per_token=torch.arange(num_tokens, device=device) // query_len,
+        req_id_per_token=rows // query_len,
     )
 
 
