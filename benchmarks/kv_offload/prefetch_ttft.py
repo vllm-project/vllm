@@ -420,6 +420,25 @@ def verify_hint_contract() -> dict[str, Any]:
     }
 
 
+def _device_name() -> str:
+    """Name of the accelerator the engine runs on.
+
+    vLLM runs on CUDA, ROCm and Ascend NPU; ``torch.cuda`` is absent on a
+    CPU-only torch build even when ``torch_npu`` drives the real device.
+    """
+    import torch  # deferred: this module imports without torch installed
+
+    for module_name in ("npu", "cuda"):
+        module = getattr(torch, module_name, None)
+        if module is None or not module.is_available():
+            continue
+        try:
+            return module.get_device_name(0)
+        except Exception:  # pragma: no cover - driver specific
+            return module_name
+    return "cpu"
+
+
 class PrefetchRunner:
     """One engine, the hooks that observe it, and the measurement loop.
 
@@ -508,7 +527,7 @@ class PrefetchRunner:
             "vllm": vllm.__version__,
             "torch": torch.__version__,
             "python": sys.version.split()[0],
-            "device": torch.cuda.get_device_name(0),
+            "device": _device_name(),
             "engine_core": type(core).__name__,
             "block_size": cache_config.block_size,
             "num_gpu_blocks": cache_config.num_gpu_blocks,
