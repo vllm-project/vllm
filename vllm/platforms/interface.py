@@ -1470,22 +1470,21 @@ class Platform:
         return False
 
     @classmethod
+    def supports_prompt_logprobs(cls) -> bool:
+        """Whether this platform's model runner computes prompt logprobs.
+
+        When False, both frontends reject `prompt_logprobs` and
+        `prompt_logprob_token_ids` with a client error.
+        """
+        return True
+
+    @classmethod
     def validate_request(
         cls,
         processed_inputs: "EngineInput",
         params: "SamplingParams | PoolingParams",
     ) -> None:
-        """Raises if this request is unsupported on this platform.
-
-        Called by the Python `InputProcessor`. The Rust frontend sends requests
-        to the engine directly, so with `VLLM_USE_RUST_FRONTEND` the engine core
-        calls it instead, on platforms that override it. At the engine core,
-        `processed_inputs` is rebuilt from the `EngineCoreRequest`: it has
-        `type`, `prompt_token_ids`, `prompt_embeds`, the `mm_*` fields and
-        `cache_salt`, but not frontend-only fields such as `prompt`. Raise
-        `VLLMValidationError` (or `ValueError`) to reject the request with a
-        client error.
-        """
+        """Raises if this request is unsupported on this platform."""
 
     def __getattr__(self, key: str):
         # Pickle checks dunder methods like __getstate__. If we return None
