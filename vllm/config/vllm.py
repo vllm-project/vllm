@@ -55,6 +55,7 @@ from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ParallelConfig
 from .profiler import ProfilerConfig
+from .quantization import ONLINE_QUANT_SHORTHAND_NAMES
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
 from .speculative import SpeculativeConfig
@@ -610,6 +611,19 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
+        model_config = self.model_config
+        if model_config is not None and (
+            model_config.quantization in ONLINE_QUANT_SHORTHAND_NAMES
+            or model_config.quantization_config is not None  # composed online
+        ):
+            # direct reload swaps online quant methods for checkpoint methods
+            transfer = self.weight_transfer_config
+            factors["reload"] = {
+                "mode": envs.VLLM_RELOAD_MODE,
+                "transfer": None if transfer is None else transfer.backend,
+                # the weight cache keeps the online methods
+                "load_format": self.load_config.load_format,
+            }
         if include_version:
             from vllm import __version__
 

@@ -57,7 +57,10 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     OnlineLMHeadMethodBase,
 )
 from vllm.model_executor.layers.quantization.online.loading import (
+    block_dims_fit,
     checkpoint_method,
+    has_checkpoint_counterpart,
+    keeps_online_methods,
 )
 from vllm.model_executor.layers.quantization.online.lut_b import (
     LutBOnlineMoEMethod,
@@ -503,6 +506,52 @@ class OnlineQuantizationConfig(QuantizationConfig):
             table,
         )
 
+    def _quantizes_on_load(self) -> bool:
+        """Under `auto`, whether this model's online layers take checkpoint
+        methods that quantize on load; decided per model from the config."""
+        from vllm.config import get_current_vllm_config_or_none
+        from vllm.model_executor.model_loader.reload.direct import (
+            direct_reload_enabled,
+        )
+
+        config = get_current_vllm_config_or_none()
+        if (
+            envs.VLLM_RELOAD_MODE != "auto"
+            or keeps_online_methods()
+            or config is None
+            # requantizes a checkpoint (a model's copy of an online config is fine)
+            or not isinstance(config.quant_config, OnlineQuantizationConfig)
+            # vision towers' widths are not checked below
+            or config.model_config.is_multimodal_model
+            or self.args.targets is not None
+            or config.parallel_config.enable_eplb  # its expert reload is layerwise
+            # engines without weight updates keep serving with the online methods
+            or config.weight_transfer_config is None
+            or not direct_reload_enabled()
+        ):
+            return False
+        for spec, table, is_moe in (
+            (self.args.linear, _ONLINE_LINEAR_METHODS, False),
+            (self.args.moe, _ONLINE_MOE_METHODS, True),
+        ):
+            if spec is None or spec.weight is None:
+                continue
+            default = getattr(table.get(spec.weight), "activation_quant_key", None)
+            if (
+                ("activation" in spec.fields_set and spec.activation != default)
+                or spec.hadamard_size is not None
+                or not has_checkpoint_counterpart(spec.weight, is_moe)
+                or (
+                    spec.weight == kFp8Static128BlockSym
+                    and not block_dims_fit(
+                        config.model_config.hf_text_config,
+                        config.parallel_config.tensor_parallel_size,
+                    )
+                )
+            ):
+                return False
+        return True
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
@@ -519,7 +568,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
             default = getattr(quant_method_cls, "activation_quant_key", None)
-            if envs.VLLM_RELOAD_MODE == "direct":
+            if envs.VLLM_RELOAD_MODE == "direct" and not keeps_online_methods():
                 method = checkpoint_method(layer, quant_spec, default)
                 if method is None:
                     raise NotImplementedError(
@@ -527,6 +576,16 @@ class OnlineQuantizationConfig(QuantizationConfig):
                         "VLLM_RELOAD_MODE=direct"
                     )
                 return method
+            if self._quantizes_on_load():
+                # direct reload quantizes on load through the checkpoint method;
+                # an unforeseen miss leaves this layer online: the model then
+                # fails at its first update, not at startup
+                try:
+                    method = checkpoint_method(layer, quant_spec, default)
+                except Exception:  # e.g. no kernel backend for its scheme
+                    method = None
+                if method is not None:
+                    return method
             kwargs = {}
             if quant_method_cls.accepts_activation_override:
                 kwargs["activation_quant_key"] = quant_spec.activation

@@ -81,6 +81,7 @@ def _interleave_gate_up_concat_to_pairs(
 class OpenAIPrivacyFilterForTokenClassification(nn.Module):
     is_pooling_model = True
     hf_to_vllm_mapper = GptOssForCausalLM.hf_to_vllm_mapper
+    reloads_online_quant_layerwise = True  # as gpt-oss
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

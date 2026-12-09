@@ -31,6 +31,7 @@ from vllm.config.kernel import KernelConfig
 from vllm.config.load import LoadConfig
 from vllm.config.model import ModelConfig
 from vllm.config.quantization import (
+    _ONLINE_SHORTHANDS,
     QUANT_KEY_NAMES,
     QuantizationConfigArgs,
     QuantSpec,
@@ -115,6 +116,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineMoEMethod,
     Fp8PtpcOnlineLinearMethod,
     Fp8PtpcOnlineMoEMethod,
+    OnlineLinearBase,
     _fp8_channel_scale,
     _fp8_quant_per_channel,
     _fp8_scale,
@@ -444,6 +446,43 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
     assert isinstance(method.quant_method, Mxfp4OnlineLinearMethod)
     assert method.quant_method.activation_quant_key is None
     assert method.size == 32
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["fits", "no-updates", "moe-only", "width-misfit", "gdn-misfit", "layer-misfit"],
+)
+@override_parallel_groups(SingleRankGroup())
+def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
+    """Under `VLLM_RELOAD_MODE=auto` with weight updates, online layers take
+    checkpoint methods (direct reload) only if the config lets every layer of
+    the model do so; a layer the config check misses stays online."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    # whole 128 blocks per shard for every *intermediate_size, also per entry
+    # of a per-layer list
+    shared = [1024, 1000] if case == "width-misfit" else 1024
+    default_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16,
+        quantization="online",
+        quantization_config=None,
+        hf_text_config=SimpleNamespace(
+            intermediate_size=1024,
+            shared_expert_intermediate_size=shared,
+            # GDN's merged b/a projection is this wide
+            linear_num_value_heads=32 if case == "gdn-misfit" else None,
+        ),
+        is_multimodal_model=False,
+    )
+    if case != "no-updates":
+        default_vllm_config.weight_transfer_config = SimpleNamespace(backend="ipc")
+    # MXFP4 has a checkpoint method for MoE layers only
+    scheme = "mxfp4" if case == "moe-only" else "fp8_per_block"
+    config = OnlineQuantizationConfig(_ONLINE_SHORTHANDS[scheme])
+    default_vllm_config.quant_config = config
+    # block FP8 needs whole blocks in all but the last merged shard
+    sizes = [64, 128] if case == "layer-misfit" else [128, 128]
+    layer = MergedColumnParallelLinear(256, sizes, quant_config=config, prefix="l")
+    assert isinstance(layer.quant_method, OnlineLinearBase) == (case != "fits")
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")

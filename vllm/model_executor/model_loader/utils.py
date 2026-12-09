@@ -99,7 +99,17 @@ def initialize_model(
     all_params = [param.name for param in signatures.parameters.values()]
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
-        with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+        from vllm.model_executor.layers.quantization.online.loading import (
+            keep_online_methods,
+        )
+
+        # classes that load some weights around their loaders keep the
+        # online methods, which those loads fill (layerwise reload)
+        flagged = getattr(model_class, "reloads_online_quant_layerwise", False)
+        with (
+            keep_online_methods() if flagged else nullcontext(),
+            set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix),
+        ):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             record_metadata_for_reloading(model)
             return model
@@ -438,8 +448,12 @@ def build_model_from_processed_weights(
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
     target_device, device_index = _load_device(load_config, vllm_config)
+    from vllm.model_executor.layers.quantization.online.loading import (
+        keep_online_methods,
+    )
+
     with set_default_torch_dtype(model_config.dtype):
-        with torch.device("meta"):
+        with torch.device("meta"), keep_online_methods():
             model = initialize_model(
                 vllm_config=vllm_config,
                 model_config=model_config,
