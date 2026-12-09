@@ -80,7 +80,7 @@ flowchart TD
     D["LiLiCorr drafter: 7 mask slots"] --> K["TreeHead: the 20 best tokens of each slot"]
     K --> H["TreeHeadNetwork: score every candidate under every parent"]
     H --> B["TreeHead: tree builder, root + 7 best nodes"]
-    B -->|parent of the 8 nodes| T[("TreeState<br/>owned by TreeVerifyState,<br/>an add-on of the model state")]
+    B -->|parent of the 8 nodes| T[("TreeState<br/>of the model state,<br/>a TreeVerifyMixin")]
     B -->|7 draft tokens, node order| R["runner: next step's 8 rows"]
   end
   subgraph VERIFY["next step: target forward (one FULL CUDA graph)"]
@@ -99,7 +99,7 @@ flowchart TD
 
 The tree head's runtime and the speculator live in
 `vllm/v1/worker/gpu/spec_decode/litetree/`. The tree state, the acceptance,
-the commit and the model-state add-on are not specific to LiteTree: they live
+the commit and the model-state mixin are not specific to LiteTree: they live
 in `vllm/v1/worker/gpu/spec_decode/tree_utils/`. The tree layers, their kernels
 and the head network are model code and live in
 `vllm/models/nemotron_h/nvidia/`. `tree_utils/` verifies trees for a

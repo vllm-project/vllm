@@ -29,9 +29,9 @@ entries of node `accepted_path[k]` to the places of row `k` of a chain, in
 place: the key/value slot of position `P + k`, the conv column of row `k`,
 state slot `k`. What is then behind row `num_accepted_drafts` (rejected
 nodes, old copies of moved ones) is unused, as the rejected drafts of a chain
-step are. The hosting model state runs the commit before its own
-post-processing: that and the next step find the accepted tokens where a
-chain step leaves them, and need no change.
+step are. The model state runs the commit before the post-processing of its
+base class: that and the next step find the accepted tokens where a chain
+step leaves them, and need no change.
 
 The moves copy raw bytes inside each cache, one launch per layer kind, and
 read `accepted_path` and `num_accepted_drafts` on the device. They are safe

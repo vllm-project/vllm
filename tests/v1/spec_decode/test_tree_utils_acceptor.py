@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sample-and-match acceptance of a draft tree: `accept_path`, the acceptor and
-the steps that `TreeVerifyState` makes tree steps. Results are node indices,
+the steps that `TreeVerifyMixin` makes tree steps. Results are node indices,
 token ids and recorded calls, so they are compared exactly. The tree kernels
 of the target are tested with the model (`tests/models/nemotron_h`)."""
 
@@ -28,20 +28,22 @@ from tests.models.nemotron_h.utils import (
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
 from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.tree_utils.acceptor import TreeAcceptor, accept_path
+from vllm.v1.worker.gpu.spec_decode.tree_utils.commit import KeyValueCommit, MambaCommit
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import (
     TreeState,
     chain_structure,
 )
-from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import TreeVerifyState
+from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import TreeVerifyMixin
 from vllm.v1.worker.gpu.states import RequestState
 
 VOCAB = 64
 # Its deepest root path, 0-2-3-5-7, is not a prefix of the node order.
 TREE = (-1, 0, 0, 2, 2, 3, 3, 5)
-# The acceptor and the add-on are tested on trees of this size: the server of
-# their tests drafts 7 tokens.
+# The acceptor and the model state are tested on trees of this size: the
+# server of their tests drafts 7 tokens.
 NUM_NODES = len(TREE)
 
 
@@ -128,7 +130,7 @@ def make_input_batch(
 
 
 class StandInMixer(nn.Module):
-    """A Mamba2 mixer as `TreeVerifyState` sees it: a tree layer with a
+    """A Mamba2 mixer as `TreeVerifyMixin` sees it: a tree layer with a
     conv-state and an SSM-state cache."""
 
     def __init__(self):
@@ -153,8 +155,8 @@ LAYERS = ("mixer", "attn")
 
 def make_server():
     """Server configuration and target model of one Mamba2 and one attention
-    layer, named `LAYERS`, as the fields that the model state and its add-on
-    read."""
+    layer, named `LAYERS`, as the fields that the tree verification of the
+    model state reads."""
     model = nn.Module()
     model.mixer = StandInMixer()
     model.attn = StandInAttention()
@@ -167,6 +169,16 @@ def make_server():
         ),
     )
     return vllm_config, model
+
+
+def make_model_state(model_state_cls=TreeVerifyMixin):
+    """A model state of the server of `make_server`, without its constructor:
+    the fields that its tree verification reads."""
+    model_state = object.__new__(model_state_cls)
+    model_state.vllm_config, model_state.model = make_server()
+    model_state.device = torch.device("cpu")
+    model_state.bind_tree_layers()
+    return model_state
 
 
 @requires_cuda
@@ -398,9 +410,8 @@ def test_tree_step_is_the_uniform_decode_of_one_request(
     so it is set with the runner's rule for that graph, and a tree step
     without a draft tree is verified as the chain. `prepared` is the tree
     handed to `TreeState.prepare_step`, None on a step that is no tree step."""
-    vllm_config, model = make_server()
-    tree_verify = TreeVerifyState(vllm_config, model, torch.device("cpu"))
-    tree = tree_verify.tree
+    model_state = make_model_state()
+    tree = model_state.tree
     tree.parent.copy_(torch.tensor([TREE]))
     tree.commit_pending = True
     # Per call of `TreeState.prepare_step`: the tree and the argument.
@@ -414,7 +425,7 @@ def test_tree_step_is_the_uniform_decode_of_one_request(
 
     # The slot mappings of the step, as for a cache group per layer.
     slot_mappings = torch.zeros((len(LAYERS), num_rows), dtype=torch.int64)
-    tree_verify.record_step(
+    model_state.record_tree_step(
         input_batch, dict.fromkeys(layers_with_metadata), slot_mappings
     )
 
@@ -424,3 +435,67 @@ def test_tree_step_is_the_uniform_decode_of_one_request(
     assert prepared_calls == (
         [([list(prepared)], input_batch.seq_lens)] if prepared else []
     )
+
+
+def test_hooks_record_the_step_and_commit_it_before_the_base(monkeypatch):
+    """The hooks of the mixin that call the model state behind it.
+    `prepare_attn` returns the metadata that the base built and records the
+    tree step. `postprocess_state` then runs the commits of a pending step
+    before the base, with that metadata and with the slot mappings that
+    `prepare_attn` was given: the commit reads the slots at the address of
+    that tensor."""
+    base_metadata = dict.fromkeys(LAYERS)
+    # The commits and the base's `postprocess_state`, in the order they run.
+    events = []
+
+    class BaseState(DefaultModelState):
+        """The model state that the mixin is placed before, as far as the
+        two hooks in which the mixin calls it."""
+
+        def prepare_attn(self, *args, **kwargs):
+            return base_metadata
+
+        def postprocess_state(self, *args, **kwargs):
+            events.append(("postprocess_state",))
+
+    class ModelState(TreeVerifyMixin, BaseState):
+        """The bases in the order of those of the model state of Nemotron-H."""
+
+    model_state = make_model_state(ModelState)
+    tree = model_state.tree
+    # The tables of the tree and the moves of the commits are kernels.
+    monkeypatch.setattr(TreeState, "prepare_step", lambda self, seq_lens: None)
+    for commit_cls in (KeyValueCommit, MambaCommit):
+        monkeypatch.setattr(
+            commit_cls,
+            "commit",
+            lambda self, *step: events.append((type(self).__name__, *step)),
+        )
+    input_batch = make_input_batch([0] * NUM_NODES, 500, torch.device("cpu"))
+    slot_mappings = torch.zeros((len(LAYERS), NUM_NODES), dtype=torch.int64)
+
+    attn_metadata = model_state.prepare_attn(
+        input_batch, CUDAGraphMode.FULL, (), slot_mappings, [], SimpleNamespace()
+    )
+
+    assert attn_metadata is base_metadata
+    assert tree.active
+    # Nothing is committed before the acceptor accepted a path.
+    assert not events
+
+    # What the acceptor does when it accepted a path of the tree.
+    tree.commit_pending = True
+    model_state.postprocess_state(
+        input_batch.idx_mapping, torch.ones(1, dtype=torch.int32)
+    )
+
+    assert not tree.commit_pending
+    # The key/value rows, then the Mamba2 states, then the base.
+    assert [name for name, *_ in events] == [
+        "KeyValueCommit",
+        "MambaCommit",
+        "postprocess_state",
+    ]
+    for _, *step in events[:2]:
+        assert step[0] is base_metadata
+        assert step[1] is slot_mappings
