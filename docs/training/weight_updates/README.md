@@ -7,6 +7,7 @@ vLLM provides a pluggable weight update system for synchronizing model weights f
 | Topic | Document | Key Flags / Concepts |
 | --- | --- | --- |
 | **Trainer without importing vLLM (HTTP-only)** | [Trainer Without Importing vLLM](#trainer-without-importing-vllm-http-only) | `VLLM_SERVER_DEV_MODE=1`, [NCCL](engines/nccl.md#trainer-without-vllm-over-http) & [IPC](engines/ipc.md#trainer-without-vllm-over-http) wire contracts |
+| **Trainer in the same process (colocated `LLM`)** | [Trainer in the Same Process](#trainer-in-the-same-process) | `LLM.reload_weights`, `VLLM_ENABLE_V1_MULTIPROCESSING=0` |
 | **In-place reload (default)** | [Direct Weight Reload](direct_reload.md) | `VLLM_RELOAD_MODE=auto`, Refused Configurations, online quantization |
 | **Layerwise reload & QeRL** | [Layerwise (Re)loading](layerwise.md) | `VLLM_RELOAD_MODE=layerwise`, online quantization, CUDA graph preservation |
 | **Correctness verification** | [Weight Checker](weight_checker.md) | SHA-256 parameter digest verification across ranks |
@@ -135,6 +136,40 @@ Key invariants when driving NCCL directly over HTTP:
 
 - **Concurrency**: send `/init_weight_transfer_engine` and `/update_weights` in the background while the trainer joins/broadcasts on NCCL, otherwise both sides deadlock.
 - **Warm-up**: immediately after init, issue a matching `all_reduce` (sum) of `torch.zeros(1)` (`float32`) before any weight broadcast.
+
+### Trainer in the Same Process
+
+A trainer that runs `LLM` in its own process, with the worker in that process
+too (`VLLM_ENABLE_V1_MULTIPROCESSING=0` and the `uni` or `external_launcher`
+executor backend), needs no transfer engine. `LLM.reload_weights` loads
+checkpoint-format tensors in place and resets the prefix (KV) cache, the KV
+connector's cache and the encoder and multi-modal caches, so no output is
+computed from the old weights:
+
+```python
+os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+llm = LLM(model="my-model")
+
+for step in range(num_steps):
+    train_one_step(model)
+    llm.reload_weights(weights_iterator=model.named_parameters())
+    outputs = llm.generate(prompts, sampling_params)
+```
+
+Under `torchrun`, `distributed_executor_backend="external_launcher"` gives each
+rank its own engine, and every rank passes the full tensors.
+
+One call is one full update. The iterator is consumed once and in order, and
+each tensor is copied or written into its parameter before the next one is
+pulled, so a trainer may gather one sharded parameter at a time into a buffer
+it reuses. Post-load processing finishes inside the call. With direct reload, a
+model whose `load_weights` collects the whole iterator first (some pooling and
+audio encoders) holds every tensor until it has them all.
+
+It raises before changing anything while a request is unfinished or while the
+weights sleep: after `sleep(level=2)`, call `wake_up(tags=["weights"])`, reload,
+then `wake_up(tags=["kv_cache"])`. With the engine core in another process it
+takes `weights_path` only.
 
 ## Where Each Setting Lives
 

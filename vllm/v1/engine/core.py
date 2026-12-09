@@ -7,7 +7,7 @@ import signal
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Generator, Sequence, Sized
+from collections.abc import Callable, Generator, Iterable, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
@@ -20,6 +20,7 @@ from typing import Any, TypeVar, cast, get_args
 
 import msgspec
 import pydantic
+import torch
 import zmq
 
 import vllm.envs as envs
@@ -109,7 +110,7 @@ from vllm.v1.engine.utils import (
     SignalCallback,
     get_physical_gpu_ids_for_local_dp_rank,
 )
-from vllm.v1.executor import Executor
+from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     FT_UTILITY_METHOD,
     EngineCoreSentinel,
@@ -133,6 +134,13 @@ logger = init_logger(__name__)
 HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
+
+WEIGHTS_ITERATOR_NEEDS_INPROC_WORKER = (
+    "reload_weights(weights_iterator=...) needs the worker in this process: "
+    "VLLM_ENABLE_V1_MULTIPROCESSING=0 with the 'uni' or 'external_launcher' "
+    "executor backend. Otherwise pass weights_path, or send the weights through "
+    "a weight transfer backend such as 'nccl' or 'ipc'."
+)
 
 
 class EngineCore:
@@ -1298,6 +1306,62 @@ class EngineCore:
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload the weights in place and reset every cache computed with the
+        old ones (prefix KV, KV connector, multi-modal and encoder caches).
+
+        Raises before any change while a request is unfinished, while the
+        weights are asleep, with more than one data-parallel rank, or when
+        `weights_iterator` cannot reach the workers.
+        """
+        if weights_iterator is not None and weights_path is not None:
+            raise ValueError("Pass weights_iterator or weights_path, not both.")
+        if weights_iterator is not None and not isinstance(
+            self.model_executor, UniProcExecutor
+        ):
+            raise ValueError(WEIGHTS_ITERATOR_NEEDS_INPROC_WORKER)
+        if self.vllm_config.parallel_config.data_parallel_size > 1:
+            raise RuntimeError("reload_weights() supports one data-parallel rank.")
+        # Counts queued requests too, unlike has_unfinished_requests() when paused.
+        if any(self.scheduler.get_request_counts()):
+            raise RuntimeError(
+                "Cannot reload weights while requests are unfinished: their KV "
+                "cache was computed with the old weights. Let them finish or "
+                "abort them first."
+            )
+        if "weights" in self.model_executor.sleeping_tags:
+            raise RuntimeError(
+                "Cannot reload weights while they are asleep; wake them up first "
+                "with wake_up(tags=['weights'])."
+            )
+        # Async scheduling can leave a step in flight after the last request
+        # finished; it must not run into the weight update.
+        while self.batch_queue:
+            _, model_executed = self.step_fn()
+            self.post_step(model_executed)
+        self.model_executor.collective_rpc("synchronize_device")
+        # Resetting first leaves no entry computed with the old weights even if
+        # the reload fails, and lets the update borrow the emptied KV cache.
+        self._reset_caches()
+        kv_cache_reclaimable = self._kv_cache_reclaimable
+        self._set_kv_cache_reclaimable(True)
+        try:
+            self.model_executor.collective_rpc(
+                "reload_weights",
+                kwargs={
+                    "weights_iterator": weights_iterator,
+                    "weights_path": weights_path,
+                    "is_checkpoint_format": is_checkpoint_format,
+                },
+            )
+        finally:
+            self._set_kv_cache_reclaimable(kv_cache_reclaimable)
 
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version

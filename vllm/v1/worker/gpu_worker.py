@@ -686,6 +686,9 @@ class Worker(WorkerBase):
         weights_path: str | None = None,
         is_checkpoint_format: bool = True,
     ) -> None:
+        if self._weight_update_active:
+            # It would also clear the session's incomplete mark.
+            raise RuntimeError("Cannot reload weights during a weight update")
         # Kernel-format weights are copied into place, needing no room.
         kv_cache_loan = (
             kv_cache_lent_for_weight_update(
@@ -698,9 +701,12 @@ class Worker(WorkerBase):
             else nullcontext()
         )
         with kv_cache_loan, set_current_vllm_config(self.vllm_config):
+            # A reload that raises may have written part of the weights.
+            self._incomplete_weight_updates.add(False)
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+        self._incomplete_weight_updates.discard(False)
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update
