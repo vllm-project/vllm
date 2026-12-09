@@ -382,12 +382,9 @@ def aiter_mxfp4_extra_kwargs(
             "bias1": quant_config.w1_bias,
             "bias2": quant_config.w2_bias,
         }
-        if not separated:
-            if moe_config.activation == MoEActivation.SITU:
-                q_dtype_a = None
-            elif quant_config.deferred_activation_key == kMxfp8Dynamic:
-                # MoRI EPv1 already quantized the activations before dispatch.
-                q_dtype_a = kMxfp8Dynamic.dtype
+        if not separated and quant_config.deferred_activation_key == kMxfp8Dynamic:
+            # MoRI EPv1 already quantized the activations before dispatch.
+            q_dtype_a = kMxfp8Dynamic.dtype
     elif not quant_config.use_mxfp4_w4a4:
         return {}
 

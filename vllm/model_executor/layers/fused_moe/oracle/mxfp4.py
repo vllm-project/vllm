@@ -211,19 +211,35 @@ AITER_FLYDSL_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4,
 )
 
-# `AiterMxfp4Experts` on the interleaved a16w4 layout; only the activation
-# dtype they run differs (`quant_dtype_a`).
+# `AiterMxfp4Experts` using `GateMode.INTERLEAVE`.
 AITER_INTERLEAVED_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.AITER_MXFP4_BF16,
     Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
     Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
 )
 
-# Both use the native separated W4A4 layout outside the SiTUv2 path.
+# `AiterMxfp4Experts` using `GateMode.SEPARATED`.
 AITER_SEPARATED_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
     Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
 )
+
+
+def _aiter_mxfp4_internal_activation_quant(
+    backend: Mxfp4MoeBackend,
+    activation: MoEActivation | None,
+    use_mxfp4_w4a4_dsv4: bool,
+) -> bool:
+    """Whether vLLM hands AITER unquantized activations, which AITER quantizes
+    to the backend's dtype (`q_dtype_a`) inside its kernel. These backends share
+    the AITER-shuffled weight layout, 128 alignment and the W4A16 quant config.
+    Native W4A4 (`AITER_MXFP4_MXFP4` otherwise) instead takes activations
+    quantized to MXFP4 by vLLM (MoRI EPv1) on the CK W4A4 layout."""
+    return backend in AITER_INTERLEAVED_MXFP4_BACKENDS or (
+        backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+        and (activation == MoEActivation.SITU or use_mxfp4_w4a4_dsv4)
+    )
+
 
 # Backends that share the same TRTLLM weight format
 TRTLLM_BACKENDS = (
@@ -1156,13 +1172,10 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         # (moe_intermediate 3072; e.g. 384/partition at TP8). Align to 128
         # rather than the generic ROCm 256 round-up, which would inflate
         # weights and OOM.
-        aiter_uses_128 = backend in (
-            *AITER_INTERLEAVED_MXFP4_BACKENDS,
-            *AITER_FLYDSL_MXFP4_BACKENDS,
-        ) or (
-            backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
-            and (activation == MoEActivation.SITU or use_separated_a4w4)
+        aiter_internal_quant = _aiter_mxfp4_internal_activation_quant(
+            backend, activation, use_separated_a4w4
         )
+        aiter_uses_128 = aiter_internal_quant or backend in AITER_FLYDSL_MXFP4_BACKENDS
 
         # matmul_ogs uses block_k=128 for MXFP4 on pre-CDNA4 GPUs.
         # CDNA4's F16xMXFP4 configuration uses block_k=256.
@@ -1170,9 +1183,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
             backend == Mxfp4MoeBackend.TRITON_UNFUSED and get_cdna_version() != 4
         )
         aiter_w4a4 = (
-            backend in AITER_SEPARATED_MXFP4_BACKENDS
-            and activation != MoEActivation.SITU
-            and not use_separated_a4w4
+            backend in AITER_SEPARATED_MXFP4_BACKENDS and not aiter_internal_quant
         )
 
         intermediate_alignment = (
@@ -2105,9 +2116,8 @@ def convert_weight_to_mxfp4_moe_kernel_format(
 
         return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
-    elif mxfp4_backend in AITER_INTERLEAVED_MXFP4_BACKENDS or (
-        mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
-        and (activation == MoEActivation.SITU or use_separated_a4w4)
+    elif _aiter_mxfp4_internal_activation_quant(
+        mxfp4_backend, activation, use_separated_a4w4
     ):
         # Initially introduced for DeepSeekV4
 
@@ -2432,9 +2442,8 @@ def make_mxfp4_moe_quant_config(
     aiter_internal_a4w4 = (
         mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
         and moe_config is not None
-        and (
-            moe_config.use_mxfp4_w4a4_dsv4
-            or moe_config.activation == MoEActivation.SITU
+        and _aiter_mxfp4_internal_activation_quant(
+            mxfp4_backend, moe_config.activation, moe_config.use_mxfp4_w4a4_dsv4
         )
     )
 
