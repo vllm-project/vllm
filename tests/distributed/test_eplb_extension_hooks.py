@@ -705,12 +705,10 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
     waiting, release = threading.Event(), threading.Event()
     plans = []
 
-    class DeviceEvent:
-        def record(self, stream=None):
-            pass
-
+    class FailingDeviceEvent(torch.Event):
         def wait(self, stream=None):
-            if wait_fails and not waiting.is_set():
+            super().wait(stream)
+            if not waiting.is_set():
                 waiting.set()
                 assert release.wait(10)
                 raise RuntimeError("injected device wait failure")
@@ -720,7 +718,8 @@ def test_async_eplb_keeps_original_rearrangement_epoch(
             plans.append(stats)
             return old_global_expert_indices.flip(-1)
 
-    monkeypatch.setattr(torch, "Event", DeviceEvent)
+    if wait_fails:
+        monkeypatch.setattr(torch, "Event", FailingDeviceEvent)
     state = _State(Policy())
     state.parallel_config.enable_fault_tolerance = True
     state.is_async = True
