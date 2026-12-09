@@ -21,12 +21,13 @@ from vllm.logger import init_logger
 
 from .data import PeerMemory
 from .native import PlacementReplica, description
+from .transport import transport_loader
 
 logger = init_logger(__name__)
 
 RDMA_LEASE_MS = 30000
 IPC_LEASE_MS = 1000
-MIN_GAIN_PAGES = 4
+MIN_GAIN_BLOCKS = 4
 
 
 def rebuild_sliding_window_enabled(options: dict[str, Any]) -> bool:
@@ -53,9 +54,11 @@ class Domain:
     role: str = "full"
     rdma_transport: str | None = None
     protected_cap_blocks: int | None = None
-    lease_ms: int = RDMA_LEASE_MS
     timeout_s: float = 1.0
-    min_gain_pages: int = MIN_GAIN_PAGES
+
+    @property
+    def lease_ms(self) -> int:
+        return RDMA_LEASE_MS if self.instance_id else IPC_LEASE_MS
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "Domain":
@@ -108,13 +111,7 @@ class Domain:
         if not math.isfinite(result.timeout_s) or result.timeout_s <= 0:
             raise ValueError("Peer L1 read_timeout_s must be finite and positive")
         if result.rdma_transport is not None:
-            from .transport import TRANSPORTS
-
-            if result.rdma_transport not in TRANSPORTS:
-                raise ValueError(
-                    f"Unknown RDMA transport {result.rdma_transport!r}; "
-                    f"choose from {list(TRANSPORTS)}"
-                )
+            transport_loader(result.rdma_transport)
         configured = (
             result.instance_id
             or result.compatibility_id
@@ -181,7 +178,6 @@ def compatible(local: PeerMemory, remote: PeerMemory) -> bool:
         and local.kv_compatibility_id == remote.kv_compatibility_id
         and local.compatibility == remote.compatibility
         and local.hash_settings == remote.hash_settings
-        and "rdma" in remote.session_kinds
         and remote.rdma
         and local.rdma_transport == remote.rdma_transport
         and remote.num_blocks > 1

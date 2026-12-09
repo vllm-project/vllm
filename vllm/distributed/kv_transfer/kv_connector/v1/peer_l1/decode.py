@@ -88,7 +88,6 @@ class DecodeCacheOrder:
         for block, key, redundant, hint in zip(
             blocks, keys, flags, hint_keys, strict=True
         ):
-            assert key is not None
             self.forget(block)
             entry = _Idle(block, key, hint)
             self._idle[block.block_id] = entry

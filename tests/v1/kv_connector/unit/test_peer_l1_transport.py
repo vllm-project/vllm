@@ -40,7 +40,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     peer_key,
     release_grant,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.stats import PeerL1Stats
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transport import (
     PeerReadTransport,
     ReadState,
@@ -334,7 +333,6 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
         replace(domain, rdma_transport="fake"),
         storage,
         member,
-        PeerL1Stats(),
     )
     mover.submit(read, lambda: True)
     assert isinstance(mover.transport, FakeTransport)
@@ -351,7 +349,6 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
         replace(domain, rdma_transport="fake"),
         storage,
         member,
-        PeerL1Stats(),
     )
     empty.close()
     assert empty in rdma._PROCESS_LIFETIME and empty.storage is storage
@@ -454,7 +451,6 @@ def test_full_rdma_queue_fails_request_without_endpoint_penalty(receive, monkeyp
         Domain(host="127.0.0.1", credential=credential, rdma_transport="fake"),
         torch.UntypedStorage(128),
         member,
-        PeerL1Stats(),
     )
     try:
         # The first receive blocks setup and leaves the I/O queue available to fill.

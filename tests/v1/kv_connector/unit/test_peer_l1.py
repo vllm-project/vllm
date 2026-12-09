@@ -49,6 +49,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     Grant,
     NativeOwnerChannel,
     OwnerBusy,
+    OwnerTransportError,
     peer_key,
     release_grant,
 )
@@ -425,15 +426,12 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
             f"composed/{uuid4().hex}",
             88,
             "test",
-            0,
             "same",
             cache.num_blocks,
             ((),),
             {},
         )
-        remote = replace(
-            local, rank=1, endpoint=owner.endpoint, epoch=owner.epoch, device=1
-        )
+        remote = replace(local, rank=1, endpoint=owner.endpoint, epoch=owner.epoch)
         connector.set_xfer_handshake_metadata(
             {
                 0: MultiKVConnectorHandshakeMetadata(
@@ -653,8 +651,7 @@ def test_peer_copy_ranges_with_unequal_pools(
     def describe(cache, rank):
         config.parallel_config.data_parallel_rank = rank
         return replace(
-            worker.memory_description(config, cache, domain, rank),
-            session_kinds=("rdma",),
+            worker.memory_description(config, cache, domain),
             rdma=b"test memory",
             rdma_transport="test",
         )
@@ -788,19 +785,18 @@ def test_owner_restart_clears_old_replica_epoch_and_rejects_old_grants(
         try:
             replacement.publish([key], [2])
             wait_until(lambda: not replica.query([key])[0, 0])
-            assert channel.acquire_exact([key]) is None
+            with pytest.raises(OwnerTransportError):
+                channel.acquire_exact([key])
             current = NativeOwnerChannel(
                 replacement.endpoint, replacement.epoch, channel.reader, cleanup
             )
             grant = current.acquire_exact([key])
             assert grant is not None
             if queued:
-                assert (
+                with pytest.raises(OwnerTransportError):
                     channel.acquire_exact(
                         [key], defer=True, sequence=pending.value.sequence
                     )
-                    is None
-                )
                 channel.cancel_unsubmitted(pending.value.sequence)
             assert replacement.refs == 1
             current.cancel_unsubmitted(grant.sequence)
@@ -877,7 +873,8 @@ def test_idle_owner_applies_late_cleanup_to_real_pool(scheduler_resources, withh
 def test_peer_release_orders_only_newly_free_source_rows(
     adaptive_peer, consumed, local_ref
 ):
-    peer, pool, channel = adaptive_peer(32, 2)
+    peer, manager, channel = adaptive_peer(32, 2)
+    pool = manager.block_pool
     (block, ordinary), keys = _publish_blocks(peer, pool, 2)
     empty = pool.free_block_queue.get_all_free_blocks()
     pool.free_blocks([ordinary])
@@ -978,7 +975,7 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
         )
         stack.callback(owner.close)
         owner_member = PeerMemory(
-            99, owner.endpoint, 99, "test", 0, "same", 512, ((),), {}
+            99, owner.endpoint, 99, "test", "same", 512, ((),), {}
         )
         readers = []
         for rank in range(7):
@@ -998,7 +995,6 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
                 f"vllm-peer-l1/reader/{uuid4().hex}",
                 rank + 1,
                 "test",
-                0,
                 "same",
                 32,
                 ((),),
@@ -1188,7 +1184,8 @@ def test_peer_stats_survive_msgpack_and_reach_prometheus():
 def test_adaptive_window_preserves_multigroup_allocation(
     adaptive_peer, free, maximum, in_use
 ):
-    peer, pool, channel = adaptive_peer(free, maximum)
+    peer, manager, channel = adaptive_peer(free, maximum)
+    pool = manager.block_pool
     effective = min(maximum, free // 9)
     assert peer.admission_reserve() == effective
     # Publish before the test window, then return rows to the queue head.
@@ -1229,7 +1226,8 @@ def test_adaptive_window_preserves_multigroup_allocation(
 
 
 def test_batch_eviction_withholds_only_pinned_rows_in_pool_order(adaptive_peer):
-    peer, pool, channel = adaptive_peer(300, 32)
+    peer, manager, channel = adaptive_peer(300, 32)
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(peer, pool, 130)
     pool.free_blocks(blocks, evict_first=True)
     pinned = (0, 64, 129)
@@ -1249,7 +1247,8 @@ def test_batch_eviction_withholds_only_pinned_rows_in_pool_order(adaptive_peer):
 
 
 def test_pinned_in_use_invalidation_adopts_a_pool_lease(adaptive_peer):
-    peer, pool, channel = adaptive_peer(100, 10)
+    peer, manager, channel = adaptive_peer(100, 10)
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(peer, pool, 1)
     block = blocks[0]
     grant = channel.acquire_exact(keys)
@@ -1280,7 +1279,8 @@ def test_deferred_free_rows_keep_half_the_owner_headroom(
         OwnerDeferred,
     )
 
-    source, pool, channel = adaptive_peer(free, maximum)
+    source, manager, channel = adaptive_peer(free, maximum)
+    pool = manager.block_pool
     count = (free - fast_rows) // 2
     blocks, keys = _publish_blocks(source, pool, fast_rows + count + 1)
     pool.free_blocks(blocks)
@@ -1315,7 +1315,8 @@ def test_deferred_queue_blocks_reset_until_cancelled(adaptive_peer):
         OwnerDeferred,
     )
 
-    source, pool, channel = adaptive_peer(100, 10)
+    source, manager, channel = adaptive_peer(100, 10)
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(source, pool, 11)
     pool.free_blocks(blocks)
     source.build()
@@ -1340,7 +1341,8 @@ def test_deferred_acquire_revalidates_keys_at_absorb(adaptive_peer):
         OwnerDeferred,
     )
 
-    source, pool, channel = adaptive_peer(100, 10)
+    source, manager, channel = adaptive_peer(100, 10)
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(source, pool, 11)
     with pytest.raises(OwnerDeferred) as pending:
         channel.acquire_exact(keys, defer=True)
@@ -1357,7 +1359,8 @@ def test_deferred_enqueue_wakes_and_revalidates_after_snapshot(adaptive_peer):
         OwnerDeferred,
     )
 
-    source, pool, channel = adaptive_peer(100, 10)
+    source, manager, channel = adaptive_peer(100, 10)
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(source, pool, 11)
     wake = threading.Event()
     source.set_engine_wakeup(wake.set)
@@ -1538,7 +1541,8 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
             description(a.endpoint, 0, members=True)
         unauthorized = NativeOwnerChannel(a.endpoint, a.epoch, 999, CleanupQueue())
         try:
-            assert unauthorized.acquire_exact([key]) is None
+            with pytest.raises(OwnerTransportError):
+                unauthorized.acquire_exact([key])
         finally:
             unauthorized.cleanup.close()
         grant = NativeOwnerChannel(
@@ -1575,7 +1579,7 @@ def test_resolver_rejects_incompatible_or_inconsistent_members(tcp_members, diff
     owner, member = create()
     local = replace(member, instance_id="reader")
     if difference == "sessions":
-        member = replace(member, session_kinds=("ipc",), rdma=b"")
+        member = replace(member, rdma=b"")
     if difference in ("schema", "hello", "partial", "sessions"):
         owner.describe(
             msgspec.json.encode(member),
@@ -2113,7 +2117,6 @@ def test_quarantine_budget_stops_rdma_but_preserves_ipc_and_recovers_on_drain(
         (False, "hash_settings"),
         (False, "compatibility"),
         (True, "instance_id"),
-        (True, "restart_group"),
         (False, "kv_compatibility_id"),
         (False, "role"),
     ],
@@ -2157,9 +2160,7 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
                 control_port=28500,
             )
         )
-        members.append(
-            memory_description(config, cache, Domain.from_options(options), rank)
-        )
+        members.append(memory_description(config, cache, Domain.from_options(options)))
     if field is not None:
         members[1] = replace(
             members[1], **{field: "decode" if field == "role" else "different"}
@@ -2175,7 +2176,6 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
         assert {m.instance_id for m in agreed} == {
             "deployment_dp7" if explicit else members[0].instance_id
         }
-        assert {m.restart_group for m in agreed} == {agreed[0].instance_id}
         assert [m.endpoint for m in agreed] == [m.endpoint for m in members]
 
 
@@ -2650,7 +2650,6 @@ def native_dp_credential_rank(rank, rendezvous, endpoint_prefix):
             f"{endpoint_prefix}/{rank}",
             rank + 37,
             socket.gethostname(),
-            rank,
             "geometry",
             128,
             ((),),
@@ -2728,7 +2727,7 @@ def test_native_credential_bootstrap(case, request, tmp_path):
             exchange_handshake,
         )
 
-        member = PeerMemory(0, "bootstrap", 37, "host", 0, "geometry", 128, ((),), {})
+        member = PeerMemory(0, "bootstrap", 37, "host", "geometry", 128, ((),), {})
         first = exchange_handshake(member, b"", implicit=True)
         second = exchange_handshake(member, b"", implicit=True)
         assert len(first.credential) == 32 and first.credential != second.credential
@@ -2783,7 +2782,7 @@ def test_native_credential_bootstrap(case, request, tmp_path):
         cache = get_kv_cache_config_from_groups(
             base.config, base.cache.kv_cache_groups, base.cache.num_blocks
         )
-        local = memory_description(base.config, cache, Domain(), 0)
+        local = memory_description(base.config, cache, Domain())
         try:
             if not with_credential:
                 with pytest.raises(
@@ -3054,7 +3053,7 @@ def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
     create, _, _, auth, replace = tcp_members
     first, old = create()
     stable, member = create()
-    member = replace(member, instance_id="stable", restart_group="stable")
+    member = replace(member, instance_id="stable")
     stable.describe(
         msgspec.json.encode(member),
         msgspec.json.encode(Manifest(1, "stable", (member,), 1)),
@@ -3413,7 +3412,7 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
         reader.bind(manager)
         members = [
             PeerMemory(
-                0, f"reader/{uuid4().hex}", 37, "local", 0, "same", 32, ((), ()), {}
+                0, f"reader/{uuid4().hex}", 37, "local", "same", 32, ((), ()), {}
             ),
             *(
                 PeerMemory(
@@ -3421,7 +3420,6 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
                     owner.endpoint,
                     owner.epoch,
                     host,
-                    rank,
                     "same",
                     128,
                     ((), ()),
@@ -3494,10 +3492,10 @@ def test_allocate_slots_reclaims_unused_peer_credits(
     from tests.v1.core.test_prefix_caching import make_request
     from vllm.utils.hashing import sha256
 
-    peer, pool, _ = adaptive_peer(
+    peer, manager, _ = adaptive_peer(
         free, maximum, max_model_len=16 * rows, watermark=watermark / (free + 1)
     )
-    manager = peer._manager
+    pool = manager.block_pool
     initial = min(maximum, free // 9)
     assert manager.watermark_blocks == watermark
     assert pool.get_num_free_blocks() == free - initial

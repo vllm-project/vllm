@@ -355,9 +355,10 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
 def test_decode_admission_loss_stays_bounded_across_window_recomputation(
     adaptive_peer, free, window, cap, absorb_before_alloc
 ):
-    peer, pool, channel = adaptive_peer(
+    peer, manager, channel = adaptive_peer(
         free, window, role="decode", protected_cap_blocks=cap
     )
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(peer, pool, free - window)
     pool.free_blocks(blocks)
     peer.build()
@@ -395,7 +396,10 @@ def test_decode_finishes_wake_once_per_maintenance_step(adaptive_peer):
 
 
 def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_peer):
-    peer, pool, channel = adaptive_peer(100, 10, role="decode", protected_cap_blocks=20)
+    peer, manager, channel = adaptive_peer(
+        100, 10, role="decode", protected_cap_blocks=20
+    )
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(peer, pool, 1)
     pool.free_blocks(blocks)
     request = make_request("gate", list(range(17)), 16, sha256)
@@ -529,9 +533,7 @@ def decode_prefill_peer(scheduler_resources, tcp_members, monkeypatch, request):
     source, member = create(window=512)
     reserved, local = create(epoch=991, window=512)
     reserved.close()
-    local = replace_member(
-        local, instance_id="decode", restart_group="decode", role="decode"
-    )
+    local = replace_member(local, instance_id="decode", role="decode")
     config = deepcopy(base.config)
     config.kv_transfer_config.kv_connector_extra_config.update(
         role="decode",
@@ -838,7 +840,6 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
             f"window-reader/{uuid4().hex}",
             2,
             "host",
-            0,
             "same",
             cache.num_blocks,
             tuple(() for _ in groups),
@@ -928,10 +929,10 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
 
 
 def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_peer):
-    peer, pool, channel = adaptive_peer(
+    peer, manager, channel = adaptive_peer(
         90, 10, max_model_len=80 * 16, role="decode", protected_cap_blocks=20
     )
-    manager = peer._manager
+    pool = manager.block_pool
     blocks, keys = _publish_blocks(peer, pool, 6)
     pool.free_blocks(blocks, evict_first=True)
     peer.build()

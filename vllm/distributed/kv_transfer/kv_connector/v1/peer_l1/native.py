@@ -403,7 +403,7 @@ class PlacementReplica:
 
     def __init__(self, peers: list[tuple[str, int, int]], *, credential: bytes = b""):
         self._lib = library()
-        self._peers = peers
+        self._num_peers = len(peers)
         endpoints = (ctypes.c_char_p * len(peers))(
             *(endpoint.encode() for endpoint, _, _ in peers)
         )
@@ -435,7 +435,7 @@ class PlacementReplica:
         """
         identities = key_array(keys)
         short = np.ascontiguousarray(identities[:, 0])
-        result = np.empty((len(keys), len(self._peers)), dtype=np.uint8)
+        result = np.empty((len(keys), self._num_peers), dtype=np.uint8)
         self._lib.l1_replica_query(
             self._handle, short.ctypes.data, len(keys), result.ctypes.data
         )
@@ -450,11 +450,11 @@ class PlacementReplica:
         starts = np.ascontiguousarray(starts, dtype=np.int64)
         if not keys or not peers:
             return np.full(len(peers), -1, dtype=np.int64)
-        if len(self._peers) > 64:
+        if self._num_peers > 64:
             missing = self.query(keys)[:, peers] == 0
             return np.where(missing.any(axis=0), starts[missing.argmax(axis=0)], -1)
         short = np.ascontiguousarray(key_array(keys)[:, 0])
-        result = np.full(len(self._peers), -1, dtype=np.int64)
+        result = np.full(self._num_peers, -1, dtype=np.int64)
         self._lib.l1_replica_first_misses(
             self._handle,
             short.ctypes.data,

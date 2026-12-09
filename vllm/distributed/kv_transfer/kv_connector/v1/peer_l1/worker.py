@@ -35,7 +35,7 @@ from .ranges import (
     cache_geometry,
     expand_geometry,
 )
-from .registry import IPC_LEASE_MS, Domain
+from .registry import Domain
 from .session import Grant, release_grant
 from .stats import PeerL1Stats
 
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 
 def memory_description(
-    config: VllmConfig, cache: KVCacheConfig, domain: Domain, device: int
+    config: VllmConfig, cache: KVCacheConfig, domain: Domain
 ) -> PeerMemory:
     """Describe rank-local memory without opening or importing device handles."""
     transfer = config.kv_transfer_config
@@ -79,7 +79,6 @@ def memory_description(
         else f"vllm-peer-l1/{instance}/{rank}",
         secrets.randbits(63) + 1,
         socket.gethostname(),
-        device,
         hashlib.sha256(signature.encode()).hexdigest(),
         cache.num_blocks,
         geometry,
@@ -101,8 +100,7 @@ def memory_description(
                 )
             ).encode()
         ).hexdigest(),
-        restart_group=domain.instance_id or instance,
-        lease_s=(domain.lease_ms if domain.instance_id else IPC_LEASE_MS) / 1000,
+        lease_s=domain.lease_ms / 1000,
     )
 
 
@@ -126,9 +124,7 @@ def validated_members(
             )
         # The gather defines this instance; engine IDs intentionally differ by DP rank.
         instance = next(m.instance_id for m in members if m.rank == 0)
-        members = [
-            replace(m, instance_id=instance, restart_group=instance) for m in members
-        ]
+        members = [replace(m, instance_id=instance) for m in members]
     local = next(m for m in members if m.rank == rank)
     for member in members:
         if member.compatibility != local.compatibility:
@@ -138,7 +134,6 @@ def validated_members(
         if (
             member.instance_id != local.instance_id
             or member.hash_settings != local.hash_settings
-            or member.restart_group != local.restart_group
         ):
             raise ValueError(
                 "Peer instance identity or prefix hash settings differ across ranks"
@@ -165,9 +160,9 @@ def exchange_handshake(
         dist.all_gather_object(gathered, (local, proposed), group=group)
     else:
         gathered = [(local, proposed)]
-    if any(item is None for item in gathered):
-        raise RuntimeError("Peer L1 received an incomplete memory handshake")
     entries = [item for item in gathered if item is not None]
+    if len(entries) != world:
+        raise RuntimeError("Peer L1 received an incomplete memory handshake")
     members = validated_members(
         [member for member, _ in entries], rank=local.rank, implicit=implicit
     )
@@ -294,17 +289,9 @@ class PeerWorker:
     thread posts reads only after the model thread's target-write fence.
     """
 
-    def __init__(
-        self, config: VllmConfig, cache: KVCacheConfig, *, domain: Domain | None = None
-    ):
+    def __init__(self, config: VllmConfig, cache: KVCacheConfig, *, domain: Domain):
         self.config, self.cache = config, cache
-        transfer = config.kv_transfer_config
-        assert transfer is not None
-        self.domain = (
-            domain
-            if domain is not None
-            else Domain.from_options(transfer.kv_connector_extra_config)
-        )
+        self.domain = domain
         if (
             self.domain.instance_id
             and config.cache_config.prefix_caching_hash_algo.startswith("xxhash")
@@ -348,33 +335,30 @@ class PeerWorker:
         if self._storage.device.type != "cuda":
             raise ValueError("Peer L1 IPC requires CUDA or ROCm device memory")
         device = torch.accelerator.current_device_index()
-        parallel = self.config.parallel_config
-        world = parallel.data_parallel_size
-        local = memory_description(self.config, self.cache, self.domain, device)
+        world = self.config.parallel_config.data_parallel_size
+        local = memory_description(self.config, self.cache, self.domain)
         if local.backing_bytes > self._storage.nbytes():
             raise ValueError("Peer L1 KV geometry exceeds the actual storage")
         if self.domain.instance_id:
             from .rdma import RdmaReadMover
 
-            assert self.config.kv_transfer_config is not None
             self._rdma = RdmaReadMover(
                 self.domain,
                 self._storage,
                 local,
-                self._stats,
             )
         handles = {
             rank: self._storage._share_cuda_()
             for rank in range(world)
             if rank != self.rank
         }
-        local = replace(
-            local,
-            handles=handles,
-            session_kinds=("ipc", "rdma") if self._rdma is not None else ("ipc",),
-            rdma=self._rdma.advertisement if self._rdma is not None else b"",
-            rdma_transport=self._rdma.transport.name if self._rdma is not None else "",
-        )
+        local = replace(local, handles=handles)
+        if self._rdma is not None:
+            local = replace(
+                local,
+                rdma=self._rdma.advertisement,
+                rdma_transport=self._rdma.transport.name,
+            )
         handshake = exchange_handshake(
             local,
             self.domain.credential,

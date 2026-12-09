@@ -29,17 +29,38 @@ class Grant:
     lease_s: float | None = None
 
 
-def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) -> None:
-    """Release a drained grant, marking whether the reader copied its rows."""
+def _enqueue_release(
+    cleanup: CleanupQueue,
+    endpoint: str,
+    epoch: int,
+    reader: int,
+    sequence: int,
+    lease_s: float | None,
+    *,
+    consumed: bool = False,
+) -> None:
     cleanup.enqueue(
         cleanup.create(
-            grant.endpoint,
-            grant.epoch,
-            grant.reader,
-            grant.sequence,
+            endpoint,
+            epoch,
+            reader,
+            sequence,
             consumed=consumed,
-            lease_ms=int((grant.lease_s or 0) * 1000),
+            lease_ms=int((lease_s or 0) * 1000),
         )
+    )
+
+
+def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) -> None:
+    """Release a drained grant, marking whether the reader copied its rows."""
+    _enqueue_release(
+        cleanup,
+        grant.endpoint,
+        grant.epoch,
+        grant.reader,
+        grant.sequence,
+        grant.lease_s,
+        consumed=consumed,
     )
 
 
@@ -119,7 +140,6 @@ class NativeOwnerChannel:
         sequence: int | None = None,
         acquired_before: float | None = None,
         timeout_ms: int | None = None,
-        report_transport_errors: bool = False,
     ) -> Grant | None:
         """Pin every key or return no grant; never authorize a partial copy.
 
@@ -158,7 +178,7 @@ class NativeOwnerChannel:
         if n != len(keys):
             if n == -1:
                 self.cancel_unsubmitted(seq)
-            if report_transport_errors and n in (-1, -2):
+            if n in (-1, -2):
                 raise OwnerTransportError(epoch_changed=n == -2)
             return None
         return Grant(
@@ -173,12 +193,6 @@ class NativeOwnerChannel:
 
     def cancel_unsubmitted(self, seq: int) -> None:
         """Queue cleanup of a grant before any copy can post."""
-        self.cleanup.enqueue(
-            self.cleanup.create(
-                self.endpoint,
-                self.epoch,
-                self.reader,
-                seq,
-                lease_ms=int((self.lease_s or 0) * 1000),
-            )
+        _enqueue_release(
+            self.cleanup, self.endpoint, self.epoch, self.reader, seq, self.lease_s
         )

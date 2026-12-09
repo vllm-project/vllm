@@ -44,7 +44,6 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         f"{endpoint_prefix}/{rank}",
         rank + 1,
         "local",
-        device,
         "ipc-test",
         32,
         ((),),

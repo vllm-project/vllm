@@ -18,7 +18,6 @@ from .data import PeerMemory
 from .native import description
 from .ranges import RangePlan
 from .registry import Domain
-from .stats import PeerL1Stats
 from .transport import ReadBatch, ReadState, RemoteSession, get_transport
 
 logger = init_logger(__name__)
@@ -194,10 +193,9 @@ class RdmaReadMover:
         domain: Domain,
         storage: torch.UntypedStorage,
         local: PeerMemory,
-        stats: PeerL1Stats,
     ):
         self.domain, self.local = domain, local
-        self.storage, self.stats = storage, stats
+        self.storage = storage
         transport = get_transport(domain.rdma_transport)
         self.transport = transport(storage, domain.host)
         # Keep published registrations even if initialization or shutdown fails.

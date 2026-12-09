@@ -207,9 +207,7 @@ def scheduler_resources(tmp_path, request):
     init_none_hash(sha256)
     scheduler.bind(manager)
     endpoint = f"vllm-peer-l1/scheduler/{uuid4().hex}"
-    member = PeerMemory(
-        0, endpoint, 101, "test", 0, "same", cache.num_blocks, ((),), {}
-    )
+    member = PeerMemory(0, endpoint, 101, "test", "same", cache.num_blocks, ((),), {})
     owners = []
     members = [member]
     if large:
@@ -229,7 +227,6 @@ def scheduler_resources(tmp_path, request):
                 owner.endpoint,
                 rank,
                 "test",
-                rank,
                 "same",
                 cache.num_blocks,
                 ((),),
@@ -292,7 +289,6 @@ def adaptive_peer(scheduler_resources):
                 f"vllm-peer-l1/adaptive/{uuid4().hex}",
                 19,
                 "test",
-                0,
                 "same",
                 free + 1,
                 ((),),
@@ -303,7 +299,7 @@ def adaptive_peer(scheduler_resources):
             )
             peer.handshake(PeerHandshake([member], credential=base.domain.credential))
             channel = NativeOwnerChannel(member.endpoint, 19, 91, peer._cleanup)
-            return peer, manager.block_pool, channel
+            return peer, manager, channel
 
         yield create
 
@@ -393,7 +389,6 @@ def tcp_members(unused_tcp_port_factory, clock):
                 endpoint,
                 epoch,
                 "owner",
-                0,
                 "geometry",
                 128,
                 ((TensorGeometry((0,), 0, 128, 1, (1, 1, 1), 1),),),
@@ -401,8 +396,6 @@ def tcp_members(unused_tcp_port_factory, clock):
                 instance_id="source",
                 kv_compatibility_id="weights",
                 hash_settings="sha256-seed-fixed",
-                restart_group="source",
-                session_kinds=("rdma",),
                 rdma=b"registered memory",
                 lease_s=lease_ms / 1000,
                 backing_bytes=128,
@@ -424,6 +417,10 @@ def tcp_members(unused_tcp_port_factory, clock):
 
 @pytest.fixture
 def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+        MIN_GAIN_BLOCKS,
+    )
+
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "deployment secret")
     from copy import deepcopy
     from dataclasses import replace
@@ -470,9 +467,7 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
             publish([(remote, member)])
             prepared, local = create(epoch=911, window=512, lease_ms=30000)
             prepared.close()
-            local = replace_member(
-                local, instance_id="reader", restart_group="reader", host="reader"
-            )
+            local = replace_member(local, instance_id="reader", host="reader")
             config.kv_transfer_config.kv_load_failure_policy = "recompute"
             config.kv_transfer_config.kv_connector_extra_config.update(
                 instance_id="reader",
@@ -556,8 +551,7 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
             expected = (
                 (ipc_tokens, False)
                 if ipc_tokens
-                and remote_tokens - ipc_tokens
-                < policy.domain.min_gain_pages * policy.alignment
+                and remote_tokens - ipc_tokens < MIN_GAIN_BLOCKS * policy.alignment
                 else (remote_tokens, True)
             )
 

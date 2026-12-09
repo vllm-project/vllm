@@ -30,7 +30,6 @@ class PeerMemory:
     endpoint: str
     epoch: int
     host: str
-    device: int
     compatibility: str
     num_blocks: int
     geometry: tuple[tuple[TensorGeometry, ...], ...]
@@ -39,8 +38,6 @@ class PeerMemory:
     instance_id: str = ""
     kv_compatibility_id: str = ""
     hash_settings: str = ""
-    restart_group: str = ""
-    session_kinds: tuple[str, ...] = ("ipc",)
     rdma: bytes = field(default=b"", repr=False)
     rdma_transport: str = ""
     lease_s: float = 1.0

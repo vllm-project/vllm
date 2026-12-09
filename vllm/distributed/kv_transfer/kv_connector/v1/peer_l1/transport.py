@@ -104,20 +104,24 @@ def _mori_transport() -> type[PeerReadTransport]:
 TRANSPORTS: dict[str, Callable[[], type[PeerReadTransport]]] = {"mori": _mori_transport}
 
 
+def transport_loader(name: str) -> Callable[[], type[PeerReadTransport]]:
+    if name not in TRANSPORTS:
+        raise ValueError(
+            f"Unknown RDMA transport {name!r}; choose from {list(TRANSPORTS)}"
+        )
+    return TRANSPORTS[name]
+
+
 def get_transport(name: str | None = None) -> type[PeerReadTransport]:
     if name is not None:
-        if name not in TRANSPORTS:
-            raise ValueError(
-                f"Unknown RDMA transport {name!r}; choose from {list(TRANSPORTS)}"
-            )
-        cls = TRANSPORTS[name]()
+        cls = transport_loader(name)()
         if not cls.available():
             raise RuntimeError(
                 f"RDMA transport {name!r} is unavailable; install its dependencies"
             )
         return cls
     available = []
-    for load in dict.fromkeys(TRANSPORTS.values()):
+    for load in TRANSPORTS.values():
         cls = load()
         if cls.available():
             available.append(cls)
