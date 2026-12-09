@@ -273,7 +273,15 @@ def hopper_model_config(tmp_path):
 )
 @pytest.mark.parametrize(
     "mode",
-    ["auto", "stock", "eager", "unsupported_policy", "other_attention", "bf16_ssm"],
+    [
+        "auto",
+        "stock",
+        "eager",
+        "unsupported_policy",
+        "stock_moe",
+        "other_attention",
+        "bf16_ssm",
+    ],
 )
 @pytest.mark.parametrize("tp", [4, 8])
 def test_hopper_default_dispatch(hopper_model_config, mode, tp):
@@ -289,7 +297,9 @@ def test_hopper_default_dispatch(hopper_model_config, mode, tp):
     if mode == "stock":
         extra["decode_backend"] = "stock"
     if mode == "unsupported_policy":
-        extra["policy"] = {"moe": "1:per_route"}
+        extra["policy"] = {"moe": "1-64:triton"}
+    if mode == "stock_moe":
+        extra["policy"] = {"moe": ""}
     config = EngineArgs(
         model=hopper_model_config,
         skip_tokenizer_init=True,
@@ -314,7 +324,9 @@ def test_hopper_default_dispatch(hopper_model_config, mode, tp):
     policy = Policy(dict(decode.policy))
     assert policy("boundary", 1) == 1
     assert policy("boundary", 64) == 5
-    assert policy("moe", 1) == "triton"
+    moe_choice = None if mode == "stock_moe" else "grouped"
+    assert policy("moe", 1) == moe_choice
+    assert policy("moe", 64) == moe_choice
     assert policy("dense_mlp", 1) == "cute"
     assert policy("logits_gather", 1) == "nvlink"
     assert policy.enabled("kda") == (mode != "bf16_ssm")
