@@ -51,10 +51,11 @@ module prefix and decoder layer indices before constructing quantized layers.
     and logs a warning; this may reduce throughput for compute-heavy
     workloads. On GPUs with native FP4 support, explicitly forcing the
     weight-only path for an NVFP4 W4A4 checkpoint (`--linear-backend marlin`
-    and `--moe-backend marlin`) can also act as an accuracy knob rather than
-    only a fallback: keeping activations in 16-bit can stay closer to the
-    unquantized model than W4A4 while trading off prefill throughput, so measure
-    both accuracy and speed; see
+    and/or `--moe-backend marlin`) can also act as an accuracy knob rather
+    than only a fallback: keeping activations in 16-bit for those layers can
+    stay closer to the unquantized model than W4A4, while throughput impact
+    varies by workload and whether dense linear layers, MoE layers, or both use
+    Marlin—measure both accuracy and speed; see
     [Activation Quantization Fallbacks](README.md#activation-quantization-fallbacks).
     Use `--linear-backend` to override the automatic selection
     (this replaces the deprecated `VLLM_NVFP4_GEMM_BACKEND` environment
