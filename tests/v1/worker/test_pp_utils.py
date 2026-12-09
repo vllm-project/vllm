@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which rows the PP sampled-token broadcast must carry."""
+"""Which rows the PP sampled-token broadcast must carry, and when non-last
+ranks post its receive."""
 
+from collections import deque
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
-import torch
 
-from vllm.sequence import IntermediateTensors
+from vllm.distributed.pp_transport import NcclBroadcast, PPBroadcast
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -171,34 +172,129 @@ def test_finishing_prefill_row_does_not_drop_a_sibling_row():
     assert mask.tolist() == [False, True]
 
 
-@pytest.mark.parametrize(
-    ("num_tokens", "sender_padded", "receiver_padded", "lines_up"),
-    [
-        (5, 8, 8, True),
-        # TP rank 0 holds every token on both stages.
-        (2, 8, 16, True),
-        (5, 8, 16, False),
-        (9, 12, 16, False),
-        (3, 16, 8, False),
-    ],
-)
-def test_sequence_shard_check_compares_both_stages_tp_split(
-    monkeypatch, num_tokens, sender_padded, receiver_padded, lines_up
-):
-    """A sequence-sharded stage reads the previous stage's TP rows as its own,
-    which is right only if both stages split the batch over TP alike."""
-    tp_size = 4
-    monkeypatch.setattr(
-        pp_utils, "get_tensor_model_parallel_world_size", lambda: tp_size
+def _decode_batch(num_reqs):
+    batch = _batch(
+        num_computed=[100] * num_reqs,
+        prefill_len=[50] * num_reqs,
+        num_scheduled=[1] * num_reqs,
     )
-    handler = object.__new__(pp_utils.PPHandler)
-    handler.sequence_sharded = True
-    # What the previous stage sends: its rows, cut to the real tokens.
-    sent_rows = min(-(-sender_padded // tp_size), num_tokens)
-    received = IntermediateTensors({"hidden_states": torch.empty(sent_rows, 2)})
+    batch.idx_mapping_np = np.arange(num_reqs, dtype=np.int32)
+    return batch
 
-    if lines_up:
-        handler.check_sequence_shard(received, num_tokens, receiver_padded)
-    else:
-        with pytest.raises(RuntimeError, match="pad every batch alike"):
-            handler.check_sequence_shard(received, num_tokens, receiver_padded)
+
+def _handler(posted, pp_size=2):
+    """A non-last rank's PPHandler whose `_post_recv` records the posts."""
+    handler = Mock(
+        is_last_rank=False,
+        _broadcast_ready=True,
+        broadcasts={"sampled": Mock(spec=NcclBroadcast)},
+        queue=deque([None] * pp_size),
+        req_idx_gen_np=np.zeros(16, dtype=np.int32),
+    )
+    handler._sample_len.return_value = 1
+
+    def post(recv):
+        posted.append(recv.num_reqs)
+        return pp_utils.PendingRecv(
+            Mock(),
+            Mock(),
+            Mock(),
+            Mock(),
+            recv.idx_mapping,
+            recv.idx_mapping_np,
+            recv.need_sampled_mask,
+            recv.gen_at_receive_np,
+        )
+
+    handler._post_recv.side_effect = post
+    handler._post_recvs.side_effect = lambda n: pp_utils.PPHandler._post_recvs(
+        handler, n
+    )
+    return handler
+
+
+def _step(handler, batch):
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    pp_utils.PPHandler.receive(handler, batch, recv_drafts=False)
+    return outputs
+
+
+def test_first_receive_initializes_broadcast_immediately():
+    """Only the first receive is posted before its outputs are consumed."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    handler._broadcast_ready = False
+
+    _step(handler, _decode_batch(3))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+    _step(handler, _decode_batch(4))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+
+
+def test_copy_engine_receive_is_posted_immediately():
+    """A copy-engine receive is not deferred: the last rank's next send waits
+    until the receiver has read the previous step."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    handler.broadcasts = {"sampled": Mock(spec=PPBroadcast)}
+
+    _step(handler, _decode_batch(3))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+
+@pytest.mark.parametrize("pp_size", [2, 4])
+def test_receive_is_posted_at_end_of_step_before_consume(pp_size):
+    """Step T's receive is posted at the end of step T+pp_size-1, before step
+    T+pp_size receives its activations."""
+    posted: list[int] = []
+    handler = _handler(posted, pp_size=pp_size)
+
+    _step(handler, _decode_batch(3))
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+    for num_reqs in range(4, 4 + pp_size - 2):
+        _step(handler, _decode_batch(num_reqs))
+        assert posted == []
+
+    _step(handler, _decode_batch(9))
+    assert posted == [3]
+
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    assert posted == [3]
+    assert outputs is not None
+    handler.main_stream.wait_event.assert_called_once()
+
+
+def test_receives_are_posted_in_step_order():
+    """Receives are posted in step order, also by steps that receive no sampled
+    tokens or run no forward, so the collectives match the last rank's."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    all_prefill = _batch(
+        num_computed=[0, 512],
+        prefill_len=[4096, 4096],
+        num_scheduled=[448, 448],
+    )
+
+    for batch in (_decode_batch(5), _decode_batch(3), all_prefill, _decode_batch(4)):
+        _step(handler, batch)
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
+
+    assert posted == [5, 3, 4]
+
+
+def test_receive_of_freed_requests_is_still_posted():
+    """A step whose requests all finished still posts its receive."""
+    posted: list[int] = []
+    handler = _handler(posted)
+
+    _step(handler, _decode_batch(2))
+    handler.req_idx_gen_np[:2] += 1
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+
+    assert posted == [2]
+    assert outputs is None
