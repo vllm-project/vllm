@@ -151,34 +151,53 @@ class PromptLogprobsWorker:
         if not np.any(needs_prompt_logprobs):
             return {}
 
-        # get the maximum number in this batch
-        requested_num_prompt_logprobs = num_prompt_logprobs[needs_prompt_logprobs]
-        max_num_prompt_logprobs = (
-            -1
-            if np.any(requested_num_prompt_logprobs == -1)
-            else int(requested_num_prompt_logprobs.max())
+        num_non_draft = (
+            input_batch.num_scheduled_tokens - input_batch.num_draft_tokens_per_req
+            if input_batch.num_draft_tokens_per_req is not None
+            else input_batch.num_scheduled_tokens
         )
-
-        # Get the prompt logprobs token_ids.
-        prompt_logprobs_token_ids = get_prompt_logprobs_token_ids(
-            input_batch.num_tokens,
-            input_batch.query_start_loc,
-            input_batch.idx_mapping,
-            num_computed_tokens,
-            all_token_ids,
-        )
-        prompt_token_ids, prompt_logprobs, prompt_ranks = (
-            compute_prompt_logprobs_with_chunking(
-                prompt_logprobs_token_ids,
-                hidden_states[: input_batch.num_tokens],
-                logits_fn,
-                max_num_prompt_logprobs,
-                self.logprobs_mode,
-            )
-        )
-
-        pos_after_step = computed_prefill + input_batch.num_scheduled_tokens
+        pos_after_step = computed_prefill + num_non_draft
         is_prompt_chunked = pos_after_step < prompt_lens
+        # A 1-token prompt (or final 1-token chunk) may carry placeholder draft
+        # tokens and sit inside AV's verification prefix where CPU
+        # query_start_loc_np is an evenly distributed proxy. Its real scorable
+        # prompt row count in this step is strictly bounded by non-draft tokens
+        # before the last prompt position (0 on any final 1-token chunk).
+        num_scorable_all = np.maximum(
+            0, np.minimum(num_non_draft, prompt_lens - 1 - computed_prefill)
+        )
+        start_skip = np.maximum(prompt_logprob_start - computed_prefill, 0)
+
+        prompt_token_ids: torch.Tensor | None = None
+        prompt_logprobs: torch.Tensor | None = None
+        prompt_ranks: torch.Tensor | None = None
+        has_scorable = needs_prompt_logprobs & (num_scorable_all > start_skip)
+        if np.any(has_scorable):
+            # get the maximum number in this batch
+            requested_num_prompt_logprobs = num_prompt_logprobs[has_scorable]
+            max_num_prompt_logprobs = (
+                -1
+                if np.any(requested_num_prompt_logprobs == -1)
+                else int(requested_num_prompt_logprobs.max())
+            )
+
+            # Get the prompt logprobs token_ids.
+            prompt_logprobs_token_ids = get_prompt_logprobs_token_ids(
+                input_batch.num_tokens,
+                input_batch.query_start_loc,
+                input_batch.idx_mapping,
+                num_computed_tokens,
+                all_token_ids,
+            )
+            prompt_token_ids, prompt_logprobs, prompt_ranks = (
+                compute_prompt_logprobs_with_chunking(
+                    prompt_logprobs_token_ids,
+                    hidden_states[: input_batch.num_tokens],
+                    logits_fn,
+                    max_num_prompt_logprobs,
+                    self.logprobs_mode,
+                )
+            )
 
         query_start_loc_np = input_batch.query_start_loc_np
         prompt_logprobs_dict: dict[str, LogprobsTensors] = {}
@@ -189,30 +208,33 @@ class PromptLogprobsWorker:
             req_is_prompt_chunked = is_prompt_chunked[i]
             req_num_prompt_logprobs = int(num_prompt_logprobs[i])
             start_idx = query_start_loc_np[i]
-            end_idx = query_start_loc_np[i + 1]
-            assert start_idx < end_idx, (
-                f"start_idx ({start_idx}) >= end_idx ({end_idx})"
+            q_end_idx = query_start_loc_np[i + 1]
+            assert start_idx < q_end_idx, (
+                f"start_idx ({start_idx}) >= end_idx ({q_end_idx})"
             )
-            if not req_is_prompt_chunked:
-                end_idx -= 1
+            end_idx = start_idx + int(num_scorable_all[i])
             # Skip rows before prompt_logprob_start.
             start_idx += max(int(prompt_logprob_start[i]) - int(computed_prefill[i]), 0)
 
-            width = (
-                prompt_logprobs.shape[1]
-                if req_num_prompt_logprobs == -1
-                else req_num_prompt_logprobs + 1
-            )
             # no logprobs if start_idx >= end_idx
-            logprobs = (
-                None
-                if start_idx >= end_idx
-                else LogprobsTensors(
+            if start_idx >= end_idx:
+                logprobs = None
+            else:
+                assert (
+                    prompt_token_ids is not None
+                    and prompt_logprobs is not None
+                    and prompt_ranks is not None
+                )
+                width = (
+                    prompt_logprobs.shape[1]
+                    if req_num_prompt_logprobs == -1
+                    else req_num_prompt_logprobs + 1
+                )
+                logprobs = LogprobsTensors(
                     logprob_token_ids=prompt_token_ids[start_idx:end_idx, :width],
                     logprobs=prompt_logprobs[start_idx:end_idx, :width],
                     selected_token_ranks=prompt_ranks[start_idx:end_idx],
                 )
-            )
 
             prompt_logprobs_list = self.in_progress_prompt_logprobs[req_id]
             if logprobs is not None and (req_is_prompt_chunked or prompt_logprobs_list):

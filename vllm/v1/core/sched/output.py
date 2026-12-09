@@ -162,6 +162,10 @@ class CachedRequestData:
     new_block_ids: list[tuple[list[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
+    # Conservative lower bound on output tokens produced before this step
+    # (confirmed outputs plus at least one per in-flight sampling step under
+    # async scheduling). None for legacy/synthetic callers.
+    min_num_output_tokens: list[int] | None = None
 
     # Version of dataclass repr with token IDs obfuscated.
     def anon_repr(self) -> str:
@@ -172,7 +176,8 @@ class CachedRequestData:
             f"new_token_ids_lens={new_token_ids_lens},"
             f"new_block_ids={self.new_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
-            f"num_output_tokens={self.num_output_tokens}"
+            f"num_output_tokens={self.num_output_tokens},"
+            f"min_num_output_tokens={self.min_num_output_tokens}"
             f")"
         )
 
