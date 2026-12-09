@@ -414,13 +414,17 @@ class EplbState:
         """
         The flag indicates whether the EPLB is running in async mode.
         """
-        self.rearrange_event = CpuGpuEvent()
+        self.rearrange_event: CpuGpuEvent = CpuGpuEvent()
+        """
+        Event to signal when a new rearrangement is needed for the async thread.
+        """
         self.rearrange_epoch = 0
         self.rearrange_cpu_group: ProcessGroup | None = None
         self.ft_reset_epoch: int = 0
         """
-        Incremented by FT recovery (reset_eplb_async_state). The async worker
-        uses the epoch from the rearrangement signal to detect a recovery.
+        Incremented by FT recovery (reset_eplb_async_state). rearrange()
+        snapshots it when it signals the async worker; a change in the value
+        means a recovery happened, so the cycle is abandoned.
         """
         self.async_worker: threading.Thread | None = None
         """
@@ -1172,6 +1176,7 @@ class EplbState:
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
+        # Signal async thread to start transferring layers
         if self.is_async and (not is_profile):
             # Preserve the rearrangement epoch and group until the worker has
             # read them. A second record must leave the pending signal intact.

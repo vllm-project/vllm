@@ -103,6 +103,7 @@ def transfer_run_periodically(
             state.rearrange_event.wait_on_device(stream)
             if state.async_worker_stop.is_set():
                 return
+            # rearrange() records the group only under fault tolerance.
             if eplb_cpu_group is None:
                 eplb_cpu_group = get_eplb_group().cpu_group
             _transfer_cycle(state, stream, is_profile, reset_epoch, eplb_cpu_group)
@@ -148,7 +149,8 @@ def _transfer_cycle(
         policy_error = None
         new_physical_to_logical_map = None
         if state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set():
-            # Copy the mapping after waiting for the producer's device event.
+            # Snapshot the physical_to_logical_map (synchronized with
+            # rearrange_event) and copy it to CPU
             with device_stream(stream):
                 physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
             try:
