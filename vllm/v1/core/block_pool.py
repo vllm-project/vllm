@@ -136,23 +136,6 @@ class SlabPool:
     def get_num_free_slabs(self) -> int:
         return self.free_slab_queue.num_free_slabs
 
-    def peek_free_slab(
-        self, excluding: Set[int], *, allow_eviction: bool = True
-    ) -> KVCacheBlock | None:
-        """Find the first unselected free slab without claiming it."""
-        for slab in self.free_slab_queue:
-            if slab.block_id not in excluding:
-                if not allow_eviction and (
-                    self.cached_counts[slab.block_id]
-                    or any(
-                        pool.has_pending_readers(slab.block_id)
-                        for pool in self.block_pools
-                    )
-                ):
-                    return None
-                return slab
-        return None
-
     def get_num_uncached_free_slabs(self, limit: int) -> int:
         """Count up to `limit` slabs that can be claimed without eviction."""
         count = 0
@@ -884,7 +867,16 @@ class BlockPool:
                 candidates.pop(i, None)
         selected_block_ids: set[int] = set()
         block_ids: list[int] = []
-        already_selected_slabs = set(selected_slab_ids)
+        new_slab_ids: set[int] = set()
+        slab_pool = self.slab_pool
+        # Selecting leaves the free queue unchanged and takes its slabs in
+        # order, so walk it once.
+        free_slabs = (
+            slab
+            for slab in slab_pool.free_slab_queue
+            if slab.block_id not in selected_slab_ids
+        )
+        next_slab = next(free_slabs, None)
 
         def take_block(
             i: int | None = None, *, allow_eviction: bool = False
@@ -897,10 +889,9 @@ class BlockPool:
             if evict:
                 if not allow_eviction:
                     return None
-                slab = self.slab_pool.peek_free_slab(excluding=already_selected_slabs)
                 if (
-                    slab is not None
-                    and age >= self.slab_pool.last_release[slab.block_id]
+                    next_slab is not None
+                    and age >= slab_pool.last_release[next_slab.block_id]
                 ):
                     return None
             return (i,)
@@ -915,13 +906,20 @@ class BlockPool:
             )
 
         def take_slab(*, allow_eviction: bool = False) -> Sequence[int] | None:
-            slab = self.slab_pool.peek_free_slab(
-                excluding=already_selected_slabs, allow_eviction=allow_eviction
-            )
-            if slab is None:
+            nonlocal next_slab
+            if next_slab is None:
                 return None
-            already_selected_slabs.add(slab.block_id)
-            start = slab.block_id * k
+            slab_id = next_slab.block_id
+            if not allow_eviction and (
+                slab_pool.cached_counts[slab_id]
+                or any(
+                    pool.has_pending_readers(slab_id) for pool in slab_pool.block_pools
+                )
+            ):
+                return None
+            next_slab = next(free_slabs, None)
+            new_slab_ids.add(slab_id)
+            start = slab_id * k
             return range(start, start + min(k, count - len(block_ids)))
 
         successor = take_successor
@@ -951,7 +949,7 @@ class BlockPool:
                 break
             else:
                 break
-        return block_ids, already_selected_slabs - selected_slab_ids
+        return block_ids, new_slab_ids
 
     def claim(
         self, block_ids: Sequence[int], hits: Sequence[KVCacheBlock] = ()
