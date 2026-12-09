@@ -569,6 +569,7 @@ def _to_serve_args(args: argparse.Namespace) -> argparse.Namespace:
     # matching prior throughput behaviour of omitting output_len when unset.
     d["hf_output_len"] = output_len
     d["sharegpt_output_len"] = output_len
+    d["burstgpt_output_len"] = output_len
     # Explicit --enable-multimodal-chat wins; otherwise auto-enable for the
     # multimodal chat backend (preserves today's vllm-chat handling). Callers
     # without a --backend flag (e.g. bench mm-processor) drive every request
