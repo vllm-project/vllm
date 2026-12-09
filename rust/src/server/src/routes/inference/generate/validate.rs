@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use vllm_llm::LlmInfo;
+use vllm_text::TextDecodeOptions;
 
 use super::types::{GenerateOutputMode, GenerateRequest};
 use crate::error::{ApiError, bail_invalid_request};
@@ -76,6 +77,25 @@ pub(crate) fn require_transfer_for_metadata_only(
         bail_invalid_request!(
             param = "kv_transfer_params",
             "Metadata-only remote prefill requires a multimodal KV consumer."
+        );
+    }
+    Ok(())
+}
+
+/// Reject stop strings on an engine that writes auxiliary outputs to an object
+/// store, as Python's `prepare_object_request` does: a stop string finishes the
+/// request in the frontend, before the engine's terminal output lists the
+/// objects.
+pub(crate) fn reject_stop_strings_with_aux_objects(
+    decode_options: &TextDecodeOptions,
+    info: &LlmInfo,
+) -> Result<(), ApiError> {
+    if info.writes_aux_objects
+        && decode_options.stop_strings.as_ref().is_some_and(|stops| !stops.is_empty())
+    {
+        bail_invalid_request!(
+            param = "stop",
+            "An engine with AuxOutputConfig.object_key_prefix set does not support stop strings; use stop_token_ids."
         );
     }
     Ok(())
