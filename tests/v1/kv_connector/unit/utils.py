@@ -895,7 +895,7 @@ def make_nixl_pcp_producer(
 ) -> Any:
     """Build a worker-role NIXL connector for one PCP rank of a kv_producer.
 
-    The caller patches ``base_worker.NixlWrapper``.
+    The caller patches `base_worker.NixlWrapper`.
     """
     from unittest.mock import patch
 
