@@ -1659,8 +1659,8 @@ class KimiLinearForCausalLM(
     def set_moe_parameters(self, vllm_config: VllmConfig) -> None:
         """Register the MegaMoE layers with EPLB (`MixtureOfExperts`).
 
-        Only with `--enable-eplb`: without it the model reports no MoE layers, as
-        before, so nothing else treats it as an EPLB model.
+        Only with `--enable-eplb` and MegaMoE. Otherwise the model reports no MoE
+        layers, and fused MoE layers register with EPLB through their own state.
         """
         parallel_config = vllm_config.parallel_config
         self.num_expert_groups = 1
@@ -1675,11 +1675,6 @@ class KimiLinearForCausalLM(
                     self.moe_mlp_layers.append(mlp)
                     self.moe_layers.append(mlp.experts)
         self.num_moe_layers = len(self.moe_layers)
-        if parallel_config.enable_eplb and example is None:
-            logger.warning_once(
-                "--enable-eplb has no effect on Kimi K3 without MegaMoE layers "
-                "(--moe-backend deep_gemm_mega_moe)."
-            )
         if example is not None and parallel_config.enable_elastic_ep:
             raise NotImplementedError(
                 "Kimi K3 MegaMoE does not support elastic EP: a MegaMoE layer sizes "

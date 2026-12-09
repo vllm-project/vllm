@@ -237,6 +237,8 @@ class EPLBController:
                     "stay unused.",
                     msg,
                 )
+            else:
+                logger.warning("%s; those layers run without EPLB.", msg)
         if moe_model is None:
             _disable_unregistered_eplb_layers(model)
             return False

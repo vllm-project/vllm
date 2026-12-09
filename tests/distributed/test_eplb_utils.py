@@ -853,27 +853,42 @@ def test_unregistered_eplb_layers_run_without_eplb():
 
 
 @override_parallel_groups(SingleRankGroup())
-def test_draft_loaded_with_dummy_weights_runs_without_eplb():
+def test_draft_loaded_with_dummy_weights_runs_without_eplb(monkeypatch):
     """A draft loaded with dummy weights (an elastic EP scale-up worker) is
-    not registered with EPLB. Its layers were built with EPLB, so they must
-    drop their EPLB state once the target has been through registration, or
-    their routers would look up expert maps nobody set."""
+    not registered with EPLB, even when its method supports draft EPLB. Its
+    layers were built with EPLB, so they must drop their EPLB state once the
+    target has registered, or their routers would look up expert maps nobody
+    set."""
     vllm_config = make_eplb_vllm_config(num_redundant_experts=4)
-    draft = _moe_stack(
-        vllm_config, prefix="draft", enable_eplb=True, num_redundant_experts=4
+    eplb_config = vllm_config.parallel_config.eplb_config
+    eplb_config.use_async = False
+    eplb_config.communicator = "torch_gloo"
+    draft = _moe_stack(vllm_config, (4,), prefix="draft")
+    target = _moe_stack(vllm_config)
+    speculative_config = fake_speculative_config(
+        method="eagle3",
+        draft_enable_eplb=True,
+        draft_model_config=_EPLB_TEST_MOE_DRAFT_CONFIG,
     )
-    target = _moe_stack(vllm_config, enable_eplb=False)
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", SingleRankGroup)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
     controller = EPLBController(vllm_config.parallel_config, torch.device("cpu"))
+    controller.prepare_load()
     # Only `.model` of the speculator is read on this path.
     speculator = SimpleNamespace(model=draft)
 
     assert not controller.maybe_register_speculator(
-        speculator, None, load_dummy_weights=True
+        speculator, speculative_config, load_dummy_weights=True
     )
-    assert not controller.maybe_register_model(target, vllm_config.model_config)
+    assert controller.maybe_register_model(target, _EPLB_TEST_MODEL_CONFIGS[0])
 
     assert all(layer.eplb_state is None for layer in draft)
-    assert get_mixture_of_experts_model(draft) is None
+    assert all(layer.eplb_state is not None for layer in target)
 
 
 @override_parallel_groups(SingleRankGroup())
@@ -903,7 +918,8 @@ def test_generic_registration_starts_from_the_placement_used_at_load(monkeypatch
     for layer in model:
         assert layer.eplb_state.expert_load_view is not None
         assert layer.eplb_state.logical_replica_count.tolist() == [2] * 4
-        assert layer.eplb_state.logical_to_physical_map.tolist() == [
+        replicas = layer.eplb_state.logical_to_physical_map.tolist()
+        assert [[slot for slot in row if slot >= 0] for row in replicas] == [
             [expert, expert + 4] for expert in range(4)
         ]
 
