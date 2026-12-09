@@ -62,13 +62,14 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
 
         # Backend selection must match the weight preparation below: CUTLASS
         # swizzles scales, DeepGEMM packs scales, b12x and XPU consume checkpoint
-        # packing, Marlin repacks weights and scales, and the megakernels take
-        # the checkpoint tensors as they are.
+        # packing, CPU VNNI-packs weights and scales, Marlin repacks weights and
+        # scales, and the megakernels take the checkpoint tensors as they are.
         self.use_cutlass_mxfp4 = CutlassExpertsMxfp4._supports_current_device()
         if (
             moe.moe_backend == "b12x"
             or moe.moe_backend == "deep_gemm"
             or is_flashinfer_moe_ep_backend(moe.moe_backend)
+            or current_platform.is_cpu()
         ):
             self.mxfp4_backend, experts_cls = select_mxfp4_moe_backend(moe)
             assert experts_cls is not None
@@ -167,7 +168,8 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
                 w2_scale=layer.w2_weight_scale,
             )
         else:
-            # b12x selects W4A8 or W4A16; XPU uses W4A4; Marlin uses W4A16.
+            # b12x selects W4A8 or W4A16; XPU uses W4A4; CPU and Marlin use
+            # W4A16.
             return make_mxfp4_moe_quant_config(
                 mxfp4_backend=self.mxfp4_backend,
                 w1_scale=layer.w13_weight_scale,
@@ -209,6 +211,7 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
             replace_parameter(layer, "w2_weight_scale", torch.stack(swizzled_w2))
         elif (
             self.mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4
+            or self.mxfp4_backend == Mxfp4MoeBackend.CPU
             or self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
         ):
             w13, w2, w13_scale, w2_scale, _, _ = (

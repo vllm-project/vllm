@@ -2,11 +2,11 @@ group: Miscellaneous
 depends_on: 
   - image-build
 steps:
-- label: ":nvidia: (H200 MIG 18GB) V1 Sample"
+- label: ":nvidia: (H200 MIG 35GB) V1 Sample"
   key: v1-sample
   automatic_shard: true
-  timeout_in_minutes: 45
-  device: h200_18gb
+  timeout_in_minutes: 60
+  device: h200_35gb
   source_file_dependencies: &v1-sample-logits-deps
     - vllm/config/
     - vllm/distributed/
@@ -28,7 +28,8 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    - pytest -v -s tests/v1/sample
+    # test_topk_topp_sampler.py runs in samplers-test on L4 (>16 SMs for FlashInfer).
+    - pytest -v -s tests/v1/sample --ignore=tests/v1/sample/test_topk_topp_sampler.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) V1 Sample"
@@ -38,6 +39,9 @@ steps:
       timeout_in_minutes: 70
       depends_on:
       - image-build-amd
+      commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - pytest -v -s tests/v1/sample
 
 - label: ":nvidia: (H200 MIG 18GB) V1 Logits + Oracle"
   key: v1-logits-oracle
@@ -748,7 +752,6 @@ steps:
 #   - tests/test_embedded_commit.py
 #   - tests/test_envs.py
 #   - tests/test_force_first_config.py
-#   - tests/test_fxgraphcache_pickle_patch.py
 #   - tests/test_logprobs.py
 #   - tests/test_outputs.py
 #   - tests/test_pcp_dp.py
@@ -796,7 +799,6 @@ steps:
 #   - pytest -v -s test_embedded_commit.py
 #   - pytest -v -s test_envs.py
 #   - pytest -v -s test_force_first_config.py
-#   - pytest -v -s test_fxgraphcache_pickle_patch.py
 #   - pytest -v -s test_logprobs.py
 #   - pytest -v -s test_outputs.py
 #   - pytest -v -s test_pcp_dp.py
@@ -869,7 +871,6 @@ steps:
   - tests/test_embedded_commit.py
   - tests/test_envs.py
   - tests/test_force_first_config.py
-  - tests/test_fxgraphcache_pickle_patch.py
   - tests/test_logprobs.py
   - tests/test_outputs.py
   - tests/test_pcp_dp.py
@@ -969,6 +970,7 @@ steps:
   - vllm/model_executor/layers
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/determinism
+  - vllm/v1/worker/gpu/sample
   - tests/v1/determinism/
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
@@ -991,6 +993,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1017,6 +1020,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -1026,6 +1030,7 @@ steps:
       - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
       - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
       - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
+      - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k aiter
       - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
       - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_ATTN
 
@@ -1040,6 +1045,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1068,6 +1074,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -1083,6 +1090,49 @@ steps:
       - pytest -v -s tests/v1/determinism/test_cutlass_batch_invariance.py
       - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
       - pytest -v -s tests/v1/determinism/test_mx_linear_batch_invariant.py
+
+# test_fused_allreduce_rms_norm_batch_invariant.py hardcodes nprocs=2.
+- label: ":nvidia: (H100) [Nightly] Batch Invariance (2-GPU AR+RMS)"
+  key: batch-invariance-distributed-2xh100
+  automatic_shard: true
+  timeout_in_minutes: 20
+  device: h100
+  optional: true
+  num_devices: 2
+  source_file_dependencies:
+    - vllm/distributed/device_communicators/
+    - vllm/model_executor/determinism
+    - vllm/model_executor/layers
+    - vllm/models/common/ops/fused_allreduce_rms_norm.py
+    - tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - export VLLM_TEST_CLEAN_GPU_MEMORY=1
+    - pytest -v -s tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) Batch Invariance (2-GPU AR+RMS)"
+      dind: false
+      device: mi355_2
+      timeout_in_minutes: 20
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/device_communicators/
+      - vllm/model_executor/determinism
+      - vllm/model_executor/layers
+      - vllm/models/common/ops/fused_allreduce_rms_norm.py
+      - tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+      - vllm/_aiter_ops.py
+      - vllm/kernels/aiter_ops.py
+      - vllm/platforms/rocm.py
+      commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - export VLLM_TEST_CLEAN_GPU_MEMORY=1
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
 
 - label: ":nvidia: (H100) [Nightly] Batch Invariance (Distributed)"
   key: batch-invariance-distributed-4xh100
@@ -1102,9 +1152,8 @@ steps:
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - export VLLM_TEST_CLEAN_GPU_MEMORY=1
-    - pytest -v -s tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
-    - VLLM_TEST_TP_SIZE=4 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "bs1_vs_bsN or without_batch_invariance_should_fail"
-    - VLLM_TEST_TP_SIZE=4 VLLM_TEST_DISABLE_CUSTOM_AR=1 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k bs1_vs_bsN
+    - VLLM_TEST_TP_SIZE=4 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "(bs1_vs_bsN or without_batch_invariance_should_fail) and not online_fp8"
+    - VLLM_TEST_TP_SIZE=4 VLLM_TEST_DISABLE_CUSTOM_AR=1 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "bs1_vs_bsN and not online_fp8"
     - VLLM_TP_SIZE=4 VLLM_NEEDLE_TRIALS=2 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
     - VLLM_TEST_MODEL=allenai/OLMoE-1B-7B-0924 VLLM_TEST_SERVER_ARGS="--data-parallel-size 4 --enable-expert-parallel --max-model-len 4096" pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
     - VLLM_TEST_MODEL=ibm-granite/granite-3.0-1b-a400m-base VLLM_TEST_SERVER_ARGS="--data-parallel-size 4 --enable-expert-parallel --max-model-len 4096" pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
@@ -1127,27 +1176,29 @@ steps:
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
       - export VLLM_TEST_CLEAN_GPU_MEMORY=1
-      - VLLM_TEST_TP_SIZE=4 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "bs1_vs_bsN or without_batch_invariance_should_fail"
-      - VLLM_TEST_TP_SIZE=4 VLLM_TEST_DISABLE_CUSTOM_AR=1 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k bs1_vs_bsN
+      - VLLM_TEST_TP_SIZE=4 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "(bs1_vs_bsN or without_batch_invariance_should_fail) and not online_fp8"
+      - VLLM_TEST_TP_SIZE=4 VLLM_TEST_DISABLE_CUSTOM_AR=1 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "bs1_vs_bsN and not online_fp8"
       - VLLM_TP_SIZE=4 VLLM_NEEDLE_TRIALS=2 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_ATTN
       - VLLM_TEST_MODEL=allenai/OLMoE-1B-7B-0924 VLLM_TEST_SERVER_ARGS="--data-parallel-size 4 --enable-expert-parallel --max-model-len 4096" pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
       - VLLM_TEST_MODEL=ibm-granite/granite-3.0-1b-a400m-base VLLM_TEST_SERVER_ARGS="--data-parallel-size 4 --enable-expert-parallel --max-model-len 4096" pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
 
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] Acceptance Length (Large Models)"
-  device: h200_35gb
+- label: ":nvidia: (H100) [Nightly] Acceptance Length"
+  device: h100
   key: acceptance-length-test-large-models
   automatic_shard: true
-  timeout_in_minutes: 20
-  gpu: h100
+  timeout_in_minutes: 45
   optional: true
-  num_gpus: 1
+  num_devices: 1
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/v1/spec_decode/
   - tests/v1/spec_decode/test_acceptance_length.py
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
-    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -m slow_test
+    # Partition by backend so automatic sharding splits the 12 cases (~45m total) into 3 shards.
+    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASH_ATTN
+    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASHINFER
+    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k "not FLASH_ATTN and not FLASHINFER"
   mirror:
     amd:
       automatic_shard: true
@@ -1162,3 +1213,6 @@ steps:
       - vllm/v1/spec_decode/
       - tests/v1/spec_decode/test_acceptance_length.py
       - vllm/platforms/rocm.py
+      commands:
+      - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
+      - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -m slow_test

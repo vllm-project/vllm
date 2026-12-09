@@ -160,7 +160,7 @@ class MooncakeStoreScheduler:
             and kv_cache_config.prefix_cache_retention_interval == 0
         ):
             # Decode checkpoints become reusable Store boundaries.
-            kv_cache_config.prefix_cache_retention_interval = self._block_size
+            kv_cache_config.prefix_cache_retention_interval = None
 
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
