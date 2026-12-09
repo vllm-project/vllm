@@ -230,8 +230,6 @@ class EngineCore:
         self.kv_channel: KVConnectorChannelReceiver | None = None
         if self.scheduler.connector is not None:
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
-            # Workers send KV transfer results through the channel, not with
-            # step outputs.
             self.kv_channel = KVConnectorChannelReceiver.connect(self.model_executor)
         if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()

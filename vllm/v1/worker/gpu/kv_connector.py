@@ -131,10 +131,8 @@ class ActiveKVConnector(KVConnector):
         )
         self._mrope_position_deltas: dict[str, int] = {}
 
-        # Transfer results go to the scheduler through the connector channel.
-        # With polling they are also looked for between steps, and those that
-        # the scheduler need not handle with a given step reach it as soon as
-        # they are found.
+        # Transfer results go to the scheduler through the connector channel;
+        # with polling they are also looked for between steps.
         self._channel: KVConnectorChannelSender | None = None
         self._polls = self.kv_connector.supports_transfer_polling
         # Steps reported by post_forward(), and the last one whose report is
@@ -252,8 +250,6 @@ class ActiveKVConnector(KVConnector):
                 self._channel.send(report, step_bound)
                 if step_bound:
                     self._last_bound_step = self._num_steps
-            # Every output names the last step-bound report sent so far, so an
-            # output that never reaches the scheduler holds up no report.
             output.kv_report_fence = self._channel.fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
