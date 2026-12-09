@@ -22,7 +22,6 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig, replace, set_current_vllm_config
-from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -200,13 +199,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count
 
-        # Shared from the target after loading, except under a PP>1 target,
-        # whose last rank (where the draft runs) has no target embedding.
+        # Installed from the target by `load_eagle_model`.
         self.embed_tokens: VocabParallelEmbedding | None = None
-        if in_single_pp_stage():
-            self.embed_tokens = VocabParallelEmbedding(
-                self.vocab_size, self.hidden_size
-            )
         draft_vllm_config = _make_draft_vllm_config(
             vllm_config,
             self.mtp_start_layer_idx,
@@ -443,6 +437,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
 
 class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
+    # Declared so the target keeps its input embedding on the last PP rank,
+    # where the draft runs (see `spec_decode_needs_target_embed`).
+    has_own_embed_tokens = False
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -467,7 +464,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             prefix=maybe_prefix(prefix, "mtp"),
         )
 
-        # Always shared from the target: the draft runs on the last PP rank.
+        # Installed from the target by `load_eagle_model`.
         self.lm_head: ParallelLMHead | None = None
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -506,15 +503,12 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # Modules the proposer takes from the target are not built here.
-        shared = ("lm_head.",)
-        if self.model.embed_tokens is None:
-            shared += ("model.embed_tokens.",)
-
         def remap_weight_names():
             for name, weight in weights:
                 remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None and not remapped_name.startswith(shared):
+                if remapped_name is not None and not remapped_name.startswith(
+                    ("lm_head.", "model.embed_tokens.")
+                ):
                     yield remapped_name, weight
 
         mapper = WeightsMapper(
