@@ -582,6 +582,7 @@ class TestLoadWeightsExpertMapping:
             num_experts=16 + num_redundant_experts,
             num_logical_experts=16,
         )
+        experts.eplb_state = None
         experts.get_expert_mapping = lambda **_: mapping
         experts.is_fused_checkpoint_transposed = transposed
         experts._orient_fused_weight = RoutedExperts._orient_fused_weight
@@ -758,15 +759,14 @@ class TestLoadWeightsExpertMapping:
         ):
             torch.testing.assert_close(loaded, expected, rtol=0, atol=0)
 
-    def test_ids_name_one_slot_once_eplb_is_registered(self):
-        """After cold start, callers such as fault-tolerance reload pass
-        physical slots."""
+    def test_ids_load_as_given_once_eplb_is_registered(self):
+        """After cold start EPLB may have moved experts, so an id names one slot."""
         slots = self._load_slots(
-            self._mapping(num_redundant_experts=4),
-            [("17.down_proj.weight", torch.ones(4, 3))],
+            self._mapping(),
+            [("1.down_proj.weight", torch.ones(4, 3))],
             eplb_map=torch.zeros(16, 2, dtype=torch.long),
         )
-        assert [slot[:2] for slot in slots] == [("w2", 17)]
+        assert [slot[:2] for slot in slots] == [("w2", 1)]
 
     @pytest.mark.parametrize(
         "suffix,quant_method,transposed",
