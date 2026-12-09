@@ -1009,7 +1009,7 @@ class MockSparseMLAAttentionLayer:
         kv_c: torch.Tensor,
         k_pe: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata,
+        backend,
         output: torch.Tensor,
     ) -> torch.Tensor:
         """Forward for sparse MLA - uses forward_mqa for all tokens."""
@@ -1026,7 +1026,7 @@ class MockSparseMLAAttentionLayer:
                 kv_c,
                 k_pe.squeeze(1),
                 kv_cache,
-                attn_metadata.slot_mapping.flatten(),
+                backend.slot_mapping.flatten(),
                 kv_cache_dtype=kv_cache_dtype,
                 scale=self._k_scale,
             )
@@ -1060,7 +1060,7 @@ class MockSparseMLAAttentionLayer:
         else:
             mqa_q = (mqa_ql_nope, mqa_q_pe)
 
-        attn_out, _ = self.impl.forward_mqa(mqa_q, kv_cache, attn_metadata, self)
+        attn_out, _ = backend.forward_mqa(self, self.impl, mqa_q, kv_cache)
 
         # v_up projection: multiply by W_UV
         # attn_out shape: (B, N, L) where L = kv_lora_rank
