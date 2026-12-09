@@ -596,11 +596,13 @@ _NVFP4_UNION_MIN_DECODES = 16
 # Most row groups (requests, or parts of a long prefill) per compaction launch;
 # sizes its key bitmap (a bit per key of max_model_len per group).
 _NVFP4_MAX_GROUPS = 256
-# Rows per trtllm-gen launch over the converted K/V: 32 (decode) and 256
-# (prefill), the launches of the earlier per-row conversion. trtllm-gen picks
-# its kernel (split-KV or not, hence the summation order) by the launch's rows,
-# so these keep the outputs bit-identical to it.
-_NVFP4_DECODE_FMHA_ROWS = 32
+# Rows per trtllm-gen launch over the converted K/V: 1024 (decode) and 256
+# (prefill). trtllm-gen picks its kernel, and so the summation order, by the
+# launch's rows, so the decode width is not free: at 32 its launches matched
+# the per-row conversion's bit for bit, and 1024 does not. It is 1024 because
+# the divided decode is a sixth cheaper per step that way, and because the
+# BF16 divided decode has always used that width.
+_NVFP4_DECODE_FMHA_ROWS = 1024
 _NVFP4_PREFILL_FMHA_ROWS = 256
 # Conversion launch tuning (tokens per program, warps); no numerical effect.
 _NVFP4_CONVERT_TOKENS = 16
