@@ -108,18 +108,11 @@ class LoraState:
         num_logits: np.ndarray,
     ) -> tuple[tuple[int, ...], tuple[int, ...], set[LoRARequest]]:
         lora_ids = self.lora_ids[idx_mapping]
-        active_lora_requests = self.get_activate_loras(req_ids)
-        if not lora_ids.any():
-            return (
-                (NO_LORA_ID,) * int(num_logits.sum()),
-                (NO_LORA_ID,) * int(num_scheduled_tokens.sum()),
-                active_lora_requests,
-            )
-
         # One lm_head id per logits row: 1 + num_drafts rows per request
         # under spec decode.
         prompt_lora_mapping = tuple(lora_ids.repeat(num_logits))
         token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
+        active_lora_requests: set[LoRARequest] = self.get_activate_loras(req_ids)
         return prompt_lora_mapping, token_lora_mapping, active_lora_requests
 
     def get_activate_loras(self, req_ids: list[str]) -> set[LoRARequest]:
