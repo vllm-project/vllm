@@ -349,10 +349,8 @@ mod tests {
     fn shutdown_signal_installs_handlers_before_returning() {
         if let Some(signum) = env::var_os(SIGNAL_CHILD_ENV) {
             let signum = signum.to_str().unwrap().parse::<i32>().unwrap();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let token = runtime.block_on(async { shutdown_signal() });
             assert_eq!(unsafe { libc::kill(libc::getpid(), signum) }, 0);
             runtime.block_on(async {
@@ -373,7 +371,10 @@ mod tests {
                 .env(SIGNAL_CHILD_ENV, signum.to_string())
                 .status()
                 .unwrap();
-            assert!(status.success(), "signal {signum} was not handled: {status}");
+            assert!(
+                status.success(),
+                "signal {signum} was not handled: {status}"
+            );
         }
     }
 }
