@@ -1,0 +1,15 @@
+model: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
+dtype: float32
+
+## images
+prompt (601 tokens): 10 25708 1010 11 1010 10 3263 1010 1060 5497 1032 1049 1062 19 18*300 20 1060 5497 1032 1050 1062 19 18*266 20 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
+feature 0: image at 13+302 (300 embeds: 0 1*300 0)
+  image_num_patches: batched cpu=true I64 [] sha256:b5b892a4bd079fc8fb3ea409 = [1200]
+  imgs_sizes: batched cpu=true List([Int(480), Int(640)])
+  num_tokens_per_image: batched cpu=true Int(300)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1200), step: None })] cpu=false F32 [1200, 768] sha256:fc545a74aac2bd7761c441ea
+feature 1: image at 320+268 (266 embeds: 0 1*266 0)
+  image_num_patches: batched cpu=true I64 [] sha256:165ef7298dbc821a0adc210a = [1064]
+  imgs_sizes: batched cpu=true List([Int(448), Int(608)])
+  num_tokens_per_image: batched cpu=true Int(266)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1064), step: None })] cpu=false F32 [1064, 768] sha256:cf5bc20225aafb0ca145062a

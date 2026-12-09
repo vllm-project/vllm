@@ -1,0 +1,20 @@
+model: zai-org/GLM-5.3-Flash
+dtype: float32
+
+## images
+prompt (542 tokens): 154822 154824 154826 25062 287 29905 371 25 7487 154827 154830 154854*414 154831 154830 154854*108 154831 74198 279 3687 13 154828 154841
+feature 0: image at 11+414 (414 embeds: 1*414)
+  image_grid_thw: batched cpu=true I64 [3] sha256:8df14e0d486ba371adf4079b = [1, 36, 46]
+  patches_per_image: batched cpu=false I64 [] sha256:5a28dbc8b3829605d6cca53e = [1656]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1656), step: None })] cpu=false F32 [1656, 1176] sha256:d2b6ee35324d511de184f713
+feature 1: image at 427+108 (108 embeds: 1*108)
+  image_grid_thw: batched cpu=true I64 [3] sha256:112cb783c3ed717d61c361f7 = [1, 18, 24]
+  patches_per_image: batched cpu=false I64 [] sha256:f8b6a8424088bb7193860379 = [432]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(432), step: None })] cpu=false F32 [432, 1176] sha256:f3f237f0afa789cea7562534
+
+## alpha
+prompt (38 tokens): 154822 154824 154826 25062 287 29905 371 25 7487 154827 154830 154854*20 154831 74198 279 3687 13 154828 154841
+feature 0: image at 11+20 (20 embeds: 1*20)
+  image_grid_thw: batched cpu=true I64 [3] sha256:d32223fb96d7af673e90bce7 = [1, 8, 10]
+  patches_per_image: batched cpu=false I64 [] sha256:3478af7d895d85fb71e1c848 = [80]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(80), step: None })] cpu=false F32 [80, 1176] sha256:5cf7f6ab14da901ef5f1c535

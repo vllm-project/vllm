@@ -1,0 +1,20 @@
+model: microsoft/Phi-3.5-vision-instruct
+dtype: float32
+
+## images
+prompt (1526 tokens): 32010 29871 13 32044*1514 20355 915 278 5745 29889 32007 29871 13 32001
+feature 0: image at 3+757 (757 embeds: 1*757)
+  image_sizes: batched cpu=false I64 [2] sha256:0bd781b83acb0b807c3522e7 = [672, 672]
+  num_img_tokens: shared batch=2 cpu=false List([Int(757), Int(757)])
+  pixel_values: batched cpu=false F32 [5, 3, 336, 336] sha256:bcf7626b1fadb00774b39dc7
+feature 1: image at 760+757 (757 embeds: 1*757)
+  image_sizes: batched cpu=false I64 [2] sha256:0bd781b83acb0b807c3522e7 = [672, 672]
+  num_img_tokens: shared batch=2 cpu=false List([Int(757), Int(757)])
+  pixel_values: batched cpu=false F32 [5, 3, 336, 336] sha256:7db15fa4e209723f2ca4b381
+
+## alpha
+prompt (769 tokens): 32010 29871 13 32044*757 20355 915 278 5745 29889 32007 29871 13 32001
+feature 0: image at 3+757 (757 embeds: 1*757)
+  image_sizes: batched cpu=false I64 [2] sha256:0bd781b83acb0b807c3522e7 = [672, 672]
+  num_img_tokens: shared batch=1 cpu=false List([Int(757)])
+  pixel_values: batched cpu=false F32 [5, 3, 336, 336] sha256:36130dbfe177efaa37a12663

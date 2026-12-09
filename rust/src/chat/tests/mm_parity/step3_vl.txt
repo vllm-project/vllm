@@ -1,0 +1,28 @@
+model: stepfun-ai/Step3-VL-10B
+dtype: float32
+
+## images
+prompt (356 tokens): 151644 872 198 151680 151679*169 151681 151680 151679*169 151681 74785 279 3687 13 151645 198 151644 77091 198 151667 198
+feature 0: image at 3+171 (169 embeds: 0 1*169 0)
+  num_patches: batched cpu=false I64 [] sha256:af5570f5a1810b7af78caf4b = [0]
+  patch_newline_mask: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(0), step: None })] cpu=false U32 [0] sha256:e3b0c44298fc1c149afbf4c8 = []
+  patch_pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(0), step: None })] cpu=false F32 [0, 3, 504, 504] sha256:e3b0c44298fc1c149afbf4c8
+  pixel_values: batched cpu=false F32 [3, 728, 728] sha256:55041e2b9fda71c92f72855a
+feature 1: image at 174+171 (169 embeds: 0 1*169 0)
+  num_patches: batched cpu=false I64 [] sha256:af5570f5a1810b7af78caf4b = [0]
+  patch_newline_mask: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(0), step: None })] cpu=false U32 [0] sha256:e3b0c44298fc1c149afbf4c8 = []
+  patch_pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(0), step: None })] cpu=false F32 [0, 3, 504, 504] sha256:e3b0c44298fc1c149afbf4c8
+  pixel_values: batched cpu=false F32 [3, 728, 728] sha256:63f6d5cf5f733c8d976a81b2
+
+## wide
+prompt (856 tokens): 151644 872 198 151689 151679*81 151690 151689 151679*81 151690 151689 151679*81 151690 151680 151679*169 151681 151689 151679*81 151690 151691 151689 151679*81 151690 151691 151689 151679*81 151690 151680 151679*169 151681 74785 279 3687 13 151645 198 151644 77091 198 151667 198
+feature 0: image at 3+420 (412 embeds: 0 1*81 0 0 1*81 0 0 1*81 0 0 1*169 0)
+  num_patches: batched cpu=false I64 [] sha256:35be322d094f9d154a8aba47 = [3]
+  patch_newline_mask: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(3), step: None })] cpu=false U32 [3] sha256:15ec7bf0b50732b49f8228e0 = [0, 0, 0]
+  patch_pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(3), step: None })] cpu=false F32 [3, 3, 504, 504] sha256:3a13de90505a578e888daf85
+  pixel_values: batched cpu=false F32 [3, 728, 728] sha256:6b4478bd9d6337151fdc5d51
+feature 1: image at 423+422 (412 embeds: 0 1*81 0*3 1*81 0*3 1*81 0 0 1*169 0)
+  num_patches: batched cpu=false I64 [] sha256:35be322d094f9d154a8aba47 = [3]
+  patch_newline_mask: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(3), step: None })] cpu=false U32 [3] sha256:7d450465ceb49083708a6970 = [1, 1, 0]
+  patch_pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(3), step: None })] cpu=false F32 [3, 3, 504, 504] sha256:d38c47744138df0cf45c4ff3
+  pixel_values: batched cpu=false F32 [3, 728, 728] sha256:db273fc7c08f7bdbb2c9d109

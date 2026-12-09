@@ -1,0 +1,20 @@
+model: Qwen/Qwen2-VL-2B-Instruct
+dtype: float32
+
+## images
+prompt (526 tokens): 151644 8948 198 2610 525 264 10950 17847 13 151645 198 151644 872 198 151652 151655*391 151653 151652 151655*108 151653 74785 279 3687 13 151645 198 151644 77091 198
+feature 0: image at 15+391 (391 embeds: 1*391)
+  image_grid_thw: batched cpu=true I64 [3] sha256:dfb9d8fe8d3c5aa0755b4261 = [1, 34, 46]
+  patches_per_image: batched cpu=false I64 [] sha256:b5d09d4915fb4d3c9e8b4d7d = [1564]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1564), step: None })] cpu=false F32 [1564, 1176] sha256:0cea92edad7cb681a4620ab7
+feature 1: image at 408+108 (108 embeds: 1*108)
+  image_grid_thw: batched cpu=true I64 [3] sha256:112cb783c3ed717d61c361f7 = [1, 18, 24]
+  patches_per_image: batched cpu=false I64 [] sha256:f8b6a8424088bb7193860379 = [432]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(432), step: None })] cpu=false F32 [432, 1176] sha256:d862ab7d3574ede8811d855d
+
+## alpha
+prompt (34 tokens): 151644 8948 198 2610 525 264 10950 17847 13 151645 198 151644 872 198 151652 151655*9 151653 74785 279 3687 13 151645 198 151644 77091 198
+feature 0: image at 15+9 (9 embeds: 1*9)
+  image_grid_thw: batched cpu=true I64 [3] sha256:8eb406de786e893ce35cb4e1 = [1, 6, 6]
+  patches_per_image: batched cpu=false I64 [] sha256:dd3168a635e962767dc4501d = [36]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(36), step: None })] cpu=false F32 [36, 1176] sha256:ec4e0e367664850fa66fedf1

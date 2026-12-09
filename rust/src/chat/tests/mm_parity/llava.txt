@@ -1,0 +1,14 @@
+model: llava-hf/llava-1.5-7b-hf
+dtype: float32
+
+## images
+prompt (1170 tokens): 3148 1001 29901 29871 32000*576 29871 13 32000*576 29871 13 4002 29581 278 5745 29889 319 1799 9047 13566 29901
+feature 0: image at 4+576 (576 embeds: 1*576)
+  pixel_values: batched cpu=false F32 [3, 336, 336] sha256:d1b9943d9692a15d124caa99
+feature 1: image at 582+576 (576 embeds: 1*576)
+  pixel_values: batched cpu=false F32 [3, 336, 336] sha256:8dc04057c13d5e7b99f9dfa9
+
+## alpha
+prompt (592 tokens): 3148 1001 29901 29871 32000*576 29871 13 4002 29581 278 5745 29889 319 1799 9047 13566 29901
+feature 0: image at 4+576 (576 embeds: 1*576)
+  pixel_values: batched cpu=false F32 [3, 336, 336] sha256:089f926ab9546a576b6777b3

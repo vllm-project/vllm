@@ -1,0 +1,20 @@
+model: google/gemma-4-E4B-it
+dtype: float32
+
+## images
+prompt (549 tokens): 2 105 2364 107 255999 258880*266 258882 255999 258880*266 258882 82858 506 4009 236761 106 107 105 4368 107
+feature 0: image at 4+268 (266 embeds: 0 1*266 0)
+  pixel_position_ids: batched cpu=false I64 [2520, 2] sha256:b3f89b38d2b04bed3b30b2bc
+  pixel_values: batched cpu=false F32 [2520, 768] sha256:0ea8a49814dee19f61003dbf
+feature 1: image at 272+268 (266 embeds: 0 1*266 0)
+  pixel_position_ids: batched cpu=false I64 [2520, 2] sha256:b3f89b38d2b04bed3b30b2bc
+  pixel_values: batched cpu=false F32 [2520, 768] sha256:597ee89f3ba28635d2257553
+
+## alpha
+prompt (285 tokens): 2 105 2364 107 255999 258880*270 258882 82858 506 4009 236761 106 107 105 4368 107
+feature 0: image at 4+272 (270 embeds: 0 1*270 0)
+  pixel_position_ids: batched cpu=false I64 [2520, 2] sha256:b4fcbf2fe2efe2e0bf18fc00
+  pixel_values: batched cpu=false F32 [2520, 768] sha256:ca616767a17c2ebad2d0c975
+
+## audio
+error (InvalidRequest { param: None }): unsupported multimodal content: audio

@@ -1,0 +1,17 @@
+model: llava-hf/llava-v1.6-mistral-7b-hf
+dtype: float32
+
+## images
+prompt (3724 tokens): 733 16289 28793 28705 32000*2340 28705 13 32000*1368 28705 13 22836 272 4077 28723 733 28748 16289 28793
+feature 0: image at 4+2340 (2340 embeds: 1*2340)
+  image_sizes: batched cpu=false I64 [2] sha256:267c87ab35fcf16833e25646 = [480, 640]
+  pixel_values: batched cpu=false F32 [5, 3, 336, 336] sha256:e1bea262b31bdd17a15fe2e7
+feature 1: image at 2346+1368 (1368 embeds: 1*1368)
+  image_sizes: batched cpu=false I64 [2] sha256:9ed173cfc982fafd53db993a = [251, 333]
+  pixel_values: batched cpu=false F32 [5, 3, 336, 336] sha256:6a063cca5a0c029f2609b505
+
+## alpha
+prompt (1286 tokens): 733 16289 28793 28705 32000*1272 28705 13 22836 272 4077 28723 733 28748 16289 28793
+feature 0: image at 4+1272 (1272 embeds: 1*1272)
+  image_sizes: batched cpu=false I64 [2] sha256:983eb4c460e30f31052a6084 = [80, 96]
+  pixel_values: batched cpu=false F32 [3, 3, 336, 336] sha256:5a0cd502d68b1af38a20a5c4

@@ -1,0 +1,20 @@
+model: moonshotai/Kimi-K2.5
+dtype: float32
+
+## images
+prompt (544 tokens): 163587 2482 163601 163602 4017 163603 163605*414 163604 198 163602 4017 163603 163605*108 163604 198 48848 276 5703 13 163586 163588 69702 163601 163606
+feature 0: image at 6+414 (414 embeds: 1*414)
+  grid_thws: batched cpu=true I64 [3] sha256:8df14e0d486ba371adf4079b = [1, 36, 46]
+  patches_per_image: batched cpu=false I64 [] sha256:5a28dbc8b3829605d6cca53e = [1656]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1656), step: None })] cpu=false F32 [1656, 3, 14, 14] sha256:5ff69bb2c41858995381eb74
+feature 1: image at 425+108 (108 embeds: 1*108)
+  grid_thws: batched cpu=true I64 [3] sha256:112cb783c3ed717d61c361f7 = [1, 18, 24]
+  patches_per_image: batched cpu=false I64 [] sha256:f8b6a8424088bb7193860379 = [432]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(432), step: None })] cpu=false F32 [432, 3, 14, 14] sha256:98849d84da43c00524bbd85b
+
+## alpha
+prompt (29 tokens): 163587 2482 163601 163602 4017 163603 163605*12 163604 198 48848 276 5703 13 163586 163588 69702 163601 163606
+feature 0: image at 6+12 (12 embeds: 1*12)
+  grid_thws: batched cpu=true I64 [3] sha256:d31c18fb94fd14d9384e2149 = [1, 6, 8]
+  patches_per_image: batched cpu=false I64 [] sha256:4779cee98e83f1a1592de4f2 = [48]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(48), step: None })] cpu=false F32 [48, 3, 14, 14] sha256:e07ebc850802a62ec86d5812

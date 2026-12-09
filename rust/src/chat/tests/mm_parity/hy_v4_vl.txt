@@ -1,0 +1,20 @@
+model: tencent/Hy4
+dtype: float32
+
+## images
+prompt (432 tokens): 120000 13251 120001 120039 59785 287 62 4138 506 25 19369 120025 120000 3717 120001 120118 120120*315 120119 120118 120120*88 120119 46196 269 6347 13 120025 120000 611 10372 120001 120029
+feature 0: image at 15+317 (315 embeds: 0 1*315 0)
+  image_grid_thw: batched cpu=true I64 [3] sha256:d57d75cd100b84d70668fa90 = [1, 30, 40]
+  image_patch_counts: batched cpu=true I64 [] sha256:b5b892a4bd079fc8fb3ea409 = [1200]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1200), step: None })] cpu=false F32 [1200, 768] sha256:bf4aad75d67b5f3e79c3de9b
+feature 1: image at 332+90 (88 embeds: 0 1*88 0)
+  image_grid_thw: batched cpu=true I64 [3] sha256:62ab45c5deaaea64b40e38c4 = [1, 16, 20]
+  image_patch_counts: batched cpu=true I64 [] sha256:b90c058de56b45d6cb964bb7 = [320]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(320), step: None })] cpu=false F32 [320, 768] sha256:e9e063b6e6b74af63acfde45
+
+## alpha
+prompt (35 tokens): 120000 13251 120001 120039 59785 287 62 4138 506 25 19369 120025 120000 3717 120001 120118 120120*8 120119 46196 269 6347 13 120025 120000 611 10372 120001 120029
+feature 0: image at 15+10 (8 embeds: 0 1*8 0)
+  image_grid_thw: batched cpu=true I64 [3] sha256:e0aa12aaf3afe7934743a22b = [1, 4, 6]
+  image_patch_counts: batched cpu=true I64 [] sha256:cbb032642036ec7043fa4529 = [24]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(24), step: None })] cpu=false F32 [24, 768] sha256:9cced4b67bc8a70f9625b816

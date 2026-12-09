@@ -1,0 +1,29 @@
+model: deepseek-ai/DeepSeek-V4.1-Flash
+dtype: bfloat16
+
+## images
+prompt (436 tokens): 0 128799 77666 288 9504 482 28 223 2402 343 16801 223 19 15 1457 14 270 4077 270 1990 14 270 850 15146 270 22805 868 128803 129264*206 271 129264*194 271 72188 270 5380 16 128804 128821
+feature 0: image at 28+206 (206 embeds: 1*206)
+  llm_grid: batched cpu=true I64 [2] sha256:a8fb7672abad3d8c5102072f = [12, 16]
+  patches: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1610), step: None })] cpu=false Bf16 [1610, 3, 14, 14] sha256:726fa6703bd3329ed047437b
+  patches_per_image: batched cpu=false I64 [] sha256:0b508ca556662e1b93c55f1b = [1610]
+  types: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(206), step: None })] cpu=true I64 [206] sha256:6a7d1891198d88518f2dd4e3
+  types_per_image: batched cpu=false I64 [] sha256:1051932bfab6df8df143726e = [206]
+  vit_grid: batched cpu=true I64 [2] sha256:f4c68a30ee744ebb2edc2629 = [35, 46]
+feature 1: image at 235+194 (194 embeds: 1*194)
+  llm_grid: batched cpu=true I64 [2] sha256:fde19f8fd70bd4f81c4ff1dc = [12, 15]
+  patches: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1530), step: None })] cpu=false Bf16 [1530, 3, 14, 14] sha256:08e09f32d2c3b79389e12d5c
+  patches_per_image: batched cpu=false I64 [] sha256:7877880b4f433dd86a252e80 = [1530]
+  types: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(194), step: None })] cpu=true I64 [194] sha256:9336d881631919e3045e74cc
+  types_per_image: batched cpu=false I64 [] sha256:68009628bdda0a4a24e79c85 = [194]
+  vit_grid: batched cpu=true I64 [2] sha256:9e098e25a26f088e434d737f = [34, 45]
+
+## alpha
+prompt (229 tokens): 0 128799 77666 288 9504 482 28 223 2402 343 16801 223 19 15 1457 14 270 4077 270 1990 14 270 850 15146 270 22805 868 128803 129264*194 271 72188 270 5380 16 128804 128821
+feature 0: image at 28+194 (194 embeds: 1*194)
+  llm_grid: batched cpu=true I64 [2] sha256:fde19f8fd70bd4f81c4ff1dc = [12, 15]
+  patches: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1548), step: None })] cpu=false Bf16 [1548, 3, 14, 14] sha256:4720c3fed78b96b9ca0cd9b0
+  patches_per_image: batched cpu=false I64 [] sha256:064bd6e9eadeeed1716c43d2 = [1548]
+  types: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(194), step: None })] cpu=true I64 [194] sha256:9336d881631919e3045e74cc
+  types_per_image: batched cpu=false I64 [] sha256:68009628bdda0a4a24e79c85 = [194]
+  vit_grid: batched cpu=true I64 [2] sha256:e0e5f807b6beb5526a7fd1bd = [36, 43]

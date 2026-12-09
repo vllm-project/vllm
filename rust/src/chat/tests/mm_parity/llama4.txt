@@ -1,0 +1,20 @@
+model: meta-llama/Llama-4-Scout-17B-16E-Instruct
+dtype: bfloat16
+
+## images
+prompt (888 tokens): 200000 200005 1556 200006 368 200080 200092*144 200084 200092*144 200085 200092*144 200084 200092*144 200085 200090 200092*144 200081 200080 200090 200092*144 200081 51212 290 6760 26 200008 200005 140680 200006 368
+feature 0: image at 5+727 (720 embeds: 0 1*144 0 1*144 0 1*144 0 1*144 0 0 1*144 0)
+  aspect_ratios: batched cpu=false I64 [2] sha256:fa7c63f601691b958793c6d5 = [2, 2]
+  patches_per_image: batched cpu=false I64 [] sha256:f13ee6ed54ea2aae9fc49a9f = [5]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(5), step: None })] cpu=false Bf16 [5, 3, 336, 336] sha256:a197e5736bebf283525d8b19
+feature 1: image at 732+147 (144 embeds: 0 0 1*144 0)
+  aspect_ratios: batched cpu=false I64 [2] sha256:814dd7b9784d57c15b9c2972 = [1, 1]
+  patches_per_image: batched cpu=false I64 [] sha256:7c9fa136d4413fa6173637e8 = [1]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1), step: None })] cpu=false Bf16 [1, 3, 336, 336] sha256:442db5c3c7a35afe5f628faf
+
+## alpha
+prompt (161 tokens): 200000 200005 1556 200006 368 200080 200090 200092*144 200081 51212 290 6760 26 200008 200005 140680 200006 368
+feature 0: image at 5+147 (144 embeds: 0 0 1*144 0)
+  aspect_ratios: batched cpu=false I64 [2] sha256:814dd7b9784d57c15b9c2972 = [1, 1]
+  patches_per_image: batched cpu=false I64 [] sha256:7c9fa136d4413fa6173637e8 = [1]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1), step: None })] cpu=false Bf16 [1, 3, 336, 336] sha256:faed05f6e7b6596fb9d8eb0b

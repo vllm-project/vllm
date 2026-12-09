@@ -1,0 +1,11 @@
+model: thinkingmachines/Inkling-2-Mini
+dtype: float32
+
+## images
+prompt (281 tokens): 200002 200004 34182 279 154554 150628 25 220 15 13 24 200010 200000 200005 200054*192 200010 200000 200005 200054*63 200010 200000 200004 30777 39891 149876 151264 13 200010
+feature 0: image at 13+193 (192 embeds: 0 1*192)
+  vision_grid_thw: batched cpu=true I64 [3] sha256:9b94f31f0612fbadc1ef5f9b = [1, 12, 16]
+  vision_pixels: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(192), step: None })] cpu=false F32 [192, 40, 40, 3] sha256:92035029152ef149daa6afce
+feature 1: image at 208+64 (63 embeds: 0 1*63)
+  vision_grid_thw: batched cpu=true I64 [3] sha256:7d89543200cbc72f8539f681 = [1, 7, 9]
+  vision_pixels: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(63), step: None })] cpu=false F32 [63, 40, 40, 3] sha256:acfb0edcd437581896da2256
