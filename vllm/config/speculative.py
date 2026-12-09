@@ -630,6 +630,11 @@ class SpeculativeConfig:
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
 
+    prefill_skip_draft_verification: bool = False
+    """On a P/D prefill instance, schedule no draft tokens for the target.
+    Mamba layers then reserve no per-draft state blocks. Keep the configured
+    drafter and its KV cache layout for transfer to the decode instance."""
+
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
     to only store the drafter's context K/V, which the decode instance reads:
@@ -1564,23 +1569,23 @@ class SpeculativeConfig:
                 )
         config_cls.apply_options(self)
 
-        if self.prefill_context_kv_only:
-            if not config_cls.projects_context_kv:
-                raise ValueError(
-                    "prefill_context_kv_only is not supported with speculative "
-                    f"method {self.custom_method or self.method!r}."
-                )
-            if (
-                self.enable_adaptive_verification
-                or self.uses_dynamic_speculative_decoding()
-            ):
-                logger.warning_once(
-                    "prefill_context_kv_only schedules no drafts to verify. "
-                    "Disabling adaptive verification and dynamic speculative "
-                    "decoding."
-                )
-                self.enable_adaptive_verification = False
-                self.num_speculative_tokens_per_batch_size = None
+        if self.prefill_context_kv_only and not config_cls.projects_context_kv:
+            raise ValueError(
+                "prefill_context_kv_only is not supported with speculative "
+                f"method {self.custom_method or self.method!r}."
+            )
+
+        if (self.prefill_context_kv_only or self.prefill_skip_draft_verification) and (
+            self.enable_adaptive_verification
+            or self.uses_dynamic_speculative_decoding()
+        ):
+            logger.warning_once(
+                "prefill_context_kv_only or prefill_skip_draft_verification "
+                "schedules no drafts to verify. Disabling adaptive "
+                "verification and dynamic speculative decoding."
+            )
+            self.enable_adaptive_verification = False
+            self.num_speculative_tokens_per_batch_size = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
