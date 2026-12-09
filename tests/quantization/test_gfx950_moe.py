@@ -182,17 +182,19 @@ def test_mxfp4_dispatches_to_aiter(
     elif case == "separated-a4w4":
         config.use_mxfp4_w4a4_dsv4 = True
 
-    if case == "gpt-oss-default":
-        method = GptOssMxfp4MoEMethod(config)
-    else:
-        activation_key = kMxfp8Dynamic if case == "fixed-mxfp8" else kMxfp4Dynamic
-        method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=activation_key)
-    assert method.mxfp4_backend == Mxfp4MoeBackend[expected_backend]
-    assert method.experts_cls is not None
-    if case == "situv2":
-        # refresh_env_variables() writes AITER_SITUV2_* outside monkeypatch.
-        monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE_SITUV2")
-        rocm_aiter_ops.refresh_env_variables()
+    try:
+        if case == "gpt-oss-default":
+            method = GptOssMxfp4MoEMethod(config)
+        else:
+            key = kMxfp8Dynamic if case == "fixed-mxfp8" else kMxfp4Dynamic
+            method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=key)
+        assert method.mxfp4_backend == Mxfp4MoeBackend[expected_backend]
+        assert method.experts_cls is not None
+    finally:
+        if case == "situv2":
+            # refresh_env_variables() writes AITER_SITUV2_* outside monkeypatch.
+            monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE_SITUV2")
+            rocm_aiter_ops.refresh_env_variables()
 
 
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")

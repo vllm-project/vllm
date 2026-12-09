@@ -47,6 +47,22 @@ class AiterFlydslMxfp4Experts(AiterExperts):
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation == MoEActivation.SITU
 
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        is_supported, reason = super().is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+        if is_supported and rocm_aiter_ops.get_fused_moe_situv2_activation() == (
+            "a16w4"
+        ):
+            return False, (
+                "gfx1250 FlyDSL SiTU MoE has no a16w4 kernel; got "
+                "VLLM_ROCM_USE_AITER_MOE_SITUV2=a16w4"
+            )
+        return is_supported, reason
+
     def apply(
         self,
         output: torch.Tensor,
