@@ -22,6 +22,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 logger = init_logger(__name__)
@@ -245,15 +246,32 @@ class LogitsProcessor(PluggableLayer):
             logits *= self.scale
 
         self._mask_outside_vocab(logits, lm_head)
+        vocab_start = lm_head.shard_indices.org_vocab_start_index
 
-        local_pair = pack_top(logits, lm_head.shard_indices.org_vocab_start_index)
+        if tp_size > 1 and HAS_TRITON and logits.is_cuda:
+            pairs = pack_top(logits, vocab_start)
+            return select_top(tensor_model_parallel_all_gather(pairs, dim=0), tp_size)
+
+        local_max_vals, local_max_indices = logits.max(dim=-1)
+
+        # Convert shard-local indices to global vocab indices.
+        global_indices = local_max_indices + vocab_start
 
         if tp_size == 1:
-            return local_pair[:, 1].to(torch.int64)
+            return global_indices
 
+        # All-gather (value, index) pairs, then reduce to global argmax.
+        # Use float32 to avoid bf16 precision loss on large vocab indices.
+        local_pair = torch.stack(
+            [local_max_vals.float(), global_indices.float()], dim=-1
+        )
         # [batch, 2] -> [batch, 2 * tp_size]
         gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
-        return select_top(gathered.view(hidden_states.shape[0], tp_size, 2), tp_size)
+        # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
+        gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
+        max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+        top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
+        return top_tokens.squeeze(-1).to(torch.int64)
 
     def get_top_k_tokens(
         self,
