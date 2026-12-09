@@ -104,6 +104,79 @@ def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
         manager._relocate_speculative_block([pinned_block], 0)
 
 
+def test_block_pool_touch_reverse_contiguous_blocks():
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+
+    blocks = pool.get_new_blocks(4)
+
+    # Match request-free ordering: logical [B1, B2, B3, B4]
+    # becomes free-queue order [B4, B3, B2, B1].
+    pool.free_blocks(reversed(blocks))
+
+    num_free_before = pool.get_num_free_blocks()
+
+    assert all(block.ref_cnt == 0 for block in blocks)
+
+    pool.touch(blocks)
+
+    assert all(block.ref_cnt == 1 for block in blocks)
+    assert all(block.prev_free_block is None for block in blocks)
+    assert all(block.next_free_block is None for block in blocks)
+    assert pool.get_num_free_blocks() == num_free_before - len(blocks)
+
+
+def test_block_pool_touch_falls_back_for_noncontiguous_blocks():
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+
+    blocks = pool.get_new_blocks(4)
+    pool.free_blocks(reversed(blocks))
+
+    # Reorder the logical input so it no longer matches the reverse-contiguous
+    # free-queue layout. This must use the general touch path.
+    touched = [blocks[0], blocks[2]]
+
+    num_free_before = pool.get_num_free_blocks()
+
+    pool.touch(touched)
+
+    assert all(block.ref_cnt == 1 for block in touched)
+    assert all(block.prev_free_block is None for block in touched)
+    assert all(block.next_free_block is None for block in touched)
+    assert pool.get_num_free_blocks() == num_free_before - len(touched)
+
+    # Untouched blocks remain free and correctly linked in the queue.
+    assert blocks[1].ref_cnt == 0
+    assert blocks[3].ref_cnt == 0
+
+
+def test_block_pool_touch_single_free_block():
+    pool = BlockPool(
+        num_gpu_blocks=4,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+
+    block = pool.get_new_blocks(1)[0]
+    pool.free_blocks([block])
+
+    num_free_before = pool.get_num_free_blocks()
+
+    pool.touch([block])
+
+    assert block.ref_cnt == 1
+    assert block.prev_free_block is None
+    assert block.next_free_block is None
+    assert pool.get_num_free_blocks() == num_free_before - 1
+
+
 def test_mamba_retirement_crosses_null_gaps():
     spec = MambaManager.layer_config(
         MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
