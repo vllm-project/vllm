@@ -43,12 +43,17 @@ from vllm.models.ncp_qwen35_v3.common.concept_state import (
 )
 from vllm.models.ncp_qwen35_v3.common.config import NCPQwen35V3Config
 from vllm.models.ncp_qwen35_v3.common.heads import PackedConceptHeads
-from vllm.models.ncp_qwen35_v3.nvidia.latent_mla import plan_prefill
+from vllm.models.ncp_qwen35_v3.nvidia import latent_mla
+from vllm.models.ncp_qwen35_v3.nvidia.latent_mla import Dims, plan_prefill
 from vllm.models.ncp_qwen35_v3.nvidia.ops.chunk_kernels import advance
 from vllm.models.ncp_qwen35_v3.nvidia.ops.route_kernels import (
     concept_fusion,
     mix_norm_scale_add,
     norm_add_norm,
+    norm_scale_add_with_scale,
+    packed_router_weights,
+    router_weights,
+    self_mix_norm_scale_add,
     source_scales,
 )
 from vllm.sampling_params import SamplingParams
@@ -577,3 +582,706 @@ def test_scheduler_concept_aligned_split_budget_and_resume_invariants():
     req_resumed.append_output_token_ids(200)
     assert req_resumed.num_tokens == 16
     assert scheduler._concept_aligned_split(req_resumed, 1) == 1
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA Triton kernels"
+)
+@pytest.mark.parametrize("rows", [1, 8, 32, 192])
+def test_packed_and_splitk_router_kernels_match_unfolded_reference(rows: int):
+    torch.manual_seed(123 + rows)
+    device = torch.device("cuda")
+    hidden = 4096
+    eps = 1e-6
+    x = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
+    out_raw, raw_scale = norm_scale_add_with_scale(
+        x,
+        torch.ones(hidden, device=device, dtype=torch.bfloat16),
+        torch.zeros_like(x),
+        eps,
+        eps,
+    )
+    ref_raw = F.rms_norm(
+        x, (hidden,), torch.ones(hidden, device=device, dtype=torch.bfloat16), eps
+    )
+    ref_scale = torch.rsqrt(ref_raw.float().pow(2).mean(-1) + eps)
+    assert torch.allclose(out_raw, ref_raw, atol=2e-2, rtol=2e-2)
+    assert torch.allclose(raw_scale, ref_scale, atol=1e-5, rtol=1e-5)
+
+    # Three routes mimicking a Decoder layer before an MLA layer:
+    # self_route (4->3 streams, 3 sources), cross0 (4->3 streams, 3 sources),
+    # cross1 (4->1 stream, 5 sources).
+    configs = [
+        (4, (0, 1, 3), 3),
+        (4, (0, 1, 3), 3),
+        (4, (3,), 5),
+    ]
+    w1_list, w2_list, st_list, spec, refs = [], [], [], [], []
+    w_off = w2_off = st_off = out_off = 0
+    slices = []
+    for full_s, keep, count in configs:
+        width = full_s * count
+        norm_w = 1.0 + 0.1 * torch.randn(
+            hidden, device=device, dtype=torch.bfloat16
+        )
+        w1 = 0.02 * torch.randn(
+            width, hidden, device=device, dtype=torch.bfloat16
+        )
+        w2_full = 0.02 * torch.randn(
+            width, width, device=device, dtype=torch.bfloat16
+        )
+        st_full = 0.05 * torch.randn(
+            full_s, count, device=device, dtype=torch.bfloat16
+        )
+        idx = list(keep)
+        w2_act = (
+            w2_full.view(full_s, count, width)[idx]
+            .reshape(len(idx) * count, width)
+            .contiguous()
+        )
+        st_act = st_full[idx].contiguous()
+
+        # Single-route split-K / fused router check with pruned w2
+        single = router_weights(out_raw, norm_w, w1, w2_act, st_act, eps)
+        xf = out_raw.float()
+        inv = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+        inner = ((xf * norm_w.float()) @ w1.float().T) * inv
+        logits = (F.gelu(inner) @ w2_full.float().T).view(
+            rows, full_s, count
+        ) + st_full.float()
+        ref = torch.softmax(logits, dim=-1)[:, idx, :].to(torch.bfloat16)
+        assert torch.allclose(single, ref, atol=1.5e-2, rtol=1.5e-2)
+        refs.append(ref)
+
+        w1_fold = (w1.float() * norm_w.float().unsqueeze(0)).to(torch.bfloat16)
+        w1_list.append(w1_fold)
+        w2_list.append(w2_act.reshape(-1))
+        st_list.append(st_act.reshape(-1))
+        out_len = len(idx) * count
+        spec.extend((w_off, width, len(idx), count, w2_off, st_off, out_off))
+        slices.append((out_off, out_off + out_len, len(idx), count))
+        w_off += width
+        w2_off += w2_act.numel()
+        st_off += st_act.numel()
+        out_off += out_len
+
+    w1_packed = torch.cat(w1_list, dim=0).contiguous()
+    w2_packed = torch.cat(w2_list, dim=0).contiguous()
+    st_packed = torch.cat(st_list, dim=0).contiguous()
+
+    for scale_in in (raw_scale, None):
+        flat = packed_router_weights(
+            out_raw,
+            w1_packed,
+            w2_packed,
+            st_packed,
+            scale_in,
+            3,
+            out_off,
+            spec,
+            eps,
+            eps,
+            eps,
+        )
+        for r_idx, (o0, o1, s_cnt, c_cnt) in enumerate(slices):
+            got = flat[:, o0:o1].view(rows, s_cnt, c_cnt)
+            assert torch.allclose(got, refs[r_idx], atol=1.5e-2, rtol=1.5e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA Triton kernels"
+)
+@pytest.mark.parametrize("rows", [6, 160])
+@pytest.mark.parametrize("streams", [1, 3, 4])
+@pytest.mark.parametrize("count", [2, 4, 5])
+def test_self_mix_norm_scale_add_and_2d_residual_match_reference(
+    rows: int, streams: int, count: int
+):
+    torch.manual_seed(700 + rows + streams * 10 + count)
+    device = torch.device("cuda")
+    hidden, eps = 256, 1e-6
+    src_list = [
+        torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
+        for _ in range(count)
+    ]
+    stacked = torch.stack(src_list, dim=1)
+    scales_2d = source_scales(stacked, eps)
+    scale_list = [scales_2d[:, i].contiguous() for i in range(count)]
+    weights = torch.softmax(
+        torch.randn(rows, streams, count, device=device, dtype=torch.bfloat16),
+        dim=-1,
+    )
+    src_norm = 1.0 + 0.1 * torch.randn(
+        hidden, device=device, dtype=torch.bfloat16
+    )
+    post_norm = 0.05 * torch.randn(
+        streams, hidden, device=device, dtype=torch.bfloat16
+    )
+
+    got = self_mix_norm_scale_add(
+        src_list[0],
+        src_list[1],
+        scale_list[0],
+        scale_list[1],
+        weights,
+        src_norm,
+        post_norm,
+        eps,
+        src_list[2] if count >= 3 else None,
+        src_list[3] if count >= 4 else None,
+        src_list[4] if count >= 5 else None,
+        scale_list[2] if count >= 3 else None,
+        scale_list[3] if count >= 4 else None,
+        scale_list[4] if count >= 5 else None,
+    )
+    ref = mix_norm_scale_add(
+        stacked,
+        weights,
+        src_norm,
+        post_norm,
+        src_list[-1],
+        eps,
+        eps,
+        scales_2d,
+    )
+    assert torch.allclose(got, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA Triton kernels"
+)
+@pytest.mark.parametrize("heads", [16, 24])
+@pytest.mark.parametrize("page_rows", [128, 48])
+def test_latent_mla_fused_store_and_coalesced_decode_match_expanded(
+    heads: int,
+    page_rows: int,
+):
+    torch.manual_seed(900 + page_rows + heads)
+    device = torch.device("cuda")
+    dims = Dims(heads=heads, content=192, value=256, latent=512, pos=64)
+    eps = 1e-6
+    scale = (dims.content + dims.pos) ** -0.5
+    row_slots = latent_mla.page_row_slots(dims.latent, dims.pos, dims.heads)
+    num_blocks = 32
+    cache = torch.zeros(
+        (num_blocks, 1, page_rows, row_slots),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+
+    up_weight = 0.02 * torch.randn(
+        dims.heads * (dims.content + dims.value),
+        dims.latent,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    k_norm_w = 1.0 + 0.1 * torch.randn(
+        dims.content, device=device, dtype=torch.bfloat16
+    )
+    k_absorb, v_absorb, w_k_up = latent_mla.absorb(up_weight, k_norm_w, dims)
+
+    seq_lens_list = [135, 640, 65]
+    batch = len(seq_lens_list)
+    max_pages = 20
+    block_table = torch.zeros(
+        (batch, max_pages), device=device, dtype=torch.int32
+    )
+    # Assign shuffled non-contiguous page blocks
+    perm = torch.randperm(num_blocks - 1, device=device, dtype=torch.int32) + 1
+    cursor = 0
+    all_latents, all_kpos, all_slots = [], [], []
+    req_latents, req_kpos = [], []
+    for b_idx, seq_len in enumerate(seq_lens_list):
+        pages_needed = (seq_len + page_rows - 1) // page_rows
+        assigned = perm[cursor : cursor + pages_needed]
+        cursor += pages_needed
+        block_table[b_idx, :pages_needed] = assigned
+        lat = 0.2 * torch.randn(
+            seq_len, dims.latent, device=device, dtype=torch.bfloat16
+        )
+        kp = 0.2 * torch.randn(
+            seq_len, dims.pos, device=device, dtype=torch.bfloat16
+        )
+        req_latents.append(lat)
+        req_kpos.append(kp)
+        pos_idx = torch.arange(seq_len, device=device)
+        slots = (
+            assigned[(pos_idx // page_rows)].long() * page_rows
+            + (pos_idx % page_rows).long()
+        )
+        all_latents.append(lat)
+        all_kpos.append(kp)
+        all_slots.append(slots)
+
+    # Append a negative padded slot (-1) to verify padding safety
+    cat_lat = torch.cat(
+        all_latents
+        + [torch.full((1, dims.latent), 99.0, device=device, dtype=torch.bfloat16)]
+    )
+    cat_kp = torch.cat(
+        all_kpos
+        + [torch.full((1, dims.pos), 99.0, device=device, dtype=torch.bfloat16)]
+    )
+    cat_slots = torch.cat(
+        all_slots + [torch.tensor([-1], device=device, dtype=torch.long)]
+    )
+    pages = latent_mla._Pages(cache, dims)
+    k_proj = F.linear(cat_lat, w_k_up)
+    latent_mla._store_with_scales(
+        pages,
+        k_proj,
+        cat_lat,
+        cat_kp,
+        cat_slots,
+        dims,
+        eps,
+        head_stride=dims.content,
+    )
+
+    q_c = 0.2 * torch.randn(
+        batch, dims.heads, dims.content, device=device, dtype=torch.bfloat16
+    )
+    q_p = 0.2 * torch.randn(
+        batch, dims.heads, dims.pos, device=device, dtype=torch.bfloat16
+    )
+    step = SimpleNamespace(
+        block_table=block_table,
+        seq_lens=torch.tensor(seq_lens_list, device=device, dtype=torch.int32),
+    )
+    actual = torch.empty(
+        (batch, dims.heads * dims.value), device=device, dtype=torch.bfloat16
+    )
+    latent_mla._decode(
+        pages, step, q_c, q_p, k_absorb, v_absorb, scale, dims, actual
+    )
+
+    # Exact expanded multi-head reference
+    refs = []
+    for b_idx, seq_len in enumerate(seq_lens_list):
+        exp_kv = F.linear(req_latents[b_idx], up_weight).view(
+            seq_len, dims.heads, dims.content + dims.value
+        )
+        kc = F.rms_norm(
+            exp_kv[:, :, : dims.content], (dims.content,), k_norm_w, eps
+        )
+        val = exp_kv[:, :, dims.content :]
+        kp_b = req_kpos[b_idx].unsqueeze(1).expand(-1, dims.heads, -1)
+        scores = (
+            torch.einsum("hd,shd->hs", q_c[b_idx].float(), kc.float())
+            + torch.einsum("hp,shp->hs", q_p[b_idx].float(), kp_b.float())
+        ) * scale
+        probs = torch.softmax(scores, dim=-1)
+        out_b = torch.einsum("hs,shv->hv", probs, val.float()).reshape(-1)
+        refs.append(out_b.to(torch.bfloat16))
+    expected = torch.stack(refs, dim=0)
+    assert torch.allclose(actual, expected, atol=2.5e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA Triton kernels"
+)
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_latent_mla_mixed_step_routes_single_query_decode_to_absorbed_kernel(
+    interleaved: bool,
+):
+    torch.manual_seed(911 + int(interleaved))
+    device = torch.device("cuda")
+    dims = Dims(heads=24, content=192, value=256, latent=512, pos=64)
+    eps = 1e-6
+    scale = (dims.content + dims.pos) ** -0.5
+    page_rows = 64
+    row_slots = latent_mla.page_row_slots(dims.latent, dims.pos, dims.heads)
+    num_blocks = 24
+    cache = torch.zeros(
+        (num_blocks, 1, page_rows, row_slots),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    up_weight = (0.04 * torch.randn(
+        dims.heads * (dims.content + dims.value),
+        dims.latent,
+        device=device,
+        dtype=torch.bfloat16,
+    )).contiguous()
+    k_norm_w = (
+        1.0 + 0.1 * torch.randn(dims.content, device=device, dtype=torch.bfloat16)
+    )
+    k_absorb, v_absorb, w_k_up = latent_mla.absorb(up_weight, k_norm_w, dims)
+
+    # Leading (decode_identity=True) vs interleaved (decode_identity=False) mixed batch:
+    # q_lens == 1 with seq_len > 1 must use absorbed _decode_rows while q_lens > 1 uses FlashAttention.
+    if not interleaved:
+        q_lens = [1, 1, 16]
+        seq_lens_list = [130, 75, 144]
+    else:
+        q_lens = [1, 12, 0, 1, 8]
+        seq_lens_list = [130, 80, 0, 95, 8]
+
+    starts = [0]
+    for ql in q_lens:
+        starts.append(starts[-1] + ql)
+    total_q = starts[-1]
+
+    batch = len(seq_lens_list)
+    max_pages = 8
+    block_table = torch.zeros((batch, max_pages), device=device, dtype=torch.int32)
+    cursor = 1
+    pages = latent_mla._Pages(cache, dims)
+    step_latents, step_kpos, step_slots = [], [], []
+    full_latents, full_kpos = [], []
+    for b_idx, (ql, sl) in enumerate(zip(q_lens, seq_lens_list)):
+        if sl == 0:
+            full_latents.append(None)
+            full_kpos.append(None)
+            continue
+        pages_needed = (sl + page_rows - 1) // page_rows
+        assigned = torch.arange(
+            cursor, cursor + pages_needed, device=device, dtype=torch.int32
+        )
+        cursor += pages_needed
+        block_table[b_idx, :pages_needed] = assigned
+        lat = 0.2 * torch.randn(sl, dims.latent, device=device, dtype=torch.bfloat16)
+        kp = 0.2 * torch.randn(sl, dims.pos, device=device, dtype=torch.bfloat16)
+        full_latents.append(lat)
+        full_kpos.append(kp)
+        pos_idx = torch.arange(sl, device=device)
+        slots = (
+            assigned[pos_idx // page_rows].long() * page_rows
+            + (pos_idx % page_rows).long()
+        )
+        # Pre-populate prefix (sl - ql) in cache; pass trailing ql tokens into attend()
+        pre = sl - ql
+        if pre > 0:
+            k_proj_pre = F.linear(lat[:pre], w_k_up)
+            latent_mla._store_with_scales(
+                pages,
+                k_proj_pre,
+                lat[:pre],
+                kp[:pre],
+                slots[:pre],
+                dims,
+                eps,
+                head_stride=dims.content,
+            )
+        if ql > 0:
+            step_latents.append(lat[pre:])
+            step_kpos.append(kp[pre:])
+            step_slots.append(slots[pre:])
+
+    step_lat = torch.cat(step_latents, dim=0)
+    step_kp = torch.cat(step_kpos, dim=0)
+    slot_mapping = torch.cat(step_slots, dim=0)
+    q_c = 0.2 * torch.randn(
+        total_q, dims.heads, dims.content, device=device, dtype=torch.bfloat16
+    )
+    q_p = 0.2 * torch.randn(
+        total_q, dims.heads, dims.pos, device=device, dtype=torch.bfloat16
+    )
+
+    groups, cu, dec_reqs, dec_toks = latent_mla.plan_mixed_prefill(
+        starts, seq_lens_list, budget=65536, split_single_query=True
+    )
+    assert len(dec_reqs) == 2
+    n_dec = len(dec_reqs)
+    dec_id = dec_reqs == list(range(n_dec)) and dec_toks == list(range(n_dec))
+    assert dec_id is (not interleaved)
+    cu_t = torch.tensor(cu, device=device, dtype=torch.int32)
+    plan_fast = latent_mla.PrefillPlan(
+        groups=groups,
+        cu=cu_t,
+        empty_rows=False,
+        decode_count=n_dec,
+        decode_identity=dec_id,
+        decode_batch_rows=(
+            None if dec_id else torch.tensor(dec_reqs, device=device, dtype=torch.int32)
+        ),
+        decode_token_rows=(
+            None if dec_id else torch.tensor(dec_toks, device=device, dtype=torch.int32)
+        ),
+    )
+    step_fast = SimpleNamespace(
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+        seq_lens=torch.tensor(seq_lens_list, device=device, dtype=torch.int32),
+        pure_decode=False,
+        query_start_loc_cpu=torch.tensor(starts, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor(seq_lens_list, dtype=torch.int32),
+        prefill=plan_fast,
+    )
+    out_fast = latent_mla.attend(
+        step_fast,
+        cache.clone(),
+        q_c,
+        q_p,
+        step_lat,
+        step_kp,
+        up_weight,
+        k_norm_w,
+        k_absorb,
+        v_absorb,
+        w_k_up,
+        scale,
+        eps,
+        dims,
+    )
+
+    groups_ref, cu_ref = latent_mla.plan_prefill(starts, seq_lens_list, budget=65536)
+    plan_ref = latent_mla.PrefillPlan(
+        groups=groups_ref,
+        cu=torch.tensor(cu_ref, device=device, dtype=torch.int32),
+        empty_rows=False,
+    )
+    step_ref = SimpleNamespace(
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+        seq_lens=torch.tensor(seq_lens_list, device=device, dtype=torch.int32),
+        pure_decode=False,
+        query_start_loc_cpu=torch.tensor(starts, dtype=torch.int32),
+        seq_lens_cpu=torch.tensor(seq_lens_list, dtype=torch.int32),
+        prefill=plan_ref,
+    )
+    out_ref = latent_mla.attend(
+        step_ref,
+        cache.clone(),
+        q_c,
+        q_p,
+        step_lat,
+        step_kp,
+        up_weight,
+        k_norm_w,
+        k_absorb,
+        v_absorb,
+        w_k_up,
+        scale,
+        eps,
+        dims,
+    )
+    assert torch.allclose(out_fast, out_ref, atol=2.5e-2, rtol=2e-2)
+
+
+def test_concept_mla_backend_requires_64_aligned_blocks():
+    from vllm.models.ncp_qwen35_v3.nvidia.concept_mla import (
+        NCPConceptMLABackend,
+    )
+    from vllm.v1.attention.backend import MultipleOf
+
+    sizes = NCPConceptMLABackend.get_supported_kernel_block_sizes()
+    assert sizes == [MultipleOf(64)]
+    assert NCPConceptMLABackend.supports_block_size(64)
+    assert NCPConceptMLABackend.supports_block_size(768)
+    assert not NCPConceptMLABackend.supports_block_size(720)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA Triton kernels"
+)
+@pytest.mark.parametrize("batch", [1, 5, 36])
+def test_hopper_planar_mla_decode_matches_expanded(batch: int):
+    torch.manual_seed(1200 + batch)
+    device = torch.device("cuda")
+    dims = Dims(heads=24, content=192, value=256, latent=512, pos=64)
+    eps = 1e-6
+    scale = (dims.content + dims.pos) ** -0.5
+    page_rows = 192
+    row_slots = latent_mla.page_row_slots(dims.latent, dims.pos, dims.heads)
+    num_blocks = batch * 4 + 4
+    cache = torch.zeros(
+        (num_blocks, 1, page_rows, row_slots),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    up_weight = (
+        0.02
+        * torch.randn(
+            dims.heads * (dims.content + dims.value),
+            dims.latent,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+    ).contiguous()
+    k_norm_w = 1.0 + 0.1 * torch.randn(
+        dims.content, device=device, dtype=torch.bfloat16
+    )
+    k_absorb, v_absorb, w_k_up = latent_mla.absorb(up_weight, k_norm_w, dims)
+
+    # Mix 64-aligned, <64 tail, and multi-page sequence lengths (plus 0-len padding if batch > 1)
+    seq_lens_list = [
+        0 if (batch > 1 and i == batch - 1) else (64 + ((i * 131 + 19) % 410))
+        for i in range(batch)
+    ]
+    block_table = torch.zeros((batch, 4), device=device, dtype=torch.int32)
+    pages = latent_mla._Pages(cache, dims)
+    cursor = 1
+    all_lat, all_kp, all_slots = [], [], []
+    req_lat, req_kp = [], []
+    for b_idx, sl in enumerate(seq_lens_list):
+        if sl == 0:
+            req_lat.append(None)
+            req_kp.append(None)
+            continue
+        needed = (sl + page_rows - 1) // page_rows
+        assigned = torch.arange(
+            cursor, cursor + needed, device=device, dtype=torch.int32
+        )
+        cursor += needed
+        block_table[b_idx, :needed] = assigned
+        lat = 0.2 * torch.randn(
+            sl, dims.latent, device=device, dtype=torch.bfloat16
+        )
+        kp = 0.2 * torch.randn(
+            sl, dims.pos, device=device, dtype=torch.bfloat16
+        )
+        req_lat.append(lat)
+        req_kp.append(kp)
+        pos = torch.arange(sl, device=device)
+        slots = (
+            assigned[pos // page_rows].long() * page_rows
+            + (pos % page_rows).long()
+        )
+        all_lat.append(lat)
+        all_kp.append(kp)
+        all_slots.append(slots)
+
+    cat_lat = torch.cat(all_lat)
+    cat_kp = torch.cat(all_kp)
+    cat_slots = torch.cat(all_slots)
+    latent_mla._store_with_scales(
+        pages,
+        F.linear(cat_lat, w_k_up),
+        cat_lat,
+        cat_kp,
+        cat_slots,
+        dims,
+        eps,
+        head_stride=dims.content,
+    )
+
+    q_c = 0.2 * torch.randn(
+        batch, dims.heads, dims.content, device=device, dtype=torch.bfloat16
+    )
+    q_p = 0.2 * torch.randn(
+        batch, dims.heads, dims.pos, device=device, dtype=torch.bfloat16
+    )
+    step = SimpleNamespace(
+        block_table=block_table,
+        seq_lens=torch.tensor(seq_lens_list, device=device, dtype=torch.int32),
+    )
+    actual = torch.full(
+        (batch, dims.heads * dims.value),
+        -7.0,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    latent_mla._decode(
+        pages, step, q_c, q_p, k_absorb, v_absorb, scale, dims, actual
+    )
+
+    refs = []
+    for b_idx, sl in enumerate(seq_lens_list):
+        if sl == 0:
+            refs.append(
+                torch.zeros(
+                    dims.heads * dims.value,
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+            )
+            continue
+        exp_kv = F.linear(req_lat[b_idx], up_weight).view(
+            sl, dims.heads, dims.content + dims.value
+        )
+        kc = F.rms_norm(
+            exp_kv[:, :, : dims.content], (dims.content,), k_norm_w, eps
+        )
+        val = exp_kv[:, :, dims.content :]
+        kp_b = req_kp[b_idx].unsqueeze(1).expand(-1, dims.heads, -1)
+        scores = (
+            torch.einsum("hd,shd->hs", q_c[b_idx].float(), kc.float())
+            + torch.einsum("hp,shp->hs", q_p[b_idx].float(), kp_b.float())
+        ) * scale
+        probs = torch.softmax(scores, dim=-1)
+        out_b = torch.einsum("hs,shv->hv", probs, val.float()).reshape(-1)
+        refs.append(out_b.to(torch.bfloat16))
+    expected = torch.stack(refs, dim=0)
+    assert torch.allclose(actual, expected, atol=2.5e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA Triton kernels"
+)
+@pytest.mark.parametrize("rows", [1, 8, 32, 64])
+def test_hopper_linear_and_gdn_micro_fusions_match_reference(rows: int):
+    from vllm.models.ncp_qwen35_v3.nvidia.ops.linear_kernels import (
+        bmm_linear,
+        fc1_swiglu,
+        gated_rmsnorm_inplace,
+        grouped_gdn_in_proj,
+    )
+
+    torch.manual_seed(1400 + rows)
+    device = torch.device("cuda")
+
+    # 1) fc1_swiglu
+    x = 0.2 * torch.randn(rows, 4096, device=device, dtype=torch.bfloat16)
+    w_fc1 = 0.02 * torch.randn(
+        24576, 4096, device=device, dtype=torch.bfloat16
+    )
+    actual_fc1 = fc1_swiglu(x, w_fc1)
+    proj = F.linear(x, w_fc1)
+    g, u = proj[:, :12288].float(), proj[:, 12288:].float()
+    ref_fc1 = (F.silu(g) * u).to(torch.bfloat16)
+    assert torch.allclose(actual_fc1, ref_fc1, atol=1e-2, rtol=1e-2)
+
+    # 2) bmm_linear
+    w_fc2 = 0.02 * torch.randn(
+        4096, 12288, device=device, dtype=torch.bfloat16
+    )
+    w_bmm_t = w_fc2.reshape(4, 1024, 12288).transpose(1, 2)
+    actual_fc2 = bmm_linear(actual_fc1, w_fc2, w_bmm_t, 4, 256)
+    ref_fc2 = F.linear(actual_fc1, w_fc2)
+    assert torch.allclose(actual_fc2, ref_fc2, atol=1e-2, rtol=1e-2)
+
+    # 3) grouped_gdn_in_proj (eager + CUDA Graph capture for 32 <= rows <= 64)
+    streams = 0.2 * torch.randn(
+        3, rows, 4096, device=device, dtype=torch.bfloat16
+    )
+    w_gdn = 0.02 * torch.randn(
+        12352, 4096, device=device, dtype=torch.bfloat16
+    )
+    ref_gdn = torch.cat(
+        (
+            F.linear(streams[0], w_gdn[:6208]),
+            F.linear(streams[1], w_gdn[6208:8256]),
+            F.linear(streams[2], w_gdn[8256:]),
+        ),
+        dim=-1,
+    )
+    out_gdn = grouped_gdn_in_proj(streams, w_gdn, 6208, 8256, 12352)
+    if out_gdn is not None:
+        assert torch.allclose(out_gdn, ref_gdn, atol=1e-2, rtol=1e-2)
+        if rows >= 32:
+            # Exercise CUDA Graph TMA path
+            g_cuda = torch.cuda.CUDAGraph()
+            holder = {}
+            grouped_gdn_in_proj(streams, w_gdn, 6208, 8256, 12352)
+            torch.cuda.synchronize()
+            with torch.cuda.graph(g_cuda):
+                holder["out"] = grouped_gdn_in_proj(
+                    streams, w_gdn, 6208, 8256, 12352
+                )
+            g_cuda.replay()
+            torch.cuda.synchronize()
+            assert torch.allclose(holder["out"], ref_gdn, atol=1e-2, rtol=1e-2)
+
+    # 4) gated_rmsnorm_inplace
+    core = 0.5 * torch.randn(rows, 4096, device=device, dtype=torch.bfloat16)
+    gate = 0.5 * torch.randn(rows, 4096, device=device, dtype=torch.bfloat16)
+    nw = 1.0 + 0.1 * torch.randn(128, device=device, dtype=torch.bfloat16)
+    core_ref = core.view(rows, 32, 128).float()
+    rstd = torch.rsqrt(core_ref.square().mean(dim=-1, keepdim=True) + 1e-6)
+    y_ref = (
+        (core_ref * rstd * nw.float()) * F.silu(gate.view(rows, 32, 128).float())
+    ).reshape(rows, 4096).to(torch.bfloat16)
+    ok = gated_rmsnorm_inplace(core, gate, nw, 1e-6, 128)
+    assert ok
+    assert torch.allclose(core, y_ref, atol=1e-2, rtol=1e-2)

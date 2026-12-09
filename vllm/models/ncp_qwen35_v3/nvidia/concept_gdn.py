@@ -94,11 +94,15 @@ class NCPConceptGDNMetadataBuilder(GDNAttentionMetadataBuilder):
         rate = self.vllm_config.model_config.concept_stride or 1
         layout = clock_layout(common_attn_metadata, rate)
         indices = getattr(self, "mamba_aligned_state_indices", None)
+        align_mode = self.kv_cache_spec.mamba_cache_mode == "align"
+        page_table = (
+            indices if align_mode else common_attn_metadata.block_table_tensor
+        )
         capturing = self._capturing
 
         if (
             not capturing
-            and indices is not None
+            and page_table is not None
             and common_attn_metadata.is_prefilling is not None
         ):
             prefilling = common_attn_metadata.is_prefilling
@@ -109,7 +113,7 @@ class NCPConceptGDNMetadataBuilder(GDNAttentionMetadataBuilder):
             ]
             if unseeded:
                 req_rows = self.group.upload_indices(unseeded)
-                pages = indices.index_select(0, req_rows)[:, 0].long()
+                pages = page_table.index_select(0, req_rows)[:, 0].long()
                 for layer in self._layers:
                     for state in layer.kv_cache:
                         state.index_fill_(0, pages, 0)
@@ -124,7 +128,7 @@ class NCPConceptGDNMetadataBuilder(GDNAttentionMetadataBuilder):
             self.buffers,
             self.group,
         )
-        if indices is not None:
+        if align_mode and indices is not None:
             if not layout.carrying:
                 self.mamba_aligned_state_indices = indices[:1]
             elif restated.num_reqs == common_attn_metadata.num_reqs:
@@ -137,7 +141,11 @@ class NCPConceptGDNMetadataBuilder(GDNAttentionMetadataBuilder):
                 )
 
         if not torch.compiler.is_compiling():
-            held = getattr(self, "mamba_aligned_state_indices", None)
+            held = (
+                getattr(self, "mamba_aligned_state_indices", None)
+                if align_mode
+                else None
+            )
             rows = (
                 restated.block_table_tensor.shape[0]
                 if held is None

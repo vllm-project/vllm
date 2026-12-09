@@ -123,12 +123,17 @@ def flashinfer_sampler_supported() -> bool:
             "VLLM_USE_FLASHINFER_SAMPLER=0."
         )
         return False
+    from vllm.utils.flashinfer import has_flashinfer
     from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
     capability = current_platform.get_device_capability()
     assert capability is not None
     unsupported_reason: str | None = None
-    if not FlashInferBackend.supports_compute_capability(capability):
+    if not has_flashinfer():
+        unsupported_reason = (
+            "flashinfer-cubin is not installed and nvcc or ninja is missing"
+        )
+    elif not FlashInferBackend.supports_compute_capability(capability):
         unsupported_reason = (
             f"unsupported compute capability {capability.as_version_str()}"
         )

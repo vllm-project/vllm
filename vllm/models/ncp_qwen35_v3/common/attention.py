@@ -64,6 +64,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from ..nvidia import latent_mla
 from ..nvidia.latent_mla import Dims
+from ..nvidia.ops import linear_kernels as _linear_kernels  # noqa: F401
 from .config import NCPQwen35V3Config
 from .mudd import ZeroCenteredNorm
 
@@ -98,6 +99,7 @@ class NCPMLAAttention(nn.Module, AttentionLayerBase):
         self._absorbed: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None
+        self._out_bmm_t: torch.Tensor | None = None
 
         context = get_current_vllm_config().compilation_config
         if prefix in context.static_forward_context:
@@ -179,6 +181,18 @@ class NCPMLAAttention(nn.Module, AttentionLayerBase):
         self._absorbed = latent_mla.absorb(
             self.kv_up.weight, self.k_content_norm.weight, self.dims
         )
+        if (
+            getattr(self.out_proj, "tp_size", 1) == 1
+            and hasattr(self.out_proj, "weight")
+            and self.out_proj.weight.shape == (4096, 6144)
+            and self.out_proj.weight.dtype == torch.bfloat16
+            and getattr(self.out_proj, "bias", None) is None
+        ):
+            self._out_bmm_t = (
+                self.out_proj.weight.data.contiguous()
+                .reshape(2, 2048, 6144)
+                .transpose(1, 2)
+            )
 
     def _absorb(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self._absorbed is None:
@@ -213,6 +227,10 @@ class NCPMLAAttention(nn.Module, AttentionLayerBase):
         torch.ops.vllm.ncp_concept_mla(
             query_content, query_pos, latent, key_pos, attended, self.prefix
         )
+        if self._out_bmm_t is not None:
+            return torch.ops.vllm.ncp_bmm_linear(
+                attended, self.out_proj.weight, self._out_bmm_t, 2, 48
+            )
         return self.out_proj(attended)
 
 

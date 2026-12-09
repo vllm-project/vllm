@@ -50,6 +50,7 @@ Usage
 """
 
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn.functional as F
@@ -62,18 +63,20 @@ from vllm.vllm_flash_attn import flash_attn_varlen_func
 from .ops import latent_mla_kernels as kernel
 
 _FA_VERSIONS: dict[tuple[int, int], int | None] = {}
+_DEVICE_PROPS: dict[int, tuple[tuple[int, int], int]] = {}
 
 MIN_SPLIT_TOKENS = 512
-MAX_SPLITS = 32
-SPLIT_LADDER = ((1, 128), (2, 64))
+MAX_SPLITS = 8
+SPLIT_LADDER = ((2, 64), (8, 32), (32, 16))
+MIN_SPLIT_LADDER = ((2, 128), (8, 256))
 
-BLOCK_H = 32
+BLOCK_H = 16
 BLOCK_N = 64
 BLOCK_M = 16
 BLOCK_V = 64
-STAGE1_WARPS = 8
+STAGE1_WARPS = 4
 STAGE1_STAGES = 2
-COMBINE_WARPS = 8
+COMBINE_WARPS = 4
 ROW_ALIGNMENT_SLOTS = 768
 PREFILL_GROUP_TOKENS = 16384
 
@@ -92,6 +95,13 @@ def split_count(rows: int) -> int:
         if rows <= upto:
             return splits
     return MAX_SPLITS
+
+
+def min_split_tokens(rows: int) -> int:
+    for upto, tokens in MIN_SPLIT_LADDER:
+        if rows <= upto:
+            return tokens
+    return MIN_SPLIT_TOKENS
 
 
 @dataclass(frozen=True)
@@ -127,70 +137,335 @@ def absorb(
     return k_absorb, v_absorb, w_k_up
 
 
+def _device_info(device: torch.device) -> tuple[tuple[int, int], int]:
+    idx = device.index or 0
+    info = _DEVICE_PROPS.get(idx)
+    if info is None:
+        props = torch.cuda.get_device_properties(idx)
+        info = ((props.major, props.minor), props.multi_processor_count)
+        _DEVICE_PROPS[idx] = info
+    return info
+
+
 class _Pages:
     def __init__(self, cache: torch.Tensor, dims: Dims) -> None:
-        self.rows = cache.squeeze(1)
-        self.scales = cache.view(torch.float32).squeeze(1)
-        if self.rows.stride(2) != 1 or self.scales.stride(2) != 1:
+        raw_rows = cache.squeeze(1)
+        raw_scales = cache.view(torch.float32).squeeze(1)
+        if raw_rows.stride(2) != 1 or raw_scales.stride(2) != 1:
             raise ValueError("latent MLA cache row must be contiguous")
-        self.page_rows = cache.shape[2]
+        num_blocks, page_rows, row_slots = raw_rows.shape
+        if raw_rows.stride(1) != row_slots:
+            raise ValueError("latent MLA cache block rows must be contiguous")
+        kv_stride = ((dims.latent + dims.pos + 1) // 2) * 2
+        scale_slots = row_slots // 2
+        if kv_stride // 2 + dims.heads > scale_slots:
+            raise ValueError(
+                "latent MLA cache row is too narrow for planar scales"
+            )
+        stride_block = raw_rows.stride(0)
+        stride_scale_block = raw_scales.stride(0)
+        self.rows = torch.as_strided(
+            raw_rows,
+            size=(num_blocks, page_rows, kv_stride),
+            stride=(stride_block, kv_stride, 1),
+        )
+        self.scales = raw_scales
+        self.page_rows = page_rows
+        self.scale_offset = page_rows * (kv_stride // 2)
         self.strides = (
-            self.rows.stride(0),
-            self.rows.stride(1),
-            self.scales.stride(0),
-            self.scales.stride(1),
+            stride_block,
+            kv_stride,
+            stride_scale_block,
+            dims.heads,
         )
 
 
-def _content_scales(
-    projected: torch.Tensor,
-    rows: int,
-    dims: Dims,
-    eps: float,
-    stride: int,
-) -> torch.Tensor:
-    scales = projected.new_empty((rows, dims.heads), dtype=torch.float32)
-    kernel.content_scales[(triton.cdiv(rows * dims.heads, 32),)](
-        projected,
-        scales,
-        rows * dims.heads,
-        eps,
-        CONTENT=dims.content,
-        STRIDE=stride,
-        XBLOCK=32,
-        R0_BLOCK=64,
-        num_warps=8,
-        enable_fp_fusion=True,
-    )
-    return scales
-
-
-def _store(
+def _store_with_scales(
     pages: _Pages,
+    k_proj: torch.Tensor,
     latent: torch.Tensor,
     key_pos: torch.Tensor,
-    scales: torch.Tensor,
     slots: torch.Tensor,
     dims: Dims,
+    eps: float,
+    head_stride: int,
 ) -> None:
     rows = latent.shape[0]
     if not rows:
         return
-    kernel.store_rows[(rows,)](
+    kernel.store_rows_with_scales[(rows,)](
+        k_proj,
         latent,
         key_pos,
-        scales,
         pages.rows,
         pages.scales,
         slots,
+        k_proj.stride(0),
         *pages.strides,
         pages.page_rows,
-        dims.scale_offset,
+        pages.scale_offset,
+        eps,
+        LATENT=dims.latent,
+        POS=dims.pos,
+        HEADS=dims.heads,
+        CONTENT=dims.content,
+        HEAD_STRIDE=head_stride,
+        BLOCK_H=triton.next_power_of_2(dims.heads),
+        CONTENT_BLOCK=triton.next_power_of_2(dims.content),
+        num_warps=8,
+    )
+
+
+def _hopper_planar_decode_rows(
+    pages: _Pages,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    q_in: torch.Tensor,
+    query_pos: torch.Tensor,
+    k_absorb: torch.Tensor,
+    v_absorb: torch.Tensor,
+    scale: float,
+    dims: Dims,
+    output: torch.Tensor,
+    b_ptr: torch.Tensor,
+    t_ptr: torch.Tensor,
+    identity: bool,
+    sm_count: int,
+) -> None:
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    rows = q_in.shape[0]
+    page_rows = pages.page_rows
+    cap_tiles = max(1, cdiv(block_table.size(1) * page_rows, 64))
+    base_splits = max(1, min(128, sm_count // rows))
+    max_tps = 8 if rows == 1 else 64
+    max_splits = min(128, max(base_splits, 1024 // rows))
+    cap_splits = max(1, cdiv(cap_tiles, 4))
+    num_splits = max(
+        1,
+        min(max_splits, max(base_splits, cdiv(cap_tiles, max_tps)), cap_splits),
+    )
+
+    absorbed = torch.bmm(q_in.permute(1, 0, 2), k_absorb)
+    partial = torch.empty(
+        (rows, num_splits, 24, 512),
+        dtype=torch.float32,
+        device=q_in.device,
+    )
+    split_lse = torch.empty(
+        (2, rows, num_splits, 24),
+        dtype=torch.float32,
+        device=q_in.device,
+    )
+    use_tma = rows > 1
+    content_desc = (
+        TensorDescriptor.from_tensor(pages.rows, [1, 64, 512])
+        if use_tma
+        else None
+    )
+    pos_desc = (
+        TensorDescriptor.from_tensor(pages.rows, [1, 64, 64])
+        if use_tma
+        else None
+    )
+    kernel.hopper_decode_stage1[(num_splits, rows)](
+        absorbed,
+        query_pos,
+        pages.rows,
+        pages.scales,
+        block_table,
+        seq_lens,
+        b_ptr,
+        t_ptr,
+        partial,
+        split_lse,
+        content_desc,
+        pos_desc,
+        absorbed.stride(0),
+        absorbed.stride(1),
+        query_pos.stride(0),
+        query_pos.stride(1),
+        *pages.strides,
+        block_table.stride(0),
+        page_rows,
+        pages.scale_offset,
+        scale * math.log2(math.e),
+        base_splits,
+        max_tps,
+        num_splits,
+        USE_TMA=use_tma,
+        IDENTITY=identity,
+        num_warps=4,
+        num_stages=2,
+    )
+    attended = torch.empty(
+        (24, rows, 512), dtype=q_in.dtype, device=q_in.device
+    )
+    kernel.hopper_decode_merge[(rows * 24, 8)](
+        partial,
+        split_lse,
+        seq_lens,
+        b_ptr,
+        attended,
+        rows,
+        rows * num_splits * 24,
+        base_splits,
+        max_tps,
+        num_splits,
+        CHUNK=16,
+        IDENTITY=identity,
+        num_warps=4,
+    )
+    if identity and rows > 32:
+        torch.bmm(
+            attended,
+            v_absorb,
+            out=output.view(rows, 24, 256).transpose(0, 1),
+        )
+    else:
+        kernel.restore_decode_value_kernel[(24, cdiv(rows, 16), 256 // 64)](
+            attended,
+            v_absorb,
+            t_ptr,
+            output,
+            rows,
+            attended.stride(0),
+            attended.stride(1),
+            v_absorb.stride(0),
+            v_absorb.stride(1),
+            output.stride(0),
+            HEADS=24,
+            RANK=512,
+            VALUE=256,
+            BN=64,
+            BK=64,
+            IDENTITY=identity,
+            num_warps=4,
+        )
+
+
+def _decode_rows(
+    pages: _Pages,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_content: torch.Tensor,
+    query_pos: torch.Tensor,
+    k_absorb: torch.Tensor,
+    v_absorb: torch.Tensor,
+    scale: float,
+    dims: Dims,
+    output: torch.Tensor,
+    batch_rows: torch.Tensor | None = None,
+    token_rows: torch.Tensor | None = None,
+) -> None:
+    identity = batch_rows is None or token_rows is None
+    q_in = (
+        query_content
+        if identity
+        else query_content.index_select(0, token_rows)
+    )
+    rows = q_in.shape[0]
+    if rows == 0:
+        return
+    b_ptr = seq_lens if identity else batch_rows
+    t_ptr = seq_lens if identity else token_rows
+    if q_in.is_cuda:
+        cc, sm_count = _device_info(q_in.device)
+        if (
+            cc[0] == 9
+            and dims.heads == 24
+            and dims.latent == 512
+            and dims.pos == 64
+            and dims.value == 256
+            and pages.page_rows % 64 == 0
+            and q_in.dtype == torch.bfloat16
+            and query_pos.stride(-1) == 1
+            and pages.rows.data_ptr() % 16 == 0
+        ):
+            _hopper_planar_decode_rows(
+                pages,
+                block_table,
+                seq_lens,
+                q_in,
+                query_pos,
+                k_absorb,
+                v_absorb,
+                scale,
+                dims,
+                output,
+                b_ptr,
+                t_ptr,
+                identity,
+                sm_count,
+            )
+            return
+    splits = split_count(rows)
+    min_tokens = min_split_tokens(rows)
+    h_groups = cdiv(dims.heads, BLOCK_H)
+    partials = torch.empty(
+        (rows * splits, dims.heads, dims.latent + 1),
+        dtype=torch.float32,
+        device=query_content.device,
+    )
+    absorbed = torch.bmm(q_in.permute(1, 0, 2), k_absorb)
+    kernel.decode_stage1[(rows * h_groups, splits)](
+        absorbed,
+        query_pos,
+        pages.rows,
+        pages.scales,
+        block_table,
+        seq_lens,
+        b_ptr,
+        t_ptr,
+        partials,
+        absorbed.stride(0),
+        absorbed.stride(1),
+        query_pos.stride(0),
+        query_pos.stride(1),
+        *pages.strides,
+        block_table.stride(0),
+        partials.stride(0),
+        partials.stride(1),
+        scale,
+        pages.scale_offset,
+        pages.page_rows,
         LATENT=dims.latent,
         POS=dims.pos,
         HEADS=dims.heads,
         BLOCK_H=BLOCK_H,
-        num_warps=4,
+        H_GROUPS=h_groups,
+        BLOCK_N=BLOCK_N,
+        MIN_SPLIT_TOKENS=min_tokens,
+        MAX_SPLITS=splits,
+        IDENTITY=identity,
+        PAGE_ALIGNED=(pages.page_rows % BLOCK_N == 0),
+        num_warps=STAGE1_WARPS,
+        num_stages=STAGE1_STAGES,
+    )
+    v_tiles = cdiv(dims.value, BLOCK_V)
+    kernel.decode_combine[(cdiv(rows, BLOCK_M), dims.heads * v_tiles)](
+        partials,
+        v_absorb,
+        seq_lens,
+        b_ptr,
+        t_ptr,
+        output,
+        rows,
+        partials.stride(0),
+        partials.stride(1),
+        v_absorb.stride(0),
+        v_absorb.stride(1),
+        output.stride(0),
+        LATENT=dims.latent,
+        VALUE=dims.value,
+        BLOCK_M=BLOCK_M,
+        BLOCK_V=BLOCK_V,
+        V_TILES=v_tiles,
+        BLOCK_N=BLOCK_N,
+        MIN_SPLIT_TOKENS=min_tokens,
+        MAX_SPLITS=splits,
+        IDENTITY=identity,
+        num_warps=COMBINE_WARPS,
     )
 
 
@@ -205,67 +480,17 @@ def _decode(
     dims: Dims,
     output: torch.Tensor,
 ) -> None:
-    rows = query_content.shape[0]
-    splits = split_count(rows)
-    partials = torch.empty(
-        (rows * splits, dims.heads, dims.latent + 1),
-        dtype=torch.float32,
-        device=query_content.device,
-    )
-    absorbed = torch.bmm(query_content.permute(1, 0, 2), k_absorb)
-    kernel.decode_stage1[(rows, splits)](
-        absorbed,
-        query_pos,
-        pages.rows,
-        pages.scales,
+    _decode_rows(
+        pages,
         step.block_table,
         step.seq_lens,
-        step.seq_lens,
-        step.seq_lens,
-        partials,
-        absorbed.stride(0),
-        absorbed.stride(1),
-        query_pos.stride(0),
-        query_pos.stride(1),
-        *pages.strides,
-        step.block_table.stride(0),
-        partials.stride(0),
-        partials.stride(1),
-        scale,
-        dims.scale_offset,
-        pages.page_rows,
-        LATENT=dims.latent,
-        POS=dims.pos,
-        HEADS=dims.heads,
-        BLOCK_H=BLOCK_H,
-        BLOCK_N=BLOCK_N,
-        MIN_SPLIT_TOKENS=MIN_SPLIT_TOKENS,
-        MAX_SPLITS=splits,
-        IDENTITY=True,
-        num_warps=STAGE1_WARPS,
-        num_stages=STAGE1_STAGES,
-    )
-    kernel.decode_combine[(cdiv(rows, BLOCK_M), dims.heads)](
-        partials,
+        query_content,
+        query_pos,
+        k_absorb,
         v_absorb,
-        step.seq_lens,
-        step.seq_lens,
-        step.seq_lens,
+        scale,
+        dims,
         output,
-        rows,
-        partials.stride(0),
-        partials.stride(1),
-        v_absorb.stride(0),
-        v_absorb.stride(1),
-        output.stride(0),
-        LATENT=dims.latent,
-        VALUE=dims.value,
-        BLOCK_M=BLOCK_M,
-        BLOCK_V=BLOCK_V,
-        MIN_SPLIT_TOKENS=MIN_SPLIT_TOKENS,
-        MAX_SPLITS=splits,
-        IDENTITY=True,
-        num_warps=COMBINE_WARPS,
     )
 
 
@@ -325,17 +550,32 @@ class PrefillPlan:
     groups: list[_Group]
     cu: torch.Tensor
     empty_rows: bool
+    decode_count: int = 0
+    decode_identity: bool = True
+    decode_batch_rows: torch.Tensor | None = None
+    decode_token_rows: torch.Tensor | None = None
 
 
-def plan_prefill(
-    starts: list[int], lengths: list[int], budget: int
-) -> tuple[list[_Group], list[list[int]]]:
+def plan_mixed_prefill(
+    starts: list[int],
+    lengths: list[int],
+    budget: int,
+    split_single_query: bool = True,
+) -> tuple[list[_Group], list[list[int]], list[int], list[int]]:
     groups: list[_Group] = []
     cu_q: list[int] = []
     cu_k: list[int] = []
+    decode_reqs: list[int] = []
+    decode_tokens: list[int] = []
     first = 0
     while first < len(lengths):
-        if starts[first] == starts[first + 1] or lengths[first] == 0:
+        q_first = starts[first + 1] - starts[first]
+        if q_first == 0 or lengths[first] == 0:
+            first += 1
+            continue
+        if split_single_query and q_first == 1 and lengths[first] > 1:
+            decode_reqs.append(first)
+            decode_tokens.append(starts[first])
             first += 1
             continue
         last, context, longest, longest_query = first, 0, 0, 0
@@ -343,6 +583,8 @@ def plan_prefill(
         while last < len(lengths):
             rows = starts[last + 1] - starts[last]
             if rows == 0 or lengths[last] == 0:
+                break
+            if split_single_query and rows == 1 and lengths[last] > 1:
                 break
             if last > first and context + lengths[last] > budget:
                 break
@@ -371,7 +613,16 @@ def plan_prefill(
             running += lengths[row]
             cu_k.append(running)
         first = last
-    return groups, [cu_q, cu_k]
+    return groups, [cu_q, cu_k], decode_reqs, decode_tokens
+
+
+def plan_prefill(
+    starts: list[int], lengths: list[int], budget: int
+) -> tuple[list[_Group], list[list[int]]]:
+    groups, cu, _, _ = plan_mixed_prefill(
+        starts, lengths, budget, split_single_query=False
+    )
+    return groups, cu
 
 
 def _prefill(
@@ -379,10 +630,12 @@ def _prefill(
     step,
     query_content: torch.Tensor,
     query_pos: torch.Tensor,
-    step_expanded: torch.Tensor,
+    step_expanded: torch.Tensor | None,
     step_key_pos: torch.Tensor,
     up_weight: torch.Tensor,
     content_norm_weight: torch.Tensor,
+    k_absorb: torch.Tensor,
+    v_absorb: torch.Tensor,
     scale: float,
     eps: float,
     dims: Dims,
@@ -398,10 +651,43 @@ def _prefill(
             f"{query_content.shape[0]} rows, offsets {starts.tolist()}, "
             f"context lengths {step.seq_lens_cpu.tolist()}"
         )
-    query = torch.cat([query_content, query_pos], dim=-1)
+    plan = step.prefill
+    if plan.decode_count > 0:
+        if plan.decode_identity:
+            n_dec = plan.decode_count
+            _decode_rows(
+                pages,
+                step.block_table[:n_dec],
+                step.seq_lens[:n_dec],
+                query_content[:n_dec],
+                query_pos[:n_dec],
+                k_absorb,
+                v_absorb,
+                scale,
+                dims,
+                output[:n_dec],
+            )
+        else:
+            _decode_rows(
+                pages,
+                step.block_table,
+                step.seq_lens,
+                query_content,
+                query_pos,
+                k_absorb,
+                v_absorb,
+                scale,
+                dims,
+                output,
+                batch_rows=plan.decode_batch_rows,
+                token_rows=plan.decode_token_rows,
+            )
+    if not plan.groups:
+        return
+
     pos_block = triton.next_power_of_2(dims.pos)
     fa_ver = _fa_version(dims.content + dims.pos, dims.value)
-    for group in step.prefill.groups:
+    for group in plan.groups:
         total = group.context
         if not torch.compiler.is_compiling():
             widest = (group.longest - 1) // pages.page_rows
@@ -411,15 +697,16 @@ def _prefill(
                     f"column {widest}, table width is {step.block_table.shape[1]}"
                 )
         if group.uncached:
+            assert step_expanded is not None
             expanded = step_expanded[group.query]
             key_pos = step_key_pos[group.query]
         else:
-            latent = query.new_empty((total, dims.latent))
-            key_pos = query.new_empty((total, dims.pos))
+            latent = query_content.new_empty((total, dims.latent))
+            key_pos = query_content.new_empty((total, dims.pos))
             block_of_row, offset_of_row = _group_sources(
                 step.block_table,
                 group.requests.start,
-                step.prefill.cu[
+                plan.cu[
                     1, group.cu_at : group.cu_at + len(group.requests) + 1
                 ],
                 total,
@@ -428,7 +715,9 @@ def _prefill(
             _gather(
                 pages, block_of_row, offset_of_row, latent, key_pos, total, dims
             )
+            del block_of_row, offset_of_row
             expanded = F.linear(latent, up_weight)
+            del latent
         if key_pos.stride(-1) != 1:
             key_pos = key_pos.contiguous()
         key = expanded.new_empty((total, dims.heads, dims.content + dims.pos))
@@ -454,20 +743,24 @@ def _prefill(
         value = expanded.view(total, dims.heads, dims.content + dims.value)[
             :, :, dims.content :
         ]
+        q_group = torch.cat(
+            [query_content[group.query], query_pos[group.query]], dim=-1
+        )
         count = len(group.requests) + 1
         output[group.query] = flash_attn_varlen_func(
-            q=query[group.query],
+            q=q_group,
             k=key,
             v=value,
             max_seqlen_q=group.longest_query,
-            cu_seqlens_q=step.prefill.cu[0, group.cu_at : group.cu_at + count],
+            cu_seqlens_q=plan.cu[0, group.cu_at : group.cu_at + count],
             max_seqlen_k=group.longest,
-            cu_seqlens_k=step.prefill.cu[1, group.cu_at : group.cu_at + count],
+            cu_seqlens_k=plan.cu[1, group.cu_at : group.cu_at + count],
             softmax_scale=scale,
             causal=True,
             num_splits=1,
             fa_version=fa_ver,
         ).reshape(-1, dims.heads * dims.value)
+        del q_group, key, value, expanded, key_pos
 
 
 def attend(
@@ -503,8 +796,16 @@ def attend(
 
     if step.pure_decode:
         k_proj = F.linear(latent, w_k_up)
-        scales = _content_scales(k_proj, rows, dims, eps, stride=dims.content)
-        _store(pages, latent, key_pos, scales, slots, dims)
+        _store_with_scales(
+            pages,
+            k_proj,
+            latent,
+            key_pos,
+            slots,
+            dims,
+            eps,
+            head_stride=dims.content,
+        )
         output = (
             out
             if out is not None
@@ -523,11 +824,35 @@ def attend(
         )
         return output
 
-    expanded = F.linear(latent, up_weight)
-    scales = _content_scales(
-        expanded, rows, dims, eps, stride=dims.content + dims.value
+    need_expanded = step.prefill is not None and any(
+        g.uncached for g in step.prefill.groups
     )
-    _store(pages, latent, key_pos, scales, slots, dims)
+    if need_expanded:
+        expanded: torch.Tensor | None = F.linear(latent, up_weight)
+        _store_with_scales(
+            pages,
+            expanded,
+            latent,
+            key_pos,
+            slots,
+            dims,
+            eps,
+            head_stride=dims.content + dims.value,
+        )
+    else:
+        expanded = None
+        k_proj = F.linear(latent, w_k_up)
+        _store_with_scales(
+            pages,
+            k_proj,
+            latent,
+            key_pos,
+            slots,
+            dims,
+            eps,
+            head_stride=dims.content,
+        )
+        del k_proj
 
     padded = (
         step.prefill is not None
@@ -553,6 +878,8 @@ def attend(
         key_pos,
         up_weight,
         content_norm_weight,
+        k_absorb,
+        v_absorb,
         scale,
         eps,
         dims,

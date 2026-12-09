@@ -150,6 +150,7 @@ class StepRows:
     per_concept_decode: torch.Tensor
     slot_closed: torch.Tensor
     request_slots: torch.Tensor
+    has_prior: bool = False
 
 
 class ConceptState:
@@ -247,10 +248,10 @@ class ConceptState:
                 f"got {rows}"
             )
 
-        slots = plan.request_slots[plan.slot_decode]
-        self.accumulator.scale(slots, 1.0 - plan.opening_factor)
-        self.accumulator.add(sources[plan.per_text_decode], slots)
-        averaged = self.accumulator.mean()[plan.request_slots[plan.slot_closed]]
+        if plan.slot_decode.numel() > 0:
+            slots = plan.request_slots[plan.slot_decode]
+            self.accumulator.scale(slots, 1.0 - plan.opening_factor)
+            self.accumulator.add(sources[plan.per_text_decode], slots)
 
         # Accumulate in float32 so atomic index_add_ order does not perturb bf16 means.
         width = sources.shape[1:]
@@ -263,7 +264,11 @@ class ConceptState:
         gathered = (held[: plan.presented] * scale.to(held.dtype)).to(
             sources.dtype
         )
-        gathered = gathered.index_copy(0, plan.per_concept_decode, averaged)
+        if plan.per_concept_decode.numel() > 0:
+            averaged = self.accumulator.mean()[
+                plan.request_slots[plan.slot_closed]
+            ]
+            gathered = gathered.index_copy(0, plan.per_concept_decode, averaged)
 
         tail = sources.new_zeros(
             (plan.requests + 1,) + width, dtype=torch.float32
@@ -285,6 +290,7 @@ class ConceptState:
             plan.per_concept_decode,
             plan.slot_closed,
             plan.request_slots,
+            plan.has_prior,
         )
 
     def store(
@@ -295,20 +301,23 @@ class ConceptState:
         pages: torch.Tensor,
     ) -> None:
         """Persist trailing partial sums and last closed concepts after prefill."""
-        self.accumulator.seed(
-            rows.request_slots[rows.slot_carried],
-            rows.partial[rows.slot_carried],
-        )
-        self.current.seed(
-            pages[rows.slot_seeded],
-            concepts[rows.prefill_last],
-            banks[rows.prefill_last],
-        )
-        self.current.seed(
-            pages[rows.slot_closed],
-            concepts[rows.per_concept_decode],
-            banks[rows.per_concept_decode],
-        )
+        if rows.slot_carried.numel() > 0:
+            self.accumulator.seed(
+                rows.request_slots[rows.slot_carried],
+                rows.partial[rows.slot_carried],
+            )
+        if rows.slot_seeded.numel() > 0:
+            self.current.seed(
+                pages[rows.slot_seeded],
+                concepts[rows.prefill_last],
+                banks[rows.prefill_last],
+            )
+        if rows.slot_closed.numel() > 0:
+            self.current.seed(
+                pages[rows.slot_closed],
+                concepts[rows.per_concept_decode],
+                banks[rows.per_concept_decode],
+            )
 
     def row_concepts(
         self,
@@ -320,20 +329,29 @@ class ConceptState:
         padding: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Gather the concept and bank read by every text row in a prefill/mixed step."""
-        stored = self.current.read_pages(pages[rows.row_slots])
         if concepts.shape[0] == 0:
+            stored = self.current.read_pages(pages[rows.row_slots])
             return self._unclosed_read(stored, positions, padding)
         raw_index, _ = concept_index(positions, self.stride)
         index = (raw_index + rows.text_base).clamp(
             min=0, max=max(concepts.shape[0] - 1, 0)
         )
         concept, concept_bank = concepts[index], banks[index]
-        carried_over = raw_index < rows.row_before
-        concept = torch.where(carried_over.unsqueeze(-1), stored[0], concept)
-        concept_bank = torch.where(
-            carried_over.view(-1, 1, 1), stored[1], concept_bank
-        )
-        theirs, theirs_bank = self.current.read_pages(pages[rows.decode_slots])
-        concept = concept.index_copy(0, rows.decode_rows, theirs)
-        concept_bank = concept_bank.index_copy(0, rows.decode_rows, theirs_bank)
+        if rows.has_prior:
+            stored = self.current.read_pages(pages[rows.row_slots])
+            carried_over = raw_index < rows.row_before
+            concept = torch.where(
+                carried_over.unsqueeze(-1), stored[0], concept
+            )
+            concept_bank = torch.where(
+                carried_over.view(-1, 1, 1), stored[1], concept_bank
+            )
+        if rows.decode_rows.numel() > 0:
+            theirs, theirs_bank = self.current.read_pages(
+                pages[rows.decode_slots]
+            )
+            concept = concept.index_copy(0, rows.decode_rows, theirs)
+            concept_bank = concept_bank.index_copy(
+                0, rows.decode_rows, theirs_bank
+            )
         return self._unclosed_read((concept, concept_bank), positions, padding)

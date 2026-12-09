@@ -759,12 +759,8 @@ class NCPQwen35V3ModelConfig(VerifyAndUpdateConfig):
                 "decoding because drafted tokens span multiple concept phases"
             )
         cache_config = vllm_config.cache_config
-        if not cache_config.enable_prefix_caching:
-            raise ValueError(
-                f"{model_config.architecture} requires enable_prefix_caching=True "
-                "so concept pages are managed in align Mamba cache mode"
-            )
-        cache_config.prefix_match_unit = 64
+        if cache_config.enable_prefix_caching:
+            cache_config.prefix_match_unit = 64
         scheduler_config = vllm_config.scheduler_config
         saturating_tokens = min(4096, model_config.max_model_len)
         if scheduler_config.max_num_batched_tokens < saturating_tokens:

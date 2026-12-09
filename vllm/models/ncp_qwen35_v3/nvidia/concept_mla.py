@@ -53,6 +53,7 @@ from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     AttentionMetadataBuilder,
+    MultipleOf,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
@@ -66,7 +67,11 @@ from .clock_metadata import (
     presented_rows,
     shared_buffers,
 )
-from .latent_mla import PREFILL_GROUP_TOKENS, PrefillPlan, plan_prefill
+from .latent_mla import (
+    PREFILL_GROUP_TOKENS,
+    PrefillPlan,
+    plan_mixed_prefill,
+)
 
 
 @dataclass
@@ -106,13 +111,13 @@ class NCPConceptMLAMetadataBuilder(AttentionMetadataBuilder):
         width = 2 * scheduler.max_num_seqs
         self._cu_ring = []
         for _ in range(4):
-            host = torch.zeros((2, width), dtype=torch.int32, pin_memory=True)
+            host = torch.zeros((4, width), dtype=torch.int32, pin_memory=True)
             self._cu_ring.append(
-                (host, [host[axis].numpy() for axis in range(2)])
+                (host, [host[axis].numpy() for axis in range(4)])
             )
         self._cu_at = -1
         self.cu_device = torch.zeros(
-            (2, width), dtype=torch.int32, device=device
+            (4, width), dtype=torch.int32, device=device
         )
         rows = max(scheduler.max_num_batched_tokens // self.rate, 1)
         self.buffers = shared_buffers(
@@ -268,22 +273,51 @@ class NCPConceptMLAMetadataBuilder(AttentionMetadataBuilder):
 
     def _plan(self, starts: list[int]) -> PrefillPlan:
         lengths = self.buffers.written_lengths
-        groups, cu = plan_prefill(starts, lengths, PREFILL_GROUP_TOKENS)
+        groups, cu, decode_reqs, decode_tokens = plan_mixed_prefill(
+            starts, lengths, PREFILL_GROUP_TOKENS
+        )
         count = len(cu[0])
+        n_dec = len(decode_reqs)
+        decode_identity = (
+            n_dec > 0
+            and decode_reqs == list(range(n_dec))
+            and decode_tokens == list(range(n_dec))
+        )
         self._cu_at = (self._cu_at + 1) % len(self._cu_ring)
         cu_host, cu_rows = self._cu_ring[self._cu_at]
-        for axis, values in enumerate(cu):
-            cu_rows[axis][:count] = values
-            self.cu_device[axis, :count].copy_(
-                cu_host[axis, :count], non_blocking=True
+        if count > 0:
+            for axis, values in enumerate(cu):
+                cu_rows[axis][:count] = values
+                self.cu_device[axis, :count].copy_(
+                    cu_host[axis, :count], non_blocking=True
+                )
+        if n_dec > 0 and not decode_identity:
+            cu_rows[2][:n_dec] = decode_reqs
+            cu_rows[3][:n_dec] = decode_tokens
+            self.cu_device[2, :n_dec].copy_(
+                cu_host[2, :n_dec], non_blocking=True
             )
-        device = self.cu_device[:, :count]
+            self.cu_device[3, :n_dec].copy_(
+                cu_host[3, :n_dec], non_blocking=True
+            )
         return PrefillPlan(
             groups=groups,
-            cu=device,
+            cu=self.cu_device[:2, :count],
             empty_rows=any(
                 length == 0 and starts[row] != starts[row + 1]
                 for row, length in enumerate(lengths)
+            ),
+            decode_count=n_dec,
+            decode_identity=decode_identity,
+            decode_batch_rows=(
+                None
+                if (n_dec == 0 or decode_identity)
+                else self.cu_device[2, :n_dec]
+            ),
+            decode_token_rows=(
+                None
+                if (n_dec == 0 or decode_identity)
+                else self.cu_device[3, :n_dec]
             ),
         )
 
@@ -292,6 +326,12 @@ class NCPConceptMLABackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "NCP_CONCEPT_MLA"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec=None,
+    ) -> list[int | MultipleOf]:
+        return [MultipleOf(64)]
 
     @staticmethod
     def get_builder_cls() -> type[NCPConceptMLAMetadataBuilder]:

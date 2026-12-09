@@ -4,21 +4,27 @@
 
 Purpose and Design
 ------------------
-Every NCP layer constructs four hidden streams (query, key, value, residual)
-from weighted mixtures of retained hidden states. ``SelfMuddRoute`` mixes the
-current tower's input, block-end outputs, and current layer output to form new
-streams; ``CrossMuddRoute`` mixes a predecessor tower's published bank and adds
-a tanh-gated delta to the existing streams.
+Every NCP layer constructs hidden streams from weighted mixtures of retained
+hidden states. ``SelfMuddRoute`` mixes the current tower's input, block-end
+outputs, and current layer output to form new streams; ``CrossMuddRoute`` mixes
+a predecessor tower's published bank and adds a tanh-gated delta to the active
+streams.
 
 All MUDD and tower norms store zero-centered weights in checkpoints
 (``gamma - 1``). ``effective_gamma`` attaches ``effective_gamma_loader`` so the
 unit offset is added once at weight-loading time rather than during forward
 execution.
 
-Both the router and the fused ``mix_norm_scale_add`` step are registered as
-``flexible_layout`` custom operators so ``torch.compile`` preserves strided bank
-views without inserting copies and dispatches the concrete row-count kernel
-geometry at runtime (including inside FULL decode CUDA graph captures).
+After checkpoint loading, ``fold_absorbed()`` folds ``router_norm`` into
+``router_w1``, prunes dead output streams on layers preceding MLA layers (where
+stream 2 is unused) and on final tower layers (where only the residual stream is
+consumed by ``final_norm``), and pre-multiplies ``tanh(gate_param)`` into
+``CrossMuddRoute.post_norm_weight``.
+
+All routers and fused stream mixers are registered as ``flexible_layout`` custom
+operators so ``torch.compile`` preserves strided views without inserting copies
+and dispatches concrete row-count kernel geometries at runtime (including inside
+FULL decode CUDA graph captures).
 
 Public Functions and Classes
 ----------------------------
@@ -30,26 +36,17 @@ Public Functions and Classes
   ``effective_gamma``.
 - ``norm_and_add(norm, x, residual, out=None) -> torch.Tensor``: Computes
   ``residual + norm(x)`` in one fused Triton pass.
+- ``norm_and_add_with_scale(norm, x, residual, scale_eps) -> tuple[torch.Tensor, torch.Tensor]``:
+  Computes ``raw = residual + norm(x)`` and its float32 MUDD RMS scale in one pass.
 - ``route_weights(x, norm_weight, w1, w2, static, eps) -> torch.Tensor``:
   Computes per-token softmax mixing weights ``[rows, streams, sources]`` via
   ``torch.ops.vllm.ncp_route_weights``.
 - ``bank_width(num_layers, block_size) -> int``: Number of sources in a
   published tower bank (block-end count plus the tower input).
-- ``SelfMuddRoute(config, layer_index, depth)``: Intra-tower MUDD route taking
-  ``sources [count, rows, hidden]`` and returning ``[4, rows, hidden]``.
+- ``SelfMuddRoute(config, layer_index, depth)``: Intra-tower MUDD route.
 - ``MuddRoutes(config)``: Top-level container holding ``encoder``, ``predictor``,
   and ``decoder`` ``SelfMuddRoute`` lists at their checkpoint parameter paths.
-- ``CrossMuddRoute(config, num_sources)``: Inter-tower MUDD route taking
-  ``(current, bank, streams, scales=None, bias=None)`` and returning
-  ``[4, rows, hidden]``; ``fold_absorbed()`` pre-multiplies ``tanh(gate_param)``
-  into ``post_norm_weight``.
-
-Usage
------
-::
-
-    streams = self_route(stacked_sources)
-    streams = cross_route(raw, cross_bank, streams, cross_scales)
+- ``CrossMuddRoute(config, num_sources)``: Inter-tower MUDD route.
 """
 
 import math
@@ -66,8 +63,11 @@ from ..nvidia.ops.route_kernels import (
     FUSED_ROUTER_ROWS,
     mix_norm_scale_add,
     norm_scale_add,
+    norm_scale_add_with_scale,
+    packed_router_weights,
     router_tail,
     router_weights,
+    self_mix_norm_scale_add,
     source_scales,
 )
 from .config import NCPQwen35V3Config
@@ -109,6 +109,51 @@ def norm_and_add(
     ).squeeze(0)
 
 
+def _ncp_norm_add_scale(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    residual: torch.Tensor,
+    norm_eps: float,
+    scale_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return norm_scale_add_with_scale(x, weight, residual, norm_eps, scale_eps)
+
+
+def _ncp_norm_add_scale_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    residual: torch.Tensor,
+    norm_eps: float,
+    scale_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, hidden = x.shape
+    return (
+        x.new_empty((rows, hidden)),
+        x.new_empty((rows,), dtype=torch.float32),
+    )
+
+
+direct_register_custom_op(
+    op_name="ncp_norm_add_scale",
+    op_func=_ncp_norm_add_scale,
+    mutates_args=[],
+    fake_impl=_ncp_norm_add_scale_fake,
+    dispatch_key=current_platform.dispatch_key,
+    tags=(torch.Tag.flexible_layout,),
+)
+
+
+def norm_and_add_with_scale(
+    norm: ZeroCenteredNorm,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    scale_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.vllm.ncp_norm_add_scale(
+        x, norm.weight, residual, norm.eps, scale_eps
+    )
+
+
 def _ncp_route_weights(
     x: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -142,6 +187,60 @@ direct_register_custom_op(
     op_func=_ncp_route_weights,
     mutates_args=[],
     fake_impl=_ncp_route_weights_fake,
+    dispatch_key=current_platform.dispatch_key,
+    tags=(torch.Tag.flexible_layout,),
+)
+
+
+def _ncp_packed_route_weights(
+    x: torch.Tensor,
+    w1_packed: torch.Tensor,
+    w2_packed: torch.Tensor,
+    static_packed: torch.Tensor,
+    raw_scale: torch.Tensor | None,
+    num_routes: int,
+    total_out: int,
+    spec: list[int],
+    eps0: float,
+    eps1: float,
+    eps2: float,
+) -> torch.Tensor:
+    return packed_router_weights(
+        x,
+        w1_packed,
+        w2_packed,
+        static_packed,
+        raw_scale,
+        num_routes,
+        total_out,
+        spec,
+        eps0,
+        eps1,
+        eps2,
+    )
+
+
+def _ncp_packed_route_weights_fake(
+    x: torch.Tensor,
+    w1_packed: torch.Tensor,
+    w2_packed: torch.Tensor,
+    static_packed: torch.Tensor,
+    raw_scale: torch.Tensor | None,
+    num_routes: int,
+    total_out: int,
+    spec: list[int],
+    eps0: float,
+    eps1: float,
+    eps2: float,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], total_out))
+
+
+direct_register_custom_op(
+    op_name="ncp_packed_route_weights",
+    op_func=_ncp_packed_route_weights,
+    mutates_args=[],
+    fake_impl=_ncp_packed_route_weights_fake,
     dispatch_key=current_platform.dispatch_key,
     tags=(torch.Tag.flexible_layout,),
 )
@@ -217,6 +316,69 @@ direct_register_custom_op(
 )
 
 
+def _ncp_self_mix_norm_scale_add(
+    s0: torch.Tensor,
+    s1: torch.Tensor,
+    sc0: torch.Tensor,
+    sc1: torch.Tensor,
+    weights: torch.Tensor,
+    source_norm: torch.Tensor,
+    post_norm: torch.Tensor,
+    post_eps: float,
+    s2: torch.Tensor | None = None,
+    s3: torch.Tensor | None = None,
+    s4: torch.Tensor | None = None,
+    sc2: torch.Tensor | None = None,
+    sc3: torch.Tensor | None = None,
+    sc4: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return self_mix_norm_scale_add(
+        s0,
+        s1,
+        sc0,
+        sc1,
+        weights,
+        source_norm,
+        post_norm,
+        post_eps,
+        s2,
+        s3,
+        s4,
+        sc2,
+        sc3,
+        sc4,
+    )
+
+
+def _ncp_self_mix_norm_scale_add_fake(
+    s0: torch.Tensor,
+    s1: torch.Tensor,
+    sc0: torch.Tensor,
+    sc1: torch.Tensor,
+    weights: torch.Tensor,
+    source_norm: torch.Tensor,
+    post_norm: torch.Tensor,
+    post_eps: float,
+    s2: torch.Tensor | None = None,
+    s3: torch.Tensor | None = None,
+    s4: torch.Tensor | None = None,
+    sc2: torch.Tensor | None = None,
+    sc3: torch.Tensor | None = None,
+    sc4: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return s0.new_empty((weights.shape[1], s0.shape[0], s0.shape[1]))
+
+
+direct_register_custom_op(
+    op_name="ncp_self_mix_norm_scale_add",
+    op_func=_ncp_self_mix_norm_scale_add,
+    mutates_args=[],
+    fake_impl=_ncp_self_mix_norm_scale_add_fake,
+    dispatch_key=current_platform.dispatch_key,
+    tags=(torch.Tag.flexible_layout,),
+)
+
+
 def route_weights(
     x: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -260,6 +422,77 @@ class SelfMuddRoute(nn.Module):
         )
         self.static_weight = nn.Parameter(
             torch.zeros(self.streams, self.num_sources)
+        )
+        self.keep_streams: tuple[int, ...] = tuple(range(self.streams))
+        self.active_streams: int = self.streams
+        self.folded_w1: torch.Tensor | None = None
+        self.active_w2: torch.Tensor | None = None
+        self.active_static: torch.Tensor | None = None
+        self.active_post_norm: torch.Tensor | None = None
+
+    def fold_absorbed(self) -> None:
+        w1 = self.router_w1.weight.data
+        norm = self.router_norm.weight.data
+        self.folded_w1 = (
+            w1.float() * norm.float().unsqueeze(0)
+        ).to(w1.dtype).contiguous()
+        idx = [0] if self.residual_only else list(self.keep_streams)
+        width = w1.shape[0]
+        self.active_streams = len(idx)
+        self.active_w2 = (
+            self.router_w2.weight.data.view(
+                self.streams, self.num_sources, width
+            )[idx]
+            .reshape(len(idx) * self.num_sources, width)
+            .contiguous()
+        )
+        self.active_static = self.static_weight.data[idx].contiguous()
+        self.active_post_norm = self.post_norm.data[idx].contiguous()
+
+    def mix_with_weights(
+        self,
+        source_list: list[torch.Tensor],
+        scale_list: list[torch.Tensor],
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        count = len(source_list)
+        if count != self.num_sources:
+            raise ValueError(
+                f"self route expects {self.num_sources} sources, got {count}"
+            )
+        post = (
+            self.active_post_norm
+            if self.active_post_norm is not None
+            else self.post_norm
+        )
+        if 2 <= count <= 5:
+            return torch.ops.vllm.ncp_self_mix_norm_scale_add(
+                source_list[0],
+                source_list[1],
+                scale_list[0],
+                scale_list[1],
+                weights,
+                self.source_norm.weight,
+                post,
+                self.eps,
+                source_list[2] if count >= 3 else None,
+                source_list[3] if count >= 4 else None,
+                source_list[4] if count >= 5 else None,
+                scale_list[2] if count >= 3 else None,
+                scale_list[3] if count >= 4 else None,
+                scale_list[4] if count >= 5 else None,
+            )
+        stacked = torch.stack(source_list, dim=1)
+        scales = torch.stack(scale_list, dim=1)
+        return torch.ops.vllm.ncp_mix_norm_scale_add(
+            stacked,
+            weights,
+            self.source_norm.weight,
+            post,
+            source_list[-1],
+            self.eps,
+            self.eps,
+            scales,
         )
 
     def forward(self, sources: torch.Tensor) -> torch.Tensor:
@@ -326,12 +559,64 @@ class CrossMuddRoute(nn.Module):
         )
         self.static_logits = nn.Parameter(torch.zeros(4, num_sources))
         self.gate_param = nn.Parameter(torch.full((4,), math.atanh(0.02)))
+        self.keep_streams: tuple[int, ...] = (0, 1, 2, 3)
+        self.active_streams: int = 4
+        self.folded_w1: torch.Tensor | None = None
+        self.active_w2: torch.Tensor | None = None
+        self.active_static: torch.Tensor | None = None
         self.gated_post: torch.Tensor | None = None
+        self.active_gated_post: torch.Tensor | None = None
 
     def fold_absorbed(self) -> None:
-        self.gated_post = (
+        full_gated = (
             torch.tanh(self.gate_param).unsqueeze(-1) * self.post_norm_weight
         ).contiguous()
+        self.gated_post = full_gated
+        w1 = self.router_w1.weight.data
+        norm = self.router_norm_weight.data
+        self.folded_w1 = (
+            w1.float() * norm.float().unsqueeze(0)
+        ).to(w1.dtype).contiguous()
+        idx = list(self.keep_streams)
+        width = w1.shape[0]
+        self.active_streams = len(idx)
+        self.active_w2 = (
+            self.router_w2.weight.data.view(4, self.num_sources, width)[idx]
+            .reshape(len(idx) * self.num_sources, width)
+            .contiguous()
+        )
+        self.active_static = self.static_logits.data[idx].contiguous()
+        self.active_gated_post = full_gated[idx].contiguous()
+
+    def mix_with_weights(
+        self,
+        bank: torch.Tensor,
+        streams: torch.Tensor,
+        weights: torch.Tensor,
+        scales: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bank.shape[1] != self.num_sources:
+            raise ValueError(
+                f"cross route expects {self.num_sources} sources, got "
+                f"{bank.shape[1]}"
+            )
+        if self.active_gated_post is None:
+            raise RuntimeError(
+                "CrossMuddRoute weights have not been folded; "
+                "call fold_absorbed() after loading weights"
+            )
+        return torch.ops.vllm.ncp_mix_norm_scale_add(
+            bank,
+            weights,
+            self.source_norm_weight,
+            self.active_gated_post,
+            streams,
+            self.eps,
+            self.eps,
+            scales,
+            bias,
+        )
 
     def forward(
         self,

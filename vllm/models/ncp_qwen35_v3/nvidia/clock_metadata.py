@@ -120,6 +120,7 @@ class ConceptRowPlan:
     opening_factor: torch.Tensor
     closing: bool
     request_slots: torch.Tensor
+    has_prior: bool = False
 
     @classmethod
     def for_probe(
@@ -370,6 +371,7 @@ class ClockBuffers:
             closing=closing,
             request_slots=request_slots,
             requests=requests,
+            has_prior=any(b > 0 for b in before[:requests]),
         )
 
     def offsets(self, values: list[int]) -> tuple[torch.Tensor, torch.Tensor]:

@@ -91,10 +91,12 @@ class NCPConceptStateMetadataBuilder(AttentionMetadataBuilder):
     ) -> None:
         indices = self.mamba_aligned_state_indices
         if indices is None:
-            raise RuntimeError(
-                "concept store requires mamba_aligned_state_indices in "
-                f"'align' cache mode (got {self.kv_cache_spec.mamba_cache_mode})"
-            )
+            if self.kv_cache_spec.mamba_cache_mode == "align":
+                raise RuntimeError(
+                    "concept store requires mamba_aligned_state_indices in "
+                    f"'align' cache mode (got {self.kv_cache_spec.mamba_cache_mode})"
+                )
+            indices = common_attn_metadata.block_table_tensor
         live = len(common_attn_metadata.req_idx)
         if indices.shape[0] < live:
             raise ValueError(
@@ -180,7 +182,11 @@ class NCPConceptStore(nn.Module, MambaBase):
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         stride = vllm_config.model_config.concept_stride
         block = vllm_config.cache_config.mamba_block_size
-        if block % stride:
+        if (
+            vllm_config.cache_config.mamba_cache_mode == "align"
+            and block is not None
+            and block % stride
+        ):
             raise ValueError(
                 f"mamba_block_size {block} must be a multiple of concept_stride {stride}"
             )
