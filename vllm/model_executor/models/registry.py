@@ -182,6 +182,7 @@ _TEXT_GENERATION_MODELS = {
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
+    "NemotronForDecision": ("nemotron_decision", "NemotronForDecision"),
     "NemotronHForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
     "NemotronHPuzzleForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
     "NemotronLabsDiffusionForCausalLM": (
@@ -275,6 +276,7 @@ _LATE_INTERACTION_MODELS = {
     "ColQwen3": ("colqwen3", "ColQwen3Model"),
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
+    "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
     "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
 }
 
