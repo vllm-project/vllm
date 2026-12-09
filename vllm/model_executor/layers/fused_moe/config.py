@@ -817,7 +817,7 @@ def mxfp4_w4a8_moe_quant_config(
 
 
 def ocp_mx_moe_quant_config(
-    quant_dtype: str,
+    quant_dtype: str | None,
     w1_scale: Union[torch.Tensor, "PrecisionConfig"],
     w2_scale: Union[torch.Tensor, "PrecisionConfig"],
     weight_dtype: str | None = None,
@@ -830,8 +830,9 @@ def ocp_mx_moe_quant_config(
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for mxfp4 activations and mxfp4 weights."""
-    assert quant_dtype in OCP_MX_DTYPES
+    """Construct a quant config for OCP MX weights and OCP MX or unquantized
+    activations."""
+    assert quant_dtype is None or quant_dtype in OCP_MX_DTYPES
     return FusedMoEQuantConfig.make(
         quant_dtype=quant_dtype,
         weight_dtype=weight_dtype,

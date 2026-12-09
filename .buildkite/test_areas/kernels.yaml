@@ -1440,10 +1440,12 @@ steps:
   - csrc/rocm/
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/kernels/linear/
+  - vllm/model_executor/layers/fused_moe/experts/rocm_mxfp6_moe.py
   - vllm/_aiter_ops.py
   - vllm/_custom_ops.py
   - vllm/platforms/rocm.py
   - vllm/envs.py
+  - tests/kernels/moe/test_rocm_mxfp6_moe.py
   - tests/kernels/quantization/test_rocm_mxfp4.py
   - tests/kernels/quantization/test_rocm_mxfp6_linear.py
   - tests/kernels/quantization/test_rocm_mxfp8_linear.py
@@ -1454,6 +1456,7 @@ steps:
   commands:
   - pytest -v -s tests/kernels/quantization/test_rocm_mxfp4.py
   - pytest -v -s tests/kernels/quantization/test_rocm_mxfp6_linear.py
+  - pytest -v -s tests/kernels/moe/test_rocm_mxfp6_moe.py
   - pytest -v -s tests/kernels/quantization/test_rocm_mxfp8_linear.py
   - pytest -v -s tests/kernels/quantization/test_rocm_skinny_gemms.py -k wvsplitkrc
 

@@ -1652,9 +1652,26 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         if self.experts_cls is None:
             self.experts_cls = backend_to_kernel_cls(self.mxfp4_backend)[0]
 
-        logger.info_once(
-            f"Using {self.mxfp4_backend.value} backend for {self.ocp_mx_scheme}"
+        native = moe.moe_backend == "auto" and self.ocp_mx_scheme in (
+            "w_mxfp6_e3m2",
+            "w_mxfp6_e2m3",
         )
+        if native:
+            from vllm.model_executor.layers.fused_moe.experts.rocm_mxfp6_moe import (
+                RocmMxfp6Experts,
+            )
+
+            native = RocmMxfp6Experts.is_supported_config(
+                RocmMxfp6Experts, moe, weight_quant_key, None, moe.activation_format
+            )[0]
+        if native:
+            # Native experts over the emulation's (checkpoint) weight layout.
+            self.experts_cls = RocmMxfp6Experts
+            logger.info_once(f"Using RocmMxfp6Experts for {self.ocp_mx_scheme}")
+        else:
+            logger.info_once(
+                f"Using {self.mxfp4_backend.value} backend for {self.ocp_mx_scheme}"
+            )
 
     def maybe_roundup_sizes(
         self,
@@ -1928,7 +1945,6 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 f"in vLLM for OCP MX scheme {self.ocp_mx_scheme}. Please open an issue."
             )
         else:
-            assert self.input_dtype is not None
             return ocp_mx_moe_quant_config(
                 quant_dtype=self.input_dtype,
                 weight_dtype=self.weight_dtype,
