@@ -18,6 +18,7 @@ import torch.nn as nn
 from torch.distributed import ReduceOp
 
 import vllm.envs as envs
+from vllm.compilation.cuda_graph_annotations import save_cuda_graph_annotations
 from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
@@ -1175,6 +1176,9 @@ class Worker(WorkerBase):
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+            if annotations_path := self.profiler_config.cuda_graph_annotations_path:
+                # Once, after every graph is captured.
+                save_cuda_graph_annotations(annotations_path)
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
