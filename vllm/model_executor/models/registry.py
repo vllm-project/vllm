@@ -1522,8 +1522,9 @@ class _ModelRegistry:
         backend_cls = model_config._get_transformers_backend_cls()
         if backend_cls not in self.models:
             raise ValueError(
-                f"The Transformers modeling backend does not support "
-                f"{architecture!r} yet, because it has no {backend_cls!r} class."
+                "The Transformers modeling backend does not currently have a class "
+                f"to handle {architecture!r} (it needs {backend_cls!r}). Please open "
+                "an issue at https://github.com/vllm-project/vllm/issues/new"
             )
         return backend_cls
 
