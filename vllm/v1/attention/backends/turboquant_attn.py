@@ -20,12 +20,12 @@ import contextlib
 import functools
 import math
 from dataclasses import dataclass, replace
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 import torch.nn.functional as F
 
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.turboquant.centroids import (
@@ -38,11 +38,10 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    decode_threshold,
 )
 from vllm.v1.attention.backends.fa_utils import (
     get_flash_attn_version,
@@ -120,6 +119,21 @@ def _build_hadamard_cached(d: int, device_str: str) -> torch.Tensor:
     return (H / math.sqrt(d)).to(torch.device(device_str))
 
 
+@dataclass
+class TurboQuantBatch:
+    """The requests one TurboQuant attention kernel call covers."""
+
+    seq_lens: torch.Tensor  # (num_reqs,) — total context length per request
+    block_table: torch.Tensor  # (num_reqs, max_num_blocks)
+    query_start_loc: torch.Tensor  # (num_reqs + 1,) — cu_seqlens for queries
+    max_query_len: int  # longest query in batch
+    max_seq_len: int  # longest context in batch
+    # CPU-resident copies used by the prefill path for per-request iteration
+    # without per-step D2H syncs.
+    query_start_loc_cpu: torch.Tensor | None = None
+    seq_lens_cpu: torch.Tensor | None = None
+
+
 class TurboQuantAttentionBackend(AttentionBackend):
     """Attention backend using TurboQuant KV-cache compression."""
 
@@ -176,10 +190,6 @@ class TurboQuantAttentionBackend(AttentionBackend):
     def get_impl_cls() -> type["TurboQuantAttentionImpl"]:
         return TurboQuantAttentionImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["TurboQuantMetadataBuilder"]:
-        return TurboQuantMetadataBuilder
-
     @classmethod
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         if kv_cache_dtype is None:
@@ -192,37 +202,32 @@ class TurboQuantAttentionBackend(AttentionBackend):
         # not the model's actual head_dim. Accept any positive value.
         return head_size > 0
 
-
-@dataclass
-class TurboQuantMetadata(AttentionMetadata):
-    """Metadata for TurboQuant attention."""
-
-    seq_lens: torch.Tensor  # (num_reqs,) — total context length per request
-    slot_mapping: torch.Tensor  # (num_tokens,) — cache slot for each token
-    block_table: torch.Tensor  # (num_reqs, max_num_blocks)
-    query_start_loc: torch.Tensor  # (num_reqs + 1,) — cu_seqlens for queries
-    num_actual_tokens: int = 0  # actual tokens (excluding padding)
-    max_query_len: int = 0  # longest query in batch
-    max_seq_len: int = 0  # longest context in batch
-    is_prefill: bool = False
-    num_decodes: int = 0  # number of decode requests (first in batch)
-    num_decode_tokens: int = 0  # tokens from decode requests
-    # CPU-resident copies used by the prefill path for per-request iteration
-    # without per-step D2H syncs.
-    query_start_loc_cpu: torch.Tensor | None = None
-    seq_lens_cpu: torch.Tensor | None = None
-
-
-class TurboQuantMetadataBuilder(AttentionMetadataBuilder[TurboQuantMetadata]):
-    """Builds TurboQuantMetadata from scheduler output."""
-
-    kv_cache_spec: AttentionSpec
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=False)
+        self.decode_threshold: Final = decode_threshold(
+            vllm_config,
+            kv_cache_spec,
+            1,
+            supports_spec_as_decode=self._supports_spec_as_decode(),
+        )
         self._reserve_workspace()
+
+    def _supports_spec_as_decode(self) -> bool:
+        """TurboQuant scores one query per request, so a verify is a prefill."""
+        return False
+
+    def _decode_slice_max_query_len(
+        self, common_attn_metadata: CommonAttentionMetadata, num_decodes: int
+    ) -> int:
+        """TurboQuant scores one query per request on a mixed step."""
+        return 1
 
     def _reserve_workspace(self) -> None:
         if not is_workspace_manager_initialized():
@@ -234,8 +239,10 @@ class TurboQuantMetadataBuilder(AttentionMetadataBuilder[TurboQuantMetadata]):
 
         max_num_reqs = scheduler_config.max_num_seqs
         num_heads = model_config.get_num_attention_heads(parallel_config)
-        num_kv_heads = self.kv_cache_spec.num_kv_heads
-        head_size = self.kv_cache_spec.head_size
+        spec = self.kv_cache_spec
+        assert isinstance(spec, AttentionSpec)
+        num_kv_heads = spec.num_kv_heads
+        head_size = spec.head_size
         max_num_splits = (
             self.vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph
         )
@@ -254,51 +261,164 @@ class TurboQuantMetadataBuilder(AttentionMetadataBuilder[TurboQuantMetadata]):
             return
 
         max_cached_len = max(0, model_config.max_model_len - 1)
-        alloc_len = round_up(max_cached_len, self.kv_cache_spec.block_size)
+        alloc_len = round_up(max_cached_len, spec.block_size)
         cache_buf_shape = (1, num_kv_heads, alloc_len, head_size)
         current_workspace_manager().get_simultaneous(
             (cache_buf_shape, torch.float16),
             (cache_buf_shape, torch.float16),
         )
 
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ) -> TurboQuantMetadata:
-        attn_metadata = self.build(0, common_attn_metadata)
-        # Set seq_lens to 1 so CUDA graph capture is fast
-        # (real seq_lens are filled at replay time).
-        attn_metadata.seq_lens.fill_(1)
-        return attn_metadata
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
 
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        """Build TurboQuantMetadata from common attention metadata."""
-        cam = common_attn_metadata
-
-        # With reorder_batch_threshold=1, the model runner guarantees
-        # decodes come first in the batch. split_decodes_and_prefills
-        # finds the boundary (operates on CPU tensors — no GPU sync).
-        assert self.reorder_batch_threshold is not None
-        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
-            cam, decode_threshold=self.reorder_batch_threshold
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        # Decodes come first in the batch; split_decodes_and_prefills finds the
+        # boundary on CPU tensors, without a GPU sync.
+        num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
+            cm, decode_threshold=self.decode_threshold
         )
+        self.num_actual_tokens = cm.num_actual_tokens
+        self.slot_mapping = cm.slot_mapping
+        self.num_decode_tokens = num_decode_tokens
 
-        return TurboQuantMetadata(
-            seq_lens=cam.seq_lens,
-            slot_mapping=cam.slot_mapping,
-            block_table=cam.block_table_tensor,
-            query_start_loc=cam.query_start_loc,
-            num_actual_tokens=cam.num_actual_tokens,
-            max_query_len=cam.max_query_len,
-            max_seq_len=cam.max_seq_len,
-            is_prefill=(cam.max_query_len > 1),
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            query_start_loc_cpu=cam.query_start_loc_cpu,
-            seq_lens_cpu=cam.seq_lens_cpu_upper_bound,
+        batch = TurboQuantBatch(
+            seq_lens=cm.seq_lens,
+            block_table=cm.block_table_tensor,
+            query_start_loc=cm.query_start_loc,
+            max_query_len=cm.max_query_len,
+            max_seq_len=cm.max_seq_len,
+            query_start_loc_cpu=cm.query_start_loc_cpu,
+            seq_lens_cpu=cm.seq_lens_cpu_upper_bound,
         )
+        self.decode: TurboQuantBatch | None
+        self.prefill: TurboQuantBatch | None
+        if cm.max_query_len <= 1 or num_decodes == cm.num_reqs:
+            self.decode, self.prefill = batch, None
+        elif num_decodes == 0:
+            self.decode, self.prefill = None, batch
+        else:
+            # Use the full batch's max_seq_len as a safe upper bound for the
+            # decodes (no GPU sync).
+            self.decode = TurboQuantBatch(
+                seq_lens=cm.seq_lens[:num_decodes],
+                block_table=cm.block_table_tensor[:num_decodes],
+                query_start_loc=cm.query_start_loc[: num_decodes + 1],
+                max_query_len=self._decode_slice_max_query_len(cm, num_decodes),
+                max_seq_len=cm.max_seq_len,
+            )
+            # CRITICAL: use prefill-specific max_seq_len so flash_attn's
+            # fast path (max_query_len == max_seq_len) triggers for
+            # first-chunk prefills. Using full-batch max_seq_len breaks
+            # this because decode requests inflate max_seq_len. The CPU
+            # `seq_lens` upper bound gives it without a GPU->CPU sync.
+            seq_lens_cpu = batch.seq_lens_cpu
+            self.prefill = TurboQuantBatch(
+                seq_lens=cm.seq_lens[num_decodes:],
+                block_table=cm.block_table_tensor[num_decodes:],
+                query_start_loc=cm.query_start_loc[num_decodes:] - num_decode_tokens,
+                max_query_len=cm.max_query_len,
+                max_seq_len=int(seq_lens_cpu[num_decodes:].max())
+                if seq_lens_cpu is not None
+                else cm.max_seq_len,
+                query_start_loc_cpu=cm.query_start_loc_cpu[num_decodes:]
+                - num_decode_tokens,
+                seq_lens_cpu=seq_lens_cpu[num_decodes:]
+                if seq_lens_cpu is not None
+                else None,
+            )
+
+        if for_cudagraph_capture:
+            # Capture with seq_lens at 1 is fast; replay fills the real ones.
+            cm.seq_lens.fill_(1)
+
+    def forward(
+        self,
+        layer: AttentionLayer,
+        impl: "TurboQuantAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        # (B, H, N, C) -> (B, N, H, C) for TQ kernels
+        kv_cache = layer.kv_cache.transpose(1, 2)
+
+        # Slice to actual tokens
+        N = self.num_actual_tokens
+        if N <= 0:
+            output.fill_(0)
+            return
+
+        num_heads, num_kv_heads, head_size = (
+            impl.num_heads,
+            impl.num_kv_heads,
+            impl.head_size,
+        )
+        q = query[:N].view(N, num_heads, head_size)
+
+        # Get TQ buffers, ensure on device (one-time migration).
+        # Use Any-typed alias for dynamic _tq_* attrs set by _ensure_on_device.
+        tq_layer: Any = layer
+        device = q.device
+        impl._ensure_on_device(tq_layer, device)
+        Pi = tq_layer._tq_Pi
+        PiT = tq_layer._tq_PiT
+        centroids = tq_layer._tq_centroids
+
+        # Compute attention (KV cache was already updated by do_kv_cache_update)
+        decode, prefill = self.decode, self.prefill
+        if prefill is None:
+            # Pure decode batch — fast path
+            assert decode is not None
+            attn_out = impl._decode_attention(
+                q, kv_cache, decode, Pi, centroids, PiT, layer
+            )
+        else:
+            k = key[:N].view(N, num_kv_heads, head_size)
+            v = value[:N].view(N, num_kv_heads, head_size)
+            if decode is None:
+                # Pure prefill batch
+                attn_out = impl._prefill_attention(
+                    q, k, v, kv_cache, prefill, Pi, centroids, PiT, layer=layer
+                )
+            else:
+                # Mixed batch: decodes first.
+                num_decode_tokens = self.num_decode_tokens
+                attn_out = torch.empty(
+                    N, num_heads, head_size, device=device, dtype=q.dtype
+                )
+                attn_out[:num_decode_tokens] = impl._decode_attention(
+                    q[:num_decode_tokens], kv_cache, decode, Pi, centroids, PiT, layer
+                )
+                attn_out[num_decode_tokens:] = impl._prefill_attention(
+                    q[num_decode_tokens:],
+                    k[num_decode_tokens:],
+                    v[num_decode_tokens:],
+                    kv_cache,
+                    prefill,
+                    Pi,
+                    centroids,
+                    PiT,
+                    layer=layer,
+                )
+
+        # Write into output buffer: attn_out is (N, Hq, D)
+        # output may be 2D (N, Hq*D) or 3D (N, Hq, D)
+        if output.ndim == 3:
+            output[:N] = attn_out.to(output.dtype)
+        else:
+            output[:N] = attn_out.reshape(N, -1).to(output.dtype)
 
 
-class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
+class TurboQuantAttentionImpl(AttentionImpl):
     """TurboQuant attention implementation.
 
     Vectorized PyTorch: batch quantize/store, vectorized bit-unpack
@@ -521,164 +641,6 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         kv_cache = kv_cache.transpose(1, 2)
         self._store_kv(k, v, kv_cache, slot_mapping, layer)
 
-    def _decode_slice_max_query_len(self, attn_metadata, num_decodes: int) -> int:
-        """TurboQuant scores one query per request on a mixed step."""
-        del attn_metadata, num_decodes
-        return 1
-
-    def forward(
-        self,
-        layer: AttentionLayer,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: "TurboQuantMetadata",
-        output: torch.Tensor | None = None,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        num_tokens = query.shape[0]
-
-        if output is None:
-            output = torch.zeros(
-                num_tokens,
-                self.num_heads * self.head_size,
-                dtype=query.dtype,
-                device=query.device,
-            )
-
-        if attn_metadata is None:
-            return output.fill_(0)
-
-        # (B, H, N, C) -> (B, N, H, C) for TQ kernels
-        kv_cache = kv_cache.transpose(1, 2)
-
-        # Slice to actual tokens
-        N = attn_metadata.num_actual_tokens
-        if N <= 0:
-            return output.fill_(0)
-
-        q = query[:N].view(N, self.num_heads, self.head_size)
-
-        # Get TQ buffers, ensure on device (one-time migration).
-        # Use Any-typed alias for dynamic _tq_* attrs set by _ensure_on_device.
-        tq_layer: Any = layer
-        device = q.device
-        self._ensure_on_device(tq_layer, device)
-        Pi = tq_layer._tq_Pi
-        PiT = tq_layer._tq_PiT
-        centroids = tq_layer._tq_centroids
-
-        # Compute attention (KV cache was already updated by do_kv_cache_update)
-        # With reorder_batch_threshold=1, decodes come first in the batch.
-        # num_decodes/num_decode_tokens from metadata give the split point.
-        num_decodes = attn_metadata.num_decodes
-        num_decode_tokens = attn_metadata.num_decode_tokens
-
-        if not attn_metadata.is_prefill:
-            # Pure decode batch — fast path
-            attn_out = self._decode_attention(
-                q, kv_cache, attn_metadata, Pi, centroids, PiT, layer
-            )
-        elif num_decodes == 0:
-            # Pure prefill batch
-            k = key[:N].view(N, self.num_kv_heads, self.head_size)
-            v = value[:N].view(N, self.num_kv_heads, self.head_size)
-            attn_out = self._prefill_attention(
-                q,
-                k,
-                v,
-                kv_cache,
-                attn_metadata,
-                Pi,
-                centroids,
-                PiT,
-                layer=layer,
-            )
-        else:
-            # Mixed batch: decodes first (guaranteed by reorder_batch).
-            attn_out = torch.empty(
-                N, self.num_heads, self.head_size, device=device, dtype=q.dtype
-            )
-
-            # --- Decode portion (first num_decodes requests) ---
-            # Use full-batch max_seq_len as safe upper bound (no GPU sync).
-            # TurboQuant returns width 1. UltraQuant returns the longest
-            # verify query in this slice, read from the CPU query lengths.
-            decode_meta = TurboQuantMetadata(
-                seq_lens=attn_metadata.seq_lens[:num_decodes],
-                slot_mapping=attn_metadata.slot_mapping[:num_decode_tokens],
-                block_table=attn_metadata.block_table[:num_decodes],
-                query_start_loc=attn_metadata.query_start_loc[: num_decodes + 1],
-                num_actual_tokens=num_decode_tokens,
-                max_query_len=self._decode_slice_max_query_len(
-                    attn_metadata, num_decodes
-                ),
-                max_seq_len=attn_metadata.max_seq_len,
-                is_prefill=False,
-            )
-            attn_out[:num_decode_tokens] = self._decode_attention(
-                q[:num_decode_tokens], kv_cache, decode_meta, Pi, centroids, PiT, layer
-            )
-
-            # --- Prefill portion (remaining requests) ---
-            # CRITICAL: use prefill-specific max_seq_len so flash_attn's
-            # fast path (max_query_len == max_seq_len) triggers for
-            # first-chunk prefills. Using full-batch max_seq_len breaks
-            # this because decode requests inflate max_seq_len.
-            prefill_seq_lens = attn_metadata.seq_lens[num_decodes:]
-            # Use the CPU-resident `seq_lens` upper-bound from the metadata
-            # (populated in the builder) to compute the prefill sub-batch
-            # max without a GPU→CPU sync.
-            if attn_metadata.seq_lens_cpu is not None:
-                prefill_max_seq = int(attn_metadata.seq_lens_cpu[num_decodes:].max())
-            else:
-                prefill_max_seq = attn_metadata.max_seq_len
-            prefill_qsl = (
-                attn_metadata.query_start_loc[num_decodes:] - num_decode_tokens
-            )
-            prefill_qsl_cpu = None
-            if attn_metadata.query_start_loc_cpu is not None:
-                prefill_qsl_cpu = (
-                    attn_metadata.query_start_loc_cpu[num_decodes:] - num_decode_tokens
-                )
-            prefill_meta = TurboQuantMetadata(
-                seq_lens=prefill_seq_lens,
-                slot_mapping=attn_metadata.slot_mapping[num_decode_tokens:N],
-                block_table=attn_metadata.block_table[num_decodes:],
-                query_start_loc=prefill_qsl,
-                num_actual_tokens=N - num_decode_tokens,
-                max_query_len=attn_metadata.max_query_len,
-                max_seq_len=prefill_max_seq,
-                is_prefill=True,
-                query_start_loc_cpu=prefill_qsl_cpu,
-                seq_lens_cpu=attn_metadata.seq_lens_cpu[num_decodes:]
-                if attn_metadata.seq_lens_cpu is not None
-                else None,
-            )
-            k = key[:N].view(N, self.num_kv_heads, self.head_size)
-            v = value[:N].view(N, self.num_kv_heads, self.head_size)
-            attn_out[num_decode_tokens:] = self._prefill_attention(
-                q[num_decode_tokens:],
-                k[num_decode_tokens:],
-                v[num_decode_tokens:],
-                kv_cache,
-                prefill_meta,
-                Pi,
-                centroids,
-                PiT,
-                layer=layer,
-            )
-
-        # Write into output buffer: attn_out is (N, Hq, D)
-        # output may be 2D (N, Hq*D) or 3D (N, Hq, D)
-        if output.ndim == 3:
-            output[:N] = attn_out.to(output.dtype)
-        else:
-            output[:N] = attn_out.reshape(N, -1).to(output.dtype)
-        return output
-
     # ------------------------------------------------------------------ #
     #  Store K/V into combined cache (vectorized)                         #
     # ------------------------------------------------------------------ #
@@ -734,7 +696,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         key: torch.Tensor,  # (N, Hk, D)
         value: torch.Tensor,  # (N, Hk, D)
         kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size)
-        attn_metadata: TurboQuantMetadata,
+        batch: TurboQuantBatch,
         Pi: torch.Tensor,
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
@@ -745,15 +707,15 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         # Fast path: use flash_attn for first-chunk prefills (all K/V in batch).
         # max_query_len == max_seq_len means no request has prior cached KV.
         # Both are Python ints — no GPU sync.
-        if _HAS_FLASH_ATTN and attn_metadata.max_query_len == attn_metadata.max_seq_len:
+        if _HAS_FLASH_ATTN and batch.max_query_len == batch.max_seq_len:
             return self._flash_attn_varlen(
                 q=query,
                 k=key,
                 v=value,
-                cu_seqlens_q=attn_metadata.query_start_loc,
-                cu_seqlens_k=attn_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.max_query_len,
-                max_seqlen_k=attn_metadata.max_query_len,
+                cu_seqlens_q=batch.query_start_loc,
+                cu_seqlens_k=batch.query_start_loc,
+                max_seqlen_q=batch.max_query_len,
+                max_seqlen_k=batch.max_query_len,
             )
 
         # Continuation or no flash_attn: per-request attention.
@@ -762,32 +724,32 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         # chunk's raw K/V.
         Hk = key.shape[1]
         use_gqa = Hk < Hq
-        query_start_loc = attn_metadata.query_start_loc
+        query_start_loc = batch.query_start_loc
         num_reqs = query_start_loc.shape[0] - 1
 
         output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
 
         # Prefer the CPU-resident copies from the metadata if populated —
         # otherwise `.tolist()` on GPU tensors forces a synchronizing copy.
-        if attn_metadata.query_start_loc_cpu is not None:
-            qsl = attn_metadata.query_start_loc_cpu.tolist()
+        if batch.query_start_loc_cpu is not None:
+            qsl = batch.query_start_loc_cpu.tolist()
         else:
             qsl = query_start_loc.tolist()
-        if attn_metadata.seq_lens_cpu is not None:
-            seq_lens_list = attn_metadata.seq_lens_cpu.tolist()
+        if batch.seq_lens_cpu is not None:
+            seq_lens_list = batch.seq_lens_cpu.tolist()
         else:
-            seq_lens_list = attn_metadata.seq_lens.tolist()
+            seq_lens_list = batch.seq_lens.tolist()
 
         # Pre-allocate cu_seqlens for single-request flash_attn calls
         # to avoid per-request host→device tensor creation.
         if not hasattr(self, "_cu_2"):
             self._cu_2 = torch.zeros(2, device=query.device, dtype=torch.int32)
         # Cache arange on self (avoid per-call kernel launch).
-        _max_seq = attn_metadata.max_seq_len
+        _max_seq = batch.max_seq_len
         _ac: torch.Tensor | None = getattr(self, "_arange_cache", None)
         if _ac is None or _ac.shape[0] <= _max_seq:
             _ac = torch.arange(
-                0, _max_seq + 1, device=query.device, dtype=attn_metadata.seq_lens.dtype
+                0, _max_seq + 1, device=query.device, dtype=batch.seq_lens.dtype
             )
             self._arange_cache = _ac
         _arange_cache: torch.Tensor = _ac
@@ -843,7 +805,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                     # with incremental seq_lens for causal masking.
                     # Slice from pre-built arange (no kernel launch)
                     synth_seq_lens = _arange_cache[cached_len + 1 : seq_len + 1]
-                    synth_bt = attn_metadata.block_table[i : i + 1].expand(q_len, -1)
+                    synth_bt = batch.block_table[i : i + 1].expand(q_len, -1)
                     if self._soa_store:
                         # The cache was written in SoA layout (always, for FlyDSL),
                         # so it MUST be read with the SoA-aware decode. The
@@ -902,7 +864,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                         k_seq,
                         v_seq,
                         kv_cache,
-                        attn_metadata.block_table[i : i + 1],
+                        batch.block_table[i : i + 1],
                         cached_len,
                         seq_len,
                         Pi,
@@ -1110,7 +1072,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         self,
         query: torch.Tensor,  # (B, Hq, D)
         kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size)
-        attn_metadata: TurboQuantMetadata,
+        batch: TurboQuantBatch,
         Pi: torch.Tensor,
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
@@ -1156,8 +1118,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 return flydsl_turboquant_decode_attention(
                     query=query,
                     kv_cache=kv_cache,
-                    block_table=attn_metadata.block_table,
-                    seq_lens=attn_metadata.seq_lens,
+                    block_table=batch.block_table,
+                    seq_lens=batch.seq_lens,
                     Pi=Pi,
                     centroids=centroids,
                     scale=self.scale,
@@ -1165,7 +1127,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                     key_packed_size=self.tq_config.key_packed_size,
                     value_quant_bits=self.tq_config.effective_value_quant_bits,
                     value_packed_size=self.tq_config.value_packed_size,
-                    max_seq_len=attn_metadata.max_seq_len,
+                    max_seq_len=batch.max_seq_len,
                     key_fp8=self.tq_config.key_fp8,
                     norm_correction=self.tq_config.norm_correction,
                     PiT=PiT,
@@ -1189,8 +1151,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             return self._dispatch_decode_soa(
                 query=query,
                 kv_cache=kv_cache,
-                block_table=attn_metadata.block_table,
-                seq_lens=attn_metadata.seq_lens,
+                block_table=batch.block_table,
+                seq_lens=batch.seq_lens,
                 Pi=Pi,
                 centroids=centroids,
                 scale=self.scale,
@@ -1198,7 +1160,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 key_packed_size=self.tq_config.key_packed_size,
                 value_quant_bits=self.tq_config.effective_value_quant_bits,
                 value_packed_size=self.tq_config.value_packed_size,
-                max_seq_len=attn_metadata.max_seq_len,
+                max_seq_len=batch.max_seq_len,
                 key_fp8=self.tq_config.key_fp8,
                 norm_correction=self.tq_config.norm_correction,
                 PiT=PiT,
@@ -1214,8 +1176,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         result = triton_turboquant_decode_attention(
             query=query,
             kv_cache=kv_cache,
-            block_table=attn_metadata.block_table,
-            seq_lens=attn_metadata.seq_lens,
+            block_table=batch.block_table,
+            seq_lens=batch.seq_lens,
             Pi=Pi,
             centroids=centroids,
             scale=self.scale,

@@ -430,9 +430,8 @@ def test_prepare_attn_gives_the_blocks_to_full_attention_groups_only(
     tmp_path, req_ids, scheduled, computed, mode, full, sliding
 ):
     backends = prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode)
-    metadata = {name: b.forward_context_entry for name, b in backends.items()}
-    assert metadata[FULL].mm_prefix_range == full
-    assert metadata[SLIDING].mm_prefix_range == sliding
+    assert backends[FULL].mm_prefix_range == full
+    assert backends[SLIDING].mm_prefix_range == sliding
 
 
 def test_full_cudagraph_rejects_a_step_inside_a_block(tmp_path):
