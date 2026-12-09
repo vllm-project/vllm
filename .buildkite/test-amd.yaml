@@ -1074,16 +1074,6 @@ steps:
   dind: false
   agent_pool: mi300_dpx
   working_dir: "/vllm-workspace/"
-  source_file_dependencies:
-  - csrc/
-  - vllm/model_executor/layers/quantization
-  - vllm/model_executor/models/
-  - vllm/model_executor/model_loader/
-  - vllm/v1/attention/backends/
-  - vllm/v1/attention/selector.py
-  - vllm/_aiter_ops.py
-  - vllm/platforms/rocm.py
-  optional: true
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small.yaml
 
@@ -1132,18 +1122,7 @@ steps:
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
   dind: false
   agent_pool: mi300_dpx
-  optional: true
   working_dir: "/vllm-workspace/.buildkite/lm-eval-harness"
-  source_file_dependencies:
-  - csrc/
-  - vllm/model_executor/layers/quantization
-  - vllm/model_executor/models/
-  - vllm/model_executor/model_loader/
-  - vllm/v1/attention/backends/
-  - vllm/v1/attention/selector.py
-  - vllm/_aiter_ops.py
-  - vllm/platforms/rocm.py
-  - .buildkite/lm-eval-harness/
   commands:
   - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-small-rocm.txt
 
@@ -1239,23 +1218,8 @@ steps:
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
   dind: false
   agent_pool: mi300_dpx
-  optional: true
   parallelism: 5
   working_dir: "/vllm-workspace/"
-  source_file_dependencies:
-  - csrc/quantization/w8a8/cutlass/moe/
-  - csrc/moe/
-  - csrc/rocm/
-  - tests/kernels/moe
-  - tests/kernels/utils.py
-  - vllm/model_executor/layers/fused_moe/
-  - vllm/model_executor/layers/quantization/mxfp4.py
-  - vllm/model_executor/layers/quantization/utils/quant_utils.py
-  - vllm/distributed/device_communicators/
-  - vllm/envs.py
-  - vllm/config
-  - vllm/_aiter_ops.py
-  - vllm/platforms/rocm.py
   commands:
   - >-
     pytest -v -s
@@ -1988,18 +1952,6 @@ steps:
   dind: false
   agent_pool: mi300_dpx
   working_dir: "/vllm-workspace/"
-  source_file_dependencies:
-  - csrc/
-  - vllm/model_executor/layers/quantization
-  - vllm/_aiter_ops.py
-  - vllm/platforms/rocm.py
-  - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
-  - vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
-  - tests/quantization
-  - tests/rocm/test_moe_weight_replay.py
-  - tests/rocm/test_moe_padding.py
-  - requirements/test/quantization_deps_rocm.txt
-  optional: true
   commands:
   # torchao is installed off the default path (see docker/Dockerfile.rocm).
   - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
@@ -5393,17 +5345,6 @@ steps:
   dind: false
   agent_pool: mi355_dpx
   working_dir: "/vllm-workspace/"
-  source_file_dependencies:
-  - csrc/
-  - vllm/model_executor/layers/quantization
-  - tests/quantization
-  - vllm/_aiter_ops.py
-  - vllm/platforms/rocm.py
-  - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
-  - vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
-  - tests/rocm/test_moe_weight_replay.py
-  - requirements/test/quantization_deps_rocm.txt
-  optional: true
   commands:
   # torchao is installed off the default path (see docker/Dockerfile.rocm).
   - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
