@@ -79,6 +79,38 @@ async def test_chat_logit_bias_invalid(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        # The sampler holds up to 1024 entries of each list per request.
+        {"logit_bias": {str(i): 1 for i in range(1025)}},
+        {"allowed_token_ids": list(range(1025))},
+        # min_tokens masks up to 128 stop token IDs; the model's two EOS token
+        # IDs make these 129, while stop_token_ids itself stays within its cap.
+        {"stop_token_ids": list(range(127)), "min_tokens": 1},
+    ],
+    ids=["logit_bias", "allowed_token_ids", "min_tokens"],
+)
+async def test_chat_sampler_buffer_overflow_rejected(client, extra_body):
+    """Lists that overflow the sampler's per-request buffers get a 400 and the
+    engine keeps serving, whether or not the frontend checks their length."""
+    with pytest.raises(openai.BadRequestError):
+        await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "Testing oversized lists"}],
+            max_tokens=5,
+            extra_body=extra_body,
+        )
+
+    completion = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Testing after a rejection"}],
+        max_tokens=5,
+    )
+    assert completion.choices[0].message.content is not None
+
+
+@pytest.mark.asyncio
 async def test_chat_logit_bias_non_integer_key(client):
     """Test that a non-integer logit_bias key is rejected with a clean,
     informative error instead of a raw 'invalid literal for int()' message."""

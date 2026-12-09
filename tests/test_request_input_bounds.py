@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Protocol
 from unittest.mock import Mock
 
@@ -31,7 +32,12 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import embeds_input, mm_input
 from vllm.multimodal.inputs import PlaceholderRange
-from vllm.sampling_params import BeamSearchParams
+from vllm.sampling_params import (
+    MAX_NUM_ALLOWED_TOKEN_IDS,
+    MAX_NUM_LOGIT_BIAS_TOKENS,
+    MAX_NUM_STOP_TOKEN_IDS,
+    BeamSearchParams,
+)
 from vllm.tokenizers import (
     deepseek_v4_encoding,
     deepseek_v32_encoding,
@@ -317,6 +323,33 @@ def test_duplicate_stop_token_ids_are_deduplicated_in_order():
 
     assert params.stop_token_ids == [42, 7, 9]
     assert params.all_stop_token_ids == {7, 9, 42}
+
+
+# --- Sampler buffers: lists that do not fit are rejected on admission ------
+
+
+@pytest.mark.parametrize(
+    ("field", "size", "min_tokens", "rejected"),
+    [
+        ("allowed_token_ids", MAX_NUM_ALLOWED_TOKEN_IDS, 0, False),
+        ("allowed_token_ids", MAX_NUM_ALLOWED_TOKEN_IDS + 1, 0, True),
+        ("logit_bias", MAX_NUM_LOGIT_BIAS_TOKENS, 0, False),
+        ("logit_bias", MAX_NUM_LOGIT_BIAS_TOKENS + 1, 0, True),
+        # min_tokens buffers the stop token IDs plus EOS, and only it does.
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS - 1, 1, False),
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS, 1, True),
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS, 0, False),
+    ],
+)
+def test_sampler_limits(field, size, min_tokens, rejected):
+    ids = list(range(size))
+    value = dict.fromkeys(ids, 1.0) if field == "logit_bias" else ids
+    params = SamplingParams(**{field: value}, min_tokens=min_tokens)
+    params.update_from_generation_config({}, eos_token_id=size)
+
+    error = pytest.raises(VLLMValidationError, match=f"parameter={field}")
+    with error if rejected else nullcontext():
+        params.validate_sampler_limits()
 
 
 # --- Bad words: dedup, and the tokenization pass is bounded ----------------
