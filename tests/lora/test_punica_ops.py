@@ -527,6 +527,14 @@ def test_kernels_hidden_size(
         )
 
 
+@pytest.mark.parametrize("host_mapping", [[0], [0, 0, 0]], ids=["shorter", "longer"])
+def test_prepare_tensors_rejects_mismatched_host_mapping_length(host_mapping):
+    meta = LoRAKernelMeta.make(max_loras=1, max_num_tokens=2, device="cpu")
+    mapping = torch.tensor([0, 0], dtype=torch.int32, device="cpu")
+    with pytest.raises(AssertionError, match="host_mapping has .* entries, expected 2"):
+        meta.prepare_tensors(mapping, host_mapping=host_mapping)
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA metadata path")
 @pytest.mark.parametrize("specialize", [False, True])
 def test_update_lora_metadata_without_device_readback(specialize):

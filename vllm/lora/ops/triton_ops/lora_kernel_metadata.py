@@ -116,9 +116,16 @@ class LoRAKernelMeta:
         Args:
             token_lora_mapping (torch.Tensor): Tensor containing lora indices
                 for each input token.
-            host_mapping: The same slot indices before upload, when available.
+            host_mapping: The same physical slot indices, in token order, before
+                upload. The caller must derive both mappings from the same data.
 
         """
+        num_tokens = token_lora_mapping.size(0)
+        if host_mapping is not None:
+            assert len(host_mapping) == num_tokens, (
+                f"host_mapping has {len(host_mapping)} entries, expected {num_tokens}"
+            )
+
         self._reset()
 
         # Check and record no-lora case.
@@ -127,10 +134,8 @@ class LoRAKernelMeta:
         if slot_counts is None:
             no_lora = torch.all(token_lora_mapping == -1)
         else:
-            no_lora = slot_counts[-1] == token_lora_mapping.size(0)
+            no_lora = slot_counts[-1] == num_tokens
         self.no_lora_flag_cpu[0] = no_lora
-
-        num_tokens = token_lora_mapping.size(0)
 
         # copy token lora mapping
         self.token_lora_mapping[:num_tokens].copy_(
