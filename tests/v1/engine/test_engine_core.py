@@ -917,6 +917,7 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     scheduler = MagicMock()
     core.scheduler = scheduler
     scheduler.has_requests.return_value = False
+    scheduler.has_work_to_drain.return_value = False
     scheduler.aux_output_connector.flush_metadata.return_value = None
     core.batch_queue = None
     core.engines_running = False
@@ -982,19 +983,20 @@ def test_pause_generation_rejects_new_requests(mode, user_pause, kind, rejected)
 
 
 @pytest.mark.parametrize(
-    "pause_state,has_requests,has_batches",
+    "pause_state,has_work,has_batches",
     [
         pytest.param(PauseState.UNPAUSED, False, False, id="not-paused"),
-        pytest.param(PauseState.PAUSED_ALL, True, False, id="pending-requests"),
+        pytest.param(PauseState.PAUSED_ALL, True, False, id="pending-work"),
         pytest.param(PauseState.PAUSED_ALL, False, True, id="pending-batches"),
     ],
 )
-def test_kv_cache_release_rejects_unsafe_state(pause_state, has_requests, has_batches):
+def test_kv_cache_release_rejects_unsafe_state(pause_state, has_work, has_batches):
     """Reject release before touching caches or memory if work can still use KV."""
     core, scheduler = _pausable_engine_core_proc()
     scheduler.pause_state = pause_state
-    scheduler.has_requests.return_value = has_requests
-    core.batch_queue = [object()] if has_batches else None
+    scheduler.has_work_to_drain.return_value = has_work
+    output = MagicMock(total_num_scheduled_tokens=1)
+    core.batch_queue = deque([(Future(), output, Future())]) if has_batches else None
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="requires a completed pause"):
@@ -1222,6 +1224,36 @@ def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     else:
         assert result is None
     assert order == ["synchronize_device", "reset_caches"]
+
+
+@pytest.mark.parametrize("num_scheduled_tokens", [0, 1])
+def test_pause_waits_only_for_steps_with_tokens(num_scheduled_tokens: int):
+    """A pause completes while steps without tokens, which only drive KV
+    transfers, are in flight."""
+    core, _ = _pausable_engine_core_proc()
+    output = MagicMock(total_num_scheduled_tokens=num_scheduled_tokens)
+    core.batch_queue = deque([(Future(), output, Future())])
+
+    result = EngineCoreProc.pause_scheduler(core, mode="keep", clear_cache=False)
+    assert (result is None) == (num_scheduled_tokens == 0)
+
+
+def test_resume_rejected_while_pause_in_flight():
+    """A resume while a pause is in flight raises rather than let the pause
+    complete after it. A later pause that completes at once completes the
+    earlier one too."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.reject_new_requests = False
+    scheduler.has_work_to_drain.return_value = True
+    pending = core.pause_scheduler(mode="wait", clear_cache=False)
+    assert pending is not None
+    with pytest.raises(RuntimeError, match="pause is still in flight"):
+        core.resume_scheduler()
+
+    scheduler.has_work_to_drain.return_value = False
+    assert core.pause_scheduler(mode="keep", clear_cache=False) is None
+    assert pending.result(timeout=0) is None
+    core.resume_scheduler()
 
 
 @pytest.mark.parametrize("mode", ["abort", "wait", "keep"])

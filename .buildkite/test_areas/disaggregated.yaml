@@ -300,6 +300,21 @@ steps:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
     - pytest -v -s tests/v1/kv_connector/nixl_integration/test_checkpoint_restore.py
 
+- label: ":nvidia: (L4) NixlConnector PD keep pause"
+  key: nixlconnector-pd-keep-pause-2-gpus
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  device: l4
+  num_devices: 2
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/v1/core/sched/
+    - vllm/v1/engine/
+    - tests/v1/kv_connector/nixl_integration/
+  commands:
+    - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_keep_pause.py
+
 - label: ":nvidia: (L4) Hybrid SSM NixlConnector PD prefix cache"
   key: hybrid-ssm-nixlconnector-pd-prefix-cache-2-gpus
   automatic_shard: true

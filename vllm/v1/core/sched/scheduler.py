@@ -522,6 +522,7 @@ class Scheduler(SchedulerInterface):
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
 
         self._pause_state: PauseState = PauseState.UNPAUSED
+        self._pause_keeps_kv = False
 
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
@@ -531,12 +532,9 @@ class Scheduler(SchedulerInterface):
         self._parked_reserved_blocks = 0
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
-        # None when not tracked (no KV connector, or no stats or load cap).
+        # None without a KV connector.
         self._kv_fetch_stages: dict[Request, str] | None = (
-            {}
-            if self.connector is not None
-            and (self.collect_stats or self.scheduler_config.max_num_inflight_kv_loads)
-            else None
+            {} if self.connector is not None else None
         )
         self._kv_fetch_counts: dict[str, int] = dict.fromkeys(KV_FETCH_STAGES, 0)
         self._aborted_kv_loads: set[str] = set()
@@ -3539,8 +3537,12 @@ class Scheduler(SchedulerInterface):
     def pause_state(self) -> PauseState:
         return self._pause_state
 
-    def set_pause_state(self, pause_state: PauseState) -> None:
+    def set_pause_state(self, pause_state: PauseState, keep_kv: bool = False) -> None:
         logger.info("setting pause state to %s", pause_state.name)
+        # Once a pause since the last resume drops the KV cache, it stays dropped.
+        self._pause_keeps_kv = keep_kv and (
+            self._pause_keeps_kv or self._pause_state == PauseState.UNPAUSED
+        )
         self._pause_state = pause_state
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
@@ -3658,6 +3660,22 @@ class Scheduler(SchedulerInterface):
         return self._idle_step is None and self.has_requests()
 
     def has_requests(self) -> bool:
+        # KV transfers need steps also while paused, and a pause that keeps the
+        # KV cache also renews the leases of the loads it keeps waiting.
+        return (
+            self.has_work_to_drain()
+            or self._has_kv_transfers()
+            or (
+                self._pause_keeps_kv
+                and self._kv_fetch_counts[KV_FETCH_WAITING_TO_START] > 0
+            )
+        )
+
+    def _has_kv_transfers(self) -> bool:
+        """Whether KV transfers are in flight or hold finished requests' blocks."""
+        return self.has_finished_requests() or bool(self._kv_transfer_req_ids)
+
+    def has_work_to_drain(self, drop_kv: bool = False) -> bool:
         # Override the interface default to also keep the engine alive while a
         # connector still has pending push work (e.g. push-mode WRITE transfers
         # in flight after all "live" requests have finished). Without this hook
@@ -3666,13 +3684,14 @@ class Scheduler(SchedulerInterface):
         # the scheduler alive.
         return (
             self.has_unfinished_requests()
-            or self.has_finished_requests()
+            or bool(self.finished_req_ids)
             or bool(self.dropped_streaming_updates)
             or (self.connector is not None and self.connector.has_pending_push_work())
             or (
                 self.ec_connector is not None
                 and self.ec_connector.has_pending_push_work()
             )
+            or ((drop_kv or not self._pause_keeps_kv) and self._has_kv_transfers())
         )
 
     def reset_prefix_cache(
@@ -3688,6 +3707,19 @@ class Scheduler(SchedulerInterface):
         if reset_running_requests:
             # For logging.
             timestamp = time.monotonic()
+            # KV that waiting requests loaded is reset too: they recompute, as
+            # after a failed load, after the running requests.
+            loaded = [
+                request
+                for request in self.kv_holding_waiting
+                if request.request_id in self.finished_recving_kv_req_ids
+            ]
+            for request in loaded:
+                request.num_computed_tokens = 0
+                self.failed_recving_kv_req_ids.add(request.request_id)
+                self._handle_blocked_waiting_request(request)
+            self.kv_holding_waiting.remove_requests(loaded)
+            self.waiting.prepend_requests(reversed(loaded))
             # Invalidate all the current running requests KV's by pushing them to
             # the waiting queue. In this case, we can reduce the ref count of all
             # the kv blocks to 0 and thus we can make sure the reset is successful.
