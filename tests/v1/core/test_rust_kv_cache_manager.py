@@ -1594,3 +1594,97 @@ def test_batch_probe_kv_cache_manager_api_parity(monkeypatch: pytest.MonkeyPatch
     for mgr in (py_mgr, rs_mgr):
         monkeypatch.setattr(mgr, "get_num_cached_tokens", lambda _req: 42)
         assert mgr.get_num_cached_tokens_batch(probe_reqs[:2]) == [42, 42]
+
+
+def test_rust_connector_unhashed_and_hashed_block_queries_parity():
+    """Verify native KVCacheBlocks unhashed/hashed queries match Python on both
+    single-group and hybrid full+mamba PD external-KV allocation paths."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+    for spec_types in (["full"], ["full", "mamba"]):
+        cfg = _make_hybrid_kv_cache_config(bs, num_blocks=64, spec_types=spec_types)
+        kwargs = dict(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=bs,
+            hash_block_size=bs,
+            enable_caching=True,
+        )
+        py_mgr, rs_mgr = KVCacheManager(**kwargs), RustKVCacheManager(**kwargs)
+
+        # Seed a 32-token shared prefix (2 blocks) into both managers.
+        prefix = list(range(32))
+        for mgr in (py_mgr, rs_mgr):
+            seed = make_request("seed", prefix, bs, sha256)
+            assert mgr.allocate_slots(seed, seed.num_tokens) is not None
+            mgr.free(seed)
+            mgr.new_step_starts()
+
+        # D-node remote KV load: 32 local cached tokens + 32 external tokens
+        # allocated with delay_cache_blocks=True so external blocks stay unhashed.
+        prompt = prefix + list(range(1000, 1032))
+        py_req = make_request("d-req", prompt, bs, sha256)
+        rs_req = make_request("d-req", prompt, bs, sha256)
+
+        py_comp, py_hit, _ = py_mgr.get_computed_blocks(py_req)
+        rs_comp, rs_hit, _ = rs_mgr.get_computed_blocks(rs_req)
+        assert py_hit == rs_hit == 32
+
+        # _NativeKVCacheBlocks (from get_computed_blocks) parity.
+        assert (
+            rs_comp.get_unhashed_block_ids_all_groups()
+            == py_comp.get_unhashed_block_ids_all_groups()
+        )
+        assert (
+            rs_comp.get_num_hashed_blocks_per_group()
+            == py_comp.get_num_hashed_blocks_per_group()
+        )
+
+        assert (
+            py_mgr.allocate_slots(
+                py_req,
+                0,
+                num_new_computed_tokens=py_hit,
+                new_computed_blocks=py_comp,
+                num_external_computed_tokens=32,
+                delay_cache_blocks=True,
+            )
+            is not None
+        )
+        assert (
+            rs_mgr.allocate_slots(
+                rs_req,
+                0,
+                num_new_computed_tokens=rs_hit,
+                new_computed_blocks=rs_comp,
+                num_external_computed_tokens=32,
+                delay_cache_blocks=True,
+            )
+            is not None
+        )
+
+        py_blocks = py_mgr.get_blocks("d-req")
+        rs_blocks = rs_mgr.get_blocks("d-req")
+        assert (
+            rs_blocks.get_unhashed_block_ids_all_groups()
+            == py_blocks.get_unhashed_block_ids_all_groups()
+        )
+        assert (
+            rs_blocks.get_num_hashed_blocks_per_group()
+            == py_blocks.get_num_hashed_blocks_per_group()
+        )
+        if len(spec_types) == 1:
+            assert (
+                rs_blocks.get_unhashed_block_ids() == py_blocks.get_unhashed_block_ids()
+            )
+        # Empty singleton parity.
+        assert (
+            rs_mgr.empty_kv_cache_blocks.get_unhashed_block_ids_all_groups()
+            == py_mgr.empty_kv_cache_blocks.get_unhashed_block_ids_all_groups()
+        )
+        assert (
+            rs_mgr.empty_kv_cache_blocks.get_num_hashed_blocks_per_group()
+            == py_mgr.empty_kv_cache_blocks.get_num_hashed_blocks_per_group()
+        )

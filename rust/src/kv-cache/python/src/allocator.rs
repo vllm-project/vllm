@@ -1553,6 +1553,87 @@ impl KVCacheEngine {
         pack_block_tables_to_pybytes(py, &state.groups)
     }
 
+    fn filter_unhashed_packed(
+        &self,
+        raw: &[u8],
+        lens: Vec<usize>,
+        include_nulls: bool,
+    ) -> PyResult<Vec<Vec<u32>>> {
+        let total_elems: usize = lens.iter().sum();
+        if total_elems.checked_mul(4) != Some(raw.len()) {
+            return Err(PyValueError::new_err("packed block buffer size mismatch"));
+        }
+        let mut out = Vec::with_capacity(lens.len());
+        let mut offset = 0usize;
+        for len in lens {
+            let end = offset + len * 4;
+            let mut group = Vec::new();
+            for chunk in raw[offset..end].chunks_exact(4) {
+                let bid = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if (include_nulls || bid != 0) && self.pool.cache_key(bid).is_none() {
+                    group.push(bid);
+                }
+            }
+            out.push(group);
+            offset = end;
+        }
+        Ok(out)
+    }
+
+    fn count_hashed_packed(&self, raw: &[u8], lens: Vec<usize>) -> PyResult<Vec<usize>> {
+        let total_elems: usize = lens.iter().sum();
+        if total_elems.checked_mul(4) != Some(raw.len()) {
+            return Err(PyValueError::new_err("packed block buffer size mismatch"));
+        }
+        let mut out = Vec::with_capacity(lens.len());
+        let mut offset = 0usize;
+        for len in lens {
+            let end = offset + len * 4;
+            let count = raw[offset..end]
+                .chunks_exact(4)
+                .filter(|chunk| {
+                    let bid = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    bid != 0 && self.pool.cache_key(bid).is_some()
+                })
+                .count();
+            out.push(count);
+            offset = end;
+        }
+        Ok(out)
+    }
+
+    fn filter_unhashed_view(&self, view: &NativeBlockView, include_nulls: bool) -> Vec<Vec<u32>> {
+        view.groups
+            .iter()
+            .map(|tbl| {
+                let slice = if include_nulls {
+                    tbl.blocks.as_slice()
+                } else {
+                    tbl.live_slice()
+                };
+                slice
+                    .iter()
+                    .copied()
+                    .filter(|&bid| {
+                        (include_nulls || bid != 0) && self.pool.cache_key(bid).is_none()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn count_hashed_view(&self, view: &NativeBlockView) -> Vec<usize> {
+        view.groups
+            .iter()
+            .map(|tbl| {
+                tbl.live_slice()
+                    .iter()
+                    .filter(|&&bid| bid != 0 && self.pool.cache_key(bid).is_some())
+                    .count()
+            })
+            .collect()
+    }
+
     fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
         let Some(state) = self.requests.get(request_id) else {
             return (0..self.num_groups()).map(|_| Vec::new()).collect();

@@ -165,6 +165,8 @@ class KVCacheBlockIds(KVCacheBlocks):
             else None
         )
         self._is_empty = all(len(group) == 0 for group in self._worker_block_ids)
+        self._packed_raw: bytes | None = None
+        self._packed_lens: Sequence[int] | None = None
         self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
         self._block_lookup = block_lookup
 
@@ -178,6 +180,8 @@ class KVCacheBlockIds(KVCacheBlocks):
         inst._worker_block_ids = groups
         inst._list_block_ids = groups
         inst._is_empty = False
+        inst._packed_raw = None
+        inst._packed_lens = None
         inst._blocks_view = None
         inst._block_lookup = block_lookup
         return inst
@@ -200,9 +204,14 @@ class KVCacheBlockIds(KVCacheBlocks):
         inst._worker_block_ids = tuple(groups)
         inst._list_block_ids = None
         inst._is_empty = len(raw) == 0
+        inst._packed_raw = raw
+        inst._packed_lens = group_lens
         inst._blocks_view = None
         inst._block_lookup = block_lookup
         return inst
+
+    def _native_core(self) -> Any:
+        return getattr(self._block_lookup, "_core", None)
 
     @property
     def blocks(self) -> tuple[Sequence[KVCacheBlock], ...]:
@@ -296,6 +305,44 @@ class KVCacheBlockIds(KVCacheBlocks):
         if group_ids is None:
             return self._list_block_ids
         return _select_groups(self._list_block_ids, group_ids, allow_none)
+
+    def get_unhashed_block_ids(self) -> list[int]:
+        assert len(self._worker_block_ids) == 1, "Only one group is supported"
+        if self._is_empty:
+            return []
+        if (
+            self._packed_raw is not None
+            and self._packed_lens is not None
+            and (core := self._native_core()) is not None
+        ):
+            return core.filter_unhashed_packed(
+                self._packed_raw, self._packed_lens, True
+            )[0]
+        return super().get_unhashed_block_ids()
+
+    def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
+        if self._is_empty:
+            return [[] for _ in self._worker_block_ids]
+        if (
+            self._packed_raw is not None
+            and self._packed_lens is not None
+            and (core := self._native_core()) is not None
+        ):
+            return core.filter_unhashed_packed(
+                self._packed_raw, self._packed_lens, False
+            )
+        return super().get_unhashed_block_ids_all_groups()
+
+    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
+        if self._is_empty:
+            return (0,) * len(self._worker_block_ids)
+        if (
+            self._packed_raw is not None
+            and self._packed_lens is not None
+            and (core := self._native_core()) is not None
+        ):
+            return tuple(core.count_hashed_packed(self._packed_raw, self._packed_lens))
+        return super().get_num_hashed_blocks_per_group()
 
     def new_empty(self) -> KVCacheBlocks:
         return KVCacheBlockIds(tuple(() for _ in self.get_block_ids_for_worker()))
@@ -761,6 +808,22 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         if self._list_block_ids is None:
             self._list_block_ids = tuple(self._view.to_lists())
         return _select_groups(self._list_block_ids, group_ids, allow_none)
+
+    def get_unhashed_block_ids(self) -> list[int]:
+        assert self._view.num_groups() == 1, "Only one group is supported"
+        if (core := self._native_core()) is not None:
+            return core.filter_unhashed_view(self._view, True)[0]
+        return super().get_unhashed_block_ids()
+
+    def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
+        if (core := self._native_core()) is not None:
+            return core.filter_unhashed_view(self._view, False)
+        return super().get_unhashed_block_ids_all_groups()
+
+    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
+        if (core := self._native_core()) is not None:
+            return tuple(core.count_hashed_view(self._view))
+        return super().get_num_hashed_blocks_per_group()
 
     def new_empty(self) -> KVCacheBlocks:
         return KVCacheBlockIds(tuple(() for _ in range(self._view.num_groups())))

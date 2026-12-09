@@ -153,6 +153,17 @@ class KVCacheBlocks:
             for group in self.blocks
         ]
 
+    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
+        """Return the count of non-null hashed blocks in each KV cache group."""
+        return tuple(
+            sum(
+                1
+                for block in group
+                if block.block_hash is not None and not block.is_null
+            )
+            for group in self.blocks
+        )
+
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
