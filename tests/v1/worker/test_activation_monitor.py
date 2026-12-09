@@ -6,6 +6,7 @@ from typing import Any
 
 import huggingface_hub
 import pytest
+import regex as re
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
@@ -63,8 +64,7 @@ def test_linear_final_residual_needs_model_layer_count(tmp_path):
     )
     with pytest.raises(
         ValueError,
-        match=r"missing \['layers.4.weight'\], unexpected \['layers.1.weight'\]; "
-        r"taps \['model.final_residual'\] read layers \[4\]",
+        match=r"missing \['layers\.4\.weight'\], unexpected \['layers\.1\.weight'\]",
     ):
         load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
@@ -78,7 +78,7 @@ def test_explicit_tap_must_be_below_model_depth(tmp_path):
         architecture="linear",
         tap_ids=[f"layer.{NUM_LAYERS}.input"],
     )
-    with pytest.raises(ValueError, match="exceeds"):
+    with pytest.raises(ValueError, match=r"tap 'layer\.4\.input' exceeds"):
         load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
@@ -100,14 +100,17 @@ def _rms_norm(x, gain):
 @pytest.mark.parametrize(
     "normalization, match",
     [
-        ({"type": "rms_norm", "epsilon": 1e-6}, "input_dtype"),
-        ({**RMS_NORM, "output_dtype": "float64"}, "output_dtype"),
-        ({k: v for k, v in RMS_NORM.items() if k != "epsilon"}, "epsilon"),
-        ({**RMS_NORM, "epsilon": 0.0}, "epsilon"),
+        ({"type": "rms_norm", "epsilon": 1e-6}, "missing required field `input_dtype`"),
+        ({**RMS_NORM, "output_dtype": "float64"}, r"\$\.normalization\.output_dtype"),
+        (
+            {k: v for k, v in RMS_NORM.items() if k != "epsilon"},
+            "missing required field `epsilon`",
+        ),
+        ({**RMS_NORM, "epsilon": 0.0}, r"\$\.normalization\.epsilon"),
     ],
 )
 def test_rms_norm_requires_training_dtypes(tmp_path, normalization, match):
-    with pytest.raises(Exception, match=match):
+    with pytest.raises(ValueError, match=match):
         _write_probe(
             tmp_path,
             {
@@ -210,22 +213,28 @@ def test_probe_rejects_mismatched_model(tmp_path):
         architecture="linear",
         tap_ids=["layer.9.input"],
     )
-    with pytest.raises(ValueError, match="exceed"):
+    with pytest.raises(ValueError, match=r"tap 'layer\.9\.input' exceeds"):
         load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
-    with pytest.raises(ValueError, match=r"expected \(1, 16\)"):
+    with pytest.raises(
+        ValueError, match=r"'layers\.9\.weight' has shape \(1, 8\), expected \(1, 16\)"
+    ):
         load_activation_monitor(config, HIDDEN * 2, 16, CPU)
 
 
 @pytest.mark.parametrize(
-    ("tensors", "num_outputs"),
+    ("tensors", "num_outputs", "misshapen"),
     [
-        ({"layers.1.weight": torch.randn(2, HIDDEN)}, 1),
+        ({"layers.1.weight": torch.randn(2, HIDDEN)}, 1, "layers.1.weight"),
         # A one-column weight must not pass by broadcasting the default bias.
-        ({"layers.1.weight": torch.randn(1, HIDDEN)}, 2),
-        ({"layers.1.weight": torch.randn(2, HIDDEN), "bias": torch.randn(1)}, 2),
+        ({"layers.1.weight": torch.randn(1, HIDDEN)}, 2, "layers.1.weight"),
+        (
+            {"layers.1.weight": torch.randn(2, HIDDEN), "bias": torch.randn(1)},
+            2,
+            "bias",
+        ),
     ],
 )
-def test_probe_rejects_output_count_mismatch(tmp_path, tensors, num_outputs):
+def test_probe_rejects_output_count_mismatch(tmp_path, tensors, num_outputs, misshapen):
     config = _write_probe(
         tmp_path,
         tensors,
@@ -233,7 +242,7 @@ def test_probe_rejects_output_count_mismatch(tmp_path, tensors, num_outputs):
         tap_ids=["layer.1.input"],
         outputs=[{"name": str(i), "score_type": "logit"} for i in range(num_outputs)],
     )
-    with pytest.raises(ValueError, match="shape"):
+    with pytest.raises(ValueError, match=rf"'{re.escape(misshapen)}' has shape"):
         load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
@@ -254,36 +263,32 @@ MLP = {"architecture": "mlp", "tap_ids": ["layer.1.input"]}
         pytest.param(
             {"layers.1.weight": torch.randn(1, HIDDEN)},
             {**LINEAR, "normalization": {"type": "per_tap_standardization"}},
-            r"missing \['layers.1.mean', 'layers.1.scale'\]; taps",
+            r"missing \['layers\.1\.mean', 'layers\.1\.scale'\]",
             id="linear-missing-standardization",
         ),
         pytest.param(
             {"layers.1.weight": torch.randn(1, HIDDEN)},
             {**LINEAR, "normalization": RMS_NORM},
-            r"missing \['layers.1.gain'\]; taps",
+            r"missing \['layers\.1\.gain'\]",
             id="linear-missing-gain",
         ),
         pytest.param(
             {k: v for k, v in MLP_TENSORS.items() if k != "readout.bias"},
             MLP,
-            r"config: missing \['readout.bias'\]; MLP probes with none "
-            r"normalization expect \['feature.bias', 'feature.weight', "
-            r"'readout.bias', 'readout.weight'\]$",
+            r"missing \['readout\.bias'\]",
             id="mlp-missing-readout-bias",
         ),
         pytest.param(
             MLP_TENSORS,
             {**MLP, "normalization": RMS_NORM},
-            r"missing \['input_norm.weight'\]; MLP probes with rms_norm "
-            r"normalization expect \['feature.bias', 'feature.weight', "
-            r"'input_norm.weight', 'readout.bias', 'readout.weight'\]$",
+            r"missing \['input_norm\.weight'\]",
             id="mlp-missing-input-norm",
         ),
         # Tensors the probe would not use.
         pytest.param(
             {**MLP_TENSORS, "input_norm.weight": torch.rand(HIDDEN)},
             MLP,
-            r"config: unexpected \['input_norm.weight'\]; MLP probes with none",
+            r"unexpected \['input_norm\.weight'\]",
             id="mlp-unexpected-input-norm",
         ),
         pytest.param(
@@ -296,20 +301,21 @@ MLP = {"architecture": "mlp", "tap_ids": ["layer.1.input"]}
         pytest.param(
             MLP_TENSORS,
             LINEAR,
-            r"unexpected \['feature.bias', 'feature.weight'",
+            r"unexpected \['feature\.bias', 'feature\.weight', 'readout\.bias', "
+            r"'readout\.weight'\]",
             id="linear-given-mlp-tensors",
         ),
         pytest.param(
             {"layers.1.weight": torch.randn(1, HIDDEN)},
             MLP,
-            r"unexpected \['layers.1.weight'\]",
+            r"unexpected \['layers\.1\.weight'\]",
             id="mlp-given-linear-tensors",
         ),
         # Wrong rank, size or dtype.
         pytest.param(
             {**MLP_TENSORS, "feature.weight": torch.tensor(1.0)},
             MLP,
-            "2-D",
+            r"2-D 'feature\.weight'",
             id="mlp-scalar-feature-weight",
         ),
         pytest.param(
@@ -321,13 +327,13 @@ MLP = {"architecture": "mlp", "tap_ids": ["layer.1.input"]}
         pytest.param(
             {"layers.1.weight": torch.ones(1, HIDDEN, dtype=torch.int32)},
             LINEAR,
-            "dtype torch.int32",
+            r"'layers\.1\.weight' has dtype torch\.int32",
             id="int32",
         ),
         pytest.param(
             {"layers.1.weight": torch.ones(1, HIDDEN).to(torch.float8_e4m3fn)},
             LINEAR,
-            "dtype torch.float8_e4m3fn",
+            r"'layers\.1\.weight' has dtype torch\.float8_e4m3fn",
             id="float8",
         ),
     ],
@@ -375,14 +381,20 @@ def test_probe_rejects_unknown_normalization(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "config",
+    ("config", "field"),
     [
-        {"weight_sha256": "0" * 64},
-        {"base_model": {"id": None, "commit": "a" * 40}},
-        {"outputs": [{"name": "a", "score_type": "logit", "threshold": 0.5}]},
-        {"normalization": {**RMS_NORM, "eps": 1e-5}},
-        {"normalization": {"type": "none", "epsilon": 1e-6}},
-        {"normalization": {"type": "per_tap_standardization", "epsilon": 1e-6}},
+        ({"weight_sha256": "0" * 64}, "weight_sha256"),
+        ({"base_model": {"id": None, "commit": "a" * 40}}, "commit"),
+        (
+            {"outputs": [{"name": "a", "score_type": "logit", "threshold": 0.5}]},
+            "threshold",
+        ),
+        ({"normalization": {**RMS_NORM, "eps": 1e-5}}, "eps"),
+        ({"normalization": {"type": "none", "epsilon": 1e-6}}, "epsilon"),
+        (
+            {"normalization": {"type": "per_tap_standardization", "epsilon": 1e-6}},
+            "epsilon",
+        ),
     ],
     ids=[
         "top-level",
@@ -393,9 +405,9 @@ def test_probe_rejects_unknown_normalization(tmp_path):
         "per-tap-standardization",
     ],
 )
-def test_probe_rejects_unknown_config_fields(tmp_path, config):
+def test_probe_rejects_unknown_config_fields(tmp_path, config, field):
     """A misspelled or misnamed field must fail, not silently skip its check."""
-    with pytest.raises(ValueError, match="unknown field"):
+    with pytest.raises(ValueError, match=f"unknown field `{field}`"):
         _write_probe(
             tmp_path, {"layers.1.weight": torch.randn(1, HIDDEN)}, **LINEAR, **config
         )
@@ -490,7 +502,7 @@ def test_probe_checks_base_model_revision(tmp_path, hub_cache, served, accepted)
     if accepted:
         config.verify_with_model_config(model_config)
     else:
-        with pytest.raises(ValueError, match="revision"):
+        with pytest.raises(ValueError, match=r"base_model\.revision to null"):
             config.verify_with_model_config(model_config)
 
 
@@ -505,7 +517,7 @@ def test_probe_rejects_other_base_model_commit(tmp_path, hub_cache):
         base_model={"id": MODEL_ID, "revision": COMMIT},
     )
     model_config = ModelConfig(MODEL_ID, skip_tokenizer_init=True)
-    with pytest.raises(ValueError, match="revision"):
+    with pytest.raises(ValueError, match=r"base_model\.revision to null"):
         config.verify_with_model_config(model_config)
     config.verify_with_model_config(
         ModelConfig(MODEL_ID, revision=COMMIT, skip_tokenizer_init=True)
@@ -685,7 +697,7 @@ def test_probe_weights_stay_inside_probe_directory(tmp_path, weights):
             }
         )
     )
-    with pytest.raises(Exception, match="inside the probe directory"):
+    with pytest.raises(ValueError, match=r"weights '.*' must be a relative path"):
         ActivationMonitorConfig(model=str(tmp_path))
 
 
@@ -705,12 +717,12 @@ def test_probe_rejects_non_finite_weights(tmp_path):
         architecture="linear",
         tap_ids=["layer.1.input"],
     )
-    with pytest.raises(ValueError, match="not finite"):
+    with pytest.raises(ValueError, match=r"'layers\.1\.weight' is not finite"):
         load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
 @pytest.mark.parametrize(
-    ("tensors", "config"),
+    ("tensors", "config", "overflow"),
     [
         # Finite in float32, infinite in the float16 compute dtype.
         (
@@ -721,6 +733,7 @@ def test_probe_rejects_non_finite_weights(tmp_path):
                 "readout.bias": torch.zeros(1),
             },
             {"architecture": "mlp", "compute_dtype": "float16"},
+            r"'feature\.weight' is not finite in torch\.float16",
         ),
         # Folding the scale into the weight overflows float32.
         (
@@ -733,17 +746,21 @@ def test_probe_rejects_non_finite_weights(tmp_path):
                 "architecture": "linear",
                 "normalization": {"type": "per_tap_standardization"},
             },
+            # The probe's stacked weight buffer.
+            r"'weight' is not finite in torch\.float32",
         ),
     ],
 )
-def test_probe_rejects_weights_that_overflow(tmp_path, tensors, config):
+def test_probe_rejects_weights_that_overflow(tmp_path, tensors, config, overflow):
     config = _write_probe(tmp_path, tensors, tap_ids=["layer.1.input"], **config)
-    with pytest.raises(ValueError, match="not finite in torch.float"):
+    with pytest.raises(ValueError, match=overflow):
         load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
 def test_probe_rejects_duplicate_output_names(tmp_path):
-    with pytest.raises(Exception, match="unique names"):
+    with pytest.raises(
+        ValueError, match=r"outputs must have unique names: \['a', 'a'\]"
+    ):
         _write_probe(
             tmp_path,
             {"layers.1.weight": torch.randn(2, HIDDEN)},
