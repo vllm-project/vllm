@@ -27,7 +27,6 @@ import regex as re
 import torch
 from torch import nn
 from transformers import PreTrainedModel
-from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase
@@ -38,6 +37,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
 from vllm.model_executor.models.transformers.utils import (
+    OpaqueBaseModel,
     init_on_device_without_buffers,
 )
 from vllm.model_executor.models.utils import (
@@ -58,52 +58,18 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class _BaseModelOutput(BaseModelOutputWithPast):
-    """Has every other output a `ForCausalLM` may read (e.g. `cross_attentions`),
-    as `None`."""
-
-    def __getattr__(self, name: str):
-        if name.startswith("_"):
-            raise AttributeError(name)
-        return None
-
-
-class _OpaqueBaseModel(nn.Module):
-    """Stands in for `base_model` and for its submodules (e.g. OPT's
-    `model.decoder`), returning `inputs_embeds` as its output."""
-
-    def __init__(self, base_model: nn.Module):
-        super().__init__()
-        # Not registered, so the head doesn't own the base model's parameters
-        self.__dict__["_base_model"] = base_model
-
-    def forward(self, *args, inputs_embeds: torch.Tensor, **kwargs):
-        return _BaseModelOutput(last_hidden_state=inputs_embeds)
-
-    def get_input_embeddings(self) -> nn.Module:
-        # Read by `PreTrainedModel.get_output_embeddings`, which returns `None` if
-        # this fails
-        return self.__dict__["_base_model"].get_input_embeddings()
-
-    def __getattr__(self, name: str):
-        base_model = self.__dict__.get("_base_model")
-        if base_model is not None and name in base_model._modules:
-            return _OpaqueBaseModel(base_model._modules[name])
-        return super().__getattr__(name)
-
-
 _stubbed_base_models: dict[type, nn.Module] = {}
 
 
 def _new(cls, *args, **kwargs):
     if (base_model := _stubbed_base_models.get(cls)) is not None:
-        return _OpaqueBaseModel(base_model)
+        return OpaqueBaseModel(base_model)
     return object.__new__(cls)
 
 
 @contextmanager
 def stub_base_model(base_model: nn.Module) -> Generator[None]:
-    """Make the class of `base_model` build `_OpaqueBaseModel(base_model)` instead,
+    """Make the class of `base_model` build `OpaqueBaseModel(base_model)` instead,
     so that a `ForCausalLM` can be built without building its base model again.
 
     `_new` stays on the class afterwards and builds it as usual, because deleting
@@ -197,7 +163,7 @@ def to_output_head(model: PreTrainedModel) -> OutputHead | None:
     vocab_size = model.config.get_text_config().vocab_size
     if not isinstance(embeddings, nn.Linear) or embeddings.out_features != vocab_size:
         return None
-    if not any(isinstance(m, _OpaqueBaseModel) for m in model.modules()):
+    if not any(isinstance(m, OpaqueBaseModel) for m in model.modules()):
         return None
     output_embeddings = _OutputEmbeddings()
     params = {id(embeddings.weight): "lm_head.weight"}

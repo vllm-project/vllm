@@ -36,6 +36,7 @@ from typing import (
 import torch
 from torch import nn
 from transformers import AutoModel
+from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.conv import Conv2dLayer, Conv3dLayer
@@ -517,3 +518,54 @@ def get_default_seq_pooling_type(model_config: "ModelConfig") -> "SequencePoolin
             model_config.hf_config, trust_remote_code=model_config.trust_remote_code
         )
     return "CLS" if has_bidirectional_attention(model) else "LAST"
+
+
+class _BaseModelOutput(BaseModelOutputWithPast):
+    """Has every other output a head may read (e.g. `cross_attentions`), as `None`."""
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return None
+
+
+class OpaqueBaseModel(nn.Module):
+    """Stands in for `base_model` and for its submodules (e.g. OPT's
+    `model.decoder`), returning `inputs_embeds` as its output."""
+
+    def __init__(self, base_model: nn.Module):
+        super().__init__()
+        # Not registered, so the head doesn't own the base model's parameters
+        self.__dict__["_base_model"] = base_model
+
+    def forward(self, *args, inputs_embeds: torch.Tensor, **kwargs):
+        return _BaseModelOutput(last_hidden_state=inputs_embeds)
+
+    def get_input_embeddings(self) -> nn.Module:
+        # Read by `PreTrainedModel.get_output_embeddings`, which returns `None` if
+        # this fails
+        return self.__dict__["_base_model"].get_input_embeddings()
+
+    def __getattr__(self, name: str):
+        base_model = self.__dict__.get("_base_model")
+        if base_model is not None and name in base_model._modules:
+            return OpaqueBaseModel(base_model._modules[name])
+        return super().__getattr__(name)
+
+
+def replace_base_model(model: nn.Module, base_model_cls: type[nn.Module]) -> bool:
+    """Replace the submodule of `model` of type `base_model_cls` with
+    `OpaqueBaseModel` (unless it already is one), so that `model(inputs_embeds=h)`
+    applies only what `model` applies after its base model. Returns whether the
+    base model was found."""
+    base_model_name = next(
+        (n for n, m in model.named_modules() if n and isinstance(m, base_model_cls)),
+        None,
+    )
+    if base_model_name is None:
+        return False
+    parent_name, _, child_name = base_model_name.rpartition(".")
+    parent = model.get_submodule(parent_name)
+    if not isinstance(base_model := getattr(parent, child_name), OpaqueBaseModel):
+        setattr(parent, child_name, OpaqueBaseModel(base_model))
+    return True
