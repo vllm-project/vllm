@@ -553,6 +553,7 @@ class EngineArgs:
         KernelConfig.sparse_indexer_topk_backend
     )
     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
+    all2all_timeout_seconds: int | None = ParallelConfig.all2all_timeout_seconds
     enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
     elastic_ep_max_dp_size: int = ParallelConfig.elastic_ep_max_dp_size
     enable_dbo: bool = ParallelConfig.enable_dbo
@@ -668,6 +669,9 @@ class EngineArgs:
     )
     mm_encoder_fp8_scale_save_margin: float = (
         MultiModalConfig.mm_encoder_fp8_scale_save_margin
+    )
+    mm_encoder_fp8_scale_save_every_wrap: bool = (
+        MultiModalConfig.mm_encoder_fp8_scale_save_every_wrap
     )
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
@@ -1332,6 +1336,9 @@ class EngineArgs:
         parallel_group.add_argument(
             "--all2all-backend", **parallel_kwargs["all2all_backend"]
         )
+        parallel_group.add_argument(
+            "--all2all-timeout-seconds", **parallel_kwargs["all2all_timeout_seconds"]
+        )
         parallel_group.add_argument("--enable-dbo", **parallel_kwargs["enable_dbo"])
         parallel_group.add_argument(
             "--enable-shm-tensor-arena",
@@ -1562,6 +1569,10 @@ class EngineArgs:
         multimodal_group.add_argument(
             "--mm-encoder-fp8-scale-save-margin",
             **multimodal_kwargs["mm_encoder_fp8_scale_save_margin"],
+        )
+        multimodal_group.add_argument(
+            "--mm-encoder-fp8-scale-save-every-wrap",
+            **multimodal_kwargs["mm_encoder_fp8_scale_save_every_wrap"],
         )
         multimodal_group.add_argument(
             "--interleave-mm-strings", **multimodal_kwargs["interleave_mm_strings"]
@@ -2097,6 +2108,9 @@ class EngineArgs:
             mm_encoder_fp8_scale_path=self.mm_encoder_fp8_scale_path,
             mm_encoder_fp8_scale_save_path=self.mm_encoder_fp8_scale_save_path,
             mm_encoder_fp8_scale_save_margin=self.mm_encoder_fp8_scale_save_margin,
+            mm_encoder_fp8_scale_save_every_wrap=(
+                self.mm_encoder_fp8_scale_save_every_wrap
+            ),
             pooler_config=self.pooler_config,
             generation_config=self.generation_config,
             override_generation_config=self.override_generation_config,
@@ -2645,6 +2659,7 @@ class EngineArgs:
             enable_batch_sharded_sampling=self.enable_batch_sharded_sampling,
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
+            all2all_timeout_seconds=self.all2all_timeout_seconds,
             enable_elastic_ep=self.enable_elastic_ep,
             elastic_ep_max_dp_size=self.elastic_ep_max_dp_size,
             enable_dbo=self.enable_dbo,
@@ -2785,20 +2800,6 @@ class EngineArgs:
             if self.enable_lora
             else None
         )
-
-        if (
-            lora_config is not None
-            and speculative_config is not None
-            and scheduler_config.max_num_batched_tokens
-            < (
-                scheduler_config.max_num_seqs
-                * (speculative_config.num_speculative_tokens + 1)
-            )
-        ):
-            raise ValueError(
-                "Consider increasing max_num_batched_tokens or "
-                "decreasing num_speculative_tokens"
-            )
 
         # Attention config overrides
         attention_config = copy.deepcopy(self.attention_config)

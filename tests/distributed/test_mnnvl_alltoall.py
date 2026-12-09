@@ -261,7 +261,9 @@ def _run_worker(rank, world_size, port, worker_fn, dp_size, dp_port, err_queue):
             _init_dp_environment(world_size, rank, port, dp_size, dp_port)
         else:
             init_test_distributed_environment(world_size, 1, rank, port)
-        worker_fn(rank, world_size)
+        # The all2all managers read the current config, as during model init.
+        with set_current_vllm_config(VllmConfig()):
+            worker_fn(rank, world_size)
         torch.distributed.barrier()
         # Older FlashInfer releases retain process-wide workspaces. Newer
         # backends release them in destroy() and remove these legacy classes.
