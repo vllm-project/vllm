@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Benchmark the gfx950 native MXFP6 W6A16 linear against the bf16 linear
-vLLM runs on ROCm (`rocm_unquantized_gemm`).
+"""Benchmark the native MXFP6 W6A16 linear (gfx942, gfx950) against the bf16
+linear vLLM runs on ROCm (`rocm_unquantized_gemm`).
 
 Weights are cycled through copies larger than the last-level cache, and each
 measurement replays a CUDA graph, so the numbers are cold-weight times.
@@ -18,6 +18,7 @@ import torch
 
 import vllm.model_executor.kernels.linear.mxfp6.rocm_native as rn
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+from vllm.triton_utils import triton
 
 # (N, K) of Qwen3.5-9B: gate_up, linear-attn in_proj, full-attn qkv, o / out
 # proj, down.
@@ -89,7 +90,10 @@ def _sweep(native, n_copies, name, cands) -> str:
     try:
         for cfg in cands:
             setattr(rn, name, lambda *_, c=cfg: c)
-            t = bench(native, n_copies, iters=5)
+            try:
+                t = bench(native, n_copies, iters=5)
+            except triton.runtime.errors.OutOfResources:  # e.g. LDS on gfx942
+                continue
             if best is None or t < best[0]:
                 best = (t, cfg)
     finally:
