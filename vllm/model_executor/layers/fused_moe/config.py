@@ -27,7 +27,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     create_fp8_quant_key,
-    kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kInt4Static,
@@ -1216,9 +1215,12 @@ def fp8_w8a8_moe_quant_config(
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
     *,
-    use_deepgemm_weight_layout: bool = False,
+    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for fp8 activations and fp8 weights."""
+    """Construct a quant config for FP8 activations and weights.
+
+    Supply the logical weight key if the runtime scales use a packed format.
+    """
     fp8_dtype = current_platform.fp8_dtype()
     activation_shape, weight_shape = _quant_flags_to_group_shape(
         fp8_dtype, per_act_token_quant, per_out_ch_quant, block_shape
@@ -1228,8 +1230,7 @@ def fp8_w8a8_moe_quant_config(
         weight_dtype=fp8_dtype,
         activation_group_shape=activation_shape,
         weight_group_shape=weight_shape,
-        # DeepGEMM may pack the FP32 scales into int32 for execution.
-        weight_key=kFp8Static128BlockSym if use_deepgemm_weight_layout else None,
+        weight_key=weight_key,
         w1_scale=w1_scale,
         g1_alphas=g1_alphas,
         w2_scale=w2_scale,

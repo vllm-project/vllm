@@ -709,8 +709,11 @@ def make_fp8_moe_quant_config(
         gemm1_alpha=gemm1_alpha,
         gemm1_beta=gemm1_beta,
         gemm1_clamp_limit=swiglu_limit,
-        use_deepgemm_weight_layout=(
-            fp8_backend in (Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM)
+        # DeepGEMM may pack the FP32 scales into int32 for execution.
+        weight_key=(
+            kFp8Static128BlockSym
+            if fp8_backend in (Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM)
+            else None
         ),
     )
 
