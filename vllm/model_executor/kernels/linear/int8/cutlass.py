@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kInt8DynamicTokenSym,
+)
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     prepare_int8_scaled_mm_weights,
 )
@@ -29,17 +36,40 @@ class CutlassInt8LinearKernel(Int8LinearKernel):
     def can_implement(cls, c: Int8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
+    def input_quant_key(self) -> QuantKey | None:
+        """Dynamic symmetric per-token INT8 activations can be quantized
+        outside the kernel: cutlass_scaled_mm takes `(M, 1)` token scales
+        directly without padding."""
+        if not self.config.is_static_input_scheme and self.config.input_symmetric:
+            return kInt8DynamicTokenSym
+        return None
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         prepare_int8_scaled_mm_weights(layer, self.config, self.layer_param_names)
 
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         w_q, w_s, i_s, i_zp, azp_adj = self._get_layer_params(layer)
 
+        qa = as_quantized_activation(x, self.input_quant_key())
+        if qa is not None:
+            orig_shape = qa.orig_shape
+            flat_qa = qa.flatten()
+            out = ops.cutlass_scaled_mm(
+                flat_qa.data,
+                w_q,
+                scale_a=flat_qa.scale,
+                scale_b=w_s,
+                out_dtype=qa.orig_dtype,
+                bias=bias,
+            )
+            return out.view(*orig_shape[:-1], out.shape[-1])
+
+        assert isinstance(x, torch.Tensor)
         # ops.scaled_int8_quant supports both dynamic and static quant:
         # * dynamic, i_s is None and x_s computed from x.
         # * static, i_s is scalar and x_s is i_s.

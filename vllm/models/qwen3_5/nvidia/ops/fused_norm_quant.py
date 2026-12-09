@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Gemma (1 + w) add-RMSNorm fused with the consumer linear's input quant.
 
-Replaces `gemma_fused_add_rmsnorm` followed by a standalone static FP8 or
+Replaces `gemma_fused_add_rmsnorm` followed by a standalone static FP8,
 dynamic per-token FP8 (`scaled_fp8_quant`), dynamic per-token-group-128 FP8
-(`per_token_group_quant_fp8`, block-FP8 checkpoints) or NVFP4
-(`scaled_fp4_quant`) kernel. The quantized values are computed from the
-bf16-rounded normed activation with the same scale arithmetic as those
-kernels, so codes match the unfused chain.
+(`per_token_group_quant_fp8`, block-FP8 checkpoints), dynamic per-token INT8
+(`scaled_int8_quant`), or NVFP4 (`scaled_fp4_quant`) kernel. The quantized
+values are computed from the bf16-rounded normed activation with the same
+scale arithmetic as those kernels, so codes match the unfused chain.
 
 `gemma_add_rms_norm` is the same kernel without the quant epilogue, used
 as the pre-SM80 fallback where flashinfer's norm module cannot JIT-build.
@@ -20,6 +20,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
@@ -33,12 +34,15 @@ FP8_MIN_SCALE = tl.constexpr(1.0 / (448.0 * 512.0))
 # per_token_group_quant_fp8's default eps (floor of the group absmax).
 FP8_GROUP_EPS = tl.constexpr(1e-10)
 FP8_GROUP_SIZE = 128
+INT8_MAX = tl.constexpr(127.0)
+INT8_MIN = tl.constexpr(-128.0)
 
 # Consumer input quant key -> the kernel's QUANT epilogue.
 _QUANT = {
     kFp8StaticTensorSym: "fp8",
     kFp8DynamicTokenSym: "fp8_token",
     kFp8Dynamic128Sym: "fp8_group128",
+    kInt8DynamicTokenSym: "int8_token",
     kNvfp4Dynamic: "nvfp4",
 }
 
@@ -91,7 +95,7 @@ def _gemma_add_rms_norm_quant_kernel(
     num_rows,
     H: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
-    # "none" (plain norm) | "fp8" | "fp8_token" | "fp8_group128" | "nvfp4"
+    # "none" (plain norm) | "fp8" | "fp8_token" | "fp8_group128" | "int8_token" | "nvfp4"
     QUANT: tl.constexpr,
     WRITE_Y: tl.constexpr,
     launch_pdl: tl.constexpr,
@@ -187,6 +191,19 @@ def _gemma_add_rms_norm_quant_kernel(
         tl.store(q_ptr + row * H + gcols, q, mask=gcols < H)
         grp = tl.arange(0, NG)
         tl.store(sf_ptr + grp * num_rows + row, group_scale, mask=grp < H // 128)
+    elif QUANT == "int8_token":
+        # dynamic_scaled_int8_quant_kernel numerics: scale = amax / 127,
+        # inv_scale = 0 if amax == 0 else 127 / amax, round-to-nearest-even.
+        # Masked columns are 0, so amax is exact.
+        y32 = y.to(tl.float32)
+        amax = tl.max(tl.abs(y32))
+        token_scale = tl.math.div_rn(amax, INT8_MAX)
+        inv_scale = tl.where(amax == 0.0, 0.0, tl.math.div_rn(INT8_MAX, amax))
+        q = tl.clamp(
+            tl.extra.cuda.libdevice.rint(y32 * inv_scale), INT8_MIN, INT8_MAX
+        ).to(tl.int8)
+        tl.store(q_ptr + row * H + cols, q, mask=mask)
+        tl.store(sf_ptr + row, token_scale)
 
     if launch_pdl and not TRIGGER_EARLY:
         tl.extra.cuda.gdc_launch_dependents()
@@ -209,19 +226,21 @@ def gemma_add_rms_norm_quant(
         weight: (hidden,) Gemma norm weight; the norm scales by (1 + weight).
         eps: RMS norm epsilon.
         scale: FP8: the static per-tensor input scale, or None for dynamic
-            per-token FP8. NVFP4: the global scale (`input_global_scale_inv`).
+            per-token FP8/INT8. NVFP4: the global scale
+            (`input_global_scale_inv`).
         key: the consumer's input quant key: static per-tensor FP8,
             dynamic per-token FP8, dynamic per-token-group-128 FP8 (needs
-            hidden % 128 == 0), or NVFP4 with swizzled 128x4 block scales.
+            hidden % 128 == 0), dynamic per-token INT8, or NVFP4 with
+            swizzled 128x4 block scales.
         write_y: also return the bf16 normed activation.
 
     Returns:
-        `(q, block_scale, y)`: quantized data (fp8, or packed fp4 uint8),
+        `(q, block_scale, y)`: quantized data (fp8, int8, or packed fp4 uint8),
         NVFP4 block scales (fp8, `(round_up(M, 128), round_up(H // 16, 4))`;
         rows >= M are left unwritten), `scale` for static FP8 or the
-        `(M, 1)` fp32 token scales for dynamic FP8, the `(M, H // 128)` fp32
-        group scales (column-major, strides `(1, M)`) for group-128 FP8, and
-        the normed activation (or None).
+        `(M, 1)` fp32 token scales for dynamic FP8/INT8, the `(M, H // 128)`
+        fp32 group scales (column-major, strides `(1, M)`) for group-128 FP8,
+        and the normed activation (or None).
 
     """
     assert x.dim() == 2 and x.is_contiguous()
@@ -229,7 +248,7 @@ def gemma_add_rms_norm_quant(
     assert residual is None or (residual.shape == x.shape and residual.is_contiguous())
     assert weight.shape == (x.shape[1],) and weight.is_contiguous()
     quant = _QUANT[key]
-    assert (scale is None) == (quant in ("fp8_token", "fp8_group128"))
+    assert (scale is None) == (quant in ("fp8_token", "fp8_group128", "int8_token"))
     if scale is not None:
         assert scale.numel() == 1 and scale.dtype == torch.float32
     M, H = x.shape
@@ -243,6 +262,9 @@ def gemma_add_rms_norm_quant(
         block_scale = torch.empty(
             (H // FP8_GROUP_SIZE, M), dtype=torch.float32, device=x.device
         ).t()
+    elif quant == "int8_token":
+        q = torch.empty((M, H), dtype=torch.int8, device=x.device)
+        block_scale = torch.empty((M, 1), dtype=torch.float32, device=x.device)
     elif quant == "nvfp4":
         # Whole 4-column scale tiles: padded scale columns are not written.
         assert H % 64 == 0
@@ -263,7 +285,7 @@ def gemma_add_rms_norm_quant(
     # warps at every swept M except NVFP4 M=129 (4%). Per-token FP8 (swept
     # on SM120) needs 8 warps above that for its row amax, not 4.
     max_m_16_warps = 128 if quant == "nvfp4" else 384
-    large_m_warps = 8 if quant in ("fp8_token", "fp8_group128") else 4
+    large_m_warps = 8 if quant in ("fp8_token", "fp8_group128", "int8_token") else 4
     _gemma_add_rms_norm_quant_kernel[(M,)](
         x,
         residual if residual is not None else x,
