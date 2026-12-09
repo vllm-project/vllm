@@ -130,11 +130,7 @@ def use_replicated_offload_layout(
         or (
             parallel.local_world_size == tp_size
             and kv_cache_config.hisparse_host_num_blocks is None
-            and all(
-                not t.host_resident
-                and t.layer_stride >= kv_cache_config.num_blocks * t.block_stride
-                for t in kv_cache_config.kv_cache_tensors
-            )
+            and all(not t.host_resident for t in kv_cache_config.kv_cache_tensors)
         )
     )
 
