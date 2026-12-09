@@ -819,14 +819,15 @@ def test_attend_hands_m1a_padded_query_to_forward_mqa():
     padded = pad(96, q, target_heads=128)  # what M1a writes
     seen = {}
 
-    def forward_mqa(q, kv, md, attn):
+    def forward_mqa(attn, impl, q, kv):
         assert q.shape[1] == 96
         seen["q"] = pad(96, q, target_heads=128)
         return None, None
 
-    impl = SimpleNamespace(_decode_num_heads=96, forward_mqa=forward_mqa)
+    impl = SimpleNamespace(_decode_num_heads=96)
     wrapper = SimpleNamespace(mla_attn=SimpleNamespace(impl=impl))
-    mla.attend(wrapper, padded, torch.zeros(4, dtype=torch.uint8), None)
+    md = SimpleNamespace(forward_mqa=forward_mqa)
+    mla.attend(wrapper, padded, torch.zeros(4, dtype=torch.uint8), md)
     got = seen["q"]
     assert got.data_ptr() == padded.data_ptr()  # no copy
     assert got.shape == padded.shape and got.stride() == padded.stride()

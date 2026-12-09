@@ -97,19 +97,19 @@ def reserve_cake_workspace(
     return nbytes + tiers
 
 
-def foldable(attn_metadata, num_rows: int, causal_ok: bool = False) -> int:
+def foldable(backend, num_rows: int, causal_ok: bool = False) -> int:
     """Query tokens per request when the decode batch can be folded, else 0.
 
     Folding needs a decode batch (non-causal unless `causal_ok`) in which every
     request has the same number of query tokens (a DSpark draft block always
     does)."""
-    if getattr(attn_metadata, "causal", True) and not causal_ok:
+    if getattr(backend, "causal", True) and not causal_ok:
         return 0
-    decode = attn_metadata.decode
+    decode = backend.decode
     if decode is None:
         return 0
-    num_reqs = attn_metadata.num_decodes
-    if num_reqs <= 0 or num_rows != attn_metadata.num_decode_tokens:
+    num_reqs = backend.num_decodes
+    if num_reqs <= 0 or num_rows != backend.num_decode_tokens:
         return 0
     if num_rows % num_reqs != 0:
         return 0
@@ -693,7 +693,7 @@ def folded_decode(
 
 
 def draft_forward_mqa(
-    impl, q: torch.Tensor, kv_cache: torch.Tensor, attn_metadata, layer
+    impl, q: torch.Tensor, kv_cache: torch.Tensor, backend, layer
 ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
     """`FlashInferMLAImpl.forward_mqa` for a DSpark draft block, folded.
 
@@ -707,10 +707,10 @@ def draft_forward_mqa(
 
     if not isinstance(impl, FlashInferMLAImpl) or isinstance(q, tuple):
         return None
-    causal = getattr(attn_metadata, "causal", True)
+    causal = getattr(backend, "causal", True)
     if causal and (impl.dcp_world_size > 1 or impl.need_to_return_lse_for_decode):
         return None  # causal folding: TP only
-    k = foldable(attn_metadata, q.shape[0], causal_ok=causal)
+    k = foldable(backend, q.shape[0], causal_ok=causal)
     if k == 0:
         return None
     if impl.bmm1_scale is None:
@@ -722,7 +722,7 @@ def draft_forward_mqa(
         if is_quantized_kv_cache(impl.kv_cache_dtype):
             impl.bmm2_scale *= layer._k_scale_float
     return_lse = impl.need_to_return_lse_for_decode
-    decode = attn_metadata.decode
+    decode = backend.decode
     cake = not return_lse and cake_supported(
         q, kv_cache, impl.kv_lora_rank, impl.qk_rope_head_dim
     )
@@ -732,7 +732,7 @@ def draft_forward_mqa(
             kv_cache,
             decode.block_table,
             decode.seq_lens,
-            attn_metadata.max_seq_len,
+            backend.max_seq_len,
             k,
             kv_lora_rank=impl.kv_lora_rank,
             qk_nope_head_dim=impl.qk_nope_head_dim,
@@ -746,7 +746,7 @@ def draft_forward_mqa(
         kv_cache,
         decode.block_table,
         decode.seq_lens,
-        attn_metadata.max_seq_len,
+        backend.max_seq_len,
         k,
         kv_lora_rank=impl.kv_lora_rank,
         qk_nope_head_dim=impl.qk_nope_head_dim,
@@ -938,24 +938,24 @@ class DraftDcp:
         from vllm.forward_context import get_forward_context
 
         context = get_forward_context()
-        by_layer = context.attn_metadata
-        if not isinstance(by_layer, dict) or attn.layer_name not in by_layer:
+        attn_backends = context.attn_backends
+        if not isinstance(attn_backends, dict) or attn.layer_name not in attn_backends:
             return None
-        metadata: Any = by_layer[attn.layer_name]
+        backend: Any = attn_backends[attn.layer_name]
         rows = hidden.shape[0]
-        n = metadata.num_actual_tokens
-        if metadata.num_decode_tokens != n or not 1 <= n <= self.cap or n > rows:
+        n = backend.num_actual_tokens
+        if backend.num_decode_tokens != n or not 1 <= n <= self.cap or n > rows:
             return None
         # Causal blocks need interleave 1 (rank (L + i) % W holds key L + i), which the
         # FlashInfer MLA DCP builder this path runs on already enforces
         # (flashinfer_mla.py: "native DCP requires cp_kv_cache_interleave_size=1").
-        causal = getattr(metadata, "causal", True)
-        k = foldable(metadata, n, causal_ok=causal)
-        if k == 0 or metadata.decode.dcp_tot_seq_lens is None:
+        causal = getattr(backend, "causal", True)
+        k = foldable(backend, n, causal_ok=causal)
+        if k == 0 or backend.decode.dcp_tot_seq_lens is None:
             _draft_dcp_note(
                 "not foldable (k %d, tot lens %s)",
                 k,
-                metadata.decode.dcp_tot_seq_lens is not None,
+                backend.decode.dcp_tot_seq_lens is not None,
             )
             return None
         if torch.cuda.is_current_stream_capturing() and (n, k) not in self.values:
@@ -964,9 +964,9 @@ class DraftDcp:
         if causal:
             _draft_dcp_note("serves a causal block (k %d)", k)
             _draft_dcp_note("causal block decode: %s", causal_dcp_decode(self.size, n))
-        return self._forward(attn, positions, hidden, metadata, context, n, k, parity)
+        return self._forward(attn, positions, hidden, backend, context, n, k, parity)
 
-    def _forward(self, attn, positions, hidden, metadata, context, n, k, parity):
+    def _forward(self, attn, positions, hidden, backend, context, n, k, parity):
         from vllm.models.common.ops import fused_q_kv_rmsnorm
 
         from ..cutedsl.common.host import stream, to_cute
@@ -1016,13 +1016,13 @@ class DraftDcp:
             shard, flat[:n], flat, mc, self.rank, gather_ctas(n, words * self.size // 4)
         )
         query = mailbox[:n].view(torch.float8_e4m3fn)
-        impl, decode = attn.impl, metadata.decode
+        impl, decode = attn.impl, backend.decode
         bmm1, bmm2 = _scales(impl, attn)
         from vllm.v1.attention.backends.mla.flashinfer_mla import _get_workspace_buffer
 
         reqs = n // k
         kv_cache = attn._attn_read_kv_cache()
-        causal = getattr(metadata, "causal", True)
+        causal = getattr(backend, "causal", True)
         mode = causal_dcp_decode(self.size, n) if causal else ""
         if mode == "native":
             o, lse = dcp_causal_native_decode(
@@ -1031,7 +1031,7 @@ class DraftDcp:
                 decode.block_table,
                 decode.seq_lens,
                 decode.dcp_tot_seq_lens,
-                metadata.max_seq_len,
+                backend.max_seq_len,
                 k,
                 self.size,
                 self.rank,
@@ -1053,7 +1053,7 @@ class DraftDcp:
                 kv_cache,
                 decode.block_table,
                 ctx_local,
-                metadata.max_seq_len,
+                backend.max_seq_len,
                 k,
                 kv_lora_rank=attn.kv_lora_rank,
                 qk_nope_head_dim=attn.qk_nope_head_dim,
@@ -1086,7 +1086,7 @@ class DraftDcp:
                 kv_cache,
                 decode.block_table,
                 decode.seq_lens,
-                metadata.max_seq_len,
+                backend.max_seq_len,
                 k,
                 kv_lora_rank=attn.kv_lora_rank,
                 qk_nope_head_dim=attn.qk_nope_head_dim,

@@ -21,6 +21,9 @@ torch.cpu._init_amx()
 from vllm import _cpu_ops as ops  # noqa: E402
 from vllm.utils.torch_utils import set_random_seed  # noqa: E402
 from vllm.v1.attention.backends.mla.amx_mla import (  # noqa: E402
+    AMXMLABackend,
+    AMXMLADecodeMetadata,
+    AMXMLAExtendMetadata,
     AMXMLAImpl,
     _compute_num_kv_splits,
     _expand_block_table,
@@ -282,37 +285,39 @@ def _make_amx_mla_impl(num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank):
     return impl, weight
 
 
-class _FakePrefillMetadata:
-    def __init__(
-        self, block_table, cpu_seq_lens, query_start_loc, req_to_token, req_pool_indices
-    ):
-        self.block_table = block_table
-        self.cpu_seq_lens = cpu_seq_lens
-        query_start_loc_i64 = query_start_loc.to(torch.int64)
-        extend_seq_lens = query_start_loc_i64[1:] - query_start_loc_i64[:-1]
-        self.extend_seq_lens = extend_seq_lens
-        self.extend_start_loc = query_start_loc_i64[:-1]
-        self.max_len_extend = int(extend_seq_lens.max().item())
-        self.req_to_token = req_to_token
-        self.req_pool_indices = req_pool_indices
+def _extend_metadata(cpu_seq_lens, query_start_loc, req_to_token, req_pool_indices):
+    query_start_loc_i64 = query_start_loc.to(torch.int64)
+    extend_seq_lens = query_start_loc_i64[1:] - query_start_loc_i64[:-1]
+    return AMXMLAExtendMetadata(
+        cpu_seq_lens=cpu_seq_lens,
+        req_to_token=req_to_token,
+        req_pool_indices=req_pool_indices,
+        extend_seq_lens=extend_seq_lens,
+        extend_start_loc=query_start_loc_i64[:-1],
+        max_len_extend=int(extend_seq_lens.max().item()),
+    )
 
 
-class _FakeDecodeMetadata:
-    def __init__(self, block_table, seq_lens, req_to_token, req_pool_indices):
-        self.block_table = block_table
-        self.seq_lens_i64 = seq_lens.to(torch.int64)
-        self.req_to_token = req_to_token
-        self.req_pool_indices = req_pool_indices
-        self.num_kv_splits = _compute_num_kv_splits(
+def _decode_metadata(block_table, seq_lens, req_to_token, req_pool_indices):
+    return AMXMLADecodeMetadata(
+        block_table=block_table,
+        seq_lens=seq_lens,
+        dcp_tot_seq_lens=None,
+        req_to_token=req_to_token,
+        seq_lens_i64=seq_lens.to(torch.int64),
+        req_pool_indices=req_pool_indices,
+        num_kv_splits=_compute_num_kv_splits(
             int(seq_lens.max().item()), current_platform.num_compute_units()
-        )
+        ),
+    )
 
 
-class _FakeAttnMetadata:
-    def __init__(self, decode=None, prefill=None, max_seq_len=0):
-        self.decode = decode
-        self.prefill = prefill
-        self.max_seq_len = max_seq_len
+def _backend_step(decode=None, extend=None):
+    """An AMXMLABackend holding only the step state its forwards read."""
+    backend = object.__new__(AMXMLABackend)
+    backend.decode = decode
+    backend.extend = extend
+    return backend
 
 
 def test_amx_mla_impl_forward_mqa_matches_reference(default_vllm_config):
@@ -344,16 +349,15 @@ def test_amx_mla_impl_forward_mqa_matches_reference(default_vllm_config):
     # Pre-absorb, mirroring MLAAttention.forward_impl's own bmm against W_UK_T.
     ql_nope = torch.einsum("bnp,lnp->bnl", q_nope.float(), w_uk.float()).to(DTYPE)
 
-    attn_metadata = _FakeAttnMetadata(
-        decode=_FakeDecodeMetadata(
+    backend = _backend_step(
+        decode=_decode_metadata(
             block_table=block_table,
             seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
             req_to_token=req_to_token,
             req_pool_indices=torch.arange(num_seqs, dtype=torch.int64),
-        ),
-        max_seq_len=max(seq_lens),
+        )
     )
-    o, lse = impl.forward_mqa((ql_nope, q_pe), kv_cache, attn_metadata, layer=None)
+    o, lse = backend.forward_mqa(None, impl, (ql_nope, q_pe), kv_cache)
     assert lse is None
     # De-absorb, mirroring MLAAttention.forward_impl's own bmm against
     # layer._v_up_proj, to get back into real per-head V space for
@@ -431,9 +435,8 @@ def test_amx_mla_impl_forward_mha_matches_reference(default_vllm_config):
         flat_cache[new_token_ids, :kv_lora_rank] = kv_c_normed[start : start + ext_len]
         flat_cache[new_token_ids, kv_lora_rank:] = k_pe[start : start + ext_len, 0]
 
-    attn_metadata = _FakeAttnMetadata(
-        prefill=_FakePrefillMetadata(
-            block_table=block_table,
+    backend = _backend_step(
+        extend=_extend_metadata(
             cpu_seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
             query_start_loc=query_start_loc,
             req_to_token=req_to_token,
@@ -441,8 +444,8 @@ def test_amx_mla_impl_forward_mha_matches_reference(default_vllm_config):
         )
     )
     output = torch.empty(total_new_tokens, num_heads * v_head_dim, dtype=DTYPE)
-    impl.forward_mha(
-        q, kv_c_normed, k_pe, kv_cache, attn_metadata, k_scale=None, output=output
+    backend.forward_mha(
+        None, impl, q, kv_c_normed, k_pe, kv_cache, k_scale=None, output=output
     )
     out_view = output.view(total_new_tokens, num_heads, v_head_dim).float()
 

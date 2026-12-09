@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -97,8 +98,9 @@ def test_dcp_prefill_unsupported_formats_use_original_path(monkeypatch, unsuppor
     if not current_platform.is_rocm():
         pytest.skip("ROCm MLA backend")
     from vllm.v1.attention.backends.mla.rocm_aiter_mla import (
+        AiterMLABackend,
         AiterMLAImpl,
-        MLACommonImpl,
+        MLACommonBackend,
     )
 
     if unsupported == "no_aiter":
@@ -129,14 +131,11 @@ def test_dcp_prefill_unsupported_formats_use_original_path(monkeypatch, unsuppor
         impl.kv_b_proj.weight = impl.kv_b_proj.weight.half()
     elif unsupported == "weight_layout":
         impl.kv_b_proj.weight = torch.empty(512, 256, dtype=torch.bfloat16).T
-    metadata = SimpleNamespace(
-        prefill=SimpleNamespace(
-            q_data_type=torch.float16
-            if unsupported == "prefill_dtype"
-            else torch.bfloat16
-        ),
-        dcp_context_row_indices=None if unsupported == "no_indices" else [],
+    backend = object.__new__(AiterMLABackend)
+    backend.prefill = SimpleNamespace(
+        q_data_type=torch.float16 if unsupported == "prefill_dtype" else torch.bfloat16
     )
+    backend.dcp_context_row_indices = None if unsupported == "no_indices" else []
     expected = (torch.ones(1), torch.zeros(1))
 
     def fused_mla_kv_concat(kv_nope, k_pe, use_fp8_prefill):
@@ -147,7 +146,7 @@ def test_dcp_prefill_unsupported_formats_use_original_path(monkeypatch, unsuppor
         return expected
 
     monkeypatch.setattr(
-        MLACommonImpl,
+        MLACommonBackend,
         "_context_parallel_compute_prefill_context",
         original_path,
     )
@@ -158,10 +157,10 @@ def test_dcp_prefill_unsupported_formats_use_original_path(monkeypatch, unsuppor
     elif unsupported == "cache_layout":
         cache = torch.empty(1, 1536, 1152, dtype=torch.uint8)[..., ::2]
     assert (
-        impl._context_parallel_compute_prefill_context(
+        backend._context_parallel_compute_prefill_context(
+            impl,
             q,
             cache,
-            metadata,
             torch.ones(1),
             8,
             fused_mla_kv_concat_fn=fused_mla_kv_concat,
@@ -221,8 +220,8 @@ def _dcp_prefill_worker(rank, init_method, interleave, context_lens, workspace_s
         AiterFlashAttnPrefillBackend,
     )
     from vllm.v1.attention.backends.mla.rocm_aiter_mla import (
+        AiterMLABackend,
         AiterMLAImpl,
-        AiterMLAMetadataBuilder,
     )
     from vllm.v1.attention.ops.dcp import MLADCPManager
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -324,16 +323,12 @@ def _dcp_prefill_worker(rank, init_method, interleave, context_lens, workspace_s
                 dtype=current_platform.fp8_dtype(),
                 cache_dtype_str="fp8",
             )
-            builder = AiterMLAMetadataBuilder(spec, ["mla"], config, device)
-            builder.chunked_prefill_workspace_size = workspace_size
-            builder.chunked_prefill_workspace = torch.empty(
-                (workspace_size + workspace_size // world_size, 576),
-                dtype=torch.bfloat16,
-                device=device,
-            )
-            layer.dcp_manager.init_kv_gather(
-                builder.chunked_prefill_workspace, workspace_size
-            )
+            with mock.patch.object(
+                AiterMLABackend,
+                "determine_chunked_prefill_workspace_size",
+                return_value=workspace_size,
+            ):
+                backend = AiterMLABackend(spec, ["mla"], config, device)
             query_lens = [i + 2 for i in range(len(context_lens))]
             batch = BatchSpec(
                 seq_lens=[c + q for c, q in zip(context_lens, query_lens)],
@@ -342,10 +337,10 @@ def _dcp_prefill_worker(rank, init_method, interleave, context_lens, workspace_s
             common = create_common_attn_metadata(
                 batch, block_size, device, arange_block_indices=True
             )
-            metadata = builder.build(0, common)
-            assert metadata.prefill is not None
-            chunked = metadata.prefill.chunked_context
-            assert chunked is not None and metadata.dcp_context_row_indices is not None
+            backend.prepare(common)
+            assert backend.prefill is not None
+            chunked = backend.prefill.chunked_context
+            assert chunked is not None and backend.dcp_context_row_indices is not None
             if 0 in context_lens:
                 assert chunked.empty_token_slices
                 assert any(c.is_continuation for c in chunked.chunks)
@@ -423,15 +418,16 @@ def _dcp_prefill_worker(rank, init_method, interleave, context_lens, workspace_s
 
                 patch.setattr(
                     "vllm.model_executor.layers.attention.mla_attention."
-                    "MLACommonImpl._context_parallel_compute_prefill_context",
+                    "MLACommonBackend._context_parallel_compute_prefill_context",
                     unexpected_fallback,
                 )
-                impl.forward_mha(
+                backend.forward_mha(
+                    layer,
+                    impl,
                     q,
                     suffix[:, :512],
                     suffix[:, None, 512:],
                     cache,
-                    metadata,
                     layer._k_scale,
                     output,
                 )

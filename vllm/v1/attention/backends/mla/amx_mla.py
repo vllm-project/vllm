@@ -30,32 +30,37 @@ both explained in the CPU MLA design plan:
   VNNI-packed copies of `W_UK`/`W_UV` (computed in
   `process_weights_after_loading`, using `bmm_cpu`), rather than reading
   the generic `layer.W_UK_T`/`layer.W_UV`/`layer._v_up_proj` the way
-  GPU backends do, since `forward_mha`'s abstract signature has no
-  `layer` parameter (only `forward_mqa` does) and that signature is left
-  untouched. The decode path needs no such packing: `MLAAttention.forward_impl`
-  already absorbs/de-absorbs Q around the `forward_mqa` call using the
-  generic (unpacked) `layer.W_UK_T`/`layer._v_up_proj`, so
-  `forward_mqa` here only has to invoke the decode kernel.
+  GPU backends do. The decode path needs no such packing:
+  `MLAAttention.forward_impl` already absorbs/de-absorbs Q around the
+  `forward_mqa` call using the generic (unpacked) `layer.W_UK_T`/
+  `layer._v_up_proj`, so `forward_mqa` here only has to invoke the decode
+  kernel.
 """
 
 from __future__ import annotations
 
-from typing import ClassVar
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 import torch
 
 from vllm import _cpu_ops as ops
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonBackend,
+    MLACommonDecodeMetadata,
     MLACommonImpl,
-    MLACommonMetadata,
-    MLACommonMetadataBuilder,
+    MLACommonPrefillMetadata,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_and_maybe_dequant_weights,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionLayer, AttentionType, MultipleOf
+from vllm.v1.attention.backend import (
+    AttentionType,
+    CommonAttentionMetadata,
+    MultipleOf,
+)
 
 _MIN_WORK_PER_SPLIT = 512
 _SPLIT_OCCUPANCY_MULTIPLIER = 2
@@ -112,13 +117,34 @@ def _compute_num_kv_splits(max_seq_len: int, num_threads: int) -> int:
 def _expand_block_table(block_table: torch.Tensor, block_size: int) -> torch.Tensor:
     """Adapter: vLLM's block-table paging -> the flat per-(request, position)
     physical row index the decode/extend kernels expect. Called once per step
-    from `AMXMLAMetadataBuilder.build`, not per layer.
+    from `AMXMLABackend.prepare`, not per layer.
     """
     offsets = torch.arange(
         block_size, device=block_table.device, dtype=block_table.dtype
     )
     flat = block_table.unsqueeze(-1) * block_size + offsets
     return flat.reshape(block_table.size(0), -1).contiguous()
+
+
+@dataclass
+class AMXMLADecodeMetadata(MLACommonDecodeMetadata):
+    req_to_token: torch.Tensor
+    seq_lens_i64: torch.Tensor
+    req_pool_indices: torch.Tensor
+    num_kv_splits: int
+
+
+@dataclass
+class AMXMLAExtendMetadata:
+    """What the extend kernel needs beyond `MLACommonPrefillMetadata`."""
+
+    # Total per-request context length (prefix + new tokens).
+    cpu_seq_lens: torch.Tensor
+    req_to_token: torch.Tensor
+    req_pool_indices: torch.Tensor
+    extend_seq_lens: torch.Tensor
+    extend_start_loc: torch.Tensor
+    max_len_extend: int
 
 
 class AMXMLABackend(MLACommonBackend):
@@ -147,60 +173,230 @@ class AMXMLABackend(MLACommonBackend):
     def get_impl_cls() -> type[AMXMLAImpl]:
         return AMXMLAImpl
 
-    @staticmethod
-    def get_builder_cls() -> type[AMXMLAMetadataBuilder]:
-        return AMXMLAMetadataBuilder
-
-
-class AMXMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
-    def build(self, common_prefix_len, common_attn_metadata, fast_build: bool = False):
-        attn_metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build
-        )
-        block_size = self.kv_cache_spec.block_size
-        if attn_metadata.decode is not None:
-            # Built once per step and reused by every layer, instead of
-            # recomputing the same tensor arithmetic in every forward_mqa call.
-            decode = attn_metadata.decode
-            decode.req_to_token = _expand_block_table(  # type: ignore[attr-defined]
-                decode.block_table, block_size
-            )
-            decode.seq_lens_i64 = decode.seq_lens.to(torch.int64)  # type: ignore[attr-defined]
-            decode.req_pool_indices = torch.arange(  # type: ignore[attr-defined]
-                decode.block_table.size(0),
+    def _build_decode(
+        self,
+        block_table_tensor: torch.Tensor,
+        seq_lens_device: torch.Tensor,
+        max_seq_len: int,
+        query_start_loc_cpu: torch.Tensor,
+        query_start_loc_device: torch.Tensor,
+        num_decode_tokens: int,
+        max_query_len: int,
+        dcp_tot_seq_lens_device: torch.Tensor | None,
+    ) -> AMXMLADecodeMetadata:
+        # Built once per step and reused by every layer, instead of
+        # recomputing the same tensor arithmetic in every forward_mqa call.
+        return AMXMLADecodeMetadata(
+            block_table=block_table_tensor,
+            seq_lens=seq_lens_device,
+            dcp_tot_seq_lens=dcp_tot_seq_lens_device,
+            req_to_token=_expand_block_table(
+                block_table_tensor, self.kv_cache_spec.block_size
+            ),
+            seq_lens_i64=seq_lens_device.to(torch.int64),
+            req_pool_indices=torch.arange(
+                block_table_tensor.size(0),
                 dtype=torch.int64,
-                device=decode.block_table.device,
-            )
-            decode.num_kv_splits = _compute_num_kv_splits(  # type: ignore[attr-defined]
-                attn_metadata.max_seq_len, current_platform.num_compute_units()
-            )
-        if attn_metadata.prefill is not None:
-            # cpu_seq_lens: total per-request context length (prefix + new
-            # tokens), the one thing the extend kernel needs that isn't
-            # already on the shared MLACommonPrefillMetadata.
-            prefill = attn_metadata.prefill
-            num_decodes = attn_metadata.num_decodes
-            num_prefills = attn_metadata.num_prefills
-            prefill.cpu_seq_lens = common_attn_metadata.seq_lens[  # type: ignore[attr-defined]
-                num_decodes : num_decodes + num_prefills
-            ].to(torch.int64)
-            prefill.req_to_token = _expand_block_table(  # type: ignore[attr-defined]
-                prefill.block_table, block_size
-            ).to(torch.int64)
-            prefill.req_pool_indices = torch.arange(  # type: ignore[attr-defined]
+                device=block_table_tensor.device,
+            ),
+            num_kv_splits=_compute_num_kv_splits(
+                max_seq_len, current_platform.num_compute_units()
+            ),
+        )
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        self.extend = (
+            None
+            if self.prefill is None
+            else self._build_extend(self.prefill, common_attn_metadata)
+        )
+
+    def _build_extend(
+        self,
+        prefill: MLACommonPrefillMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> AMXMLAExtendMetadata:
+        query_start_loc_i64 = prefill.query_start_loc.to(torch.int64)
+        extend_seq_lens = query_start_loc_i64[1:] - query_start_loc_i64[:-1]
+        return AMXMLAExtendMetadata(
+            cpu_seq_lens=common_attn_metadata.seq_lens[
+                self.num_decodes : self.num_decodes + self.num_prefills
+            ].to(torch.int64),
+            req_to_token=_expand_block_table(
+                prefill.block_table, self.kv_cache_spec.block_size
+            ).to(torch.int64),
+            req_pool_indices=torch.arange(
                 prefill.block_table.size(0),
                 dtype=torch.int64,
                 device=prefill.block_table.device,
-            )
-            query_start_loc_i64 = prefill.query_start_loc.to(torch.int64)
-            extend_seq_lens = query_start_loc_i64[1:] - query_start_loc_i64[:-1]
-            prefill.extend_seq_lens = extend_seq_lens  # type: ignore[attr-defined]
-            prefill.extend_start_loc = query_start_loc_i64[:-1]  # type: ignore[attr-defined]
-            prefill.max_len_extend = int(extend_seq_lens.max().item())  # type: ignore[attr-defined]
-        return attn_metadata
+            ),
+            extend_seq_lens=extend_seq_lens,
+            extend_start_loc=query_start_loc_i64[:-1],
+            max_len_extend=int(extend_seq_lens.max().item()),
+        )
+
+    def forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: AMXMLAImpl,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # q arrives already absorbed (tensor or (ql_nope, q_pe) tuple) --
+        # MLAAttention.forward_impl does the Q-absorption bmm generically
+        # before calling forward_mqa, using layer.W_UK_T. De-absorption is
+        # likewise done generically afterwards via layer._v_up_proj. Nothing
+        # left for this impl to do beyond invoking the decode kernel.
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        decode = self.decode
+        assert isinstance(decode, AMXMLADecodeMetadata)
+
+        num_tokens = q.shape[0]
+        kv_cache_flat = kv_c_and_k_pe_cache.view(-1, 1, impl.head_size)
+        v_buffer = kv_cache_flat[..., : impl.kv_lora_rank]
+
+        seq_lens = decode.seq_lens_i64
+        req_to_token = decode.req_to_token
+        req_pool_indices = decode.req_pool_indices
+
+        num_kv_splits = decode.num_kv_splits
+        o = torch.zeros(
+            num_tokens,
+            impl.num_heads,
+            impl.kv_lora_rank,
+            dtype=q.dtype,
+            device=q.device,
+        )
+        attn_logits = torch.zeros(
+            num_tokens,
+            impl.num_heads,
+            num_kv_splits,
+            impl.kv_lora_rank + 1,
+            dtype=torch.float32,
+            device=q.device,
+        )
+
+        ops.cpu_mla_decode(
+            q,
+            kv_cache_flat,
+            v_buffer,
+            o,
+            None,
+            None,
+            None,  # loc: only meaningful when key/value are given; we
+            # already wrote the new K/V via do_kv_cache_update before this.
+            attn_logits,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            impl.scale,
+            0.0,
+            False,
+            0,
+            None,
+            None,
+        )
+        return o, None
+
+    def forward_mha(
+        self,
+        layer: MLAAttention,
+        impl: AMXMLAImpl,
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        assert output_scale is None, (
+            "AMXMLABackend.forward_mha does not support fused output quantization"
+        )
+        extend = self.extend
+        assert extend is not None
+        assert impl._w_uk_packed is not None and impl._w_uv_packed is not None
+
+        num_tokens = q.shape[0]
+        num_heads = impl.num_heads
+
+        q_nope, q_pe = q.split([impl.qk_nope_head_dim, impl.qk_rope_head_dim], dim=-1)
+
+        # Absorb: (N, B, P) x (N, L, P)^T -> (N, B, L)
+        # bmm_cpu tolerates non-contiguous mat1/out as long as their last dim
+        # is contiguous, so q_nope's transpose and ql_nope's transposed view
+        # can be passed directly -- no copy needed for either.
+        q_nope_t = q_nope.transpose(0, 1)
+        ql_nope = torch.empty(
+            num_tokens, num_heads, impl.kv_lora_rank, dtype=q.dtype, device=q.device
+        )
+        ops.bmm_cpu(
+            ql_nope.transpose(0, 1), q_nope_t, impl._w_uk_packed, True, impl._w_scale
+        )
+        mqa_q = torch.cat([ql_nope, q_pe], dim=-1)
+
+        kv_cache_flat = kv_c_and_k_pe_cache.view(-1, 1, impl.head_size)
+        v_buffer = kv_cache_flat[..., : impl.kv_lora_rank]
+
+        req_to_token = extend.req_to_token
+        req_pool_indices = extend.req_pool_indices
+
+        seq_lens = extend.cpu_seq_lens
+        extend_seq_lens = extend.extend_seq_lens
+        extend_start_loc = extend.extend_start_loc
+        max_len_extend = extend.max_len_extend
+
+        # k_extend/v_extend: the new tokens' own latent K/V, aliased in one
+        # 576-wide buffer (v_extend is a view of k_extend's first
+        # kv_lora_rank columns) so the kernel can gather both from one read,
+        # mirroring the cache's own layout.
+        k_extend = torch.cat(
+            [kv_c_normed, k_pe.reshape(num_tokens, impl.qk_rope_head_dim)], dim=-1
+        ).unsqueeze(1)
+        v_extend = k_extend[..., : impl.kv_lora_rank]
+
+        attn_out = torch.empty(
+            num_tokens, num_heads, impl.kv_lora_rank, dtype=q.dtype, device=q.device
+        )
+        ops.cpu_mla_extend(
+            mqa_q,
+            k_extend,
+            v_extend,
+            attn_out,
+            kv_cache_flat,
+            v_buffer,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            extend_seq_lens,
+            extend_start_loc,
+            max_len_extend,
+            impl.scale,
+            0.0,
+            False,
+            0,
+            None,
+            None,
+            None,
+        )
+
+        # De-absorb directly into `output` (view, no extra copy on either side):
+        # (N, B, L) x (N, V, L)^T -> (N, B, V)
+        attn_out_t = attn_out.transpose(0, 1)
+        output_view = output.view(num_tokens, num_heads, impl.v_head_dim).transpose(
+            0, 1
+        )
+        ops.bmm_cpu(output_view, attn_out_t, impl._w_uv_packed, True, impl._w_scale)
 
 
-class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
+class AMXMLAImpl(MLACommonImpl):
     # Tells MLAAttention (mla_attention.py) to use this impl's own packed
     # W_UK/W_UV + bmm_cpu for the shared decode absorb/de-absorb, mirroring
     # is_aiter_triton_fp8_bmm_enabled/is_aiter_triton_fp4_bmm_enabled.
@@ -251,12 +447,11 @@ class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
         )
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
-        # forward_mha (unlike forward_mqa) receives no `layer` argument, so it
-        # cannot read the generic layer.W_UK_T/W_UV/._v_up_proj that
-        # MLAAttention.process_weights_after_loading already computes. This
-        # impl derives its own copies from self.kv_b_proj (already available
-        # via the constructor) and VNNI-packs them once, ahead of time, for
-        # use with bmm_cpu in forward_mha.
+        # Rather than the generic layer.W_UK_T/W_UV/._v_up_proj that
+        # MLAAttention.process_weights_after_loading computes, this impl
+        # derives its own copies from self.kv_b_proj (already available via
+        # the constructor) and VNNI-packs them once, ahead of time, for use
+        # with bmm_cpu in AMXMLABackend.forward_mha.
         #
         # kv_b_proj carries `_cpu_skip_gemm_dispatch`, so the CPU FP8 kernels
         # leave its weight in the checkpoint [N, K] layout. For block-quant
@@ -323,155 +518,3 @@ class AMXMLAImpl(MLACommonImpl[MLACommonMetadata]):
         ops.amx_mla_concat_and_cache(
             kv_c_normed, k_pe.squeeze(1), kv_cache, slot_mapping.flatten()
         )
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        # q arrives already absorbed (tensor or (ql_nope, q_pe) tuple) --
-        # MLAAttention.forward_impl does the Q-absorption bmm generically
-        # before calling forward_mqa, using layer.W_UK_T. De-absorption is
-        # likewise done generically afterwards via layer._v_up_proj. Nothing
-        # left for this impl to do beyond invoking the decode kernel.
-        if isinstance(q, tuple):
-            q = torch.cat(q, dim=-1)
-        assert attn_metadata.decode is not None
-
-        num_tokens = q.shape[0]
-        kv_cache_flat = kv_c_and_k_pe_cache.view(-1, 1, self.head_size)
-        v_buffer = kv_cache_flat[..., : self.kv_lora_rank]
-
-        seq_lens = attn_metadata.decode.seq_lens_i64  # type: ignore[attr-defined]
-        req_to_token = attn_metadata.decode.req_to_token  # type: ignore[attr-defined]
-        req_pool_indices = attn_metadata.decode.req_pool_indices  # type: ignore[attr-defined]
-
-        num_kv_splits = attn_metadata.decode.num_kv_splits  # type: ignore[attr-defined]
-        o = torch.zeros(
-            num_tokens,
-            self.num_heads,
-            self.kv_lora_rank,
-            dtype=q.dtype,
-            device=q.device,
-        )
-        attn_logits = torch.zeros(
-            num_tokens,
-            self.num_heads,
-            num_kv_splits,
-            self.kv_lora_rank + 1,
-            dtype=torch.float32,
-            device=q.device,
-        )
-
-        ops.cpu_mla_decode(
-            q,
-            kv_cache_flat,
-            v_buffer,
-            o,
-            None,
-            None,
-            None,  # loc: only meaningful when key/value are given; we
-            # already wrote the new K/V via do_kv_cache_update before this.
-            attn_logits,
-            req_to_token,
-            req_pool_indices,
-            seq_lens,
-            self.scale,
-            0.0,
-            False,
-            0,
-            None,
-            None,
-        )
-        return o, None
-
-    def forward_mha(
-        self,
-        q: torch.Tensor,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-    ) -> None:
-        assert output_scale is None, (
-            "AMXMLAImpl.forward_mha does not support fused output quantization"
-        )
-        prefill = attn_metadata.prefill
-        assert prefill is not None
-        assert self._w_uk_packed is not None and self._w_uv_packed is not None
-
-        num_tokens = q.shape[0]
-        num_heads = self.num_heads
-
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-
-        # Absorb: (N, B, P) x (N, L, P)^T -> (N, B, L)
-        # bmm_cpu tolerates non-contiguous mat1/out as long as their last dim
-        # is contiguous, so q_nope's transpose and ql_nope's transposed view
-        # can be passed directly -- no copy needed for either.
-        q_nope_t = q_nope.transpose(0, 1)
-        ql_nope = torch.empty(
-            num_tokens, num_heads, self.kv_lora_rank, dtype=q.dtype, device=q.device
-        )
-        ops.bmm_cpu(
-            ql_nope.transpose(0, 1), q_nope_t, self._w_uk_packed, True, self._w_scale
-        )
-        mqa_q = torch.cat([ql_nope, q_pe], dim=-1)
-
-        kv_cache_flat = kv_c_and_k_pe_cache.view(-1, 1, self.head_size)
-        v_buffer = kv_cache_flat[..., : self.kv_lora_rank]
-
-        req_to_token = prefill.req_to_token  # type: ignore[attr-defined]
-        req_pool_indices = prefill.req_pool_indices  # type: ignore[attr-defined]
-
-        seq_lens = prefill.cpu_seq_lens  # type: ignore[attr-defined]
-        extend_seq_lens = prefill.extend_seq_lens  # type: ignore[attr-defined]
-        extend_start_loc = prefill.extend_start_loc  # type: ignore[attr-defined]
-        max_len_extend = prefill.max_len_extend  # type: ignore[attr-defined]
-
-        # k_extend/v_extend: the new tokens' own latent K/V, aliased in one
-        # 576-wide buffer (v_extend is a view of k_extend's first
-        # kv_lora_rank columns) so the kernel can gather both from one read,
-        # mirroring the cache's own layout.
-        k_extend = torch.cat(
-            [kv_c_normed, k_pe.reshape(num_tokens, self.qk_rope_head_dim)], dim=-1
-        ).unsqueeze(1)
-        v_extend = k_extend[..., : self.kv_lora_rank]
-
-        attn_out = torch.empty(
-            num_tokens, num_heads, self.kv_lora_rank, dtype=q.dtype, device=q.device
-        )
-        ops.cpu_mla_extend(
-            mqa_q,
-            k_extend,
-            v_extend,
-            attn_out,
-            kv_cache_flat,
-            v_buffer,
-            req_to_token,
-            req_pool_indices,
-            seq_lens,
-            extend_seq_lens,
-            extend_start_loc,
-            max_len_extend,
-            self.scale,
-            0.0,
-            False,
-            0,
-            None,
-            None,
-            None,
-        )
-
-        # De-absorb directly into `output` (view, no extra copy on either side):
-        # (N, B, L) x (N, V, L)^T -> (N, B, V)
-        attn_out_t = attn_out.transpose(0, 1)
-        output_view = output.view(num_tokens, num_heads, self.v_head_dim).transpose(
-            0, 1
-        )
-        ops.bmm_cpu(output_view, attn_out_t, self._w_uv_packed, True, self._w_scale)

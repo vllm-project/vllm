@@ -22,12 +22,17 @@ from tests.v1.attention.utils import (
     create_standard_kv_cache_spec,
     create_vllm_config,
 )
+from vllm.config import set_current_vllm_config
+from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
+from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.attention.backends.mla.prefill.selector import get_mla_prefill_backend
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 from vllm.v1.attention.backends.rocm_octave_attn import RocmOctaveAttentionBackend
 from vllm.v1.attention.backends.xpu_attn import XpuAttentionBackend
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
 
 def _recording(backend: AttentionBackend) -> set[str]:
@@ -194,3 +199,65 @@ def test_flashinfer_prepare_assigns_the_same_state_on_every_path(
     paths = {name: prepare(batch) for name, batch in BATCHES.items()}
     paths["capture"] = prepare(BATCHES["decode"], capture=True)
     _check_prepare_paths(backend, paths)
+
+
+MLA_BACKENDS = {
+    AttentionBackendEnum.FLASHMLA: 64,
+    AttentionBackendEnum.FLASH_ATTN_MLA: 64,
+    AttentionBackendEnum.TRITON_MLA: 64,
+    AttentionBackendEnum.CUTLASS_MLA: 128,
+    AttentionBackendEnum.FLASHINFER_MLA: 64,
+}
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA MLA backends")
+@pytest.mark.parametrize("backend", list(MLA_BACKENDS), ids=lambda b: b.name)
+def test_mla_prepare_assigns_the_same_state_on_every_path(backend):
+    backend_cls = backend.get_class()
+    if not backend_cls.supports_compute_capability(
+        current_platform.get_device_capability()
+    ):
+        pytest.skip(f"{backend.name} does not support this GPU")
+    block_size = MLA_BACKENDS[backend]
+    vllm_config = create_vllm_config(
+        model_name="deepseek-ai/DeepSeek-V2-Lite", block_size=block_size
+    )
+    model_config = vllm_config.model_config
+    dims = get_mla_dims(model_config)
+    spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=model_config.get_head_size(),
+        dtype=model_config.dtype,
+    )
+    device = torch.device("cuda")
+    with set_current_vllm_config(vllm_config):
+        num_heads = model_config.get_num_attention_heads(vllm_config.parallel_config)
+        prefill_backend = get_mla_prefill_backend(vllm_config)(
+            num_heads=num_heads,
+            scale=(dims.qk_nope_head_dim + dims.qk_rope_head_dim) ** -0.5,
+            kv_lora_rank=dims.kv_lora_rank,
+            qk_nope_head_dim=dims.qk_nope_head_dim,
+            qk_rope_head_dim=dims.qk_rope_head_dim,
+            v_head_dim=dims.v_head_dim,
+            vllm_config=vllm_config,
+        )
+        vllm_config.compilation_config.static_forward_context["layer.0"] = (
+            SimpleNamespace(
+                prefill_backend=prefill_backend,
+                q_lora_rank=dims.q_lora_rank,
+                kv_lora_rank=dims.kv_lora_rank,
+                qk_nope_head_dim=dims.qk_nope_head_dim,
+                qk_rope_head_dim=dims.qk_rope_head_dim,
+                v_head_dim=dims.v_head_dim,
+            )
+        )
+        instance = backend_cls(spec, ["layer.0"], vllm_config, device)
+
+        def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
+            common = create_common_attn_metadata(batch, block_size, device)
+            return lambda: instance.prepare(common, for_cudagraph_capture=capture)
+
+        paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+        paths["capture"] = prepare(BATCHES["decode"], capture=True)
+        _check_prepare_paths(instance, paths)

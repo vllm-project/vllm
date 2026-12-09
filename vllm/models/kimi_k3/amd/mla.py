@@ -10,7 +10,10 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.model_executor.layers.attention.attention import get_attention_context
-from vllm.model_executor.layers.attention.mla_attention import split_kv_b_proj
+from vllm.model_executor.layers.attention.mla_attention import (
+    MLACommonBackend,
+    split_kv_b_proj,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
@@ -195,7 +198,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         output_shape: tuple[int, int],
-        attn_metadata,
+        backend,
         layer,
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
@@ -298,9 +301,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             is_nope_first=True,
         )
 
-        # forward_mqa is MLA-specific and not on AttentionImpl; MLAAttention
-        # annotates its own call to it the same way.
-        attn_out, _ = attn.impl.forward_mqa(q_out, kv_cache, attn_metadata, attn)  # type: ignore[attr-defined]
+        attn_out, _ = backend.forward_mqa(attn, attn.impl, q_out, kv_cache)
         output = ql_nope.new_empty(output_shape)
         attn._v_up_proj(attn_out, out=output)
         return output
@@ -369,19 +370,20 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         output_shape = (num_tokens, self.num_heads * self.v_head_dim)
 
-        attn_metadata = layer = kv_cache = slot_mapping = None
+        backend = layer = kv_cache = slot_mapping = None
         fuse = self._fused_qk_prep and not self.dcp_q_replicate
         if fuse:
-            attn_metadata, layer, kv_cache, slot_mapping = get_attention_context(
+            context_backend, layer, kv_cache, slot_mapping = get_attention_context(
                 self.mla_attn.layer_name
             )
+            backend = cast(MLACommonBackend | None, context_backend)
             # PIECEWISE graphs replay any batch shape; this check only sees the
             # decode-only capture batch.
             fuse = (
-                attn_metadata is not None
+                backend is not None
                 and slot_mapping is not None
                 and kv_cache.numel() > 0
-                and attn_metadata.num_actual_tokens == attn_metadata.num_decode_tokens
+                and backend.num_actual_tokens == backend.num_decode_tokens
                 and not in_piecewise_cudagraph()
             )
 
@@ -415,7 +417,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 kv_c_normed,
                 k_pe,
                 output_shape,
-                attn_metadata,
+                backend,
                 layer,
                 kv_cache,
                 slot_mapping,

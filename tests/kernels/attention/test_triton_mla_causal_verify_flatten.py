@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the multi-token decode flatten in `TritonMLAImpl.forward_mqa`.
+"""Tests for the multi-token decode flatten in `TritonMLABackend.forward_mqa`.
 
 `decode_attention_fwd` has no causal flag: it launches one program per row of
 `q` and reads that row's KV extent from `B_Seqlen`. So a `query_len`-token
@@ -21,13 +21,13 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.attention.mla_attention import (
-    MLACommonMetadataBuilder,
+    MLACommonBackend,
     QueryLenSupport,
 )
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla.triton_mla import (
+    TritonMLABackend,
     TritonMLAImpl,
-    TritonMLAMetadataBuilder,
     _compute_num_kv_splits,
 )
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -59,21 +59,22 @@ def _make_impl(dcp_world_size: int = 1) -> TritonMLAImpl:
     return impl
 
 
-def _make_metadata(seq_lens: list[int], query_len: int, causal: bool):
+def _make_backend(seq_lens: list[int], query_len: int, causal: bool):
+    """Only the step state `forward_mqa` reads; __init__ wants a full config."""
     num_decodes = len(seq_lens)
-    return SimpleNamespace(
-        num_decodes=num_decodes,
-        num_decode_tokens=num_decodes * query_len,
-        max_seq_len=max(seq_lens),
-        causal=causal,
-        decode=SimpleNamespace(
-            # arange page ids so each request's window is an identifiable slice.
-            block_table=torch.arange(num_decodes * 64, dtype=torch.int32).reshape(
-                num_decodes, 64
-            ),
-            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+    backend = object.__new__(TritonMLABackend)
+    backend.num_decodes = num_decodes
+    backend.num_decode_tokens = num_decodes * query_len
+    backend.max_seq_len = max(seq_lens)
+    backend.causal = causal
+    backend.decode = SimpleNamespace(
+        # arange page ids so each request's window is an identifiable slice.
+        block_table=torch.arange(num_decodes * 64, dtype=torch.int32).reshape(
+            num_decodes, 64
         ),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
     )
+    return backend
 
 
 def _run_forward_mqa(
@@ -95,8 +96,8 @@ def _run_forward_mqa(
         captured["seq_lens"] = b_seq_len.detach().clone()
         captured["lse"] = lse.detach().clone()
 
-    metadata = _make_metadata(seq_lens, query_len, causal)
-    rows = metadata.num_decode_tokens if q_rows is None else q_rows
+    backend = _make_backend(seq_lens, query_len, causal)
+    rows = backend.num_decode_tokens if q_rows is None else q_rows
     q = torch.zeros(rows, NUM_HEADS, HEAD_SIZE, dtype=torch.bfloat16)
     kv_cache = torch.zeros(
         len(seq_lens) * 64, PAGE_SIZE, HEAD_SIZE, dtype=torch.bfloat16
@@ -104,19 +105,18 @@ def _run_forward_mqa(
     layer = SimpleNamespace(_k_scale=torch.ones(1), layer_name="test")
 
     with patch("vllm.v1.attention.backends.mla.triton_mla.decode_attention_fwd", spy):
-        _make_impl(dcp_world_size).forward_mqa(q, kv_cache, metadata, layer)
+        backend.forward_mqa(layer, _make_impl(dcp_world_size), q, kv_cache)
 
     assert captured, "forward_mqa did not reach the decode kernel"
     return captured
 
 
 def test_multi_token_decode_flags_are_declared_together():
-    """Capture probes max_query_len > 1, which only clears the assert in
-    build_for_cudagraph_capture once query_len_support raised the threshold."""
-    assert (
-        TritonMLAMetadataBuilder._cudagraph_support == AttentionCGSupport.UNIFORM_BATCH
-    )
-    assert TritonMLAMetadataBuilder.query_len_support == QueryLenSupport.UNIFORM
+    """Capture probes max_query_len > 1, which only clears the capture assert in
+    prepare once query_len_support raised the threshold."""
+    backend = object.__new__(TritonMLABackend)
+    assert backend.get_cudagraph_support() == AttentionCGSupport.UNIFORM_BATCH
+    assert TritonMLABackend.query_len_support == QueryLenSupport.UNIFORM
 
 
 @pytest.mark.parametrize("query_len", [2, 3, 4, 5, 8])
@@ -245,7 +245,7 @@ def test_decode_lse_is_fp32_for_bf16_query(dcp_world_size):
 
 
 def test_workspace_reservation_is_sized_by_the_sliding_window():
-    """The builder reserves after memory profiling, so reserving max_model_len's
+    """The backend reserves after memory profiling, so reserving max_model_len's
     splits for a windowed layer would grow the workspace past what the KV cache
     was sized around. Both reservations must match forward_mqa's split count."""
     sm_count, window, max_model_len = 132, 2048, 1 << 20
@@ -258,9 +258,9 @@ def test_workspace_reservation_is_sized_by_the_sliding_window():
     )
     layers = {"layer0": SimpleNamespace(sliding_window=window)}
 
-    def builder_init(self, *args):
+    def common_init(self, *args):
         self.dcp_world_size = 1
-        self.reorder_batch_threshold = 1
+        self.decode_threshold = 1
         self.num_heads = NUM_HEADS
         self.mla_dims = SimpleNamespace(kv_lora_rank=KV_LORA_RANK)
 
@@ -279,9 +279,9 @@ def test_workspace_reservation_is_sized_by_the_sliding_window():
             f"{triton_mla}.current_platform.num_compute_units", return_value=sm_count
         ),
         patch(f"{triton_mla}.get_layers_from_vllm_config", return_value=layers),
-        patch.object(MLACommonMetadataBuilder, "__init__", builder_init),
+        patch.object(MLACommonBackend, "__init__", common_init),
     ):
-        TritonMLAMetadataBuilder(spec, list(layers), vllm_config, "cpu")
+        TritonMLABackend(spec, list(layers), vllm_config, "cpu")
         impl.reserve_workspace()
 
     expected = _compute_num_kv_splits(window, sm_count)

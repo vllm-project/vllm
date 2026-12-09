@@ -161,7 +161,7 @@ def test_fused_decode_feeds_zero_positions_to_kernel(monkeypatch) -> None:
         is_aiter_triton_fp4_bmm_enabled=False,
         W_UK_T=torch.randn(num_heads, nope, lora, dtype=torch.bfloat16),
         kv_lora_rank=lora,
-        impl=SimpleNamespace(forward_mqa=lambda q, *args: (q, None)),
+        impl=object(),
         _v_up_proj=lambda attn_out, out: out.copy_(output),
     )
     wrapper = SimpleNamespace(
@@ -181,7 +181,7 @@ def test_fused_decode_feeds_zero_positions_to_kernel(monkeypatch) -> None:
         torch.randn(num_tokens, lora, dtype=torch.bfloat16),
         torch.randn(num_tokens, 1, rope, dtype=torch.bfloat16),
         tuple(output.shape),
-        None,
+        SimpleNamespace(forward_mqa=lambda layer, impl, q, kv_cache: (q, None)),
         SimpleNamespace(_k_scale=torch.ones(1), _q_scale=torch.ones(1)),
         torch.zeros(2, 4, head_size, dtype=torch.uint8),
         slot_mapping,

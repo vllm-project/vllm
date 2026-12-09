@@ -19,10 +19,10 @@ from vllm._aiter_ops import is_aiter_found
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla import rocm_aiter_mla
 from vllm.v1.attention.backends.mla.rocm_aiter_mla import (
+    AiterMLABackend,
     AiterMLADecodeMetadata,
     AiterMLAHelper,
     AiterMLAImpl,
-    AiterMLAMetadata,
 )
 
 NUM_HEADS = 12
@@ -65,7 +65,7 @@ def _expected_tile_pad(q: torch.Tensor, num_heads: int, m: int = 16) -> torch.Te
     return q[:, idx, :]
 
 
-def _make_h12_decode_metadata(device: torch.device) -> AiterMLAMetadata:
+def _make_h12_decode_step(device: torch.device) -> AiterMLABackend:
     page_indices = torch.arange(CONTEXT_LEN, dtype=torch.int32, device=device)
     decode = AiterMLADecodeMetadata(
         block_table=page_indices.view(1, -1),
@@ -80,18 +80,11 @@ def _make_h12_decode_metadata(device: torch.device) -> AiterMLAMetadata:
         attn_out_dtype=torch.bfloat16,
         max_qo_len=1,
     )
-    return AiterMLAMetadata(
-        num_reqs=1,
-        max_query_len=1,
-        max_seq_len=CONTEXT_LEN,
-        num_actual_tokens=1,
-        query_start_loc=decode.qo_indptr,
-        slot_mapping=torch.tensor([CONTEXT_LEN - 1], dtype=torch.int64, device=device),
-        num_decodes=1,
-        num_decode_tokens=1,
-        num_prefills=0,
-        decode=decode,
-    )
+    # Only the step state forward_mqa reads.
+    step = object.__new__(AiterMLABackend)
+    step.decode = decode
+    step.causal = True
+    return step
 
 
 def test_h12_query_is_tile_padded_to_h16():
@@ -344,9 +337,9 @@ def test_h12_aiter_mla_decode_matches_reference():
 
     one = torch.ones(1, dtype=torch.float32, device=device)
     layer = types.SimpleNamespace(_q_scale=one, _k_scale=one)
-    metadata = _make_h12_decode_metadata(device)
+    step = _make_h12_decode_step(device)
 
-    out, _ = impl.forward_mqa(q, kv_cache, metadata, layer)
+    out, _ = step.forward_mqa(layer, impl, q, kv_cache)
 
     assert out.shape[1] == NUM_HEADS  # padding heads sliced back off
 

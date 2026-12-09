@@ -7,16 +7,15 @@ varlen MHA. Decode-only batches use the Triton absorbed-MQA kernel.
 """
 
 from dataclasses import dataclass, replace
-from typing import ClassVar
+from typing import Final
 
 import torch
 
 import vllm._custom_ops as ops
-from vllm.config import get_layers_from_vllm_config
+from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonDecodeMetadata,
-    MLACommonMetadata,
-    QueryLenSupport,
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
@@ -26,7 +25,6 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
 )
 from vllm.v1.attention.backend import (
-    AttentionCGSupport,
     AttentionLayer,
     CommonAttentionMetadata,
 )
@@ -46,9 +44,12 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 from vllm.v1.attention.backends.mla.triton_mla import (
     TritonMLABackend,
     TritonMLAImpl,
-    TritonMLAMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import KVCacheLayout, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayout,
+    is_quantized_kv_cache,
+)
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
@@ -327,13 +328,33 @@ class Dots3NoteFlashAttnPrefillBackend(FlashAttnPrefillBackend):
         return output
 
 
-class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
-    """Keep decode on MQA and route prefill/mixed batches through FA3."""
+class Dots3NoteTritonMLABackend(TritonMLABackend):
+    """Internal NOTE SWA specialization; not a user-selectable backend.
 
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    query_len_support = QueryLenSupport.UNIFORM
+    Keeps decode on MQA and routes prefill/mixed batches through FA3.
+    """
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+    @classmethod
+    def get_supported_head_sizes(cls) -> list[int]:
+        return [1088]
+
+    @classmethod
+    def supports_sliding_window(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_impl_cls() -> type["Dots3NoteTritonMLAImpl"]:
+        return Dots3NoteTritonMLAImpl
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         windows = set()
         for layer in get_layers_from_vllm_config(
             vllm_config,
@@ -343,8 +364,7 @@ class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
             assert isinstance(layer.impl, Dots3NoteTritonMLAImpl)
             windows.add(layer.impl.sliding_window)
         assert len(windows) == 1, f"Mixed sliding windows in a group: {windows}"
-        self.sliding_window = windows.pop()
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.sliding_window: Final = windows.pop()
 
     def _build_decode(
         self,
@@ -366,25 +386,22 @@ class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
             query_len=query_len,
         )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MLACommonMetadata:
-        metadata = super().build(
-            common_prefix_len,
-            common_attn_metadata,
-            fast_build=fast_build,
-        )
-        if metadata.prefill is None:
-            return metadata
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        self.sliding_prefill: _SlidingWindowMetadata | None = None
+        if self.prefill is None:
+            return
         if self.dcp_world_size > 1:
             raise NotImplementedError(
                 "Dots3 NOTE SWA prefill does not support decode context parallelism"
             )
 
-        reqs_start = metadata.num_decodes
+        reqs_start = self.num_decodes
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
         assert seq_lens_cpu is not None
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[reqs_start:]
@@ -397,9 +414,9 @@ class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
             workspace_size=self.chunked_prefill_workspace_size,
             device=self.device,
         )
-        metadata.prefill.chunked_context = None
-        metadata.prefill.sliding_window = sliding_metadata  # type: ignore[attr-defined]
-        if metadata.num_decodes > 0 and metadata.num_prefills > 0:
+        self.prefill.chunked_context = None
+        self.sliding_prefill = sliding_metadata
+        if self.num_decodes > 0 and self.num_prefills > 0:
             query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
             for chunk in sliding_metadata.chunks:
                 req_start, req_end = chunk.req_start, chunk.req_end
@@ -427,29 +444,111 @@ class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
                     chunk.cu_seq_lens_k[1:], token_ids, right=True
                 ).to(torch.int32)
                 chunk.token_to_seq.clamp_max_(req_end - req_start - 1)
-        assert metadata.prefill.prefill_backend is not None
-        metadata.prefill.prefill_backend.prepare_metadata(metadata.prefill)
-        return metadata
+        assert self.prefill.prefill_backend is not None
+        self.prefill.prefill_backend.prepare_metadata(self.prefill)
 
+    def forward_mha(
+        self,
+        layer: MLAAttention,
+        impl: "Dots3NoteTritonMLAImpl",
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        prefill = self.prefill
+        sliding = self.sliding_prefill
+        assert prefill is not None and sliding is not None
+        assert output_scale is None
+        assert isinstance(prefill.prefill_backend, Dots3NoteFlashAttnPrefillBackend)
+        use_fp8_prefill = prefill.q_data_type == current_platform.fp8_dtype()
+        output = output.view(-1, impl.num_heads, impl.v_head_dim)
 
-class Dots3NoteTritonMLABackend(TritonMLABackend):
-    """Internal NOTE SWA specialization; not a user-selectable backend."""
+        for chunk in sliding.chunks:
+            toks = chunk.num_kv_tokens
+            workspace = sliding.workspace
+            block_table = prefill.block_table[chunk.req_start : chunk.req_end]
+            if is_quantized_kv_cache(impl.kv_cache_dtype) and not use_fp8_prefill:
+                ops.gather_and_maybe_dequant_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace,
+                    block_table=block_table,
+                    cu_seq_lens=chunk.cu_seq_lens_k,
+                    token_to_seq=chunk.token_to_seq,
+                    num_tokens=toks,
+                    kv_cache_dtype=impl.kv_cache_dtype,
+                    scale=k_scale,
+                    seq_starts=chunk.starts,
+                )
+            else:
+                ops.cp_gather_cache(
+                    src_cache=kv_c_and_k_pe_cache,
+                    dst=workspace,
+                    block_table=block_table,
+                    cu_seq_lens=chunk.cu_seq_lens_k,
+                    batch_size=chunk.req_end - chunk.req_start,
+                    seq_starts=chunk.starts,
+                )
 
-    @classmethod
-    def get_supported_head_sizes(cls) -> list[int]:
-        return [1088]
+            # Slicing the latent part from the packed latent+RoPE cache keeps
+            # the full cache-entry row stride. FP8 linear kernels require
+            # contiguous rows and would otherwise read them at wrong offsets.
+            kv_c = workspace[:toks, : impl.kv_lora_rank].contiguous()
+            weight_dtype = (
+                impl.kv_b_proj.weight.dtype
+                if hasattr(impl.kv_b_proj, "weight")
+                else impl.kv_b_proj.params_dtype
+            )
+            if (
+                use_fp8_prefill or weight_dtype != current_platform.fp8_dtype()
+            ) and weight_dtype != torch.uint8:
+                kv_c = kv_c.to(weight_dtype)
+            k_pe_chunk = workspace[:toks, impl.kv_lora_rank :].unsqueeze(1)
+            kv_nope = impl.kv_b_proj(kv_c)[0].view(
+                -1, impl.num_heads, impl.qk_nope_head_dim + impl.v_head_dim
+            )
+            if use_fp8_prefill:
+                kv_nope = kv_nope.to(prefill.q_data_type)
+                k_pe_chunk = k_pe_chunk.to(prefill.q_data_type)
+            k_nope, v = kv_nope.split([impl.qk_nope_head_dim, impl.v_head_dim], dim=-1)
+            k = impl._concat_k_nope_k_pe(k_nope, k_pe_chunk)
+            chunk_output = prefill.prefill_backend.run_sliding_window(
+                q=q[chunk.query_start : chunk.query_end],
+                k=k,
+                v=v,
+                cu_seq_lens_q=chunk.cu_seq_lens_q,
+                cu_seq_lens_k=chunk.cu_seq_lens_k,
+                max_seq_len_q=chunk.max_seq_len_q,
+                max_seq_len_k=chunk.max_seq_len_k,
+                sliding_window=impl.sliding_window,
+            )
+            output[chunk.query_start : chunk.query_end].copy_(
+                chunk_output[..., : impl.v_head_dim]
+            )
 
-    @classmethod
-    def supports_sliding_window(cls) -> bool:
-        return True
+    def forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: "Dots3NoteTritonMLAImpl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert kv_c_and_k_pe_cache.numel() > 0
+        assert self.decode is not None
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
 
-    @staticmethod
-    def get_impl_cls() -> type["Dots3NoteTritonMLAImpl"]:
-        return Dots3NoteTritonMLAImpl
-
-    @staticmethod
-    def get_builder_cls() -> type[Dots3NoteMLAMetadataBuilder]:
-        return Dots3NoteMLAMetadataBuilder
+        decode = self.decode
+        assert isinstance(decode, Dots3NoteDecodeMetadata)
+        return impl._forward_swa_mqa(
+            q,
+            kv_c_and_k_pe_cache,
+            decode,
+            layer._k_scale,
+        )
 
 
 class Dots3NoteTritonMLAImpl(TritonMLAImpl):
@@ -584,118 +683,6 @@ class Dots3NoteTritonMLAImpl(TritonMLAImpl):
             kv_latent[..., : self.kv_lora_rank],
         )
         return output.view(num_tokens, num_heads, self.kv_lora_rank), None
-
-    def forward_mha(
-        self,
-        q: torch.Tensor,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-    ) -> None:
-        prefill = attn_metadata.prefill
-        sliding = getattr(prefill, "sliding_window", None)
-        if prefill is None or sliding is None:
-            return super().forward_mha(
-                q,
-                kv_c_normed,
-                k_pe,
-                kv_c_and_k_pe_cache,
-                attn_metadata,
-                k_scale,
-                output,
-                output_scale,
-            )
-        assert output_scale is None
-        assert isinstance(prefill.prefill_backend, Dots3NoteFlashAttnPrefillBackend)
-        use_fp8_prefill = prefill.q_data_type == current_platform.fp8_dtype()
-        output = output.view(-1, self.num_heads, self.v_head_dim)
-
-        for chunk in sliding.chunks:
-            toks = chunk.num_kv_tokens
-            workspace = sliding.workspace
-            block_table = prefill.block_table[chunk.req_start : chunk.req_end]
-            if is_quantized_kv_cache(self.kv_cache_dtype) and not use_fp8_prefill:
-                ops.gather_and_maybe_dequant_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace,
-                    block_table=block_table,
-                    cu_seq_lens=chunk.cu_seq_lens_k,
-                    token_to_seq=chunk.token_to_seq,
-                    num_tokens=toks,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=k_scale,
-                    seq_starts=chunk.starts,
-                )
-            else:
-                ops.cp_gather_cache(
-                    src_cache=kv_c_and_k_pe_cache,
-                    dst=workspace,
-                    block_table=block_table,
-                    cu_seq_lens=chunk.cu_seq_lens_k,
-                    batch_size=chunk.req_end - chunk.req_start,
-                    seq_starts=chunk.starts,
-                )
-
-            # Slicing the latent part from the packed latent+RoPE cache keeps
-            # the full cache-entry row stride. FP8 linear kernels require
-            # contiguous rows and would otherwise read them at wrong offsets.
-            kv_c = workspace[:toks, : self.kv_lora_rank].contiguous()
-            weight_dtype = (
-                self.kv_b_proj.weight.dtype
-                if hasattr(self.kv_b_proj, "weight")
-                else self.kv_b_proj.params_dtype
-            )
-            if (
-                use_fp8_prefill or weight_dtype != current_platform.fp8_dtype()
-            ) and weight_dtype != torch.uint8:
-                kv_c = kv_c.to(weight_dtype)
-            k_pe_chunk = workspace[:toks, self.kv_lora_rank :].unsqueeze(1)
-            kv_nope = self.kv_b_proj(kv_c)[0].view(
-                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-            )
-            if use_fp8_prefill:
-                kv_nope = kv_nope.to(prefill.q_data_type)
-                k_pe_chunk = k_pe_chunk.to(prefill.q_data_type)
-            k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-            k = self._concat_k_nope_k_pe(k_nope, k_pe_chunk)
-            chunk_output = prefill.prefill_backend.run_sliding_window(
-                q=q[chunk.query_start : chunk.query_end],
-                k=k,
-                v=v,
-                cu_seq_lens_q=chunk.cu_seq_lens_q,
-                cu_seq_lens_k=chunk.cu_seq_lens_k,
-                max_seq_len_q=chunk.max_seq_len_q,
-                max_seq_len_k=chunk.max_seq_len_k,
-                sliding_window=self.sliding_window,
-            )
-            output[chunk.query_start : chunk.query_end].copy_(
-                chunk_output[..., : self.v_head_dim]
-            )
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert kv_c_and_k_pe_cache.numel() > 0
-        assert attn_metadata.decode is not None
-        if isinstance(q, tuple):
-            q = torch.cat(q, dim=-1)
-
-        decode = attn_metadata.decode
-        assert isinstance(decode, Dots3NoteDecodeMetadata)
-        return self._forward_swa_mqa(
-            q,
-            kv_c_and_k_pe_cache,
-            decode,
-            layer._k_scale,
-        )
 
 
 class Dots3NotePaddedSparseBackend(FlashAttnMLASparseBackend):

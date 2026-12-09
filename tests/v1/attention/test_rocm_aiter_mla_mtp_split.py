@@ -4,6 +4,7 @@
 import math
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -17,9 +18,9 @@ if not current_platform.is_rocm():
 from vllm.triton_utils import triton  # noqa: E402
 from vllm.v1.attention.backends.mla import rocm_aiter_mla  # noqa: E402
 from vllm.v1.attention.backends.mla.rocm_aiter_mla import (  # noqa: E402
+    AiterMLABackend,
     AiterMLAHelper,
     AiterMLAImpl,
-    AiterMLAMetadataBuilder,
 )
 from vllm.v1.attention.ops.dcp import (  # noqa: E402
     CPTritonContext,
@@ -155,7 +156,8 @@ def _builder(
         ),
         _mtp_decode_qlen=mtp_decode_qlen,
         _varlen_decode_qlen=0,
-        _uniform_padded_mtp_qo_len=(AiterMLAMetadataBuilder._uniform_padded_mtp_qo_len),
+        _varlen_rows=None,
+        _uniform_padded_mtp_qo_len=(AiterMLABackend._uniform_padded_mtp_qo_len),
         _use_persistent_metadata=False,
         kernel_block_size=kernel_block_size,
         _flat_index_steps=(kernel_block_size, 1),
@@ -193,45 +195,49 @@ def _builder(
     # Bound to the stub rather than faked: the verify flatten's per-row view is
     # part of what _build_decode is being tested for.
     stub._build_dcp_verify_row_view = (
-        AiterMLAMetadataBuilder._build_dcp_verify_row_view.__get__(stub)
+        AiterMLABackend._build_dcp_verify_row_view.__get__(stub)
     )
     stub._fill_dcp_verify_page_table = (
-        AiterMLAMetadataBuilder._fill_dcp_verify_page_table.__get__(stub)
+        AiterMLABackend._fill_dcp_verify_page_table.__get__(stub)
     )
-    stub._flat_page_index_steps = (
-        AiterMLAMetadataBuilder._flat_page_index_steps.__get__(stub)
-    )
+    stub._flat_page_index_steps = AiterMLABackend._flat_page_index_steps.__get__(stub)
     return stub
 
 
+def _decode_step(decode, causal):
+    """An AiterMLABackend holding only the step state forward_mqa reads."""
+    step = object.__new__(AiterMLABackend)
+    step.decode = decode
+    step.causal = causal
+    return step
+
+
 def test_backend_declares_uniform_batch_support():
-    # UNIFORM/UNIFORM_BATCH is unconditional: MTP yields uniform qlen>1 and
-    # non-MTP yields qlen==1, both uniform batches.
+    # UNIFORM/UNIFORM_BATCH is unconditional without adaptive verification: MTP
+    # yields uniform qlen>1 and non-MTP yields qlen==1, both uniform batches.
+    backend: Any = object.__new__(AiterMLABackend)
+    backend._varlen_verify = False
+    assert backend._query_len_support() == rocm_aiter_mla.QueryLenSupport.UNIFORM
     assert (
-        AiterMLAMetadataBuilder.query_len_support
-        == rocm_aiter_mla.QueryLenSupport.UNIFORM
-    )
-    assert (
-        AiterMLAMetadataBuilder._cudagraph_support
+        backend.get_cudagraph_support()
         == rocm_aiter_mla.AttentionCGSupport.UNIFORM_BATCH
     )
 
 
 @pytest.mark.parametrize("causal", [True, False])
-def test_build_hands_common_causal_flag_to_aiter_builder(monkeypatch, causal):
+def test_prepare_hands_common_causal_flag_to_build_decode(monkeypatch, causal):
     seen = []
 
-    def fake_common_build(self, *args):
+    def fake_common_prepare(self, *args):
         seen.append(self._decode_causal)
-        return SimpleNamespace(decode=None, prefill=None)
+        self.prefill = None
+        self.decode = None
 
-    monkeypatch.setattr(
-        rocm_aiter_mla.MLACommonMetadataBuilder, "build", fake_common_build
-    )
-    builder = object.__new__(AiterMLAMetadataBuilder)
-    builder._fp8_prefill_enabled = False
+    monkeypatch.setattr(rocm_aiter_mla.MLACommonBackend, "prepare", fake_common_prepare)
+    backend: Any = object.__new__(AiterMLABackend)
+    backend._fp8_ps_buffers = None
 
-    builder.build(0, SimpleNamespace(causal=causal))
+    backend.prepare(SimpleNamespace(causal=causal))
 
     assert seen == [causal]
 
@@ -326,7 +332,7 @@ def test_dcp_fp8_verify_build_uses_segmented(monkeypatch):
     qlen = 4
     monkeypatch.setattr(rocm_aiter_mla, "_segmented_mla_decode_supported", lambda: True)
 
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         _builder(
             mtp_decode_qlen=qlen,
             dcp_world_size=2,
@@ -349,7 +355,7 @@ def test_dcp_fp8_verify_build_uses_segmented(monkeypatch):
 def _cprr_decode_batch(builder, *, qlen: int, num_reqs: int = 1):
     seq_lens = torch.full((num_reqs,), 16, dtype=torch.int32)
     query_start_loc = torch.arange(0, (num_reqs + 1) * qlen, qlen, dtype=torch.int32)
-    return AiterMLAMetadataBuilder._build_decode(
+    return AiterMLABackend._build_decode(
         builder,
         block_table_tensor=torch.zeros(num_reqs, 8, dtype=torch.int32),
         seq_lens_device=seq_lens,
@@ -539,11 +545,11 @@ def test_non_causal_dcp_block_bypasses_cprr_in_forward(monkeypatch):
         cp_rank=0,
         min_kv_seq_len=1,
     )
-    attn_metadata = SimpleNamespace(decode=decode, causal=False, work_meta_data=None)
+    step = _decode_step(decode, causal=False)
     layer = SimpleNamespace(_q_scale=torch.tensor(1.0), _k_scale=torch.tensor(1.0))
     q = torch.zeros(4, 96, 576, dtype=torch.bfloat16)
 
-    output, lse = impl.forward_mqa(q, torch.zeros(1, 1, 576), attn_metadata, layer)
+    output, lse = step.forward_mqa(layer, impl, q, torch.zeros(1, 1, 576))
 
     assert captured["q_heads"] == 96
     assert captured["kwargs"]["causal"] is False
@@ -604,11 +610,11 @@ def test_single_token_dcp_decode_returns_unpadded_lse(monkeypatch):
         padded_num_heads=0,
         g_kv_indptr=None,
     )
-    attn_metadata = SimpleNamespace(decode=decode, causal=True, work_meta_data=None)
+    step = _decode_step(decode, causal=True)
     layer = SimpleNamespace(_q_scale=torch.tensor(1.0), _k_scale=torch.tensor(1.0))
 
     q = torch.zeros(num_tokens, decode_heads, head_dim, dtype=torch.bfloat16)
-    output, lse = impl.forward_mqa(q, torch.zeros(1, 1, head_dim), attn_metadata, layer)
+    output, lse = step.forward_mqa(layer, impl, q, torch.zeros(1, 1, head_dim))
 
     assert captured["return_lse"] is True
     # aiter is handed the padded head count, but both results come back at the
@@ -747,11 +753,11 @@ def test_padded_plain_decode_unpads_output_and_lse(monkeypatch):
         triton_verify_num_kv_splits=0,
         g_kv_indptr=None,
     )
-    attn_metadata = SimpleNamespace(decode=decode, causal=True, work_meta_data=None)
+    step = _decode_step(decode, causal=True)
     layer = SimpleNamespace(_q_scale=torch.tensor(1.0), _k_scale=torch.tensor(1.0))
     q = torch.randn(num_tokens, decode_heads, head_dim)
 
-    output, lse = impl.forward_mqa(q, torch.zeros(1, 1, head_dim), attn_metadata, layer)
+    output, lse = step.forward_mqa(layer, impl, q, torch.zeros(1, 1, head_dim))
 
     assert captured["q_heads"] == 64
     assert lse is not None
@@ -968,7 +974,7 @@ def test_segmented_dcp_verify_matches_causal_attention(monkeypatch):
             dcp_verify=view,
             attn_out_dtype=torch.bfloat16,
         )
-        attn_metadata = SimpleNamespace(decode=decode, causal=True)
+        step = _decode_step(decode, causal=True)
         impl = object.__new__(AiterMLAImpl)
         impl.num_heads = num_heads // dcp_world_size
         impl.dcp_world_size = dcp_world_size
@@ -978,9 +984,7 @@ def test_segmented_dcp_verify_matches_causal_attention(monkeypatch):
         impl.scale = sm_scale
         layer = SimpleNamespace(_k_scale=torch.tensor(kv_scale, device=device))
 
-        partials.append(
-            impl.forward_mqa((q_nope, q_pe), kv_cache, attn_metadata, layer)
-        )
+        partials.append(step.forward_mqa(layer, impl, (q_nope, q_pe), kv_cache))
 
     output, lse = partials[0]
     assert lse is not None
@@ -1079,7 +1083,7 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
         )
         return tuple((1, torch.int32) for _ in range(6))
 
-    def init_common_builder(self, *args, **kwargs):
+    def init_common_backend(self, *args, **kwargs):
         self.num_heads = num_heads
         self.q_data_type = config.model_config.dtype
         self.mla_dims = SimpleNamespace(
@@ -1091,13 +1095,11 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
         self.dcp_world_size = 1
         self.cp_kv_cache_interleave_size = 1
         self.non_causal_multi_token_decode = False
-        # Mirror what _init_reorder_batch_threshold would have left behind: the
+        # Mirror the decode_threshold the common __init__ would have left: the
         # metadata is sized from the routing threshold, so a stub that skips it
         # would size for qlen=1 and hide the very mismatch this test covers.
         spec = config.speculative_config
-        self.reorder_batch_threshold = (
-            1 if spec is None else 1 + spec.num_speculative_tokens
-        )
+        self.decode_threshold = 1 if spec is None else 1 + spec.num_speculative_tokens
 
     monkeypatch.setitem(
         sys.modules,
@@ -1111,9 +1113,9 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
         ),
     )
     monkeypatch.setattr(
-        rocm_aiter_mla.MLACommonMetadataBuilder,
+        rocm_aiter_mla.MLACommonBackend,
         "__init__",
-        init_common_builder,
+        init_common_backend,
     )
     monkeypatch.setattr(rocm_aiter_mla, "_fp8_mla_prefill_supported", lambda: False)
     monkeypatch.setattr(rocm_aiter_mla, "is_aiter_found_and_supported", lambda: True)
@@ -1153,7 +1155,7 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
     )
     # A group without its own format falls back to the global one.
     fp8_group = (group_cache_dtype or global_cache_dtype).startswith("fp8")
-    builder = AiterMLAMetadataBuilder(
+    builder = AiterMLABackend(
         kv_cache_spec=SimpleNamespace(
             block_size=1,
             dtype=torch.uint8 if fp8_group else torch.bfloat16,
@@ -1176,13 +1178,13 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
             "is_sparse": False,
             "fast_mode": True,
         }
-        for qlen in range(1, builder.reorder_batch_threshold + 1)
+        for qlen in range(1, builder.decode_threshold + 1)
     ]
     assert builder._mla_q_dtype == q_dtype
     assert builder._mla_kv_dtype == kv_dtype
     assert builder._kv_cache_dtype_str == ("fp8" if fp8_group else group_cache_dtype)
 
-    builder.dcp_world_size = 2
+    monkeypatch.setattr(builder, "dcp_world_size", 2)
     chunk = object()
     rows = torch.tensor([0], dtype=torch.int64)
     build_rows = mock.Mock(return_value=rows)
@@ -1192,21 +1194,18 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
         "_supports_fused_dcp_prefill_config",
         mock.Mock(side_effect=AssertionError("Support must be cached at init")),
     )
-    monkeypatch.setattr(
-        rocm_aiter_mla.MLACommonMetadataBuilder,
-        "build",
-        lambda *args: SimpleNamespace(
-            prefill=SimpleNamespace(
-                chunked_context=SimpleNamespace(chunks=[chunk]),
-                block_table=torch.empty(0),
-            ),
-            decode=None,
-            dcp_context_row_indices=None,
-        ),
-    )
+
+    def fake_common_prepare(self, *args):
+        self.prefill = SimpleNamespace(
+            chunked_context=SimpleNamespace(chunks=[chunk]),
+            block_table=torch.empty(0),
+        )
+        self.decode = None
+
+    monkeypatch.setattr(rocm_aiter_mla.MLACommonBackend, "prepare", fake_common_prepare)
     for _ in range(2):
-        metadata = builder.build(0, SimpleNamespace(causal=True))
-        assert metadata.dcp_context_row_indices == ([rows] if needs_row_map else None)
+        builder.prepare(SimpleNamespace(causal=True))
+        assert builder.dcp_context_row_indices == ([rows] if needs_row_map else None)
     assert build_rows.call_args_list == (
         [mock.call(chunk, torch.device("cpu"))] * 2 if needs_row_map else []
     )
@@ -1215,7 +1214,7 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
 def test_builder_sizes_metadata_for_every_decode_qlen(monkeypatch):
     """Size the persistent metadata for the largest need of any served qlen.
 
-    The builder serves every qlen up to reorder_batch_threshold (a DSpark draft
+    The backend serves every qlen up to decode_threshold (a DSpark draft
     runs k-token blocks under a k + 1 threshold). On gfx950, aiter tiles a bf16
     block of fewer than 128 packed rows by 64, so 16 heads x 7 tokens needs
     twice the buffers of 16 heads x 8 tokens.
@@ -1243,7 +1242,7 @@ def test_builder_sizes_metadata_for_every_decode_qlen(monkeypatch):
             (2 * work, torch.int32),
         )
 
-    def init_common_builder(self, *args, **kwargs):
+    def init_common_backend(self, *args, **kwargs):
         self.num_heads = 16
         self.q_data_type = torch.bfloat16
         self.mla_dims = SimpleNamespace(
@@ -1255,7 +1254,7 @@ def test_builder_sizes_metadata_for_every_decode_qlen(monkeypatch):
         self.dcp_world_size = 1
         self.cp_kv_cache_interleave_size = 1
         self.non_causal_multi_token_decode = False
-        self.reorder_batch_threshold = 8
+        self.decode_threshold = 8
 
     monkeypatch.setitem(
         sys.modules,
@@ -1266,7 +1265,7 @@ def test_builder_sizes_metadata_for_every_decode_qlen(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        rocm_aiter_mla.MLACommonMetadataBuilder, "__init__", init_common_builder
+        rocm_aiter_mla.MLACommonBackend, "__init__", init_common_backend
     )
     monkeypatch.setattr(rocm_aiter_mla, "_fp8_mla_prefill_supported", lambda: False)
     monkeypatch.setattr(rocm_aiter_mla, "is_aiter_found_and_supported", lambda: True)
@@ -1292,7 +1291,7 @@ def test_builder_sizes_metadata_for_every_decode_qlen(monkeypatch):
             static_forward_context={},
         ),
     )
-    builder = AiterMLAMetadataBuilder(
+    builder = AiterMLABackend(
         kv_cache_spec=SimpleNamespace(
             block_size=1, dtype=torch.bfloat16, cache_dtype_str="auto"
         ),
@@ -1340,7 +1339,7 @@ def test_builder_sizes_metadata_for_the_padded_head_count(
     def query(heads, qlen, q_dtype, kv_dtype, *, v_head_dim, return_lse, causal):
         return SimpleNamespace(native=heads == native_heads, supported=True)
 
-    def init_common_builder(self, *args, **kwargs):
+    def init_common_backend(self, *args, **kwargs):
         self.num_heads = 48
         self.q_data_type = torch.bfloat16
         self.mla_dims = SimpleNamespace(
@@ -1352,7 +1351,7 @@ def test_builder_sizes_metadata_for_the_padded_head_count(
         self.dcp_world_size = 1
         self.cp_kv_cache_interleave_size = 1
         self.non_causal_multi_token_decode = False
-        self.reorder_batch_threshold = 2
+        self.decode_threshold = 2
 
     monkeypatch.setitem(
         sys.modules,
@@ -1364,7 +1363,7 @@ def test_builder_sizes_metadata_for_the_padded_head_count(
         ),
     )
     monkeypatch.setattr(
-        rocm_aiter_mla.MLACommonMetadataBuilder, "__init__", init_common_builder
+        rocm_aiter_mla.MLACommonBackend, "__init__", init_common_backend
     )
     monkeypatch.setattr(rocm_aiter_mla, "_fp8_mla_prefill_supported", lambda: False)
     monkeypatch.setattr(rocm_aiter_mla, "is_aiter_found_and_supported", lambda: True)
@@ -1390,7 +1389,7 @@ def test_builder_sizes_metadata_for_the_padded_head_count(
             static_forward_context={},
         ),
     )
-    builder = AiterMLAMetadataBuilder(
+    builder = AiterMLABackend(
         kv_cache_spec=SimpleNamespace(
             block_size=1, dtype=torch.bfloat16, cache_dtype_str="auto"
         ),
@@ -1416,7 +1415,7 @@ def test_mtp_decode_qlen4_keeps_uniform_rows_with_metadata(monkeypatch):
         rocm_aiter_mla, "_expand_page_indices_kernel", _NoOpTritonKernel()
     )
 
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         _builder(mtp_decode_qlen=4),
         block_table_tensor=torch.arange(16, dtype=torch.int32).view(2, 8),
         seq_lens_device=torch.tensor([7, 5], dtype=torch.int32),
@@ -1462,7 +1461,7 @@ def test_min_kv_seq_len_ignores_cudagraph_padding_rows(monkeypatch):
         [0, mtp_qlen] + [mtp_qlen] * (num_reqs - 1), dtype=torch.int32
     )
 
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         _builder(
             mtp_decode_qlen=mtp_qlen,
             has_full_cudagraphs=True,
@@ -1518,7 +1517,7 @@ def test_full_cudagraph_padded_uniform_mtp_synthesizes_decode_indptr(
         has_full_cudagraphs=True,
         max_decode_rows=4,
     )
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         builder,
         block_table_tensor=torch.arange(16, dtype=torch.int32).view(2, 8),
         seq_lens_device=seq_lens,
@@ -1565,21 +1564,14 @@ def _full_graph_builder(device, mtp_qlen, max_reqs, *, varlen, fused):
         builder._graph_seq_lens = builder.paged_kv_indptr[:max_reqs].clone()
         builder._decode_indptr_block = triton.next_power_of_2(max_reqs + 1)
     if varlen:
-        row_ids = torch.arange(max_reqs * mtp_qlen, device=device)
         builder._varlen_decode_qlen = mtp_qlen
-        builder._varlen_right_align = AiterMLAMetadataBuilder.__dict__[
+        builder._varlen_right_align = AiterMLABackend.__dict__[
             "_varlen_right_align"
         ].__get__(builder)
-        builder._varlen_row_req = row_ids // mtp_qlen
-        builder._varlen_row_pos = row_ids % mtp_qlen
-        builder._varlen_row_ids = row_ids
-        builder._varlen_q_rows = torch.zeros_like(row_ids)
-        builder._varlen_o_rows = torch.zeros(
-            row_ids.numel() + 1, dtype=torch.int64, device=device
+        builder._varlen_rows = AiterMLABackend._alloc_varlen_rows(
+            max_reqs * mtp_qlen, mtp_qlen, device
         )
-        builder._fill_varlen_rows = AiterMLAMetadataBuilder._fill_varlen_rows.__get__(
-            builder
-        )
+        builder._fill_varlen_rows = AiterMLABackend._fill_varlen_rows.__get__(builder)
     return builder
 
 
@@ -1590,7 +1582,7 @@ def _full_graph_build_decode(builder, device, mtp_qlen, qo_lens, dcp_tot=False):
     query_start_loc[1:] = qo_lens_t.cumsum(0)
     seq_lens = torch.where(qo_lens_t > 0, 1000 + 37 * qo_lens_t.cumsum(0), 0)
     seq_lens = seq_lens.to(dtype=torch.int32, device=device)
-    return AiterMLAMetadataBuilder._build_decode(
+    return AiterMLABackend._build_decode(
         builder,
         block_table_tensor=torch.zeros(num_reqs, 64, dtype=torch.int32, device=device),
         seq_lens_device=seq_lens,
@@ -1768,7 +1760,7 @@ def test_decode_expands_kernel_block_page_indices(monkeypatch):
         dtype=torch.int32,
     )
 
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         _builder(
             mtp_decode_qlen=1,
             kernel_block_size=kernel_block_size,
@@ -1867,7 +1859,7 @@ def test_persistent_metadata_gate(
     query_start_loc = torch.arange(
         0, (num_reqs + 1) * qo_len, step=qo_len, dtype=torch.int32
     )
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         _builder(
             mtp_decode_qlen=mtp_decode_qlen,
             num_heads=num_heads,
@@ -1937,7 +1929,7 @@ def test_persistent_metadata_gate_without_gluon_build(
     query_start_loc = torch.arange(
         0, (num_reqs + 1) * qo_len, step=qo_len, dtype=torch.int32
     )
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         _builder(
             mtp_decode_qlen=qo_len,
             num_heads=num_heads,
@@ -1978,7 +1970,7 @@ def _build_non_causal(
     builder._decode_causal = False
     if padded_num_heads is not None:
         builder._padded_decode_num_heads = padded_num_heads
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         builder,
         block_table_tensor=torch.arange(16, dtype=torch.int32).view(2, 8),
         seq_lens_device=torch.tensor([7, 5], dtype=torch.int32),
@@ -2105,15 +2097,19 @@ def test_varlen_cudagraph_bound_follows_adaptive_verification(monkeypatch):
     monkeypatch.setattr(rocm_aiter_mla, "_asm_dcp_verify_configured", lambda *a: True)
     for route in ("_segmented_dcp_verify_supported", "_triton_dcp_verify_supported"):
         monkeypatch.setattr(rocm_aiter_mla, route, lambda *a: False)
-    bound = AiterMLAMetadataBuilder.get_varlen_cudagraph_max_query_len
-    assert bound(_adaptive_config(), SimpleNamespace()) == 8
-    assert bound(_adaptive_config(adaptive=False), SimpleNamespace()) is None
-    assert bound(_adaptive_config(dcp=8), SimpleNamespace()) == 8
-    assert bound(_adaptive_config(dcp=8, cp_interleave=2), SimpleNamespace()) is None
-    assert (
-        bound(_adaptive_config(dcp=8, num_speculative_tokens=1), SimpleNamespace())
-        is None
-    )
+
+    def bound(config):
+        # The fields AiterMLABackend.__init__ derives the bound from.
+        backend: Any = object.__new__(AiterMLABackend)
+        backend.vllm_config = config
+        backend._varlen_verify = rocm_aiter_mla._adaptive_varlen_verify_enabled(config)
+        return backend.get_varlen_cudagraph_max_query_len()
+
+    assert bound(_adaptive_config()) == 8
+    assert bound(_adaptive_config(adaptive=False)) is None
+    assert bound(_adaptive_config(dcp=8)) == 8
+    assert bound(_adaptive_config(dcp=8, cp_interleave=2)) is None
+    assert bound(_adaptive_config(dcp=8, num_speculative_tokens=1)) is None
 
 
 def test_backend_rejects_unsupported_adaptive_dcp(monkeypatch):
@@ -2166,21 +2162,16 @@ def test_dcp_varlen_right_aligns_rows_and_keeps_lengths(monkeypatch):
         asm_dcp_verify=True,
         supports_segmented_dcp_verify=True,
     )
-    rows = torch.arange(num_reqs * width, dtype=torch.int64)
     builder._varlen_decode_qlen = width
-    builder._varlen_right_align = AiterMLAMetadataBuilder.__dict__[
+    builder._varlen_right_align = AiterMLABackend.__dict__[
         "_varlen_right_align"
     ].__get__(builder)
-    builder._varlen_row_req = rows // width
-    builder._varlen_row_pos = rows % width
-    builder._varlen_row_ids = rows
-    builder._varlen_q_rows = torch.zeros_like(rows)
-    builder._varlen_o_rows = torch.zeros(num_reqs * width + 1, dtype=torch.int64)
-    builder._fill_varlen_rows = AiterMLAMetadataBuilder._fill_varlen_rows.__get__(
-        builder
+    builder._varlen_rows = AiterMLABackend._alloc_varlen_rows(
+        num_reqs * width, width, torch.device("cpu")
     )
+    builder._fill_varlen_rows = AiterMLABackend._fill_varlen_rows.__get__(builder)
 
-    metadata = AiterMLAMetadataBuilder._build_decode(
+    metadata = AiterMLABackend._build_decode(
         builder,
         block_table_tensor=torch.arange(num_reqs * 8, dtype=torch.int32).view(-1, 8),
         seq_lens_device=torch.tensor([5, 3, 2, 0], dtype=torch.int32),

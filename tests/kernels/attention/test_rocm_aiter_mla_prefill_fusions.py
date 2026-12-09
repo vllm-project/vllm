@@ -3,9 +3,9 @@
 """Tests for the ROCm AITER MLA prefill fusions.
 
 The fused chunked-context gather (`gather_kv_b_proj` fed with the per-token
-KV indices the metadata builder expands) and the fused `[k_nope | k_pe]`
-concat are each checked against the unfused `MLACommonImpl` path, using the
-production builder and a bare `AiterMLAImpl`.
+KV indices the backend expands in prepare) and the fused `[k_nope | k_pe]`
+concat are each checked against the unfused `MLACommonBackend` path, using the
+production backend and a bare `AiterMLAImpl`.
 """
 
 import math
@@ -116,8 +116,8 @@ def _make_impl(device: torch.device):
     return impl
 
 
-def _build_metadata(context_lens: list[int], device: torch.device):
-    """Run the production builder; returns (metadata, num_blocks)."""
+def _prepare_backend(context_lens: list[int], device: torch.device):
+    """Run the production backend's prepare; returns (backend, num_blocks)."""
     from tests.v1.attention.utils import (
         BatchSpec,
         create_common_attn_metadata,
@@ -125,9 +125,7 @@ def _build_metadata(context_lens: list[int], device: torch.device):
     )
     from vllm.config.vllm import set_current_vllm_config
     from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
-    from vllm.v1.attention.backends.mla.rocm_aiter_mla import (
-        AiterMLAMetadataBuilder,
-    )
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla import AiterMLABackend
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     seq_lens = [context + QUERY_LEN for context in context_lens]
@@ -168,14 +166,13 @@ def _build_metadata(context_lens: list[int], device: torch.device):
     )
     batch_spec = BatchSpec(seq_lens=seq_lens, query_lens=[QUERY_LEN] * len(seq_lens))
     with set_current_vllm_config(vllm_config):
-        builder = AiterMLAMetadataBuilder(spec, ["placeholder"], vllm_config, device)
-        common_attn_metadata = create_common_attn_metadata(
-            batch_spec, BLOCK_SIZE, device, arange_block_indices=True
+        backend = AiterMLABackend(spec, ["placeholder"], vllm_config, device)
+        backend.prepare(
+            create_common_attn_metadata(
+                batch_spec, BLOCK_SIZE, device, arange_block_indices=True
+            )
         )
-        metadata = builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-    return metadata, num_blocks
+    return backend, num_blocks
 
 
 def _reference_chunk_kv_indices(prefill, chunk) -> torch.Tensor:
@@ -198,9 +195,9 @@ def _reference_chunk_kv_indices(prefill, chunk) -> torch.Tensor:
 @requires_gfx950
 @pytest.mark.parametrize("context_lens", [SINGLE_CHUNK_CONTEXTS, MULTI_CHUNK_CONTEXTS])
 def test_context_chunk_kv_indices_follow_the_block_table(context_lens):
-    """The builder's per-token indices match a block-table walk per chunk."""
+    """The backend's per-token indices match a block-table walk per chunk."""
     device = torch.device("cuda")
-    metadata, _ = _build_metadata(context_lens, device)
+    metadata, _ = _prepare_backend(context_lens, device)
     chunks = metadata.prefill.chunked_context.chunks
     kv_indices = metadata.context_chunk_kv_indices
 
@@ -220,11 +217,11 @@ def test_fused_prefill_context_matches_unfused(
     context_lens, expected_chunks, monkeypatch
 ):
     """gather_kv_b_proj + LSE merge reproduce the gather -> GEMM -> copy path."""
-    from vllm.model_executor.layers.attention.mla_attention import MLACommonImpl
+    from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 
     torch.manual_seed(0)
     device = torch.device("cuda")
-    metadata, num_blocks = _build_metadata(context_lens, device)
+    metadata, num_blocks = _prepare_backend(context_lens, device)
     assert len(metadata.prefill.chunked_context.chunks) == expected_chunks
 
     impl = _make_impl(device)
@@ -250,10 +247,10 @@ def test_fused_prefill_context_matches_unfused(
 
     monkeypatch.setattr(aiter_gather, "gather_kv_b_proj", counted)
 
-    output, lse = impl._compute_prefill_context(q, kv_cache, metadata, k_scale)
+    output, lse = metadata._compute_prefill_context(impl, q, kv_cache, k_scale)
     assert launches == expected_chunks
-    expected_output, expected_lse = MLACommonImpl._compute_prefill_context(
-        impl, q, kv_cache, metadata, k_scale
+    expected_output, expected_lse = MLACommonBackend._compute_prefill_context(
+        metadata, impl, q, kv_cache, k_scale
     )
 
     torch.testing.assert_close(output, expected_output, atol=ATOL, rtol=RTOL)

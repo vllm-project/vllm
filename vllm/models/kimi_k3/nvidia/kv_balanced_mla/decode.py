@@ -26,8 +26,8 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import (
+        MLACommonBackend,
         MLACommonImpl,
-        MLACommonMetadata,
     )
     from vllm.v1.attention.backend import AttentionLayer
 
@@ -137,7 +137,7 @@ class KvBalancedDecode:
         impl: "MLACommonImpl",
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
+        backend: "MLACommonBackend",
         layer: "AttentionLayer",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """`impl`'s `forward_mqa` on the kernel."""
@@ -146,9 +146,9 @@ class KvBalancedDecode:
                 "KIMI_K3_KV_BALANCED_MLA needs the packed FP8 query, got "
                 + ("a (q_nope, q_pe) tuple" if isinstance(q, tuple) else str(q.dtype))
             )
-        decode = attn_metadata.decode
-        requests = attn_metadata.num_decodes
-        tokens = attn_metadata.num_decode_tokens
+        decode = backend.decode
+        requests = backend.num_decodes
+        tokens = backend.num_decode_tokens
         assert decode is not None and requests > 0
         unsupported = [
             reason
@@ -180,7 +180,7 @@ class KvBalancedDecode:
                 "KIMI_K3_KV_BALANCED_MLA can't decode " + "; ".join(unsupported)
             )
         qlen = tokens // requests
-        causal = bool(attn_metadata.causal)
+        causal = bool(backend.causal)
         core = self._core(self.heads, qlen, causal)
         # The workspace manager raises for a micro-batch lane whose buffers were not
         # reserved before it was locked.

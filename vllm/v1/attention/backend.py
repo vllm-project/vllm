@@ -76,6 +76,19 @@ class LayerConfig:
     kv_sharing_target_layer_name: str | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class MLALayerConfig(LayerConfig):
+    q_lora_rank: int | None
+    kv_lora_rank: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    v_head_dim: int
+
+    @property
+    def qk_head_dim(self) -> int:
+        return self.qk_nope_head_dim + self.qk_rope_head_dim
+
+
 @dataclass(frozen=True, slots=True)
 class MultipleOf:
     base: int
@@ -1323,6 +1336,31 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     ) -> None:
         raise NotImplementedError
 
+    @classmethod
+    def from_layer_config(cls, config: MLALayerConfig, **kwargs: Any) -> Self:
+        """Build the impl of a layer from its config and the extra arguments the
+        layer passes on, such as `kv_b_proj`."""
+        alibi_slopes = config.alibi_slopes
+        return cls(
+            num_heads=config.num_heads,
+            head_size=config.head_size,
+            scale=config.scale,
+            num_kv_heads=config.num_kv_heads,
+            alibi_slopes=None if alibi_slopes is None else list(alibi_slopes),
+            sliding_window=config.sliding_window,
+            kv_cache_dtype=config.kv_cache_dtype,
+            logits_soft_cap=config.logits_soft_cap,
+            attn_type=config.attn_type,
+            kv_sharing_target_layer_name=config.kv_sharing_target_layer_name,
+            q_lora_rank=config.q_lora_rank,
+            kv_lora_rank=config.kv_lora_rank,
+            qk_nope_head_dim=config.qk_nope_head_dim,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            qk_head_dim=config.qk_head_dim,
+            v_head_dim=config.v_head_dim,
+            **kwargs,
+        )
+
     def forward_mha(
         self,
         q: torch.Tensor,
@@ -1334,10 +1372,10 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
     ) -> None:
-        """MHA-style prefill forward pass."""
+        """Deprecated: MHA-style prefill for a backend that still dispatches
+        through its metadata (legacy)."""
         raise NotImplementedError
 
-    @abstractmethod
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -1345,10 +1383,12 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         attn_metadata: T,
         layer: AttentionLayer,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """MQA-style decode forward pass."""
+        """Deprecated: MQA-style decode for a backend that still dispatches
+        through its metadata (legacy). Native backends run decode in
+        `MLACommonBackend.forward_mqa`."""
         raise NotImplementedError
 
-    def decode_query_padded_num_heads(self, attn_metadata: T) -> int | None:
+    def decode_query_padded_num_heads(self, backend: "AttentionBackend") -> int | None:
         """Head count forward_mqa pads this step's query to by repeating each
         head, so the caller may hand it the padded query directly; None when
         forward_mqa needs the unpadded query."""

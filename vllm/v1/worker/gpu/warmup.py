@@ -617,15 +617,13 @@ def run_kv_cache_sizing_warmup(
     )
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
-            MLACommonMetadataBuilder,
+            MLACommonBackend,
         )
 
         # Fill one chunked-context workspace, so the measured peak covers
         # up-projecting a prefix cache hit's context.
-        workspace_size = (
-            MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(
-                model_runner.vllm_config
-            )
+        workspace_size = MLACommonBackend.determine_chunked_prefill_workspace_size(
+            model_runner.vllm_config
         )
         with _measure_sizing_step(model_runner):
             run_context_prefill_warmup(

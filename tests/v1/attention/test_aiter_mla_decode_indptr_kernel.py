@@ -15,7 +15,7 @@ _STALE = 12345
 
 
 def _eager_reference(seq_lens, qo_lens, query_start_loc, pad, varlen, buf_len, w):
-    """The eager full-graph build in AiterMLAMetadataBuilder._build_decode."""
+    """The eager full-graph build in AiterMLABackend._build_decode."""
     n = seq_lens.numel()
     seq = seq_lens.clone()
     if varlen:
