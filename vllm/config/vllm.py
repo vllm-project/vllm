@@ -1393,8 +1393,9 @@ class VllmConfig:
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
             return
-        # SimpleCPUOffloadConnector copies blocks with cuMemcpyBatchAsync on the
-        # KV tensors' virtual addresses, for both its CPU and disk backends, and
+        # SimpleCPUOffloadConnector copies blocks with batched memcpys on the
+        # KV tensors' virtual addresses (cuMemcpyBatchAsync on CUDA,
+        # hipMemcpyBatchAsync on ROCm), for both its CPU and disk backends, and
         # pins only host memory. A VMM remap of the device pages is invisible to
         # it. Only the built-in class is exempt: MultiConnector and connectors
         # loaded through kv_connector_module_path are still rejected.

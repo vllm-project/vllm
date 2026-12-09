@@ -155,10 +155,16 @@ def test_kv_connector_rejects_expandable_segments(monkeypatch, kv_connector):
 @pytest.mark.parametrize(
     "extra_config", [{}, {"kv_offload_backend": "disk"}], ids=["cpu", "disk"]
 )
-def test_simple_cpu_offload_allows_expandable_segments(monkeypatch, extra_config):
-    """SimpleCPUOffloadConnector copies by virtual address and pins only host
+def test_simple_cpu_offload_allows_expandable_segments(
+    monkeypatch, tmp_path, extra_config
+):
+    """Admission only: config validation accepts SimpleCPUOffloadConnector
+    with expandable_segments. It copies by virtual address and pins only host
     memory, so a VMM remap of the device pages cannot leave it stale."""
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if extra_config.get("kv_offload_backend") == "disk":
+        # The connector itself requires disk_path for the disk backend.
+        extra_config = {**extra_config, "disk_path": str(tmp_path)}
     _build_config(
         kv_connector="SimpleCPUOffloadConnector", kv_connector_extra_config=extra_config
     )
