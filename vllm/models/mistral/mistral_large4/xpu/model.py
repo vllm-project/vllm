@@ -18,9 +18,7 @@ from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
-from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
-    Fp8BlockScaledMMLinearKernel,
-)
+from vllm.model_executor.kernels.linear.fp8.block_base import Fp8BlockLinearKernel
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -478,7 +476,7 @@ def use_ue8m0_activation_scales(
         return
     for module in model.modules():
         kernel = getattr(getattr(module, "quant_method", None), "fp8_linear", None)
-        if isinstance(kernel, Fp8BlockScaledMMLinearKernel):
+        if isinstance(kernel, Fp8BlockLinearKernel):
             kernel.quant_fp8.use_ue8m0 = True
 
 
