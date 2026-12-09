@@ -550,14 +550,15 @@ class RequestState:
         activation_scores = None
         if self.activation_score_chunks:
             activation_scores = np.concatenate(self.activation_score_chunks)
-            if delta:
-                self.activation_score_chunks.clear()
-            else:
+            if self.output_kind == RequestOutputKind.CUMULATIVE:
                 # Kept for the next output: publish a view that cannot be
                 # made writable.
                 activation_scores.flags.writeable = False
                 self.activation_score_chunks = [activation_scores]
                 activation_scores = activation_scores.view()
+            else:
+                # A final-only output is made once, when the request finishes.
+                self.activation_score_chunks.clear()
 
         # Concatenate routed experts on finish
         routed_experts = None

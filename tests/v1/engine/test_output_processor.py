@@ -2133,6 +2133,35 @@ def test_cumulative_activation_scores_are_read_only_snapshots():
     )
 
 
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+def test_unretained_activation_scores_stay_writable(output_kind):
+    """Only cumulative outputs are extended after they are published, so delta
+    and final-only outputs (the `LLM.generate` default) keep writable arrays."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(detokenize=False, output_kind=output_kind),
+        prompt=None,
+    )
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=[10],
+                new_activation_scores=np.array([[0.5, 0.25]], dtype=np.float32),
+                finish_reason=FinishReason.LENGTH,
+            )
+        ]
+    )
+
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    scores = output.outputs[0].activation_scores
+    scores[0, 0] = 9.0
+    np.testing.assert_array_equal(scores, [[9.0, 0.25]])
+
+
 def test_final_only_activation_scores_do_not_keep_received_messages():
     """Decoded score rows are views of the whole received message, which a
     FINAL_ONLY request would otherwise keep alive until it finishes."""
