@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import socket
 import threading
 from contextlib import nullcontext
 from copy import copy
@@ -34,6 +35,7 @@ def _make_connector(
     monkeypatch: pytest.MonkeyPatch,
     events: list[str],
     polls: bool = False,
+    parallel_config: ParallelConfig | None = None,
 ) -> ActiveKVConnector:
     backend = Mock()
     backend.supports_transfer_polling = polls
@@ -64,7 +66,8 @@ def _make_connector(
         kv_buffer_device="cpu",
     )
     vllm_config = SimpleNamespace(
-        kv_transfer_config=kv_config, parallel_config=ParallelConfig()
+        kv_transfer_config=kv_config,
+        parallel_config=parallel_config or ParallelConfig(),
     )
     connector = ActiveKVConnector(vllm_config, {})
     events.clear()
@@ -253,6 +256,38 @@ def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
     assert report.finished_recving == {"a"}
     assert not stranger.poll(0)
     stranger.close(linger=0)
+
+
+def test_reports_reach_the_engine_core_over_ipv6(monkeypatch: pytest.MonkeyPatch):
+    """Across nodes, workers bind their ends on VLLM_HOST_IP, which may be an
+    IPv6 address."""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        pytest.skip("IPv6 loopback is not available")
+    monkeypatch.setenv("VLLM_HOST_IP", "::1")
+    connector = _make_connector(
+        monkeypatch,
+        [],
+        polls=True,
+        parallel_config=ParallelConfig(
+            nnodes=2, tensor_parallel_size=2, distributed_executor_backend="mp"
+        ),
+    )
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    backend.get_transfer_results.side_effect = None
+    backend.get_transfer_results.return_value = KVConnectorTransferResults(
+        finished_recving={"a"}
+    )
+    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
+    assert address is not None and address.startswith("tcp://[::1]:")
+    channel = KVConnectorChannelReceiver([address], _ENGINE_ID)
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+
+    [report] = channel.take(connector.poll())
+    assert report.finished_recving == {"a"}
 
 
 def test_close_ends_the_receiver_thread(monkeypatch: pytest.MonkeyPatch):

@@ -12,10 +12,10 @@ sent up to its step, so an output that never reaches the scheduler delays its
 reports only until the next output.
 
 Each worker binds a ROUTER socket that sends only to the engine core's
-routing id, and the engine core connects one DEALER socket with that id to the
-addresses the workers report. As with the worker response queue, a process
-only decodes messages from connections it opened, and other peers that connect
-to a worker receive nothing.
+routing id, and the engine core connects a DEALER socket with that id to each
+address the workers report. As with the worker response queue, a process only
+decodes messages from connections it opened, and other peers that connect to a
+worker receive nothing.
 """
 
 import pickle
@@ -146,33 +146,42 @@ class KVConnectorChannelReceiver:
 
     def __init__(self, worker_addresses: list[str], engine_id: bytes):
         self._ctx = zmq.Context()
-        # Only the receiver thread uses the socket once it starts.
-        socket = self._ctx.socket(zmq.DEALER)
-        socket.setsockopt(zmq.ROUTING_ID, engine_id)
-        # Each new connection sends an empty message, which tells the worker
-        # that it can send.
-        socket.setsockopt(zmq.PROBE_ROUTER, 1)
-        socket.setsockopt(zmq.RCVHWM, 0)
-        socket.setsockopt(zmq.LINGER, 0)
-        for address in worker_addresses:
-            socket.connect(address)
+        # Only the receiver thread uses the sockets once it starts. Each new
+        # connection sends an empty message, which tells the worker that it
+        # can send.
+        sockets = [
+            make_zmq_socket(
+                self._ctx,
+                address,
+                zmq.DEALER,
+                bind=False,
+                identity=engine_id,
+                linger=0,
+                probe_router=True,
+            )
+            for address in worker_addresses
+        ]
         self._incoming = queue.SimpleQueue[KVReport]()
         self._streams = KVReportStreams()
         threading.Thread(
-            target=self._run, args=(socket,), daemon=True, name="KVConnectorChannel"
+            target=self._run, args=(sockets,), daemon=True, name="KVConnectorChannel"
         ).start()
 
-    def _run(self, socket: zmq.Socket) -> None:
-        while True:
-            try:
-                report = KVReport(*pickle.loads(socket.recv(copy=False).buffer))
-            except zmq.ContextTerminated:
+    def _run(self, sockets: list[zmq.Socket]) -> None:
+        poller = zmq.Poller()
+        for socket in sockets:
+            poller.register(socket, zmq.POLLIN)
+        try:
+            while True:
+                for socket, _ in poller.poll():
+                    message = socket.recv(copy=False)
+                    self._incoming.put(KVReport(*pickle.loads(message.buffer)))
+        except zmq.ContextTerminated:
+            for socket in sockets:
                 socket.close()
-                return
-            self._incoming.put(report)
 
     def close(self) -> None:
-        """Stop the receiver thread and close its socket."""
+        """Stop the receiver thread and close its sockets."""
         self._ctx.term()
 
     def take(self, fence: dict[int, int] | None = None) -> list[KVConnectorOutput]:

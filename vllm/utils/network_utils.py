@@ -354,6 +354,7 @@ def make_zmq_socket(
     identity: bytes | None = None,
     linger: int | None = None,
     router_handover: bool = False,
+    probe_router: bool = False,
     listener: socket.socket | None = None,
     heartbeat_ivl_ms: int | None = None,
     heartbeat_timeout_ms: int | None = None,
@@ -383,6 +384,10 @@ def make_zmq_socket(
     if socket_type == zmq.ROUTER and router_handover:
         # Let a new connection take over an identity left behind by a dead one.
         socket.setsockopt(zmq.ROUTER_HANDOVER, 1)
+
+    if probe_router:
+        # Each new connection starts with an empty message to the peer.
+        socket.setsockopt(zmq.PROBE_ROUTER, 1)
 
     if identity is not None:
         socket.setsockopt(zmq.IDENTITY, identity)
