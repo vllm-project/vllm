@@ -70,6 +70,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "NemotronLabsDiffusionConfig": (
         "vllm.transformers_utils.configs.nemotron_labs_diffusion"
     ),
+    "NexN3Config": "vllm.transformers_utils.configs.nex_n3",
     "OpenVLAConfig": "vllm.transformers_utils.configs.openvla",
     "OvisConfig": "vllm.transformers_utils.configs.ovis",
     "PixelShuffleSiglip2VisionConfig": "vllm.transformers_utils.configs.isaac",

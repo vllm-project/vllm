@@ -123,6 +123,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
     AttentionMetadataBuilder[DeepseekV4FlashMLAMetadata]
 ):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    metadata_cls: type[DeepseekV4FlashMLAMetadata] = DeepseekV4FlashMLAMetadata
 
     def __init__(
         self,
@@ -208,7 +209,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
         if self.compress_ratio == 128:
             c128a_fields = self._build_c128a_metadata(cm, req_id_per_token)
 
-        return DeepseekV4FlashMLAMetadata(
+        return self.metadata_cls(
             num_reqs=cm.num_reqs,
             max_query_len=cm.max_query_len,
             max_seq_len=cm.max_seq_len,
@@ -224,6 +225,15 @@ class DeepseekV4SparseMLAMetadataBuilder(
             ),
             c128a_decode_topk_lens=c128a_fields.get("c128a_decode_topk_lens"),
             c128a_prefill_topk_indices=c128a_fields.get("c128a_prefill_topk_indices"),
+        )
+
+    def _get_c128a_topk_width(self, cm: CommonAttentionMetadata) -> int:
+        return min(
+            max(
+                triton.next_power_of_2(max(cm.max_seq_len // self.compress_ratio, 1)),
+                _C128A_TOPK_ALIGNMENT,
+            ),
+            self.c128a_max_compressed,
         )
 
     def _build_c128a_metadata(
@@ -250,13 +260,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
         assert cm.positions is not None, (
             "positions is required for C128A metadata build"
         )
-        active_topk_width = min(
-            max(
-                triton.next_power_of_2(max(cm.max_seq_len // self.compress_ratio, 1)),
-                _C128A_TOPK_ALIGNMENT,
-            ),
-            self.c128a_max_compressed,
-        )
+        active_topk_width = self._get_c128a_topk_width(cm)
         assert active_topk_width >= cm.max_seq_len // self.compress_ratio
         assert active_topk_width % _C128A_TOPK_ALIGNMENT == 0
         block_size = self.kv_cache_spec.block_size // self.compress_ratio

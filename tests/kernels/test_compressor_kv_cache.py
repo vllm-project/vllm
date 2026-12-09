@@ -3075,9 +3075,11 @@ def test_fused_kv_insert_indexer(
                 )
 
 
-@pytest.mark.parametrize("compress_ratio", [4, 128])
+@pytest.mark.parametrize("compress_ratio,block_size", [(4, 16), (128, 8), (128, 16)])
 @pytest.mark.parametrize("store_fp8", [False, True])
-def test_cutedsl_full_cache_store(compress_ratio: int, store_fp8: bool):
+def test_cutedsl_full_cache_store(
+    compress_ratio: int, block_size: int, store_fp8: bool
+):
     """CuTeDSL compressor full-cache (FlashInfer) store parity for head=512.
 
     Exercises the contiguous bf16 / per-tensor fp8 store branch of both the C4
@@ -3093,8 +3095,6 @@ def test_cutedsl_full_cache_store(compress_ratio: int, store_fp8: bool):
     ROPE_DIM = 64
     RMS_EPS = 1e-6
     FP8_MAX = 448.0
-    # C128 compress (Block8 kernel) requires state-cache block_size=8; C4 uses 16.
-    BLOCK_SIZE = 8 if compress_ratio == 128 else 16
     KV_BLOCK_SIZE = 64
     device = "cuda"
     torch.manual_seed(7)
@@ -3103,12 +3103,14 @@ def test_cutedsl_full_cache_store(compress_ratio: int, store_fp8: bool):
     coff = 1 + overlap
     num_tokens = 8
 
-    num_pages = (compress_ratio * num_tokens - 1) // BLOCK_SIZE + 2
+    num_pages = (compress_ratio * num_tokens - 1) // block_size + 2
     # The production CompressorStateCache is fp32.
     state_cache = torch.randn(
-        num_pages, BLOCK_SIZE, 2 * coff * HEAD_DIM, dtype=torch.float32, device=device
+        num_pages, block_size, 2 * coff * HEAD_DIM, dtype=torch.float32, device=device
     )
-    block_table = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
+    block_table = torch.randperm(num_pages, dtype=torch.int32, device=device).unsqueeze(
+        0
+    )
     token_to_req = torch.zeros(num_tokens, dtype=torch.int32, device=device)
     slot_mapping = torch.arange(num_tokens, dtype=torch.int64, device=device)
     positions = torch.arange(
@@ -3139,7 +3141,7 @@ def test_cutedsl_full_cache_store(compress_ratio: int, store_fp8: bool):
             positions,
             slot_mapping,
             block_table,
-            BLOCK_SIZE,
+            block_size,
             rms_weight,
             RMS_EPS,
             cos_sin_cache,
@@ -3170,7 +3172,7 @@ def test_cutedsl_full_cache_store(compress_ratio: int, store_fp8: bool):
             positions,
             slot_mapping,
             block_table,
-            BLOCK_SIZE,
+            block_size,
             compressed_kv,
             rms_weight,
             RMS_EPS,

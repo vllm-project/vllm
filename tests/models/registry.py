@@ -500,6 +500,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "Nanbeige/Nanbeige4.2-3B",
         trust_remote_code=True,
     ),
+    "NexN3ForCausalLM": _HfExamplesInfo("nex-agi/Nex-N3-266B-Base"),
     "OlmoForCausalLM": _HfExamplesInfo("allenai/OLMo-1B-hf"),
     "Olmo2ForCausalLM": _HfExamplesInfo("allenai/OLMo-2-0425-1B"),
     "Olmo3ForCausalLM": _HfExamplesInfo("allenai/Olmo-3-7B-Instruct"),

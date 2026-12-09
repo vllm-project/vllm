@@ -238,6 +238,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     **{"unlimited-ocr": "UnlimitedOCRConfig"},
     unlimited_ocr="UnlimitedOCRConfig",
     **{"deepseek_v41": "DeepseekV41Config"},
+    nex_n3="NexN3Config",
     flint="FlintConfig",
     inkling2="Inkling2MMConfig",
     inkling2_loop="Inkling2LoopMMConfig",

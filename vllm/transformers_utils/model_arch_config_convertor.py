@@ -323,6 +323,7 @@ class ModelArchConfigConvertorBase:
             "deepseek_v3",
             "deepseek_v32",
             "deepseek_v4",
+            "nex_n3",
             "deepseek_v41",
             "dots3_note",
             "deepseek_mtp",
@@ -611,6 +612,10 @@ class DeepseekV4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return getattr(self.hf_config, "vision_n_layers", 0) > 0
 
 
+class NexN3ModelArchConfigConvertor(DeepseekV4ModelArchConfigConvertor):
+    pass
+
+
 class MimoMTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_num_hidden_layers(self) -> int:
         return getattr(self.hf_text_config, "num_nextn_predict_layers", 0)
@@ -896,6 +901,7 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "mimo_v2_omni_mtp": MimoV2MTPModelArchConfigConvertor,
     "moss_audio": MossAudioModelArchConfigConvertor,
     "nemotron-nas": NemotronNasModelArchConfigConvertor,
+    "nex_n3": NexN3ModelArchConfigConvertor,
     "bailing_hybrid_v3_mtp": BailingHybridV3MTPModelArchConfigConvertor,
     "pangu_ultra_moe_mtp": PanguUltraMoeMTPModelArchConfigConvertor,
     "qwen3_5": Qwen3_5ModelArchConfigConvertor,

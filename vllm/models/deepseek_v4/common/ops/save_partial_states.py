@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 
-from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup import WarmupChoices, kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
     TritonWarmupTensor,
@@ -21,6 +21,8 @@ class SavePartialStatesKernel(
 ):
     @dataclass(frozen=True, slots=True)
     class CompileKey:
+        input_dtype: torch.dtype
+        ape_dtype: torch.dtype
         head_size: int
         triton_block_size: int
         state_width: int
@@ -74,14 +76,16 @@ class SavePartialStatesKernel(
         block = tl.arange(0, TRITON_BLOCK_SIZE)
         mask = block < HEAD_SIZE
 
-        kv = tl.load(kv_ptr + token_idx * kv_stride + block, mask=mask)
+        kv = tl.load(kv_ptr + token_idx * kv_stride + block, mask=mask).to(tl.float32)
         tl.store(base_ptr + block, kv, mask=mask)
 
         # Fused: score += ape[position % compress_ratio]
         position = tl.load(positions_ptr + token_idx)
         ape_row = position % COMPRESS_RATIO
-        ape = tl.load(ape_ptr + ape_row * ape_stride + block, mask=mask)
-        score = tl.load(score_ptr + token_idx * score_stride + block, mask=mask)
+        ape = tl.load(ape_ptr + ape_row * ape_stride + block, mask=mask).to(tl.float32)
+        score = tl.load(score_ptr + token_idx * score_stride + block, mask=mask).to(
+            tl.float32
+        )
         tl.store(
             base_ptr + STATE_WIDTH + block,
             score + ape,
@@ -92,10 +96,20 @@ class SavePartialStatesKernel(
         self,
         *,
         head_size: int,
+        input_dtype: torch.dtype = torch.float32,
+        ape_dtype: torch.dtype = torch.float32,
+        block_size: int,
+        state_cache_stride1: int,
+        state_cache_stride0: int | None = None,
         **compile_key_fields: int,
     ) -> CompileKey:
         return self.CompileKey(
             **compile_key_fields,
+            block_size=block_size,
+            state_cache_stride1=state_cache_stride1,
+            state_cache_stride0=state_cache_stride0 or block_size * state_cache_stride1,
+            input_dtype=input_dtype,
+            ape_dtype=ape_dtype,
             head_size=head_size,
             triton_block_size=next_power_of_2(head_size),
         )
@@ -105,37 +119,46 @@ class SavePartialStatesKernel(
         *,
         head_dim: int,
         compress_ratio: int,
+        input_dtype: torch.dtype = torch.float32,
+        ape_dtype: torch.dtype = torch.float32,
     ) -> list[CompileKey]:
         if head_dim <= 0 or compress_ratio not in (4, 128):
             return []
 
         coefficient = 2 if compress_ratio == 4 else 1
+        default_page = 4 if compress_ratio == 4 else 8
+        pages = (
+            WarmupChoices(default_page, 16)
+            if input_dtype == torch.bfloat16
+            else default_page
+        )
         return self._trace_dispatch(self.dispatch)(
             head_size=coefficient * head_dim,
+            input_dtype=input_dtype,
+            ape_dtype=ape_dtype,
             state_width=coefficient * head_dim,
             compress_ratio=compress_ratio,
             kv_stride=2 * coefficient * head_dim,
             score_stride=2 * coefficient * head_dim,
             ape_stride=coefficient * head_dim,
-            state_cache_stride0=8 * coefficient * head_dim,
             state_cache_stride1=2 * coefficient * head_dim,
-            block_size=4 if compress_ratio == 4 else 8,
+            block_size=pages,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         return dict(
             kv=TritonWarmupTensor(
-                torch.float32,
+                compile_key.input_dtype,
                 shape=(1, compile_key.head_size),
                 strides=(compile_key.kv_stride, 1),
             ),
             score=TritonWarmupTensor(
-                torch.float32,
+                compile_key.input_dtype,
                 shape=(1, 1),
                 strides=(compile_key.score_stride, 1),
             ),
             ape=TritonWarmupTensor(
-                torch.float32,
+                compile_key.ape_dtype,
                 shape=(1, 1),
                 strides=(compile_key.ape_stride, 1),
             ),
