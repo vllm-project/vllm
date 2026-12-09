@@ -13,6 +13,7 @@ from transformers import Qwen2Config
 
 from tests.utils import create_new_process_for_each_test
 from vllm.config import ActivationMonitorConfig, ModelConfig
+from vllm.config.activation_monitor import NoNormalization
 from vllm.model_executor.layers.activation_monitor import load_activation_monitor
 
 HIDDEN = 8
@@ -363,7 +364,7 @@ def test_mlp_probe_accepts_null_normalization(tmp_path):
 
 
 def test_probe_rejects_unknown_normalization(tmp_path):
-    with pytest.raises(ValueError, match="Unsupported .* normalization: 'rmsnorm'"):
+    with pytest.raises(ValueError, match=r"'rmsnorm' - at `\$\.normalization\.type`"):
         _write_probe(
             tmp_path,
             {"layers.2.weight": torch.randn(1, HIDDEN)},
@@ -381,8 +382,16 @@ def test_probe_rejects_unknown_normalization(tmp_path):
         {"outputs": [{"name": "a", "score_type": "logit", "threshold": 0.5}]},
         {"normalization": {**RMS_NORM, "eps": 1e-5}},
         {"normalization": {"type": "none", "epsilon": 1e-6}},
+        {"normalization": {"type": "per_tap_standardization", "epsilon": 1e-6}},
     ],
-    ids=["top-level", "base-model", "output", "rms-norm", "no-normalization"],
+    ids=[
+        "top-level",
+        "base-model",
+        "output",
+        "rms-norm",
+        "no-normalization",
+        "per-tap-standardization",
+    ],
 )
 def test_probe_rejects_unknown_config_fields(tmp_path, config):
     """A misspelled or misnamed field must fail, not silently skip its check."""
@@ -402,6 +411,8 @@ def test_linear_probe_accepts_no_normalization(tmp_path, normalization):
         tap_ids=["layer.1.input"],
         normalization=normalization,
     )
+    # Every spelling decodes to the same typed value.
+    assert config.spec.normalization == NoNormalization()
     load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
 
