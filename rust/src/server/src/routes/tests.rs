@@ -1475,6 +1475,8 @@ async fn generative_scoring_rejects_prompts_truncated_to_one_part() {
     for body in [
         json!({"query": [1, 2, 3, 4, 5], "items": [[6], [7]]}),
         json!({"query": [1], "items": [[2], [3, 4, 5, 6, 7]], "item_first": true}),
+        // One token still fits, but it is the BOS in front of the query text.
+        json!({"query": "ab", "items": ["c", "cdef"], "item_first": true}),
     ] {
         let (state, _engine_task) = test_admin_state_with_ready_and_engine_script(
             ready.clone(),
@@ -1491,6 +1493,7 @@ async fn generative_scoring_rejects_prompts_truncated_to_one_part() {
         [
             "{\"query\":[1,2,3,4,5],\"items\":[[6],[7]]} -> 400 Bad Request: \"The prompt for item at index 0 is truncated to 5 tokens, which leaves no room for the item.\"",
             "{\"query\":[1],\"items\":[[2],[3,4,5,6,7]],\"item_first\":true} -> 400 Bad Request: \"The prompt for item at index 1 is truncated to 5 tokens, which leaves no room for the query.\"",
+            "{\"query\":\"ab\",\"items\":[\"c\",\"cdef\"],\"item_first\":true} -> 400 Bad Request: \"The prompt for item at index 1 is truncated to 5 tokens, which leaves no room for the query.\"",
         ]
     "#]].assert_debug_eq(&errors);
 }

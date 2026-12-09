@@ -21,10 +21,10 @@ This endpoint is automatically available when the server is started with a gener
 ## Context length
 
 A prompt longer than `max_model_len - 1` tokens is truncated to its first
-`max_model_len - 1` tokens, leaving room for the scored next token. If the
-first part alone fills that limit, truncation would remove the whole item (or
-the whole query when `item_first=true`), so the request returns an input error
-instead of a score that ignores it.
+`max_model_len - 1` tokens, leaving room for the scored next token. If
+truncation would remove the whole item (or the whole query when
+`item_first=true`), or keep only special tokens of it such as a BOS token, the
+request returns an input error instead of a score that ignores it.
 
 ## Finding Token IDs
 

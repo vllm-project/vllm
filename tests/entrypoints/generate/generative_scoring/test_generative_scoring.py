@@ -297,20 +297,31 @@ class TestPromptBuilding:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "item_first,cut", [(False, "item"), (True, "query")], ids=["item", "query"]
+        "item_first,max_model_len,cut",
+        [
+            # max_model_len=3 leaves 2 prompt tokens, all taken by the first part.
+            (False, 3, "item"),
+            (True, 3, "query"),
+            # One more token fits, but for the query it is only a special token.
+            (True, 4, "query"),
+        ],
+        ids=["item", "query", "query_special_token_only"],
     )
-    async def test_rejects_prompt_truncated_to_one_part(self, item_first, cut):
+    async def test_rejects_prompt_truncated_to_one_part(
+        self, item_first, max_model_len, cut
+    ):
         """Truncation must not leave a prompt without the item or the query."""
-        serving = _create_serving(_create_mock_engine())
+        mock_engine = _create_mock_engine()
+        serving = _create_serving(mock_engine)
+        tokenizer = mock_engine.get_tokenizer()
         request = GenerativeScoringRequest(
-            query=[100, 101],
+            query=[tokenizer.all_special_ids[0], 101],
             items=[[200, 201]],
             label_token_ids=[500, 501],
             item_first=item_first,
         )
-        # max_model_len=3 leaves 2 prompt tokens, all taken by the first part.
         with pytest.raises(ValueError, match=f"leaves no room for the {cut}"):
-            await serving._build_prompts(request, MagicMock(), max_model_len=3)
+            await serving._build_prompts(request, tokenizer, max_model_len)
 
 
 class TestGeneration:

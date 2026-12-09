@@ -102,8 +102,12 @@ pub async fn generative_scoring(
                 (&query_token_ids, &item_token_ids)
             };
             // Truncation keeps the start, so the first part must leave room
-            // for the other.
-            if !tail.is_empty() && head.len() >= max_prompt_len {
+            // for the other. Special tokens alone, such as a BOS, do not count.
+            let room = max_prompt_len.saturating_sub(head.len());
+            let kept_tail = &tail[..room.min(tail.len())];
+            if kept_tail.len() < tail.len()
+                && kept_tail.iter().all(|&id| tokenizer.is_special_id(id))
+            {
                 let (param, cut) = if item_first { ("items", "query") } else { ("query", "item") };
                 bail_invalid_request!(
                     param = param,

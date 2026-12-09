@@ -159,8 +159,10 @@ class TestGenerativeScoringAPI:
             # --max-model-len 512 leaves 511 prompt tokens.
             ([100] * 511, [[200], [300]], False, "leaves no room for the item"),
             ([100], [[200] * 511], True, "leaves no room for the query"),
+            # One token of the query still fits, but it is <|endoftext|>.
+            ([151643, 100], [[200] * 510], True, "leaves no room for the query"),
         ],
-        ids=["item_cut_away", "query_cut_away"],
+        ids=["item_cut_away", "query_cut_away", "query_special_token_only"],
     )
     async def test_rejects_prompt_truncated_to_one_part(
         self, server: RemoteOpenAIServer, query, items, item_first, expected_error

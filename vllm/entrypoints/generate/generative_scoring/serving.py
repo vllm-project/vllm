@@ -389,6 +389,7 @@ class ServingGenerativeScoring(BaseServing):
 
         engine_inputs: list[EngineInput] = []
         prompt_token_counts: list[int] = []
+        special_ids = set(tokenizer.all_special_ids)
 
         for i, item in enumerate(request.items):
             # Tokenize item if it's a string
@@ -408,9 +409,11 @@ class ServingGenerativeScoring(BaseServing):
                 head, tail = query_token_ids, item_token_ids
 
             # Truncate to max_model_len - 1 to leave room for 1 output token.
-            # The start is kept, so the first part must leave room for the other.
+            # The start is kept, so the first part must leave room for the
+            # other. Special tokens alone, such as a BOS, do not count.
             max_prompt_len = max_model_len - 1
-            if tail and len(head) >= max_prompt_len:
+            kept_tail = tail[: max(max_prompt_len - len(head), 0)]
+            if len(kept_tail) < len(tail) and special_ids.issuperset(kept_tail):
                 cut = "query" if request.item_first else "item"
                 raise ValueError(
                     f"The prompt for item at index {i} is truncated to "
