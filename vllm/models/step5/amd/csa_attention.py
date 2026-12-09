@@ -28,7 +28,7 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadata
+from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 
 if TYPE_CHECKING:
     from vllm.models.step5.amd.model import Step5Attention
@@ -59,9 +59,9 @@ def step5_csa_attention(
         output.zero_()
         return
     md = metadata[layer.sparse_summary_cache.layer_name]
-    main_md = metadata[layer.attn.layer_name]
+    main_backend = metadata[layer.attn.layer_name]
     assert isinstance(md, Step5CSAMetadata)
-    assert isinstance(main_md, RocmAttentionMetadata)
+    assert isinstance(main_backend, RocmAttentionBackend)
     n = md.num_actual_tokens
     output[n:].zero_()
     if n == 0:
@@ -120,7 +120,7 @@ def step5_csa_attention(
             query[:n].reshape(rows, -1, layer.head_dim),
             kv_cache,
             regions,
-            main_md.block_table,
+            main_backend.block_table,
             decode.positions,
             decode.active,
             output[:n].view(rows, -1, layer.head_dim),
@@ -175,7 +175,7 @@ def step5_csa_attention(
         key_cache,
         value_cache,
         regions,
-        main_md.block_table,
+        main_backend.block_table,
         md.token_req,
         md.positions,
         output[:n],

@@ -27,8 +27,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from tests.v1.attention.utils import legacy_attn_backends
-
 pytest.importorskip("flydsl")
 
 from vllm.models.minimax_m3.amd.mono.drafter import dispatch  # noqa: E402
@@ -276,6 +274,7 @@ def _numerics_rank(rank: int, port: int, results) -> None:
     )
     from vllm.forward_context import set_forward_context
     from vllm.models.minimax_m3.amd.mono.drafter.runner import DrafterRunner
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
     torch.accelerator.set_device_index(rank)
     config = VllmConfig()
@@ -300,9 +299,10 @@ def _numerics_rank(rank: int, port: int, results) -> None:
     initial = [c.clone() for c in caches]
 
     def attention(slots, bt, seq):
-        md = SimpleNamespace(block_table=bt, seq_lens=seq)
+        backend = object.__new__(AiterFlashAttentionBackend)
+        vars(backend).update(block_table=bt, seq_lens=seq)
         return set_forward_context(
-            legacy_attn_backends({a.layer_name: md for a in attns}),
+            {a.layer_name: backend for a in attns},
             config,
             slot_mapping={a.layer_name: slots for a in attns},
         )

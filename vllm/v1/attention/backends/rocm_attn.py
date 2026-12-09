@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
-from dataclasses import dataclass, replace
-from typing import ClassVar
+from dataclasses import replace
+from typing import Any, ClassVar
 
 import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -22,7 +21,6 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
@@ -40,92 +38,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     is_quantized_kv_cache,
 )
-
-
-@dataclass
-class RocmAttentionMetadata:
-    # NOTE(sang): Definition of context_len, query_len, and seq_len.
-    # |---------- N-1 iteration --------|
-    # |---------------- N iteration ---------------------|
-    # |- tokenA -|......................|-- newTokens ---|
-    # |---------- context_len ----------|
-    # |-------------------- seq_len ---------------------|
-    #                                   |-- query_len ---|
-
-    num_actual_tokens: int  # Number of tokens excluding padding.
-    max_query_len: int
-    query_start_loc: torch.Tensor
-    max_seq_len: int
-    seq_lens: torch.Tensor
-    block_table: torch.Tensor
-
-    # Optional aot scheduling
-    scheduler_metadata: torch.Tensor | None = None
-
-    # DFlash drafting sets this to False via CommonAttentionMetadata.
-    causal: bool = True
-
-
-class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
-        self.block_size = kv_cache_spec.block_size
-
-        model_config = vllm_config.model_config
-        self.num_heads_q = model_config.get_num_attention_heads(
-            vllm_config.parallel_config
-        )
-        self.num_heads_kv = model_config.get_num_kv_heads(vllm_config.parallel_config)
-        self.headdim = model_config.get_head_size()
-
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ) -> RocmAttentionMetadata:
-        attn_metadata = self.build(0, common_attn_metadata)
-        # When doing full graph capture, setting seq_lens to
-        # max_model_len will cause graph capture to be extremely
-        # slow, so here we set it to 1.
-        attn_metadata.seq_lens.fill_(1)
-
-        # Zero device query start locations to avoid invalid memory access in
-        # the prefix prefill kernel during graph capture (#25985).
-        common_attn_metadata.query_start_loc.zero_()
-
-        return attn_metadata
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> RocmAttentionMetadata:
-        num_actual_tokens = common_attn_metadata.num_actual_tokens
-        max_query_len = common_attn_metadata.max_query_len
-
-        max_seq_len = common_attn_metadata.max_seq_len
-        query_start_loc = common_attn_metadata.query_start_loc
-        seq_lens = common_attn_metadata.seq_lens
-        block_table_tensor = common_attn_metadata.block_table_tensor
-
-        attn_metadata = RocmAttentionMetadata(
-            num_actual_tokens=num_actual_tokens,
-            max_query_len=max_query_len,
-            query_start_loc=query_start_loc,
-            max_seq_len=max_seq_len,
-            seq_lens=seq_lens,
-            block_table=block_table_tensor,
-            causal=common_attn_metadata.causal,
-        )
-        return attn_metadata
 
 
 class RocmAttentionBackend(AttentionBackend):
@@ -248,9 +160,136 @@ class RocmAttentionBackend(AttentionBackend):
         # supported, just without the native kernels.
         return (KVCacheLayout.LHBNC, KVCacheLayout.LBHNC)
 
-    @staticmethod
-    def get_builder_cls() -> type["RocmAttentionMetadataBuilder"]:
-        return RocmAttentionMetadataBuilder
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        self.num_actual_tokens = cm.num_actual_tokens
+        self.max_query_len = cm.max_query_len
+        self.query_start_loc = cm.query_start_loc
+        self.max_seq_len = cm.max_seq_len
+        self.seq_lens = cm.seq_lens
+        self.block_table = cm.block_table_tensor
+        # DFlash drafting sets this to False.
+        self.causal = cm.causal
+        if for_cudagraph_capture:
+            # Capturing at max_model_len is extremely slow.
+            self.seq_lens.fill_(1)
+            # The prefix prefill kernel reads out of bounds at capture (#25985).
+            self.query_start_loc.zero_()
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        """Paged attention over the logical [num_blocks, 2, block_size,
+        num_kv_heads * head_size] cache (physically K/V-group-first)."""
+        if output_block_scale is not None:
+            raise NotImplementedError(
+                "fused block_scale output quantization is not yet supported"
+                " for RocmAttentionImpl"
+            )
+
+        # NOTE(woosuk): With piecewise CUDA graphs this runs in eager mode, where
+        # even views and slices cost measurable CPU time. Keep the op count low
+        # and benchmark any change.
+        num_actual_tokens = self.num_actual_tokens
+
+        if impl.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
+            self._forward_encoder(
+                impl,
+                query[:num_actual_tokens],
+                key[:num_actual_tokens],
+                value[:num_actual_tokens],
+                output[:num_actual_tokens],
+            )
+            return
+
+        # The bound view is logical [B, 2, N, H*hs]; split_kv_cache expects
+        # the K/V groups first.
+        key_cache, value_cache = PagedAttention.split_kv_cache(
+            layer.kv_cache.transpose(0, 1), impl.num_kv_heads, impl.head_size
+        )
+
+        if is_quantized_kv_cache(impl.kv_cache_dtype):
+            key_cache = key_cache.view(impl.fp8_dtype)
+            value_cache = value_cache.view(impl.fp8_dtype)
+            # q_scale only applies to an fp8 query; this path keeps the query
+            # in full precision, so a non-1.0 q_scale is not applicable here.
+            if query.dtype == impl.fp8_dtype and layer._q_scale_float != 1.0:
+                raise NotImplementedError(
+                    "A non 1.0 q_scale with an fp8 query is not currently "
+                    "supported by RocmAttentionImpl."
+                )
+
+        chunked_prefill_paged_decode(
+            query=query[:num_actual_tokens],
+            key=key[:num_actual_tokens] if key is not None else None,
+            value=value[:num_actual_tokens] if value is not None else None,
+            output=output[:num_actual_tokens],
+            kv_cache_dtype=impl.kv_cache_dtype,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=self.block_table,
+            query_start_loc=self.query_start_loc,
+            seq_lens=self.seq_lens,
+            max_seq_len=self.max_seq_len,
+            max_query_len=self.max_query_len,
+            k_scale=layer._k_scale,
+            v_scale=layer._v_scale,
+            alibi_slopes=impl.alibi_slopes,
+            # impl.sliding_window[0] is the FlashAttention-style left span
+            # (W - 1); chunked_prefill_paged_decode expects the full window W.
+            sliding_window=1 + impl.sliding_window[0],
+            sm_scale=impl.scale,
+            output_scale=output_scale,
+            sinks=impl.sinks,
+            use_interleaved_v_cache=impl._use_interleaved_v_cache,
+            causal=self.causal,
+        )
+
+    def _forward_encoder(
+        self,
+        impl: "RocmAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        """Bidirectional attention over this step's Q, K and V, without a cache."""
+        if is_quantized_kv_cache(impl.kv_cache_dtype):
+            raise NotImplementedError(
+                "quantization is not supported for encoder attention"
+            )
+        from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
+
+        context_attention_fwd(
+            q=query,
+            k=key,
+            v=value,
+            o=output,
+            b_start_loc=self.query_start_loc,
+            b_seq_len=self.seq_lens,
+            max_input_len=self.max_query_len,
+            is_causal=False,
+            softmax_scale=impl.scale,
+            sliding_window_q=impl.sliding_window[0],
+            sliding_window_k=impl.sliding_window[1],
+            sinks=impl.sinks,
+        )
 
 
 class RocmAttentionImpl(AttentionImpl):
@@ -305,170 +344,6 @@ class RocmAttentionImpl(AttentionImpl):
             )
 
         self._use_interleaved_v_cache = False
-
-    def _forward_encoder_attention(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        output: torch.Tensor,
-        attn_metadata: RocmAttentionMetadata,
-        layer: torch.nn.Module,
-    ) -> torch.Tensor:
-        """Forward pass for encoder attention without KV cache.
-
-        Args:
-            query: shape = [num_encoder_tokens, num_heads, head_size]
-            key: shape = [num_encoder_tokens, num_kv_heads, head_size]
-            value: shape = [num_encoder_tokens, num_kv_heads, head_size]
-            output: shape = [num_encoder_tokens, num_heads, head_size]
-            attn_metadata: Encoder attention metadata
-            layer: The attention layer
-
-        """
-        # For encoder attention, process FP8 quantization if needed
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            raise NotImplementedError(
-                "quantization is not supported for encoder attention"
-            )
-
-        # Use encoder-specific metadata for sequence information
-        query_start_loc = attn_metadata.query_start_loc
-        seq_lens = attn_metadata.seq_lens
-        max_query_len = attn_metadata.max_query_len
-
-        # Call flash attention directly on Q, K, V tensors
-        from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
-
-        context_attention_fwd(
-            q=query,
-            k=key,
-            v=value,
-            o=output,
-            b_start_loc=query_start_loc,
-            b_seq_len=seq_lens,
-            max_input_len=max_query_len,
-            is_causal=False,
-            softmax_scale=self.scale,
-            sliding_window_q=self.sliding_window[0],
-            sliding_window_k=self.sliding_window[1],
-            sinks=self.sinks,
-        )
-        return output
-
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: RocmAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forward pass with FlashAttention.
-
-        Args:
-            layer: The attention layer, providing the q/k/v quantization scales.
-            query: shape = [num_tokens, num_heads, head_size]
-            key: shape = [num_tokens, num_kv_heads, head_size]
-            value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: logical [num_blocks, 2, block_size, num_kv_heads *
-                head_size] under LHBNC (physically K/V-group-first)
-            attn_metadata: Metadata for attention.
-            output: Tensor that the attention result is written into.
-            output_scale: Scale for fused output quantization.
-            output_block_scale: Block scale for fused output quantization;
-                not supported by this backend.
-
-        Returns:
-            shape = [num_tokens, num_heads * head_size]
-
-        """
-        if output_block_scale is not None:
-            raise NotImplementedError(
-                "fused block_scale output quantization is not yet supported"
-                " for RocmAttentionImpl"
-            )
-
-        if attn_metadata is None:
-            # Profiling run.
-            return output.fill_(0)
-
-        # IMPORTANT!
-        # NOTE(woosuk): With piece-wise CUDA graphs, this method is executed in
-        # eager-mode PyTorch. Thus, we need to be careful about any CPU overhead
-        # in this method. For example, `view` and `slice` (or `[:n]`) operations
-        # are surprisingly slow even in the case they do not invoke any GPU ops.
-        # Minimize the PyTorch ops in this method as much as possible.
-        # Whenever making a change in this method, please benchmark the
-        # performance to make sure it does not introduce any overhead.
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
-            return self._forward_encoder_attention(
-                query[:num_actual_tokens],
-                key[:num_actual_tokens],
-                value[:num_actual_tokens],
-                output[:num_actual_tokens],
-                attn_metadata,
-                layer,
-            )
-
-        # The bound view is logical [B, 2, N, H*hs]; split_kv_cache expects
-        # the K/V groups first.
-        key_cache, value_cache = PagedAttention.split_kv_cache(
-            kv_cache.transpose(0, 1), self.num_kv_heads, self.head_size
-        )
-
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            key_cache = key_cache.view(self.fp8_dtype)
-            value_cache = value_cache.view(self.fp8_dtype)
-            # q_scale only applies to an fp8 query; this path keeps the query
-            # in full precision, so a non-1.0 q_scale is not applicable here.
-            if query.dtype == self.fp8_dtype and layer._q_scale_float != 1.0:
-                raise NotImplementedError(
-                    "A non 1.0 q_scale with an fp8 query is not currently "
-                    "supported by RocmAttentionImpl."
-                )
-
-        cu_seqlens_q = attn_metadata.query_start_loc
-        seqused_k = attn_metadata.seq_lens
-        max_seqlen_q = attn_metadata.max_query_len
-        max_seqlen_k = attn_metadata.max_seq_len
-        block_table = attn_metadata.block_table
-
-        # Compute attention and update output up to `num_actual_tokens`.
-        chunked_prefill_paged_decode(
-            query=query[:num_actual_tokens],
-            key=key[:num_actual_tokens] if key is not None else None,
-            value=value[:num_actual_tokens] if value is not None else None,
-            output=output[:num_actual_tokens],
-            kv_cache_dtype=self.kv_cache_dtype,
-            key_cache=key_cache,
-            value_cache=value_cache,
-            block_table=block_table,
-            query_start_loc=cu_seqlens_q,
-            seq_lens=seqused_k,
-            max_seq_len=max_seqlen_k,
-            max_query_len=max_seqlen_q,
-            k_scale=layer._k_scale,
-            v_scale=layer._v_scale,
-            alibi_slopes=self.alibi_slopes,
-            # self.sliding_window[0] is the FlashAttention-style left span (W - 1).
-            # chunked_prefill_paged_decode expects the full window length W.
-            sliding_window=1 + self.sliding_window[0],
-            sm_scale=self.scale,
-            output_scale=output_scale,
-            sinks=self.sinks,
-            use_interleaved_v_cache=self._use_interleaved_v_cache,
-            causal=attn_metadata.causal,
-        )
-
-        return output
 
     def do_kv_cache_update(
         self,

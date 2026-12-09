@@ -464,7 +464,7 @@ def test_extend_warmup_registers_when_enabled(monkeypatch, enable_jit_warmup):
             attn_backend=rocm_aiter_fa.AiterFlashAttentionBackend,
         )
         with registry.activate():
-            rocm_aiter_fa.AiterFlashAttentionMetadataBuilder(
+            rocm_aiter_fa.AiterFlashAttentionBackend(
                 create_standard_kv_cache_spec(config),
                 ["layer"],
                 config,
@@ -802,10 +802,7 @@ def test_aiter_fa_shared_kv_matches_reference(
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.attention import Attention
-    from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionBackend,
-        AiterFlashAttentionMetadataBuilder,
-    )
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
     _assert_aiter_supported()
     monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", shuffle)
@@ -847,7 +844,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             prefix="shared",
             attn_backend=AiterFlashAttentionBackend,
         )
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["target", "shared"],
             config,
@@ -896,7 +893,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             (value / v_scale).to(cache_dtype).to(value.dtype) * v_scale
         ).reshape(32, BLOCK_SIZE, num_kv_heads, head_size)
         with torch.device("cpu"):
-            metadata = builder.build(0, common)
+            backend.prepare(common)
         cache_before = kv_cache.view(torch.uint8).clone()
         query = torch.randn(
             batch_spec.compute_num_tokens(),
@@ -905,7 +902,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             dtype=torch.bfloat16,
         )
         output = torch.empty_like(query)
-        layer.impl.forward(layer, query, None, None, kv_cache, metadata, output)
+        backend.forward(layer, layer.impl, query, None, None, output)
         expected = ref_paged_attn(
             query,
             key_cache.contiguous(),
@@ -916,7 +913,7 @@ def test_aiter_fa_shared_kv_matches_reference(
             scale,
             sliding_window,
         )
-        num_decode_tokens = metadata.num_decode_tokens
+        num_decode_tokens = backend.num_decode_tokens
         if kv_cache_dtype == "fp8" and num_decode_tokens:
             # Use the established FP8 decode tolerance; gathered prefill and
             # extend tokens must still satisfy the tighter BF16 tolerance.
@@ -951,7 +948,6 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
     from vllm.v1.attention.backends.rocm_aiter_fa import (
         AiterFlashAttentionBackend,
         AiterFlashAttentionImpl,
-        AiterFlashAttentionMetadataBuilder,
     )
 
     _assert_aiter_supported()
@@ -986,7 +982,7 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             attn_backend=AiterFlashAttentionBackend,
             sinks=sinks,
         )
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["layer"],
             config,
@@ -996,11 +992,11 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
         )
         with torch.device("cpu"):
-            metadata = builder.build(0, common)
+            backend.prepare(common)
     assert isinstance(layer.impl, AiterFlashAttentionImpl)
-    assert metadata.num_extends == 3
-    assert metadata.extend_metadata is not None
-    assert metadata.extend_metadata.chunk_context_metadata.num_chunks == 4
+    assert backend.num_extends == 3
+    assert backend.extend_metadata is not None
+    assert backend.extend_metadata.chunk_context_metadata.num_chunks == 4
 
     kv_cache = torch.empty(
         num_blocks, num_kv_heads, BLOCK_SIZE, 2 * head_size, dtype=torch.bfloat16
@@ -1023,8 +1019,9 @@ def test_aiter_fa_chunked_extend_with_sinks_matches_reference(monkeypatch, use_s
         batch_spec.compute_num_tokens(), num_heads, head_size, dtype=torch.bfloat16
     )
     output = torch.empty_like(query)
-    layer.impl.forward(
-        layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
+    layer.kv_cache = kv_cache
+    backend.forward(
+        layer, layer.impl, query, torch.cat(keys), torch.cat(values), output
     )
     expected = ref_paged_attn(
         query,
@@ -1081,7 +1078,6 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
     from vllm.v1.attention.backends.rocm_aiter_fa import (
         AiterFlashAttentionBackend,
         AiterFlashAttentionImpl,
-        AiterFlashAttentionMetadataBuilder,
     )
 
     _assert_aiter_supported()
@@ -1134,7 +1130,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
             attn_backend=AiterFlashAttentionBackend,
             sinks=sinks,
         )
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["layer"],
             config,
@@ -1144,7 +1140,7 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), arange_block_indices=True
         )
         with torch.device("cpu"):
-            metadata = builder.build(0, common)
+            backend.prepare(common)
     impl = layer.impl
     assert isinstance(impl, AiterFlashAttentionImpl)
     layer._q_scale.fill_(q_scale)
@@ -1210,12 +1206,11 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
     from aiter.ops.triton.unified_attention import unified_attention
 
     output = torch.empty_like(query)
+    layer.kv_cache = kv_cache
     with patch(
         "aiter.ops.triton.unified_attention.unified_attention", wraps=unified_attention
     ) as spy:
-        impl.forward(
-            layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
-        )
+        backend.forward(layer, impl, query, torch.cat(keys), torch.cat(values), output)
     if layer_kind == "full_attention":
         # The FP8-query output is within the bound of the BF16-query reference
         # too, so check that the extends and the prefill took an FP8 query.
@@ -1265,7 +1260,6 @@ def test_aiter_fa_sliding_window_builder_skips_chunked_context(
     from vllm.v1.attention.backends.rocm_aiter_fa import (
         AiterFlashAttentionBackend,
         AiterFlashAttentionImpl,
-        AiterFlashAttentionMetadataBuilder,
     )
 
     _assert_aiter_supported()
@@ -1298,7 +1292,7 @@ def test_aiter_fa_sliding_window_builder_skips_chunked_context(
             )
             for i, window in enumerate(layer_windows)
         ]
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             [f"layer{i}" for i in range(len(layer_windows))],
             config,
@@ -1308,10 +1302,10 @@ def test_aiter_fa_sliding_window_builder_skips_chunked_context(
             batch_spec, BLOCK_SIZE, torch.device("cuda"), max_block_idx=num_blocks
         )
         with torch.device("cpu"):
-            metadata = builder.build(0, common)
-    assert metadata.num_extends == 3
-    assert metadata.extend_metadata is not None
-    chunk_metadata = metadata.extend_metadata.chunk_context_metadata
+            backend.prepare(common)
+    assert backend.num_extends == 3
+    assert backend.extend_metadata is not None
+    chunk_metadata = backend.extend_metadata.chunk_context_metadata
     assert chunk_metadata.num_chunks == (0 if skips_chunks else 4)
     if skips_chunks:
         assert chunk_metadata.max_seq_lens == []
@@ -1344,8 +1338,9 @@ def test_aiter_fa_sliding_window_builder_skips_chunked_context(
     )
     for layer, window in zip(layers, layer_windows):
         output = torch.empty_like(query)
-        layer.impl.forward(
-            layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
+        layer.kv_cache = kv_cache
+        backend.forward(
+            layer, layer.impl, query, torch.cat(keys), torch.cat(values), output
         )
         expected = ref_paged_attn(
             query,
@@ -1568,7 +1563,7 @@ def test_aiter_mha_varlen_fp8_kv(dtype):
 def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
     """Sliding-window decode on the paged kernel, fed the trimmed block table.
 
-    The metadata builder keeps only the blocks that overlap the window and
+    The backend keeps only the blocks that overlap the window and
     rebases the sequence lengths onto the first kept block. That must give the
     same attention as the full table, for contexts below, at and above the
     window, including a window start that falls inside a block.
@@ -1578,9 +1573,7 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
 
     import aiter  # noqa: F401
 
-    from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionMetadataBuilder,
-    )
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
     set_random_seed(0)
     device, dtype = "cuda", torch.bfloat16
@@ -1603,7 +1596,7 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
     scale = head_size**-0.5
 
     num_window_blocks = (window + block_size - 1) // block_size + 1
-    builder = SimpleNamespace(
+    backend = SimpleNamespace(
         aot_sliding_window=(window - 1, 0),
         block_size=block_size,
         _swa_block_table=torch.zeros(
@@ -1615,8 +1608,8 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
         ),
     )
     swa_table, swa_lens, swa_max_len = (
-        AiterFlashAttentionMetadataBuilder._build_swa_decode_tables(
-            builder, block_table, seq_lens, num_seqs, max(seq_lens_list)
+        AiterFlashAttentionBackend._build_swa_decode_tables(
+            backend, block_table, seq_lens, num_seqs, max(seq_lens_list)
         )
     )
     assert swa_table is not None and swa_lens is not None
@@ -1678,11 +1671,11 @@ def test_aiter_paged_decode_over_window_trimmed_block_table_matches_reference():
     torch.testing.assert_close(output, ref, atol=1.5e-2, rtol=1e-2)
 
 
-def test_asm_kv_scale_tables_shared_across_builders():
-    """Builders share one AsmKvScaleTables; equal (shape, scale) requests must
+def test_asm_kv_scale_tables_shared_across_backends():
+    """Backend instances share one AsmKvScaleTables; equal (shape, scale) requests must
     return the same dense table, a different scale a different one."""
     from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionMetadataBuilder,
+        AiterFlashAttentionBackend,
         AsmKvScaleTables,
     )
 
@@ -1694,17 +1687,15 @@ def test_asm_kv_scale_tables_shared_across_builders():
     assert table.shape == (8, 2, 16)
     assert table.dtype == torch.float32
     assert torch.all(table == 0.5)
-    # The builder class holds the single process-wide instance.
-    assert isinstance(
-        AiterFlashAttentionMetadataBuilder.asm_kv_scale_tables, AsmKvScaleTables
-    )
+    # The backend class holds the single process-wide instance.
+    assert isinstance(AiterFlashAttentionBackend.asm_kv_scale_tables, AsmKvScaleTables)
 
 
 @pytest.mark.parametrize("sliding_window", [None, 16])
 @pytest.mark.parametrize("num_speculative_tokens", [0, 3])
-def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_tokens):
-    """Building the metadata for prefill and extend rows must not wait for
-    queued GPU work: the builder runs while the previous step executes.
+def test_aiter_fa_prepare_does_not_sync(sliding_window, num_speculative_tokens):
+    """Preparing prefill and extend rows must not wait for queued GPU work:
+    prepare runs while the previous step executes.
 
     With speculative decoding, the decode row is a verification row of
     1 + num_speculative_tokens tokens. It must stay a decode, and its
@@ -1717,10 +1708,7 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
     )
     from vllm.config import SpeculativeConfig, set_current_vllm_config
     from vllm.model_executor.layers.attention import Attention
-    from vllm.v1.attention.backends.rocm_aiter_fa import (
-        AiterFlashAttentionBackend,
-        AiterFlashAttentionMetadataBuilder,
-    )
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
     _assert_aiter_supported()
     config = create_vllm_config(
@@ -1729,7 +1717,7 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
         max_num_batched_tokens=1024,
     )
     if num_speculative_tokens > 0:
-        # ngram needs no draft model; the reorder threshold becomes
+        # ngram needs no draft model; the decode threshold becomes
         # 1 + num_speculative_tokens.
         config.speculative_config = SpeculativeConfig(
             method="ngram",
@@ -1750,13 +1738,13 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
             prefix="layer",
             attn_backend=AiterFlashAttentionBackend,
         )
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["layer"],
             config,
             torch.device("cuda"),
         )
-    assert builder.reorder_batch_threshold == decode_len
+    assert backend.decode_threshold == decode_len
     # One decode (a verification row when speculative decoding is on), one
     # extend over cached context and one prefill.
     batch_spec = BatchSpec(seq_lens=[48, 80, 24], query_lens=[decode_len, 32, 24])
@@ -1767,33 +1755,33 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
     assert common.seq_lens_cpu_upper_bound is not None
     common.seq_lens_cpu_upper_bound[0] += 100
 
-    # Fails the test if build() blocks the CPU waiting on queued GPU work.
+    # Fails the test if prepare() blocks the CPU waiting on queued GPU work.
     previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        metadata = builder.build(0, common)
+        backend.prepare(common)
     finally:
         torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
 
-    assert (metadata.num_decodes, metadata.num_extends, metadata.num_prefills) == (
+    assert (backend.num_decodes, backend.num_extends, backend.num_prefills) == (
         1,
         1,
         1,
     )
-    assert metadata.decode_metadata is not None
-    assert metadata.decode_metadata.max_query_len == decode_len
+    assert backend.decode_metadata is not None
+    assert backend.decode_metadata.max_query_len == decode_len
     # The overstated decode row did not leak into the other rows' lengths.
-    assert metadata.extend_metadata is not None
-    assert metadata.prefill_metadata is not None
-    assert metadata.extend_metadata.max_seq_len == 80
-    assert metadata.prefill_metadata.max_seq_len == 24
+    assert backend.extend_metadata is not None
+    assert backend.prefill_metadata is not None
+    assert backend.extend_metadata.max_seq_len == 80
+    assert backend.prefill_metadata.max_seq_len == 24
     # The extend row gathers its 80 - 32 cached tokens; through the sliding
     # window it fetches its 32 new tokens and the 16 - 1 before them, plus one.
-    chunks = metadata.extend_metadata.chunk_context_metadata
+    chunks = backend.extend_metadata.chunk_context_metadata
     if sliding_window is None:
         assert chunks.total_token_per_batch == [48]
     else:
-        # Every layer of this builder has a window, so build() skips the
+        # Every layer of this backend has a window, so prepare() skips the
         # chunked-context metadata and reads only swa_metadata.
         assert chunks.num_chunks == 0
         assert chunks.total_token_per_batch == []

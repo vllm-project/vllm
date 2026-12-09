@@ -11,7 +11,7 @@ import dataclasses
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
@@ -28,6 +28,9 @@ from vllm.models.muse_spark.common.layers import (
 
 from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
 from .peer import PeerBuffer
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
 logger = init_logger(__name__)
 
@@ -429,7 +432,7 @@ def batch_refusal(
 ) -> str | None:
     """Why this step runs stock, from rank-invariant data only; None = mono.
 
-    Reads the attention metadata of the kernels' layers (`layer_names`) only:
+    Reads the attention backends of the kernels' layers (`layer_names`) only:
     the dict also holds the draft model's layers.
     """
     if bucket_of(num_tokens) is None:
@@ -437,28 +440,28 @@ def batch_refusal(
     mode = forward_context.cudagraph_runtime_mode
     if mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
         return f"cudagraph:{mode.name}"
-    metadata = forward_context.attn_metadata
-    if not isinstance(metadata, dict) or not metadata:
+    attn_backends = forward_context.attn_backends
+    if not isinstance(attn_backends, dict) or not attn_backends:
         return "attn-metadata"
     seen: set[int] = set()
     for name in layer_names:
-        md = metadata.get(name)
-        if md is None:
+        backend = attn_backends.get(name)
+        if backend is None:
             return "attn-metadata"
-        if id(md) in seen:
+        if id(backend) in seen:
             continue
-        seen.add(id(md))
-        decode = getattr(md, "decode_metadata", None)
+        seen.add(id(backend))
+        decode = getattr(backend, "decode_metadata", None)
         if (
-            getattr(md, "num_prefills", None) != 0
-            or getattr(md, "num_extends", None) != 0
+            getattr(backend, "num_prefills", None) != 0
+            or getattr(backend, "num_extends", None) != 0
             or decode is None
         ):
             return "not-decode"
         if decode.max_query_len != ROWS_PER_REQUEST:
             return f"query-len:{decode.max_query_len}"
-        if md.num_decodes * ROWS_PER_REQUEST != num_tokens:
-            return f"width:{num_tokens}/{md.num_decodes}"
+        if backend.num_decodes * ROWS_PER_REQUEST != num_tokens:
+            return f"width:{num_tokens}/{backend.num_decodes}"
     return None
 
 
@@ -515,14 +518,15 @@ class _FusedAttention:
         """The descriptor table of this step; `q_of(i)` = layer i's q."""
         rows = {}
         for i in self.layers:
-            md, _, kv_cache, _ = get_attention_context(
+            backend, _, kv_cache, _ = get_attention_context(
                 layers[i].self_attn.attn.layer_name
             )
+            backend = cast("AiterFlashAttentionBackend", backend)
             rows[i] = self.af.vllm_desc(
                 q_of(i),
                 kv_cache,
-                md.block_table,
-                md.seq_lens,
+                backend.block_table,
+                backend.seq_lens,
                 self.out,
                 self.part,
                 num_reqs,
