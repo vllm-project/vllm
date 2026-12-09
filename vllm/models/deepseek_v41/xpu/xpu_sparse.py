@@ -32,6 +32,8 @@ from vllm.models.deepseek_v41.sparse_mla import (
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from . import token_parallel_attention as tpa
+
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
@@ -67,18 +69,42 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
     backend_cls = DeepseekV41XPUSparseBackend
     use_fp8_ds_mla_layout = True
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, token_parallel: bool = False, **kwargs) -> None:
         # torch.cuda.Event() raises on XPU; the base and its indexer create
         # events in __init__ (same WA as the V4.0 XPU attention).
+        kwargs["replicate_heads"] = token_parallel
         orig_event = torch.cuda.Event
         torch.cuda.Event = torch.xpu.Event  # type: ignore[misc]
         try:
             super().__init__(*args, **kwargs)
         finally:
             torch.cuda.Event = orig_event  # type: ignore[misc]
+        self.token_parallel = token_parallel
+        self.tp_weights: tpa.TPWeightViews | None = None
+        self._tpa_shard = None
+        self._tpa_decode = None
+        if self.token_parallel and self.indexer is not None:
+            self.indexer._tpa_shard = None
+            self.indexer.__dict__["forward_q"] = tpa.indexer_forward_q_own_rows(
+                self.indexer, self.indexer.forward_q
+            )
+
+    def _wq_b_proj(self, qr, qr_scale=None):
+        if self._tpa_shard is not None:
+            return tpa.wq_b_proj(self, qr, qr_scale)
+        if self.tp_weights is not None:
+            return self.tp_weights.wq_b(qr)
+        return super()._wq_b_proj(qr, qr_scale)
+
+    def _wo_b_proj(self, z):
+        if self.tp_weights is not None:
+            return self.tp_weights.wo_b(z)
+        return super()._wo_b_proj(z)
 
     @property
     def _local_attn_sink(self) -> torch.Tensor:
+        if self.tp_weights is not None:
+            return self.tp_weights.attn_sink
         return self.attn_sink
 
     @classmethod
@@ -88,6 +114,8 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         if not isinstance(attn_metadata, dict):
             return q
+        if self._tpa_shard is not None:
+            return tpa.qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata)
         swa_metadata = cast(
             "DeepseekSparseSWAMetadata | None",
             attn_metadata.get(self.swa_cache_layer.prefix),
@@ -192,7 +220,11 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
             rope_dim=self.rope_head_dim,
             use_mxfp8=True,
         )
-        wo_a_weight, wo_a_scale = self.wo_a.bmm_weight, self.wo_a.bmm_scale
+        if self.tp_weights is not None:
+            wo_a_weight = self.tp_weights.wo_a_weight
+            wo_a_scale = self.tp_weights.wo_a_scale
+        else:
+            wo_a_weight, wo_a_scale = self.wo_a.bmm_weight, self.wo_a.bmm_scale
         # Group-major [G, T, K] fp8 against the [G, K, N] MXFP8 wo_a view.
         z = torch.ops.vllm.xpu_fp8_bmm(
             o_fp8, wo_a_weight, torch.bfloat16, o_scale, wo_a_scale, None
@@ -224,6 +256,9 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
             return
 
         assert isinstance(attn_metadata, dict)
+        if self._tpa_shard is not None:
+            tpa.forward_mqa(self, q, output, attn_metadata)
+            return
         # Compressed-cache metadata lives on the kv-source layer's prefix.
         flashmla_metadata = cast(
             DeepseekV4FlashMLAMetadata | None,

@@ -16,11 +16,14 @@ import torch
 import torch.nn as nn
 
 from vllm._xpu_ops import _DEEPKLOX_AVAILABLE, xpu_ops
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import (
     get_forward_context,
@@ -59,6 +62,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import EngramLayout, NgramHashState, gather_engram_hashes
 from ..decoder_replay_layers import DecoderReplayLayers
+from . import token_parallel_attention as tpa
 from .engram import Engram
 from .xpu_sparse import DeepseekV41XPUAttention
 
@@ -103,12 +107,18 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
                 )
 
         self.rms_norm_eps = config.rms_norm_eps
+        token_parallel = (
+            envs.VLLM_XPU_TOKEN_PARALLEL_ATTN
+            and get_tensor_model_parallel_world_size() > 1
+            and not is_draft_layer
+        )
         self.attn = DeepseekV41XPUAttention(
             vllm_config,
             prefix=f"{prefix}.attn",
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
             candidate_block_buffer=candidate_block_buffer,
+            token_parallel=token_parallel,
         )
 
         n_routed_experts = n_activated_experts = None
@@ -320,7 +330,14 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
                 capture_aux=capture_previous_aux,
             )
 
-        x = self.attn(positions, x, None)
+        if self.attn.token_parallel and tpa.has_prefills(self.attn):
+            x = tensor_model_parallel_all_gather(
+                tpa.token_parallel_forward(self.attn, positions, x), dim=0
+            )[: positions.shape[0]]
+        else:
+            x = self.attn(positions, x, None)
+            if self.attn.token_parallel:
+                x = tensor_model_parallel_all_reduce(x)
         residual, post_mix, res_mix, x, ffn_pre, _ = self._mhc_post_pre(
             x,
             residual,
@@ -1065,6 +1082,9 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     def process_weights_after_loading(self) -> None:
         # Also reached under the dummy loader, which bypasses load_weights.
         self.model.finalize_mhc_broadcast_weights()
+        for module in self.modules():
+            if isinstance(module, DeepseekV41XPUAttention) and module.token_parallel:
+                tpa.build_weight_views(module)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
