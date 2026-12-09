@@ -944,9 +944,13 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
   - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_one_sided.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_two_sided.py
+  - vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/
+  - vllm/model_executor/layers/quantization/inc/schemes/inc_mxfp4_moe.py
+  - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/attention/backends/mla/cutlass_mla.py
@@ -980,6 +984,8 @@ steps:
   - tests/kernels/quantization/test_flashinfer_mxfp8_unaligned_n.py
   - tests/kernels/quantization/test_flashinfer_mxfp8_trtllm.py
   - tests/kernels/moe/test_cutedsl_moe.py
+  - tests/kernels/moe/test_deepgemm.py
+  - tests/kernels/moe/test_ocp_mx_moe.py
   - tests/models/quantization/test_nvfp4.py
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/layers/quantization/compressed_tensors/transform/
@@ -998,6 +1004,7 @@ steps:
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
+    - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
     - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py
     - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
     - pytest -v -s tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py
@@ -1325,6 +1332,7 @@ steps:
       commands:
       - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_rocm_mxfp4_moe_oracle -k AITER_MXFP4
       - pytest -v -s tests/kernels/moe/test_flydsl_moe.py
+      - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_ct_w4a8_mxfp4_emulation_falls_back_only_for_checkpoint_default
 
 # Single-GPU SM90 FusedMoE layer tests (<1 GiB VRAM, ~90% of test_moe_layer.py
 # runtime) run on 18GB H200 MIG instead of idling a second H100.
