@@ -44,6 +44,8 @@ use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
 mod audio;
 mod cache;
 mod decoded_media;
+#[cfg(feature = "dynamo-multimodal")]
+mod dynamo;
 mod expand;
 mod image;
 mod input;

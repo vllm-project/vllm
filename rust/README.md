@@ -16,6 +16,10 @@ See <https://github.com/Inferact/vllm-frontend-rs> for the original commit histo
 
 A `MultimodalProviderFactory` creates the provider when a model loads, and returns `None` if it cannot serve that model. Factories are registered in `MultimodalRegistry::register_provider`. `smg` is the default; select another with `--mm-processor-provider <name>` (`VLLM_MM_PROCESSOR_PROVIDER`) and pass it options with `--mm-processor-provider-config '<JSON>'` (`VLLM_MM_PROCESSOR_CONFIG`). An unknown name or a provider that cannot serve the model fails startup; there is no fallback. See `provider_tests.rs` for an example provider.
 
+### `dynamo` provider
+
+Building `vllm-rs` with `--features dynamo-provider` adds a built-in `dynamo` provider (`src/chat/src/multimodal/dynamo.rs`). It fetches and decodes media with the `dynamo-multimodal` crate and runs vLLM's Python processor in-process through PyO3. It needs a Python environment with vLLM installed from the same commit; `--mm-processor-provider-config` holds the `EngineArgs` for that processor. The default build does not link Python.
+
 ## Architecture
 
 The component is organized as a Cargo workspace with several crates, layered bottom-up:
