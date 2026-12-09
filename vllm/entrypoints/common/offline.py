@@ -474,6 +474,7 @@ class OfflineInferenceMixin:
                 adjusted = list(params)
                 for index, param in enumerate(adjusted):
                     if isinstance(param, SamplingParams) and param.skip_special_tokens:
+                        # Clone to avoid modifying the caller's sampling parameters.
                         param = copy(param)
                         param.skip_special_tokens = False
                         adjusted[index] = param

@@ -374,6 +374,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
+        # Passing False explicitly ensures that this probe always uses False.
         params = renderer.resolve_chat_params(
             ChatParams(
                 chat_template_kwargs={
