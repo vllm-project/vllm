@@ -18,6 +18,7 @@ class DFlySpeculatorConfig(DraftModelSpeculatorConfig):
     uses_target_hidden_states = True
     shares_target_positions = False
     parallel_drafting = True
+    supports_adaptive_verification = False
 
     @classmethod
     def default_model(cls, spec: "SpeculativeConfig") -> str:
@@ -54,7 +55,7 @@ class DFlySpeculatorConfig(DraftModelSpeculatorConfig):
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
-        if spec.enable_adaptive_verification:
+        if spec.enable_adaptive_verification and not cls.supports_adaptive_verification:
             raise ValueError("DFly does not support adaptive verification")
         if spec.rejection_sample_method not in ("standard", "synthetic"):
             raise ValueError("DFly requires standard or synthetic target verification")

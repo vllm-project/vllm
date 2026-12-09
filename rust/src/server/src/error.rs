@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use thiserror_ext::{AsReport as _, Construct, Macro};
@@ -43,6 +43,14 @@ pub enum ApiError {
     },
     /// The requested operation conflicts with current server state.
     Conflict { message: String },
+    /// The request body, encoded or decoded, exceeds the configured limit.
+    PayloadTooLarge { message: String },
+    /// The request is well-formed but names content that cannot be used,
+    /// such as a media URL whose host cannot be reached.
+    UnprocessableEntity {
+        message: String,
+        param: Option<&'static str>,
+    },
     /// An unexpected internal failure happened before streaming started.
     ServerError { message: String },
     /// The engine rejected the request with a retryable error.
@@ -56,6 +64,8 @@ impl ApiError {
             Self::InvalidRequest { .. } => StatusCode::BAD_REQUEST,
             Self::ModelNotFound { .. } | Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
+            Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnprocessableEntity { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ServerError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::JsonParseError { .. } | Self::InvalidQuery { .. } => StatusCode::BAD_REQUEST,
             Self::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -90,9 +100,15 @@ impl ApiError {
             Self::JsonParseError { message, param } | Self::InvalidQuery { message, param } => {
                 ("Bad Request", message.clone(), param.clone())
             }
-            // Python has no error class for 409; like its `HTTPException`
-            // handler, name the status.
+            // Python has no error class for 409 or 413; like its
+            // `HTTPException` handler, name the status.
             Self::Conflict { message } => ("Conflict", message.clone(), None),
+            Self::PayloadTooLarge { message } => ("Payload Too Large", message.clone(), None),
+            Self::UnprocessableEntity { message, param } => (
+                "UnprocessableEntityError",
+                message.clone(),
+                param.map(str::to_string),
+            ),
             Self::ServerError { message } => ("InternalServerError", message.clone(), None),
             Self::ServiceUnavailable { message } => {
                 ("ServiceUnavailableError", message.clone(), None)
@@ -122,6 +138,9 @@ fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
 
 impl From<JsonRejection> for ApiError {
     fn from(error: JsonRejection) -> Self {
+        if exceeds_body_limit(&error) {
+            return Self::payload_too_large(error.body_text());
+        }
         // Axum deserializes JSON bodies through `serde_path_to_error`. Report
         // the failing path as `body.<path>` on schema/type mismatches (like
         // FastAPI's `loc`), while keeping syntax/EOF/content-type errors unset.
@@ -139,6 +158,24 @@ impl From<QueryRejection> for ApiError {
         let param = serde_rejection_param::<serde::de::value::Error>("query", &error);
         Self::invalid_query(error.body_text(), param)
     }
+}
+
+/// Whether buffering the body hit the request body limit.
+///
+/// Axum classifies an overrun of the decoded body (`DefaultBodyLimit`) itself.
+/// An overrun of the body on the wire (`request_body_layer`) reaches it through
+/// the decoder as an unknown body error, with the `LengthLimitError` further
+/// down the source chain.
+fn exceeds_body_limit(error: &JsonRejection) -> bool {
+    matches!(
+        error,
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_)
+        ))
+    ) || std::iter::successors(Some(error as &dyn std::error::Error), |error| {
+        error.source()
+    })
+    .any(|error| error.is::<http_body_util::LengthLimitError>())
 }
 
 /// Extract a FastAPI-style `<prefix>.<path>` parameter name from an Axum
@@ -185,35 +222,38 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Classify a text-pipeline submit failure: request validation failures are
-/// the client's fault and map to HTTP 400, mirroring the Python frontend. A
-/// request that cannot be taken now, such as one over a queue limit, maps to
-/// a retryable 503. Everything else stays an internal 500.
-pub fn text_submit_error(context: &'static str, error: vllm_text::Error) -> ApiError {
-    match error.kind() {
+/// Classify a text-pipeline request failure, wherever it surfaces: while
+/// preparing or submitting the request, or from its output stream. Request
+/// validation failures are the client's fault and map to HTTP 400, mirroring
+/// the Python frontend. A request that cannot be taken now, such as one over a
+/// queue limit or one whose remote worker went away, maps to a retryable 503.
+/// Everything else stays an internal 500.
+pub fn text_request_error(context: &'static str, error: vllm_text::Error) -> ApiError {
+    classified_error(context, error.kind(), &error)
+}
+
+/// Like [`text_request_error`], for the chat pipeline, which wraps the text
+/// errors.
+pub fn chat_request_error(context: &'static str, error: vllm_chat::Error) -> ApiError {
+    classified_error(context, error.kind(), &error)
+}
+
+fn classified_error(
+    context: &'static str,
+    kind: vllm_text::ErrorKind,
+    error: &impl std::error::Error,
+) -> ApiError {
+    match kind {
         vllm_text::ErrorKind::InvalidRequest { param } => {
             invalid_request!(param = param, "{}", error.as_report())
         }
-        vllm_text::ErrorKind::Internal if error.is_unavailable() => ApiError::ServiceUnavailable {
+        vllm_text::ErrorKind::Unprocessable => {
+            ApiError::unprocessable_entity(error.to_report_string(), None)
+        }
+        vllm_text::ErrorKind::Unavailable => ApiError::ServiceUnavailable {
             message: error.to_report_string(),
         },
         vllm_text::ErrorKind::Internal => {
-            server_error!("{}: {}", context, error.to_report_string())
-        }
-    }
-}
-
-/// Like [`text_submit_error`], for the chat pipeline, which wraps the text
-/// errors.
-pub fn chat_submit_error(context: &'static str, error: vllm_chat::Error) -> ApiError {
-    match error.kind() {
-        vllm_chat::ErrorKind::InvalidRequest { param } => {
-            invalid_request!(param = param, "{}", error.as_report())
-        }
-        vllm_chat::ErrorKind::Internal if error.is_unavailable() => ApiError::ServiceUnavailable {
-            message: error.to_report_string(),
-        },
-        vllm_chat::ErrorKind::Internal => {
             server_error!("{}: {}", context, error.to_report_string())
         }
     }
@@ -271,6 +311,8 @@ mod tests {
             ApiError::not_found("No adapter found for /not/an/adapter"),
             ApiError::json_parse_error("expected value at line 1 column 1", None),
             ApiError::conflict("A profiling session is already active."),
+            ApiError::payload_too_large("Failed to buffer the request body: length limit exceeded"),
+            ApiError::unprocessable_entity("media fetch failed", None),
             ApiError::server_error("Internal server error"),
             ApiError::service_unavailable("Generation is paused."),
         ];
@@ -284,6 +326,8 @@ mod tests {
             {"error":{"message":"No adapter found for /not/an/adapter","type":"NotFoundError","param":null,"code":404}}
             {"error":{"message":"expected value at line 1 column 1","type":"Bad Request","param":null,"code":400}}
             {"error":{"message":"A profiling session is already active.","type":"Conflict","param":null,"code":409}}
+            {"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}
+            {"error":{"message":"media fetch failed","type":"UnprocessableEntityError","param":null,"code":422}}
             {"error":{"message":"Internal server error","type":"InternalServerError","param":null,"code":500}}
             {"error":{"message":"Generation is paused.","type":"ServiceUnavailableError","param":null,"code":503}}"#]].assert_eq(&rendered);
     }
@@ -304,7 +348,7 @@ mod tests {
         let response = errors
             .into_iter()
             .map(|error| {
-                let api_error = text_submit_error("failed to submit completion request", error);
+                let api_error = text_request_error("failed to submit completion request", error);
                 assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
                 serde_json::to_string(&api_error.to_error_response()).unwrap()
             })
@@ -316,7 +360,7 @@ mod tests {
 
     #[test]
     fn invalid_thinking_token_budget_maps_to_invalid_request() {
-        let api_error = text_submit_error(
+        let api_error = text_request_error(
             "failed to submit completion request",
             vllm_text::Error::InvalidThinkingTokenBudget,
         );
@@ -332,7 +376,7 @@ mod tests {
 
     #[test]
     fn min_tokens_above_max_tokens_maps_to_invalid_request() {
-        let api_error = text_submit_error(
+        let api_error = text_request_error(
             "failed to submit completion request",
             vllm_text::Error::MinTokensExceedsMaxTokens {
                 min_tokens: 5,
@@ -349,7 +393,7 @@ mod tests {
 
     #[test]
     fn sampling_params_validation_maps_to_invalid_request() {
-        let api_error = text_submit_error(
+        let api_error = text_request_error(
             "failed to submit completion request",
             vllm_text::Error::SamplingParams(vllm_text::SamplingParamsError::OutOfRange {
                 parameter: "top_p",
@@ -370,7 +414,7 @@ mod tests {
             max_model_len: 8192,
             prompt_len: 9000,
         });
-        let api_error = chat_submit_error("failed to submit chat request", error);
+        let api_error = chat_request_error("failed to submit chat request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         assert_eq!(
             api_error.to_error_response().error.param.as_deref(),
@@ -388,7 +432,7 @@ mod tests {
                 message: "template kwarg `thinking` must be a boolean".to_string(),
             },
         ] {
-            let api_error = chat_submit_error("failed to submit chat request", error);
+            let api_error = chat_request_error("failed to submit chat request", error);
             assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
             assert_eq!(
                 api_error.to_error_response().error.error_type,
@@ -399,19 +443,20 @@ mod tests {
 
     #[test]
     fn chat_template_throw_maps_to_invalid_request() {
-        let error = vllm_chat::Error::ChatTemplateThrown {
+        let error = vllm_chat::Error::ChatTemplateRender {
             message: "Unexpected reasoning effort high.".to_string(),
         };
-        let api_error = chat_submit_error("failed to submit chat request", error);
+        let api_error = chat_request_error("failed to submit chat request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         let response = api_error.to_error_response();
         assert_eq!(response.error.error_type, "BadRequestError");
         assert_eq!(response.error.message, "Unexpected reasoning effort high.");
+        assert_eq!(response.error.param, None);
     }
 
     #[test]
     fn untrusted_request_chat_template_maps_to_invalid_request() {
-        let api_error = chat_submit_error(
+        let api_error = chat_request_error(
             "tokenize failed",
             vllm_chat::Error::UntrustedRequestChatTemplate,
         );
@@ -425,12 +470,47 @@ mod tests {
         );
     }
 
+    /// A media URL that cannot be fetched is 422, as in Python; media the
+    /// request got wrong stays 400 and a failure on this side stays 500.
     #[test]
-    fn chat_template_render_failure_stays_internal() {
-        let error = vllm_chat::Error::ChatTemplate(
-            "failed to render jinja template: unknown function".to_string(),
-        );
-        let api_error = chat_submit_error("failed to submit chat request", error);
+    fn media_fetch_failure_maps_to_unprocessable_entity() {
+        use std::time::Duration;
+
+        use llm_multimodal::{MediaConnectorError, MultiModalError};
+
+        let errors = [
+            MediaConnectorError::UnresolvableHost {
+                host: "unreachable.invalid".to_string(),
+                source: std::io::Error::other("no such host"),
+            },
+            MediaConnectorError::Timeout {
+                url: "https://example.com/a.png".to_string(),
+                budget: Duration::from_secs(5),
+            },
+            MediaConnectorError::InvalidUrl("relative URL without a base".to_string()),
+            MediaConnectorError::DataUrl("missing comma".to_string()),
+            MediaConnectorError::DecodeIo(std::io::Error::other("broken pipe")),
+        ];
+        let rendered = errors
+            .into_iter()
+            .map(|error| {
+                let error = vllm_chat::Error::from(MultiModalError::Media(error));
+                let api_error = chat_request_error("failed to submit chat request", error);
+                serde_json::to_string(&api_error.to_error_response()).unwrap()
+            })
+            .join("\n");
+        expect![[r#"
+            {"error":{"message":"media host 'unreachable.invalid' could not be resolved: no such host","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"media fetch of https://example.com/a.png timed out after 5s","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"invalid media URL: relative URL without a base","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"data URL parse error: missing comma","type":"BadRequestError","param":null,"code":400}}
+            {"error":{"message":"failed to submit chat request: I/O error while decoding media: broken pipe","type":"InternalServerError","param":null,"code":500}}"#]].assert_eq(&rendered);
+    }
+
+    #[test]
+    fn chat_template_failure_stays_internal() {
+        let error = vllm_chat::Error::ChatTemplate("render task join error".to_string());
+        let api_error = chat_request_error("failed to submit chat request", error);
         assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -439,7 +519,7 @@ mod tests {
         let error = vllm_text::Error::Llm(vllm_llm::Error::EmptyPromptTokenIds {
             request_id: "req-1".to_string(),
         });
-        let api_error = text_submit_error("failed to submit completion request", error);
+        let api_error = text_request_error("failed to submit completion request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
     }
 
@@ -450,7 +530,7 @@ mod tests {
             requested: 1000,
             max_allowed: 20,
         });
-        let api_error = text_submit_error("failed to submit completion request", error);
+        let api_error = text_request_error("failed to submit completion request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         let response = api_error.to_error_response();
         assert_eq!(response.error.error_type, "BadRequestError");
@@ -467,7 +547,7 @@ mod tests {
                 max_allowed: 20,
             },
         ));
-        let api_error = chat_submit_error("failed to submit chat request", error);
+        let api_error = chat_request_error("failed to submit chat request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         assert_eq!(
             api_error.to_error_response().error.param.as_deref(),
@@ -482,7 +562,7 @@ mod tests {
             token_ids: vec![1000],
             vocab_size: 1000,
         });
-        let api_error = text_submit_error("failed to submit completion request", error);
+        let api_error = text_request_error("failed to submit completion request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         assert_eq!(
             api_error.to_error_response().error.param.as_deref(),
@@ -493,7 +573,7 @@ mod tests {
     #[test]
     fn empty_allowed_token_ids_maps_to_invalid_request() {
         let error = vllm_text::Error::TokenIds(vllm_text::TokenIdsError::EmptyAllowedTokenIds);
-        let api_error = text_submit_error("failed to submit completion request", error);
+        let api_error = text_request_error("failed to submit completion request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         let response = api_error.to_error_response();
         assert_eq!(response.error.error_type, "BadRequestError");
@@ -507,7 +587,7 @@ mod tests {
             value: 8000,
             max_model_len: 4000,
         };
-        let api_error = text_submit_error("failed to submit completion request", error);
+        let api_error = text_request_error("failed to submit completion request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         let response = api_error.to_error_response();
         assert_eq!(response.error.error_type, "BadRequestError");
@@ -522,7 +602,7 @@ mod tests {
     #[test]
     fn invalid_truncate_prompt_tokens_maps_to_invalid_request() {
         let error = vllm_text::Error::InvalidTruncatePromptTokens { value: -2 };
-        let api_error = text_submit_error("failed to submit completion request", error);
+        let api_error = text_request_error("failed to submit completion request", error);
         assert_eq!(api_error.status_code(), StatusCode::BAD_REQUEST);
         let response = api_error.to_error_response();
         assert_eq!(response.error.error_type, "BadRequestError");
@@ -538,11 +618,11 @@ mod tests {
     #[test]
     fn queue_limit_errors_map_to_service_unavailable() {
         let errors = [
-            text_submit_error(
+            text_request_error(
                 "failed to submit completion request",
                 vllm_text::Error::Llm(vllm_llm::Error::QueueFull),
             ),
-            chat_submit_error(
+            chat_request_error(
                 "failed to submit chat request",
                 vllm_chat::Error::Text(vllm_text::Error::Llm(vllm_llm::Error::PrefillBacklogFull)),
             ),
@@ -557,9 +637,9 @@ mod tests {
     }
 
     #[test]
-    fn other_submit_errors_stay_internal() {
+    fn other_request_errors_stay_internal() {
         let error = vllm_text::Error::Tokenizer("backend exploded".to_string());
-        let api_error = text_submit_error("failed to submit completion request", error);
+        let api_error = text_request_error("failed to submit completion request", error);
         assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         let response = api_error.to_error_response();
         assert!(response.error.message.starts_with("failed to submit completion request:"));

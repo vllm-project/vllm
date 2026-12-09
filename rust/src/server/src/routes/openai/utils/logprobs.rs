@@ -215,23 +215,23 @@ fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
     }
 }
 
-/// Collecting keeps each key at its first position and the last value for it,
-/// like Python's dict, so a sampled token repeated among the top-k candidates,
-/// or two tokens decoding to the same string, yield one entry in Python's place.
+/// A sampled token repeated among the top-k candidates, or several tokens
+/// decoding to the same string (byte fragments of one multi-byte character),
+/// share one entry. The entry stays where its first candidate is, so the token
+/// at this position, which the engine row puts first, keeps the first entry.
+/// It holds the highest logprob of its candidates; on a tie the earlier one
+/// stays, as in the Python frontend.
 fn position_top_logprobs_map(
     position: &DecodedPositionLogprobs,
     return_tokens_as_token_ids: bool,
-) -> IndexMap<String, f32> {
-    position
-        .entries
-        .iter()
-        .map(|entry| {
-            (
-                format_token(entry, return_tokens_as_token_ids),
-                clamp_logprob(entry.logprob),
-            )
-        })
-        .collect()
+) -> IndexMap<String, f64> {
+    let mut map = IndexMap::with_capacity(position.entries.len());
+    for entry in &position.entries {
+        let logprob = clamp_logprob(entry.logprob);
+        let kept = map.entry(format_token(entry, return_tokens_as_token_ids)).or_insert(logprob);
+        *kept = kept.max(logprob);
+    }
+    map
 }
 
 fn position_to_chat_logprobs_content(
@@ -280,8 +280,8 @@ fn token_bytes(token: &str) -> Vec<u8> {
     token.as_bytes().to_vec()
 }
 
-pub fn clamp_logprob(logprob: f32) -> f32 {
-    logprob.max(-9999.0)
+pub fn clamp_logprob(logprob: f32) -> f64 {
+    f64::from(logprob.max(-9999.0))
 }
 
 #[cfg(test)]
@@ -289,7 +289,8 @@ mod tests {
     use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs, DecodedTokenLogprob};
 
     use super::{
-        decoded_logprobs_to_openai, decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
+        clamp_logprob, decoded_logprobs_to_openai, decoded_logprobs_to_openai_chat,
+        decoded_prompt_logprobs_to_openai, prompt_logprobs_to_maps,
     };
 
     #[test]
@@ -375,9 +376,79 @@ mod tests {
             let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
-        expect_test::expect![[r#"[{"C":-2.0,"A":-0.1,"B":-1.0}]"#]].assert_eq(&top_logprobs(false));
-        expect_test::expect![[r#"[{"token_id:3":-2.0,"token_id:1":-0.1,"token_id:2":-1.0}]"#]]
-            .assert_eq(&top_logprobs(true));
+        expect_test::expect![[r#"[{"C":-2.0,"A":-0.10000000149011612,"B":-1.0}]"#]]
+            .assert_eq(&top_logprobs(false));
+        expect_test::expect![[
+            r#"[{"token_id:3":-2.0,"token_id:1":-0.10000000149011612,"token_id:2":-1.0}]"#
+        ]]
+        .assert_eq(&top_logprobs(true));
+    }
+
+    /// Byte fragments: sampled `C` (rank 3), `A` and `B` all decode to the same
+    /// string, here "" (the logic does not depend on which string). The engine
+    /// row is `[C, A, B, C, D]`.
+    fn colliding_logprobs() -> DecodedLogprobs {
+        let mut logprobs = sample_logprobs();
+        for entry in &mut logprobs.positions[0].entries {
+            entry.token = String::new();
+        }
+        let sampled = logprobs.positions[0].entries[2].clone();
+        logprobs.positions[0].entries.insert(0, sampled);
+        logprobs.positions[0].entries.push(DecodedTokenLogprob {
+            token_id: 4,
+            token: "D".to_string(),
+            logprob: -3.0,
+            rank: 4,
+        });
+        logprobs
+    }
+
+    #[test]
+    fn completion_top_logprobs_keep_highest_on_string_collision() {
+        let logprobs = colliding_logprobs();
+        let top_logprobs = |as_token_ids| {
+            let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
+            serde_json::to_string(&logprobs.top_logprobs).unwrap()
+        };
+        expect_test::expect![[r#"[{"":-0.10000000149011612,"D":-3.0}]"#]]
+            .assert_eq(&top_logprobs(false));
+        // Token IDs keep the candidates apart.
+        expect_test::expect![[r#"[{"token_id:3":-2.0,"token_id:1":-0.10000000149011612,"token_id:2":-1.0,"token_id:4":-3.0}]"#]]
+        .assert_eq(&top_logprobs(true));
+    }
+
+    #[test]
+    fn completion_top_logprobs_keep_sampled_entry_on_string_collision() {
+        // Sampled `A` (rank 1) and `B` decode to the same string, and `A` is the
+        // most likely: the engine row is `[A, A, B, C]` and `B` must not take
+        // over the shared entry.
+        let mut logprobs = sample_logprobs();
+        let entries = &mut logprobs.positions[0].entries;
+        entries[0].token = String::new();
+        entries[1].token = String::new();
+        let sampled = entries[0].clone();
+        entries.insert(0, sampled);
+
+        let logprobs = decoded_logprobs_to_openai(&logprobs, 0, false).unwrap();
+        assert_eq!(
+            logprobs.top_logprobs[0].as_ref().unwrap()[""],
+            logprobs.token_logprobs[0].unwrap()
+        );
+        expect_test::expect![[r#"[{"":-0.10000000149011612,"C":-2.0}]"#]]
+            .assert_eq(&serde_json::to_string(&logprobs.top_logprobs).unwrap());
+    }
+
+    #[test]
+    fn echoed_prompt_top_logprobs_keep_highest_on_string_collision() {
+        let prompt_logprobs = vllm_text::DecodedPromptLogprobs {
+            first_token_id: 10,
+            first_token: "first".to_string(),
+            scored_positions: colliding_logprobs().positions,
+        };
+
+        let logprobs = decoded_prompt_logprobs_to_openai(&prompt_logprobs, 0, false).unwrap();
+        expect_test::expect![[r#"[null,{"":-0.10000000149011612,"D":-3.0}]"#]]
+            .assert_eq(&serde_json::to_string(&logprobs.top_logprobs).unwrap());
     }
 
     fn chat_top_logprobs_len(top_logprobs: i32) -> usize {
@@ -459,5 +530,25 @@ mod tests {
               ]
             }"#]]
         .assert_eq(&json);
+    }
+
+    /// Python reads fp32 logprobs into Python floats and writes those
+    /// (pydantic and `json.dumps` agree on the digits); the shortest fp32
+    /// decimals would read back as other float64s.
+    #[test]
+    fn clamped_logprobs_serialize_as_python_writes_them() {
+        for (logprob, python) in [
+            (-1.155_732_9_f32, "-1.1557328701019287"),
+            (-0.000_160_323_65, "-0.00016032364510465413"),
+            (-2.384_185_5e-7, "-2.3841855067985307e-7"),
+            (-12.947_056, "-12.94705581665039"),
+            (0.0, "0.0"),
+            (f32::NEG_INFINITY, "-9999.0"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&clamp_logprob(logprob)).unwrap(),
+                python
+            );
+        }
     }
 }

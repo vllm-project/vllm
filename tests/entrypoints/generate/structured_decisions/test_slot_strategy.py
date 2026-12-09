@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SlotLMStrategy prompts and reads, against prompts rendered by qev, the
-checkpoints' reference runtime (`qev.engine.DecisionEngine`, installed by their
-`setup.sh`)."""
+"""Check Qwen prompts against qev and Gemma prompts against its chat template."""
 
 import math
 from types import SimpleNamespace
@@ -79,15 +77,41 @@ QEV_PROMPTS = {
 #: qev's shared prefix for PROBE_STATE, ending in `</`, `state`, `>`, `ĊĊ`.
 QEV_PREFIX_LEN = 99
 
+_GEMMA_PREFIX = (
+    "<bos><|turn>system\n"
+    + slot_prompt.SYSTEM_PROMPT
+    + "<turn|>\n<|turn>user\n"
+    + _PREFIX.split("<|im_start|>user\n")[1]
+)
+_GEMMA_TAIL = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+GEMMA_PROMPTS = {
+    k: _GEMMA_PREFIX + p[len(_PREFIX) : -len(_TAIL)] + _GEMMA_TAIL
+    for k, p in QEV_PROMPTS.items()
+}
+
 
 @pytest.fixture(scope="module")
 def tokenizer():
     return get_tokenizer("baselabs/elephant-1")
 
 
-def make_strategy(tokenizer, *, head_dtype=torch.float32, prefix_caching=False):
+@pytest.fixture(scope="module")
+def gemma_tokenizer():
+    # groundhog-1 ships the same tokenizer and chat template.
+    return get_tokenizer("baselabs/bison-1")
+
+
+def make_strategy(
+    tokenizer,
+    *,
+    head_dtype=torch.float32,
+    prefix_caching=False,
+    hf_config=None,
+    architecture="Qwen3_5ForSlotDecision",
+):
     model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(modeling_overrides={}),
+        architecture=architecture,
+        hf_config=hf_config or SimpleNamespace(modeling_overrides={}),
         head_dtype=head_dtype,
         max_model_len=32768,
         is_hybrid=True,
@@ -113,11 +137,11 @@ def make_strategy(tokenizer, *, head_dtype=torch.float32, prefix_caching=False):
 
     engine.generate.side_effect = generate
     renderer = SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    context = ReadContext(engine, SimpleNamespace(renderer=renderer), None, "auto", {})
+    context = ReadContext(engine, SimpleNamespace(renderer=renderer))
     return SlotLMStrategy(context), engine
 
 
-async def read(strategy, request: StructuredDecisionRequest):
+async def read(strategy, request: StructuredDecisionRequest, **kwargs):
     questions = parse_questions(request, strategy.limits())
     reads = await strategy.read(
         questions,
@@ -128,6 +152,7 @@ async def read(strategy, request: StructuredDecisionRequest):
         lora_request=None,
         priority=0,
         cache_salt=request.cache_salt,
+        **kwargs,
     )
     return questions, reads
 
@@ -171,6 +196,17 @@ async def test_prefix_ends_at_the_state_block(tokenizer):
         assert call.args[0]["prompt_token_ids"][: len(prefix)] == prefix
         assert call.args[1].extra_args == {"prefix_lm_len": len(prefix)}
         assert call.args[0]["cache_salt"] == salt
+
+
+@pytest.mark.asyncio
+async def test_data_parallel_rank_reaches_the_prefill_and_every_read(tokenizer):
+    """The reads go to the rank that prefilled their shared prefix."""
+    strategy, engine = make_strategy(tokenizer, prefix_caching=True)
+    questions = {k: PROBE_QUESTIONS[k] for k in "ab"}
+    request = StructuredDecisionRequest(state="word " * 200, questions=questions)
+    await read(strategy, request, data_parallel_rank=1)
+    ranks = [c.kwargs["data_parallel_rank"] for c in engine.generate.call_args_list]
+    assert ranks == [1, 1, 1]
 
 
 @pytest.mark.asyncio
@@ -224,6 +260,19 @@ def test_decisions_api_refuses_duplicate_labels(tokenizer):
         strategy._suffix(make_read_question(0, question))
 
 
+def test_decisions_score_uses_trained_slot_prompt(tokenizer):
+    strategy, _ = make_strategy(tokenizer)
+    question = ScoreQuestion(
+        type="score",
+        instructions="How urgent?",
+        levels=[{"label": "low"}, {"label": "high", "description": "act now"}],
+    )
+    read = make_read_question(0, question)
+    assert strategy._suffix(read) == slot_prompt.render_suffix(
+        "score", "How urgent?", ["low", "high - act now"]
+    )
+
+
 @pytest.mark.asyncio
 async def test_refuses_a_prompt_without_room_for_the_answer(tokenizer):
     strategy, engine = make_strategy(tokenizer)
@@ -235,3 +284,38 @@ async def test_refuses_a_prompt_without_room_for_the_answer(tokenizer):
     with pytest.raises(StructuredDecisionError, match="max_model_len"):
         await read(strategy, request)
     engine.generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "architecture,n_slots",
+    [("Qwen3_5ForSlotDecision", 26), ("Gemma4ForSlotDecision", 8)],
+)
+def test_reads_the_validated_slot_count(tokenizer, architecture, n_slots):
+    hf_config = SimpleNamespace(
+        modeling_overrides={"n_slots": 26}, baseten_modeling_overrides={"n_slots": 8}
+    )
+    strategy, _ = make_strategy(
+        tokenizer, hf_config=hf_config, architecture=architecture
+    )
+    assert len(strategy.slot_ids) == n_slots
+    assert strategy.limits().max_options == n_slots
+
+
+@pytest.mark.asyncio
+async def test_gemma_reads_render_the_gemma_chat_format(gemma_tokenizer):
+    strategy, engine = make_strategy(gemma_tokenizer)
+    labels = [gemma_tokenizer.decode([i]) for i in strategy.slot_ids]
+    assert labels == list(slot_prompt.SLOT_LABELS)
+    request = StructuredDecisionRequest(
+        state=PROBE_STATE, questions=PROBE_QUESTIONS, cache_salt="salt"
+    )
+    questions, _ = await read(strategy, request)
+
+    prefix = gemma_tokenizer.encode(_GEMMA_PREFIX, add_special_tokens=False)
+    for q, call in zip(questions, engine.generate.call_args_list, strict=True):
+        prompt, params = call.args[0], call.args[1]
+        ids = gemma_tokenizer.encode(GEMMA_PROMPTS[q.id], add_special_tokens=False)
+        assert prompt["prompt_token_ids"] == ids
+        assert ids[: len(prefix)] == prefix
+        assert prompt["cache_salt"] == prefix_lm_salt(prefix, "salt")
+        assert params.extra_args == {"prefix_lm_len": len(prefix)}

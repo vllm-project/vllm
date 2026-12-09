@@ -9,19 +9,23 @@ use vllm_chat::{
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
+use vllm_text::BeamSearchParams;
 
 use super::types::ChatCompletionRequest;
 use super::validate;
-use crate::error::{ApiError, bail_invalid_request, chat_submit_error, text_submit_error};
+use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format;
 use crate::routes::openai::utils::types::{
     ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject, ToolChoiceValue,
+    VllmXargs,
 };
-use crate::routes::openai::utils::{resolve_generation_prompt_truncation, resolve_n};
+use crate::routes::openai::utils::{
+    resolve_beam_search, resolve_generation_prompt_truncation, resolve_n,
+};
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id,
+    resolve_session_id, strip_system_billing_headers,
 };
 
 /// Lowered chat request plus the public response metadata carried by every SSE
@@ -36,6 +40,8 @@ pub(super) struct PreparedRequest {
     pub n: NonZeroU32,
     /// Public response rendering options for route-layer helpers.
     pub options: ResponseOptions,
+    /// Set when the request uses beam search.
+    pub beam_search: Option<BeamSearchParams>,
     /// Lowered chat request for `vllm-chat`.
     pub chat_request: ChatRequest,
 }
@@ -80,21 +86,19 @@ pub(super) fn prepare_chat_request(
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request)?;
     let n = resolve_n(request.n)?;
+    let beam_search = resolve_beam_search(request.use_beam_search, n, request.length_penalty);
 
     let prompt_truncation = resolve_generation_prompt_truncation(
         request.truncate_prompt_tokens,
         request.truncation_side,
     )
-    .map_err(|error| text_submit_error("invalid prompt truncation", error))?;
+    .map_err(|error| text_request_error("invalid prompt truncation", error))?;
 
-    let request_id = format!("chatcmpl-{}", ctx.request_id);
+    let request_id = ctx.request_id.clone();
     let response_model = lora_resolution.response_model();
     let include_reasoning = request.include_reasoning;
-    let echo = request
-        .echo
-        .then(|| extract_last_assistant_content(&request.messages))
-        .flatten();
     let messages: Vec<_> = request.messages.into_iter().map(convert_message).try_collect()?;
+    let echo = request.echo.then(|| extract_last_assistant_content(&messages)).flatten();
     let generation_prompt_mode = normalize_generation_prompt_mode(
         request.add_generation_prompt,
         request.continue_final_message,
@@ -128,11 +132,11 @@ pub(super) fn prepare_chat_request(
     );
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
-    // behavior.
+    // behavior. Python's beam search computes none, so echo does not ask for them.
     let top_logprobs = request.top_logprobs.unwrap_or(0);
     let prompt_logprobs = request
         .prompt_logprobs
-        .or((request.echo && !request.stream).then_some(top_logprobs));
+        .or((request.echo && !request.stream && !request.use_beam_search).then_some(top_logprobs));
     let include_prompt_logprobs = prompt_logprobs.is_some();
     let logprob_token_ids = request.logprob_token_ids.filter(|ids| !ids.is_empty());
     let logprobs = (request.logprobs && logprob_token_ids.is_none()).then_some(top_logprobs);
@@ -149,7 +153,7 @@ pub(super) fn prepare_chat_request(
     let session_id = resolve_session_id(
         &ctx,
         request.session_id.as_deref(),
-        request.vllm_xargs.as_ref(),
+        request.vllm_xargs.as_ref().map(VllmXargs::as_map),
     );
 
     let tool_context = ResolvedToolContext::new(
@@ -158,7 +162,7 @@ pub(super) fn prepare_chat_request(
         request.tool_choice.as_ref().map(convert_tool_choice).transpose()?,
         request.parallel_tool_calls.unwrap_or(true),
     )
-    .map_err(|error| chat_submit_error("failed to resolve request tools", error))?;
+    .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
     #[expect(deprecated)]
     let max_tokens = request.max_completion_tokens.or(request.max_tokens);
@@ -195,7 +199,10 @@ pub(super) fn prepare_chat_request(
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: request.routed_experts_prompt_start,
             vllm_xargs: merge_kv_transfer_params(
-                merge_ec_transfer_params(request.vllm_xargs, request.ec_transfer_params.as_ref()),
+                merge_ec_transfer_params(
+                    request.vllm_xargs.map(VllmXargs::into_inner),
+                    request.ec_transfer_params.as_ref(),
+                ),
                 request.kv_transfer_params.as_ref(),
             ),
             stream_interval: request.stream_interval,
@@ -231,6 +238,7 @@ pub(super) fn prepare_chat_request(
         request_id,
         response_model,
         n,
+        beam_search,
         options: ResponseOptions {
             include_usage,
             include_continuous_usage,
@@ -275,36 +283,55 @@ pub(crate) fn normalize_generation_prompt_mode(
     }
 }
 
-/// Extract the text content of the last message if it has the assistant role.
-fn extract_last_assistant_content(messages: &[ChatMessage]) -> Option<String> {
-    let ChatMessage::Assistant { content, .. } = messages.last()? else {
+/// Extract the text of the last message if it has the assistant role: its text
+/// blocks, joined by newlines like the content parts they were lowered from.
+fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String> {
+    let VllmChatMessage::Assistant { content } = messages.last()? else {
         return None;
     };
-    let text = match content.as_ref()? {
-        MessageContent::Text(text) => text.clone(),
-        MessageContent::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     (!text.is_empty()).then_some(text)
+}
+
+/// The content an assistant message gives the prompt: `content`, or `refusal`
+/// as a refusal part when `content` is absent or empty. Like Python's
+/// `parse_chat_message_content`, non-empty content wins and an empty refusal
+/// adds nothing.
+fn assistant_content(
+    content: Option<MessageContent>,
+    refusal: Option<String>,
+) -> Option<MessageContent> {
+    match refusal {
+        Some(refusal)
+            if !refusal.is_empty() && content.as_ref().is_none_or(MessageContent::is_empty) =>
+        {
+            Some(MessageContent::Parts(vec![ContentPart::Refusal {
+                refusal,
+            }]))
+        }
+        _ => content,
+    }
 }
 
 /// Lower one OpenAI chat message into the `vllm-chat` message shape.
 pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, ApiError> {
     match message {
         ChatMessage::System { content, .. } => {
-            Ok(VllmChatMessage::system(convert_content(content)?))
+            let mut content = convert_content(content)?;
+            strip_system_billing_headers(&mut content);
+            Ok(VllmChatMessage::system(content))
         }
         ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
         ChatMessage::Assistant {
             content,
+            refusal,
             tool_calls,
             reasoning,
             name: _,
@@ -313,7 +340,7 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
             if let Some(reasoning) = reasoning {
                 blocks.push(AssistantContentBlock::Reasoning { text: reasoning });
             }
-            if let Some(content) = content {
+            if let Some(content) = assistant_content(content, refusal) {
                 blocks.extend(convert_assistant_text_blocks(content)?);
             }
             if let Some(tool_calls) = tool_calls {
@@ -360,7 +387,7 @@ fn convert_content(content: MessageContent) -> Result<ChatContent, ApiError> {
                 ),
                 ContentPart::ImageUrl { image_url, uuid } => Ok(ChatContentPart::ImageUrl {
                     image_url: image_url.url,
-                    detail: image_url.detail,
+                    detail: image_url.detail.map(Into::into),
                     uuid,
                 }),
                 ContentPart::VideoUrl { video_url, uuid } => Ok(ChatContentPart::VideoUrl {
@@ -373,7 +400,7 @@ fn convert_content(content: MessageContent) -> Result<ChatContent, ApiError> {
                 }),
                 ContentPart::InputAudio { input_audio, uuid } => Ok(ChatContentPart::InputAudio {
                     data: input_audio.data,
-                    format: input_audio.format,
+                    format: Some(input_audio.format),
                     uuid,
                 }),
                 ContentPart::ToolReference { name } => Ok(ChatContentPart::ToolReference { name }),
@@ -497,13 +524,12 @@ mod tests {
 
     use axum::http::{HeaderMap, StatusCode};
     use expect_test::expect;
-    use llm_multimodal::ImageDetail;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use thiserror_ext::AsReport as _;
     use vllm_chat::{
         AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContentPart,
         ChatMessage as VllmChatMessage, ChatRenderer, ChatTool as VllmChatTool, ChatToolChoice,
-        GenerationPromptMode, KimiK3ChatRenderer, KimiK3Variant,
+        GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant,
         SamplingParams as VllmSamplingParams,
     };
     use vllm_text::{
@@ -519,14 +545,14 @@ mod tests {
     };
     use crate::routes::openai::utils::structured_outputs::{JsonSchemaFormat, ResponseFormat};
     use crate::routes::openai::utils::types::{
-        AudioUrl, ChatMessage, ContentPart, Function, FunctionCallResponse, ImageUrl, InputAudio,
-        MessageContent, StreamOptions, Tool, ToolCall, ToolChoice, ToolChoiceObject,
+        AudioUrl, ChatMessage, ContentPart, Function, FunctionCallResponse, ImageDetail, ImageUrl,
+        InputAudio, MessageContent, StreamOptions, Tool, ToolCall, ToolChoice, ToolChoiceObject,
         ToolChoiceValue, VideoUrl,
     };
     use crate::utils::{ResolvedRequestContext, resolve_request_context};
 
     fn request_context(headers: &HeaderMap, request_id: Option<&str>) -> ResolvedRequestContext {
-        resolve_request_context(headers, request_id).expect("valid headers")
+        resolve_request_context(headers, "chatcmpl-", request_id).expect("valid headers")
     }
 
     fn served(names: &[&str]) -> LoraModelResolution {
@@ -599,6 +625,38 @@ mod tests {
             "stream_interval": 0,
         });
         assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+    }
+
+    #[test]
+    fn chat_http_input_audio_format_accepts_only_openai_names() {
+        let request = |format: Option<Value>| {
+            let mut input_audio = json!({"data": "dGVzdA=="});
+            if let Some(format) = format {
+                input_audio["format"] = format;
+            }
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": input_audio}],
+                }],
+            })
+        };
+        for format in ["wav", "mp3"] {
+            serde_json::from_value::<ChatCompletionRequest>(request(Some(json!(format))))
+                .expect("OpenAI format names are accepted");
+        }
+        for (format, expected) in [
+            (None, "missing field `format`"),
+            (Some(Value::Null), "invalid type: null"),
+            (Some(json!("WAV")), "expected `wav` or `mp3`"),
+            (Some(json!("MP3")), "expected `wav` or `mp3`"),
+            (Some(json!("flac")), "expected `wav` or `mp3`"),
+        ] {
+            let error = serde_json::from_value::<ChatCompletionRequest>(request(format.clone()))
+                .expect_err("format must be rejected")
+                .to_string();
+            assert!(error.contains(expected), "format {format:?}: {error}");
+        }
     }
 
     #[test]
@@ -894,7 +952,7 @@ mod tests {
                     function: Function {
                         name: "tool".to_string(),
                         description: None,
-                        parameters: json!({}),
+                        parameters: Some(serde_json::Map::new()),
                         strict: None,
                         defer_loading: None,
                     },
@@ -1006,6 +1064,7 @@ mod tests {
             content: Some(MessageContent::Parts(vec![ContentPart::Text {
                 text: "hello".to_string(),
             }])),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
@@ -1018,7 +1077,7 @@ mod tests {
         let prepared = prepare_chat_request(
             request,
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-            ResolvedRequestContext::default(),
+            request_context(&HeaderMap::new(), None),
         )
         .expect("request is valid");
 
@@ -1098,7 +1157,7 @@ mod tests {
         let prepared = prepare_chat_request(
             base_request(),
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-            ResolvedRequestContext::default(),
+            request_context(&HeaderMap::new(), None),
         )
         .expect("request is valid");
 
@@ -1214,7 +1273,9 @@ mod tests {
                         parameters: json!({
                             "type": "object",
                             "properties": {"city": {"type": "string"}},
-                        }),
+                        })
+                        .as_object()
+                        .cloned(),
                         strict: Some(true),
                         defer_loading: None,
                     },
@@ -1298,7 +1359,7 @@ mod tests {
                     ContentPart::ImageUrl {
                         image_url: ImageUrl {
                             url: "https://example.com/image.png".to_string(),
-                            detail: Some(ImageDetail::Low),
+                            detail: Some(ImageDetail::Original),
                         },
                         uuid: Some("image-1".to_string()),
                     },
@@ -1324,7 +1385,7 @@ mod tests {
                 ChatContentPart::text("describe "),
                 ChatContentPart::ImageUrl {
                     image_url: "https://example.com/image.png".to_string(),
-                    detail: Some(ImageDetail::Low),
+                    detail: Some(llm_multimodal::ImageDetail::High),
                     uuid: Some("image-1".to_string()),
                 },
                 ChatContentPart::text(" briefly"),
@@ -1405,7 +1466,7 @@ mod tests {
                     ContentPart::InputAudio {
                         input_audio: InputAudio {
                             data: "dGVzdA==".to_string(),
-                            format: Some("wav".to_string()),
+                            format: InputAudioFormat::Wav,
                         },
                         uuid: Some("audio-1".to_string()),
                     },
@@ -1433,7 +1494,7 @@ mod tests {
             vec![VllmChatMessage::user(vec![
                 ChatContentPart::InputAudio {
                     data: "dGVzdA==".to_string(),
-                    format: Some("wav".to_string()),
+                    format: Some(InputAudioFormat::Wav),
                     uuid: Some("audio-1".to_string()),
                 },
                 ChatContentPart::audio_url("https://example.com/audio.mp3"),
@@ -1452,6 +1513,7 @@ mod tests {
                     },
                     uuid: None,
                 }])),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,
@@ -1501,6 +1563,54 @@ mod tests {
             prepared.options.echo.as_deref(),
             Some("I can't help with that.")
         );
+    }
+
+    #[test]
+    fn prepare_chat_request_replays_assistant_refusal_field_like_refusal_parts() {
+        let lower = |assistant: serde_json::Value| {
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hello"}, assistant],
+                "echo": true,
+            }))
+            .expect("request parses");
+            let prepared = prepare_chat_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+            .expect("request is valid");
+            (
+                prepared.chat_request.messages[1].clone(),
+                prepared.options.echo,
+            )
+        };
+        let refusal = "I can't help with that.";
+        let explicit_part = lower(json!({"role": "assistant", "content": [
+            {"type": "refusal", "refusal": refusal},
+        ]}));
+        let existing_answer = lower(json!({"role": "assistant", "content": "Here is the answer."}));
+
+        // The OpenAI SDK replays a refused turn without `content`.
+        for empty_content in [None, Some(json!(null)), Some(json!("")), Some(json!([]))] {
+            let mut assistant = json!({"role": "assistant", "refusal": refusal});
+            if let Some(content) = &empty_content {
+                assistant["content"] = content.clone();
+            }
+            assert_eq!(
+                lower(assistant),
+                explicit_part,
+                "content: {empty_content:?}"
+            );
+        }
+        for content in [
+            json!("Here is the answer."),
+            json!([{"type": "text", "text": "Here is the answer."}]),
+        ] {
+            let assistant =
+                json!({"role": "assistant", "content": content, "refusal": "Do not append me."});
+            assert_eq!(lower(assistant), existing_answer, "content: {content}");
+        }
     }
 
     #[test]
@@ -1655,6 +1765,7 @@ mod tests {
             messages: vec![
                 ChatMessage::Assistant {
                     content: None,
+                    refusal: None,
                     name: None,
                     tool_calls: Some(vec![ToolCall {
                         id: "call_1".to_string(),
@@ -1679,7 +1790,9 @@ mod tests {
                     parameters: json!({
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
-                    }),
+                    })
+                    .as_object()
+                    .cloned(),
                     strict: None,
                     defer_loading: None,
                 },
@@ -1775,7 +1888,9 @@ mod tests {
                     parameters: json!({
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
-                    }),
+                    })
+                    .as_object()
+                    .cloned(),
                     strict: None,
                     defer_loading: None,
                 },
@@ -1813,7 +1928,7 @@ mod tests {
                             function: Function {
                                 name: "lookup".to_string(),
                                 description: None,
-                                parameters: json!({"type": "object"}),
+                                parameters: json!({"type": "object"}).as_object().cloned(),
                                 strict: None,
                                 defer_loading: None,
                             },
@@ -1888,7 +2003,9 @@ mod tests {
                     parameters: json!({
                         "type": "object",
                         "properties": {"city": {"type": "string"}},
-                    }),
+                    })
+                    .as_object()
+                    .cloned(),
                     strict: None,
                     defer_loading: None,
                 },
@@ -2205,6 +2322,7 @@ mod tests {
         let mut request = base_request();
         request.messages = vec![ChatMessage::Assistant {
             content: Some(MessageContent::Text("hello".to_string())),
+            refusal: None,
             name: None,
             tool_calls: None,
             reasoning: None,
@@ -2245,6 +2363,7 @@ mod tests {
         let request = ChatCompletionRequest {
             messages: vec![ChatMessage::Assistant {
                 content: Some(MessageContent::Text("hello".to_string())),
+                refusal: None,
                 name: None,
                 tool_calls: None,
                 reasoning: None,
