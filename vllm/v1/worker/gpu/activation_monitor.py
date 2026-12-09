@@ -14,7 +14,7 @@ from vllm.model_executor.models.interfaces import SupportsEagle3, supports_eagle
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-    get_eagle3_aux_layers_from_config,
+    resolve_eagle3_aux_layers,
 )
 
 logger = init_logger(__name__)
@@ -45,13 +45,9 @@ class ActivationMonitorRunner:
         layers = self.monitor.aux_layers
         drafter: list[int] | None = None
         if spec_config is not None and spec_config.uses_aux_hidden_states:
-            # The layers the drafter reads without a monitor.
-            drafter = sorted(
-                set(
-                    get_eagle3_aux_layers_from_config(spec_config)
-                    or model.get_eagle3_default_aux_hidden_state_layers()
-                )
-            )
+            # The layers the drafter reads without a monitor, in the order the
+            # decoder returns them.
+            drafter = sorted(set(resolve_eagle3_aux_layers(model, spec_config)))
             layers = tuple(sorted(set(layers) | set(drafter)))
             logger.info(
                 "Aux hidden state layers %s: %s for the activation monitor, %s "

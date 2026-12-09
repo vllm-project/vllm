@@ -31,6 +31,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode import speculator_config as speculator_config_module
 from vllm.v1.worker.gpu.spec_decode.eagle.config import Eagle3SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
+    resolve_eagle3_aux_layers,
     set_eagle3_aux_hidden_state_layers,
 )
 
@@ -175,6 +176,35 @@ def test_monitor_rejects_unsupported_speculation(
         config.verify_with_speculative_config(spec_config)
 
 
+def _target_model(spec_config):
+    """The tiny Qwen3 target, with random weights."""
+    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+
+    vllm_config = VllmConfig(model_config=spec_config.target_model_config)
+    with set_current_vllm_config(vllm_config):
+        return Qwen3ForCausalLM(vllm_config=vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("method", "eagle3_layers", "layers"),
+    [
+        # DFlash's target_layer_ids count layer outputs.
+        ("dflash", None, (1, 3)),
+        # As the draft config lists them.
+        ("eagle3", (3, 1), (3, 1)),
+        # The target's (2, num_layers // 2, num_layers - 3).
+        ("eagle3", None, (2, 2, 1)),
+    ],
+    ids=["dflash", "eagle3", "eagle3-default-layers"],
+)
+def test_resolve_drafter_aux_layers(tmp_path, dist_init, method, eagle3_layers, layers):
+    """The layers a drafter reads, which its setup and the monitor's both
+    resolve: the draft config's, as listed, else the target's defaults."""
+    spec_config = _speculative_config(tmp_path, method, eagle3_layers=eagle3_layers)
+    model = _target_model(spec_config)
+    assert resolve_eagle3_aux_layers(model, spec_config) == layers
+
+
 @pytest.mark.parametrize(
     ("method", "eagle3_layers"),
     [("dflash", None), ("eagle3", (3, 1)), ("eagle3", None)],
@@ -187,13 +217,10 @@ def test_drafter_and_monitor_share_residual_taps(
     the drafter's and the probe's layers once each, in forward order, and
     each consumer reads its own: the drafter the same layers as without a
     monitor."""
-    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     spec_config = _speculative_config(tmp_path, method, eagle3_layers=eagle3_layers)
-    vllm_config = VllmConfig(model_config=spec_config.target_model_config)
-    with set_current_vllm_config(vllm_config):
-        model = Qwen3ForCausalLM(vllm_config=vllm_config)
+    model = _target_model(spec_config)
 
     # The layers the drafter reads without a monitor.
     set_eagle3_aux_hidden_state_layers(model, spec_config)
