@@ -7,7 +7,6 @@ Run `pytest tests/quantization/test_modelopt.py`.
 
 import json
 import os
-from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -44,12 +43,17 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
+)
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    cutlass_fp8_supported,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -362,6 +366,60 @@ def test_modelopt_mixed_precision_dispatches_every_linear_algo(algo):
     )
 
     assert isinstance(method, ModelOptLinearMethod), (algo, type(method).__name__)
+
+
+@pytest.mark.skipif(
+    current_platform.is_rocm() or not cutlass_fp8_supported(),
+    reason="Requires CUDA with CUTLASS FP8 support",
+)
+def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config):
+    """FP8_PER_CHANNEL_PER_TOKEN uses kFp8StaticChannelSym end-to-end across
+    resolve, SCHEME_FOR, pre-processed CUTLASS support, and weight-dims setup.
+    """
+    from vllm.config import KernelConfig
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.kernels.linear.fp8 import (
+        CutlassFp8LinearKernel,
+    )
+    from vllm.model_executor.layers.quantization import modelopt as m
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticTokenSym,
+    )
+    from vllm.model_executor.utils import weights_already_processed
+
+    cfg = ModelOptFp8Config(
+        quant_method="FP8_PER_CHANNEL_PER_TOKEN",
+        is_checkpoint_fp8_serialized=True,
+        kv_cache_quant_method=None,
+        exclude_modules=[],
+    )
+    spec, ctx, fmt = m.resolve(
+        "FP8_PER_CHANNEL_PER_TOKEN", cfg, "model.layers.0.mlp.down_proj"
+    )
+    assert spec == QuantSpec(
+        weight=kFp8StaticChannelSym, activation=kFp8DynamicTokenSym
+    )
+    assert fmt is None
+    assert m.KFp8StaticChannel.key == kFp8StaticChannelSym
+    assert isinstance(m.SCHEME_FOR[kFp8StaticChannelSym], m.KFp8StaticChannel)
+    assert kFp8StaticTokenSym not in m.SCHEME_FOR
+
+    default_vllm_config.kernel_config = KernelConfig(linear_backend="cutlass")
+    method = ModelOptLinearMethod(spec, ctx, fmt)
+    layer = torch.nn.Module()
+    method.kernel = m.select_linear_kernel(
+        spec,
+        layer,
+        m.RuntimeDtypes(torch.bfloat16, torch.bfloat16),
+        weight_shape=(64, 32),
+        ctx=ctx,
+    )
+
+    assert isinstance(method.kernel, CutlassFp8LinearKernel)
+    assert method.supports_pre_processed_weights is True
+    with weights_already_processed():
+        method.process_weights_after_loading(layer)
+    assert layer.processed_weight_dims == (0, 1)
 
 
 @pytest.mark.parametrize("algo", ["FP8_PB_WO", "FP8_BLOCK_SCALES"])
@@ -1213,12 +1271,12 @@ def test_modelopt_mixed_dspark_checkpoint(tmp_path, monkeypatch, vllm_runner):
     def check_draft(worker):
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
             kFp8DynamicTokenSym,
-            kFp8StaticTokenSym,
+            kFp8StaticChannelSym,
         )
 
         model = worker.get_draft_model().model
         for layer, weight_key, activation_key in (
-            (model.fc, kFp8StaticTokenSym, kFp8DynamicTokenSym),
+            (model.fc, kFp8StaticChannelSym, kFp8DynamicTokenSym),
             (model.markov_head.markov_w2, kFp8StaticTensorSym, kFp8StaticTensorSym),
             (model.layers[0].mlp.down_proj, kFp8StaticTensorSym, kFp8StaticTensorSym),
         ):
@@ -1278,7 +1336,7 @@ def test_modelopt_mixed_dspark_checkpoint(tmp_path, monkeypatch, vllm_runner):
 )
 def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_init):
     """Test ModelOpt FP8_PER_CHANNEL_PER_TOKEN checkpoint setup."""
-    model_id = "vllm-project/qwen2.5-0.5b-modelopt-fp8-pc-pt"
+    model_id = "vllm/qwen2.5-0.5b-modelopt-fp8-pc-pt"
     model_path = _snapshot_download_or_skip(model_id)
 
     model, vllm_config = load_model_without_vllm_runner(
@@ -1305,9 +1363,10 @@ def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_i
 
     # Per-channel scales; activations are dynamically scaled per token.
     for projection in (qkv_proj, o_proj, gate_up_proj, down_proj):
+        assert projection.quant_method.spec.weight == kFp8StaticChannelSym
         assert hasattr(projection, "weight_scale")
         assert projection.weight_scale.dtype == torch.float32
-        assert projection.weight_scale.dim() == 1
+        assert projection.weight_scale.numel() == projection.output_size_per_partition
         assert not hasattr(projection, "input_scale")
 
     monkeypatch.setattr(Attention, "forward", lambda _, q, k, v: q.contiguous())
@@ -1328,7 +1387,7 @@ def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_i
 )
 def test_modelopt_fp8_pb_wo_checkpoint_setup(monkeypatch, dist_init, workspace_init):
     """Test ModelOpt FP8_PB_WO checkpoint setup."""
-    model_id = "vllm-project/qwen2.5-0.5b-modelopt-fp8-pb-wo"
+    model_id = "vllm/qwen2.5-0.5b-modelopt-fp8-pb-wo"
     model_path = _snapshot_download_or_skip(model_id)
 
     model, vllm_config = load_model_without_vllm_runner(
@@ -1589,12 +1648,23 @@ def test_modelopt_nvfp4_moe_activation_override(quantization, per_token):
             "FLASHINFER_TRTLLM",
             "Unsupported.*activation override",
         ),
-        ("NVFP4", kNvfp4DynamicToken, "MARLIN", "requires the FlashInfer TRTLLM"),
+        (
+            "NVFP4",
+            kNvfp4DynamicToken,
+            "MARLIN",
+            "moe_backend='marlin' does not support per-token NVFP4",
+        ),
     ],
 )
 def test_modelopt_nvfp4_moe_validates_activation_override(
     quant_method, activation, backend, error
 ):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
     from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
 
@@ -1602,17 +1672,41 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
         quant_method=quant_method,
         quantization_args=QuantizationConfigArgs(moe={"activation": activation}),
     )
-    expected = pytest.raises(ValueError, match=error) if error else nullcontext()
-    with (
-        patch(
+    if backend == "MARLIN":
+        assert error is not None
+        # The selector, not the ModelOpt constructor, rejects this backend.
+        moe = FusedMoEConfig(
+            num_experts=4,
+            experts_per_token=2,
+            hidden_dim=256,
+            intermediate_size=256,
+            num_local_experts=4,
+            num_logical_experts=4,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            activation=MoEActivation.SILU,
+            in_dtype=torch.bfloat16,
+            device="cuda",
+            routing_method=RoutingMethodType.TopK,
+            moe_backend="marlin",
+        )
+        with (
+            set_current_vllm_config(VllmConfig()),
+            pytest.raises(ValueError, match=error),
+        ):
+            ModelOptNvFp4FusedMoE(config, moe)
+    elif error is not None:
+        # These activation overrides are rejected before backend selection.
+        with pytest.raises(ValueError, match=error):
+            ModelOptNvFp4FusedMoE(config, Mock())
+    else:
+        # Verify the activation key is forwarded without requiring TRTLLM support.
+        with patch(
             "vllm.model_executor.layers.quantization.modelopt.select_nvfp4_moe_backend",
             return_value=(NvFp4MoeBackend[backend], Mock()),
-        ) as select_backend,
-        expected,
-    ):
-        method = ModelOptNvFp4FusedMoE(config, Mock())
-        assert method.per_token_activation
-        assert select_backend.call_args.kwargs["activation_key"] == activation
+        ) as select_backend:
+            method = ModelOptNvFp4FusedMoE(config, Mock())
+            assert method.per_token_activation
+            assert select_backend.call_args.kwargs["activation_key"] == activation
 
 
 @pytest.mark.parametrize(

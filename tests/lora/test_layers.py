@@ -10,6 +10,8 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
+from compressed_tensors.quantization import QuantizationArgs
 
 from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import (
@@ -50,6 +52,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
+    CompressedTensorsEmbeddingWNA16Int,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -57,7 +62,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.deepseek_v2 import DeepSeekV2FusedQkvAProjLinear
-from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -494,11 +498,29 @@ class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
 @torch.inference_mode()
 @pytest.mark.parametrize("num_loras", [1, 2, 4])
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("vocab_size", [512, 32000, 64000, 128000])
 @pytest.mark.parametrize("stage", STAGES)
-@pytest.mark.parametrize("embed_scale", [None, 16.0])
+@pytest.mark.parametrize(
+    "vocab_size, embed_scale, packed",
+    [
+        (vocab_size, embed_scale, False)
+        for vocab_size in (512, 32000, 64000, 128000)
+        for embed_scale in (None, 16.0)
+    ]
+    + (
+        [pytest.param(512, None, True, id="packed_int4")]
+        if current_platform.is_cuda_alike() or current_platform.is_xpu()
+        else []
+    ),
+)
 def test_embeddings(
-    default_vllm_config, dist_init, num_loras, device, vocab_size, stage, embed_scale
+    default_vllm_config,
+    dist_init,
+    num_loras,
+    device,
+    vocab_size,
+    stage,
+    embed_scale,
+    packed,
 ) -> None:
     # For multi-GPU testing of Triton kernel, we must explicitly set the CUDA
     # device, see: https://github.com/triton-lang/triton/issues/2925
@@ -515,18 +537,40 @@ def test_embeddings(
     assert check_punica_wrapper(punica_wrapper)
 
     def create_random_embedding_layer():
-        if embed_scale is None:
+        if packed:
+            quant_method = CompressedTensorsEmbeddingWNA16Int(
+                QuantizationArgs(
+                    num_bits=4, type="int", symmetric=True, strategy="channel"
+                )
+            )
+            embedding = VocabParallelEmbedding(
+                vocab_size, 256, quant_method=quant_method
+            )
+            codes = torch.randint(-8, 8, (vocab_size, 256), dtype=torch.int8)
+            scales = torch.rand_like(embedding.weight_scale)
+            for name, value in (
+                ("weight_packed", pack_to_int32(codes, 4)),
+                ("weight_scale", scales),
+                ("weight_shape", torch.tensor(codes.shape)),
+            ):
+                embedding.weight_loader(getattr(embedding, name), value)
+            reference = torch.nn.Embedding.from_pretrained(
+                (codes.float() * scales.float()).to(scales.dtype)
+            )
+        elif embed_scale is None:
             embedding = VocabParallelEmbedding(vocab_size, 256)
         else:
             embedding = _ScaledVocabParallelEmbedding(
                 vocab_size, 256, embed_scale=embed_scale
             )
-        embedding.weight.data = torch.rand_like(embedding.weight.data)
-        embedding.weight.data[vocab_size:, :] = 0
+        if not packed:
+            embedding.weight.data = torch.rand_like(embedding.weight.data)
+            embedding.weight.data[vocab_size:, :] = 0
+            reference = embedding
         lora_embedding = VocabParallelEmbeddingWithLoRA(embedding)
         lora_embedding.create_lora_weights(max_loras, lora_config)
 
-        return embedding, lora_embedding
+        return reference, lora_embedding
 
     for i in range(NUM_RANDOM_SEEDS):
         set_random_seed(i)
@@ -555,7 +599,7 @@ def test_embeddings(
             vocab_size,
         )
 
-        lora_result = lora_embedding(torch.cat(inputs))
+        input_ids = torch.cat(inputs)
 
         expected_results: list[torch.Tensor] = []
         for input_, lora_id in zip(inputs, prompt_mapping):
@@ -570,8 +614,13 @@ def test_embeddings(
             expected_results.append(result)
         expected_result = torch.cat(expected_results)
 
-        rtol, atol = TOLERANCES[lora_result.dtype]
-        torch.testing.assert_close(lora_result, expected_result, rtol=rtol, atol=atol)
+        for input_, expected in (
+            (input_ids, expected_result),
+            (input_ids.unsqueeze(0), expected_result.unsqueeze(0)),
+        ):
+            lora_result = lora_embedding(input_)
+            rtol, atol = TOLERANCES[lora_result.dtype]
+            torch.testing.assert_close(lora_result, expected, rtol=rtol, atol=atol)
 
         # Check that resetting the lora weights succeeds
 
@@ -593,11 +642,16 @@ def test_embeddings(
             vocab_size,
         )
 
-        lora_result = lora_embedding(torch.cat(inputs))
-        expected_result = embedding(torch.cat(inputs))
+        input_ids = torch.cat(inputs)
+        expected_result = embedding(input_ids)
 
-        rtol, atol = TOLERANCES[lora_result.dtype]
-        torch.testing.assert_close(lora_result, expected_result, rtol=rtol, atol=atol)
+        for input_, expected in (
+            (input_ids, expected_result),
+            (input_ids.unsqueeze(0), expected_result.unsqueeze(0)),
+        ):
+            lora_result = lora_embedding(input_)
+            rtol, atol = TOLERANCES[lora_result.dtype]
+            torch.testing.assert_close(lora_result, expected, rtol=rtol, atol=atol)
 
 
 @torch.inference_mode()
@@ -1249,7 +1303,11 @@ def test_merged_column_parallel_variable_slice(
                 # Create random LoRA weights
                 lora_a = torch.rand(8, 4096, dtype=torch.float16, device=device)
                 lora_b = torch.rand(total_output, 8, dtype=torch.float16, device=device)
-                lora_linear.set_lora(slot_idx, lora_a, lora_b)
+                with patch.object(
+                    lora_linear, "reset_lora", wraps=lora_linear.reset_lora
+                ) as reset:
+                    lora_linear.set_lora(slot_idx, lora_a, lora_b)
+                reset.assert_called_once_with(slot_idx)
                 lora_dict[lora_id] = (lora_a, lora_b)
 
                 # Split lora_b for expected computation
@@ -1319,6 +1377,19 @@ def test_merged_lora_b_replicated_shards(
     default_vllm_config, dist_init, tp_size, replicated, partial_adapter
 ):
     """Replicated projections retain all B rows on every rank during loading."""
+
+    class ReplicatedMergedColumnParallelLinear(MergedColumnParallelLinear):
+        replicated_shard_ids = (4, 5)
+
+        def __init__(
+            self, input_size: int, output_sizes: list[int], tp_size: int, **kwargs
+        ) -> None:
+            sizes = [
+                size * tp_size if i in self.replicated_shard_ids else size
+                for i, size in enumerate(output_sizes)
+            ]
+            super().__init__(input_size, sizes, **kwargs)
+
     sizes = [32, 32, 32, 8, 8, 8]
     names = ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"]
     config = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.float32)
@@ -1342,8 +1413,8 @@ def test_merged_lora_b_replicated_shards(
             torch.device("cpu"),
         ):
             if replicated:
-                base = _Glm5NextMergedColumnParallelLinear(
-                    16, sizes, (4, 5), tp_size=tp_size, bias=False
+                base = ReplicatedMergedColumnParallelLinear(
+                    16, sizes, tp_size=tp_size, bias=False
                 )
             else:
                 base = MergedColumnParallelLinear(16, sizes, bias=False)

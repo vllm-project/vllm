@@ -270,8 +270,8 @@ def test_concat_and_cache_mla_rope_fused(
 
     # On ROCm the AITER Triton rope diverges by up to 2 product-ULPs from the
     # fused kernel, which the default tolerance misses at the rare
-    # catastrophic-cancellation elements. fp8 keeps its calibrated tolerance.
-    rocm_neox = current_platform.is_rocm() and is_neox_style
+    # catastrophic-cancellation elements. In the fp8 cache that can round to
+    # the neighboring e4m3 value, up to 12.5% apart.
     rocm_bf16 = current_platform.is_rocm() and dtype == torch.bfloat16
     if kv_cache_dtype == "fp8":
         result_temp = torch.empty_like(kv_cache, dtype=torch.float16)
@@ -289,7 +289,7 @@ def test_concat_and_cache_mla_rope_fused(
             result_temp,
             expected_temp,
             atol=0.004 if rocm_bf16 else 0.001,
-            rtol=0.15 if rocm_neox or rocm_bf16 else 0.1,
+            rtol=0.15 if current_platform.is_rocm() else 0.1,
         )
     elif current_platform.is_rocm() and dtype in (torch.half, torch.bfloat16):
         # gather the rope region of the cache back to token order
@@ -328,3 +328,45 @@ def test_concat_and_cache_mla_rope_fused(
             atol=get_default_atol(query),
             rtol=get_default_rtol(query),
         )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm AITER")
+def test_aiter_rotary_embedding_fp32_cache_with_bf16_query(default_vllm_config):
+    """AITER Triton RoPE accepts FP32 tables with BF16 query and key."""
+    set_random_seed(0)
+    rope = RotaryEmbedding(64, 64, 128, 10000.0, False, torch.float32)
+    table = torch.randn(128, 64, dtype=torch.float32, device="cuda")
+    rope.cos_sin_cache = table
+    saved_table = table.clone()
+    positions = torch.arange(17, device="cuda")
+    query = torch.randn(17, 128, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(17, 64, dtype=torch.bfloat16, device="cuda")
+
+    with ir.ops.rotary_embedding.set_priority(["aiter", "vllm_c", "native"]):
+        impl = ir.ops.rotary_embedding.dispatch(positions, query, key, 64, table, False)
+        assert impl.provider == "aiter"
+        out_query, out_key = rope.forward_hip(positions, query.clone(), key.clone())
+    assert out_key is not None
+    ref_query, ref_key = query.clone(), key.clone()
+    ops.rotary_embedding(positions, ref_query, ref_key, 64, saved_table, False)
+    assert_rope_close_rocm(
+        out_query.view(17, 2, 64),
+        ref_query.view(17, 2, 64),
+        query.view(17, 2, 64),
+        saved_table,
+        positions,
+        False,
+    )
+    assert_rope_close_rocm(
+        out_key.view(17, 1, 64),
+        ref_key.view(17, 1, 64),
+        key.view(17, 1, 64),
+        saved_table,
+        positions,
+        False,
+    )
+    assert out_query.dtype == torch.bfloat16
+    assert out_key.dtype == torch.bfloat16
+    assert rope.cos_sin_cache is table
+    assert rope.cos_sin_cache.dtype == torch.float32
+    assert torch.equal(table, saved_table)

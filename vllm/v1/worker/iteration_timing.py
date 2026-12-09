@@ -17,7 +17,7 @@ before the engine goes idle are reported once it steps again.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
@@ -40,7 +40,7 @@ logger = init_logger(__name__)
 
 
 @contextmanager
-def _drop_on_cuda_error() -> Iterator[None]:
+def _drop_on_cuda_error() -> Generator[None]:
     """Timing must never fail a step: a CUDA error drops the affected record."""
     try:
         yield
@@ -80,6 +80,7 @@ class _TimedIteration:
             num_encoder_inputs=details.num_encoder_inputs,
             num_encoder_output_tokens=details.num_encoder_output_tokens,
             is_dummy=self.is_dummy,
+            scheduled_workload=details.scheduled_workload,
         )
 
 
