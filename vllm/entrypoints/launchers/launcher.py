@@ -5,7 +5,7 @@ import asyncio
 import contextlib
 import signal
 import socket
-from collections.abc import Generator, MutableSequence
+from collections.abc import Callable, Generator, MutableSequence
 from functools import partial
 from typing import Any
 
@@ -24,12 +24,14 @@ from vllm.entrypoints.common.startup import (
 )
 from vllm.entrypoints.launchers.utils.ssl import SSLCertRefresher
 from vllm.logger import init_logger
+from vllm.plugins.endpoint_plugins.interface import cancel_endpoint_plugin_startup
 from vllm.tracing import instrument
 from vllm.utils.network_utils import find_process_using_port, is_valid_ipv6_address
 from vllm.utils.system_utils import set_ulimit
 from vllm.version import __version__ as VLLM_VERSION
 
 from .utils.constants import (
+    DISABLED_ROUTE_TAG,
     H11_MAX_HEADER_COUNT_DEFAULT,
     H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT,
 )
@@ -50,7 +52,7 @@ class NoSignalServer(uvicorn.Server):
     Callers register their own handlers on the event loop for graceful
     shutdown; uvicorn's would race with and override them (see #49668).
 
-    With ``peer_loads`` (several API workers on one shared socket: a shared
+    With `peer_loads` (several API workers on one shared socket: a shared
     array with one slot per worker, and this worker's index), each worker
     publishes its number of open connections, and a pending connection is
     accepted by the least loaded worker. The event loop's own server would
@@ -66,6 +68,17 @@ class NoSignalServer(uvicorn.Server):
         self.peer_loads = peer_loads
         self._accept_tasks: set[asyncio.Task] = set()
         self._connecting = 0
+        self.startup_complete = asyncio.Event()
+        self.cancel_startup: Callable[[], None] = lambda: None
+        self._exit_after_startup = False
+
+    def request_exit(self) -> None:
+        """Request HTTP exit once startup can reach Uvicorn's shutdown path."""
+        if self.startup_complete.is_set():
+            self.should_exit = True
+        else:
+            self._exit_after_startup = True
+            self.cancel_startup()
 
     @contextlib.contextmanager
     def capture_signals(self) -> Generator[None, None, None]:
@@ -82,6 +95,15 @@ class NoSignalServer(uvicorn.Server):
         return loads[index] <= min(loads)
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        try:
+            await self._startup(sockets)
+        finally:
+            self.startup_complete.set()
+            if self._exit_after_startup:
+                # Older Uvicorn skips shutdown if startup returns with this set.
+                asyncio.get_running_loop().call_soon(self.request_exit)
+
+    async def _startup(self, sockets: list[socket.socket] | None) -> None:
         if not (self.peer_loads and sockets):
             return await super().startup(sockets)
         # With no sockets uvicorn starts no asyncio server; _accept serves
@@ -194,7 +216,13 @@ async def serve_http(
         if methods is None or path is None:
             continue
 
-        logger.info("Route: %s, Methods: %s", path, ", ".join(methods))
+        disabled = DISABLED_ROUTE_TAG in getattr(route, "tags", ())
+        logger.info(
+            "Route: %s, Methods: %s%s",
+            path,
+            ", ".join(methods),
+            " (disabled)" if disabled else "",
+        )
 
     # other endpoints
     for route in app.routes:
@@ -225,9 +253,21 @@ async def serve_http(
     config.h11_max_header_count = h11_max_header_count
     config.load()
     server = NoSignalServer(config, peer_loads=peer_loads)
+    server.cancel_startup = partial(cancel_endpoint_plugin_startup, app.state)
     app.state.server = server
+    app.state.draining = False
 
     loop = asyncio.get_running_loop()
+
+    shutdown_event = asyncio.Event()
+
+    def request_shutdown() -> None:
+        if shutdown_event.is_set():
+            return
+        logger.info_once("[shutdown] API server: shutdown triggered")
+        shutdown_event.set()
+
+    app.state.request_shutdown = request_shutdown
 
     engine_client = app.state.engine_client
     watchdog_task = (
@@ -248,19 +288,12 @@ async def serve_http(
         )
     )
 
-    shutdown_event = asyncio.Event()
-
-    def signal_handler() -> None:
-        if shutdown_event.is_set():
-            return
-        logger.info_once("[shutdown] API server: shutdown triggered")
-        shutdown_event.set()
-
     async def dummy_shutdown() -> None:
         pass
 
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
+        app.state.draining = True
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
@@ -277,6 +310,10 @@ async def serve_http(
             )
             logger.info_once("[shutdown] API server: engine client stopped")
 
+        server.cancel_startup()
+        # Finish binding before requesting exit: older Uvicorn otherwise skips
+        # shutdown, and cancelling create_server can orphan its listener.
+        await server.startup_complete.wait()
         server.should_exit = True
         logger.info_once("[shutdown] API server: signalling HTTP server shutdown")
         server_task.cancel()
@@ -285,8 +322,8 @@ async def serve_http(
 
     shutdown_task = None
     try:
-        loop.add_signal_handler(signal.SIGINT, signal_handler)
-        loop.add_signal_handler(signal.SIGTERM, signal_handler)
+        loop.add_signal_handler(signal.SIGINT, request_shutdown)
+        loop.add_signal_handler(signal.SIGTERM, request_shutdown)
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task
@@ -335,7 +372,10 @@ def terminate_if_errored(server: uvicorn.Server, engine: EngineClient):
         envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
     )
     if not keep_alive and engine_errored:
-        server.should_exit = True
+        if isinstance(server, NoSignalServer):
+            server.request_exit()
+        else:
+            server.should_exit = True
 
 
 def create_server_socket(
@@ -362,17 +402,26 @@ def create_server_unix_socket(path: str) -> socket.socket:
     return sock
 
 
-@instrument(span_name="API server setup")
-def setup_server(args, *, reuse_port: bool):
-    """Validate API server args and create the server socket."""
+def prepare_server_args(args):
+    """Load parser plugins and validate serving arguments before engine startup."""
     log_version_and_model(logger, VLLM_VERSION, args.model)
     log_non_default_args(args)
     init_parser_plugin(args)
     validate_api_server_args(args)
 
+
+@instrument(span_name="API server setup")
+def setup_server(args, *, reuse_port: bool):
+    """Validate API server args and create the server socket."""
+    prepare_server_args(args)
     # workaround to make sure that we bind the port before the engine is set up.
     # This avoids race conditions with ray.
     # see https://github.com/vllm-project/vllm/issues/8204
+    return bind_server_socket(args, reuse_port=reuse_port)
+
+
+def bind_server_socket(args, *, reuse_port: bool):
+    """Bind after argument validation."""
     if args.uds:
         sock = create_server_unix_socket(args.uds)
     else:
