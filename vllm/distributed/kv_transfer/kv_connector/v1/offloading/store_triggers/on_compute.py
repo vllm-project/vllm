@@ -36,6 +36,11 @@ from vllm.v1.kv_offload.base import (
 
 logger = init_logger(__name__)
 
+# A drain that stores nothing for this many consecutive passes is abandoned:
+# the tier cannot make room, and the request state would otherwise be retained
+# indefinitely. Only passes that call prepare_store and get nothing count.
+_MAX_DRAIN_DECLINES = 64
+
 
 class _OfferResult(NamedTuple):
     """What one offer pass did."""
@@ -45,6 +50,8 @@ class _OfferResult(NamedTuple):
     # (group index, chunk) pairs past the stored progress that a reused source
     # block dropped. Always empty for a running request.
     dropped: frozenset[tuple[int, int]] = frozenset()
+    # A store job was made, so this pass advanced the request's tail.
+    progressed: bool = False
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
@@ -64,6 +71,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._draining: set[ReqId] = set()
         # Per draining request, the chunks a reused source block dropped.
         self._dropped_chunks: dict[ReqId, set[tuple[int, int]]] = {}
+        # Per draining request, consecutive passes that made no store job.
+        self._drain_declines: dict[ReqId, int] = {}
 
     @override
     def on_load_scheduled(
@@ -100,10 +109,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._next_stored_chunk_idxs.clear()
         self._draining.clear()
         self._dropped_chunks.clear()
+        self._drain_declines.clear()
 
     def _forget_drain(self, req_id: ReqId) -> None:
         self._draining.discard(req_id)
         self._dropped_chunks.pop(req_id, None)
+        self._drain_declines.pop(req_id, None)
 
     @override
     def first_live_chunk_idx(
@@ -172,10 +183,27 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                         req_id,
                         len(dropped),
                     )
-                    sink.record_allocation_failure()
+                    sink.record_dropped_chunks(len(dropped))
                 self._forget_drain(req_id)
+                continue
+            if result.progressed:
+                self._drain_declines.pop(req_id, None)
             else:
-                self._draining.add(req_id)
+                declines = self._drain_declines.get(req_id, 0) + 1
+                if declines >= _MAX_DRAIN_DECLINES:
+                    logger.warning(
+                        "Request %s: abandoning its drain after %d passes "
+                        "without a store",
+                        req_id,
+                        declines,
+                    )
+                    if dropped:
+                        sink.record_dropped_chunks(len(dropped))
+                    sink.record_allocation_failure()
+                    self._forget_drain(req_id)
+                    continue
+                self._drain_declines[req_id] = declines
+            self._draining.add(req_id)
 
         for req_id in scheduler_output.num_scheduled_tokens:
             if req_id in finished:
@@ -199,8 +227,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         """Offer the request's next chunks and make their store job.
 
         Returns:
-            Whether nothing remains to offer, and the pending chunks this pass
-            dropped because a source block was reused.
+            Whether nothing remains to offer, the pending chunks this pass
+            dropped because a source block was reused, and whether a store job
+            was made.
 
         """
         blocks_per_chunk = self._config.blocks_per_chunk
@@ -226,7 +255,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             self._advance_stored_idx(req_status, num_offloadable_tokens)
             return _OfferResult(True, dropped)
 
-        store_output = sink.prepare_store(new_offload_keys, req_status.req_context)
+        store_output = sink.prepare_store(
+            new_offload_keys, req_status.req_context, drain=drain
+        )
         if store_output is None:
             if not drain:
                 # A drain is offered again next step; only a live request's
@@ -333,7 +364,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             fenced_block_ids=fenced_block_ids or None,
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
-        return _OfferResult(not store_output.keys_to_retry, dropped)
+        return _OfferResult(not store_output.keys_to_retry, dropped, True)
 
     def _dropped_pending_chunks(
         self,

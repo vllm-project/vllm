@@ -327,8 +327,9 @@ class CPUOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        return self._prepare_store(keys, req_context, allow_partial=True)
+        return self._prepare_store(keys, req_context, allow_partial=True, drain=drain)
 
     def _prepare_store(
         self,
@@ -336,6 +337,7 @@ class CPUOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         allow_partial: bool = False,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
         # Expire elapsed leases before eviction and re-insert, even when an idle
@@ -452,6 +454,10 @@ class CPUOffloadingManager(OffloadingManager):
             # Chunks from the original input are excluded from eviction candidates:
             # a chunk that was already stored must remain in the cache after this call.
             protected = set(keys)
+            if drain:
+                # A drain extends the request's stored prefix; evicting that
+                # prefix would make the stored suffix unreachable.
+                protected |= state.inserted_keys
             evicted = self._policy.evict(num_chunks_to_evict, protected)
             if evicted is None:
                 return None

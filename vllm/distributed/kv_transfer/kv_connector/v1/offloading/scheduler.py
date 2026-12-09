@@ -286,15 +286,27 @@ class _StoreJobSink:
         self.jobs: dict[int, TransferJob] = {}
 
     def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        return self._scheduler.manager.prepare_store(
-            keys, req_context, trigger=self._trigger
-        )
+        manager = self._scheduler.manager
+        if drain:
+            return manager.prepare_store(
+                keys, req_context, trigger=self._trigger, drain=True
+            )
+        return manager.prepare_store(keys, req_context, trigger=self._trigger)
 
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.ALLOCATION_FAILURE
+        )
+
+    def record_dropped_chunks(self, num_chunks: int) -> None:
+        self._scheduler._connector_stats.increase_counter(
+            _ConnectorMetricName.DROPPED_CHUNKS, num_chunks
         )
 
     def add_job(
