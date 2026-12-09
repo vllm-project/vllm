@@ -1402,14 +1402,17 @@ class Glm5NextForConditionalGeneration(
     # The FP8 checkpoint's ``modules_to_not_convert`` names the attention
     # modules ``model.layers.N.self_attn`` instead, so map those too. Other
     # ``model.layers.N`` names are left alone: the NVFP4 checkpoint uses them
-    # for the MTP layer, which shares this quant config.
+    # for the MTP layer, which shares this quant config. Compressed-tensors
+    # ``ignore`` lists name the forget gate's projections under Transformers'
+    # ``self_attn.forget_gate`` submodule.
     hf_to_vllm_mapper = Glm4vForConditionalGeneration.hf_to_vllm_mapper | (
         WeightsMapper(
             orig_to_new_regex={
                 re.compile(r"^model\.layers\.(\d+)\.self_attn\."): (
                     r"language_model.model.layers.\1.self_attn."
                 )
-            }
+            },
+            orig_to_new_substr={".self_attn.forget_gate.": ".self_attn."},
         )
     )
 
