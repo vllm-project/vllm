@@ -121,14 +121,18 @@ def _default_mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
 def _dequant(
     w: torch.Tensor, s: torch.Tensor, n: int, k: int, fmt: str
 ) -> torch.Tensor:
+    """Tiles [..., N', 3K'/32] and scales [..., N', K'/32], with at most one
+    leading (expert) dim, to bf16 [..., n, k]."""
     from .rocm_gluon import _mxfp6_dequant_kernel
 
-    out = torch.empty((n, k), dtype=torch.bfloat16, device=w.device)
-    grid = (triton.cdiv(n, 16), triton.cdiv(k, 256))
+    w3, s3 = (w, s) if w.dim() == 3 else (w[None], s[None])
+    out = torch.empty((w3.shape[0], n, k), dtype=torch.bfloat16, device=w.device)
+    grid = (triton.cdiv(n, 16), triton.cdiv(k, 256), w3.shape[0])
     _mxfp6_dequant_kernel[grid](
-        w, s, out, n, k, w.stride(0), s.stride(0), out.stride(0), FMT=fmt, num_warps=2
-    )
-    return out
+        w3, s3, out, n, k, *w3.stride()[:2], *s3.stride()[:2], *out.stride()[:2],
+        FMT=fmt, num_warps=2,
+    )  # fmt: skip
+    return out.view(*w.shape[:-2], n, k)
 
 
 def _rocm_mxfp6_w6a16_linear_impl(
@@ -188,27 +192,28 @@ def repack_mxfp6_weight(
     """Packed checkpoint FP6 weight -> the kernels' tiles (module docstring).
 
     Args:
-        weight: [N, 3K/4] uint8, four FP6 codes per three bytes, code j of a
-            group at bits 6j..6j+5 of the little-endian 24-bit word.
-        weight_scale: [N, K/32] E8M0 (uint8).
+        weight: [..., N, 3K/4] uint8, four FP6 codes per three bytes, code j
+            of a group at bits 6j..6j+5 of the little-endian 24-bit word.
+        weight_scale: [..., N, K/32] E8M0 (uint8).
 
     Returns:
-        Tiled int64 [N', 3K'/32] and scales uint8 [N', K'/32]; N' and K' are
-        N and K padded to multiples of 256 with zero codes.
+        Tiled int64 [..., N', 3K'/32] and scales uint8 [..., N', K'/32]; N'
+        and K' are N and K padded to multiples of 256 with zero codes.
 
     """
-    N = weight.shape[0]
-    K = weight.shape[1] * 4 // 3
+    *lead, N, K = weight.shape
+    K = K * 4 // 3
     Np, Kp = round_up(N, _N_ALIGN), round_up(K, _K_ALIGN)
-    b = weight.view(torch.uint8).reshape(N, K // 32, 24)
+    b = weight.view(torch.uint8).reshape(*lead, N, K // 32, 24)
     b = torch.nn.functional.pad(b, (0, 0, 0, Kp // 32 - K // 32, 0, Np - N))
     # [n16, row, step, block, j] -> [n16, step, j, row, block]
-    w = b.contiguous().view(torch.int64).view(Np // 16, 16, Kp // 256, 8, 3)
-    w = w.permute(0, 2, 4, 1, 3).contiguous().view(Np, Kp * 3 // 32)
+    w = b.contiguous().view(torch.int64).view(*lead, Np // 16, 16, Kp // 256, 8, 3)
+    d = len(lead)
+    w = w.permute(*range(d), d, d + 2, d + 4, d + 1, d + 3).contiguous()
     scale = torch.nn.functional.pad(
         weight_scale.view(torch.uint8), (0, Kp // 32 - K // 32, 0, Np - N)
     )
-    return w, scale.contiguous()
+    return w.view(*lead, Np, Kp * 3 // 32), scale.contiguous()
 
 
 class RocmMxfp6LinearKernel(MxFp6LinearKernel):
