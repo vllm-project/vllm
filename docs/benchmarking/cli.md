@@ -197,6 +197,14 @@ P99 ITL (ms):                            8.39
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
 
+For `--dataset-name random`, set `--random-num-workers` to control the number of
+prompt generation threads in the Python `vllm bench serve` and
+`vllm bench throughput` commands. The default is `1`. Each worker uses its own
+tokenizer instance. With the same seed, dataset options, and tokenizer
+configuration, changing the worker count produces the same prompts within a
+vLLM version. Programmatic callers without a tokenizer factory use serial
+generation.
+
 #### Understanding the Latency Metrics
 
 `vllm bench serve` measures latency at the benchmark client:

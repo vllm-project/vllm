@@ -35,6 +35,7 @@ from collections.abc import AsyncGenerator, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -2219,14 +2220,17 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         tokenizer_id = None
         tokenizer_mode = None
         tokenizer = None
+        tokenizer_factory = None
     else:
         tokenizer_id = args.tokenizer if args.tokenizer is not None else model_id
         tokenizer_mode = args.tokenizer_mode
-        tokenizer = get_tokenizer(
+        tokenizer_factory = partial(
+            get_tokenizer,
             tokenizer_id,
             tokenizer_mode=tokenizer_mode,
             trust_remote_code=args.trust_remote_code,
         )
+        tokenizer = tokenizer_factory()
 
     # Validate dataset name/path
     if args.dataset_name is None:
@@ -2291,7 +2295,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         args.self_timed = False
 
     # Load the dataset.
-    input_requests = get_samples(args, tokenizer)
+    input_requests = get_samples(args, tokenizer, tokenizer_factory=tokenizer_factory)
 
     if args.dataset_name in ("random", "prefix_repetition"):
         input_requests = await _align_prompts_to_server_tokenizer(

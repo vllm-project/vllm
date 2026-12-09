@@ -19,12 +19,14 @@ import math
 import random
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock, local
 from typing import Any, cast
 
 import numpy as np
@@ -592,8 +594,19 @@ class RandomDataset(BenchmarkDataset):
         max_loras: int | None = None,
         lora_path: str | None = None,
         lora_assignment: str = "random",
+        *,
+        num_workers: int = 1,
+        tokenizer_factory: Callable[[], TokenizerLike] | None = None,
         **kwargs,
     ) -> list[SampleRequest]:
+        """Sample requests, optionally generating prompts with worker threads.
+
+        The factory must return a fresh, equivalent tokenizer with independent
+        backend state on each call. Without a factory, prompts are generated serially.
+        """
+        if num_workers < 1:
+            raise ValueError("--random-num-workers must be at least 1")
+
         resolved_input_rr, _ = _resolve_range_ratios(range_ratio)
 
         num_special = int(tokenizer.num_special_tokens_to_add())
@@ -631,11 +644,11 @@ class RandomDataset(BenchmarkDataset):
         # Generate prefix once
         prefix_token_ids = self.get_prefix(tokenizer, allowed_tokens, prefix_len)
 
-        requests: list[SampleRequest] = []
-        token_mismatch_total = 0
-        for i in range(num_requests):
-            prompt, total_input_len, token_mismatch = self.generate_token_sequence(  # noqa: E501
-                tokenizer=tokenizer,
+        def generate_prompt(
+            i: int, request_tokenizer: TokenizerLike
+        ) -> tuple[str, int, int]:
+            return self.generate_token_sequence(
+                tokenizer=request_tokenizer,
                 prefix_token_ids=prefix_token_ids,
                 prefix_len=prefix_len,
                 vocab_size=vocab_size,
@@ -643,23 +656,59 @@ class RandomDataset(BenchmarkDataset):
                 offset=int(offsets[i]),
                 index=i,
                 allowed_tokens=allowed_tokens,
+                rng=np.random.default_rng([self.random_seed, i]),
             )
-            token_mismatch_total += token_mismatch
-            lora_req = self.get_lora_request(
-                index=i,
-                max_loras=max_loras,
-                lora_path=lora_path,
-                lora_assignment=lora_assignment,
-            )
-            requests.append(
-                SampleRequest(
-                    prompt=prompt,
-                    prompt_len=total_input_len,
-                    expected_output_len=int(output_lens[i]),
-                    lora_request=lora_req,
-                    request_id=request_id_prefix + str(i),
+
+        requests: list[SampleRequest] = []
+        token_mismatch_total = 0
+        with ExitStack() as stack:
+            prompts: Iterator[tuple[str, int, int]]
+            if num_workers > 1 and tokenizer_factory is not None:
+                factory = tokenizer_factory
+                worker = local()
+                factory_lock = Lock()
+                tokenizers = [tokenizer]
+
+                def generate_in_worker(i: int) -> tuple[str, int, int]:
+                    if not hasattr(worker, "tokenizer"):
+                        with factory_lock:
+                            worker_tokenizer = factory()
+                            if any(worker_tokenizer is tok for tok in tokenizers):
+                                raise ValueError(
+                                    "tokenizer_factory must return a fresh tokenizer"
+                                )
+                            tokenizers.append(worker_tokenizer)
+                        worker.tokenizer = worker_tokenizer
+                    return generate_prompt(i, worker.tokenizer)
+
+                executor = stack.enter_context(
+                    ThreadPoolExecutor(max_workers=num_workers)
                 )
-            )
+                prompts = executor.map(generate_in_worker, range(num_requests))
+            else:
+                if num_workers > 1:
+                    logger.warning(
+                        "Generating random prompts serially because no tokenizer "
+                        "factory is available."
+                    )
+                prompts = (generate_prompt(i, tokenizer) for i in range(num_requests))
+
+            for i, (prompt, prompt_len, token_mismatch) in enumerate(prompts):
+                requests.append(
+                    SampleRequest(
+                        prompt=prompt,
+                        prompt_len=prompt_len,
+                        expected_output_len=int(output_lens[i]),
+                        lora_request=self.get_lora_request(
+                            index=i,
+                            max_loras=max_loras,
+                            lora_path=lora_path,
+                            lora_assignment=lora_assignment,
+                        ),
+                        request_id=request_id_prefix + str(i),
+                    )
+                )
+                token_mismatch_total += token_mismatch
         # only used for embeddings benchmark.
         if batchsize > 1:
             batch_requests: list[SampleRequest] = []
@@ -730,6 +779,7 @@ class RandomDataset(BenchmarkDataset):
         offset: int,
         index: int,
         allowed_tokens: np.ndarray,
+        rng: np.random.Generator | None = None,
     ) -> tuple[str, int, int]:
         """Returns (prompt, total_input_len).
 
@@ -757,7 +807,7 @@ class RandomDataset(BenchmarkDataset):
                 token_sequence=token_sequence,
                 target_token_len=total_input_len,
                 add_special_tokens=False,
-                rng=self._rng,
+                rng=self._rng if rng is None else rng,
             )
         )
         total_input_len = len(adjusted_token_sequence)
@@ -1947,6 +1997,18 @@ def add_random_dataset_base_args(
         help=("Batch size for random sampling. Only used for embeddings benchmark."),
     )
     parser_or_group.add_argument(
+        "--random-num-workers",
+        type=int,
+        default=1,
+        help=(
+            "Number of prompt generation threads for --dataset-name random. "
+            "With the same seed, dataset options, and tokenizer configuration, "
+            "changing the worker count does not change the prompts generated by "
+            "this version. "
+            "Generation runs serially if no tokenizer factory is available."
+        ),
+    )
+    parser_or_group.add_argument(
         "--no-reranker",
         action="store_true",
         help=(
@@ -2106,6 +2168,7 @@ def get_samples(
     tokenizer: TokenizerLike | None,
     *,
     multimodal_backends: tuple[str, ...] = ("openai-chat", "openai-audio"),
+    tokenizer_factory: Callable[[], TokenizerLike] | None = None,
 ) -> list[SampleRequest]:
     if not hasattr(args, "request_id_prefix"):
         args.request_id_prefix = ""
@@ -2395,6 +2458,8 @@ def get_samples(
                 range_ratio=args.random_range_ratio,
                 request_id_prefix=args.request_id_prefix,
                 batchsize=args.random_batch_size,
+                num_workers=getattr(args, "random_num_workers", 1),
+                tokenizer_factory=tokenizer_factory,
                 no_oversample=args.no_oversample,
             ),
             "random-mm": lambda: RandomMultiModalDataset(
