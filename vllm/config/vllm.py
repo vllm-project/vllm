@@ -612,8 +612,11 @@ class VllmConfig:
             "kv_transfer": get_factors(self.kv_transfer_config),
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
-            "activation_monitor": get_factors(self.activation_monitor_config),
         }
+        if self.activation_monitor_config is not None:
+            factors["activation_monitor"] = (
+                self.activation_monitor_config.compile_factors()
+            )
         if include_version:
             from vllm import __version__
 
