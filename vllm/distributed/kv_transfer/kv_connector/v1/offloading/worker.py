@@ -117,14 +117,7 @@ class OffloadingConnectorWorker:
                     )
                 elem_size = ref.element_size()
                 byte_offset = ref.storage_offset() * elem_size
-                # Packed layouts (e.g. DSv4) interleave layers per block, so the
-                # attention tensor's stride(0) (the manager-block stride) exceeds
-                # page_size_bytes; other layouts have stride(0) == page_size_bytes.
-                block_stride_bytes = (
-                    ref.stride(0) * elem_size
-                    if isinstance(layer_kv_cache_spec, AttentionSpec)
-                    else page
-                )
+                block_stride_bytes = ref.stride(0) * elem_size
                 # LHBNC keeps the head dim outside the block dim, so a block is
                 # contiguous only within a head: register one tensor per head.
                 num_heads = 1
@@ -157,7 +150,7 @@ class OffloadingConnectorWorker:
 
         # Packed layouts (e.g. DSv4) interleave all layers within each manager
         # block: a layer view's block stride exceeds its page size. Offload the
-        # whole packed block as a single transfer region.
+        # whole packed block unless groups need separate CPU offsets.
         packed_layer_name = next(
             (
                 layer_name
@@ -169,6 +162,9 @@ class OffloadingConnectorWorker:
         if (
             packed_layer_name is not None
             and kv_cache_config.hisparse_host_num_blocks is None
+            and not (
+                self.spec.replicated_layout and not self.spec.config.replicated_layout
+            )
         ):
             (tensor,) = tensors_per_block[packed_layer_name]
             num_blocks = tensor.shape[0]

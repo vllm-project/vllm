@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+import ctypes
 from dataclasses import replace
+from functools import partial
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -21,9 +24,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    kv_cache_groups_tp_replicas,
+)
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -39,14 +48,22 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayerConfig,
+    KVCacheLayout,
     KVCacheSpec,
     KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+from vllm.v1.worker.utils import allocate_kv_cache
 
 
 def _make_vllm_config(
@@ -1017,7 +1034,7 @@ def test_replicated_layout_enabled_for_uniform_wrapper_mla():
         "mla-mamba-hybrid",
     ],
 )
-def test_replicated_layout_excludes_unproven_cache_shapes(
+def test_replicated_layout_summary_for_mixed_or_unsupported_specs(
     kv_cache_config: KVCacheConfig,
     case: str,
 ):
@@ -1584,7 +1601,7 @@ def test_replicated_groups_exclude_padded_mla():
     assert not _replicated_layout(kv_cache_config)
 
 
-@pytest.mark.parametrize("case", ["packed", "host", "multi-node", "canonical"])
+@pytest.mark.parametrize("case", ["host", "multi-node", "canonical"])
 def test_replicated_groups_exclude_unsupported_layouts(case):
     config = _make_vllm_config(
         tensor_parallel_size=4,
@@ -1602,10 +1619,162 @@ def test_replicated_groups_exclude_unsupported_layouts(case):
         _mamba_group(["state"]),
     ]
     tensor = kv_cache_config.kv_cache_tensors[0]
-    if case == "packed":
-        tensor.layer_stride = tensor.block_stride
     if case == "host":
         tensor.host_resident = True
     offload = build_offloading_config(config, kv_cache_config)
     assert not offload.replicated_layout
     assert not any(group.replicated_layout for group in offload.groups)
+
+
+@pytest.mark.parametrize("all_replicated", [False, True])
+@pytest.mark.parametrize("state_elements", [512, 2048])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2, 3])
+def test_block_outer_replicated_groups_roundtrip(
+    monkeypatch, tmp_path, all_replicated, state_elements, blocks_per_chunk
+):
+    """Packed group pages retain rank ownership through registration and copies."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec
+
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.capabilities = RuntimeCapabilities(cpu_offload=True, shared_region=True)
+    monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
+    monkeypatch.setattr(cpu_spec, "_all_workers_barrier", None)
+    monkeypatch.setattr(
+        cpu_spec,
+        "SharedOffloadRegion",
+        partial(SharedOffloadRegion, mmap_path=str(tmp_path / "cache.mmap")),
+    )
+    config = _make_vllm_config(
+        tensor_parallel_size=2,
+        extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": blocks_per_chunk,
+        },
+    )
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.attention_config.hisparse_config = None
+    config.cache_config.kv_cache_layout = KVCacheLayout.BLHNC
+    layout_resolver = config.cache_config.get_resolved_kv_cache_layout
+    assert isinstance(layout_resolver, MagicMock)
+    layout_resolver.return_value = KVCacheLayout.BLHNC
+    state: KVCacheSpec = MambaSpec(
+        block_size=16,
+        shapes=((state_elements,),),
+        dtypes=(torch.float32,),
+    )
+    if all_replicated:
+        state = MLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=state_elements // 16,
+            dtype=torch.float32,
+            max_tp_shards=1,
+        )
+    groups = [
+        make_kv_cache_group_from_specs(
+            {
+                "attention": AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.float32,
+                    max_tp_shards=1,
+                ),
+                "indexer": MLAAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.float32,
+                    max_tp_shards=1,
+                ),
+            }
+        ),
+        make_kv_cache_group(["state0", "state1"], state),
+    ]
+    kv_config = get_kv_cache_config_from_groups(config, groups, 4 * blocks_per_chunk)
+    workers = []
+    connectors = []
+    caches = []
+    try:
+        for rank in range(2):
+            config.parallel_config.rank = rank
+            offload = build_offloading_config(config, kv_config)
+            assert [g.replicated_layout for g in offload.groups] == [
+                True,
+                all_replicated,
+            ]
+            spec = CPUOffloadingSpec(offload)
+            payloads = [g.page_size_bytes for g in groups]
+            row_bytes = (
+                offload.worker_kv_bytes_per_block
+                if all_replicated
+                else max(payloads[0], 2 * payloads[1])
+            ) * blocks_per_chunk
+            assert spec.kv_bytes_per_chunk == round_up(
+                row_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+            )
+            assert spec.num_chunks == (1 << 20) // spec.kv_bytes_per_chunk
+            cache = allocate_kv_cache(
+                kv_config, torch.device("cpu"), KVCacheLayout.BLHNC
+            )
+            connector = OffloadingConnectorWorker(spec, config, kv_config)
+            connector.register_kv_caches(cache)
+            workers.append(spec.get_worker(connector._kv_caches))
+            connectors.append(connector)
+            caches.append(cache)
+
+        count = blocks_per_chunk + 1
+
+        def transfer(rank, group_idx, store):
+            connector = connectors[rank]
+            if store and not connector._is_store_writer:
+                return 0
+            block_ids = list(
+                range(
+                    2 * group_idx * blocks_per_chunk,
+                    2 * group_idx * blocks_per_chunk + count,
+                )
+            )
+            cache = caches[rank]
+            for layer_idx, name in enumerate(groups[group_idx].layer_names):
+                for block_id in block_ids:
+                    cache[name][block_id].fill_(
+                        10 + 20 * rank + 3 * layer_idx + block_id if store else 0
+                    )
+            sizes = tuple(count if i == group_idx else 0 for i in range(2))
+            pointers = resolve_device_pointers(
+                GPULoadStoreSpec(block_ids, group_sizes=sizes, block_indices=(0, 0)),
+                connector._kv_caches,
+            )
+            worker = workers[rank]
+            planner = worker._store_handler if store else worker._load_handler
+            src, dst, lengths = [np.zeros(2 * count, dtype=np.uint64) for _ in range(3)]
+            ops, _ = planner._fill_ops(
+                pointers,
+                CPULoadStoreSpec([2 * group_idx, 2 * group_idx + 1]),
+                src,
+                dst,
+                lengths,
+            )
+            for source, target, length in zip(src[:ops], dst[:ops], lengths[:ops]):
+                ctypes.memmove(int(target), int(source), int(length))
+            return ops
+
+        for rank in range(2):
+            for group_idx in range(2):
+                ops = transfer(rank, group_idx, True)
+                assert bool(ops) == (
+                    rank == 0 or (group_idx == 1 and not all_replicated)
+                )
+        for rank in range(2):
+            for group_idx in range(2):
+                assert transfer(rank, group_idx, False)
+                writer = 0 if group_idx == 0 or all_replicated else rank
+                for layer_idx, name in enumerate(groups[group_idx].layer_names):
+                    start = 2 * group_idx * blocks_per_chunk
+                    for block_id in range(start, start + count):
+                        expected = 10 + 20 * writer + 3 * layer_idx + block_id
+                        assert torch.all(caches[rank][name][block_id] == expected)
+    finally:
+        for worker in workers:
+            worker.shutdown()
