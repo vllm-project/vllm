@@ -578,6 +578,7 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
         logical ids."""
         if (
             self.expert_replicas is None
+            or self.expert_replicas.ring1
             or shard.num_tokens < PREFILL_SPLIT_MIN_TOKENS
             or self.moe_router.capture_fn is not None
             or not self._gathers_mxfp4(shard)
