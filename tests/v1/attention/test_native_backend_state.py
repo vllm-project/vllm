@@ -228,6 +228,7 @@ def _impl_stub(backend_cls, num_heads, dims, vllm_config) -> Any:
     impl = object.__new__(backend_cls.get_impl_cls())
     vars(impl).update(
         masked_mha_available=False,
+        use_shardq=False,
         num_heads=num_heads,
         kv_lora_rank=dims.kv_lora_rank,
         qk_rope_head_dim=dims.qk_rope_head_dim,
