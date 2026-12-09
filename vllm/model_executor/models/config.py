@@ -1390,6 +1390,70 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
             )
 
 
+class NemotronDecisionConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from .nemotron_packed_layout import check_read_keys
+
+        config = model_config.hf_config
+        config.is_causal = False
+        # A read key with a wrong value or spelling stops the server.
+        check_read_keys(config)
+        # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
+        rope = config.rope_parameters
+        if (beta := rope.get("llama_4_scaling_beta")) is not None:
+            config.llama_4_scaling = {
+                "beta": beta,
+                "original_max_position_embeddings": rope[
+                    "original_max_position_embeddings"
+                ],
+            }
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from .nemotron_packed_layout import (
+            ATTENTION_LAYOUT,
+            NO_QUESTIONS,
+            OWN_QUESTION,
+            NemotronPackedReadValidator,
+            NemotronPlainReadValidator,
+            attention_layout,
+            cannot_pack,
+        )
+
+        model_config = vllm_config.model_config
+        # Every prompt token can attend to the final question and mask.
+        vllm_config.cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.enable_chunked_prefill = False
+        layout = attention_layout(model_config.hf_config)
+        reason = cannot_pack(vllm_config)
+        if reason is None:
+            logger.info(
+                "NemotronForDecision runs packed reads and reads a request "
+                "without a layout as %s %s.",
+                ATTENTION_LAYOUT,
+                layout,
+            )
+        elif layout == NO_QUESTIONS:
+            raise ValueError(
+                f"NemotronForDecision cannot run packed reads: {reason}. "
+                f"--hf-overrides.{ATTENTION_LAYOUT} {OWN_QUESTION} serves "
+                "without them."
+            )
+        else:
+            logger.info("NemotronForDecision does not run packed reads: %s.", reason)
+        # A request's segment lengths are checked when it is admitted.
+        validator = (
+            NemotronPackedReadValidator
+            if reason is None
+            else NemotronPlainReadValidator
+        )
+        name = f"{validator.__module__}:{validator.__name__}"
+        processors = list(model_config.logits_processors or ())
+        if name not in processors:
+            model_config.logits_processors = [*processors, name]
+
+
 class NemotronShortcutConfig(VerifyAndUpdateConfig):
     """Default Nemotron Shortcut EP to `allgather_reducescatter`."""
 
@@ -2042,6 +2106,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
+    "NemotronForDecision": NemotronDecisionConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
