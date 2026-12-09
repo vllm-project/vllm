@@ -28,7 +28,9 @@ class TreeMambaMixer2(MambaMixer2):
     replaced by kernels that hold the same math and take the index tables of
     the bound `TreeState`. They write the stock caches only: the conv line as
     the stock kernel leaves it, and the state of every node in one of the
-    request's own state slots.
+    request's own state slots. With FlashInfer ReplaySSM no node state is
+    stored: the state update replays the request's ring on its checkpoint and
+    appends the rows of the nodes to the ring, as the stock kernel does.
 
     The layer is its base class until a tree is bound, and on every step that
     the tree does not mark as active.
@@ -57,6 +59,7 @@ class TreeMambaMixer2(MambaMixer2):
             num_groups=self.n_groups // self.tp_size,
             num_nodes=self.num_nodes,
             num_carry_slots=self.num_carry_slots,
+            replay=self.use_replayssm,
         )
 
     def _check_tree_requirements(self) -> None:
@@ -86,7 +89,6 @@ class TreeMambaMixer2(MambaMixer2):
             "no Mamba cache stochastic rounding": (
                 not mamba_config.enable_stochastic_rounding
             ),
-            "no ReplaySSM": not self.use_replayssm,
             # The tree conv kernel is the conv of Nemotron-H: a bias, SiLU.
             "a Mamba conv bias": self.conv1d.bias is not None,
             "the SiLU conv activation": self.activation in ("silu", "swish"),
@@ -166,6 +168,13 @@ class TreeMambaMixer2(MambaMixer2):
 
         num_heads = self.num_heads // self.tp_size
         num_groups = self.n_groups // self.tp_size
+        if self.use_replayssm:
+            # The kernel checkpoints as the ring trackers do, by a replay
+            # window of ring length - N rows.
+            assert self.replayssm_buffer_len is not None
+            assert (
+                self.kv_cache[2].size(2) == self.replayssm_buffer_len + self.num_nodes
+            )
         _TREE_SSU_KERNEL(
             state=self.kv_cache[1],
             x=hidden_states.view(num_tokens, num_heads, self.head_dim),
@@ -183,4 +192,6 @@ class TreeMambaMixer2(MambaMixer2):
             carry_save=tree.carry_save,
             state_col=tree.state_col,
             num_carry_slots=tree.num_carry_slots,
+            # x, B and dt rings and the ring trackers.
+            ring=self.kv_cache[2:6] if self.use_replayssm else None,
         )

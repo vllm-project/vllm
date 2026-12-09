@@ -150,8 +150,15 @@ class TreeVerifyMixin(DefaultModelState):
                 "validated with FULL decode graphs only"
             )
         for commit, layer_names in self._tree_commits:
-            kv_caches = [self._tree_layers[name].kv_cache for name in layer_names]
-            commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
+            layers = [self._tree_layers[name] for name in layer_names]
+            kv_caches = [layer.kv_cache for layer in layers]
+            if isinstance(commit, MambaCommit):
+                # With ReplaySSM the commit moves ring rows, not state slots.
+                commit.bind_kv_caches(
+                    kv_cache_config, layer_names, kv_caches, layers[0].use_replayssm
+                )
+            else:
+                commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
 
     def prepare_attn(
         self,

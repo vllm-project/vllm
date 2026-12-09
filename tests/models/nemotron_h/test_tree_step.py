@@ -8,6 +8,8 @@ Mamba2 layer verifies its rows and both layers commit the accepted path. The
 reference is the stock chain step of the same layer on a root path.
 """
 
+import random
+from math import prod
 from types import SimpleNamespace
 
 import numpy as np
@@ -28,6 +30,8 @@ from tests.models.nemotron_h.utils import (
     VerifyStep,
     assert_within_bf16_rounding,
     differing,
+    random_tree,
+    rel_rms,
     root_path,
     state_slots,
     tree_server_config,
@@ -63,7 +67,9 @@ from vllm.v1.attention.backends.mamba2_attn import (  # noqa: E402
     Mamba2AttentionMetadata,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
+from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState  # noqa: E402
+from vllm.v1.worker.replayssm_utils import ReplaySSMModelContext  # noqa: E402
 
 DTYPE = torch.bfloat16
 MAMBA, ATTENTION = "mamba", "attention"
@@ -152,6 +158,48 @@ class MambaLayer:
         )
         self.num_accepted_tokens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         self.seq_lens = torch.full((1,), 100, dtype=torch.int32, device=DEVICE)
+        self.replayssm_scratch = None
+        if layer.use_replayssm:
+            self._bind_replayssm_page(monkeypatch, num_blocks)
+
+    def _bind_replayssm_page(
+        self, monkeypatch: pytest.MonkeyPatch, num_blocks: int
+    ) -> None:
+        """With FlashInfer ReplaySSM: the states of the layer in cache pages
+        as a worker binds them (conv, SSM, the x, B and dt rings, the ring
+        trackers), random but for empty trackers; the request's one state
+        slot; and FlashInfer's kernel for the stock step."""
+        from flashinfer.mamba.checkpointing_ssu import (
+            allocate_checkpointing_ssu_scratch,
+            checkpointing_ssu,
+        )
+
+        layer = self.mixer
+        page_bytes = sum(
+            prod(shape) * dtype.itemsize
+            for shape, dtype in zip(layer.get_state_shape(), layer.get_state_dtype())
+        )
+        # 16-byte aligned pages, as FlashInfer reads them.
+        page_bytes = -(-page_bytes // 16) * 16
+        layer.bind_kv_cache(
+            torch.zeros(num_blocks, 1, 1, page_bytes, dtype=torch.int8, device=DEVICE)
+        )
+        for cache in layer.kv_cache[:4]:
+            cache.copy_(self.randn(*cache.shape))
+        # dt is stored after its softplus.
+        layer.kv_cache[4].uniform_(0.0, 1.0, generator=self._generator)
+        self.state_indices = self.state_indices[:, :1].contiguous()
+        monkeypatch.setattr(
+            ssu_dispatch, "_flashinfer_replayssm_kernel", checkpointing_ssu
+        )
+        self.replayssm_scratch = allocate_checkpointing_ssu_scratch(
+            batch_size=1,
+            num_heads=NUM_HEADS,
+            num_predicted_tokens=self.num_nodes,
+            max_window=layer.replayssm_buffer_len,
+            dtype=DTYPE,
+            device=DEVICE,
+        )
 
     def randn(self, *shape: int) -> torch.Tensor:
         return torch.randn(shape, device=DEVICE, generator=self._generator).to(DTYPE)
@@ -176,6 +224,10 @@ class MambaLayer:
             query_start_loc_d=query_start_loc,
             num_accepted_tokens=self.num_accepted_tokens,
             seq_lens=self.seq_lens,
+            replayssm_scratch=self.replayssm_scratch,
+            replayssm_state_indices_d=(
+                None if self.replayssm_scratch is None else self.state_indices[:, 0]
+            ),
         )
 
     def step(self, rows: torch.Tensor, num_accepted: int) -> torch.Tensor:
@@ -467,3 +519,180 @@ def test_tree_step_compiles_no_kernel_after_warmup(
         monkeypatch.setattr(kernel, "compile", fail)
     step.mamba.step(step.mamba.rows(), NUM_ACCEPTED)
     step.attention.tree_rows()
+
+
+def ring_rows(
+    caches: tuple[torch.Tensor, ...], slot: int, rows: list[int]
+) -> list[torch.Tensor]:
+    """The x, B and dt rows of the ring of `slot`."""
+    return [ring[slot][:, rows] for ring in caches[2:5]]
+
+
+def committed_state(
+    caches: tuple[torch.Tensor, ...], slot: int, A: torch.Tensor
+) -> torch.Tensor:
+    """The fp32 state of `slot`: its checkpoint advanced by the ring rows of
+    its trackers, by the recurrence of the tree kernel's docstring."""
+    x_ring, b_ring, dt_ring, trackers = caches[2:6]
+    ring_start, committed = trackers[slot].tolist()
+    state = caches[1][slot].float()
+    heads_per_group = state.shape[0] // b_ring.shape[1]
+    for i in range(committed):
+        row = (ring_start + i) % x_ring.shape[2]
+        dt = dt_ring[slot, :, row, None, None].float()
+        x = x_ring[slot, :, row, :, None].float()
+        B = b_ring[slot, :, row].float().repeat_interleave(heads_per_group, 0)
+        state = state * torch.exp(A[:, None, None] * dt) + dt * x * B[:, None]
+    return state
+
+
+@torch.inference_mode()
+def test_tree_steps_with_replayssm_match_the_replayssm_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steps of 12-node trees on a Mamba2 layer with FlashInfer ReplaySSM, as
+    a server runs them: the layer verifies the tree from the checkpoint and
+    the ring of the request's one state slot, the add-on commits the accepted
+    path and the stock ring trackers advance. Each step continues the caches
+    of the last one and is compared with the stock ReplaySSM step from the
+    same caches: the output row of every node with the chain on its root path,
+    and after the commit the chain on the accepted path: the conv line, the
+    rows of the ring window that the trackers then hold, and the state of the
+    slot. The steps cross checkpoints and the end of the ring."""
+    num_nodes = 12
+    flashinfer = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+    vllm_config = tree_server_config(num_nodes, mamba_config=flashinfer)
+    # Set after the fact: the configuration checks it against a model.
+    vllm_config.cache_config.use_replayssm = True
+    mamba = MambaLayer(monkeypatch, vllm_config)
+    layer = mamba.mixer
+    caches = layer.kv_cache
+    (live,) = mamba.state_indices[0].tolist()
+    ring_len = caches[2].shape[2]
+    trackers = caches[5]
+    window = ring_len - num_nodes
+    # A committed history that wraps around the end of the ring.
+    trackers[live] = torch.tensor([ring_len - 3, 5], dtype=torch.int32)
+    model = nn.Module()
+    model.mamba = layer
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        speculative_config=vllm_config.speculative_config,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            static_forward_context={MAMBA: layer},
+        ),
+    )
+    # The model state without its constructor, as in `TreeStep`: its own
+    # ReplaySSM context stays off, the test updates the trackers below.
+    state = object.__new__(NemotronHModelState)
+    state.vllm_config = config
+    state.model_config = SimpleNamespace(hf_text_config=HF_CONFIG)
+    state.model = model
+    state.device = DEVICE
+    state.cache_config = SimpleNamespace(use_replayssm=False)
+    state.prefix_caching = False
+    state._use_replayssm_trackers = False
+    state.bind_tree_layers()
+    state.initialize_kv_cache(
+        SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[MAMBA])]),
+        SimpleNamespace(),
+    )
+    tree = state.tree
+    # The model state's tracker update.
+    spec = MambaSpec(
+        block_size=256,
+        shapes=tuple(layer.get_state_shape()),
+        dtypes=tuple(layer.get_state_dtype()),
+    )
+    ring_trackers = ReplaySSMModelContext.create(
+        [([layer], spec, mamba.state_indices.clone())],
+        max_num_reqs=1,
+        materialize_prefixes=False,
+    )
+
+    def ints(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device=DEVICE)
+
+    rng = random.Random(0)
+    num_accepted = 1
+    checkpoints = wraps = 0
+    for step in range(8):
+        parent = random_tree(step, num_nodes)
+        before = tuple(cache.clone() for cache in caches)
+        start, committed = trackers[live].tolist()
+        checkpoint = committed + num_nodes > window
+        checkpoints += checkpoint
+        wraps += start + committed + num_nodes > ring_len
+        tree.parent.copy_(torch.tensor([parent]))
+        batch = SimpleNamespace(
+            num_reqs=1,
+            num_tokens=num_nodes,
+            num_scheduled_tokens=np.array([num_nodes]),
+            num_draft_tokens=num_nodes - 1,
+            has_prefill=False,
+            decode_graph_eligible=True,
+            seq_lens=mamba.seq_lens,
+        )
+        slot_mappings = torch.full((1, num_nodes), -1, dtype=torch.int64, device=DEVICE)
+        state.record_tree_step(batch, {MAMBA: mamba.metadata(num_nodes)}, slot_mappings)
+        assert tree.active
+        rows = mamba.rows()
+        output = mamba.step(rows, num_accepted)
+
+        for node in range(num_nodes):
+            path = root_path(parent, node)
+            chain_output, _ = mamba.chain_step(before, rows[path], num_accepted)
+            # FlashInfer's step multiplies bf16 operands.
+            assert rel_rms(output[node], chain_output[-1]) < 1e-2, (step, node)
+
+        path = root_path(parent, rng.randrange(num_nodes))
+        accept(tree, path)
+        state.commit_tree_step()
+        _, chain_caches = mamba.chain_step(before, rows[path], num_accepted)
+        ring_trackers.postprocess(
+            idx_mapping=None,
+            query_metadata=ints([num_nodes]),
+            query_metadata_is_cumulative=False,
+            num_computed_tokens=ints([100 + 20 * step]),
+            num_computed_is_post_step=False,
+            num_accepted_tokens=ints([len(path)]),
+            is_prefilling=torch.tensor([False], device=DEVICE),
+            live_cols=None,
+            num_reqs=1,
+        )
+        num_accepted = len(path)
+
+        # The trackers advance as after the chain step, and the window they
+        # now hold has the chain's rows: those of earlier steps and the
+        # appended rows of the path.
+        next_start, next_committed = trackers[live].tolist()
+        assert (next_start, next_committed) == (
+            ((start + committed) % ring_len, len(path))
+            if checkpoint
+            else (start, committed + len(path))
+        )
+        held = [(next_start + i) % ring_len for i in range(next_committed)]
+        for tree_row, chain_row in zip(
+            ring_rows(caches, live, held), ring_rows(chain_caches, live, held)
+        ):
+            if tree_row.dtype == torch.float32:
+                torch.testing.assert_close(tree_row, chain_row, rtol=1e-5, atol=1e-6)
+            else:
+                assert_within_bf16_rounding(tree_row, chain_row, OUTPUT_MAX_DIFFERING)
+        columns = slice(0, FIRST_ROW_COLUMN + len(path))
+        assert torch.equal(
+            conv_line(caches, live)[:, columns],
+            conv_line(chain_caches, live)[:, columns],
+        )
+        # A checkpoint leaves the committed state in the slot: the fp32 replay
+        # of the ring, rounded once to the state dtype. Otherwise the slot
+        # keeps the checkpoint.
+        if checkpoint:
+            expected = committed_state(before, live, layer.A)
+            torch.testing.assert_close(
+                caches[1][live].float(), expected, rtol=2**-8, atol=1e-6
+            )
+        else:
+            assert torch.equal(caches[1][live], before[1][live])
+    assert checkpoints and checkpoints < 8 and wraps

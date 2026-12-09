@@ -746,6 +746,7 @@ steps:
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/attention/backends/mamba2_attn.py
   - vllm/v1/worker/mamba_utils.py
+  - vllm/v1/worker/replayssm_utils.py
   - vllm/cute_utils/
   - tests/models/nemotron_h/
   - tests/v1/spec_decode/test_litetree.py

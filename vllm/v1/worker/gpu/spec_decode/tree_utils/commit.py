@@ -39,6 +39,12 @@ in place: the key/value rows and the conv columns are all read before any is
 written, and the states move one depth after the other, each from a slot
 `state_col[accepted_path[k]] >= k` that no earlier depth has written.
 
+With FlashInfer ReplaySSM a Mamba2 layer stores no state on a tree step: its
+state update appends the x, B and dt rows of the nodes to the ring of the
+request's slot, in node order, behind the committed rows. The commit then
+moves the ring rows of the kept nodes to the rows of a chain step instead of
+state slots, and the ring trackers advance as after a chain step.
+
 Nothing here depends on what proposed the tree, but the two commits are
 written for the caches of two layer kinds: `MambaCommit` for Mamba2 layers,
 `KeyValueCommit` for attention over a paged key/value cache whose rows carry
@@ -142,6 +148,27 @@ class _StepTable:
 
 
 @triton.jit
+def _move_ring_rows(
+    unit_ptr,  # the rows of one unit (head or group) of a ring, as raw bits
+    src_row,  # [LANES] ring rows of the accepted nodes
+    dst_row,  # [LANES] ring rows of their depths
+    moved,  # [LANES] whether the row of a depth moves
+    stride_row,
+    stride_col,
+    WIDTH: tl.constexpr,
+    WIDTH_BLOCK: tl.constexpr,
+):
+    """The rows of the accepted nodes to the rows of their depths, all loads
+    before the stores: the source of a depth can be the row of a later one."""
+    col = tl.arange(0, WIDTH_BLOCK)
+    mask = moved[:, None] & (col < WIDTH)[None, :]
+    elements = unit_ptr + col[None, :].to(tl.int64) * stride_col
+    rows = tl.load(elements + src_row[:, None] * stride_row, mask=mask)
+    tl.debug_barrier()
+    tl.store(elements + dst_row[:, None] * stride_row, rows, mask=mask)
+
+
+@triton.jit
 def _mamba_commit_kernel(
     accepted_path_ptr,  # [num_reqs, N] int32, in: accepted node by depth
     num_accepted_drafts_ptr,  # [num_reqs] int32, in: accepted draft nodes
@@ -153,11 +180,25 @@ def _mamba_commit_kernel(
     # their row stride in elements.
     state_indices_addr_ptr,
     state_indices_stride_ptr,
+    # [layers, 4] int64, in: ReplaySSM, per layer the address of the x, B and
+    # dt ring and of the ring trackers (int32 (ring start, committed rows) per
+    # block).
+    ring_addr_ptr,
     ssm_block_bytes,  # bytes between two blocks of an SSM state cache
     state_bytes,  # bytes of one SSM state
     stride_conv_block,  # element strides of a conv state cache
     stride_conv_dim,
     stride_conv_col,
+    stride_x_block,  # element strides of the x, B and dt rings, the trackers
+    stride_x_head,
+    stride_x_row,
+    stride_b_block,
+    stride_b_group,
+    stride_b_row,
+    stride_dt_block,
+    stride_dt_head,
+    stride_dt_row,
+    stride_trackers_block,
     num_reqs,
     num_state_programs,
     N: tl.constexpr,
@@ -168,6 +209,12 @@ def _mamba_commit_kernel(
     CONV_DIM: tl.constexpr,
     CONV_BLOCK: tl.constexpr,
     NUM_CONV_BLOCKS: tl.constexpr,
+    REPLAY: tl.constexpr,
+    RING_LEN: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    STATE_SIZE: tl.constexpr,
 ):
     """Moves the Mamba2 cache entries of the accepted path to where a chain
     step leaves them, for every Mamba2 layer and request, in place.
@@ -186,7 +233,10 @@ def _mamba_commit_kernel(
 
     * Programs `[0, num_state_programs)`, `STATE_TILES` per layer and
       request: each copies one of `STATE_TILES` byte runs (tiles) of the
-      states of that layer and request, one depth after the other.
+      states of that layer and request, one depth after the other. With
+      ReplaySSM (`REPLAY`) each moves instead the ring rows of every
+      `STATE_TILES`-th head and group of that layer and request, and the
+      first also those of dt.
     * The other programs, `NUM_CONV_BLOCKS` per layer and request: each
       moves `CONV_BLOCK` features of the 16-bit conv state of that layer and
       request, with one vector element per node.
@@ -197,16 +247,96 @@ def _mamba_commit_kernel(
     state copy and the 8-byte words each copies per iteration; `CONV_DIM`,
     the conv features of a layer; `CONV_BLOCK`, the features that a conv
     program moves; `NUM_CONV_BLOCKS`, the conv programs per layer and
-    request.
+    request; `REPLAY` and the sizes of the rings: `RING_LEN` rows, the
+    `NUM_HEADS` and `HEAD_DIM` of x, the `NUM_GROUPS` and `STATE_SIZE` of B.
     """
     pid = tl.program_id(0)
     # Vector elements (lanes) of the conv branch, one per node: a Triton
     # vector has a power-of-two length, and the lanes from N on are padding
     # that moves nothing.
     LANES: tl.constexpr = triton.next_power_of_2(N)
-    # Triton merges the variables of the two branches by name: no name below
-    # is used in both.
-    if pid < num_state_programs:
+    # Triton merges the variables of the branches by name: no name below is
+    # used in two of them.
+    if REPLAY:
+        if pid < num_state_programs:
+            ring_tile = pid % STATE_TILES
+            ring_rest = pid // STATE_TILES
+            ring_req = ring_rest % num_reqs
+            ring_layer = ring_rest // num_reqs
+            # The rings and the trackers of the request are in its block.
+            live = tl.load(
+                tl.load(state_indices_addr_ptr + ring_layer).to(
+                    tl.pointer_type(tl.int32)
+                )
+                + ring_req * tl.load(state_indices_stride_ptr + ring_layer)
+            ).to(tl.int64)
+            addrs = ring_addr_ptr + ring_layer * 4
+            trackers = (
+                tl.load(addrs + 3).to(tl.pointer_type(tl.int32))
+                + live * stride_trackers_block
+            )
+            # The step appended its rows from ring start + committed rows on.
+            base = (tl.load(trackers) + tl.load(trackers + 1)).to(tl.int64)
+            ring_depth = tl.arange(0, LANES)
+            ring_node = tl.load(
+                accepted_path_ptr + ring_req * N + ring_depth,
+                mask=ring_depth < N,
+                other=0,
+            )
+            ring_node = tl.minimum(tl.maximum(ring_node, 0), N - 1)
+            ring_moved = (
+                (ring_depth < N)
+                & (ring_depth >= 1)
+                & (ring_depth <= tl.load(num_accepted_drafts_ptr + ring_req))
+                & (ring_node != ring_depth)
+                & (live != NULL_BLOCK)
+            )
+            src_row = (base + ring_node) % RING_LEN
+            dst_row = (base + ring_depth) % RING_LEN
+            # x and B as 16-bit words, dt as 32-bit words.
+            x_block = (
+                tl.load(addrs).to(tl.pointer_type(tl.uint16)) + live * stride_x_block
+            )
+            for head in range(ring_tile, NUM_HEADS, STATE_TILES):
+                _move_ring_rows(
+                    x_block + head * stride_x_head,
+                    src_row,
+                    dst_row,
+                    ring_moved,
+                    stride_x_row,
+                    1,
+                    WIDTH=HEAD_DIM,
+                    WIDTH_BLOCK=triton.next_power_of_2(HEAD_DIM),
+                )
+            b_block = (
+                tl.load(addrs + 1).to(tl.pointer_type(tl.uint16))
+                + live * stride_b_block
+            )
+            for group in range(ring_tile, NUM_GROUPS, STATE_TILES):
+                _move_ring_rows(
+                    b_block + group * stride_b_group,
+                    src_row,
+                    dst_row,
+                    ring_moved,
+                    stride_b_row,
+                    1,
+                    WIDTH=STATE_SIZE,
+                    WIDTH_BLOCK=triton.next_power_of_2(STATE_SIZE),
+                )
+            if ring_tile == 0:
+                # The rows of all heads: a head is a column of the dt ring.
+                _move_ring_rows(
+                    tl.load(addrs + 2).to(tl.pointer_type(tl.uint32))
+                    + live * stride_dt_block,
+                    src_row,
+                    dst_row,
+                    ring_moved,
+                    stride_dt_row,
+                    stride_dt_head,
+                    WIDTH=NUM_HEADS,
+                    WIDTH_BLOCK=triton.next_power_of_2(NUM_HEADS),
+                )
+    elif pid < num_state_programs:
         tile = pid % STATE_TILES
         ssm_rest = pid // STATE_TILES
         ssm_req = ssm_rest % num_reqs
@@ -242,7 +372,7 @@ def _mamba_commit_kernel(
                 )
                 # Every thread finishes a depth before any starts the next.
                 tl.debug_barrier()
-    else:
+    if pid >= num_state_programs:
         conv_pid = pid - num_state_programs
         feats = (conv_pid % NUM_CONV_BLOCKS) * CONV_BLOCK + tl.arange(0, CONV_BLOCK)
         conv_rest = conv_pid // NUM_CONV_BLOCKS
@@ -369,6 +499,13 @@ class MambaCommit:
     * conv column `H - 1 + accepted_path[k]` to column `H - 1 + k`, all loads
       before the stores: `accepted_path[k] >= k`, so a source is never an
       earlier destination.
+
+    With FlashInfer ReplaySSM the step stored no state: it appended the rows
+    of the nodes to the ring of the request's block from row `r = ring_start +
+    committed` on (mod the ring length), so the ring rows `r +
+    accepted_path[k]` of x, B and dt go to `r + k` instead, all loads before
+    the stores. The ring trackers, which the model state advances after the
+    commit, then see the rows of a chain step of the path.
     """
 
     def __init__(self, tree: TreeState) -> None:
@@ -381,9 +518,12 @@ class MambaCommit:
         kv_cache_config: KVCacheConfig,
         layer_names: Sequence[str],
         kv_caches: Sequence[tuple[torch.Tensor, ...]],
+        replay: bool = False,
     ) -> None:
         """Take the caches (conv state, SSM state) of the Mamba2 tree layers;
-        to be called after every allocation of the caches."""
+        to be called after every allocation of the caches. With FlashInfer
+        ReplaySSM (`replay`) the caches go on with the x, B and dt rings and
+        the ring trackers."""
         tree = self.tree
         if tree.conv_history < 1:
             raise ValueError(
@@ -394,10 +534,10 @@ class MambaCommit:
             )
         # The conv states as (blocks, dim, columns), in either layout.
         conv_states = [
-            conv if is_conv_state_dim_first() else conv.transpose(-1, -2)
-            for conv, _ in kv_caches
+            caches[0] if is_conv_state_dim_first() else caches[0].transpose(-1, -2)
+            for caches in kv_caches
         ]
-        ssm_states = [ssm for _, ssm in kv_caches]
+        ssm_states = [caches[1] for caches in kv_caches]
         conv_state, ssm_state = conv_states[0], ssm_states[0]
         # The columns of the conv line of a tree step.
         num_columns = tree.conv_history - 1 + tree.num_nodes
@@ -426,6 +566,7 @@ class MambaCommit:
         self._state_bytes = ssm_state[0].numel() * ssm_state.element_size()
         self._conv_addr = address_table(conv_states)
         self._ssm_addr = address_table(ssm_states)
+        self._bind_rings(kv_caches, replay)
         # The state indices of a step, int32 [num_reqs, N], per cache group.
         self._state_indices = _StepTable(
             kv_cache_config, layer_names, torch.int32, ssm_state.device
@@ -435,6 +576,55 @@ class MambaCommit:
         num_lines = len(layer_names) * self._num_reqs
         self._num_state_programs = num_lines * _STATE_TILES
         self._grid = (self._num_state_programs + num_lines * self._num_conv_blocks,)
+
+    def _bind_rings(
+        self, kv_caches: Sequence[tuple[torch.Tensor, ...]], replay: bool
+    ) -> None:
+        """Take the ReplaySSM rings and trackers of the layers, if `replay`."""
+        self._replay = replay
+        if not replay:
+            # Never read: the state slots are moved instead.
+            self._ring_addr = self._ssm_addr
+            self._ring_strides = [0] * 10
+            self._ring_sizes = dict.fromkeys(
+                ("RING_LEN", "NUM_HEADS", "HEAD_DIM", "NUM_GROUPS", "STATE_SIZE"), 1
+            )
+            return
+        rings = [caches[2:6] for caches in kv_caches]
+        x_ring, b_ring, dt_ring, trackers = rings[0]
+        supported = (
+            all(
+                _same_layout(t, first)
+                for layer_rings in rings
+                for t, first in zip(layer_rings, rings[0])
+            )
+            and x_ring.element_size() == b_ring.element_size() == 2
+            and dt_ring.element_size() == 4
+            and x_ring.shape[2] == b_ring.shape[2] == dt_ring.shape[2]
+            and trackers.dtype == torch.int32
+            and trackers.shape[1:] == (2,)
+        )
+        if not supported:
+            shapes = {(t.dtype, tuple(t.shape[1:])) for r in rings for t in r}
+            raise ValueError(
+                "tree verification requires with ReplaySSM 16-bit x and B rings, "
+                "an fp32 dt ring of one length and int32 ring trackers in one "
+                f"layout in all Mamba2 layers, got {sorted(shapes, key=str)}"
+            )
+        self._ring_addr = address_table([t for r in rings for t in r])
+        self._ring_strides = [
+            *x_ring.stride()[:3],
+            *b_ring.stride()[:3],
+            *dt_ring.stride()[:3],
+            trackers.stride(0),
+        ]
+        self._ring_sizes = {
+            "RING_LEN": x_ring.shape[2],
+            "NUM_HEADS": x_ring.shape[1],
+            "HEAD_DIM": x_ring.shape[3],
+            "NUM_GROUPS": b_ring.shape[1],
+            "STATE_SIZE": b_ring.shape[3],
+        }
 
     def commit(
         self, attn_metadata: dict[str, Any], slot_mappings: torch.Tensor
@@ -457,11 +647,13 @@ class MambaCommit:
             self._conv_addr,
             state_indices_addr,
             state_indices_stride,
+            self._ring_addr,
             self._ssm_block_bytes,
             self._state_bytes,
             stride_conv_block,
             stride_conv_dim,
             stride_conv_col,
+            *self._ring_strides,
             self._num_reqs,
             self._num_state_programs,
             N=tree.num_nodes,
@@ -472,6 +664,8 @@ class MambaCommit:
             CONV_DIM=self._conv_dim,
             CONV_BLOCK=_CONV_BLOCK,
             NUM_CONV_BLOCKS=self._num_conv_blocks,
+            REPLAY=self._replay,
+            **self._ring_sizes,
             num_warps=4,
         )
 
