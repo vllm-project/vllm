@@ -314,22 +314,34 @@ def test_profile_covers_videos_scheduled_together(
 
 
 @pytest.mark.parametrize(
-    ("video_limit", "profiled_tokens"),
-    [(1, [1143, 905]), ({"count": 1, "width": 448, "height": 336}, [968, 968])],
+    ("mm_processor_kwargs", "video_limit", "max_num_seqs", "profiled_tokens"),
+    [
+        ({"do_resize": False}, 1, 2, [1143, 905]),
+        (
+            {"do_resize": False},
+            {"count": 1, "width": 448, "height": 336},
+            2,
+            [968, 968, 100],
+        ),
+        (None, 1, 1, [1080, 63]),
+    ],
 )
 def test_unresized_video_budget_fills_short_context(
-    video_limit: int | dict[str, int], profiled_tokens: list[int]
+    mm_processor_kwargs: dict[str, object] | None,
+    video_limit: int | dict[str, int],
+    max_num_seqs: int,
+    profiled_tokens: list[int],
 ):
     ctx = build_model_context(
         MODEL_ID,
-        mm_processor_kwargs={"do_resize": False},
+        mm_processor_kwargs=mm_processor_kwargs,
         model_config_kwargs={"max_model_len": 1152},
         limit_mm_per_prompt={"image": 0, "video": video_limit},
     )
     scheduler_config = SchedulerConfig(
         max_model_len=1152,
         max_num_batched_tokens=2048,
-        max_num_seqs=2,
+        max_num_seqs=max_num_seqs,
         is_encoder_decoder=False,
     )
     budget = MultiModalBudget(
@@ -341,7 +353,7 @@ def test_unresized_video_budget_fills_short_context(
     processed = processor(
         processor.dummy_inputs.get_dummy_text({"video": 1}),
         mm_items=processor.info.parse_mm_data({"video": [_video(2, 896, 980)]}),
-        hf_processor_mm_kwargs={},
+        hf_processor_mm_kwargs={"do_resize": False},
     )
     merge_size = processor.info.get_hf_processor().video_processor.merge_size
     profiled = [
@@ -352,3 +364,30 @@ def test_unresized_video_budget_fills_short_context(
     assert processed["mm_placeholders"]["video"][0].get_num_embeds() == 1120
     assert budget.mm_max_toks_per_item["video"] == 1143
     assert profiled == profiled_tokens
+
+
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"max_video_frame_tokens": 2048},
+        {"videos_kwargs": {"max_video_frame_tokens": 2048}},
+    ],
+)
+def test_video_budget_fits_context_below_one_full_group(
+    mm_processor_kwargs: dict[str, object],
+):
+    ctx = build_model_context(
+        MODEL_ID,
+        mm_processor_kwargs=mm_processor_kwargs,
+        model_config_kwargs={"max_model_len": 1024},
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    tokens = processor.info.get_mm_max_tokens_per_item(
+        seq_len=1024, mm_counts={"video": 1}
+    )
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
+
+    assert tokens is not None
+    assert tokens["video"] == 1015
+    assert dummy["mm_placeholders"]["video"][0].get_num_embeds() == 1015

@@ -190,12 +190,25 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         mm_counts: Mapping[str, int],
     ) -> Mapping[str, int]:
         mm_kwargs = self._get_effective_mm_processor_kwargs({})
+        video_kwargs = mm_kwargs["videos_kwargs"]
+        num_videos = mm_counts.get("video", 0)
         num_groups, tokens_per_group = self._get_video_groups(
-            seq_len, mm_counts.get("video", 0), mm_kwargs["videos_kwargs"]
+            seq_len, num_videos, video_kwargs
         )
+        budget, _, text_tokens = self._get_video_limits(
+            seq_len, num_videos, video_kwargs
+        )
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        processor_groups = int(
+            self.get_hf_processor().video_processor.num_frames
+        ) // int(video_kwargs["temporal_patch_size"])
+        whole_groups = max(1, min(processor_groups, budget // max_group_tokens))
         return {
             "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
-            "video": num_groups * tokens_per_group,
+            "video": max(
+                num_groups * tokens_per_group,
+                min(whole_groups * max_group_tokens, budget - text_tokens[1]),
+            ),
         }
 
     def get_image_size_with_most_features(self) -> ImageSize:
@@ -241,7 +254,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         video_processor = self.get_hf_processor().video_processor
         temporal_patch_size = int(video_kwargs["temporal_patch_size"])
         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
-        budget = max(seq_len // max(num_videos, 1), max_group_tokens)
+        budget = seq_len // max(num_videos, 1)
         max_groups = budget
         media_io_kwargs = self.ctx.get_mm_config().media_io_kwargs
         loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames", 0))
@@ -251,8 +264,9 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         tokenizer = self.get_tokenizer()
         fps = float(video_processor.fps)
         text_tokens = self._video_text_tokens
-        while len(text_tokens) <= max_groups * max_group_tokens and (
-            text_tokens[-1] + len(text_tokens) <= budget
+        while len(text_tokens) < 2 or (
+            len(text_tokens) <= max_groups * max_group_tokens
+            and text_tokens[-1] + len(text_tokens) <= budget
         ):
             timestamp = _video_timestamp_text(
                 len(text_tokens) - 1, temporal_patch_size, fps
@@ -271,7 +285,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             budget,
             key=lambda groups: text_tokens[groups] + groups * tokens,
         )
-        return max(1, fits - 1)
+        return fits - 1
 
     def _get_video_groups(
         self,
@@ -285,6 +299,8 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         budget, max_groups, text_tokens = self._get_video_limits(
             seq_len, num_videos, video_kwargs
         )
+        if budget <= text_tokens[1]:
+            return 1, max_group_tokens
         max_tokens = max_groups * max_group_tokens
         max_frames = getattr(overrides, "num_frames", None)
         frame_groups = (

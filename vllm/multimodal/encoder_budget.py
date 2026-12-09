@@ -241,8 +241,9 @@ class MultiModalBudget:
         num_items: int,
     ) -> list[tuple[str, MultiModalKwargsItem]]:
         scheduler_config = self.scheduler_config
+        max_item_embeds = max(num_embeds, self.mm_max_toks_per_item[modality])
         max_embeds = self.max_num_reqs * min(
-            self.max_model_len, self.mm_limits[modality] * num_embeds
+            self.max_model_len, self.mm_limits[modality] * max_item_embeds
         )
         if not scheduler_config.enable_chunked_prefill:
             max_embeds = min(max_embeds, scheduler_config.max_num_batched_tokens)
