@@ -3,6 +3,7 @@
 """Compiled runtime artifact warmup cache."""
 
 import hashlib
+import importlib.metadata
 import os
 import time
 from collections.abc import Iterable
@@ -54,6 +55,23 @@ def _cache_roots() -> dict[str, Path]:
         for name, variable in variables
         if (value := os.environ.get(variable))
     }
+
+
+def _toolchain_factors(roots: dict[str, Path]) -> list[str]:
+    """The toolchain versions that decide what the Triton root holds.
+
+    Only that root depends on them, so a bump does not move keys without it.
+    A source install carries no distribution metadata and stays on one key.
+    """
+    if "triton-cache" not in roots:
+        return []
+    versions = []
+    for name in ("triton", "amd_aiter"):
+        try:
+            versions.append(importlib.metadata.version(name))
+        except importlib.metadata.PackageNotFoundError:
+            versions.append("unknown")
+    return versions
 
 
 class CompileArtifactWarmupCache(WarmupCache):
@@ -127,6 +145,7 @@ class CompileArtifactWarmupCache(WarmupCache):
             "config": vllm_config.compile_factors(),
             # A bundle only installs into the roots it was published from.
             "roots": sorted(self.roots),
+            "toolchain": _toolchain_factors(self.roots),
             "aiter_gemm_warmup": (
                 vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
             ),

@@ -2646,6 +2646,31 @@ def test_compile_cache_payload_rejects_oversized_bundle():
         cache.validate_payload(payload)
 
 
+def test_compile_cache_key_follows_the_rocm_toolchain(monkeypatch):
+    """A Triton or AITER bump leaves the configuration alone, so without these
+    factors the store would keep a bundle whose kernels no longer hit."""
+    import importlib.metadata
+
+    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
+        _toolchain_factors,
+    )
+
+    cubins = {"flashinfer-cubins": Path("/cubins")}
+    triton = cubins | {"triton-cache": Path("/triton")}
+    assert _toolchain_factors(cubins) == []
+    installed = _toolchain_factors(triton)
+    assert len(installed) == 2
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: f"{name}-bumped")
+    assert _toolchain_factors(triton) != installed
+
+    def missing(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    assert _toolchain_factors(triton) == ["unknown", "unknown"]
+
+
 _BUNDLE_KEY = artifact_key("compile_cache", "0" * 64, "bundle.tar")
 
 

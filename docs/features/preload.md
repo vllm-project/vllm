@@ -400,8 +400,9 @@ never block warmup.
 Compiled caches travel the same way. After warmup a daemon bundles the cache
 roots the deployment sets through `FLASHINFER_CUBIN_DIR` and
 `FLASHINFER_WORKSPACE_BASE`, plus `TRITON_CACHE_DIR` on ROCm, and publishes the
-bundle under a key derived from its configuration, rank, device and PyTorch
-version. A later daemon with the same key installs the bundle before model
+bundle under a key derived from its configuration, cache roots, rank, device
+and PyTorch version, plus the Triton and AITER versions when the Triton root
+is set. A later daemon with the same key installs the bundle before model
 loading, with no source daemon online. A root whose variable is unset is not
 shared. The first bundle published under a key stays until the store drops it.
 
