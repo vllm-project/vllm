@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from transformers import Gemma4TextConfig
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
@@ -29,6 +30,14 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import create_model_runner_output, gdn_spec
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -67,6 +76,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
 )
+from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -418,6 +428,9 @@ class _FakeModelConfig:
 
     def get_total_num_hidden_layers(self) -> int:
         return 2
+
+    def get_pp_layer_range(self, pp_rank: int, pp_size: int) -> tuple[int, int]:
+        return get_pp_indices(self.get_total_num_hidden_layers(), pp_rank, pp_size)
 
     def get_total_num_kv_heads(self) -> int:
         return 1
@@ -3618,17 +3631,26 @@ def pp_stage_layouts(tmp_path, monkeypatch):
         *,
         num_layers: int = 2,
         draft_layers: tuple[str, ...] = (),
+        vllm_config: VllmConfig | None = None,
         **config,
     ):
         """One attention group holds the stage's layers. The draft model's
         layers run on the last stage, in that group."""
-        monkeypatch.setattr(
-            _FakeModelConfig, "get_total_num_hidden_layers", lambda _: num_layers
+        if vllm_config is None:
+            monkeypatch.setattr(
+                _FakeModelConfig, "get_total_num_hidden_layers", lambda _: num_layers
+            )
+        worker_config = vllm_config or _make_vllm_config(
+            rank=rank,
+            pipeline_parallel_size=pp_size,
+            extra_config=extra_config,
+            **config,
         )
-        monkeypatch.setattr(
-            worker, "_draft_layer_names", lambda _: frozenset(draft_layers)
-        )
-        stage = range(*worker.get_pp_indices(num_layers, rank, pp_size))
+        if draft_layers:
+            monkeypatch.setattr(
+                worker, "_draft_layer_names", lambda _: frozenset(draft_layers)
+            )
+        stage = range(*worker_config.model_config.get_pp_layer_range(rank, pp_size))
         stage_groups = [
             make_kv_cache_group(
                 [f"model.layers.{i}.self_attn.attn" for i in stage], _PP_ATTENTION
@@ -3638,12 +3660,7 @@ def pp_stage_layouts(tmp_path, monkeypatch):
             for name in draft_layers:
                 stage_groups[0].kv_cache_specs[name] = _PP_ATTENTION
         w = worker.MooncakeStoreWorker(
-            _make_vllm_config(
-                rank=rank,
-                pipeline_parallel_size=pp_size,
-                extra_config=extra_config,
-                **config,
-            ),
+            worker_config,
             KVCacheConfig(
                 num_blocks=10, kv_cache_tensors=[], kv_cache_groups=stage_groups
             ),
@@ -3709,6 +3726,52 @@ def test_store_pp_size_shares_keys_between_aligned_partitions(
     assert pp2_custom == pp1
     with pytest.raises(ValueError, match=r"PP stage boundaries \[3\]"):
         keys(2, 2)
+
+
+@pytest.mark.cpu_test
+def test_store_keys_use_gemma4_automatic_partition(
+    pp_stage_layouts, tmp_path, monkeypatch
+):
+    """Store keys and range alignment must match Gemma 4's actual PP stages."""
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    model_path = tmp_path / "gemma4"
+    Gemma4TextConfig(
+        architectures=["Gemma4ForCausalLM"],
+        num_hidden_layers=35,
+        num_kv_shared_layers=20,
+        layer_types=(["sliding_attention"] * 4 + ["full_attention"]) * 7,
+    ).save_pretrained(model_path)
+    model_config = ModelConfig(model=str(model_path), max_model_len=128)
+
+    def keys(extra_config):
+        result = []
+        for rank in range(2):
+            cache_config = CacheConfig(block_size=16)
+            cache_config.kv_cache_layout = "LBHNC"
+            config = VllmConfig(
+                model_config=model_config,
+                device_config=DeviceConfig("cpu"),
+                cache_config=cache_config,
+                parallel_config=ParallelConfig(
+                    pipeline_parallel_size=2,
+                    rank=rank,
+                    distributed_executor_backend="mp",
+                ),
+                kv_transfer_config=KVTransferConfig(
+                    kv_connector="MooncakeStoreConnector",
+                    kv_role="kv_both",
+                    kv_connector_extra_config=extra_config,
+                ),
+            )
+            layout = pp_stage_layouts(2, rank, vllm_config=config)[0]
+            result.extend(_layout_keys(layout))
+        return result
+
+    default = keys({})
+    assert len(default) == 2
+    assert "@layers:0-13@" in default[0]
+    assert "@layers:13-35@" in default[1]
+    assert keys({"store_pp_size": [13, 22]}) == default
 
 
 @pytest.mark.cpu_test

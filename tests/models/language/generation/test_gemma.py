@@ -210,18 +210,14 @@ def test_dummy_loader(vllm_runner, monkeypatch, model: str) -> None:
 def test_gemma4_per_layer_embeddings_pipeline_parallel(
     vllm_runner, example_prompts, monkeypatch
 ) -> None:
-    """Stages after the first must use the per-layer embeddings they receive
-    from the previous stage, so PP=2 matches PP=1."""
+    """The default PP split must keep KV sharing local and relay embeddings."""
     # The base model continues raw prompts; the -it model ends the turn at once.
     model = "google/gemma-4-E2B"
     text_only = {"image": 0, "audio": 0, "video": 0}
     with vllm_runner(model, limit_mm_per_prompt=text_only) as vllm_model:
         pp1_outputs = vllm_model.generate_greedy_logprobs(example_prompts, 32, 5)
 
-    # KV-shared layers must sit on the same stage as the layers whose KV they
-    # read, which the default split breaks. Put layers 13-34 (the two KV
-    # source layers 13 and 14 and all 20 KV-shared layers) on stage 2.
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "13,22")
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     with vllm_runner(
         model, pipeline_parallel_size=2, limit_mm_per_prompt=text_only
     ) as vllm_model:

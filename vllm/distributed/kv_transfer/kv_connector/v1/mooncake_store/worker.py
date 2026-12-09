@@ -90,7 +90,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service i
     MooncakeStoreService,
 )
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
-from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
+from vllm.distributed.utils import get_default_pp_partition
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
@@ -1877,7 +1877,7 @@ class MooncakeStoreWorker:
         )
         num_layers = model_config.get_total_num_hidden_layers()
         stages = [
-            get_pp_indices(num_layers, rank, self.pp_size)
+            model_config.get_pp_layer_range(rank, self.pp_size)
             for rank in range(self.pp_size)
         ]
         store_layer_ranges = self._resolve_store_layer_ranges(

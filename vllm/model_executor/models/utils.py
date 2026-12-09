@@ -976,6 +976,8 @@ def make_layers(
     num_hidden_layers: int,
     layer_fn: LayerFn,
     prefix: str,
+    *,
+    layer_range: tuple[int, int] | None = None,
 ) -> tuple[int, int, torch.nn.ModuleList]:
     """Make a list of layers with the given layer function, taking
     pipeline parallelism into account.
@@ -984,6 +986,7 @@ def make_layers(
         num_hidden_layers: Total number of hidden layers in the model.
         layer_fn: Function to create a layer given its index.
         prefix: Prefix for layer names.
+        layer_range: Explicit start and end layer for this pipeline stage.
 
     Returns:
         Tuple of (start_layer, end_layer, modules).
@@ -993,9 +996,12 @@ def make_layers(
     from vllm.distributed.utils import get_pp_indices
     from vllm.model_executor.offloader import get_offloader
 
-    start_layer, end_layer = get_pp_indices(
-        num_hidden_layers, get_pp_group().rank_in_group, get_pp_group().world_size
-    )
+    if layer_range is None:
+        pp_group = get_pp_group()
+        layer_range = get_pp_indices(
+            num_hidden_layers, pp_group.rank_in_group, pp_group.world_size
+        )
+    start_layer, end_layer = layer_range
 
     modules = torch.nn.ModuleList(
         [PPMissingLayer() for _ in range(start_layer)]
