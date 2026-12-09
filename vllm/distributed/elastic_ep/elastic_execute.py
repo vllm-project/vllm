@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.distributed import P2POp
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
@@ -162,6 +163,12 @@ class ElasticEPScalingExecutor:
         )
         self._async_future: Future[None] | None = None
         self._group_cleanup_future: Future[None] | None = None
+        if (
+            envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+            and worker.vllm_config.parallel_config.elastic_ep_load_weights_from_disk
+        ):
+            model_config = worker.vllm_config.model_config
+            disk_load.start_prefetch(model_config.model, model_config.revision)
 
     @property
     def worker(self):

@@ -575,6 +575,7 @@ class DefaultModelLoader(BaseModelLoader):
             # Scale-up worker: experts come from the EPLB reshuffle.
             disk_load.fill_dummy(model)
             self.local_expert_ids = set()
+            disk_load.wait_prefetch()
         else:
             self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
