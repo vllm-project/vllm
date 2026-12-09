@@ -4,7 +4,7 @@
 import pytest
 import requests
 
-from tests.entrypoints.pooling.scoring.util import EncoderScoringHfRunner
+from tests.entrypoints.unit_tests.pooling.scoring.util import EncoderScoringHfRunner
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.pooling.pooling.protocol import PoolingResponse
 from vllm.entrypoints.pooling.scoring.protocol import RerankResponse, ScoreResponse

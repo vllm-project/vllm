@@ -46,4 +46,6 @@ def test_other_code_is_ignored(source):
 
 
 def test_allowlisted_file_is_ignored():
-    assert check_file("tests/entrypoints/unit_tests/test_remote_vllm_server.py") == []
+    assert (
+        check_file("tests/entrypoints/unit_tests/misc/test_remote_vllm_server.py") == []
+    )

@@ -4,7 +4,7 @@
 import pytest
 import requests
 
-from tests.entrypoints.pooling.scoring.util import (
+from tests.entrypoints.unit_tests.pooling.scoring.util import (
     make_base64_image,
     make_image_mm_param,
 )

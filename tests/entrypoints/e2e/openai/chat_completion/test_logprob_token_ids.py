@@ -16,7 +16,7 @@ import math
 import openai
 import pytest
 
-from tests.entrypoints.openai.chat_completion.test_logprob_token_ids import (
+from tests.entrypoints.unit_tests.openai.chat_completion.test_logprob_token_ids import (
     MODEL_NAME,
 )
 from tests.utils import RemoteOpenAIServer

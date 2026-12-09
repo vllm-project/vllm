@@ -23,12 +23,12 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from tests.entrypoints.scale_out.derender.test_derender_stream import (
+from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import (
     MODEL_NAME,
     _generate_logprobs,
     _make_stream_chunk,
 )
-from tests.entrypoints.scale_out.derender.utils import stream_chat_derender
+from tests.entrypoints.unit_tests.scale_out.derender.utils import stream_chat_derender
 from tests.utils import RemoteLaunchRenderServer
 from vllm.tokenizers import get_tokenizer
 

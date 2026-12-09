@@ -7,7 +7,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from tests.entrypoints.scale_out.derender.test_derender import (
+from tests.entrypoints.unit_tests.scale_out.derender.test_derender import (
     _E2E_TOOLS,
     MODEL_NAME,
     _ensure_harmony_vocab,

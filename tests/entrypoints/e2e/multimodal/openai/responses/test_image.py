@@ -8,7 +8,7 @@ import pytest
 import pytest_asyncio
 from PIL import Image
 
-from tests.entrypoints.multimodal.conftest import TEST_IMAGE_ASSETS
+from tests.entrypoints.unit_tests.multimodal.conftest import TEST_IMAGE_ASSETS
 from tests.utils import RemoteOpenAIServer
 from vllm import envs
 from vllm.multimodal.utils import encode_image_url

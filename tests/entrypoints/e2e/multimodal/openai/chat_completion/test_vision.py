@@ -12,7 +12,7 @@ import pytest_asyncio
 from PIL import Image
 from transformers import AutoProcessor
 
-from tests.entrypoints.multimodal.conftest import TEST_IMAGE_ASSETS
+from tests.entrypoints.unit_tests.multimodal.conftest import TEST_IMAGE_ASSETS
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 from vllm.config import ModelConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY

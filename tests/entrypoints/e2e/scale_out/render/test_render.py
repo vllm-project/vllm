@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 from PIL import Image
 
-from tests.entrypoints.scale_out.render.test_render import (
+from tests.entrypoints.unit_tests.scale_out.render.test_render import (
     MODEL_NAME,
 )
 from tests.utils import RemoteLaunchRenderServer

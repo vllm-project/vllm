@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from tests.entrypoints.openai.chat_completion.test_batched_chat_completions import (
+from tests.entrypoints.unit_tests.openai.chat_completion.test_batched_chat_completions import (  # noqa: E501
     MODEL_NAME,
 )
 from tests.utils import RemoteOpenAIServer

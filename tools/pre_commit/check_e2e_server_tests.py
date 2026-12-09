@@ -3,8 +3,8 @@
 """Lint: keep API server tests under `tests/entrypoints/e2e/`.
 
 CI runs `tests/entrypoints/e2e/` against both the Python and the Rust
-frontend. A server test placed elsewhere in `tests/entrypoints/` or in
-`tests/tool_use/` still passes, but only ever on the Python frontend. Pre-commit
+frontend. A server test placed elsewhere in `tests/entrypoints/`, such as in
+`unit_tests/`, still passes, but only ever on the Python frontend. Pre-commit
 passes this check the files outside `e2e/`; any reference to a server launcher
 from `tests/utils.py` there is reported:
 
@@ -19,7 +19,7 @@ import sys
 # Files that reference a launcher without starting a server.
 ALLOWLIST = {
     # Tests the launcher class itself.
-    "tests/entrypoints/unit_tests/test_remote_vllm_server.py",
+    "tests/entrypoints/unit_tests/misc/test_remote_vllm_server.py",
 }
 
 

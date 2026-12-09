@@ -382,7 +382,7 @@ repos:
     entry: python tools/pre_commit/check_e2e_server_tests.py
     language: python
     types: [python]
-    files: ^tests/(entrypoints/(?!e2e/)|tool_use/)
+    files: ^tests/entrypoints/(?!e2e/)
   - id: check-dead-code
     name: Check for unused Python code (unref)
     entry: python tools/pre_commit/check_dead_code.py

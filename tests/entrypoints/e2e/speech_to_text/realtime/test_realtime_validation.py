@@ -10,7 +10,7 @@ import pybase64 as base64
 import pytest
 import websockets
 
-from tests.entrypoints.speech_to_text.realtime.test_realtime_validation import (
+from tests.entrypoints.unit_tests.speech_to_text.realtime.test_realtime_validation import (  # noqa: E501
     MODEL_NAME,
     receive_event,
     send_event,

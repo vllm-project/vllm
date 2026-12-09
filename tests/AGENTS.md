@@ -45,9 +45,9 @@
   personal Hugging Face accounts; see `docs/contributing/model/tests.md`
   (Model loading) for moving them into the `vllm` org.
 - **Server tests go in `tests/entrypoints/e2e/`.** A test that launches an
-  API server (`RemoteOpenAIServer`) lives there, in the directory that mirrors
-  its `tests/entrypoints/` counterpart; unit tests stay outside. CI runs the
-  area against both the Python and the Rust frontend. When the Rust frontend
+  API server (`RemoteOpenAIServer`) lives there; every other frontend test
+  lives in `tests/entrypoints/unit_tests/`, and the two trees mirror each
+  other. CI runs `e2e/` against both the Python and the Rust frontend. When the Rust frontend
   does not support what a test exercises, mark the module, test, or parameter
   `@pytest.mark.skip_rust_frontend("<what is missing>")` instead of excluding
   it in YAML. This states a feature gap; it is not a way to skip a failure.

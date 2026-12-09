@@ -5,7 +5,7 @@
 import pytest
 import requests
 
-from tests.entrypoints.pooling.scoring.util import ColBERTScoringHfRunner
+from tests.entrypoints.unit_tests.pooling.scoring.util import ColBERTScoringHfRunner
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.pooling.scoring.protocol import RerankResponse, ScoreResponse
 

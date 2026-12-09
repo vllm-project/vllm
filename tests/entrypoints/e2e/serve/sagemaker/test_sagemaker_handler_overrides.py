@@ -14,7 +14,7 @@ Tests real customer usage scenarios:
 
 This module holds the scenario that needs a model server: the framework
 default handlers. The handler-override scenarios run in-process in the unit
-test module of the same name under `tests/entrypoints/serve/sagemaker/`.
+test module of the same name under `tests/entrypoints/unit_tests/serve/sagemaker/`.
 """
 
 import os

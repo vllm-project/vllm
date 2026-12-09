@@ -35,7 +35,7 @@ import pytest
 import pytest_asyncio
 import regex as re
 
-from tests.entrypoints.scale_out.derender.utils import (
+from tests.entrypoints.unit_tests.scale_out.derender.utils import (
     assemble_stream,
     stream_chat_derender,
 )
