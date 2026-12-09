@@ -396,6 +396,37 @@ def test_rocm_llmm1_kernel(n, k, m, dtype, rows_per_block, seed):
     torch.testing.assert_close(out, ref_out, atol=1e-8, rtol=1e-2)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="only test for rocm")
+@torch.inference_mode()
+def test_rocm_llmm1_rejects_invalid_launch_shapes():
+    """LLMM1 derives both launch dimensions from the inputs.
+
+    rocm_unquantized_gemm_impl never reaches either case -- it passes
+    rows_per_block=4 under m % 4 == 0 and k <= 8192 -- so these only guard
+    direct torch.ops._rocm_C.LLMM1 callers. Without the checks the launch
+    fails and the uninitialised torch::empty() output is returned instead.
+    """
+    # NUM_THREADS grows as K/8 and passes the 1024-thread block limit.
+    A = torch.rand(1, 8200, dtype=torch.float16, device="cuda")
+    B = torch.rand(16, 8200, dtype=torch.float16, device="cuda")
+    with pytest.raises(RuntimeError, match="above the 1024 limit"):
+        ops.LLMM1(B, A, 4)
+
+    # M smaller than the rows each block covers gives an empty grid.
+    A = torch.rand(1, 64, dtype=torch.float16, device="cuda")
+    B = torch.rand(2, 64, dtype=torch.float16, device="cuda")
+    with pytest.raises(RuntimeError, match="empty grid"):
+        ops.LLMM1(B, A, 4)
+
+    # rows_per_block outside {2, 8, 16} falls back to the 4-row kernel, so the
+    # grid is sized from 4 and this must still launch rather than raise.
+    A = torch.rand(1, 64, dtype=torch.float16, device="cuda")
+    B = torch.rand(16, 64, dtype=torch.float16, device="cuda")
+    torch.testing.assert_close(
+        ops.LLMM1(B, A, 32), torch.matmul(A, B.t()), atol=1e-8, rtol=1e-2
+    )
+
+
 @pytest.mark.parametrize("n,k,m", NKM_FACTORS_WVSPLITK)
 @pytest.mark.parametrize(
     "dtype,padded_a,padded_b,bias_mode,xnorm",

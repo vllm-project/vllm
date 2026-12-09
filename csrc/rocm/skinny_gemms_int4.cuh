@@ -1305,8 +1305,7 @@ torch::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
 #undef WVSPLIT_INT4G_WIDE
 #undef WVSPLIT_INT4G_DISPATCH
 
-  // out_c comes from torch::empty(), so a launch that silently failed
-  // would return uninitialised memory to the caller rather than raising.
+  // out_c is uninitialised until the kernel writes it.
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   return out_c;
