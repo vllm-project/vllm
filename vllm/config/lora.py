@@ -83,8 +83,8 @@ class LoRAConfig:
     in alphabetic order."""
     enable_tower_connector_lora: bool = False
     """Enable LoRA for the tower (vision encoder) and connector of multimodal
-    models. This also enables LoRA when `--enable-lora` is omitted and conflicts
-    with `--disable-lora`. This experimental feature supports select multimodal
+    models. This automatically enables LoRA, so you can omit `--enable-lora`.
+    This experimental feature supports select multimodal
     models, such as the Qwen VL series. Defaults to False."""
     specialize_active_lora: bool = False
     """Whether to construct lora kernel grid by the number of active LoRA adapters.
