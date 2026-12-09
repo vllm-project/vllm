@@ -482,8 +482,12 @@ coordinates recovery across the engines.
 ### Configuring recovery
 
 Both retry and scale-down require `--enable-fault-tolerance`,
-`--enable-expert-parallel`, and an FT-capable `--all2all-backend` (`nixl_ep` or
-`deepep_low_latency`).
+`--enable-expert-parallel`, and an FT-capable `--all2all-backend` (`nixl_ep`,
+`deepep_low_latency` or `mori`).
+On ROCm, `mori` (EPv1 and EPv2) supports both within one node. It needs a MoRI
+build with a peer-wait timeout ([ROCm/mori#1134](https://github.com/ROCm/mori/pull/1134));
+a rank that does not answer within `--cpu-distributed-timeout-seconds` (30 s if
+unset) is masked.
 Retry can recover from a fault when all workers remain alive.
 
 For scale-down recovery, also enable `--enable-eplb` and configure enough
