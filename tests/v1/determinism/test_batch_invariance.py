@@ -1015,6 +1015,59 @@ def test_online_fp8_moe_logprobs_bitwise_bs1_vs_bsN():
         )
 
 
+def _supports_flashinfer_batch_invariant_moe() -> bool:
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+        FlashInferBatchInvariantExperts,
+    )
+
+    return FlashInferBatchInvariantExperts._supports_current_device()
+
+
+@pytest.mark.skipif(
+    not _supports_flashinfer_batch_invariant_moe(),
+    reason="FlashInfer batch-invariant MoE requires SM10x",
+)
+@pytest.mark.timeout(600)
+def test_flashinfer_batch_invariant_moe_logprobs_bitwise_bs1_vs_bsN():
+    """`--moe-backend flashinfer_batch_invariant` serves a bf16 MoE model with
+    greedy tokens and logprobs that do not depend on the other requests in
+    the batch."""
+    random.seed(int(os.getenv("VLLM_TEST_SEED", "12345")))
+    prompts = [_random_prompt(10, 50) for _ in range(8)]
+    sp = SamplingParams(temperature=0.0, max_tokens=32, logprobs=1)
+
+    llm = LLM(
+        model="ibm-granite/granite-3.1-1b-a400m-instruct",
+        kernel_config={"moe_backend": "flashinfer_batch_invariant"},
+        max_num_seqs=8,
+        max_model_len=2048,
+        gpu_memory_utilization=0.4,
+        enable_prefix_caching=False,
+    )
+    try:
+        bs1 = [
+            _extract_step_logprobs(llm.generate([p], sp, use_tqdm=False)[0])
+            for p in prompts
+        ]
+        bsN = [
+            _extract_step_logprobs(o) for o in llm.generate(prompts, sp, use_tqdm=False)
+        ]
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+    for i, ((lp1, tok1), (lpN, tokN)) in enumerate(zip(bs1, bsN)):
+        assert lp1 is not None and lpN is not None
+        assert tok1 == tokN, (
+            f"Prompt {i}: tokens differ between BS=1 and BS={len(prompts)}: "
+            f"{tok1} vs {tokN}"
+        )
+        assert torch.equal(lp1, lpN), (
+            f"Prompt {i}: logprobs are not bitwise equal between BS=1 and "
+            f"BS={len(prompts)}; max abs diff {(lp1 - lpN).abs().max():.3e}"
+        )
+
+
 @pytest.mark.skipif(
     not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
     reason="FA3 drops covered sliding windows only on CUDA Hopper",

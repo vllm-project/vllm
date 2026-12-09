@@ -135,6 +135,7 @@ InTreeMoEBackend = Literal[
     "flashinfer_trtllm",
     "flashinfer_cutlass",
     "flashinfer_cutedsl",
+    "flashinfer_batch_invariant",
     "flashinfer_moe_ep_cutedsl",
     "flashinfer_b12x",
     "b12x",
@@ -454,6 +455,9 @@ class KernelConfig:
     - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4, and
       MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
       Blackwell; unquantized bf16/fp16 on Hopper)
+    - "flashinfer_batch_invariant": Use FlashInfer's batch-invariant MoE
+      kernels (unquantized bf16 on Blackwell; requires VLLM_BATCH_INVARIANT=1,
+      no expert parallelism)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
       mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103,
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
