@@ -530,9 +530,11 @@ if triton_kernels_version is not None:
                 FnSpecs,
                 FusedActivation,
                 GatherIndx,
-                RoutingData,
                 ScatterIndx,
                 matmul_ogs,
+            )
+            from triton_kernels.matmul_ogs import (
+                RoutingData as OgsRoutingData,
             )
 
             if triton_kernels_version == "3.6":
@@ -569,7 +571,7 @@ if triton_kernels_version == "3.8":
     # 3.8's matmul dropped matmul_ogs's in-kernel topk-reduce, so the forward
     # combines externally; this is the ragged routing bundle the (inlined) 3.8
     # paths pass around, in place of matmul_ogs's.
-    class RoutingData:  # type: ignore[no-redef]
+    class _Tk38RoutingData:
         __slots__ = (
             "ragged",
             "gate_scal",
@@ -902,13 +904,15 @@ def _tk38_routing_data(
     order: torch.Tensor,
     flat_w: torch.Tensor,
     topk: int,
-) -> tuple["RoutingData", torch.Tensor, torch.Tensor]:
+) -> tuple["_Tk38RoutingData", torch.Tensor, torch.Tensor]:
     """Build 3.8 routing from per-expert counts and the stable expert order."""
     nrows = order.shape[0]
     ragged = make_ragged_tensor_metadata(col_sum, nrows)
     gather_tok = (order // topk).to(torch.int32)
     scatter_indx = order.to(torch.int32) if _TK38_SCATTER_COMBINE else None
-    routing = RoutingData(ragged, flat_w[order], gather_tok, scatter_indx, topk, nrows)
+    routing = _Tk38RoutingData(
+        ragged, flat_w[order], gather_tok, scatter_indx, topk, nrows
+    )
     return routing, gather_tok, gather_tok
 
 
@@ -916,7 +920,7 @@ def make_routing_data(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     num_local_experts: int,
-) -> tuple["RoutingData", torch.Tensor, torch.Tensor]:
+) -> tuple["_Tk38RoutingData | OgsRoutingData", torch.Tensor, torch.Tensor]:
     if triton_kernels_version == "3.8":
         _, topk = topk_ids.shape
         flat_ids = topk_ids.reshape(-1)
@@ -988,7 +992,7 @@ def make_routing_data(
 def routing_data_from_sparse_topk(
     sparse_topk,  # SparseMatrix
     n_expts: int,
-) -> tuple["RoutingData", "GatherIndx", "ScatterIndx"]:
+) -> tuple["_Tk38RoutingData | OgsRoutingData", "GatherIndx", "ScatterIndx"]:
     """Build routing structures from the `SparseMatrix` returned by
     `triton_kernels.topk`, reusing its precomputed bitmatrix metadata.
 
@@ -1017,7 +1021,7 @@ def routing_data_from_sparse_topk(
     # Unlike make_routing_data, no bfloat16 cast: gate_scal inherits the
     # gating dtype, which is bfloat16 for all callers of this path.
     gate_scal = sparse_topk.vals.flatten()[combine_indx]
-    routing_data = RoutingData(
+    routing_data = OgsRoutingData(
         gate_scal,
         ragged_batch_metadata.block_sizes,
         n_expts,
@@ -1147,7 +1151,7 @@ class BaseOAITritonExperts(mk.FusedMoEExpertsModular):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         num_local_experts: int,
-    ) -> tuple["RoutingData", torch.Tensor, torch.Tensor]:
+    ) -> tuple["_Tk38RoutingData | OgsRoutingData", torch.Tensor, torch.Tensor]:
         return make_routing_data(topk_ids, topk_weights, num_local_experts)
 
 
