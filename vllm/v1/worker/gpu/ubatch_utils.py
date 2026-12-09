@@ -181,9 +181,24 @@ def _slice_input_batch(
             num_reqs_padded=num_reqs_padded,
         )
 
+    mamba_prefill_checkpoints = None
+    if input_batch.mamba_prefill_checkpoints:
+        # Filter to rows in this ubatch and rebase row indices to start at 0.
+        sliced_ckpts: dict[int, dict[int, tuple[int, int]]] = {}
+        for group_id, group_ckpts in input_batch.mamba_prefill_checkpoints.items():
+            row_ckpts = {
+                row - req_start: ckpt
+                for row, ckpt in group_ckpts.items()
+                if req_start <= row < req_stop
+            }
+            if row_ckpts:
+                sliced_ckpts[group_id] = row_ckpts
+        mamba_prefill_checkpoints = sliced_ckpts or None
+
     return replace(
         input_batch,
         req_ids=input_batch.req_ids[req_start : min(req_stop, input_batch.num_reqs)],
+        mamba_prefill_checkpoints=mamba_prefill_checkpoints,
         num_reqs=num_reqs,
         num_reqs_after_padding=num_reqs_padded,
         idx_mapping=input_batch.idx_mapping[req_start:req_stop],

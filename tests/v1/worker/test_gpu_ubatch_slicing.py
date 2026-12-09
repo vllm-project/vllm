@@ -911,3 +911,20 @@ def test_too_few_requests_to_align_keeps_midpoint_split():
     input_batch = _make_input_batch([4], [64], _make_buffers())
     first, _ = create_ubatch_slices(input_batch, 2, uniform_token_count=4)
     assert first.token_slice.stop == 2
+
+
+def test_slice_input_batch_rebases_mamba_prefill_checkpoints():
+    """Ubatch slicing filters Mamba checkpoints and rebases row indices."""
+    input_batch = replace(
+        _make_input_batch([16, 16, 16, 16], [16, 16, 16, 16], _make_buffers()),
+        mamba_prefill_checkpoints={
+            1: {0: (8, 100), 2: (12, 102)},
+            2: {3: (4, 203)},
+        },
+    )
+    ubatch_slices = create_ubatch_slices(input_batch, 2)
+    ubatch_buffers = _make_ubatch_buffers(2)
+    first = _slice_input_batch(input_batch, ubatch_slices[0], *ubatch_buffers[0])
+    second = _slice_input_batch(input_batch, ubatch_slices[1], *ubatch_buffers[1])
+    assert first.mamba_prefill_checkpoints == {1: {0: (8, 100)}}
+    assert second.mamba_prefill_checkpoints == {1: {0: (12, 102)}, 2: {1: (4, 203)}}

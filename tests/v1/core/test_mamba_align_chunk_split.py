@@ -24,6 +24,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
@@ -42,7 +43,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from .utils import create_requests, new_kv_cache_group
+from .utils import create_requests, create_scheduler, new_kv_cache_group
 
 pytestmark = pytest.mark.cpu_test
 
@@ -74,7 +75,8 @@ MAMBA_GROUP_ID = 1
         (15360, 16896, 16768, 128, 16, True),
         (15360, 16960, 16896, 128, 16, True),
         (15360, 16960, 16768, 128, 16, True),
-        (16064, 18433, 18432, 128, 16, False),
+        (16064, 18433, 18432, 128, 16, True),
+        (8, 100, 88, 16, 16, False),
     ],
 )
 def test_mamba_prefill_checkpoint_valid(
@@ -150,22 +152,30 @@ def _split(
     max_num_scheduled_tokens: int = 16384,
     num_hash_lookahead_tokens: int = 0,
 ) -> int:
-    """Call the real `Scheduler._mamba_block_aligned_split` on a stub self."""
+    """Call the real scheduler split for this backend on a stub self."""
     stub = SimpleNamespace(
         block_size=MAMBA_BLOCK_SIZE,
-        cache_config=SimpleNamespace(block_size=MAMBA_BLOCK_SIZE),
+        mamba_block_size=MAMBA_BLOCK_SIZE,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
-        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+        scheduler_config=SimpleNamespace(
+            long_prefill_token_threshold=0,
+            max_num_batched_tokens=max_num_scheduled_tokens,
+        ),
+        num_lookahead_tokens=0,
         # `prefix_match_unit` finer than the block size (#46384).
         mamba_partial_cache_hit=partial_hit,
         mamba_shared_prefix_checkpoint=False,
         hash_block_size=ATTN_BLOCK_SIZE,
-        mamba_has_prefill_checkpoint_blocks=(num_prefill_checkpoint_blocks > 0),
         mamba_prefill_checkpoint_alignment=(
             16 if num_prefill_checkpoint_blocks > 0 else None
         ),
+        num_prefill_lookahead=0,
     )
+    if num_prefill_checkpoint_blocks:
+        return Scheduler._mamba_checkpoint_aligned_split(
+            stub, request, request.num_computed_tokens, num_new_tokens
+        )
     return Scheduler._mamba_block_aligned_split(stub, request, num_new_tokens)
 
 
@@ -173,10 +183,10 @@ def _split(
     ("prompt_len", "num_new_tokens", "lookahead", "expected"),
     [
         (2002, 2002, 0, 2002),
-        (3602, 2000, 0, MAMBA_BLOCK_SIZE),
+        (3602, 2000, 0, 2000),
         (3602, 3602, 1, 3602),
-        (3602, 512, 1, 0),
-        (3602, 1700, 1, MAMBA_BLOCK_SIZE),
+        (3602, 512, 1, 512),
+        (3602, 1700, 1, 1696),
     ],
 )
 def test_internal_checkpoint_split(
@@ -191,6 +201,148 @@ def test_internal_checkpoint_split(
             num_prefill_checkpoint_blocks=1,
         )
         == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "budget, other_tokens, prompt_len, threshold, lookahead, images, steps",
+    [
+        (256, 226, 600, 0, 0, [], (0, 256)),  # Retry with the full step budget.
+        (256, 226, 42, 0, 0, [], (30, 12)),  # Remaining prompt is shorter than 64.
+        (64, 34, 160, 0, 0, [], (30, 34)),  # Budget is exactly one alignment unit.
+        (32, 0, 160, 0, 0, [], (32, 32)),  # A full step cannot reach 64.
+        (256, 1, 160, 32, 0, [], (32, 32)),  # Per-request chunk limit.
+        (96, 32, 66, 0, 4, [], (62, 4)),  # Only the MTP lookahead prevents deferral.
+        # MM requests advance even when the first image is in a later chunk.
+        (576, 546, 900, 0, 0, [(400, 16)], (30, 546)),
+        # Both images fit separately. Deferring at 30 would retry the same pair.
+        (576, 0, 880, 0, 0, [(0, 20), (30, 576)], (30, 546)),
+    ],
+)
+def test_checkpoint_chunk_defers_only_with_alignment_headroom(
+    budget, other_tokens, prompt_len, threshold, lookahead, images, steps
+):
+    """Deferral requires a text-only request with room in the budget and the prompt."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf" if images else "facebook/opt-125m",
+        max_num_batched_tokens=budget,
+        max_model_len=1024,
+        long_prefill_token_threshold=threshold,
+        block_size=256,
+        enable_prefix_caching=True,
+        skip_tokenizer_init=not images,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=256, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+    )
+    scheduler.num_prefill_lookahead = lookahead
+    if other_tokens:
+        (other,) = create_requests(
+            1, num_tokens=other_tokens, req_ids=["other"], block_size=256
+        )
+        scheduler.add_request(other)
+    (request,) = create_requests(
+        1,
+        num_tokens=prompt_len,
+        block_size=256,
+        mm_positions=[
+            [PlaceholderRange(offset=start, length=length) for start, length in images]
+        ],
+    )
+    scheduler.add_request(request)
+    for expected in steps:
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens.get(request.request_id, 0) == expected
+
+
+def test_scheduler_sends_only_committed_checkpoint_positions():
+    """Only requests scheduled in this step contribute checkpoint entries."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=670,
+        max_model_len=2048,
+        block_size=256,
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=None,
+        skip_tokenizer_init=True,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=256, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+    )
+    (request,) = create_requests(1, num_tokens=1160, block_size=256)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {request.request_id: 640}
+    assert first.mamba_prefill_checkpoints is not None
+    assert first.mamba_prefill_checkpoints[MAMBA_GROUP_ID][request.request_id][0] == 512
+    last = scheduler.schedule()
+    assert last.num_scheduled_tokens == {request.request_id: 520}
+    assert last.mamba_prefill_checkpoints is not None
+    assert (
+        last.mamba_prefill_checkpoints[MAMBA_GROUP_ID][request.request_id][0]
+        == 1024 - 640
+    )
+
+    # Only the short request runs here; the earlier request must not leak in.
+    (short,) = create_requests(1, num_tokens=16, req_ids=["short"], block_size=256)
+    scheduler.add_request(short)
+    following = scheduler.schedule()
+    assert following.num_scheduled_tokens == {"short": 16}
+    assert following.mamba_prefill_checkpoints is None
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert first.mamba_prefill_checkpoints[MAMBA_GROUP_ID][request.request_id][0] == 512
+
+
+@pytest.mark.parametrize(
+    ("image_start", "first_end", "second_end"),
+    [(580, 640, 1280), (646, 640, 1280)],
+)
+def test_checkpoint_alignment_respects_mm_chunking(image_start, first_end, second_end):
+    """Align splittable images and reuse any image encoded ahead of the decoder."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=690,
+        max_model_len=2048,
+        block_size=128,
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=None,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=128, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+    )
+    (request,) = create_requests(
+        1,
+        num_tokens=1590,
+        block_size=128,
+        mm_positions=[[PlaceholderRange(offset=image_start, length=690 - image_start)]],
+    )
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {request.request_id: first_end}
+    assert first.scheduled_encoder_inputs == {request.request_id: [0]}
+    second = scheduler.schedule()
+    assert not second.scheduled_encoder_inputs
+    assert second.num_scheduled_tokens == {request.request_id: second_end - first_end}
+    assert second.mamba_prefill_checkpoints is not None
+    assert (
+        second.mamba_prefill_checkpoints[MAMBA_GROUP_ID][request.request_id][0]
+        == 1152 - first_end
+    )
+    last = scheduler.schedule()
+    assert last.num_scheduled_tokens == {request.request_id: 1590 - second_end}
+    assert last.mamba_prefill_checkpoints is not None
+    assert (
+        last.mamba_prefill_checkpoints[MAMBA_GROUP_ID][request.request_id][0]
+        == 1536 - second_end
     )
 
 
@@ -377,13 +529,13 @@ def test_poisoning_is_block_size_independent(
     ("num_prefill_checkpoint_blocks", "lookahead"),
     [(0, 1), (1, 0)],
 )
-def test_unaligned_resume_never_runs_past_its_block(
+def test_unaligned_resume_final_chunk_with_and_without_checkpoint_support(
     partial_hit: bool,
     resume_at: int,
     num_prefill_checkpoint_blocks: int,
     lookahead: int,
 ) -> None:
-    """A prefill resuming mid-block must re-align before crossing a boundary.
+    """Without checkpoint export, a mid-block resume must re-align at the boundary.
 
     Reachable with a finer `prefix_match_unit` (its partial-tail stop ends a
     chunk off-grid by design) and with unaligned external tokens from a KV
@@ -405,7 +557,9 @@ def test_unaligned_resume_never_runs_past_its_block(
             num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
         )
         assert num_new > 0, f"no progress at {pos}"
-        if pos % MAMBA_BLOCK_SIZE != 0:
+        if num_prefill_checkpoint_blocks:
+            assert pos + num_new == prompt_len
+        elif pos % MAMBA_BLOCK_SIZE != 0:
             block_end = (pos // MAMBA_BLOCK_SIZE + 1) * MAMBA_BLOCK_SIZE
             assert pos + num_new <= block_end, (
                 f"chunk [{pos}, {pos + num_new}) starts mid-block and runs past "
@@ -424,9 +578,11 @@ def test_unaligned_resume_never_runs_past_its_block(
 
 
 @pytest.mark.parametrize("resume_at", [400, 1200, 1216])
-def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
-    """A mid-block resume whose chunk an internal checkpoint lets cross the
-    boundary must still stop at the block holding the junction's state."""
+@pytest.mark.parametrize("checkpoint_blocks", [0, 1])
+def test_final_chunk_with_block_floored_junction(
+    resume_at: int, checkpoint_blocks: int
+) -> None:
+    """A final chunk with export support runs through the junction."""
     prompt_len = 3602
     junction = MAMBA_BLOCK_SIZE + 1200
     (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
@@ -436,9 +592,14 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
         request,
         prompt_len - resume_at,
         num_hash_lookahead_tokens=1,
-        num_prefill_checkpoint_blocks=1,
+        num_prefill_checkpoint_blocks=checkpoint_blocks,
     )
-    assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
+    expected = (
+        prompt_len
+        if checkpoint_blocks
+        else junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
+    )
+    assert resume_at + num_new == expected
 
 
 @dataclass(frozen=True)
@@ -543,15 +704,15 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         prompt_len=250,
         max_batched_tokens=150,
         retention_interval=None,
-        expected_steps=((0, 128, 64), (128, 250, 240)),
-        expected_mamba_cached=(64, 128, 240),
+        expected_steps=((0, 144, 128), (144, 250, 240)),
+        expected_mamba_cached=(128, 240),
     ),
     PrefillSplitSpec(
         id="chunked_sparse_retention",
         prompt_len=250,
         max_batched_tokens=150,
         retention_interval=0,
-        expected_steps=((0, 128, None), (128, 250, 240)),
+        expected_steps=((0, 144, None), (144, 250, 240)),
         expected_mamba_cached=(240,),
     ),
     PrefillSplitSpec(
@@ -560,8 +721,8 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         prompt_len=200,
         max_batched_tokens=80,
         retention_interval=0,
-        expected_steps=((0, 80, None), (80, 128, None), (128, 200, 192)),
-        expected_mamba_cached=(128, 192),
+        expected_steps=((0, 80, None), (80, 160, None), (160, 200, 192)),
+        expected_mamba_cached=(192,),
     ),
     PrefillSplitSpec(
         id="long_prefill_threshold_smaller_than_block",
@@ -571,17 +732,17 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         long_prefill_threshold=80,
         blocker=(16, 10),
         retention_interval=0,
-        expected_steps=((0, 80, None), (80, 128, None), (128, 200, 192)),
-        expected_mamba_cached=(128, 192),
+        expected_steps=((0, 80, None), (80, 160, None), (160, 200, 192)),
+        expected_mamba_cached=(192,),
     ),
     PrefillSplitSpec(
-        id="remaining_budget_below_block_defers",
+        id="remaining_budget_below_alignment_defers",
         prompt_len=200,
         max_batched_tokens=160,
-        blocker=(128, 1),
+        blocker=(150, 1),
         retention_interval=0,
         expected_deferred_steps=1,
-        expected_steps=((0, 128, None), (128, 200, 192)),
+        expected_steps=((0, 160, None), (160, 200, 192)),
         expected_mamba_cached=(192,),
     ),
     PrefillSplitSpec(
@@ -601,11 +762,10 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         max_batched_tokens=16384,
         retention_interval=0,
         expected_steps=(
-            (0, 12288, None),
-            (12288, 24576, None),
-            (24576, 30000, 29952),
+            (0, 16384, None),
+            (16384, 30000, 29952),
         ),
-        expected_mamba_cached=(24576, 29952),
+        expected_mamba_cached=(29952,),
     ),
     # --- 3. Prefix cache hits (block-aligned vs mid-block partial) ---
     PrefillSplitSpec(
@@ -646,8 +806,8 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         prompt_len=300,
         max_batched_tokens=128,
         retention_interval=0,
-        expected_steps=((96, 128, None), (128, 256, None), (256, 300, 288)),
-        expected_mamba_cached=(96, 256, 288),
+        expected_steps=((96, 224, None), (224, 300, 288)),
+        expected_mamba_cached=(96, 288),
     ),
     PrefillSplitSpec(
         id="mid_block_hit_no_ckpt",
@@ -665,12 +825,12 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         expected_mamba_cached=(64, 96, 128, 192, 224),
     ),
     PrefillSplitSpec(
-        id="external_unaligned_resume_realigns_first",
+        id="external_unaligned_resume_single_pass",
         external_computed_tokens=33,
         prompt_len=200,
         retention_interval=None,
-        expected_steps=((33, 64, None), (64, 200, 192)),
-        expected_mamba_cached=(64, 192),
+        expected_steps=((33, 200, None),),
+        expected_mamba_cached=(),
     ),
     PrefillSplitSpec(
         id="external_unaligned_resume_331_with_spec_3",
@@ -681,24 +841,24 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         prompt_len=3602,
         max_batched_tokens=4096,
         retention_interval=0,
-        expected_steps=((331, 1600, None), (1600, 3602, 3600)),
-        expected_mamba_cached=(3600,),
+        expected_steps=((331, 3602, None),),
+        expected_mamba_cached=(),
     ),
     # --- 4. Backend checkpoint_alignment stricter than hash_block_size ---
     PrefillSplitSpec(
-        id="alignment_64_forces_tail_split",
+        id="alignment_64_falls_back_to_block_boundary",
         checkpoint_alignment=64,
         prompt_len=100,
-        expected_steps=((0, 64, None), (64, 96, None), (96, 100, None)),
-        expected_mamba_cached=(64, 96),
+        expected_steps=((0, 100, 64),),
+        expected_mamba_cached=(64,),
     ),
     PrefillSplitSpec(
         id="alignment_64_mid_block_hit_aligned_offset",
         checkpoint_alignment=64,
-        seed_prompts=((40, 40),),
+        external_computed_tokens=32,
         prompt_len=100,
         expected_steps=((32, 100, 96),),
-        expected_mamba_cached=(32, 96),
+        expected_mamba_cached=(96,),
     ),
     # --- 5. Preemption-resumed prefill (prompt + output replay) ---
     PrefillSplitSpec(
@@ -761,32 +921,33 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
     ),
     # --- 7. Shared-prefix junction (Marconi sibling divergence) ---
     PrefillSplitSpec(
-        id="junction_block_floored",
+        id="junction_single_pass_final_chunk",
         seed_prompts=((160, 200),),
         prompt_len=220,
         retention_interval=0,
         shared_prefix_checkpoint=False,
-        expected_steps=((0, 128, None), (128, 220, 208)),
-        expected_mamba_cached=(128, 208),
+        expected_steps=((0, 220, 208),),
+        expected_mamba_cached=(208,),
     ),
     PrefillSplitSpec(
-        id="junction_exact_sub_block",
+        id="junction_non_final_inline_export",
         seed_prompts=((160, 200),),
-        prompt_len=220,
+        prompt_len=260,
+        max_batched_tokens=180,
         retention_interval=0,
         shared_prefix_checkpoint=True,
-        expected_steps=((0, 160, None), (160, 220, 208)),
-        expected_mamba_cached=(160, 208),
+        expected_steps=((0, 176, 160), (176, 260, 256)),
+        expected_mamba_cached=(160, 256),
     ),
     PrefillSplitSpec(
-        id="junction_past_prompt_falls_back_to_block_floor",
+        id="junction_past_prompt_exports_prompt_tail",
         seed_prompts=((160, 200),),
         prompt_len=100,
         resumed_output_len=100,
         retention_interval=0,
         shared_prefix_checkpoint=True,
-        expected_steps=((0, 128, 96), (128, 200, None)),
-        expected_mamba_cached=(96, 128),
+        expected_steps=((0, 200, 96),),
+        expected_mamba_cached=(96,),
     ),
 )
 
