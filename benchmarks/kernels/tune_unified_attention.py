@@ -34,6 +34,9 @@ For variable-length batches, pass `--workloads workloads.json` with a JSON list:
       [[1, 512], [1, 8192]]
     ]
 
+Use `--num-blocks 2048 32768` to repeat each workload with fixed KV-cache
+pool sizes; the default sizes the pool from each batch's KV lengths.
+
 Each pair is [Q, KV]. The file replaces the sequence/batch range options;
 model properties still come from `--model`. No file is needed for CLI inputs.
 
@@ -219,7 +222,9 @@ def model_workloads(args):
             for batch, q, kv in product(batch_sizes, args.query_len, args.kv_len)
             if q <= kv
         ]
-    for (query_lens, kv_lens), window in product(batches, windows):
+    for (query_lens, kv_lens), window, num_blocks in product(
+        batches, windows, args.num_blocks or [None]
+    ):
         cases.append(
             {
                 "id": f"model-{len(cases):04d}",
@@ -244,6 +249,8 @@ def model_workloads(args):
                 "num_segments": 16,
             }
         )
+        if num_blocks is not None:
+            cases[-1]["num_blocks"] = num_blocks
     if not cases:
         raise ValueError("At least one query length must be <= a KV length")
     return cases
@@ -684,6 +691,12 @@ def parse_args(argv=None):
     )
     parser.add_argument("--block-size", type=int, default=32)
     parser.add_argument(
+        "--num-blocks",
+        type=int,
+        nargs="+",
+        help="KV-cache pool sizes in blocks (default: enough for each batch)",
+    )
+    parser.add_argument(
         "--sliding-window",
         type=int,
         nargs="+",
@@ -700,6 +713,8 @@ def parse_args(argv=None):
         parser.error("--warmup-ms must be finite and nonnegative")
     if not math.isfinite(args.rep_ms) or args.rep_ms <= 0:
         parser.error("--rep-ms must be finite and positive")
+    if args.num_blocks is not None and min(args.num_blocks) <= 0:
+        parser.error("--num-blocks must be positive")
     args.sequence_batches = None
     if args.workloads is not None and any(
         value is not None for value in (args.batch_size, args.query_len, args.kv_len)

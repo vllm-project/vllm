@@ -41,6 +41,9 @@ Each pair is `[query_tokens, total_kv_tokens]` for one sequence. The file replac
 the batch and length ranges. Model properties still come from `--model`.
 `--sliding-window 0 256` overrides the model's windows; zero means full attention.
 Match serving's KV block size, dtype, tensor-parallel size, and tensor layouts.
+`--num-blocks 2048 32768` repeats each workload with those KV-cache pool sizes.
+Without it, the pool is sized from each batch's KV lengths. This sets cache
+capacity independently of per-sequence KV lengths.
 `--seq-threshold-3d` can match serving's graph-capture-adjusted split-K threshold;
 the default is `128 // per_gpu_kv_heads`.
 
@@ -77,6 +80,11 @@ Runtime prefers the custom folder and otherwise checks the packaged
 missing-file results are cached; repeated attention calls do not reread JSON.
 Restart serving after replacing profiles. The tuner clears its loader cache when
 switching to saved-config benchmarking.
+
+For a heuristic baseline in a benchmark harness, run attention inside
+`with override_config(None):` using the config module's context manager.
+This bypasses saved profiles while still recording the workload key. Calls
+outside the context use normal config lookup.
 
 Device, dtypes, head dimensions, KV block size, tensor-descriptor mode, softcap,
 and sliding window must match. Within a profile, 2D/3D and query/KV length buckets

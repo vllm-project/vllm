@@ -15,7 +15,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 _BUNDLED_DIR = Path(__file__).parent / "configs" / "unified_attention"
-_override = None
+_override: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ class AttentionStaticKey:
     use_td: bool
     use_softcap: bool
     sliding_window: int
-    dtypes: tuple[str, str, str, str]  # Q, K, V, output.
+    dtypes: tuple[str, ...]  # Q, K, V, output.
 
     def __post_init__(self):
         if (
@@ -176,7 +176,7 @@ def validate_config(
 
 @contextmanager
 def override_config(config: AttentionConfig | None = None):
-    """Capture a workload key and optionally force a config during tuning."""
+    """Capture a workload key and force a config; None selects the heuristic."""
     global _override
     previous = _override
     state = {"config": config, "key": None}
@@ -271,10 +271,11 @@ def resolve_config(
     if _override is not None:
         _override["key"] = key
         config = _override["config"]
-        if config is not None:
-            if not eligible or not validate_config(config, key[0], device.type):
-                raise ValueError("Forced attention config is invalid for this workload")
-            return config
+        if config is not None and (
+            not eligible or not validate_config(config, key[0], device.type)
+        ):
+            raise ValueError("Forced attention config is invalid for this workload")
+        return config
     if not eligible or device.type not in ("xpu", "cuda"):
         return None
     static, workload = key
