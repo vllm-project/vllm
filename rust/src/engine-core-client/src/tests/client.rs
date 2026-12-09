@@ -29,7 +29,7 @@ use crate::protocol::handshake::{
     ReadyMessage,
 };
 use crate::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
-use crate::protocol::logprobs::MaybeWireLogprobs;
+use crate::protocol::logprobs::{Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob};
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::multimodal::{
     MmFeatureSpec, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmModality, MmSlice,
@@ -2560,6 +2560,107 @@ async fn client_decodes_multipart_logprob_outputs() {
         Some(EngineCoreFinishReason::Length)
     );
     expect_sample_logprobs(output.output.new_logprobs.as_ref().expect("logprobs decoded"));
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
+/// The engine gathers sample logprobs at the widest request in its batch, so
+/// each stream cuts the rows to what its own request asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_cut_batched_sample_logprobs_to_each_request_width() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = b"engine-logprobs-width".to_vec();
+    // (request ID, `logprobs`, `logprob_token_ids`, expected entries per row)
+    let cases = [
+        ("top-0", Some(0), None, 1),
+        ("token-ids-1", None, Some(vec![11]), 2),
+        ("top-2", Some(2), None, 3),
+        ("full-vocab", Some(-1), None, 3),
+    ];
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id.clone(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let mut outputs = Vec::new();
+                for _ in 0..4 {
+                    let add = recv_engine_message(dealer).await;
+                    let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                    // Every row is three entries wide: the sampled token plus
+                    // the two candidates of the widest request.
+                    let entries = [10, 11, 12].map(|token_id| TokenLogprob {
+                        token_id,
+                        logprob: -1.0,
+                        rank: 1,
+                    });
+                    outputs.push(EngineCoreOutput {
+                        new_logprobs: Some(MaybeWireLogprobs::Direct(Logprobs {
+                            positions: vec![
+                                PositionLogprobs {
+                                    entries: entries.to_vec()
+                                };
+                                2
+                            ],
+                        })),
+                        ..request_output(
+                            &request.request_id,
+                            vec![10, 10],
+                            Some(EngineCoreFinishReason::Length),
+                        )
+                    });
+                }
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs,
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            0,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let mut streams = Vec::new();
+    for (request_id, logprobs, logprob_token_ids, _) in &cases {
+        let mut request = sample_request_with_id(request_id);
+        let params = request.sampling_params.as_mut().unwrap();
+        params.logprobs = *logprobs;
+        params.logprob_token_ids = logprob_token_ids.clone();
+        streams.push(client.call(request).await.unwrap().into_outputs());
+    }
+    for (stream, (request_id, _, _, width)) in streams.into_iter().zip(&cases) {
+        let outputs = stream.collect::<Vec<_>>().await;
+        let [output] = outputs.try_into().unwrap();
+        let logprobs = output.unwrap().output.new_logprobs.expect("logprobs decoded");
+        let rows = (logprobs.positions.iter())
+            .map(|position| position.entries.iter().map(|entry| entry.token_id).collect())
+            .collect::<Vec<Vec<u32>>>();
+        assert_eq!(
+            rows,
+            vec![[10, 11, 12][..*width].to_vec(); 2],
+            "{request_id}"
+        );
+    }
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
