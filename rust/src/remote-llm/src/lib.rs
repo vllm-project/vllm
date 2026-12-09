@@ -214,11 +214,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
     }
 
     let sampling_params = &request.sampling_params;
-    if sampling_params.structured_outputs.is_some() {
-        return Err(Error::Unsupported {
-            field: "structured_outputs",
-        });
-    }
     if sampling_params.prompt_logprob_token_ids.is_some() {
         return Err(Error::Unsupported {
             field: "prompt_logprob_token_ids",
@@ -227,11 +222,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
     if sampling_params.prompt_logprob_start.is_some_and(|start| start != 0) {
         return Err(Error::Unsupported {
             field: "prompt_logprob_start",
-        });
-    }
-    if sampling_params.stream_interval.is_some() {
-        return Err(Error::Unsupported {
-            field: "stream_interval",
         });
     }
     if sampling_params.routed_experts_prompt_start != 0 {
