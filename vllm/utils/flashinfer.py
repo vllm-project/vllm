@@ -715,6 +715,21 @@ def has_flashinfer_fused_kda_decode() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_kda() -> bool:
+    if not current_platform.is_cuda() or not has_flashinfer_recurrent_kda():
+        return False
+    cap = current_platform.get_device_capability()
+    api = _get_submodule("flashinfer.batch_invariant.kda.api")
+    cute = _get_submodule("flashinfer.kda_prefill_cute")
+    return (
+        cap is not None
+        and cap.to_int() in (100, 103, 107)
+        and hasattr(api, "recurrent_kda_batch_invariant_reset")
+        and getattr(cute, "_is_cute_dsl_kda_runtime_available", lambda: False)()
+    )
+
+
+@functools.cache
 def has_flashinfer_trtllm_fused_moe() -> bool:
     """Return `True` if FlashInfer TRTLLM fused MoE is available."""
     if not has_flashinfer_moe():
@@ -1538,6 +1553,7 @@ __all__ = [
     "has_flashinfer_cutedsl_grouped_gemm_nt_masked",
     "has_flashinfer_recurrent_kda",
     "has_flashinfer_fused_kda_decode",
+    "has_flashinfer_batch_invariant_kda",
     "has_flashinfer_cutedsl_moe_nvfp4",
     "has_flashinfer_cutedsl_moe_bf16",
     "has_flashinfer_bf16_fp4",

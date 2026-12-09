@@ -161,6 +161,7 @@ When batch invariance is enabled, vLLM:
 7. Uses separate shrink and expand kernels for MoE LoRA, keeping the reduction and output-rounding path independent of batch size.
 8. On CUDA, prefers a batch-invariant mixed-precision linear kernel (Humming) for weight-only quantized layers; when none is available, compressed-tensors WNA16 layers unpack the weight and use the batch-invariant matmul
 9. On CUDA, floating-point reduce-scatter routes through `reduce_scatter_batch_invariant` (all-to-all data movement followed by a fixed rank-order FP32 summation kernel), keeping the reduction independent of both destination rank and batch size.
+10. On SM100, SM103 and SM107, Kimi-K3 and Kimi-K3.1 use FlashInfer's batch-invariant KDA recurrence (FlashInfer >= 0.7.6). BI disables the tiered latent MoE tail and low-latency GEMM paths. Use `--no-enable-prefix-caching` and the default SD conv layout without speculative decoding or KV transfer. The FP32 state and open chunks cost about 117 KiB per request per local head per KDA layer. If they exceed 5% of GPU memory, vLLM lowers the default `max_num_seqs` with a warning or rejects an explicit over-budget value.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
