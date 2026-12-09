@@ -30,10 +30,6 @@ ENV UV_INDEX_STRATEGY="unsafe-best-match"
 ENV UV_LINK_MODE=copy
 ENV CCACHE_DIR=/root/.cache/ccache
 ENV CCACHE_COMPILERCHECK=content
-# rocThrust and hipCUB require libhipcxx, which the SDK ships only under include/hipccl; its
-# devel links expose thrust, hipcub and rocprim in include/ but not libhipcxx. torch's
-# CUDAExtension adds include/hipccl itself; CppExtensions (LMCache) and CMake builds do not.
-ENV CPLUS_INCLUDE_PATH="${SDK_DEV}/include/hipccl"
 RUN --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system -c /etc/rocm-constraints.txt cmake ninja "setuptools<80" setuptools-scm \
         setuptools-rust wheel jinja2 packaging regex

@@ -46,6 +46,11 @@ ENV ROCM_PATH="$SDK_DEV" \
 ENV LD_LIBRARY_PATH="$SDK_DEV/lib:$SDK_DEV/lib/rocm_sysdeps/lib:$SDK_CORE/lib:$SDK_CORE/lib/rocm_sysdeps/lib"
 ENV PATH="$SDK_DEV/bin:$SDK_DEV/lib/llvm/bin:$SDK_CORE/bin:$PATH"
 ENV ROCSHMEM_DIR="$SDK_DEV"
+# rocThrust and hipCUB require libhipcxx, which the SDK ships only under include/hipccl; its
+# devel links expose thrust, hipcub and rocprim in include/ but not libhipcxx. torch's
+# CUDAExtension adds include/hipccl itself; CppExtensions (LMCache), CMake builds and AITER's
+# torch_exclude JIT modules do not.
+ENV CPLUS_INCLUDE_PATH="$SDK_DEV/include/hipccl"
 
 # Required for RCCL in ROCm7.1
 ENV HSA_NO_SCRATCH_RECLAIM=1
