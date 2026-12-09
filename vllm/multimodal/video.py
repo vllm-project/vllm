@@ -1169,7 +1169,7 @@ class GLMGAVideoBackend(VideoBackend):
         *,
         backend: VideoDecoderBackend = "opencv",
         **kwargs,
-    ) -> tuple[npt.NDArray, dict[str, Any]]:
+    ) -> tuple[DecodedFrames, dict[str, Any]]:
         frames, metadata = super().load_bytes(
             data,
             num_frames=num_frames,
@@ -1183,7 +1183,11 @@ class GLMGAVideoBackend(VideoBackend):
         # and _preprocess temporal_patch_size divisibility check.
         if frames.shape[0] & 1:
             charge_frame_copies(1, _frame_nbytes(frames))
-            frames = np.concatenate([frames, frames[-1:]], axis=0)
+            last = frames[-1:]
+            if isinstance(frames, torch.Tensor):
+                frames = torch.cat([frames, last], dim=0)
+            else:
+                frames = np.concatenate([frames, last], axis=0)
         return frames, metadata
 
 
@@ -1425,51 +1429,56 @@ class Molmo2VideoBackend(VideoLoader):
         frame_recovery: bool = False,
         **kwargs,
     ) -> tuple[npt.NDArray, dict[str, Any]]:
-        target = VideoTargetMetadata(
-            num_frames=num_frames,
-            fps=sampling_fps,
-            max_duration=-1,
+        return cast(
+            tuple[npt.NDArray, dict[str, Any]],
+            cls.load_bytes(
+                data,
+                num_frames=num_frames,
+                frame_recovery=frame_recovery,
+                backend="opencv",
+                frame_sample_mode=frame_sample_mode,
+                max_fps=max_fps,
+                sampling_fps=sampling_fps,
+                **kwargs,
+            ),
         )
-        frames, source, _, valid_frame_indices = decode_video(
-            "opencv",
-            cls,
-            data,
-            target,
-            {
-                "frame_sample_mode": frame_sample_mode,
-                "max_fps": max_fps,
-            },
-            {},
-            frame_recovery=frame_recovery,
-        )
-
-        metadata = cls.create_hf_metadata(
-            source=source,
-            video_backend="opencv",
-            valid_frame_indices=valid_frame_indices,
-        )
-
-        return frames, metadata
 
     @classmethod
     def load_bytes(
         cls,
         data: bytes,
         num_frames: int = -1,
-        **kwargs,
-    ) -> tuple[npt.NDArray, dict[str, Any]]:
+        frame_recovery: bool = False,
+        *,
+        backend: VideoDecoderBackend = "opencv",
+        **kwargs: Any,
+    ) -> tuple[DecodedFrames, dict[str, Any]]:
         frame_sample_mode = cast(str | None, kwargs.pop("frame_sample_mode", None))
         max_fps = cast(int, kwargs.pop("max_fps", 2))
         sampling_fps = cast(int, kwargs.pop("sampling_fps", 2))
-        out = cls.load_bytes_opencv(
-            data,
-            frame_sample_mode,
-            num_frames,
-            max_fps,
-            sampling_fps,
-            **kwargs,
+        target = VideoTargetMetadata(
+            num_frames=num_frames,
+            fps=sampling_fps,
+            max_duration=-1,
         )
-        return out
+        sampling_kwargs, backend_kwargs = resolve_video_backend_kwargs(backend, kwargs)
+        sampling_kwargs["frame_sample_mode"] = frame_sample_mode
+        sampling_kwargs["max_fps"] = max_fps
+        frames, source, _, valid_frame_indices = decode_video(
+            backend,
+            cls,
+            data,
+            target,
+            sampling_kwargs,
+            backend_kwargs,
+            frame_recovery=frame_recovery,
+        )
+        metadata = cls.create_hf_metadata(
+            source=source,
+            video_backend=backend,
+            valid_frame_indices=valid_frame_indices,
+        )
+        return frames, metadata
 
 
 @VIDEO_LOADER_REGISTRY.register("nemotron_vl")
