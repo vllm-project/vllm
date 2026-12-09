@@ -30,12 +30,42 @@ steps:
   timeout_in_minutes: 40
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
+  - vllm/entrypoints
+  - vllm/snapshot/
+  - vllm/utils/flashinfer.py
   - tests/entrypoints/unit_tests/misc
   - tests/entrypoints/unit_tests/cli
   - tests/entrypoints/unit_tests/launchers
   - tests/entrypoints/unit_tests/common
+  commands:
+  - pytest -v -s tests/entrypoints/unit_tests/misc
+  - pytest -v -s tests/entrypoints/unit_tests/cli
+  - pytest -v -s tests/entrypoints/unit_tests/launchers
+  - pytest -v -s tests/entrypoints/unit_tests/common
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) Entrypoints Unit"
+      dind: false
+      automatic_shard: true
+      device: mi355_dpx
+      timeout_in_minutes: 50
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+
+# The Python frontend's in-process tests of the APIs whose server tests run
+# in the "Entrypoints Integration" steps below.
+
+- label: ":nvidia: (H200 MIG 35GB) Entrypoints Unit (API)"
+  device: h200_35gb
+  key: entrypoints-unit-tests-api
+  automatic_shard: true
+  timeout_in_minutes: 40
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/
+  - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/unit_tests/serve
   - tests/entrypoints/unit_tests/scale_out
   - tests/entrypoints/unit_tests/openai
@@ -44,12 +74,6 @@ steps:
   - tests/entrypoints/unit_tests/cohere
   - tests/entrypoints/unit_tests/tool_use
   commands:
-  - pytest -v -s tests/entrypoints/unit_tests/misc
-  - pytest -v -s tests/entrypoints/unit_tests/cli
-  - pytest -v -s tests/entrypoints/unit_tests/launchers
-  - pytest -v -s tests/entrypoints/unit_tests/common
-  # Several of the API tests below came from server-test steps that ran under
-  # spawn.
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
@@ -62,15 +86,13 @@ steps:
     tests/entrypoints/unit_tests/tool_use
   mirror:
     amd:
-      label: ":amd: (MI355 DPX) Entrypoints Unit"
+      label: ":amd: (MI355 DPX) Entrypoints Unit (API)"
       dind: false
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 50
       depends_on:
       - image-build-amd
-      source_file_dependencies:
-      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (LLM)"
   device: h200_35gb
