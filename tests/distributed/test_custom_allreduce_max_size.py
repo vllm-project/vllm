@@ -106,6 +106,7 @@ def _fake_ar(
     ar = object.__new__(CustomAllreduce)
     ar.disabled = disabled
     ar.mnnvl_only = False
+    ar.batch_invariant = False
     ar._ptr = 0
     ar.world_size = world_size
     ar.max_size = max_size

@@ -395,6 +395,30 @@ def maybe_convert_int(value: str | None) -> int | None:
     return int(value)
 
 
+def custom_allreduce_max_size_mb() -> int | None:
+    # Bounds mirror CUSTOM_ALLREDUCE_MAX_SIZE_MB_LIMIT in
+    # distributed/device_communicators/all_reduce_utils.py; envs.py
+    # cannot import it (all_reduce_utils imports envs). Validating at
+    # parse time makes a malformed or out-of-range value fail
+    # uniformly, on every topology, instead of only where the
+    # custom all-reduce constructor happens to reach its resolver.
+    # Unset or empty means unset.
+    value = os.getenv("VLLM_CUSTOM_ALLREDUCE_MAX_SIZE_MB")
+    if not value:
+        return None
+    try:
+        mb = int(value)
+    except ValueError as err:
+        raise ValueError(
+            f"VLLM_CUSTOM_ALLREDUCE_MAX_SIZE_MB must be an integer, got {value!r}."
+        ) from err
+    if not 1 <= mb <= 256:
+        raise ValueError(
+            f"VLLM_CUSTOM_ALLREDUCE_MAX_SIZE_MB must be between 1 and 256, got {mb}."
+        )
+    return mb
+
+
 def maybe_convert_bool(value: str | None) -> bool | None:
     if value is None:
         return None
@@ -2171,25 +2195,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
     ),
-    # Opt-in custom all-reduce size ceiling in MiB (integer 1..256; a
-    # value outside that range raises). Unset keeps the 8 MiB
-    # constructor default. Applied for same-node all-reduce groups of
-    # 2/4/6/8 ranks (custom all-reduce's kernel-supported sizes); other
-    # topologies leave the default. At world sizes above two, custom
-    # all-reduce stays enabled only with full NVLink connectivity — on
-    # PCIe-only TP>2 groups it is disabled entirely and this override
-    # has no effect. This *sets* the ceiling (it can lower as well as
-    # raise). CUSTOM is used when inp_size < max_size (strictly less);
-    # under batch-invariant mode larger inputs are chunked to it.
-    # Raising max_size grows *two* same-node buffers (sync metadata
-    # scratch + eager IPC copy buffer), so 128 MiB is about +232 MiB/GPU
-    # and 256 MiB about +488 MiB/GPU vs the 8 MiB default (per-GPU cost
-    # is approximately world-size independent). The CUSTOM-vs-NCCL
+    # Opt-in custom all-reduce size ceiling in MiB (integer 1..256;
+    # malformed or out-of-range nonempty values raise when the env is
+    # read — engine startup warms the env cache, so they are rejected
+    # at startup on every topology; unset or empty means unset).
+    # Unset keeps the 8 MiB constructor
+    # default. Applied for same-node all-reduce groups of 2/4/6/8 ranks
+    # (custom all-reduce's kernel-supported sizes); other topologies
+    # leave the default. At world sizes above two, custom all-reduce
+    # stays enabled only with full one-hop connectivity (NVLink, or
+    # XGMI on ROCm) — on PCIe-only TP>2 groups it is disabled entirely
+    # and this override has no effect. This *sets* the ceiling (it can
+    # lower as well as raise). CUSTOM is used when inp_size < max_size
+    # (strictly less); under batch-invariant mode larger inputs are
+    # chunked to it. Raising max_size grows the sync-metadata scratch
+    # buffer, and the shared eager IPC buffer above its 16 MiB
+    # reduce-scatter floor, so 128 MiB is about +232 MiB/GPU and
+    # 256 MiB about +488 MiB/GPU vs the 8 MiB default (per-GPU cost is
+    # approximately world-size independent). The CUSTOM-vs-NCCL
     # crossover was only measured on same-node TP=2 PCIe; operators at
     # other world sizes should measure their own topology.
-    "VLLM_CUSTOM_ALLREDUCE_MAX_SIZE_MB": lambda: (
-        int(v) if (v := os.getenv("VLLM_CUSTOM_ALLREDUCE_MAX_SIZE_MB")) else None
-    ),
+    "VLLM_CUSTOM_ALLREDUCE_MAX_SIZE_MB": custom_allreduce_max_size_mb,
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
         int(os.getenv("VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", "0"))

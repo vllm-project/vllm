@@ -42,16 +42,21 @@ def resolve_custom_allreduce_max_size(
     same_node: bool,
     override_mb: int | None,
 ) -> tuple[int, bool]:
-    """Return ``(max_size_bytes, applied)``.
+    """Return `(max_size_bytes, applied)`.
 
     The override applies to same-node all-reduce groups of 2/4/6/8 ranks —
-    custom all-reduce's kernel-supported sizes (``should_custom_ar`` never
+    custom all-reduce's kernel-supported sizes (`should_custom_ar` never
     dispatches above 8 ranks). Note that at world sizes above two the
     constructor keeps custom all-reduce enabled only with full one-hop
-    NVLink connectivity; on PCIe-only groups it disables custom all-reduce
-    entirely, so the override has no effect there. The CUSTOM-vs-NCCL
-    crossover was only measured on same-node TP=2 PCIe; at other world
-    sizes this is an operator-measured override, not a claimed win.
+    connectivity (NVLink, or XGMI on ROCm); on PCIe-only groups it
+    disables custom all-reduce entirely, so the override has no effect
+    there. The CUSTOM-vs-NCCL crossover was only measured on same-node
+    TP=2 PCIe; at other world sizes this is an operator-measured
+    override, not a claimed win.
+
+    Range validation also happens when a nonempty env var is parsed
+    (`envs.custom_allreduce_max_size_mb`); the check here guards
+    direct callers.
     """
     if override_mb is None:
         return default_max_size, False
