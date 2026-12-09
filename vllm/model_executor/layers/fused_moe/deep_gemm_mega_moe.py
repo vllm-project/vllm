@@ -876,10 +876,13 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return symm_buffer
 
     def get_block_m(self, num_tokens: int) -> int:
-        """BLOCK_M the MegaMoE scheduler runs `num_tokens` local tokens with."""
+        """BLOCK_M the MegaMoE scheduler runs a launch of `num_tokens` local
+        tokens with."""
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
+        if self.weight_format.sm90:
+            num_tokens = self._mean_num_tokens(num_tokens)
         args = (
             self._group().world_size,
             self.num_experts,
@@ -1012,16 +1015,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
         fmt = self.weight_format
         symm_buffer = self.get_symm_buffer()
         kwargs = dict(self._kernel_kwargs)
-        block_m_num_tokens = num_tokens
         if fmt.sm90:
             # Pick BLOCK_M from the mean tokens per rank so all ranks agree.
-            block_m_num_tokens = self._mean_num_tokens(num_tokens)
-            kwargs["num_tokens_for_block_m"] = block_m_num_tokens
+            kwargs["num_tokens_for_block_m"] = self._mean_num_tokens(num_tokens)
         shared_x_sf = None
         shared_block_m = None
         if self.shared_spec is not None and self.shared_spec.scale_group_k:
             shared_x_sf = symm_buffer.shared_l1_acts_sf
-            shared_block_m = self.get_block_m(block_m_num_tokens)
+            shared_block_m = self.get_block_m(num_tokens)
         if fmt.uses_nvfp4_api:
             l2_activation_scale = self.l2_activation_scale
             prepare_megamoe_nvfp4_inputs(

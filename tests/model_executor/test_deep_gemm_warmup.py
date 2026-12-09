@@ -208,6 +208,44 @@ def test_mega_moe_m_values_reach_mega_gate(monkeypatch) -> None:
     assert deep_gemm_warmup._get_fp8_fp4_mega_moe_m_values(module, 40) == [16, 32, 40]
 
 
+def test_mega_moe_block_m_of_a_launch_uses_mean_tokens_per_rank(monkeypatch) -> None:
+    """The warmup keys M values by get_block_m of a launch's tokens, and an SM90
+    launch picks BLOCK_M from `_mean_num_tokens`: 32 tokens over TP 8 is 4."""
+    from vllm.models.inkling2.nvidia.ops import moe_sm90_mega
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe."
+        "check_deep_gemm_mega_moe_supported",
+        lambda *args: None,
+    )
+    # The fake DeepGEMM returns the token count it would pick BLOCK_M from.
+    monkeypatch.setattr(
+        "vllm.utils.deep_gemm._import_deep_gemm",
+        lambda: SimpleNamespace(get_block_m_for_mega_moe=lambda *args: args[3]),
+    )
+    monkeypatch.setattr(
+        moe_sm90_mega, "get_tensor_model_parallel_world_size", lambda: 8
+    )
+    monkeypatch.setattr(
+        moe_sm90_mega.Inkling2LocalMegaMoEExperts,
+        "_group",
+        staticmethod(lambda: SimpleNamespace(world_size=1, rank_in_group=0)),
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    codes = torch.empty(2, 256, 64, dtype=torch.uint8)
+    weights = (codes, torch.empty(0), torch.empty(0))
+    experts = moe_sm90_mega.Inkling2LocalMegaMoEExperts(
+        vllm_config, weights, weights, top_k=1, gate_cap=1.0, up_cap=1.0, prefix=""
+    )
+    monkeypatch.setattr(
+        experts, "get_symm_buffer", lambda: SimpleNamespace(num_max_tokens_per_rank=32)
+    )
+    assert experts.get_block_m(32) == 4
+
+
 @pytest.fixture
 def clear_fp8_einsum_warmup_cache():
     deep_gemm_warmup.FP8_EINSUM_WARMUP_CACHE.clear()
