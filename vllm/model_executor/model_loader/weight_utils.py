@@ -448,8 +448,13 @@ def download_weights_from_hf(
             # If downloading safetensors and an index file exists, use the
             # specific file names from the index to avoid downloading
             # unnecessary files (e.g., from subdirectories like "original/").
-            index_file = f"{model_name_or_path}/{SAFE_WEIGHTS_INDEX_NAME}"
-            if "*.safetensors" in allow_patterns and index_file in file_list:
+            # With a revision, HfFileSystem lists "<repo>@<revision>/<file>",
+            # so the listing is compared by file name.
+            file_names = {os.path.basename(path) for path in file_list}
+            if (
+                "*.safetensors" in allow_patterns
+                and SAFE_WEIGHTS_INDEX_NAME in file_names
+            ):
                 index_path = hf_api().hf_hub_download(
                     repo_id=model_name_or_path,
                     filename=SAFE_WEIGHTS_INDEX_NAME,

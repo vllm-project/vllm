@@ -98,9 +98,11 @@ class LoadConfig:
     device: str | None = None
     """Device to which model weights will be loaded, default to
     device_config.device"""
-    ignore_patterns: list[str] | str = Field(default_factory=lambda: ["original/**/*"])
+    ignore_patterns: list[str] | str = Field(default_factory=lambda: ["original/*"])
     """The list of patterns to ignore when loading the model. Default to
-    "original/**/*" to avoid repeated loading of llama's checkpoints."""
+    "original/*" to avoid repeated loading of llama's checkpoints. Patterns are
+    matched with fnmatch against the path in the repository, where "*" also
+    matches "/", so "original/*" covers every file below "original/"."""
     use_tqdm_on_load: bool = True
     """Whether to enable tqdm for showing progress bar when loading model
     weights."""
@@ -141,7 +143,7 @@ class LoadConfig:
     def _validate_ignore_patterns(
         cls, ignore_patterns: list[str] | str
     ) -> list[str] | str:
-        if ignore_patterns != ["original/**/*"] and len(ignore_patterns) > 0:
+        if ignore_patterns != ["original/*"] and len(ignore_patterns) > 0:
             logger.info(
                 "Ignoring the following patterns when downloading weights: %s",
                 ignore_patterns,
