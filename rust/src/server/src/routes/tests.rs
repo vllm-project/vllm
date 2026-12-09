@@ -10472,7 +10472,7 @@ async fn chat_completions_accepts_request_body_larger_than_axum_default() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn chat_completions_reject_request_body_above_configured_limit() {
+async fn json_routes_reject_request_body_above_configured_limit() {
     let (chat, _engine_task) = test_chat_with_engine_outputs(
         b"engine-openai-chat-body-limit",
         default_stream_output_specs(),
@@ -10487,31 +10487,54 @@ async fn chat_completions_reject_request_body_above_configured_limit() {
         ),
     ));
 
-    let large_template_arg = "a".repeat(2 * 1024);
-    let response = app
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "Qwen/Qwen1.5-0.5B-Chat",
-                        "stream": false,
-                        "messages": [{"role": "user", "content": "hello"}],
-                        "chat_template_kwargs": {"large": large_template_arg}
-                    })
-                    .to_string(),
-                ))
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
+    let messages = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "a".repeat(1024)}],
+    });
+    for (uri, body) in [
+        ("/v1/chat/completions", messages.clone()),
+        ("/v1/messages", messages.clone()),
+        ("/v1/messages/count_tokens", messages),
+        (
+            "/v1/responses",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "a".repeat(1024),
+                "max_output_tokens": 1,
+            }),
+        ),
+    ] {
+        let body = Bytes::from(body.to_string());
+        for body in [
+            Body::from(body.clone()),
+            Body::from_stream(futures::stream::iter([
+                Ok::<_, std::convert::Infallible>(body.slice(..512)),
+                Ok(body.slice(512..)),
+            ])),
+        ] {
+            let response = app
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("length limit exceeded"), "{body}");
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            let body = std::str::from_utf8(&body).expect("utf-8 body");
+            if uri.starts_with("/v1/messages") {
+                expect_test::expect![[r#"{"type":"error","error":{"type":"request_too_large","message":"Failed to buffer the request body: length limit exceeded"}}"#]].assert_eq(body);
+            } else {
+                expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Request Entity Too Large","param":null,"code":413}}"#]].assert_eq(body);
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

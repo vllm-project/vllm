@@ -35,6 +35,8 @@ pub enum ApiError {
         message: String,
         param: Option<String>,
     },
+    /// The request body exceeds the configured size limit.
+    RequestTooLarge { message: String },
     /// The query string could not be deserialized into the route's
     /// parameters; `param` names the offending field as `query.<name>`.
     InvalidQuery {
@@ -65,6 +67,7 @@ impl ApiError {
             Self::UnprocessableEntity { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ServerError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::JsonParseError { .. } | Self::InvalidQuery { .. } => StatusCode::BAD_REQUEST,
+            Self::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -96,6 +99,9 @@ impl ApiError {
             // the HTTP status instead of an error class.
             Self::JsonParseError { message, param } | Self::InvalidQuery { message, param } => {
                 ("Bad Request", message.clone(), param.clone())
+            }
+            Self::RequestTooLarge { message } => {
+                ("Request Entity Too Large", message.clone(), None)
             }
             // Python has no error class for 409; like its `HTTPException`
             // handler, name the status.
@@ -134,6 +140,9 @@ fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
 
 impl From<JsonRejection> for ApiError {
     fn from(error: JsonRejection) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return Self::request_too_large(error.body_text());
+        }
         // Axum deserializes JSON bodies through `serde_path_to_error`. Report
         // the failing path as `body.<path>` on schema/type mismatches (like
         // FastAPI's `loc`), while keeping syntax/EOF/content-type errors unset.
