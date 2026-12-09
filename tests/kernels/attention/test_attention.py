@@ -136,7 +136,9 @@ def test_paged_attention(
     device: str,
     use_interleaved_v_cache: bool,
 ) -> None:
-    if current_platform.is_navi() and (
+    from vllm.platforms.rocm import on_rdna
+
+    if on_rdna() and (
         kv_cache_dtype == "fp8"
         or head_size != 128
         or block_size != 16
@@ -330,6 +332,82 @@ def test_paged_attention(
     if kv_cache_dtype == "fp8":
         atol, rtol = 1e-2, 1e-5
     torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="ROCm-only paged attention kernel"
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_paged_attention_fp8_out(kv_cache_factory, dtype: torch.dtype) -> None:
+    from vllm.platforms.rocm import on_gfx11, on_gfx90a
+
+    if on_gfx90a() or on_gfx11():
+        pytest.skip("fp8 output is not supported on gfx90a and gfx11")
+
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    num_seqs, num_heads, num_kv_heads, head_size, block_size = 7, 32, 8, 128, 16
+    scale = float(1.0 / (head_size**0.5))
+    query = torch.empty(num_seqs, num_heads, head_size, dtype=dtype)
+    query.uniform_(-scale, scale)
+
+    seq_lens_lst = [random.randint(1, MAX_SEQ_LEN) for _ in range(num_seqs)]
+    max_seq_len = max(seq_lens_lst)
+    seq_lens = torch.tensor(seq_lens_lst, dtype=torch.int)
+    max_num_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
+    block_tables = torch.randint(
+        0, NUM_BLOCKS, (num_seqs, max_num_blocks_per_seq), dtype=torch.int
+    )
+
+    key_caches, value_caches = kv_cache_factory(
+        NUM_BLOCKS, block_size, 1, num_kv_heads, head_size, "auto", dtype, 0, "cuda"
+    )
+    k_scale = v_scale = torch.tensor(1.0, dtype=torch.float32)
+
+    num_partitions = (max_seq_len + PARTITION_SIZE_ROCM - 1) // PARTITION_SIZE_ROCM
+    tmp_output = torch.empty(
+        num_seqs, num_heads, num_partitions, head_size, dtype=dtype
+    )
+    exp_sums = torch.empty(num_seqs, num_heads, num_partitions, dtype=torch.float32)
+    max_logits = torch.empty_like(exp_sums)
+
+    def run(output: torch.Tensor, fp8_out_scale: torch.Tensor | None) -> None:
+        ops.paged_attention_rocm(
+            output,
+            exp_sums,
+            max_logits,
+            tmp_output,
+            query,
+            key_caches[0],
+            value_caches[0],
+            num_kv_heads,
+            scale,
+            block_tables,
+            seq_lens,
+            None,
+            block_size,
+            max_seq_len,
+            None,
+            "auto",
+            k_scale,
+            v_scale,
+            fp8_out_scale,
+        )
+
+    output = torch.empty_like(query)
+    run(output, None)
+
+    out_scale = output.abs().max().item() / 64
+    fp8_output = torch.empty_like(query, dtype=current_platform.fp8_dtype())
+    run(fp8_output, torch.tensor(out_scale, dtype=torch.float32))
+
+    # fp8 keeps 3 mantissa bits, and its subnormals are 2**-9 apart.
+    torch.testing.assert_close(
+        fp8_output.cpu().float() * out_scale,
+        output.cpu().float(),
+        rtol=0.07,
+        atol=out_scale * 2**-9,
+    )
 
 
 @pytest.mark.parametrize("attention_cls", [Attention, MMEncoderAttention])
