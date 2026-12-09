@@ -474,7 +474,7 @@ vLLM provides optional gRPC `Inference`, `Control`, `KvEvents`, and `IterationDe
 An attacker who can reach the gRPC port can:
 
 1. **Run arbitrary inference** via the `Generate` and `GenerateStream` RPCs without any credentials
-2. **Mutate engine state** by pausing generation, sleeping the engine, or initiating configured RL weight updates through the `Control` service
+2. **Mutate engine state** by pausing generation, sleeping the engine, resetting the prefix cache, starting the profiler when one is configured, or initiating configured RL weight updates through the `Control` service. Unlike the HTTP `/reset_prefix_cache` route, `ResetPrefixCache` does not require `VLLM_SERVER_DEV_MODE`
 3. **Consume GPU and compute resources** by submitting unbounded generation requests
 4. **Stop a managed engine** through `Control.Shutdown`, or cause denial of service by exploiting bugs in the gRPC interface.
 5. **Read other users' prompt and output tokens** through `KvEvents.SubscribeKvEvents` when KV cache events are enabled, because the events carry the token IDs of every cached block

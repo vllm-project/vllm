@@ -189,6 +189,10 @@ class EngineCoreReadyResponse:
     # Whether this engine receives KV cache transferred from another instance
     # (`kv_role` is `kv_consumer` or `kv_both`).
     is_kv_consumer: bool = False
+    # Whether this engine writes each request's auxiliary outputs to an object
+    # store and lists them in `EngineCoreOutput.aux_objects`, for frontends
+    # without a VllmConfig (the Rust frontend).
+    writes_aux_objects: bool = False
     # Encoder cache tokens a request's distinct multimodal items may need in
     # total, for frontends without a VllmConfig (the Rust frontend). Set
     # without chunked prefill, when they are all encoded in one step.
@@ -196,6 +200,11 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
+    # The configured KV connectors (`KVTransferConfig.connector_names()`) and
+    # `--kv-cache-metrics`, which decide the metric series a frontend without
+    # a VllmConfig (the Rust frontend) creates at startup, as Python does.
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
     # Whether the engine reports iteration details in its scheduler stats, for

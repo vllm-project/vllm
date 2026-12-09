@@ -90,6 +90,12 @@ pub enum Error {
     RequestStreamClosed { request_id: String },
     #[error("profiling session is already active")]
     ProfileAlreadyActive,
+    /// `profile_prefix` names part of the trace file path.
+    #[error(
+        "profile_prefix must be 1-128 ASCII characters, start with a letter or number, and \
+         contain only letters, numbers, '.', '_', or '-'"
+    )]
+    InvalidProfilePrefix,
     #[error("utility call `{method}` failed (call_id={call_id}): {message}")]
     UtilityCallFailed {
         method: String,
