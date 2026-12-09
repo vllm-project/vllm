@@ -1231,6 +1231,11 @@ impl EngineCoreClient {
     }
 
     /// Start profiling the engine.
+    ///
+    /// Fails with [`Error::ProfileAlreadyActive`] until [`Self::stop_profile`]
+    /// ends the current session, even after the engine stopped collecting at
+    /// `max_iterations`, and with [`Error::InvalidProfilePrefix`] for a prefix
+    /// that is not a safe file name part.
     pub async fn start_profile(
         &self,
         profile_prefix: Option<&str>,
@@ -1241,6 +1246,9 @@ impl EngineCoreClient {
         let mut active = self.profile_active.lock().await;
         if *active {
             return Err(Error::ProfileAlreadyActive);
+        }
+        if profile_prefix.is_some_and(|prefix| !valid_profile_prefix(prefix)) {
+            return Err(Error::InvalidProfilePrefix);
         }
 
         // A cancelled start may still reach the engine, so only a reported
@@ -1315,4 +1323,15 @@ impl EngineCoreClient {
         info!("engine-core client shut down");
         Ok(())
     }
+}
+
+/// Whether `prefix` is a safe trace file name prefix, as Python's
+/// `validate_profile_prefix` decides.
+pub(crate) fn valid_profile_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
