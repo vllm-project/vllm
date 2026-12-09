@@ -385,7 +385,10 @@ class WhisperMLP(nn.Module):
 
 @support_torch_compile(
     dynamic_arg_dims={
-        "hidden_states": 0,
+        # Mark both batch and sequence dims for 3D (B, T, D) callers (including
+        # unpadded variable-T chunks like Ming-V3-ASR), while collapsing to dim 0
+        # for 2D packed (N, D) callers (Ultravox) so embed_dim stays static.
+        "hidden_states": [0, -2],
         "cu_seqlens": 0,
         "sequence_lengths": 0,
     },
