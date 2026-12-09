@@ -2083,7 +2083,10 @@ mod tests {
                 assert_eq!(chunk.choices[0].text, "hello");
                 let logprobs = chunk.choices[0].logprobs.as_ref().expect("logprobs");
                 assert_eq!(logprobs.tokens, vec!["he".to_string(), "llo".to_string()]);
-                assert_eq!(logprobs.token_logprobs, vec![None, Some(-0.2)]);
+                assert_eq!(
+                    logprobs.token_logprobs,
+                    vec![None, Some(f64::from(-0.2_f32))]
+                );
                 assert_eq!(logprobs.text_offset, vec![0, 2]);
             }
             CompletionSseChunk::Usage(_) => panic!("expected prompt chunk"),

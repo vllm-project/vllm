@@ -6354,8 +6354,8 @@ async fn generate_text_output_mode_returns_text_cut_at_stop_string() {
         assert_eq!(
             last_content.map(|content| &content["top_logprobs"]),
             Some(&json!([
-                {"token": "!", "logprob": -0.1, "bytes": [b'!']},
-                {"token": "\"", "logprob": -0.2, "bytes": [b'"']},
+                {"token": "!", "logprob": widened(-0.1), "bytes": [b'!']},
+                {"token": "\"", "logprob": widened(-0.2), "bytes": [b'"']},
             ])),
             "stream={stream}"
         );
@@ -10156,13 +10156,19 @@ async fn non_stream_completions_include_logprobs() {
     assert_eq!(json["choices"][0]["logprobs"]["tokens"], json!(["h", "i"]));
     assert_eq!(
         json["choices"][0]["logprobs"]["token_logprobs"],
-        json!([-0.1, -0.1])
+        json!([widened(-0.1), widened(-0.1)])
     );
     assert_eq!(json["choices"][0]["logprobs"]["text_offset"], json!([0, 1]));
     assert_eq!(
         json["choices"][0]["logprobs"]["top_logprobs"][0],
-        json!({"h": -0.1, "H": -0.2})
+        json!({"h": widened(-0.1), "H": widened(-0.2)})
     );
+}
+
+/// A mock engine's fp32 logprob as the server writes it: its float64 widening,
+/// as Python does.
+fn widened(logprob: f32) -> f64 {
+    f64::from(logprob)
 }
 
 /// Send one request with output logprobs to an app whose server-wide
@@ -10434,7 +10440,16 @@ async fn non_stream_completions_include_prompt_logprobs() {
     );
     assert_eq!(
         json["choices"][0]["logprobs"]["token_logprobs"],
-        json!([null, -0.3, -0.4, -0.45, -0.5, -0.1, -0.1, -0.1])
+        json!([
+            null,
+            widened(-0.3),
+            widened(-0.4),
+            widened(-0.45),
+            widened(-0.5),
+            widened(-0.1),
+            widened(-0.1),
+            widened(-0.1)
+        ])
     );
     assert_eq!(
         json["choices"][0]["prompt_logprobs"][0],
@@ -10443,8 +10458,8 @@ async fn non_stream_completions_include_prompt_logprobs() {
     assert_eq!(
         json["choices"][0]["prompt_logprobs"][1],
         json!({
-            "97": {"logprob": -0.5, "rank": 1, "decoded_token": "a"},
-            "101": {"logprob": -0.3, "rank": 1, "decoded_token": "e"},
+            "97": {"logprob": widened(-0.5), "rank": 1, "decoded_token": "a"},
+            "101": {"logprob": widened(-0.3), "rank": 1, "decoded_token": "e"},
         })
     );
 }
@@ -12116,24 +12131,36 @@ async fn completions_echo_stream_reports_prompt_logprobs() {
                         "token_id:108",
                         "token_id:111"
                     ],
-                    [null, -0.3, -0.4, -0.45, -0.5],
+                    [
+                        null,
+                        widened(-0.3),
+                        widened(-0.4),
+                        widened(-0.45),
+                        widened(-0.5)
+                    ],
                     null,
                     [0, 12, 24, 36, 48],
                 ]),
-                json!(["h", ["token_id:104"], [-0.1], {"token_id:104": -0.1, "token_id:72": -0.2}, [60]]),
-                json!(["i", ["token_id:105"], [-0.1], {"token_id:105": -0.1, "token_id:73": -0.2}, [72]]),
+                json!(["h", ["token_id:104"], [widened(-0.1)], {"token_id:104": widened(-0.1), "token_id:72": widened(-0.2)}, [60]]),
+                json!(["i", ["token_id:105"], [widened(-0.1)], {"token_id:105": widened(-0.1), "token_id:73": widened(-0.2)}, [72]]),
             ]
         } else {
             [
                 json!([
                     "hello",
                     ["h", "e", "l", "l", "o"],
-                    [null, -0.3, -0.4, -0.45, -0.5],
+                    [
+                        null,
+                        widened(-0.3),
+                        widened(-0.4),
+                        widened(-0.45),
+                        widened(-0.5)
+                    ],
                     null,
                     [0, 1, 2, 3, 4],
                 ]),
-                json!(["h", ["h"], [-0.1], {"h": -0.1, "H": -0.2}, [5]]),
-                json!(["i", ["i"], [-0.1], {"i": -0.1, "I": -0.2}, [6]]),
+                json!(["h", ["h"], [widened(-0.1)], {"h": widened(-0.1), "H": widened(-0.2)}, [5]]),
+                json!(["i", ["i"], [widened(-0.1)], {"i": widened(-0.1), "I": widened(-0.2)}, [6]]),
             ]
         };
         assert_eq!(choices, expected, "{text}");
