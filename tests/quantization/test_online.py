@@ -621,6 +621,49 @@ def test_online_activation_only_spec_raises(tmp_path, quantization_config) -> No
 
 
 @pytest.mark.parametrize(
+    "quantization_config",
+    [
+        {"linear": "fp8_per_tensor"},
+        {"targets": {"*o_proj": "fp8_per_tensor"}},
+        {"targets": {"*experts*": {"weight": "mxfp4", "activation": "mxfp8"}}},
+    ],
+    ids=["linear", "targets_shorthand", "targets_spec"],
+)
+def test_unquantized_checkpoint_weight_config_selects_online(
+    tmp_path, quantization_config
+) -> None:
+    """Weight specs on an unquantized checkpoint need no `--quantization online`."""
+    _write_minimal_llama_config(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path), quantization_config=quantization_config
+    )
+
+    assert model_config.quantization == "online"
+    config = weight_utils.get_quant_config(model_config, LoadConfig())
+    assert isinstance(config, OnlineQuantizationConfig)
+    assert config.args == resolve_quantization_config("online", quantization_config)
+
+
+@pytest.mark.parametrize(
+    "quantization_config",
+    [
+        {"moe": {"activation": "mxfp8"}},
+        {"targets": {"*experts*": {"activation": "mxfp8"}}},
+        {"ignore": ["lm_head"]},
+    ],
+    ids=["moe_activation", "targets_activation", "ignore_only"],
+)
+def test_unquantized_checkpoint_config_without_weights_raises(
+    tmp_path, quantization_config
+) -> None:
+    """A config that quantizes no weights of an unquantized checkpoint is rejected
+    instead of being dropped."""
+    _write_minimal_llama_config(tmp_path)
+    with pytest.raises(ValueError, match="quantizes no weights"):
+        ModelConfig(model=str(tmp_path), quantization_config=quantization_config)
+
+
+@pytest.mark.parametrize(
     "shorthand,method_cls",
     [
         ("fp8_per_tensor", Fp8PerTensorOnlineLinearMethod),

@@ -76,6 +76,9 @@ The Transcriptions API supports uploading audio files in various formats includi
 - `language`: The language code (e.g., "en", "zh") (optional; required by
   `nvidia/canary-1b-v2`, which cannot detect the language)
 - `prompt`: Optional text to guide the transcription style (optional)
+- `transcript_mode`: The transcript style, for models that support it (optional):
+  `verbatim` keeps disfluencies such as fillers and repetitions, `clean` removes
+  them. Cohere ASR v2 checkpoints support it, with `verbatim` as the default.
 - `response_format`: Format of the response ("json", "text", "verbose_json", or
   "diarized_json") (optional)
 - `temperature`: Sampling temperature between 0 and 1 (optional)
