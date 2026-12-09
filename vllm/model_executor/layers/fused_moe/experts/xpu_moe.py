@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
@@ -43,6 +44,14 @@ if current_platform.is_xpu():
     from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
 
+def _force_xe3p_kernel() -> bool:
+    """Whether vllm-xpu-kernels' FORCE_XE3P_KERNEL override is set, which runs
+    its Xe3P kernels regardless of the detected architecture. Parsed the same
+    way as the kernels (csrc/utils.h force_xe3p_kernel)."""
+    value = os.environ.get("FORCE_XE3P_KERNEL", "").strip().upper()
+    return value in ("1", "ON", "TRUE", "YES", "Y")
+
+
 class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def __init__(
         self,
@@ -62,8 +71,15 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self._weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
         self._layer: RoutedExperts | None = None
         self._lora_ones = torch.empty(0)
-        is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
-        self._expects_unquantized_inputs = is_xe2_or_xe3
+        from vllm._xpu_ops import xpu_ops
+
+        # Like the kernels' C++ dispatch: only the Xe3P grouped GEMM takes
+        # pre-quantized activations. It runs on Xe3P devices, or on any device
+        # when vllm-xpu-kernels' FORCE_XE3P_KERNEL is set; every other device
+        # runs the xe_2 kernel, which needs 16-bit activations.
+        self._expects_unquantized_inputs = not (
+            xpu_ops.supports_fp8_compute() or _force_xe3p_kernel()
+        )
 
     @property
     def expects_unquantized_inputs(self) -> bool:
