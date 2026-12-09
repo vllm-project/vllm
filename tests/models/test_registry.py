@@ -355,29 +355,45 @@ def test_lazy_modelinfo_cache_roundtrip_stays_light(tmp_path):
     )
 
 
-_SUPPORTS_MULTIMODAL_SCRIPT = """
+# A model module that, like the `vllm.models.<name>` packages, defines a
+# different class under one name per platform.
+_PER_PLATFORM_MODULE = """
+from torch import nn
+
+from vllm.platforms import current_platform
+
+
+class PerPlatformModel(nn.Module):
+    supports_mm_device_do_normalize = not current_platform.is_cpu()
+"""
+
+_PER_PLATFORM_SCRIPT = """
 from vllm.model_executor.models import registry
 
 model = registry._LazyRegisteredModel(
-    module_name="vllm.models.deepseek_v4",
-    class_name="DeepseekV4ForConditionalGeneration",
+    module_name="per_platform_model",
+    class_name="PerPlatformModel",
 )
-print(model.inspect_model_cls().supports_multimodal)
+print(model.inspect_model_cls().supports_mm_device_do_normalize)
 """
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="needs the CUDA/ROCm class"
-)
+@pytest.mark.skipif(current_platform.is_cpu(), reason="needs a second platform")
 def test_lazy_modelinfo_cache_is_per_platform(tmp_path):
-    """`vllm.models.deepseek_v4` exports a text-only stub of its VL class on
-    CPU, so a host on another platform sharing VLLM_CACHE_ROOT must not read
-    the model info the CPU host cached."""
-    env = {**os.environ, "VLLM_CACHE_ROOT": str(tmp_path)}
+    """A host on another platform sharing VLLM_CACHE_ROOT must not read the
+    model info a CPU host cached for a module that differs per platform."""
+    (tmp_path / "per_platform_model.py").write_text(_PER_PLATFORM_MODULE)
+    env = {
+        **os.environ,
+        "VLLM_CACHE_ROOT": str(tmp_path / "cache"),
+        "PYTHONPATH": os.pathsep.join(
+            filter(None, [str(tmp_path), os.environ.get("PYTHONPATH")])
+        ),
+    }
 
-    def supports_multimodal(**extra_env: str) -> str:
+    def do_normalize(**extra_env: str) -> str:
         result = subprocess.run(
-            [sys.executable, "-c", _SUPPORTS_MULTIMODAL_SCRIPT],
+            [sys.executable, "-c", _PER_PLATFORM_SCRIPT],
             check=True,
             capture_output=True,
             text=True,
@@ -385,8 +401,8 @@ def test_lazy_modelinfo_cache_is_per_platform(tmp_path):
         )
         return result.stdout.strip().splitlines()[-1]
 
-    assert supports_multimodal(VLLM_TARGET_DEVICE="cpu") == "False"
-    assert supports_multimodal() == "True"
+    assert do_normalize(VLLM_TARGET_DEVICE="cpu") == "False"
+    assert do_normalize() == "True"
 
 
 def test_weight_utils_atomic_writer_reexport():
