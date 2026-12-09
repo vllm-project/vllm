@@ -179,7 +179,10 @@ class Base(
     SupportsEagle3,
     EagleModelMixin,
 ):
-    hf_to_vllm_mapper: WeightsMapper
+    # Always set in __init__ via _create_hf_to_vllm_mapper; the non-None
+    # type is the runtime invariant. Suppress the mutable-override error
+    # deliberately: widening would force asserts at every use site.
+    hf_to_vllm_mapper: WeightsMapper  # ty: ignore[incompatible-mutable-override]
     supports_aux_hidden_states_over_pp = True
     _tower_model_names: tuple[str, ...] = ()
     """Read by `recursive_replace`, so text-only models need this empty default."""

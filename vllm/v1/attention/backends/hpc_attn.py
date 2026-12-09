@@ -104,7 +104,7 @@ class HpcAttnMetadataBuilder(AttentionMetadataBuilder[HpcAttnMetadata]):
     """Build HpcAttnMetadata from CommonAttentionMetadata."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
 
     def __init__(
         self,

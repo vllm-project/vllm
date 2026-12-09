@@ -610,7 +610,11 @@ class Worker(WorkerBase):
             alloc_context=lambda: self._maybe_get_memory_pool_context("workspace"),
         )
         with self._maybe_get_memory_pool_context(tag="runtime"):
-            self.model_runner: GPUModelRunner = self._make_model_runner()
+            # Always set in __init__ via _make_model_runner; the narrowed
+            # type is the runtime invariant. Suppress the mutable-override
+            # error deliberately: widening would force asserts at every use
+            # site across the worker and warmup code.
+            self.model_runner: GPUModelRunner = self._make_model_runner()  # ty: ignore[incompatible-mutable-override]
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
             report_usage_stats(self.vllm_config)

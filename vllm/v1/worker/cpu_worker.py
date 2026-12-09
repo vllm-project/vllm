@@ -151,7 +151,11 @@ class CPUWorker(Worker):
                 StandaloneCPUModelRunner,
             )
 
-            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(
+            # Always set in __init__; the narrowed type is the runtime
+            # invariant. Suppress the mutable-override error deliberately:
+            # widening would force asserts at every use site, and the base
+            # type (nn.Module) cannot be satisfied by a CPUModelRunner.
+            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(  # ty: ignore[incompatible-mutable-override]
                 self.vllm_config, self.device
             )
         else:

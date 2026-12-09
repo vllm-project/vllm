@@ -280,7 +280,11 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     num_decode_tokens: int = 0
     decode_max_query_len: int = 0
     prefill_max_seq_len: int = 0
-    prefill: SparseMLAPrefillMetadata | None = None
+    # SparseMLA always builds SparseMLAPrefillMetadata here; the narrowed
+    # type is the runtime invariant. Suppress the mutable-override error
+    # deliberately: widening would force isinstance asserts at every .route
+    # use site in the backends and tests.
+    prefill: SparseMLAPrefillMetadata | None = None  # ty: ignore[incompatible-mutable-override]
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0

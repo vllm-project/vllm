@@ -1211,7 +1211,7 @@ class HYV4ToolParser(ToolParser):
     # streaming mode. Fall back to our own (auto-path) parser for
     # required/named too, so streaming and non-streaming stay consistent.
     supports_required_and_named: bool = False
-    structural_tag_model: str = "hy_v4"
+    structural_tag_model: str | None = "hy_v4"
 
     def __init__(self, tokenizer: TokenizerLike, tools=None):
         super().__init__(tokenizer, tools)
@@ -1271,6 +1271,7 @@ class HYV4ToolParser(ToolParser):
 
         from vllm.tool_parsers.structural_tag_registry import get_model_structural_tag
 
+        assert self.structural_tag_model is not None
         try:
             return get_model_structural_tag(
                 model=self.structural_tag_model,

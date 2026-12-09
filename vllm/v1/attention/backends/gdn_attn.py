@@ -221,7 +221,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         del kv_cache_spec
         return max_decode_query_len(vllm_config)
 
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
 
     def __init__(
         self,

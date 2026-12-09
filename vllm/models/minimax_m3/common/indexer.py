@@ -241,7 +241,7 @@ class MiniMaxM3IndexerMetadataBuilder(
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     # Raised to 1 + num_speculative_tokens by _init_reorder_batch_threshold when
     # spec decode is on; matches the main builder so the splits agree.
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
 
     def __init__(
         self,

@@ -55,7 +55,7 @@ _SETTLE_S = 0.5
 class _FakeTier(SecondaryTierManager):
     """Tier that records which thread serviced it, and when."""
 
-    medium: ClassVar[Medium] = Medium.CPU
+    medium: ClassVar[Medium | None] = Medium.CPU
     tolerates_off_thread_polling: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):

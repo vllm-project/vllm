@@ -161,7 +161,7 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
     # Spec-decode requires a uniform (multi-token) decode batch for full
     # CUDA graph capture, matching the GDN backend.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
     supports_update_block_table = False
     needs_causal_conv1d_metadata = False
 

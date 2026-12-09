@@ -55,7 +55,7 @@ class LinearAttentionMetadata:
 
 class LinearAttentionMetadataBuilder(AttentionMetadataBuilder[LinearAttentionMetadata]):
     kv_cache_spec: MambaSpec
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
