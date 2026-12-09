@@ -2855,6 +2855,7 @@ def manifold_store(
             kv_sub4d[pb, sb, :, v0 + ot * v_pack : v0 + (ot + 1) * v_pack] = v_codes[vi]
             kv_sub4d[pb, sb, :, ksc0 + ot * 2 : ksc0 + (ot + 1) * 2] = k_sc_b[vi]
             kv_sub4d[pb, sb, :, vsc0 + ot * 2 : vsc0 + (ot + 1) * 2] = v_sc_b[vi]
+    return (k_rot, v_rot) if return_rotated else None
 
 
 def _dequant_planar_subblock(

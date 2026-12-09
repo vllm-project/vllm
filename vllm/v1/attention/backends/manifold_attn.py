@@ -1939,7 +1939,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                             with contextlib.suppress(Exception):
                                 attn_metadata._mkv_tail_blk0_list = t_blk0_list  # type: ignore[attr-defined]
                         t_bpt_ok = int(t_blk0_list[r]) > 0
-                    if t_bpt_ok:
+                    if t_bpt_ok and t_bpt_pre is not None:
                         _, toks_per_blk = compute_bp_tail_layout(
                             kv_cache.shape[1], kv_cache.shape[3], D
                         )
