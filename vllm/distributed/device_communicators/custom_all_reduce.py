@@ -328,10 +328,10 @@ class CustomAllreduce:
             self.buffer_ptrs = [buffer_ptr] * world_size
         # This stores tuples of pointers to IPC buffers from all ranks.
         # Each registered tuple contains at most 16 addresses.
-        # Allocating 8MB is enough for 65536 such tuples. The largest model uses
-        # fewer than 10000 registered tuples.
+        # 128 B/tuple: 16 MiB holds 131,072 tuples (Kimi-K3.1 TP8 BI used 69,947).
+        rank_data_mb = 16 if self.batch_invariant else 8
         self.rank_data = torch.empty(
-            8 * 1024 * 1024, dtype=torch.uint8, device=self.device
+            rank_data_mb * 1024 * 1024, dtype=torch.uint8, device=self.device
         )
         self.max_size = max_size
         self.max_all_gather_size = max_all_gather_size

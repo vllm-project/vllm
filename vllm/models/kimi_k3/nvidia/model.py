@@ -206,7 +206,7 @@ def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) 
     all_reduce = not use_sequence_parallel
     mode = "GEMM-AR" if all_reduce else "GEMM-RS"
     enabled = envs.VLLM_KIMI_K3_GEMM_AR if all_reduce else envs.VLLM_ENABLE_GEMM_RS
-    if not enabled:
+    if envs.VLLM_BATCH_INVARIANT or not enabled:
         return False
 
     # The kernel module pulls in cute_dsl, so import it only once the flag
@@ -1641,7 +1641,8 @@ class KimiLinearForCausalLM(
             )
         else:
             self.lm_head = PPMissingLayer()
-        enable_kimi_k3_low_latency_gemm(self, self.model_config.dtype)
+        if not envs.VLLM_BATCH_INVARIANT:
+            enable_kimi_k3_low_latency_gemm(self, self.model_config.dtype)
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(
             self.config.vocab_size, scale=logit_scale
@@ -1766,31 +1767,38 @@ class KimiLinearForCausalLM(
         cls,
         vllm_config: "VllmConfig",
     ) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.kda_state_dtype(
+        dtypes = MambaStateDtypeCalculator.kda_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
+        cfg = vllm_config.model_config.hf_config.linear_attn_config or {}
+        if envs.VLLM_BATCH_INVARIANT and cfg.get("use_full_rank_gate"):
+            return dtypes[:1]
+        return dtypes
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
     ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
-        hf_config = vllm_config.model_config.hf_config
+        cfg = vllm_config.model_config.hf_config.linear_attn_config
         tp_size = parallel_config.tensor_parallel_size
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config
             else 0
         )
-        return MambaStateShapeCalculator.kda_state_shape(
+        shapes = MambaStateShapeCalculator.kda_state_shape(
             tp_size,
-            hf_config.linear_attn_config["num_heads"],
-            hf_config.linear_attn_config["head_dim"],
-            conv_kernel_size=hf_config.linear_attn_config["short_conv_kernel_size"],
+            cfg["num_heads"],
+            cfg["head_dim"],
+            conv_kernel_size=cfg["short_conv_kernel_size"],
             num_spec=num_spec,
         )
+        if envs.VLLM_BATCH_INVARIANT and cfg.get("use_full_rank_gate"):
+            return shapes[:1]
+        return shapes
 
     @classmethod
     def get_mamba_state_copy_func(
