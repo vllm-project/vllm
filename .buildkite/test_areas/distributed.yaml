@@ -943,6 +943,32 @@ steps:
       "VLLM_TEST_SAME_HOST=0 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_same_node.py | grep 'Same node test passed' &&
       NUM_NODES=2 torchrun --nnodes 2 --nproc-per-node=2 --rdzv_backend=c10d --rdzv_endpoint=192.168.10.10 tests/distributed/test_node_count.py | grep 'Node count test passed' &&
       python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=1 --dp-master-addr=192.168.10.10 --dp-master-port=12345 --enforce-eager"
+  mirror:
+    amd:
+      label: ":amd: (MI355 DPX) Distributed 2-Node"
+      dind: false
+      device: mi355_dpx
+      num_devices: 1
+      # One pod per node: job 0 is the head (see multi-node-pod-env.sh).
+      num_nodes: 1
+      parallelism: 2
+      timeout_in_minutes: 40
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/
+      - vllm/engine/
+      - vllm/v1/executor/
+      - tests/distributed/test_same_node.py
+      - tests/distributed/test_node_count.py
+      - examples/features/data_parallel/data_parallel_offline.py
+      - .buildkite/scripts/multi-node-pod-env.sh
+      commands:
+      - source .buildkite/scripts/multi-node-pod-env.sh
+      - VLLM_TEST_SAME_HOST=0 torchrun --nnodes=2 --node-rank=$$NODE_RANK --nproc-per-node=1 --master-addr=$$MASTER_ADDR --master-port=29500 tests/distributed/test_same_node.py | grep 'Same node test passed'
+      - NUM_NODES=2 torchrun --nnodes=2 --node-rank=$$NODE_RANK --nproc-per-node=1 --master-addr=$$MASTER_ADDR --master-port=29501 tests/distributed/test_node_count.py | grep 'Node count test passed'
+      - python3 examples/features/data_parallel/data_parallel_offline.py -dp=2 -tp=1 --dp-num-nodes=2 --dp-node-rank=$$NODE_RANK --dp-master-addr=$$MASTER_ADDR --dp-master-port=12345 --enforce-eager --timeout 900
 
 - label: ":nvidia: (L4) [Nightly] Pipeline + Context Parallelism"
   key: pipeline-context-parallelism-4-gpus
