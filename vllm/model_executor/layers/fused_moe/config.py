@@ -1385,6 +1385,12 @@ class FusedMoEConfig:
     # Only honored on the non-reduced (late-AR) TP path. Default False.
     skip_final_all_reduce: bool = False
 
+    # Set by models validated with the ROCm MXFP4 naive DP dispatch
+    # (VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH, see `use_mxfp4_dispatch`), which
+    # quantizes the hidden states to MXFP4 before the all-gather. Other models
+    # gather BF16 rows. Default False.
+    allow_mxfp4_dispatch: bool = False
+
     # Requested through `defer_moe_finalize()`, read through
     # `should_defer_moe_finalize()`.
     _defer_moe_finalize: bool = field(default=False, init=False)
