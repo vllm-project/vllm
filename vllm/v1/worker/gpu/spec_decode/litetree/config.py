@@ -17,6 +17,11 @@ class LiteTreeSpeculatorConfig(LiLiCorrSpeculatorConfig):
         "vllm.v1.worker.gpu.spec_decode.litetree.speculator.LiteTreeSpeculator"
     )
     proposes_draft_trees = True
+    # The tree head models the target's sampler at the temperature of the
+    # request, which the runner hands it as the draft temperature.
+    supported_options = LiLiCorrSpeculatorConfig.supported_options - {
+        "draft_temperature_scale"
+    }
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
@@ -56,6 +61,10 @@ class LiteTreeSpeculatorConfig(LiLiCorrSpeculatorConfig):
             ),
             # Such an instance proposes no drafts: no tree is ever verified.
             "prefill_context_kv_only=False": not spec.prefill_context_kv_only,
+            # Such an instance schedules no draft rows for the target.
+            "prefill_skip_draft_verification=False": (
+                not spec.prefill_skip_draft_verification
+            ),
             # The tree head reads the fill-in layout: the pending token, then
             # one mask slot per draft token.
             "sample_from_anchor=False in the draft checkpoint": (

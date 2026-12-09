@@ -68,7 +68,7 @@ def make_acceptor(sampling_params=None, use_fp64_gumbel=False):
         device=device,
     )
     sampler = Sampler(
-        vllm_config=SimpleNamespace(reasoning_config=None),
+        vllm_config=SimpleNamespace(reasoning_config=None, speculative_config=None),
         max_num_reqs=1,
         vocab_size=VOCAB,
         device=device,

@@ -177,8 +177,10 @@ reveal the next.
   checkpoint's `litetree_num_drafts` (the draft rows the tree head is trained
   for), greedy draft sampling and standard rejection sampling (both defaults),
   no adaptive verification, no `num_speculative_tokens_per_batch_size`, no
-  `prefill_context_kv_only`, and a drafter checkpoint without
-  `sample_from_anchor: true` (the tree head reads the fill-in query layout).
+  `prefill_context_kv_only`, no `prefill_skip_draft_verification`, and a
+  drafter checkpoint without `sample_from_anchor: true` (the tree head reads
+  the fill-in query layout). `draft_temperature_scale` is refused: the tree
+  head drafts at the temperature of the request.
 - A Nemotron-H target whose model dtype is bfloat16, on a GPU with compute
   capability 10.x, and `--max-num-seqs 1`.
 - The FlashInfer attention backend with an fp8 KV cache on every attention
