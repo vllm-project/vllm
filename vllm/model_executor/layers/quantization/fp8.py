@@ -13,8 +13,8 @@ from vllm.model_executor.kernels.linear import (
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -372,7 +372,7 @@ class Fp8LinearMethod(LinearMethodBase):
             module_name=self.__class__.__name__,
         )
 
-        self.use_marlin = isinstance(self.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)
         if self.block_quant:
             # Here, not after loading, so pre-processed weights also fuse.
             expose_input_quant_key(layer, self.fp8_linear)
