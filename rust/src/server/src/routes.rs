@@ -47,11 +47,8 @@ const SCALE_OUT_DISABLED_MESSAGE: &str =
 
 /// Scale-out routes that Python registers together with
 /// `/inference/v1/generate` but the Rust frontend does not implement yet.
-const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] = &[
-    "/v1/responses/render",
-    "/v1/chat/completions/derender",
-    "/v1/completions/derender",
-];
+const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] =
+    &["/v1/chat/completions/derender", "/v1/completions/derender"];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
     (
@@ -189,7 +186,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         );
     }
 
-    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 5] = [
+    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 6] = [
         ("/inference/v1/generate", post(inference::generate)),
         (
             "/inference/v1/abort_requests",
@@ -206,6 +203,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         (
             "/v1/messages/render",
             post(render::render_messages::<AppState>),
+        ),
+        (
+            "/v1/responses/render",
+            post(render::render_responses::<AppState>),
         ),
     ];
     if gates.scale_out {
