@@ -780,6 +780,9 @@ class MuseGlimmerVisionEncoder(nn.Module):
     def _get_pos_emb(
         self, grid_height: int, grid_width: int, device: torch.device
     ) -> torch.Tensor:
+        # Matches the trainer reference, which samples the position grid with
+        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
+        grid_height, grid_width = grid_width, grid_height
         h_grid = (
             torch.arange(grid_height, device=device, dtype=torch.float32) + 0.5
         ) * (self.pos_emb_height / grid_height) - 0.5
