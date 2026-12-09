@@ -13,12 +13,19 @@ import torch
 
 from vllm.logger import init_logger
 
-from .async_load import AsyncRead, ReadFailure
+from .async_load import AsyncRead
 from .data import PeerMemory
 from .native import description
 from .ranges import RangePlan
-from .registry import Domain
-from .transport import ReadBatch, ReadState, RemoteSession, get_transport
+from .registry import PeerL1Config
+from .stats import ReadFailure
+from .transport import (
+    PeerReadTransport,
+    ReadBatch,
+    ReadState,
+    RemoteSession,
+    get_transport,
+)
 
 logger = init_logger(__name__)
 # Remote readers and unquiesced batches may outlive connector shutdown.
@@ -48,31 +55,13 @@ class RdmaReadSession:
         plan: RangePlan,
         remote: PeerMemory,
         credential: bytes,
-        *,
-        max_ranges_per_post: int,
-        max_range_bytes: int,
-        max_bytes_per_post: int,
-        max_outstanding_posts: int,
-        max_outstanding_bytes: int,
+        transport: type[PeerReadTransport],
     ):
         self.session = session
         self.plan = plan
-        self.remote, self.credential = remote, credential
-        self.max_ranges_per_post = max_ranges_per_post
-        self.max_range_bytes = max_range_bytes
-        self.max_bytes_per_post = min(max_bytes_per_post, max_outstanding_bytes)
-        self.max_outstanding_posts = max_outstanding_posts
-        self.max_outstanding_bytes = max_outstanding_bytes
-        if (
-            min(
-                max_ranges_per_post,
-                max_range_bytes,
-                self.max_bytes_per_post,
-                max_outstanding_posts,
-            )
-            <= 0
-        ):
-            raise ValueError("Peer RDMA transport limits must be positive")
+        self.remote = remote
+        self.credential = credential
+        self.transport = transport
 
     def run(
         self, read: AsyncRead, ready: Callable[[], bool], stop: threading.Event
@@ -82,6 +71,10 @@ class RdmaReadSession:
         `ready` must query the last target-write fence without blocking. A
         partial post or timeout retains resources until DMA drain is proven.
         """
+        transport = self.transport
+        max_bytes_per_post = min(
+            transport.max_bytes_per_post, transport.max_outstanding_bytes
+        )
         outstanding: list[tuple[ReadBatch, int]] = []
         unknown = False
         success = False
@@ -90,7 +83,7 @@ class RdmaReadSession:
             if read.snapshot().terminal:
                 return
             segments = self.plan.ranges(
-                read.job.blocks, min(self.max_range_bytes, self.max_bytes_per_post)
+                read.job.blocks, min(transport.max_range_bytes, max_bytes_per_post)
             )
             if not segments.sizes.size:
                 raise ValueError("RDMA receive has no byte regions")
@@ -123,19 +116,19 @@ class RdmaReadSession:
                     return
                 while (
                     start < len(segments.sizes)
-                    and len(outstanding) < self.max_outstanding_posts
+                    and len(outstanding) < transport.max_outstanding_posts
                 ):
                     end = min(
-                        start + self.max_ranges_per_post,
+                        start + transport.max_ranges_per_post,
                         int(
                             ends.searchsorted(
-                                ends[start] + self.max_bytes_per_post, side="right"
+                                ends[start] + max_bytes_per_post, side="right"
                             )
                         )
                         - 1,
                     )
                     size = int(ends[end] - ends[start])
-                    if in_flight + size > self.max_outstanding_bytes:
+                    if in_flight + size > transport.max_outstanding_bytes:
                         break
                     batch = self.session.prepare(segments.slice(start, end))
                     read.resources.append((self, batch))
@@ -200,14 +193,26 @@ class RdmaReadMover:
 
     def __init__(
         self,
-        domain: Domain,
+        peer_config: PeerL1Config,
         storage: torch.UntypedStorage,
         local: PeerMemory,
     ):
-        self.domain, self.local = domain, local
+        self.peer_config = peer_config
+        self.local = local
         self.storage = storage
-        transport = get_transport(domain.rdma_transport)
-        self.transport = transport(storage, domain.host)
+        transport = get_transport(peer_config.rdma_transport)
+        if (
+            min(
+                transport.max_ranges_per_post,
+                transport.max_range_bytes,
+                transport.max_bytes_per_post,
+                transport.max_outstanding_posts,
+                transport.max_outstanding_bytes,
+            )
+            <= 0
+        ):
+            raise ValueError("Peer RDMA transport limits must be positive")
+        self.transport = transport(storage, peer_config.host)
         # Keep published registrations even if initialization or shutdown fails.
         _PROCESS_LIFETIME.append(self)
         self.advertisement = self.transport.advertisement()
@@ -230,12 +235,8 @@ class RdmaReadMover:
                 self.transport.open(remote.rdma),
                 plan,
                 remote,
-                self.domain.credential,
-                max_ranges_per_post=self.transport.max_ranges_per_post,
-                max_range_bytes=self.transport.max_range_bytes,
-                max_bytes_per_post=self.transport.max_bytes_per_post,
-                max_outstanding_posts=self.transport.max_outstanding_posts,
-                max_outstanding_bytes=self.transport.max_outstanding_bytes,
+                self.peer_config.credential,
+                type(self.transport),
             )
         return self._sessions[key]
 
@@ -284,6 +285,5 @@ class RdmaReadMover:
         with suppress(queue.Full):
             self._work.put_nowait(None)
         # Posting to a failed queue pair can block inside the provider forever.
-        # Bound the join; process-lifetime ownership keeps DMA memory valid.
         self._thread.join(timeout=_CLOSE_TIMEOUT_S)
         self.transport.close()

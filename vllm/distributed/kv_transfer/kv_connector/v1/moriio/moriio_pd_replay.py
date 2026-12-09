@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     MoRIIOMode,
     get_moriio_mode,
@@ -31,8 +33,21 @@ if TYPE_CHECKING:
 _PD_REPLAY_VERSION = 1
 
 
-def supports_pd_replay(manager_cls: type[SingleTypeKVCacheManager]) -> bool:
-    return manager_cls in (FullAttentionManager, SlidingWindowManager)
+def validate_pd_replay_group(
+    manager_cls: type[SingleTypeKVCacheManager], *, transferable: bool = True
+) -> None:
+    if (
+        manager_cls not in (FullAttentionManager, SlidingWindowManager)
+        or not transferable
+    ):
+        raise ValueError(
+            "PD replay retention requires transferable full attention or "
+            "plain SlidingWindowManager groups"
+        )
+
+
+def _replay_margin(lookahead: int, alignment: int) -> int:
+    return max(1, lookahead) + alignment - 1
 
 
 def pd_replay_retention_enabled(config: "KVTransferConfig | None") -> bool:
@@ -61,23 +76,29 @@ def get_pd_replay_storage_allowance(
     if not pd_replay_retention_enabled(vllm_config.kv_transfer_config):
         return None
     margin = (
-        max(1, vllm_config.num_hash_lookahead_tokens)
-        + math.lcm(*(layer.spec.block_size for layer in layers.values()))
-        - 1
+        _replay_margin(
+            vllm_config.num_hash_lookahead_tokens,
+            math.lcm(*(layer.spec.block_size for layer in layers.values())),
+        )
         if layers
         else 0
     )
     allowance = {}
     for name, layer in layers.items():
-        if not supports_pd_replay(layer.manager_cls):
-            raise ValueError(
-                "PD replay retention requires full attention or "
-                "plain SlidingWindowManager groups"
-            )
+        validate_pd_replay_group(layer.manager_cls)
         config = layer.manager_config
         if isinstance(config.params, SlidingWindowManager.Params):
             allowance[name] = 1 if config.params.bounded_replay else margin
     return allowance
+
+
+class ReplaySource(msgspec.Struct):
+    version: int
+    prompt_tokens: int
+    computed_tokens: int
+    local_tokens: int
+    signature: list[Any]
+    ranges: list[list[int]]
 
 
 @dataclass(frozen=True)
@@ -89,7 +110,9 @@ class ReplayAllocation:
 
 class PDReplayRetention:
     def __init__(self, manager: "KVCacheManager", lookahead: int, producer: bool):
-        self.manager, self.lookahead, self.producer = manager, lookahead, producer
+        self.manager = manager
+        self.lookahead = lookahead
+        self.producer = producer
         self.managers = manager.coordinator.single_type_managers
         self.alignment = (
             manager.kv_cache_config.cache_hit_alignment_tokens
@@ -99,18 +122,14 @@ class PDReplayRetention:
         self._completed: set[str] = set()
         self._generation = 0
         for group in self.managers:
-            if not supports_pd_replay(type(group)):
-                raise ValueError(
-                    "PD replay retention supports only full attention and "
-                    "plain SlidingWindowManager groups"
-                )
+            validate_pd_replay_group(type(group))
             if isinstance(group, SlidingWindowManager) and group.enable_caching:
                 params = group.manager_config.params
                 assert isinstance(params, SlidingWindowManager.Params)
                 required = (
                     1
                     if params.bounded_replay
-                    else max(1, lookahead) + self.alignment - 1
+                    else _replay_margin(lookahead, self.alignment)
                 )
                 if params.storage_retention_tokens < required:
                     raise ValueError(
@@ -197,7 +216,7 @@ class PDReplayRetention:
             result.append((min(start, end), end))
         return tuple(result)
 
-    def source(self, request: "Request") -> dict[str, Any]:
+    def source(self, request: "Request") -> ReplaySource:
         params = request.kv_transfer_params or {}
         source = params.get("pd_replay")
         if not isinstance(source, dict) or source.get("version") != _PD_REPLAY_VERSION:
@@ -239,9 +258,16 @@ class PDReplayRetention:
             raise VLLMValidationError(
                 "PD replay source contains null or missing blocks"
             )
-        return source
+        return ReplaySource(
+            version=source["version"],
+            prompt_tokens=prompt,
+            computed_tokens=computed,
+            local_tokens=local,
+            signature=source["signature"],
+            ranges=ranges,
+        )
 
-    def validate_request(self, request: "Request") -> dict[str, Any] | None:
+    def validate_request(self, request: "Request") -> ReplaySource | None:
         params = request.kv_transfer_params or {}
         if self.producer and params.get("do_remote_decode"):
             if request.max_tokens != 1:
@@ -276,10 +302,10 @@ class PDReplayRetention:
             )
         else:
             assert source is not None
-            ranges = tuple((r[0], r[1]) for r in source["ranges"])
+            ranges = tuple((r[0], r[1]) for r in source.ranges)
             backed = self.ranges(
                 request.num_prompt_tokens,
-                source["computed_tokens"],
+                source.computed_tokens,
                 local_tokens=local_tokens,
             )
             ranges = tuple(
@@ -346,7 +372,7 @@ class PDReplayRetention:
                     "PD replay export requires real blocks throughout each range"
                 )
             selected.append(chosen)
-        return selected, dict(
+        source = ReplaySource(
             version=_PD_REPLAY_VERSION,
             prompt_tokens=request.num_prompt_tokens,
             computed_tokens=computed,
@@ -354,6 +380,7 @@ class PDReplayRetention:
             signature=self.signature(),
             ranges=[list(r) for r in ranges],
         )
+        return selected, msgspec.structs.asdict(source)
 
     def pair(
         self, request: "Request", local: Sequence[Sequence[int]], external: int
@@ -375,7 +402,7 @@ class PDReplayRetention:
         remote = (request.kv_transfer_params or {})["remote_block_ids"]
         local_tokens = self.allocations[request.request_id].local_tokens
         load_end = local_tokens + external
-        if load_end > source["computed_tokens"]:
+        if load_end > source.computed_tokens:
             raise ValueError("PD replay read exceeds the producer's computed tokens")
         # Local cache hits are measured before num_computed_tokens is updated.
         dst, src = [], []
@@ -383,7 +410,7 @@ class PDReplayRetention:
             self.managers,
             local,
             remote,
-            source["ranges"],
+            source.ranges,
             self.allocations[request.request_id].ranges,
             strict=True,
         ):

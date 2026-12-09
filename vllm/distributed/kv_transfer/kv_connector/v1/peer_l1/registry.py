@@ -61,7 +61,7 @@ def rebuild_sliding_window_enabled(options: dict[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
-class Domain:
+class PeerL1Config:
     """Hold immutable sharing settings in each scheduler and worker process.
 
     An empty instance ID selects same-instance IPC; explicit instances require
@@ -69,7 +69,7 @@ class Domain:
     """
 
     instance_id: str = ""
-    compatibility_id: str = ""
+    kv_compatibility_id: str = ""
     host: str = ""
     port: int = 0
     seeds: tuple[str, ...] = ()
@@ -84,7 +84,7 @@ class Domain:
         return RDMA_LEASE_MS if self.instance_id else IPC_LEASE_MS
 
     @classmethod
-    def from_options(cls, options: dict[str, Any]) -> "Domain":
+    def from_options(cls, options: dict[str, Any]) -> "PeerL1Config":
         """Validate public options and read the configured inherited secret."""
         allowed = {
             "role",
@@ -111,17 +111,14 @@ class Domain:
                 raise ValueError("Peer shared_secret_env is not set")
         if options.get("control_host") and not secret_env:
             raise ValueError("Peer L1 control_host requires shared_secret_env")
-        role = str(options.get("role", "full"))
-        if role not in ("full", "decode"):
-            raise ValueError("Peer L1 role must be full or decode")
         result = cls(
             instance_id=str(options.get("instance_id", "")),
-            compatibility_id=str(options.get("kv_compatibility_id", "")),
+            kv_compatibility_id=str(options.get("kv_compatibility_id", "")),
             host=str(options.get("control_host", "")),
             port=int(options.get("control_port", 0)),
             seeds=tuple(options.get("peer_seeds", ())),
             credential=hashlib.sha256(secret.encode()).digest() if secret else b"",
-            role=cast(PeerRole, role),
+            role=cast(PeerRole, str(options.get("role", "full"))),
             rdma_transport=options.get("rdma_transport"),
             protected_cap_blocks=(
                 int(options["protected_cap_blocks"])
@@ -130,6 +127,8 @@ class Domain:
             ),
             timeout_s=float(options.get("read_timeout_s", _DEFAULT_READ_TIMEOUT_S)),
         )
+        if result.role not in ("full", "decode"):
+            raise ValueError("Peer L1 role must be full or decode")
         if result.protected_cap_blocks is not None and result.protected_cap_blocks < 0:
             raise ValueError("Peer L1 protected_cap_blocks must be nonnegative")
         if not math.isfinite(result.timeout_s) or result.timeout_s <= 0:
@@ -138,7 +137,7 @@ class Domain:
             transport_loader(result.rdma_transport)
         configured = (
             result.instance_id
-            or result.compatibility_id
+            or result.kv_compatibility_id
             or result.host
             or result.port
             or result.seeds
@@ -146,7 +145,7 @@ class Domain:
         if configured:
             if not (
                 result.instance_id
-                and result.compatibility_id
+                and result.kv_compatibility_id
                 and result.host
                 and 0 < result.port < _MAX_BASE_PORT
             ):
@@ -244,9 +243,14 @@ class Resolver:
     """
 
     def __init__(
-        self, domain: Domain, local: PeerMemory, timeout_ms: int = RPC_TIMEOUT_MS
+        self,
+        peer_config: PeerL1Config,
+        local: PeerMemory,
+        timeout_ms: int = RPC_TIMEOUT_MS,
     ):
-        self.domain, self.local, self.timeout_ms = domain, local, timeout_ms
+        self.peer_config = peer_config
+        self.local = local
+        self.timeout_ms = timeout_ms
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
@@ -286,7 +290,7 @@ class Resolver:
             seed,
             0,
             members=True,
-            credential=self.domain.credential,
+            credential=self.peer_config.credential,
             timeout_ms=self.timeout_ms,
         )
         manifest = msgspec.json.decode(raw, type=Manifest)
@@ -319,7 +323,7 @@ class Resolver:
             hello = description(
                 member.endpoint,
                 member.epoch,
-                credential=self.domain.credential,
+                credential=self.peer_config.credential,
                 timeout_ms=self.timeout_ms,
             )
             if msgspec.json.decode(hello, type=PeerMemory) != member:
@@ -328,8 +332,7 @@ class Resolver:
             raise ValueError("MEMBERS ranks are not a complete instance")
         return manifest
 
-    def _refresh(self) -> None:
-        now = monotonic()
+    def _refresh_instances(self, now: float) -> None:
         while True:
             try:
                 endpoint = self._invalidated.get_nowait()
@@ -337,7 +340,7 @@ class Resolver:
             except queue.Empty:
                 break
         groups: dict[str, list[str]] = {}
-        for seed in self.domain.seeds:
+        for seed in self.peer_config.seeds:
             groups.setdefault(self._endpoint_instances.get(seed, seed), []).append(seed)
         for manifest, _ in self._instances.values():
             groups.setdefault(manifest.instance_id, []).extend(
@@ -361,7 +364,7 @@ class Resolver:
             try:
                 manifest = self._fetch(seed)
                 attempted.add(manifest.instance_id)
-                if manifest.instance_id != self.domain.instance_id:
+                if manifest.instance_id != self.peer_config.instance_id:
                     self._instances[manifest.instance_id] = _VerifiedManifest(
                         manifest, now
                     )
@@ -387,9 +390,14 @@ class Resolver:
         active = (
             set(groups)
             | set(self._instances)
-            | {self._endpoint_instances.get(seed, seed) for seed in self.domain.seeds}
+            | {
+                self._endpoint_instances.get(seed, seed)
+                for seed in self.peer_config.seeds
+            }
         )
         self._next = {k: v for k, v in self._next.items() if k in active}
+
+    def _publish_snapshot(self) -> None:
         members = tuple(
             sorted(
                 (
@@ -418,7 +426,7 @@ class Resolver:
                     part = previous.get(instance)
                     if part is None or part.members != group_members:
                         replica = PlacementReplica.for_members(
-                            group_members, self.domain.credential
+                            group_members, self.peer_config.credential
                         )
                         created.append(replica)
                         part = InstanceReplica(group_members, replica)
@@ -451,7 +459,8 @@ class Resolver:
     def refresh(self) -> None:
         """Serialize discovery; may block on multiple RPCs and replica shutdown."""
         with self._refresh_lock:
-            self._refresh()
+            self._refresh_instances(monotonic())
+            self._publish_snapshot()
 
     def _run(self) -> None:
         while not self._stop.is_set():

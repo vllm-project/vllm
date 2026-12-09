@@ -33,7 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
     RangePlan,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-    Domain,
+    PeerL1Config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
@@ -221,16 +221,17 @@ def test_generic_executor_keeps_failure_separate_from_quiescence(receive, mode):
     owner, member, credential, receives, read, now = receive
     assert owner.absorb()[0] == [1]
     backend = FakeTransport(torch.UntypedStorage(128), "host", mode)
+
+    class ReadLimits(FakeTransport):
+        max_bytes_per_post = 64 << 20
+        max_outstanding_bytes = 128 << 20
+
     session = rdma.RdmaReadSession(
         backend,
         RangePlan.pair(member, member),
         member,
         credential,
-        max_ranges_per_post=1,
-        max_range_bytes=1,
-        max_bytes_per_post=64 << 20,
-        max_outstanding_posts=4,
-        max_outstanding_bytes=128 << 20,
+        ReadLimits,
     )
     if mode == "before":
         now[0] += 16
@@ -317,7 +318,7 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda device: None)
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "transport test secret")
     domain = replace(
-        Domain.from_options(
+        PeerL1Config.from_options(
             {
                 "instance_id": "local",
                 "shared_secret_env": "PEER_L1_TEST_SECRET",
@@ -359,6 +360,9 @@ def test_rdma_pipeline_tracks_each_post_and_lease(receive, mode):
     owner, member, credential, receives, original, now = receive
 
     class Provider(FakeTransport):
+        max_ranges_per_post = 2
+        max_outstanding_bytes = 2
+
         def __init__(self):
             super().__init__(torch.UntypedStorage(128), "host")
             self.post_count = 0
@@ -378,11 +382,7 @@ def test_rdma_pipeline_tracks_each_post_and_lease(receive, mode):
         RangePlan.pair(member, member),
         member,
         credential,
-        max_ranges_per_post=2,
-        max_range_bytes=1,
-        max_bytes_per_post=1,
-        max_outstanding_posts=4,
-        max_outstanding_bytes=2,
+        Provider,
     )
     if mode == "half_lease":
         now[0] = read.lease_cutoff - 1.5
@@ -448,7 +448,7 @@ def test_full_rdma_queue_fails_request_without_endpoint_penalty(receive, monkeyp
     monkeypatch.setitem(transport.TRANSPORTS, "fake", lambda: BlockedTransport)
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda device: None)
     mover = rdma.RdmaReadMover(
-        Domain(host="127.0.0.1", credential=credential, rdma_transport="fake"),
+        PeerL1Config(host="127.0.0.1", credential=credential, rdma_transport="fake"),
         torch.UntypedStorage(128),
         member,
     )
@@ -494,16 +494,17 @@ def test_rdma_poll_backoff_grows_to_cap_and_resets_on_completion(receive):
             return False
 
     stop = PollWait()
+
+    class ReadLimits(FakeTransport):
+        max_outstanding_posts = 1
+        max_outstanding_bytes = 1
+
     session = rdma.RdmaReadSession(
         backend,
         RangePlan.pair(member, member),
         member,
         credential,
-        max_ranges_per_post=1,
-        max_range_bytes=1,
-        max_bytes_per_post=1,
-        max_outstanding_posts=1,
-        max_outstanding_bytes=1,
+        ReadLimits,
     )
     session.run(read, lambda: True, stop)
     assert not receives.poll().failed_recving

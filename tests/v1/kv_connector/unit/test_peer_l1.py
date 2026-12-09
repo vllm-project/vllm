@@ -66,7 +66,9 @@ def test_peer_replay_opt_in_is_accepted_for_readers_and_decode_owners(role, enab
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
         PeerL1Connector,
     )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Domain
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+        PeerL1Config,
+    )
 
     options = {"role": role}
     if enabled is not None:
@@ -76,7 +78,7 @@ def test_peer_replay_opt_in_is_accepted_for_readers_and_decode_owners(role, enab
         kv_role="kv_both",
         kv_connector_extra_config=options,
     )
-    assert Domain.from_options(options).role == role
+    assert PeerL1Config.from_options(options).role == role
     assert PeerL1Connector.requests_sliding_window_replay(config) is (enabled is True)
 
 
@@ -86,7 +88,9 @@ def test_peer_replay_opt_in_rejects_non_boolean_values(invalid):
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
         PeerL1Connector,
     )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Domain
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+        PeerL1Config,
+    )
 
     options = {"rebuild_sliding_window": invalid}
     config = KVTransferConfig(
@@ -97,7 +101,7 @@ def test_peer_replay_opt_in_rejects_non_boolean_values(invalid):
     with pytest.raises(ValueError, match="JSON boolean"):
         PeerL1Connector.requests_sliding_window_replay(config)
     with pytest.raises(ValueError, match="JSON boolean"):
-        Domain.from_options(options)
+        PeerL1Config.from_options(options)
 
 
 @pytest.mark.parametrize("scheduler_resources", [{"replay": True}], indirect=True)
@@ -111,7 +115,7 @@ def test_dsv4_replay_peer_grant_needs_only_compressed_history(scheduler_resource
 
     scheduler, manager, owners = scheduler_resources
     request = make_request("history-only", list(range(1027)), 256, sha256)
-    assert supported_groups(scheduler.cache) == scheduler.supported == (2,)
+    assert supported_groups(scheduler.kv_cache_config) == scheduler.supported == (2,)
     keys = [peer_key(make_block_hash_with_group_id(h, 2)) for h in request.block_hashes]
     owners[0].publish(keys, [1, 2, 3, 4])
     wait_until(lambda: scheduler._replica.query(keys)[:, 0].all())
@@ -332,6 +336,9 @@ def test_replica_snapshot_deltas_and_authoritative_full_key(owner_resources):
 
 
 def test_completion_watermark_waits_for_delayed_drafter_and_survives_empty_output():
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
+        PeerWorkerMetadata,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
         CompletionWatermark,
     )
@@ -340,18 +347,17 @@ def test_completion_watermark_waits_for_delayed_drafter_and_survives_empty_outpu
     watermark = CompletionWatermark()
     first, second = threading.Event(), threading.Event()
     # post_forward can run before the drafter's final fence even exists.
-    assert watermark.report() is None
+    assert not watermark.advance()
     watermark.record(1, first.is_set)
     watermark.record(2, second.is_set)
     second.set()
-    assert watermark.report() is None
+    assert not watermark.advance()
     first.set()
-    meta = watermark.report()
-    assert meta is not None
-    assert meta.completed_step == 2
+    assert watermark.advance() and watermark.completed_step == 2
+    meta = PeerWorkerMetadata(watermark.completed_step)
     output = KVConnectorOutput(kv_connector_worker_meta=meta)
     assert not output.is_empty()
-    assert watermark.report() is None
+    assert not watermark.advance()
 
 
 @pytest.mark.parametrize("pd_tokens,busy", [(0, False), (16, False), (16, True)])
@@ -381,7 +387,7 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
     from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 
     base, _, _ = scheduler_resources
-    config = deepcopy(base.config)
+    config = deepcopy(base.vllm_config)
     config.scheduler_config.disable_hybrid_kv_cache_manager = True
     config.kv_transfer_config = KVTransferConfig(
         kv_connector="MultiConnector",
@@ -402,7 +408,9 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
         },
     )
     cache = replace(
-        base.cache, kv_cache_groups=base.cache.kv_cache_groups[:1], hash_block_size=16
+        base.kv_cache_config,
+        kv_cache_groups=base.kv_cache_config.kv_cache_groups[:1],
+        hash_block_size=16,
     )
     manager = KVCacheManager(
         cache,
@@ -413,7 +421,7 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
     )
     connector = MultiConnector(config, KVConnectorRole.SCHEDULER, cache)
     connector.bind_kv_cache_manager(manager)
-    credential = base.domain.credential
+    credential = base.peer_config.credential
     with ExitStack() as stack:
         owner = NativeOwner(
             f"composed/{uuid4().hex}",
@@ -594,7 +602,7 @@ def test_peer_copy_ranges_with_unequal_pools(
         RangePlan,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-        Domain,
+        PeerL1Config,
         compatible,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transport import ReadState
@@ -606,7 +614,7 @@ def test_peer_copy_ranges_with_unequal_pools(
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     layout = KVCacheLayout[layout_name]
-    config = deepcopy(scheduler_resources[0].config)
+    config = deepcopy(scheduler_resources[0].vllm_config)
     config.cache_config.kv_cache_layout = layout_name
     spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.uint8)
     large = AttentionSpec(
@@ -646,8 +654,8 @@ def test_peer_copy_ranges_with_unequal_pools(
         for _, src_row, dst_row in rows:
             dst[dst_row].copy_(src[src_row])
 
-    domain = Domain(
-        instance_id="test", compatibility_id="weights", host="127.0.0.1", port=29000
+    domain = PeerL1Config(
+        instance_id="test", kv_compatibility_id="weights", host="127.0.0.1", port=29000
     )
 
     def describe(cache, rank):
@@ -659,7 +667,7 @@ def test_peer_copy_ranges_with_unequal_pools(
         )
 
     remote, local = describe(source, 1), describe(target, 0)
-    assert worker.validated_members([local, remote], rank=0, implicit=False)
+    assert worker.validated_members([local, remote], rank=0, derive_instance_id=False)
     remote = msgspec.json.decode(msgspec.json.encode(remote), type=PeerMemory)
     assert compatible(local, remote)
 
@@ -672,7 +680,7 @@ def test_peer_copy_ranges_with_unequal_pools(
     monkeypatch.setattr(worker.ops, "swap_blocks_batch", copy)
     plan = RangePlan.pair(remote, local)
     ipc = plan.ranges(rows)
-    worker.LoadStoreMover.copy(
+    worker.IpcCopier.copy(
         ByteRanges(
             ipc.source + src_backing.data_ptr(),
             ipc.target + dst_backing.data_ptr(),
@@ -683,6 +691,12 @@ def test_peer_copy_ranges_with_unequal_pools(
     dst_backing.copy_(original)
 
     class Provider:
+        max_ranges_per_post = 64
+        max_range_bytes = 101
+        max_bytes_per_post = 64 << 20
+        max_outstanding_posts = 4
+        max_outstanding_bytes = 128 << 20
+
         def prepare(self, ranges):
             assert ranges.sizes.max() <= 101
             return Batch(*ranges)
@@ -713,11 +727,7 @@ def test_peer_copy_ranges_with_unequal_pools(
         plan,
         remote,
         b"",
-        max_ranges_per_post=64,
-        max_range_bytes=101,
-        max_bytes_per_post=64 << 20,
-        max_outstanding_posts=4,
-        max_outstanding_bytes=128 << 20,
+        Provider,
     )
     session.run(read, lambda: True, threading.Event())
     assert receives.poll().failed_recving == set()
@@ -973,7 +983,7 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
             99,
             512,
             window=10,
-            credential=base.domain.credential,
+            credential=base.peer_config.credential,
         )
         stack.callback(owner.close)
         owner_member = PeerMemory(
@@ -981,11 +991,13 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
         )
         readers = []
         for rank in range(7):
-            config = deepcopy(base.config)
-            reader = policy.PeerScheduler(config, base.cache, (0, 1), window=10)
+            config = deepcopy(base.vllm_config)
+            reader = policy.PeerScheduler(
+                config, base.kv_cache_config, (0, 1), pin_window=10
+            )
             stack.callback(reader.close)
             manager = KVCacheManager(
-                base.cache,
+                base.kv_cache_config,
                 max_model_len=256,
                 enable_caching=True,
                 scheduler_block_size=16,
@@ -1003,7 +1015,9 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
                 {},
             )
             reader.handshake(
-                PeerHandshake([member, owner_member], credential=base.domain.credential)
+                PeerHandshake(
+                    [member, owner_member], credential=base.peer_config.credential
+                )
             )
             readers.append(reader)
         pending, keys = [], []
@@ -1083,7 +1097,7 @@ def test_mtp_lookahead_peer_hit_matches_local_five_group_hit(
     from vllm.v1.outputs import KVConnectorOutput
 
     scheduler, manager, owners = scheduler_resources
-    assert scheduler.config.num_hash_lookahead_tokens == 2
+    assert scheduler.vllm_config.num_hash_lookahead_tokens == 2
     init_none_hash(sha256)
     request = make_request(
         "mtp-prefix",
@@ -1099,7 +1113,9 @@ def test_mtp_lookahead_peer_hit_matches_local_five_group_hit(
     for block in manager.block_pool.blocks:
         if block.block_hash is None or block.block_hash_num_tokens is None:
             continue
-        group = scheduler.cache.kv_cache_groups[get_group_id(block.block_hash)]
+        group = scheduler.kv_cache_config.kv_cache_groups[
+            get_group_id(block.block_hash)
+        ]
         if block.block_hash_num_tokens % group.block_size == 0:
             keys.append(peer_key(block.block_hash))
             rows.append(block.block_id)
@@ -1512,7 +1528,7 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
 
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import description
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-        Domain,
+        PeerL1Config,
         Resolver,
     )
 
@@ -1524,7 +1540,7 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
     first.publish([key], [1])
     local = replace(a, instance_id="reader")
     resolver = Resolver(
-        Domain(instance_id="reader", seeds=(a.endpoint,), credential=auth), local
+        PeerL1Config(instance_id="reader", seeds=(a.endpoint,), credential=auth), local
     )
     try:
         resolver.refresh()
@@ -1572,8 +1588,8 @@ def test_resolver_rejects_incompatible_or_inconsistent_members(tcp_members, diff
     import msgspec
 
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-        Domain,
         Manifest,
+        PeerL1Config,
         Resolver,
     )
 
@@ -1597,7 +1613,8 @@ def test_resolver_rejects_incompatible_or_inconsistent_members(tcp_members, diff
     else:
         local = replace(local, **{difference: "incompatible"})
     resolver = Resolver(
-        Domain(instance_id="reader", seeds=(member.endpoint,), credential=auth), local
+        PeerL1Config(instance_id="reader", seeds=(member.endpoint,), credential=auth),
+        local,
     )
     try:
         resolver.refresh()
@@ -1617,7 +1634,7 @@ def test_resolver_replaces_epoch_without_releasing_the_new_owner_grant(
     now = [0.0]
     monkeypatch.setattr(registry, "monotonic", lambda: now[0])
     resolver = registry.Resolver(
-        registry.Domain(
+        registry.PeerL1Config(
             instance_id="reader", seeds=(member.endpoint,), credential=auth
         ),
         replace(member, instance_id="reader"),
@@ -1853,6 +1870,7 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
 
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transports.mori import (
         MoRISession,
+        MoRITransport,
     )
 
     session = rdma.RdmaReadSession(
@@ -1864,11 +1882,7 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
         RangePlan.pair(memory, memory),
         memory,
         credential,
-        max_ranges_per_post=64,
-        max_range_bytes=16 << 20,
-        max_bytes_per_post=64 << 20,
-        max_outstanding_posts=4,
-        max_outstanding_bytes=128 << 20,
+        MoRITransport,
     )
     thread = threading.Thread(target=session.run, args=(read, query, threading.Event()))
     thread.start()
@@ -2129,7 +2143,9 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
     from copy import deepcopy
     from dataclasses import replace
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Domain
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+        PeerL1Config,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
         memory_description,
         validated_members,
@@ -2138,14 +2154,16 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
     from vllm.v1.engine.utils import _apply_dp_identity_suffix
 
     base, _, _ = scheduler_resources
-    base.config.cache_config.kv_cache_layout = "BLHNC"
+    base.vllm_config.cache_config.kv_cache_layout = "BLHNC"
     cache = get_kv_cache_config_from_groups(
-        base.config, base.cache.kv_cache_groups, base.cache.num_blocks
+        base.vllm_config,
+        base.kv_cache_config.kv_cache_groups,
+        base.kv_cache_config.num_blocks,
     )
     members = []
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "identity test secret")
     for rank in range(2):
-        config = deepcopy(base.config)
+        config = deepcopy(base.vllm_config)
         config.parallel_config.data_parallel_size = 2
         config.parallel_config.data_parallel_rank = rank
         config.kv_transfer_config.engine_id = "engine_dp7"
@@ -2162,19 +2180,21 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
                 control_port=28500,
             )
         )
-        members.append(memory_description(config, cache, Domain.from_options(options)))
+        members.append(
+            memory_description(config, cache, PeerL1Config.from_options(options))
+        )
     if field is not None:
         members[1] = replace(
             members[1], **{field: "decode" if field == "role" else "different"}
         )
         with pytest.raises(ValueError):
-            validated_members(members, rank=0, implicit=not explicit)
+            validated_members(members, rank=0, derive_instance_id=not explicit)
         return
     assert members[0].endpoint != members[1].endpoint
     assert members[0].compatibility == members[1].compatibility
     assert members[0].hash_settings == members[1].hash_settings
     for rank in range(2):
-        agreed = validated_members(members, rank=rank, implicit=not explicit)
+        agreed = validated_members(members, rank=rank, derive_instance_id=not explicit)
         assert {m.instance_id for m in agreed} == {
             "deployment_dp7" if explicit else members[0].instance_id
         }
@@ -2661,7 +2681,7 @@ def native_dp_credential_rank(rank, rendezvous, endpoint_prefix):
         handshake = exchange_handshake(
             member,
             b"",
-            implicit=True,
+            derive_instance_id=True,
             group=dist.group.WORLD,
         )
         assert len(handshake.credential) == 32
@@ -2730,19 +2750,21 @@ def test_native_credential_bootstrap(case, request, tmp_path):
         )
 
         member = PeerMemory(0, "bootstrap", 37, "host", "geometry", 128, ((),), {})
-        first = exchange_handshake(member, b"", implicit=True)
-        second = exchange_handshake(member, b"", implicit=True)
+        first = exchange_handshake(member, b"", derive_instance_id=True)
+        second = exchange_handshake(member, b"", derive_instance_id=True)
         assert len(first.credential) == 32 and first.credential != second.credential
         configured = peer_key(b"configured secret")
         assert (
-            exchange_handshake(member, configured, implicit=False).credential
+            exchange_handshake(member, configured, derive_instance_id=False).credential
             == configured
         )
     elif case == "cross-instance":
-        from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Domain
+        from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+            PeerL1Config,
+        )
 
         with pytest.raises(ValueError, match="control_host requires shared_secret_env"):
-            Domain.from_options(
+            PeerL1Config.from_options(
                 {
                     "instance_id": "instance",
                     "kv_compatibility_id": "geometry",
@@ -2756,7 +2778,9 @@ def test_native_credential_bootstrap(case, request, tmp_path):
         from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
             PeerHandshake,
         )
-        from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Domain
+        from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+            PeerL1Config,
+        )
         from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import (
             PeerScheduler,
         )
@@ -2768,23 +2792,27 @@ def test_native_credential_bootstrap(case, request, tmp_path):
         from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
         base, _, _ = scheduler_resources
-        block_size, hash_size = resolve_kv_cache_block_sizes(base.cache, base.config)
+        block_size, hash_size = resolve_kv_cache_block_sizes(
+            base.kv_cache_config, base.vllm_config
+        )
         manager = KVCacheManager(
-            base.cache,
-            max_model_len=base.config.model_config.max_model_len,
+            base.kv_cache_config,
+            max_model_len=base.vllm_config.model_config.max_model_len,
             enable_caching=True,
             scheduler_block_size=block_size,
             hash_block_size=hash_size,
         )
-        peer = PeerScheduler(base.config, base.cache, base.supported)
+        peer = PeerScheduler(base.vllm_config, base.kv_cache_config, base.supported)
         peer.bind(manager)
         from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 
-        base.config.cache_config.kv_cache_layout = "BLHNC"
+        base.vllm_config.cache_config.kv_cache_layout = "BLHNC"
         cache = get_kv_cache_config_from_groups(
-            base.config, base.cache.kv_cache_groups, base.cache.num_blocks
+            base.vllm_config,
+            base.kv_cache_config.kv_cache_groups,
+            base.kv_cache_config.num_blocks,
         )
-        local = memory_description(base.config, cache, Domain())
+        local = memory_description(base.vllm_config, cache, PeerL1Config())
         try:
             if not with_credential:
                 with pytest.raises(
@@ -2792,9 +2820,9 @@ def test_native_credential_bootstrap(case, request, tmp_path):
                 ):
                     peer.handshake(PeerHandshake([local]))
                 return
-            metadata = exchange_handshake(local, b"", implicit=True)
+            metadata = exchange_handshake(local, b"", derive_instance_id=True)
             peer.handshake(metadata)
-            assert peer.domain.credential == metadata.credential
+            assert peer.peer_config.credential == metadata.credential
             with pytest.raises(ConnectionError, match="unauthorized"):
                 native.description(local.endpoint, local.epoch, members=True)
             public = native.description(
@@ -3047,8 +3075,8 @@ def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
     import msgspec
 
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-        Domain,
         Manifest,
+        PeerL1Config,
         Resolver,
     )
 
@@ -3062,7 +3090,7 @@ def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
     )
     local = replace(old, instance_id="reader")
     resolver = Resolver(
-        Domain(
+        PeerL1Config(
             instance_id="reader", seeds=(old.endpoint, member.endpoint), credential=auth
         ),
         local,
@@ -3282,10 +3310,10 @@ def test_cold_or_bypassed_match_bounds_key_construction(
     request = make_request(
         "cold",
         list(range(36865)),
-        reader.hash_size,
+        reader.hash_block_size,
         sha256,
         sampling_params=SamplingParams(max_tokens=2, skip_reading_prefix_cache=skip),
-        num_hash_lookahead_tokens=reader.config.num_hash_lookahead_tokens,
+        num_hash_lookahead_tokens=reader.vllm_config.num_hash_lookahead_tokens,
     )
     assert request.skip_reading_external_kv == skip
     assert reader._replica is not None
@@ -3393,7 +3421,7 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
 
     base, _, _ = scheduler_resources
     monkeypatch.setattr(policy, "monotonic", clock)
-    auth = base.domain.credential
+    auth = base.peer_config.credential
     request = make_request("rpc-deadline", list(range(129)), 4, sha256)
     with ExitStack() as stack:
         sources = [
@@ -3402,10 +3430,10 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
         ]
         for owner in sources:
             stack.callback(owner.close)
-        reader = policy.PeerScheduler(base.config, base.cache, (0, 1))
+        reader = policy.PeerScheduler(base.vllm_config, base.kv_cache_config, (0, 1))
         stack.callback(reader.close)
         manager = KVCacheManager(
-            base.cache,
+            base.kv_cache_config,
             max_model_len=256,
             enable_caching=True,
             scheduler_block_size=16,

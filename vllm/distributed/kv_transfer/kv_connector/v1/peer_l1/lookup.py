@@ -154,6 +154,7 @@ class ExternalKVCacheLookup:
                     block_hashes, max_length, num_request_tokens
                 )
             else:
+                # The verified full group only needs a slot for its reconstructed table.
                 blocks, length = ([],), max_length
             return length, tuple(
                 tuple(block_hashes[stride - 1 : length // self._hash_size : stride])

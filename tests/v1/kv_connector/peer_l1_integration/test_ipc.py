@@ -23,7 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     peer_key,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
-    LoadStoreMover,
+    IpcCopier,
     exchange_handshake,
 )
 
@@ -49,7 +49,9 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         ((),),
         {peer: storage._share_cuda_() for peer in range(world) if peer != rank},
     )
-    handshake = exchange_handshake(local, b"", implicit=True, group=dist.group.WORLD)
+    handshake = exchange_handshake(
+        local, b"", derive_instance_id=True, group=dist.group.WORLD
+    )
     cleanup = CleanupQueue(credential=handshake.credential)
     owner = NativeOwner(
         local.endpoint, local.epoch, 32, window=16, credential=handshake.credential
@@ -62,7 +64,7 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         for peer in peers
     ]
     stream = torch.cuda.Stream(priority=-1)
-    mover = LoadStoreMover(cleanup, stream)
+    mover = IpcCopier(cleanup, stream)
     keys = [peer_key(bytes([i])) for i in range(1, 9)]
     owner.publish(keys, list(range(1, 9)))
     outsider = CleanupQueue()
@@ -151,7 +153,7 @@ def _descriptor_rank(rank):
         assert owner.absorb()[0] == [1]
         source = torch.arange(8193, device="cuda", dtype=torch.int64)
         target = torch.full_like(source, -1)
-        mover = LoadStoreMover(cleanup, stream)
+        mover = IpcCopier(cleanup, stream)
         transfer = mover.submit(
             [grant],
             ByteRanges.from_rows(

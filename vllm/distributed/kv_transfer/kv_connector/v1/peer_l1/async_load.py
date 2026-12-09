@@ -5,7 +5,6 @@
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from enum import StrEnum
 from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -14,7 +13,7 @@ from vllm.logger import init_logger
 
 from .data import CopyJob, PeerWorkerMetadata
 from .session import Grant
-from .stats import PeerL1Stats
+from .stats import PeerL1Stats, ReadFailure
 
 if TYPE_CHECKING:
     from .rdma import RdmaReadSession
@@ -25,16 +24,6 @@ logger = init_logger(__name__)
 
 # Rate-limit repeated failures for one owner and reason.
 _FAILURE_LOG_INTERVAL_S = 60
-
-
-class ReadFailure(StrEnum):
-    EXCEPTION = "exception"
-    OWNER_CHANGED = "owner_changed"
-    CANCELLED = "cancelled"
-    QUEUE_FULL = "queue_full"
-    DEADLINE_BEFORE_POST = "deadline_before_post"
-    DEADLINE_AFTER_POST = "deadline_after_post"
-    STATUS_FAILED = "status_failed"
 
 
 _LOCAL_FAILURES = {
@@ -226,61 +215,70 @@ class AsyncReceives:
             if not terminal:
                 continue
             if not read.reported:
-                result.finished_recving.add(read.job.request_id)
-                if failed:
-                    result.failed_recving.add(read.job.request_id)
-                    reason = read.failure_reason or ReadFailure.EXCEPTION
-                    if reason not in _LOCAL_FAILURES:
-                        self.failed_peers.add(read.job.grant.endpoint)
-                    key = read.job.grant.endpoint, reason
-                    now = monotonic()
-                    if (
-                        now - self._failure_logs.get(key, float("-inf"))
-                        >= _FAILURE_LOG_INTERVAL_S
-                    ):
-                        logger.info(
-                            "Peer L1 RDMA receive failed owner=%s reason=%s; "
-                            "recomputing request",
-                            *key,
-                        )
-                        self._failure_logs[key] = now
-                else:
-                    endpoint = read.job.grant.endpoint
-                    self.successful_peers[endpoint] = max(
-                        self.successful_peers.get(endpoint, float("-inf")),
-                        read.job.grant.acquired_before,
-                    )
-                if self.stats is not None:
-                    self.stats.inc("worker_rdma_reads", int(read.submitted))
-                    role = (
-                        read.job.memory.role if read.job.memory is not None else "full"
-                    )
-                    self.stats.inc(
-                        "worker_copy_bytes",
-                        read.num_bytes,
-                        transport="rdma",
-                        owner_role=role,
-                    )
-                    if failed:
-                        self.stats.inc(
-                            "worker_rdma_failures", reason=reason, owner_role=role
-                        )
-                if not drained:
-                    self.quarantined[identity] = tuple(
-                        sorted({target for _, _, target in read.job.blocks})
-                    )
-                    read.quarantined = True
-                read.reported = True
+                self._report(result, identity, read, failed, drained)
             if drained:
-                if not read.released:
-                    self.release(read.job.grant, not (failed or read.request_finished))
-                    read.released = True
-                if read.quarantined:
-                    self.drained.add(identity)
-                if self.retire is not None:
-                    self.retire(identity)
-                del self.reads[identity]
+                self._retire(identity, read, failed)
         return result
+
+    def _report(
+        self,
+        result: KVConnectorTransferResults,
+        identity: str,
+        read: AsyncRead,
+        failed: bool,
+        drained: bool,
+    ) -> None:
+        result.finished_recving.add(read.job.request_id)
+        if failed:
+            result.failed_recving.add(read.job.request_id)
+            reason = read.failure_reason or ReadFailure.EXCEPTION
+            if reason not in _LOCAL_FAILURES:
+                self.failed_peers.add(read.job.grant.endpoint)
+            key = read.job.grant.endpoint, reason
+            now = monotonic()
+            if (
+                now - self._failure_logs.get(key, float("-inf"))
+                >= _FAILURE_LOG_INTERVAL_S
+            ):
+                logger.info(
+                    "Peer L1 RDMA receive failed owner=%s reason=%s; "
+                    "recomputing request",
+                    *key,
+                )
+                self._failure_logs[key] = now
+        else:
+            endpoint = read.job.grant.endpoint
+            self.successful_peers[endpoint] = max(
+                self.successful_peers.get(endpoint, float("-inf")),
+                read.job.grant.acquired_before,
+            )
+        if self.stats is not None:
+            self.stats.inc("worker_rdma_reads", int(read.submitted))
+            role = read.job.memory.role if read.job.memory is not None else "full"
+            self.stats.inc(
+                "worker_copy_bytes",
+                read.num_bytes,
+                transport="rdma",
+                owner_role=role,
+            )
+            if failed:
+                self.stats.inc("worker_rdma_failures", reason=reason, owner_role=role)
+        if not drained:
+            self.quarantined[identity] = tuple(
+                sorted({target for _, _, target in read.job.blocks})
+            )
+            read.quarantined = True
+        read.reported = True
+
+    def _retire(self, identity: str, read: AsyncRead, failed: bool) -> None:
+        if not read.released:
+            self.release(read.job.grant, not (failed or read.request_finished))
+            read.released = True
+        if read.quarantined:
+            self.drained.add(identity)
+        if self.retire is not None:
+            self.retire(identity)
+        del self.reads[identity]
 
     def metadata(self, step: int) -> PeerWorkerMetadata:
         """Consume transfer-scoped quarantine and drain updates for the scheduler."""

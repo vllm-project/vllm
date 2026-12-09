@@ -37,7 +37,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .data import PeerHandshake, PeerMetadata
-from .registry import Domain, rebuild_sliding_window_enabled
+from .registry import PeerL1Config, rebuild_sliding_window_enabled
 from .scheduler import PeerScheduler
 from .stats import PeerL1PromMetrics, PeerL1Stats
 from .worker import PeerWorker
@@ -100,14 +100,13 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
-        stats = (
-            self._scheduler.get_stats()
-            if self._scheduler
-            else self._worker.get_stats()
-            if self._worker
-            else None
-        )
-        return stats if stats is not None and not stats.is_empty() else None
+        if self._scheduler:
+            stats = self._scheduler.get_stats()
+        elif self._worker:
+            stats = self._worker.get_stats()
+        else:
+            return None
+        return stats if not stats.is_empty() else None
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
@@ -137,7 +136,9 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
                 "Peer L1 requires a MoE model: vLLM removes the worker DP "
                 "group for independent dense-model ranks"
             )
-        domain = Domain.from_options(self._kv_transfer_config.kv_connector_extra_config)
+        peer_config = PeerL1Config.from_options(
+            self._kv_transfer_config.kv_connector_extra_config
+        )
         parallel = vllm_config.parallel_config
         if (
             parallel.tensor_parallel_size != 1
@@ -153,8 +154,8 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         if self._kv_transfer_config.kv_role != "kv_both":
             raise ValueError("Peer L1 requires kv_role=kv_both")
         if (
-            domain.instance_id
-            and domain.role != "decode"
+            peer_config.instance_id
+            and peer_config.role != "decode"
             and self._kv_transfer_config.kv_load_failure_policy != "recompute"
         ):
             raise ValueError(
@@ -166,10 +167,12 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         self._worker: PeerWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             self._scheduler = PeerScheduler(
-                vllm_config, kv_cache_config, supported, domain=domain
+                vllm_config, kv_cache_config, supported, peer_config=peer_config
             )
         else:
-            self._worker = PeerWorker(vllm_config, kv_cache_config, domain=domain)
+            self._worker = PeerWorker(
+                vllm_config, kv_cache_config, peer_config=peer_config
+            )
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         super().bind_kv_cache_manager(kv_cache_manager)
@@ -186,7 +189,7 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         assert self._worker is not None
-        return self._worker.handshake()
+        return self._worker.get_handshake_metadata()
 
     def set_engine_wakeup(self, callback: Callable[[], None]) -> None:
         assert self._scheduler is not None
@@ -237,13 +240,13 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         assert self._worker is not None
-        self._worker.register(kv_caches)
+        self._worker.register_kv_caches(kv_caches)
 
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         assert self._worker is not None
         meta = self._get_connector_metadata()
         assert isinstance(meta, PeerMetadata)
-        self._worker.load(meta)
+        self._worker.start_load_kv(meta)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
@@ -265,17 +268,17 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         assert self._worker is not None
         meta = self._get_connector_metadata()
         assert isinstance(meta, PeerMetadata)
-        self._worker.save(meta)
+        self._worker.wait_for_save(meta)
 
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self._worker is not None
-        return self._worker.report()
+        return self._worker.build_connector_worker_meta()
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         assert self._worker is not None
-        return self._worker.transfer_results(finished_req_ids)
+        return self._worker.get_transfer_results(finished_req_ids)
 
     def shutdown(self) -> None:
         if self._scheduler is not None:

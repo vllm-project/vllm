@@ -19,8 +19,8 @@ from .stats import PeerL1Stats
 @dataclass(slots=True)
 class _Idle:
     block: KVCacheBlock
-    key: bytes
-    hint: bytes
+    block_hash: bytes
+    peer_key: bytes
 
 
 class DecodeCacheOrder:
@@ -70,23 +70,23 @@ class DecodeCacheOrder:
             self._under_pressure = False
         if not self._under_pressure:
             return [False] * len(blocks)
-        keys, hint_keys = [], []
+        keys, peer_keys = [], []
         for block in blocks:
             assert block.block_hash is not None
             keys.append(block.block_hash)
             previous = self._idle.get(block.block_id)
-            hint_keys.append(
-                previous.hint
-                if previous is not None and previous.key == block.block_hash
+            peer_keys.append(
+                previous.peer_key
+                if previous is not None and previous.block_hash == block.block_hash
                 else peer_key(block.block_hash)
             )
-        hints = self.query(hint_keys)
-        if hints is None:
+        has_prefill_copy = self.query(peer_keys)
+        if has_prefill_copy is None:
             flags = [False] * len(blocks)
         else:
-            flags = [bool(value) for value in hints]
+            flags = [bool(value) for value in has_prefill_copy]
         for block, key, redundant, hint in zip(
-            blocks, keys, flags, hint_keys, strict=True
+            blocks, keys, flags, peer_keys, strict=True
         ):
             self.forget(block)
             entry = _Idle(block, key, hint)
@@ -103,11 +103,13 @@ class DecodeCacheOrder:
         """Move free candidates to the tail after their prefill copies disappear."""
         queue = self.pool.free_block_queue
         batch = list(islice(self._candidates.values(), self.scan_blocks))
-        hints = self.query([entry.hint for entry in batch]) if batch else []
+        has_prefill_copy = (
+            self.query([entry.peer_key for entry in batch]) if batch else []
+        )
         self.stats.inc("decode_order_rows", action="scanned", value=len(batch))
-        if hints is None:
+        if has_prefill_copy is None:
             return
-        for entry, present in zip(batch, hints, strict=True):
+        for entry, present in zip(batch, has_prefill_copy, strict=True):
             block = entry.block
             # A row can be reused and freed again under the same block ID.
             # Only the exact record from this free period may move it.
@@ -116,7 +118,7 @@ class DecodeCacheOrder:
             if (
                 block.ref_cnt
                 or block.next_free_block is None
-                or block.block_hash != entry.key
+                or block.block_hash != entry.block_hash
             ):
                 self.forget(block)
                 continue

@@ -29,11 +29,7 @@ class ReadBatch(Protocol):
         ...
 
     def quiesced(self) -> bool:
-        """Prove no future DMA without waiting, from either worker thread.
-
-        Return false on lock contention; synchronize status-handle release
-        with the same lock used by status queries.
-        """
+        """Return True once no further DMA can touch this batch."""
         ...
 
 

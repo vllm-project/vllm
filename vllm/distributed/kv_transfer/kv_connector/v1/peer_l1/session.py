@@ -119,8 +119,11 @@ class NativeOwnerChannel:
         *,
         lease_s: float | None = None,
     ):
-        self.endpoint, self.epoch, self.reader = endpoint, epoch, reader
-        self.cleanup, self.timeout_ms = cleanup, timeout_ms
+        self.endpoint = endpoint
+        self.epoch = epoch
+        self.reader = reader
+        self.cleanup = cleanup
+        self.timeout_ms = timeout_ms
         self.lease_s = lease_s
         self._sequence = 0
         self._lib = library()
@@ -163,33 +166,31 @@ class NativeOwnerChannel:
         if sequence is None:
             self._sequence += 1
             sequence = self._sequence
-        seq = sequence
-        op = (
-            (
+        if defer:
+            op = (
                 Operation.ACQUIRE_DEFERRED_LEASED
                 if self.lease_s is not None
                 else Operation.ACQUIRE_DEFERRED
             )
-            if defer
-            else (
+        else:
+            op = (
                 Operation.ACQUIRE_LEASED
                 if self.lease_s is not None
                 else Operation.ACQUIRE_EXACT
             )
-        )
         n, out = self._rpc(
-            op, seq, keys, self.timeout_ms if timeout_ms is None else timeout_ms
+            op, sequence, keys, self.timeout_ms if timeout_ms is None else timeout_ms
         )
         if n == CONTROL_REPLY_WORDS and out[0] <= CONTROL_REPLY_BASE:
             generation = CONTROL_REPLY_BASE - int(out[0])
             if out[1] == GRANT_GATED:
                 raise OwnerGated()
             if out[1] == GRANT_QUEUED:
-                raise OwnerDeferred(generation, seq, started)
+                raise OwnerDeferred(generation, sequence, started)
             raise OwnerBusy(generation, int(out[1]))
         if n != len(keys):
             if n == RpcResult.FAILED:
-                self.cancel_unsubmitted(seq)
+                self.cancel_unsubmitted(sequence)
             if n in (RpcResult.FAILED, RpcResult.EPOCH_CHANGED):
                 raise OwnerTransportError(epoch_changed=n == RpcResult.EPOCH_CHANGED)
             return None
@@ -197,7 +198,7 @@ class NativeOwnerChannel:
             endpoint=self.endpoint,
             epoch=self.epoch,
             reader=self.reader,
-            sequence=seq,
+            sequence=sequence,
             rows=tuple(int(row) for row in out[:n]),
             acquired_before=started,
             lease_s=self.lease_s,

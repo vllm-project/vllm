@@ -529,13 +529,13 @@ def test_prefill_accepts_decode_owners_and_reports_read_failures(
 def decode_prefill_peer(scheduler_resources, tcp_members, monkeypatch, request):
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "deployment secret")
     base, _, _ = scheduler_resources
-    cache = replace(base.cache, num_blocks=getattr(request, "param", 32))
+    cache = replace(base.kv_cache_config, num_blocks=getattr(request, "param", 32))
     create, publish, _, _, replace_member = tcp_members
     source, member = create(window=512)
     reserved, local = create(epoch=991, window=512)
     reserved.close()
     local = replace_member(local, instance_id="decode", role="decode")
-    config = deepcopy(base.config)
+    config = deepcopy(base.vllm_config)
     config.kv_transfer_config.kv_connector_extra_config.update(
         role="decode",
         instance_id="decode",
@@ -749,7 +749,7 @@ def test_default_decode_capacity_covers_a_long_multigroup_prefix(scheduler_resou
     from tests.v1.kv_connector.unit.hybrid_cache_utils import hybrid_cache_config
 
     base, _, _ = scheduler_resources
-    config = deepcopy(base.config)
+    config = deepcopy(base.vllm_config)
     config.model_config.max_model_len = 131072
     config.kv_transfer_config.kv_connector_extra_config["role"] = "decode"
     cache = hybrid_cache_config(44000)
@@ -814,7 +814,7 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
     )
     request = make_request("window-budget", list(range(limit + 1)), size, sha256)
     with ExitStack() as stack:
-        auth = base.domain.credential
+        auth = base.peer_config.credential
         source = NativeOwner(
             f"window-budget/{uuid4().hex}",
             1,
@@ -825,7 +825,7 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
         )
         stack.callback(source.close)
         reader = PeerScheduler(
-            base.config, cache, tuple(range(len(groups))), window=512
+            base.vllm_config, cache, tuple(range(len(groups))), pin_window=512
         )
         stack.callback(reader.close)
         manager = KVCacheManager(

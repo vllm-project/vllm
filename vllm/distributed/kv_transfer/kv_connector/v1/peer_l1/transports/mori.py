@@ -49,7 +49,9 @@ class MoRISession:
     """
 
     def __init__(self, wrapper: Any, session: Any, memory: Any):
-        self.wrapper, self.session, self.memory = wrapper, session, memory
+        self.wrapper = wrapper
+        self.session = session
+        self.memory = memory
 
     def prepare(self, ranges: ByteRanges) -> MoRIBatch:
         from mori import cpp

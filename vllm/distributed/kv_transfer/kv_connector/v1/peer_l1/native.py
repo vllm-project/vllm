@@ -49,16 +49,11 @@ RETIRE_PINNED = 1
 RETIRE_TAKE_REFERENCE = 2
 
 
-# Must match AbsorbAction in native/wire.h.
-class AbsorbAction(IntEnum):
-    TOUCH = 1
-    FREE = 2
-    RETURN_WITHHELD = 3
-    FREE_SERVED = 4
-
-
-# The four result lists follow consecutive native codes starting at TOUCH.
-_FIRST_ABSORB_ACTION = AbsorbAction.TOUCH.value
+# Must match AbsorbAction in native/wire.h, in the same order as AbsorbActions.
+ABSORB_TOUCH = 1
+ABSORB_FREE = 2
+ABSORB_RETURN_WITHHELD = 3
+ABSORB_FREE_SERVED = 4
 
 # Control reply format in native/wire.h (kControlReplyWords through kGrantGated).
 CONTROL_REPLY_WORDS = 2
@@ -100,6 +95,8 @@ _NO_LIMIT = (1 << 64) - 1
 _BULK_ABSORB_WORDS = 512
 # The native fast path encodes eligible peers in one uint64.
 _PEER_MASK_BITS = 64
+# Empty absorbs need a valid zero-length range for the native owner.
+_EMPTY_ROWS = np.frombuffer(b"", dtype=np.int64)
 
 
 @lru_cache(maxsize=1)
@@ -274,7 +271,8 @@ class NativeOwner:
             raise ValueError("Initial window must be between zero and pin_window")
         if protected_cap is not None and protected_cap < 0:
             raise ValueError("Protected capacity must be nonnegative")
-        self.endpoint, self.epoch = endpoint, epoch
+        self.endpoint = endpoint
+        self.epoch = epoch
         self._lib = library()
         # Per-row publication flags followed by the deferred-grants-queued byte.
         self._published = bytearray(rows + 1)
@@ -362,7 +360,7 @@ class NativeOwner:
             raise ValueError("Free block count must be nonnegative")
         if in_use_rows is None:
             self.deferred_rows()
-        in_use = np.asarray(in_use_rows or (), dtype=np.int64)
+        in_use = np.asarray(in_use_rows, dtype=np.int64) if in_use_rows else _EMPTY_ROWS
         n = self._lib.l1_owner_absorb(
             self._handle,
             self._absorbed.ctypes.data,
@@ -376,16 +374,19 @@ class NativeOwner:
         self._deferred_snapshot = 0
         if n < _BULK_ABSORB_WORDS:
             result = AbsorbActions([], [], [], [])
+            if n == 0:
+                return result
             words = iter(self._absorbed[:n].tolist())
             for action, row in zip(words, words):
-                result[action - _FIRST_ABSORB_ACTION].append(row)
+                result[action - ABSORB_TOUCH].append(row)
             return result
-        actions, rows = self._absorbed[:n].reshape(-1, 2).T
+        actions = self._absorbed[:n:2]
+        rows = self._absorbed[1:n:2]
         return AbsorbActions(
-            rows[actions == AbsorbAction.TOUCH].tolist(),
-            rows[actions == AbsorbAction.FREE].tolist(),
-            rows[actions == AbsorbAction.RETURN_WITHHELD].tolist(),
-            rows[actions == AbsorbAction.FREE_SERVED].tolist(),
+            rows[actions == ABSORB_TOUCH].tolist(),
+            rows[actions == ABSORB_FREE].tolist(),
+            rows[actions == ABSORB_RETURN_WITHHELD].tolist(),
+            rows[actions == ABSORB_FREE_SERVED].tolist(),
         )
 
     @property
@@ -414,7 +415,7 @@ class NativeOwner:
         return dict(
             zip(
                 (entry[0] for entry in self.stat_schema),
-                map(int, self._stats),
+                self._stats.tolist(),
                 strict=True,
             )
         )

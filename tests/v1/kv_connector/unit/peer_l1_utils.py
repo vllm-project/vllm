@@ -198,7 +198,7 @@ def scheduler_resources(tmp_path, request):
         config,
         cache,
         supported_groups(cache),
-        window=settings.get("pin_window", 512 if large else 2),
+        pin_window=settings.get("pin_window", 512 if large else 2),
         pin_cap=settings.get("pin_cap", 4096),
     )
     from vllm.utils.hashing import sha256
@@ -216,7 +216,7 @@ def scheduler_resources(tmp_path, request):
             f"vllm-peer-l1/large/{uuid4().hex}",
             rank,
             cache.num_blocks,
-            window=scheduler.window,
+            window=scheduler.pin_window,
             pin_cap=scheduler.pin_cap,
             credential=peer_key(b"scheduler"),
         )
@@ -263,13 +263,13 @@ def adaptive_peer(scheduler_resources):
     with ExitStack() as stack:
 
         def create(free, maximum, *, max_model_len=1024, watermark=0.0, **options):
-            config = deepcopy(base.config)
+            config = deepcopy(base.vllm_config)
             config.model_config.max_model_len = max_model_len
             config.kv_transfer_config.kv_connector_extra_config.update(options)
             cache = KVCacheConfig(
                 free + 1,
                 [],
-                [base.cache.kv_cache_groups[0]],
+                [base.kv_cache_config.kv_cache_groups[0]],
                 hash_block_size=16,
                 cache_hit_alignment_tokens=16,
             )
@@ -281,7 +281,7 @@ def adaptive_peer(scheduler_resources):
                 scheduler_block_size=16,
                 hash_block_size=16,
             )
-            peer = PeerScheduler(config, cache, (0,), window=maximum)
+            peer = PeerScheduler(config, cache, (0,), pin_window=maximum)
             stack.callback(peer.close)
             peer.bind(manager)
             member = PeerMemory(
@@ -297,7 +297,9 @@ def adaptive_peer(scheduler_resources):
                     "role", "full"
                 ),
             )
-            peer.handshake(PeerHandshake([member], credential=base.domain.credential))
+            peer.handshake(
+                PeerHandshake([member], credential=base.peer_config.credential)
+            )
             channel = NativeOwnerChannel(member.endpoint, 19, 91, peer._cleanup)
             return peer, manager, channel
 
@@ -450,7 +452,7 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
             prompt_tokens=1024,
             num_blocks=None,
         ):
-            config = deepcopy(base.config)
+            config = deepcopy(base.vllm_config)
             if flash:
                 config = VllmConfig(
                     model_config=config.model_config,
@@ -478,9 +480,9 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
                 shared_secret_env="PEER_L1_TEST_SECRET",
             )
             cache = (
-                base.cache
+                base.kv_cache_config
                 if num_blocks is None
-                else replace(base.cache, num_blocks=num_blocks)
+                else replace(base.kv_cache_config, num_blocks=num_blocks)
             )
             config.cache_config.num_gpu_blocks = cache.num_blocks
             scheduler = Scheduler(

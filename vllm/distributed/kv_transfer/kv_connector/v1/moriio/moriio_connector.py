@@ -96,7 +96,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_pd_replay import
     PDReplayRetention,
     get_pd_replay_storage_allowance,
     pd_replay_retention_enabled,
-    supports_pd_replay,
+    validate_pd_replay_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping import (
     MoRIIOWriteTPMapping,
@@ -357,15 +357,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         if pd_replay_retention_enabled(self.kv_transfer_config):
             if not vllm_config.cache_config.enable_prefix_caching:
                 raise ValueError("PD replay retention requires prefix caching")
-            if any(
-                not supports_pd_replay(g.manager_cls)
-                or not g.enable_kv_transfer
-                or g.host_resident
-                for g in kv_cache_config.kv_cache_groups
-            ):
-                raise ValueError(
-                    "PD replay retention requires transferable full attention "
-                    "or plain SlidingWindowManager groups"
+            for group in kv_cache_config.kv_cache_groups:
+                validate_pd_replay_group(
+                    group.manager_cls,
+                    transferable=group.enable_kv_transfer and not group.host_resident,
                 )
             if (
                 vllm_config.parallel_config.decode_context_parallel_size != 1
@@ -985,7 +980,7 @@ class MoRIIOConnectorScheduler:
         if self.pd_replay is not None:
             source = self.pd_replay.source(request)
             return max(
-                min(num_prompt_tokens - 1, source["computed_tokens"])
+                min(num_prompt_tokens - 1, source.computed_tokens)
                 - num_computed_tokens,
                 0,
             ), False

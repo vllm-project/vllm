@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Peer L1 operator counters and latest per-engine gauges."""
 
+from enum import StrEnum
 from itertools import product
 from typing import Any
 
@@ -15,15 +16,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 
 Definitions = dict[str, tuple[str, dict[str, tuple[str, ...]]]]
 
-RDMA_FAILURE_REASONS = (
-    "deadline_before_post",
-    "deadline_after_post",
-    "status_failed",
-    "exception",
-    "queue_full",
-    "owner_changed",
-    "cancelled",
-)
+
+class ReadFailure(StrEnum):
+    DEADLINE_BEFORE_POST = "deadline_before_post"
+    DEADLINE_AFTER_POST = "deadline_after_post"
+    STATUS_FAILED = "status_failed"
+    EXCEPTION = "exception"
+    QUEUE_FULL = "queue_full"
+    OWNER_CHANGED = "owner_changed"
+    CANCELLED = "cancelled"
+
+
+RDMA_FAILURE_REASONS = tuple(reason.value for reason in ReadFailure)
 OWNER_ROLES = ("full", "decode")
 TRANSPORT_LABELS: dict[str, tuple[str, ...]] = {
     "transport": ("ipc", "rdma"),
@@ -84,6 +88,8 @@ GAUGES: Definitions = {
 
 def stat_key(name: str, labels: dict[str, str], definitions: Definitions) -> str:
     _, vocabulary = definitions[name]
+    if not vocabulary and not labels:
+        return name
     if labels.keys() != vocabulary.keys() or any(
         value not in vocabulary[label] for label, value in labels.items()
     ):
