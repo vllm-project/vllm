@@ -126,6 +126,3 @@ class CopyEngine(ABC):
     @abstractmethod
     def new_batch(self, num_ops: int) -> CopyBatch:
         """Allocate descriptor storage for at least `num_ops` copies."""
-
-    def close(self) -> None:  # noqa: B027 (optional by design)
-        """Release this engine's transport resources."""
