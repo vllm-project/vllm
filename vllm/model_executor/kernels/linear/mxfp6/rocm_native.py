@@ -1,0 +1,452 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Native MXFP6 (OCP MX E2M3 / E3M2) weight linear for AMD CDNA4 (gfx950).
+
+gfx950 converts one 32-element MXFP6 block (32 packed 6-bit codes in six
+dwords) with its E8M0 scale to bf16 in a single instruction
+(`v_cvt_scalef32_pk32_bf16_{fp6,bf6}`), so the kernels stream the 6-bit
+weight and convert in registers.
+
+Storage keeps each block as the checkpoint's 24 bytes (code i at bits
+6i..6i+5), i.e. three int64, arranged in tiles of 16 rows x 256 k:
+[N/16, K/256, 3 j, 16 row, 8 block] int64 (int64 j of each block in plane j),
+so a wavefront's load of one plane of a tile is a contiguous 1 KB. N is
+padded to a multiple of 64 and K to 256 with zero codes; scales stay raw.
+
+M <= 256 runs an MFMA kernel that converts the weight tile to bf16 in
+registers; larger M dequantizes the weight once and calls the platform GEMM.
+"""
+
+import torch
+
+from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
+    OCP_MX_BLOCK_SIZE,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+)
+from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
+from vllm.triton_utils import gl, gluon, triton
+from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import direct_register_custom_op
+
+from .base import MxFp6LinearKernel, MxFp6LinearLayerConfig
+
+cdna4 = gl.amd.cdna4
+
+_N_ALIGN = 64
+_K_ALIGN = 256
+_MFMA_MAX_M = 256
+
+
+@gluon.jit
+def _scale(ws):
+    """E8M0 byte s -> fp32 2^(s - 127)."""
+    return (ws.to(gl.int32) << 23).to(gl.float32, bitcast=True)
+
+
+# The pk32 conversion reads a 6-dword source tuple and writes a 16-dword
+# result tuple, which inline asm operands cannot express, so both go through
+# fixed (clobbered) registers. The s_nops cover the cvt_scale forwarding
+# hazard, which the compiler cannot see through inline asm.
+_CONS_BF16 = gl.constexpr(
+    ",".join(["=v"] * 16 + ["v"] * 8 + [f"~{{v{i}}}" for i in range(22)])
+)
+
+
+@gluon.jit
+def _cvt_bf16(w0, w1, w2, scale, FMT: gl.constexpr):
+    """One block (three int64) -> 16 bf16 pairs times `scale`: output t,
+    slot p is element 2t + p. Inputs are broadcast over a trailing dim of 2
+    (pack=2)."""
+    if FMT == "e2m3":
+        op: gl.constexpr = "v_cvt_scalef32_pk32_bf16_fp6"
+    else:
+        op: gl.constexpr = "v_cvt_scalef32_pk32_bf16_bf6"
+    asm: gl.constexpr = (
+        "v_mov_b64 v[0:1], $16\nv_mov_b64 v[2:3], $18\nv_mov_b64 v[4:5], $20\n"
+        "s_nop 1\n" + op + " v[6:21], v[0:5], $22\ns_nop 1\n"
+        "v_mov_b32 $0, v6\nv_mov_b32 $1, v7\nv_mov_b32 $2, v8\nv_mov_b32 $3, v9\n"
+        "v_mov_b32 $4, v10\nv_mov_b32 $5, v11\nv_mov_b32 $6, v12\nv_mov_b32 $7, v13\n"
+        "v_mov_b32 $8, v14\nv_mov_b32 $9, v15\nv_mov_b32 $10, v16\nv_mov_b32 $11, v17\n"
+        "v_mov_b32 $12, v18\nv_mov_b32 $13, v19\nv_mov_b32 $14, v20\nv_mov_b32 $15, v21"
+    )  # fmt: skip
+    return gl.inline_asm_elementwise(
+        asm,
+        _CONS_BF16,
+        [w0, w1, w2, scale],
+        dtype=(gl.bfloat16,) * 16,
+        is_pure=True,
+        pack=2,
+    )
+
+
+@gluon.jit
+def _load_w(w_ptr, s_ptr, w_off, s_off):
+    w0 = cdna4.buffer_load(w_ptr, w_off)
+    w1 = cdna4.buffer_load(w_ptr, w_off + 128)
+    w2 = cdna4.buffer_load(w_ptr, w_off + 256)
+    ws = cdna4.buffer_load(s_ptr, s_off)
+    return w0, w1, w2, ws
+
+
+@gluon.jit
+def _b_tile(
+    w0, w1, w2, ws, KW: gl.constexpr, BN: gl.constexpr, L5: gl.constexpr,
+    LB: gl.constexpr, FMT: gl.constexpr,
+):  # fmt: skip
+    """[KW, 2 b, 4 q, BN] blocks -> [KW, 256, BN] bf16 MFMA operand. Lane q
+    holds blocks 2q, 2q + 1 (k = 64q + 32b + i) as logical k 64r + 16q + e,
+    r = 2b + i // 16, e = i % 16."""
+    z = gl.zeros([KW, 2, 4, BN, 2], gl.float32, layout=L5)
+    sc = gl.broadcast(_scale(ws)[:, :, :, :, None], z)[0]
+    a0 = gl.broadcast(w0[:, :, :, :, None], z)[0]
+    a1 = gl.broadcast(w1[:, :, :, :, None], z)[0]
+    a2 = gl.broadcast(w2[:, :, :, :, None], z)[0]
+    o = _cvt_bf16(a0, a1, a2, sc, FMT)
+    t = gl.join(
+        gl.join(
+            gl.join(gl.join(o[0], o[1]), gl.join(o[2], o[3])),
+            gl.join(gl.join(o[4], o[5]), gl.join(o[6], o[7])),
+        ),
+        gl.join(
+            gl.join(gl.join(o[8], o[9]), gl.join(o[10], o[11])),
+            gl.join(gl.join(o[12], o[13]), gl.join(o[14], o[15])),
+        ),
+    )  # [KW, b, q, BN, p, t0, t1, t2, t3] with i = 2t + p
+    t = gl.permute(t, (0, 1, 8, 2, 7, 6, 5, 4, 3))
+    return gl.convert_layout(gl.reshape(t, [KW, 256, BN]), LB)
+
+
+@gluon.jit
+def _a_op(a, KW: gl.constexpr, BM: gl.constexpr, LA: gl.constexpr):
+    return gl.convert_layout(gl.reshape(a, [KW, BM, 256]), LA)
+
+
+@gluon.jit
+def _load_mfma(w_ptr, s_ptr, x_ptr, w_off, s_off, a_off):
+    w0, w1, w2, ws = _load_w(w_ptr, s_ptr, w_off, s_off)
+    return w0, w1, w2, ws, cdna4.buffer_load(x_ptr, a_off)
+
+
+@gluon.jit
+def _mxfp6_mfma_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    stride_w,
+    stride_s,
+    stride_om,
+    FMT: gl.constexpr,
+    BM: gl.constexpr,
+    BN: gl.constexpr,
+    KW: gl.constexpr,
+    WN: gl.constexpr,
+    EVEN_M: gl.constexpr,
+):
+    """KW x WN warps: KW split K (one 256-k step each, batched MFMA over KW,
+    reduced at the end), WN split the BN columns and share the A tile."""
+    MF: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[KW, 1, WN]
+    )
+    LA: gl.constexpr = gl.DotOperandLayout(0, MF, k_width=16)
+    LB: gl.constexpr = gl.DotOperandLayout(1, MF, k_width=16)
+    L5: gl.constexpr = gl.BlockedLayout(
+        [1, 2, 1, 1, 2], [1, 1, 4, 16, 1], [KW, 1, 1, WN, 1], [4, 1, 3, 2, 0]
+    )
+    LW: gl.constexpr = gl.SliceLayout(4, L5)  # [KW, 2 b, 4 q, BN]
+    m0 = gl.program_id(0) * BM  # m fastest: CTAs sharing a weight tile co-run
+    n0 = gl.program_id(1) * BN
+
+    L_kb: gl.constexpr = gl.SliceLayout(2, gl.SliceLayout(3, LW))
+    L_q: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(3, LW)))
+    L_n: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, LW)))
+    wkw = gl.arange(0, KW, layout=gl.SliceLayout(1, L_kb))[:, None, None, None]
+    wb = gl.arange(0, 2, layout=gl.SliceLayout(0, L_kb))[None, :, None, None]
+    wq = gl.arange(0, 4, layout=L_q)[None, None, :, None]
+    wn = (n0 + gl.arange(0, BN, layout=L_n))[None, None, None, :]
+    w_off = (wn // 16) * (16 * stride_w) + wkw * 384 + (wn % 16) * 8 + 2 * wq + wb
+    w_off = gl.max_contiguous(gl.multiple_of(w_off, [1, 2, 1, 1]), [1, 2, 1, 1])
+    s_off = wn * stride_s + wkw * 8 + 2 * wq + wb
+
+    # A is loaded coalesced as [KW, BM, a, b, t] at k = 64b + 16a + t, which
+    # is logical k 64a + 16b + t of the MFMA operand (see _b_tile);
+    # convert_layout redistributes it through LDS.
+    LAG: gl.constexpr = gl.BlockedLayout(
+        [1, 1, 1, 1, 8], [1, 2, 4, 4, 2], [KW, WN, 1, 1, 1], [4, 2, 3, 1, 0]
+    )
+    S4: gl.constexpr = gl.SliceLayout(4, LAG)
+    S34: gl.constexpr = gl.SliceLayout(3, S4)
+    S24: gl.constexpr = gl.SliceLayout(2, S4)
+    St: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, gl.SliceLayout(3, LAG)))
+    ab = gl.arange(0, KW, layout=gl.SliceLayout(1, gl.SliceLayout(2, S34)))
+    am = gl.arange(0, BM, layout=gl.SliceLayout(0, gl.SliceLayout(2, S34)))
+    aa = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, S34)))
+    abb = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, S24)))
+    at = gl.arange(0, 16, layout=gl.SliceLayout(0, St))
+    rows = m0 + am if EVEN_M else gl.minimum(m0 + am, M - 1)
+    a_off = (
+        ab[:, None, None, None, None] * 256
+        + rows[None, :, None, None, None] * stride_xm
+        + aa[None, None, :, None, None] * 16
+        + abb[None, None, None, :, None] * 64
+        + at[None, None, None, None, :]
+    )
+    a_off = gl.max_contiguous(gl.multiple_of(a_off, [1, 1, 1, 1, 8]), [1, 1, 1, 1, 8])
+
+    acc = gl.zeros([KW, BM, BN], gl.float32, layout=MF)
+    w0, w1, w2, ws, a = _load_mfma(w_ptr, s_ptr, x_ptr, w_off, s_off, a_off)
+    # Unrolled by two so the prefetched block needs no loop-carried copy
+    # (a copy makes the compiler wait for the prefetch at the back edge).
+    n_it = K // (256 * KW)
+    for _ in range(0, (n_it - 1) // 2):
+        v0, v1, v2, vs, a1 = _load_mfma(
+            w_ptr, s_ptr, x_ptr, w_off + 384 * KW, s_off + 8 * KW, a_off + 256 * KW
+        )
+        b = _b_tile(w0, w1, w2, ws, KW, BN, L5, LB, FMT)
+        acc = cdna4.mfma(_a_op(a, KW, BM, LA), b, acc)
+        w_off += 768 * KW
+        s_off += 16 * KW
+        a_off += 512 * KW
+        w0, w1, w2, ws, a = _load_mfma(w_ptr, s_ptr, x_ptr, w_off, s_off, a_off)
+        b = _b_tile(v0, v1, v2, vs, KW, BN, L5, LB, FMT)
+        acc = cdna4.mfma(_a_op(a1, KW, BM, LA), b, acc)
+    if (n_it - 1) % 2 == 1:
+        v0, v1, v2, vs, a1 = _load_mfma(
+            w_ptr, s_ptr, x_ptr, w_off + 384 * KW, s_off + 8 * KW, a_off + 256 * KW
+        )
+        b = _b_tile(w0, w1, w2, ws, KW, BN, L5, LB, FMT)
+        acc = cdna4.mfma(_a_op(a, KW, BM, LA), b, acc)
+        w0, w1, w2, ws, a = v0, v1, v2, vs, a1
+    b = _b_tile(w0, w1, w2, ws, KW, BN, L5, LB, FMT)
+    acc = cdna4.mfma(_a_op(a, KW, BM, LA), b, acc)
+
+    LO: gl.constexpr = gl.SliceLayout(0, MF)
+    r = gl.sum(acc, axis=0)
+    om = m0 + gl.arange(0, BM, layout=gl.SliceLayout(1, LO))
+    on = n0 + gl.arange(0, BN, layout=gl.SliceLayout(0, LO))
+    gl.store(
+        out_ptr + om[:, None] * stride_om + on[None, :],
+        r.to(out_ptr.dtype.element_ty),
+        mask=(om[:, None] < M) & (on[None, :] < N),
+    )
+
+
+@gluon.jit
+def _mxfp6_dequant_kernel(
+    w_ptr, s_ptr, out_ptr, N, K, stride_w, stride_s, stride_o, FMT: gl.constexpr
+):
+    """One 16 x 256 tile to bf16, one block per thread."""
+    L3: gl.constexpr = gl.BlockedLayout([1, 1, 2], [8, 8, 1], [2, 1, 1], [2, 1, 0])
+    LW: gl.constexpr = gl.SliceLayout(2, L3)  # [16 row, 8 block]
+    n = gl.program_id(0) * 16 + gl.arange(0, 16, layout=gl.SliceLayout(1, LW))[:, None]
+    blk = gl.arange(0, 8, layout=gl.SliceLayout(0, LW))[None, :]
+    w_off = (n // 16) * (16 * stride_w) + gl.program_id(1) * 384 + (n % 16) * 8 + blk
+    s_off = n * stride_s + gl.program_id(1) * 8 + blk
+    w0, w1, w2, ws = _load_w(w_ptr, s_ptr, w_off, s_off)
+    z = gl.zeros([16, 8, 2], gl.float32, layout=L3)
+    o = _cvt_bf16(
+        gl.broadcast(w0[:, :, None], z)[0],
+        gl.broadcast(w1[:, :, None], z)[0],
+        gl.broadcast(w2[:, :, None], z)[0],
+        gl.broadcast(_scale(ws)[:, :, None], z)[0],
+        FMT,
+    )
+    t = gl.join(
+        gl.join(
+            gl.join(gl.join(o[0], o[1]), gl.join(o[2], o[3])),
+            gl.join(gl.join(o[4], o[5]), gl.join(o[6], o[7])),
+        ),
+        gl.join(
+            gl.join(gl.join(o[8], o[9]), gl.join(o[10], o[11])),
+            gl.join(gl.join(o[12], o[13]), gl.join(o[14], o[15])),
+        ),
+    )  # [row, block, p, t0, t1, t2, t3] with i = 2t + p
+    LS: gl.constexpr = gl.BlockedLayout([1, 8], [2, 32], [2, 1], [1, 0])
+    t = gl.reshape(gl.permute(t, (0, 1, 6, 5, 4, 3, 2)), [16, 256])
+    t = gl.convert_layout(t, LS)
+    rn = gl.program_id(0) * 16 + gl.arange(0, 16, layout=gl.SliceLayout(1, LS))
+    rk = gl.program_id(1) * 256 + gl.arange(0, 256, layout=gl.SliceLayout(0, LS))
+    mask = (rn[:, None] < N) & (rk[None, :] < K)
+    gl.store(out_ptr + rn[:, None] * stride_o + rk[None, :], t, mask=mask)
+
+
+def _mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
+    """(BM, BN, KW, WN): KW x WN warps split K x BN. Swept on MI350X."""
+    if M > 64:
+        if N <= 4096:
+            cfg = (32, 64, 2, 4) if M <= 128 else (32, 64, 1, 4)
+        else:
+            cfg = (32, 64, 1, 4) if M <= 128 else (64, 64, 1, 4)
+    elif N <= 4096:
+        deep = K >= 8192
+        if M <= 16:
+            cfg = (16, 16, 8 if (8 if deep else 4) >= M else 4, 1)
+        elif M <= 32:
+            cfg = (16, 32, 4, 1) if deep else (16, 32, 2, 2)
+        else:
+            cfg = (16, 64, 2, 4)
+    elif N >= 16384:
+        if M <= 16:
+            cfg = (16, 128, 1, 4) if M <= 8 else (16, 32, 1, 2)
+        else:
+            cfg = (32, 128, 1, 8) if M <= 32 else (32, 128, 1, 2)
+    elif M <= 32:
+        cfg = (16, 64, 2, 4) if M <= 16 else (32, 64, 2, 4)
+    else:
+        cfg = (32, 32, 1, 1)
+    bm, bn, kw, wn = cfg
+    while (K // 256) % kw:
+        kw //= 2
+    return bm, bn, kw, wn
+
+
+def _dequant(
+    w: torch.Tensor, s: torch.Tensor, n: int, k: int, fmt: str
+) -> torch.Tensor:
+    out = torch.empty((n, k), dtype=torch.bfloat16, device=w.device)
+    grid = (triton.cdiv(n, 16), triton.cdiv(k, 256))
+    _mxfp6_dequant_kernel[grid](
+        w, s, out, n, k, w.stride(0), s.stride(0), out.stride(0), FMT=fmt, num_warps=2
+    )
+    return out
+
+
+def _rocm_mxfp6_w6a16_linear_impl(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    n: int,
+    fmt: str,
+) -> torch.Tensor:
+    dtype = x.dtype
+    x = x.to(torch.bfloat16)
+    M, K = x.shape
+    if M > _MFMA_MAX_M:
+        return torch.nn.functional.linear(x, _dequant(w, w_scale, n, K, fmt)).to(dtype)
+    k_pad = w.shape[1] * 32 // 3
+    x = torch.nn.functional.pad(x, (0, k_pad - K)) if k_pad != K else x.contiguous()
+    out = torch.empty((M, n), dtype=torch.bfloat16, device=x.device)
+    args = (x, w, w_scale, out, M, n, k_pad, x.stride(0), w.stride(0))
+    args += (w_scale.stride(0), out.stride(0))
+    bm, bn, kw, wn = _mfma_cfg(M, n, k_pad)
+    grid = (triton.cdiv(M, bm), triton.cdiv(n, bn))
+    _mxfp6_mfma_kernel[grid](
+        *args,
+        FMT=fmt,
+        BM=bm,
+        BN=bn,
+        KW=kw,
+        WN=wn,
+        EVEN_M=M % bm == 0,
+        num_warps=kw * wn,
+    )
+    return out.to(dtype)
+
+
+def _rocm_mxfp6_w6a16_linear_fake(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    n: int,
+    fmt: str,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], n))
+
+
+# Opaque: the path and tile choice branch on the token count, which a compiled
+# caller must not freeze at its trace-time value.
+direct_register_custom_op(
+    op_name="rocm_mxfp6_w6a16_linear",
+    op_func=_rocm_mxfp6_w6a16_linear_impl,
+    fake_impl=_rocm_mxfp6_w6a16_linear_fake,
+)
+
+
+def repack_mxfp6_weight(
+    weight: torch.Tensor, weight_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed checkpoint FP6 weight -> the kernels' tiles (module docstring).
+
+    Args:
+        weight: [N, 3K/4] uint8, four FP6 codes per three bytes, code j of a
+            group at bits 6j..6j+5 of the little-endian 24-bit word.
+        weight_scale: [N, K/32] E8M0 (uint8).
+
+    Returns:
+        Tiled int64 [N', 3K'/32] and scales uint8 [N', K'/32]; N' and K' are
+        N and K padded to multiples of 64 and 256 with zero codes.
+
+    """
+    N = weight.shape[0]
+    K = weight.shape[1] * 4 // 3
+    Np, Kp = round_up(N, _N_ALIGN), round_up(K, _K_ALIGN)
+    b = weight.view(torch.uint8).reshape(N, K // 32, 24)
+    b = torch.nn.functional.pad(b, (0, 0, 0, Kp // 32 - K // 32, 0, Np - N))
+    # [n16, row, step, block, j] -> [n16, step, j, row, block]
+    w = b.contiguous().view(torch.int64).view(Np // 16, 16, Kp // 256, 8, 3)
+    w = w.permute(0, 2, 4, 1, 3).contiguous().view(Np, Kp * 3 // 32)
+    scale = torch.nn.functional.pad(
+        weight_scale.view(torch.uint8), (0, Kp // 32 - K // 32, 0, Np - N)
+    )
+    return w, scale.contiguous()
+
+
+class RocmMxfp6LinearKernel(MxFp6LinearKernel):
+    """MXFP6 weight-only (W6A16) linear for gfx950."""
+
+    def __init__(self, config: MxFp6LinearLayerConfig) -> None:
+        super().__init__(config)
+        self.fmt = "e2m3" if config.weight_quant_key == kMxfp6E2M3Static else "e3m2"
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not current_platform.is_rocm():
+            return False, "not ROCm"
+        if not current_platform.supports_mx():
+            return False, "native MX requires CDNA4 (gfx95x)"
+        return True, None
+
+    @classmethod
+    def can_implement(cls, config: MxFp6LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.weight_quant_key not in (kMxfp6E2M3Static, kMxfp6E3M2Static):
+            return False, "only supports MXFP6 weights"
+        if config.activation_quant_key is not None:
+            return False, "only supports unquantized (16-bit) activations"
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        N = layer.weight.shape[0]
+        K = layer.weight.shape[1] * 4 // 3
+        weight_scale = layer.weight_scale.data[:N, : K // OCP_MX_BLOCK_SIZE]
+        w, scale = repack_mxfp6_weight(layer.weight.data, weight_scale)
+        replace_parameter(layer, "weight", w)
+        replace_parameter(layer, "weight_scale", scale)
+        layer.mxfp6_out_features = N
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = torch.ops.vllm.rocm_mxfp6_w6a16_linear(
+            x.reshape(-1, x.shape[-1]),
+            layer.weight,
+            layer.weight_scale,
+            layer.mxfp6_out_features,
+            self.fmt,
+        )
+        out = out.reshape(*x.shape[:-1], out.shape[-1])
+        if bias is not None:
+            out = out + bias
+        return out
