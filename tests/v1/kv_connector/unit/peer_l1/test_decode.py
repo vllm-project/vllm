@@ -12,39 +12,29 @@ from uuid import uuid4
 
 import numpy as np
 import pytest
+import torch
 
 from tests.v1.core.test_prefix_caching import make_request
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    _publish_blocks,
-    wait_until,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    adaptive_peer as adaptive_peer,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    async_scheduler as async_scheduler,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    clock as clock,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    scheduler_resources as scheduler_resources,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    tcp_members as tcp_members,
-)
+from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.kv_connector.unit.hybrid_cache_utils import hybrid_cache_config
+from tests.v1.kv_connector.unit.peer_l1.utils import publish_blocks, wait_until
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.async_load import (
     AsyncReceives,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
     PeerHandshake,
+    PeerMemory,
     PeerWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.decode import DecodeCacheOrder
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
+    ExternalKVCacheLookup,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     RETIRE_UNPUBLISH_ONLY,
     CleanupQueue,
     NativeOwner,
+    PlacementReplica,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import compatible
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import PeerScheduler
@@ -64,6 +54,8 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
@@ -363,7 +355,7 @@ def test_decode_admission_loss_stays_bounded_across_pin_window_recomputation(
         free, pin_window, role="decode", protected_cap_blocks=cap
     )
     pool = manager.block_pool
-    blocks, peer_keys = _publish_blocks(peer, pool, free - pin_window)
+    blocks, peer_keys = publish_blocks(peer, pool, free - pin_window)
     pool.free_blocks(blocks)
     peer.build()
     grant = channel.acquire_exact(peer_keys[:pin_window])
@@ -404,7 +396,7 @@ def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_p
         100, 10, role="decode", protected_cap_blocks=20
     )
     pool = manager.block_pool
-    blocks, peer_keys = _publish_blocks(peer, pool, 1)
+    blocks, peer_keys = publish_blocks(peer, pool, 1)
     pool.free_blocks(blocks)
     request = make_request("gate", list(range(17)), 16, sha256)
     peer.new_request(request)
@@ -724,9 +716,6 @@ def test_explicit_evict_first_blocks_are_not_moved_after_prefill_retires():
 
 
 def test_prefill_placement_is_unknown_until_every_member_has_a_snapshot():
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
-        PlacementReplica,
-    )
 
     endpoint = f"vllm-peer-l1/no-snapshot/{uuid4().hex}"
     peer_key = make_peer_key(b"not-yet-connected")
@@ -754,7 +743,6 @@ def test_decode_capacity_shortens_a_remote_hit_instead_of_recomputing(async_sche
 
 
 def test_default_decode_capacity_covers_a_long_multigroup_prefix(scheduler_resources):
-    from tests.v1.kv_connector.unit.hybrid_cache_utils import hybrid_cache_config
 
     base, _, _ = scheduler_resources
     config = deepcopy(base.vllm_config)
@@ -792,15 +780,6 @@ def test_default_decode_capacity_covers_a_long_multigroup_prefix(scheduler_resou
 def test_decode_window_tail_budget_bounds_coordinator_calls(
     scheduler_resources, monkeypatch, partial_local, missing_full
 ):
-    import torch
-
-    from tests.v1.core.utils import new_kv_cache_group
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
-        ExternalKVCacheLookup,
-    )
-    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
     base, _, _ = scheduler_resources
     size = 16
@@ -948,7 +927,7 @@ def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_pe
         90, 10, max_model_len=80 * 16, role="decode", protected_cap_blocks=20
     )
     pool = manager.block_pool
-    blocks, peer_keys = _publish_blocks(peer, pool, 6)
+    blocks, peer_keys = publish_blocks(peer, pool, 6)
     pool.free_blocks(blocks, evict_first=True)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == 90

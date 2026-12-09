@@ -7,20 +7,13 @@ import threading
 from dataclasses import replace
 from functools import partial
 
+import msgspec
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    clock as clock,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    mori_sdk as mori_sdk,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    tcp_members as tcp_members,
-)
-from tests.v1.kv_connector.unit.peer_l1_utils import (
-    wait_until,
+from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
+    MoRIIOWrapper,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import (
     async_load,
@@ -32,9 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
     ByteRanges,
     RangePlan,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-    PeerL1Config,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
     make_peer_key,
@@ -43,6 +34,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transport import (
     PeerReadTransport,
     ReadState,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transports.mori import (
+    Advertisement,
+    MoRITransport,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -141,15 +136,6 @@ def test_transport_selection_rejects_unknown_unavailable_or_ambiguous_plugins(
 def test_mori_transport_registers_whole_storage_and_reuses_owned_reads(
     monkeypatch, mori_sdk
 ):
-    import msgspec
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
-        MoRIIOWrapper,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transports.mori import (
-        Advertisement,
-        MoRITransport,
-    )
 
     monkeypatch.delenv("MORI_DISABLE_AUTO_XGMI", raising=False)
     backend = MoRITransport(torch.UntypedStorage(128), "127.0.0.1")

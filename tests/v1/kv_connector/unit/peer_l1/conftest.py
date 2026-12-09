@@ -2,32 +2,63 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Real owners and schedulers shared by the peer L1 component suites."""
 
+import hashlib
+import sys
 import threading
-import time
 from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import replace
+from types import ModuleType
 from uuid import uuid4
 
+import msgspec
 import pytest
+import torch
+from transformers import DeepseekV3Config, OPTConfig
 
+from tests.v1.core.test_prefix_caching import make_request
+from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
     PeerL1Connector,
+    supported_groups,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
+    PeerHandshake,
+    PeerMemory,
+    TensorGeometry,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     CleanupQueue,
     NativeOwner,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+    MIN_GAIN_BLOCKS,
+    Manifest,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import PeerScheduler
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
     make_peer_key,
 )
-
-
-def wait_until(condition, timeout=5):
-    deadline = time.monotonic() + timeout
-    while not condition():
-        if time.monotonic() >= deadline:
-            pytest.fail("Peer L1 condition did not become true before deadline")
-        threading.Event().wait(0.001)
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_utils import init_none_hash, make_block_hash_with_group_id
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.structured_output import StructuredOutputManager
 
 
 class ManualClock:
@@ -48,33 +79,6 @@ def clock():
 
 @pytest.fixture
 def scheduler_resources(tmp_path, request):
-    import torch
-    from transformers import DeepseekV3Config, OPTConfig
-
-    from tests.v1.core.utils import new_kv_cache_group
-    from vllm.config import (
-        CacheConfig,
-        DeviceConfig,
-        KVTransferConfig,
-        ModelConfig,
-        ParallelConfig,
-        SchedulerConfig,
-        SpeculativeConfig,
-        VllmConfig,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
-        supported_groups,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
-        PeerHandshake,
-        PeerMemory,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import (
-        PeerScheduler,
-    )
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
     settings = getattr(request, "param", {})
     flash = settings.get("flash", False)
@@ -201,8 +205,6 @@ def scheduler_resources(tmp_path, request):
         pin_window=settings.get("pin_window", 512 if large else 2),
         pin_cap=settings.get("pin_cap", 4096),
     )
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import init_none_hash
 
     init_none_hash(sha256)
     scheduler.bind(manager)
@@ -247,17 +249,6 @@ def scheduler_resources(tmp_path, request):
 
 @pytest.fixture
 def adaptive_peer(scheduler_resources):
-    from copy import deepcopy
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
-        PeerHandshake,
-        PeerMemory,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import (
-        PeerScheduler,
-    )
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     base, _, _ = scheduler_resources
     with ExitStack() as stack:
@@ -306,47 +297,8 @@ def adaptive_peer(scheduler_resources):
         yield create
 
 
-def _publish_blocks(peer, pool, count):
-    from tests.v1.core.test_prefix_caching import make_request
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
-        PeerWorkerMetadata,
-    )
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import (
-        init_none_hash,
-        make_block_hash_with_group_id,
-    )
-    from vllm.v1.outputs import KVConnectorOutput
-
-    init_none_hash(sha256)
-    request = make_request(
-        f"publish-{uuid4().hex}", list(range(count * 16 + 1)), 16, sha256
-    )
-    blocks = pool.get_new_blocks(count)
-    pool.cache_full_blocks(request, blocks, 0, count, 16, 0)
-    peer.build()
-    peer.update(
-        KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.step))
-    )
-    peer_keys = [
-        make_peer_key(make_block_hash_with_group_id(request.block_hashes[i], 0))
-        for i in range(count)
-    ]
-    return blocks, peer_keys
-
-
 @pytest.fixture
 def tcp_members(unused_tcp_port_factory, clock):
-    import hashlib
-    from dataclasses import replace
-
-    import msgspec
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
-        PeerMemory,
-        TensorGeometry,
-    )
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Manifest
 
     auth = hashlib.sha256(b"deployment secret").digest()
     with ExitStack() as stack:
@@ -419,24 +371,8 @@ def tcp_members(unused_tcp_port_factory, clock):
 
 @pytest.fixture
 def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
-        MIN_GAIN_BLOCKS,
-    )
 
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "deployment secret")
-    from copy import deepcopy
-    from dataclasses import replace
-
-    from tests.v1.core.test_prefix_caching import make_request
-    from vllm.config import VllmConfig
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerHandshake
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import (
-        init_none_hash,
-        make_block_hash_with_group_id,
-    )
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.structured_output import StructuredOutputManager
 
     base, _, _ = scheduler_resources
     create, publish, _, _, replace_member = tcp_members
@@ -573,10 +509,6 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
 @pytest.fixture
 def mori_sdk(monkeypatch):
     """An in-memory external MoRI SDK; vLLM's wrapper and transport stay real."""
-    import sys
-    from types import ModuleType
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 
     class Descriptor:
         key = "engine"

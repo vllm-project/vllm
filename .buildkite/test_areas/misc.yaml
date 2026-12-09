@@ -266,8 +266,7 @@ steps:
   - vllm/v1/core/block_pool.py
   - vllm/v1/core/kv_cache_utils.py
   - vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_engine.py
-  - tests/v1/kv_connector/unit/test_peer_l1
-  - tests/v1/kv_connector/unit/peer_l1_utils.py
+  - tests/v1/kv_connector/unit/peer_l1/
   - tests/v1/kv_connector/unit/utils.py
   - tests/v1/kv_connector/unit/hybrid_cache_utils.py
   - tests/v1/core/test_prefix_caching.py
@@ -276,7 +275,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    v1/kv_connector/unit/test_peer_l1*.py
+    v1/kv_connector/unit/peer_l1/
 
 - label: ":amd: (MI355 DPX) UMBP Connector Integration"
   key: amd-umbp-connector-integration-mi355
