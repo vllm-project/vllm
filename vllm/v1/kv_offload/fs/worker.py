@@ -7,20 +7,20 @@ import os
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from vllm.config.kv_transfer import KVCacheAccess
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     DevicePointers,
     IOCompletion,
+    KVCacheAccess,
     LoadStoreSpec,
     OffloadingWorker,
     OffloadKey,
@@ -61,9 +61,10 @@ class FSOffloadingWorker(OffloadingWorker):
     submit_io().
     """
 
-    # How the backend reaches the device KV cache; see
-    # KVConnectorBase_V1.kv_cache_access.
-    kv_cache_access = KVCacheAccess.IN_PROCESS
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        """How this backend accesses the device KV cache."""
+        return KVCacheAccess.IN_PROCESS
 
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper

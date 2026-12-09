@@ -26,7 +26,6 @@ if TYPE_CHECKING:
         OffloadingConnectorStats,
     )
 
-from vllm.config.kv_transfer import KVCacheAccess
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -60,6 +59,16 @@ class Medium(Enum):
 
     CPU = "CPU"
     STORAGE = "STORAGE"
+
+
+class KVCacheAccess(Enum):
+    """How an offloading worker accesses the device KV cache."""
+
+    IN_PROCESS = auto()
+    """In-process only (torch ops, copy kernels): any allocation works."""
+
+    REGISTERS = auto()
+    """Registers it with an I/O library: one physical allocation per segment."""
 
 
 class Locality(Enum):
@@ -825,8 +834,7 @@ class OffloadingSpec(ABC):
 
     @classmethod
     def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
-        """How this spec's worker reaches the device KV cache; see
-        `KVConnectorBase_V1.kv_cache_access`."""
+        """How this spec's worker accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
 
     def __init__(self, config: OffloadingConfig):

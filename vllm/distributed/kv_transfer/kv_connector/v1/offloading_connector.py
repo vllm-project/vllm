@@ -251,7 +251,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         extra_config = kv_transfer_config.kv_connector_extra_config
         spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
-        return spec_cls.kv_cache_access(extra_config)
+        return KVCacheAccess[spec_cls.kv_cache_access(extra_config).name]
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:

@@ -7,7 +7,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.base import CanonicalKVCaches, KVCacheAccess
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 
@@ -85,6 +85,10 @@ class FSWorkerFactory:
             worker_cls = getattr(module, name)
         assert issubclass(worker_cls, FSOffloadingWorker)
         return worker_cls
+
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        return cls.get_worker_cls(extra_config).kv_cache_access(extra_config)
 
     @classmethod
     def create_worker(
