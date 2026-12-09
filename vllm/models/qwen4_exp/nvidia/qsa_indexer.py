@@ -236,6 +236,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
+        main_stage: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -248,7 +249,9 @@ class QSAIndexer(nn.Module):
         `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
-        read in that mode.
+        read in that mode. With `main_stage` (BF16 `[tokens, kv_heads,
+        2 * head_dim]`), the K/V rows land there instead and the caller
+        writes them into the cache.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -335,6 +338,7 @@ class QSAIndexer(nn.Module):
                 main_k_scale=attn._k_scale_float,
                 main_v_scale=attn._v_scale_float,
                 main_nvfp4=attn.kv_cache_dtype == "nvfp4",
+                main_stage=main_stage,
             )
         else:
             # Unfused reference path

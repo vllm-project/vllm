@@ -177,6 +177,7 @@ def _qsa_prepare_kernel(
     MAIN_D: tl.constexpr,
     MAIN_PAGE_SIZE: tl.constexpr,
     MAIN_NVFP4: tl.constexpr,
+    MAIN_STAGE: tl.constexpr,
     launch_pdl: tl.constexpr = False,
 ):
     if launch_pdl:
@@ -232,12 +233,21 @@ def _qsa_prepare_kernel(
         if is_k:
             slot = tl.load(main_slots_ptr + token).to(tl.int64)
             if slot >= 0:
-                dst = (
-                    main_cache_ptr
-                    + (slot // MAIN_PAGE_SIZE) * main_cache_stride_block
-                    + (slot % MAIN_PAGE_SIZE) * main_cache_stride_token
-                    + kv_head * main_cache_stride_head
-                )
+                if MAIN_STAGE:
+                    # Staging rows are indexed by token; a separate writer
+                    # reads them with the same slot mapping.
+                    dst = (
+                        main_cache_ptr
+                        + token * main_cache_stride_block
+                        + kv_head * main_cache_stride_head
+                    )
+                else:
+                    dst = (
+                        main_cache_ptr
+                        + (slot // MAIN_PAGE_SIZE) * main_cache_stride_block
+                        + (slot % MAIN_PAGE_SIZE) * main_cache_stride_token
+                        + kv_head * main_cache_stride_head
+                    )
                 v = tl.load(src + MAIN_HK * MAIN_D + dims)
                 if MAIN_NVFP4:
                     rotated_dim = dims % HALF
@@ -563,12 +573,18 @@ def qsa_prepare(
     main_k_scale: float,
     main_v_scale: float,
     main_nvfp4: bool = False,
+    main_stage: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize Q, compress K, then update the circular raw state.
 
     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
     and returns its Q (in the cache's dtype, so FP8 with an FP8 cache; BF16 with
     NVFP4) and gate.
+
+    With `main_stage`, a BF16 `[num_tokens, num_kv_heads, 2 * head_dim]` buffer,
+    the K|V rows go there by token index instead of into `main_kv_cache`, for a
+    writer that quantizes them into an NVFP4 cache itself. Rows whose slot is
+    negative are left unwritten, as that writer skips them.
     """
     num_tokens = q.shape[0]
     main_head_dim = main_q_norm_weight.numel()
@@ -607,6 +623,15 @@ def qsa_prepare(
     assert main_qkv.shape == (num_tokens, qkv_width)
     assert main_qkv.stride(-1) == 1
     assert main_slot_mapping.shape == (num_tokens,)
+    if main_stage is not None:
+        assert main_nvfp4 and main_stage.dtype == torch.bfloat16
+        assert main_stage.shape == (num_tokens, num_main_kv_heads, 2 * main_head_dim)
+        assert main_stage.stride(-1) == 1
+        stage_or_cache = main_stage
+        cache_strides = (main_stage.stride(0), 0, main_stage.stride(1))
+    else:
+        stage_or_cache = main_kv_cache
+        cache_strides = main_kv_cache.stride()[:3]
 
     if num_tokens <= 4096:
         TILE_T_Q, TILE_H_Q = 2, 2
@@ -670,17 +695,18 @@ def qsa_prepare(
         main_eps=main_eps,
         main_q_out_ptr=main_q_out,
         main_gate_out_ptr=main_gate_out,
-        main_cache_ptr=main_kv_cache,
-        main_cache_stride_block=main_kv_cache.stride(0),
-        main_cache_stride_token=main_kv_cache.stride(1),
-        main_cache_stride_head=main_kv_cache.stride(2),
+        main_cache_ptr=stage_or_cache,
+        main_cache_stride_block=cache_strides[0],
+        main_cache_stride_token=cache_strides[1],
+        main_cache_stride_head=cache_strides[2],
         main_slots_ptr=main_slot_mapping,
         main_k_scale=main_k_scale,
         main_v_scale=main_v_scale,
         MAIN_HQ=num_main_q_heads,
         MAIN_HK=num_main_kv_heads,
         MAIN_D=main_head_dim,
-        MAIN_NVFP4=main_nvfp4,
+        MAIN_NVFP4=main_nvfp4 and main_stage is None,
+        MAIN_STAGE=main_stage is not None,
         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
         launch_pdl=use_pdl,
         num_warps=1,

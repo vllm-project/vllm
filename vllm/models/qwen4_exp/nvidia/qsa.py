@@ -940,19 +940,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.num_kv_heads,
             )
         )
-        # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
-        # the main K/V cache write (see QSAIndexer.forward); otherwise all of
-        # them take the separate kernels. The fused writer receives an fp8
-        # pointer, which Triton cannot lower below sm_89. Where FlashInfer
-        # reads an NVFP4 cache it also writes it (CUDA, no Triton), so the
-        # write cannot be fused.
-        if self.impl.is_nvfp4:
-            fused_main_write = not self.impl.flashinfer_writer
-        else:
-            fused_main_write = (
-                self.kv_cache_torch_dtype != torch.uint8
-                or current_platform.has_device_capability(89)
-            )
+        # When the fusion conditions below hold, one launch does the indexer
+        # prepare, the main QK-norm/RoPE/gate and the main K/V cache write (see
+        # QSAIndexer.forward); otherwise each takes its separate kernel. The
+        # fused writer receives an fp8 pointer, which Triton cannot lower below
+        # sm_89. Where FlashInfer reads an NVFP4 cache it also writes it, with a
+        # CUDA kernel: the fused launch then stages BF16 K|V rows instead of
+        # writing the cache and FlashInfer's writer quantizes them afterwards
+        # (see _run_qsa). That path has no Triton fp8 store, so NVFP4 does not
+        # depend on the sm_89 condition.
+        fused_main_write = (
+            self.impl.is_nvfp4
+            or self.kv_cache_torch_dtype != torch.uint8
+            or current_platform.has_device_capability(89)
+        )
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
@@ -1060,6 +1061,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                if self.use_fused_qsa_prepare and self.impl.flashinfer_writer:
+                    # BF16 K|V staging rows of the fused prepare.
+                    logits_bytes += (
+                        cfg.scheduler_config.max_num_batched_tokens
+                        * self.num_kv_heads
+                        * 2
+                        * self.head_dim
+                        * 2
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
@@ -1101,6 +1111,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(resident)
+        # The fused prepare cannot quantize NVFP4 rows with FlashInfer's CUDA
+        # writer, so it stages BF16 K|V rows that the writer consumes below.
+        main_stage = None
+        if self.use_fused_qsa_prepare and self.impl.flashinfer_writer:
+            main_stage = torch.empty(
+                num_tokens,
+                self.num_kv_heads,
+                2 * self.head_dim,
+                dtype=torch.bfloat16,
+                device=qkv.device,
+            )
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
@@ -1109,6 +1130,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv=qkv,
             slot_mapping=slot_mapping,
             main_kv_cache=main_kv_cache,
+            main_stage=main_stage,
         )
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -1121,6 +1143,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     indexer_metadata.logical_positions[:num_tokens]
                 )
             selected_positions = positions_buffer[:num_tokens]
+        if main_stage is not None:
+            self.impl.do_kv_cache_update(
+                self,
+                main_stage[..., : self.head_dim],
+                main_stage[..., self.head_dim :],
+                main_kv_cache,
+                slot_mapping[:num_tokens],
+            )
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]
