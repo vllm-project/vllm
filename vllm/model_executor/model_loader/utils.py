@@ -149,6 +149,9 @@ def process_weights_after_loading(
     """
     # Reclaim memory when an explicit lm_head has been
     # loaded, but it is identical to the input embeddings.
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.module import (  # noqa: E501
+        HadamardTransform,
+    )
     from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
     from vllm.model_executor.layers.quantization.online.moe_base import (
         OnlineMoEMethodBase,
@@ -157,6 +160,8 @@ def process_weights_after_loading(
         direct_reload_enabled,
         record_checkpoint_layout,
     )
+
+    HadamardTransform.scaled_data_ptrs.clear()
 
     maybe_retie_word_embeddings(model, model_config)
 
