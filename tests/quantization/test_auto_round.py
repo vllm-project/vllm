@@ -16,7 +16,11 @@ import torch
 
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.inc import INCConfig
 from vllm.model_executor.layers.quantization.inc.config_parser import INCLayerConfig
@@ -1729,7 +1733,53 @@ def test_wna16_xpu_int2_prefers_ark_when_available(monkeypatch) -> None:
     assert isinstance(method.scheme, INCARKLinearMethod)
 
 
-def test_wna16_xpu_int2_requires_ark_when_unavailable(monkeypatch) -> None:
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="requires an Intel XPU")
+@torch.inference_mode()
+def test_wna16_xpu_int8_ark_linear(dist_init) -> None:
+    size, group_size = 256, 128
+    config = INCConfig.from_config(
+        dict(
+            bits=8,
+            group_size=group_size,
+            sym=True,
+            packing_format="auto_round:auto_gptq",
+        )
+    )
+    layer = ReplicatedLinear(
+        size,
+        size,
+        bias=False,
+        params_dtype=torch.float16,
+        quant_config=config,
+        return_bias=False,
+    ).to("xpu")
+    assert isinstance(layer.quant_method, INCLinearMethod)
+    assert isinstance(layer.quant_method.scheme, INCARKLinearMethod)
+
+    indices = torch.arange(size, dtype=torch.int32)
+    int_weight = (3 * indices[:, None] + 5 * indices[None, :]) % 256 - 128
+    shifts = torch.arange(0, 32, 8, dtype=torch.int32).view(1, 4, 1)
+    packed_weight = ((int_weight + 128).reshape(-1, 4, size) << shifts).sum(
+        dim=1, dtype=torch.int32
+    )
+    scales = (torch.arange(1, 3, dtype=torch.float16)[:, None] / 256).expand(-1, size)
+    qzeros = torch.full((size // group_size, size // 4), 0x7F7F7F7F, dtype=torch.int32)
+    layer.weight_loader(layer.qweight, packed_weight)
+    layer.weight_loader(layer.scales, scales)
+    layer.weight_loader(layer.qzeros, qzeros)
+    layer.quant_method.process_weights_after_loading(layer)
+
+    weight = int_weight.float() * scales.repeat_interleave(group_size, dim=0)
+    inputs = torch.eye(size, dtype=torch.float16)[::8]
+    inputs = inputs - inputs.roll(group_size, dims=1)
+    for rows in (1, 32):
+        actual = layer(inputs[:rows].to("xpu")).cpu()
+        expected = torch.nn.functional.linear(inputs[:rows].float(), weight.T).half()
+        torch.testing.assert_close(actual, expected, atol=1e-3, rtol=0)
+
+
+@pytest.mark.parametrize("bits", [2, 8])
+def test_wna16_xpu_requires_ark_when_unavailable(monkeypatch, bits) -> None:
     monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
     monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     monkeypatch.setattr(
@@ -1739,13 +1789,13 @@ def test_wna16_xpu_int2_requires_ark_when_unavailable(monkeypatch) -> None:
 
     with pytest.raises(
         NotImplementedError,
-        match="INC int2 on XPU requires the ARK backend",
+        match=f"INC int{bits} on XPU requires the ARK backend",
     ):
         INCWna16Scheme().get_linear_method(
-            make_config(weight_bits=2, group_size=64),
+            make_config(weight_bits=bits, group_size=64),
             object(),
             "layer",
-            make_layer_config(bits=2, group_size=64),
+            make_layer_config(bits=bits, group_size=64),
         )
 
 
