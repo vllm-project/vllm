@@ -37,17 +37,19 @@ def detect_hardware() -> GPUHardwareInfo:
             "and GPU visibility"
         )
 
-    device_count = torch.cuda.device_count()
+    # Count CUDA devices explicitly in the NVIDIA backend.
+    device_count = torch.cuda.device_count()  # noqa: TID251
     if device_count == 0:
         raise RuntimeError("No CUDA devices visible to this process")
 
     devices = []
     for index in range(device_count):
         name = torch.cuda.get_device_name(index)
-        free, total = torch.cuda.mem_get_info(index)
+        free, total = torch.cuda.mem_get_info(index)  # noqa: TID251
         if total <= 0 or not 0 <= free <= total:
             raise RuntimeError(
-                f"CUDA device {index} reported invalid memory: free={free}, total={total}"
+                f"CUDA device {index} reported invalid memory: "
+                f"free={free}, total={total}"
             )
         devices.append(GPUDeviceInfo(index, name, total, free))
     return GPUHardwareInfo(devices=tuple(devices))
