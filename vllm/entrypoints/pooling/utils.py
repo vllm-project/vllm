@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import pybase64
 import torch
@@ -31,7 +31,6 @@ logger = init_logger(__name__)
 JsonEncodingFormat = Literal["float", "base64"]
 BytesEncodingFormat = Literal["bytes", "bytes_only"]
 FloatEncodedPoolingOutput = list[float] | list[list[float]]
-JsonEncodedPoolingOutput = FloatEncodedPoolingOutput | str
 
 
 @dataclass
@@ -129,18 +128,11 @@ def get_pooling_output_encoder(
     encoding_format: JsonEncodingFormat,
     embed_dtype: EmbedDType,
     endianness: Endianness,
-) -> Callable[[PoolingRequestOutput], JsonEncodedPoolingOutput]:
-    return cast(
-        Callable[[PoolingRequestOutput], JsonEncodedPoolingOutput],
-        (
-            encode_pooling_output_float
-            if encoding_format == "float"
-            else partial(
-                encode_pooling_output_base64,
-                embed_dtype=embed_dtype,
-                endianness=endianness,
-            )
-        ),
+) -> Callable[[PoolingRequestOutput], Any]:
+    if encoding_format == "float":
+        return encode_pooling_output_float_or_ndarray
+    return partial(
+        encode_pooling_output_base64, embed_dtype=embed_dtype, endianness=endianness
     )
 
 
