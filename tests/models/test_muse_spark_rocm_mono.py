@@ -343,6 +343,15 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
     ]
 
 
+def test_deployment_guard_needs_16_token_kv_blocks(checkpoints) -> None:
+    tep8 = _vllm_config(checkpoints / "tiny", checkpoints / "dspark", tp=8)
+    for block_size in (None, 32):  # None: vLLM's default
+        tep8.cache_config = CacheConfig(block_size=block_size)
+        assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == [
+            f"block_size={tep8.cache_config.block_size} (needs --block-size 16)"
+        ]
+
+
 # ------------------------------------------------- the tiny model on one GPU
 
 
