@@ -22,6 +22,7 @@ from vllm.distributed.device_communicators.quick_all_reduce import (
     MB,
     QuickAllReduce,
     QuickReduceRegime,
+    draft_quick_reduce,
 )
 from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.envs import disable_envs_cache
@@ -87,6 +88,7 @@ def _make_quick_allreduce_for_test(
     quick_reduce.qr_quant_level = QuickReduceRegime.INT4
     quick_reduce.qr_quantization_min_size = quantization_min_size
     quick_reduce.use_fp16_kernels = False
+    quick_reduce.draft_full_precision = False
     quick_reduce.world_size = 2
     return quick_reduce
 
@@ -168,6 +170,21 @@ def test_should_quick_allreduce_uses_min_size_override():
     below_builtin_min = torch.empty(8, dtype=torch.float16)
 
     assert quick_reduce.should_quick_allreduce(below_builtin_min)
+
+
+def test_draft_full_precision_skips_quantized_levels_in_draft_only():
+    quick_reduce = _make_quick_allreduce_for_test(min_size_mb=0)
+    inp = torch.empty(8, dtype=torch.float16)
+
+    with draft_quick_reduce():
+        assert quick_reduce.should_quick_allreduce(inp)
+
+    quick_reduce.draft_full_precision = True
+    assert quick_reduce.should_quick_allreduce(inp)
+    with draft_quick_reduce():
+        assert not quick_reduce.should_quick_allreduce(inp)
+        quick_reduce.qr_quant_level = QuickReduceRegime.FP
+        assert quick_reduce.should_quick_allreduce(inp)
 
 
 def test_quick_allreduce_min_size_env_unset(
