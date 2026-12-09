@@ -41,6 +41,24 @@ Key points from the PyTorch security guide:
 - Messages are sent unencrypted
 - Connections are accepted from anywhere without checks
 
+### Peer L1 KV cache sharing
+
+[`PeerL1Connector`](../features/peer_l1_share.md) serves KV cache block
+requests and cache placement updates to other DP ranks.
+
+Within one instance, each DP rank listens on two Linux abstract Unix sockets
+named `vllm-peer-l1/<engine hash>/<rank>` and the same name with `.sub`.
+Both ends check that the other process runs as the same Unix user before
+exchanging any data. DP rank 0 generates a random 32-byte credential and
+distributes it during DP startup.
+The credential stays in process memory, is not part of the descriptions that
+ranks publish, and is not logged. Connections without the credential are
+closed without a reply. All ranks must run the same vLLM build.
+
+The native library is built in
+`VLLM_CACHE_ROOT/peer_l1/vllm_peer_l1_<source hash>/`. Only the serving
+account should be able to write there.
+
 ## Security Recommendations
 
 ### 1. **Network Isolation:**

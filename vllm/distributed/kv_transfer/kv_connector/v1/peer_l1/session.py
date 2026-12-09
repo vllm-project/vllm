@@ -84,6 +84,9 @@ class OwnerDeferred(Exception):
 class OwnerTransportError(ConnectionError):
     """The control RPC failed or reached a replacement owner."""
 
+    def __init__(self, *, epoch_changed: bool):
+        self.epoch_changed = epoch_changed
+
 
 class NativeOwnerChannel:
     """Send scheduler RPCs for one reader and owner epoch."""
@@ -155,7 +158,7 @@ class NativeOwnerChannel:
             if n == RpcResult.FAILED:
                 self.cancel_unsubmitted(sequence)
             if n in (RpcResult.FAILED, RpcResult.EPOCH_CHANGED):
-                raise OwnerTransportError()
+                raise OwnerTransportError(epoch_changed=n == RpcResult.EPOCH_CHANGED)
             return None
         return Grant(
             endpoint=self.endpoint,
