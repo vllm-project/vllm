@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.spec import _group_slot_layout
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
@@ -310,8 +311,9 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
 
 @pytest.mark.parametrize("blocks_per_chunk", [1, 2, 3])
 @pytest.mark.parametrize("split_page_size", [8, 16])
+@pytest.mark.parametrize("world_size", [2, 4])
 def test_per_group_copy_descriptors_roundtrip_on_cpu(
-    tmp_path, blocks_per_chunk, split_page_size
+    tmp_path, blocks_per_chunk, split_page_size, world_size
 ):
     """Each rank must reload exact bytes from its own slots or one shared copy."""
     groups = (
@@ -320,7 +322,12 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
         ),
         OffloadingGroupConfig(2, ("split",), 1, kv_bytes_per_block=2 * split_page_size),
     )
-    manager = CPUOffloadingManager(6, group_slot_counts={0: 1, 1: 2})
+    group_slot_counts, group_rank_slot_ids = _group_slot_layout(groups, world_size)
+    manager = CPUOffloadingManager(
+        10,
+        group_slot_counts=group_slot_counts,
+        group_rank_slot_ids=group_rank_slot_ids,
+    )
     ctx = ReqContext("roundtrip")
     keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
     store = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
@@ -333,10 +340,10 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
     caches = []
     regions = []
     try:
-        for rank in range(2):
+        for rank in range(world_size):
             region = SharedOffloadRegion(
                 engine_id="group-test",
-                num_chunks=6,
+                num_chunks=10,
                 rank=0,
                 kv_bytes_per_chunk=mmap.PAGESIZE,
                 cpu_page_size=mmap.PAGESIZE,
@@ -362,7 +369,7 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
                 CPUOffloadingWorker(
                     cache,
                     blocks_per_chunk,
-                    6,
+                    10,
                     region,
                     groups=groups,
                     rank=rank,
@@ -405,12 +412,12 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
                 ctypes.memmove(int(target), int(source), int(length))
             return count
 
-        for rank in range(2):
+        for rank in range(world_size):
             assert transfer(rank, 0, True) == (
                 2 * (blocks_per_chunk + 1) if rank == 0 else 0
             )
             assert transfer(rank, 1, True) == 2 * (blocks_per_chunk + 1)
-        for rank in range(2):
+        for rank in range(world_size):
             for group_idx in range(2):
                 assert transfer(rank, group_idx, False) == 2 * (blocks_per_chunk + 1)
                 for index, tensor in enumerate(caches[rank].tensors):
@@ -430,3 +437,25 @@ def test_per_group_copy_descriptors_roundtrip_on_cpu(
             worker.shutdown()
         for region in regions:
             region.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("slot_size", "slice_size", "world_size", "expected_slots", "expected_ranks"),
+    [
+        (16, 1, 4, 1, (0, 0, 0, 0)),
+        (387, 370, 4, 4, (0, 1, 2, 3)),
+        (10, 3, 4, 2, (0, 0, 0, 1)),
+    ],
+)
+def test_packed_group_slot_layout(
+    slot_size, slice_size, world_size, expected_slots, expected_ranks
+):
+    groups = (
+        OffloadingGroupConfig(
+            1, ("replicated",), 0, kv_bytes_per_block=slot_size, replicated_layout=True
+        ),
+        OffloadingGroupConfig(1, ("split",), 1, kv_bytes_per_block=slice_size),
+    )
+    counts, rank_slots = _group_slot_layout(groups, world_size)
+    assert counts == {0: 1, 1: expected_slots}
+    assert rank_slots == {1: expected_ranks}

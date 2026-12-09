@@ -293,7 +293,9 @@ def test_cpu_mixed_groups_size_slots_for_one_copy(
     assert spec.kv_bytes_per_chunk == expected
     assert spec.num_chunks == (1 << 20) // expected
     assert spec.replicated_layout is shared_region
-    slots_per_request = cdiv(4096, 16 * blocks_per_chunk) * (5 if shared_region else 2)
+    slots_per_request = cdiv(4096, 16 * blocks_per_chunk) * (
+        sum(spec._group_slot_counts.values()) if shared_region else 2
+    )
     assert _capacity_tokens(spec) == spec.num_chunks * 4096 // slots_per_request
 
 

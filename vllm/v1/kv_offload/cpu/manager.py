@@ -84,6 +84,7 @@ class CPUOffloadingManager(OffloadingManager):
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
         group_slot_counts: Mapping[int, int] | None = None,
+        group_rank_slot_ids: Mapping[int, Sequence[int]] | None = None,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
@@ -93,7 +94,11 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_allocated_chunks: int = 0
         self._free_list: list[int] = []
         self._group_slot_counts = dict(group_slot_counts or {})
-        self._num_ranks = max(self._group_slot_counts.values(), default=1)
+        self._group_rank_slot_ids = dict(group_rank_slot_ids or {})
+        self._num_ranks = max(
+            (len(slots) for slots in self._group_rank_slot_ids.values()),
+            default=max(self._group_slot_counts.values(), default=1),
+        )
         self._chunk_slots: dict[int, list[int]] = {}
         self.events: list[OffloadingEvent] | None = [] if enable_events else None
         policy_cls = CachePolicyFactory.get_cache_policy_cls(
@@ -190,15 +195,20 @@ class CPUOffloadingManager(OffloadingManager):
         keys: Iterable[OffloadKey],
         chunks: Iterable[ChunkStatus],
     ) -> CPULoadStoreSpec:
-        chunks = list(chunks)
+        keys, chunks = list(keys), list(chunks)
+        assert len(keys) == len(chunks)
         rank_chunk_ids = None
         if self._num_ranks > 1:
             rank_chunk_ids = [
                 [
-                    self._chunk_slots[chunk.chunk_id][rank]
+                    self._chunk_slots[chunk.chunk_id][
+                        self._group_rank_slot_ids.get(
+                            get_offload_group_idx(key), tuple(range(chunk.num_slots))
+                        )[rank]
+                    ]
                     if chunk.num_slots > 1
                     else chunk.chunk_id
-                    for chunk in chunks
+                    for key, chunk in zip(keys, chunks)
                 ]
                 for rank in range(self._num_ranks)
             ]

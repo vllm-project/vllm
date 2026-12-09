@@ -17,7 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, OffloadingGroupConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -30,6 +30,28 @@ from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 logger = init_logger(__name__)
 
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
+
+
+def _group_slot_layout(
+    groups: tuple[OffloadingGroupConfig, ...], world_size: int
+) -> tuple[dict[int, int], dict[int, tuple[int, ...]]]:
+    """Return packed slot counts and rank-to-slot indices for mixed layouts."""
+    slot_size = max((g.kv_bytes_per_block for g in groups), default=0)
+    slot_counts: dict[int, int] = {}
+    rank_slot_ids: dict[int, tuple[int, ...]] = {}
+    for group in groups:
+        if group.replicated_layout:
+            slot_counts[group.group_id] = 1
+            continue
+        assert group.kv_bytes_per_block > 0
+        slices_per_slot = max(1, slot_size // group.kv_bytes_per_block)
+        slot_counts[group.group_id] = (
+            world_size + slices_per_slot - 1
+        ) // slices_per_slot
+        rank_slot_ids[group.group_id] = tuple(
+            rank // slices_per_slot for rank in range(world_size)
+        )
+    return slot_counts, rank_slot_ids
 
 
 def _all_workers_barrier() -> None:
@@ -187,13 +209,10 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.replicated_layout = (
             config.replicated_layout or any(g.replicated_layout for g in config.groups)
         ) and self._uses_shared_region()
-        self._group_slot_counts = (
-            {
-                g.group_id: 1 if g.replicated_layout else world_size
-                for g in config.groups
-            }
+        self._group_slot_counts, self._group_rank_slot_ids = (
+            _group_slot_layout(config.groups, world_size)
             if self.replicated_layout and not config.replicated_layout
-            else {}
+            else ({}, {})
         )
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
@@ -285,6 +304,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             self._manager = CPUOffloadingManager(
                 num_chunks=self.num_chunks,
                 group_slot_counts=self._group_slot_counts,
+                group_rank_slot_ids=self._group_rank_slot_ids,
                 **self._cpu_manager_kwargs(),
             )
         return self._manager
@@ -361,6 +381,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                     else ()
                 ),
                 rank=self.config.parallel.rank,
+                slot_size=self.cpu_page_size_per_worker,
             )
         except Exception:
             if mmap_region is not None:

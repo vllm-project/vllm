@@ -3270,7 +3270,12 @@ def test_store_trigger_and_success_are_keyword_only():
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
 def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
-    manager = CPUOffloadingManager(5, cache_policy, group_slot_counts={0: 1, 9: 4})
+    manager = CPUOffloadingManager(
+        3,
+        cache_policy,
+        group_slot_counts={0: 1, 9: 2},
+        group_rank_slot_ids={9: (0, 0, 0, 1)},
+    )
     ctx = make_req_context("initial")
     trigger = StoreTrigger.ON_COMPUTE
     replicated = make_offload_key(b"replica", 0)
@@ -3282,8 +3287,8 @@ def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
     assert slots is not None
     assert slots.shape == (4, 2)
     assert len(set(slots[:, 0])) == 1
-    assert len(set(slots[:, 1])) == 4
-    assert len(set(slots.flatten())) == 5
+    assert len(set(slots[:, 1])) == 2
+    assert len(set(slots.flatten())) == 3
     assert manager.get_num_available_chunks() == 0
     stats = manager.get_stats()
     assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC] == 1
@@ -3299,19 +3304,19 @@ def test_mixed_keys_free_every_rank_slot_on_eviction(cache_policy):
     assert isinstance(load, CPULoadStoreSpec) and load.rank_chunk_ids is not None
     assert manager.lookup(split, ctx) is LookupResult.MISS
     assert out.store_spec.block_ids[0] in slots[:, 1]
-    assert manager.get_num_available_chunks() == 3
+    assert manager.get_num_available_chunks() == 1
     assert load.rank_chunk_ids[:, 0].tolist() == slots[:, 0].tolist()
     manager.complete_load([replicated], ctx)
     manager.complete_store([replacement], ctx, trigger=trigger)
     manager.reset_cache()
-    assert manager.get_num_available_chunks() == 5
+    assert manager.get_num_available_chunks() == 3
     out = manager.prepare_store(
         [split, replicated], make_req_context("reset"), trigger=trigger
     )
     assert out is not None and out.keys_to_store == [split, replicated]
     assert isinstance(out.store_spec, CPULoadStoreSpec)
     assert out.store_spec.rank_chunk_ids is not None
-    assert len(set(out.store_spec.rank_chunk_ids.flatten())) == 5
+    assert len(set(out.store_spec.rank_chunk_ids.flatten())) == 3
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
