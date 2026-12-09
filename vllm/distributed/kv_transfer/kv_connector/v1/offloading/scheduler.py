@@ -2041,15 +2041,31 @@ class OffloadingConnectorScheduler:
         if plan is None:
             logger.debug("Prefetch declined: nothing to load")
             return False
-        if any(
-            plan.block_hashes[0] in job.plan.block_hashes
+        in_flight = {
+            block_hash
             for job in self._prefetch_jobs.values()
-        ):
-            # Already on its way in: reserving it twice would load it
-            # twice and publish the same hashes twice, stranding the
-            # reservation that loses the race.
-            logger.debug("Prefetch declined: this prefix is already in flight")
-            return False
+            for block_hash in job.plan.block_hashes
+        }
+        stride = len(plan.block_hashes) // plan.num_chunks
+        overlap = next(
+            (
+                index // stride
+                for index, block_hash in enumerate(plan.block_hashes)
+                if block_hash in in_flight
+            ),
+            None,
+        )
+        if overlap is not None:
+            # Some chunk is already on its way in: reserving it twice would
+            # load it twice and publish the same hashes twice, stranding the
+            # reservation that loses the race. A load has to be a contiguous
+            # prefix, so the plan is cut where the overlap starts instead of
+            # being declined whole -- what comes before it is still worth
+            # bringing in.
+            plan = truncate_plan(plan, overlap)
+            if plan is None:
+                logger.debug("Prefetch declined: this prefix is already in flight")
+                return False
         pinned = self._block_pool.pin_blocks_by_hash(
             plan.block_hashes, group_ids, first_group.tokens_per_block
         )
