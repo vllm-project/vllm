@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import ByteRanges
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
+    OwnerTransportError,
     make_peer_key,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
@@ -69,12 +70,10 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
     owner.publish(peer_keys, list(range(1, 9)))
     outsider = CleanupQueue()
     try:
-        assert (
+        with pytest.raises(OwnerTransportError):
             NativeOwnerChannel(
                 owner.endpoint, owner.epoch, 999, outsider
             ).acquire_exact(peer_keys[:1])
-            is None
-        )
         assert owner.refs == 0
     finally:
         outsider.close()

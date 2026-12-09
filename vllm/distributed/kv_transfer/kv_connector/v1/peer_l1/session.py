@@ -35,13 +35,9 @@ class Grant:
     epoch: int
     reader: int
     sequence: int
-    rows: tuple[int, ...]  # Serialized field in scheduler-to-worker copy jobs.
+    block_ids: tuple[int, ...]
     acquired_before: float
     lease_s: float | None = None
-
-    @property
-    def block_ids(self) -> tuple[int, ...]:
-        return self.rows
 
 
 def _enqueue_release(
@@ -199,7 +195,7 @@ class NativeOwnerChannel:
             epoch=self.epoch,
             reader=self.reader,
             sequence=sequence,
-            rows=tuple(int(block_id) for block_id in out[:n]),
+            block_ids=tuple(int(block_id) for block_id in out[:n]),
             acquired_before=started,
             lease_s=self.lease_s,
         )
