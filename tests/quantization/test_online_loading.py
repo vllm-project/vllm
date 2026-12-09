@@ -103,10 +103,11 @@ class TestNvfp4Pairing:
                 logical_to_physical_map=torch.tensor(logical_to_physical)
             )
         for expert_id in range(6):
-            # other ranks' experts are neither buffered nor loaded
+            # other ranks' experts are neither buffered nor loaded; the w1
+            # value tags the logical expert
             local = expert_id in slots.values()
             assert experts.send("w1", expert_id, expert_id + 1.0) is local
-            experts.send("w3", expert_id, 3.0)
+            assert experts.send("w3", expert_id, 3.0) is local
         loaded = {
             slot: int(w.flatten()[0].item()) - 1
             for (name, shard, slot), w in experts.loaded.items()
