@@ -3,13 +3,12 @@
 
 //! Protobuf media adaptation into the shared multimodal preparation boundary.
 
-use llm_multimodal::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
-use vllm_chat::multimodal::MultimodalInput;
+use vllm_chat::multimodal::{MultimodalInput, SAMPLE_FPS};
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
@@ -138,10 +137,11 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
     })?;
     let fps = kwargs.video.fps;
     if let Some(fps) = fps
-        && !(MIN_SAMPLE_FPS..=MAX_SAMPLE_FPS).contains(&fps)
+        && !SAMPLE_FPS.contains(&fps)
     {
+        let (min, max) = SAMPLE_FPS.into_inner();
         return Err(Status::invalid_argument(format!(
-            "invalid media_io_kwargs.video.fps: {fps} is outside [{MIN_SAMPLE_FPS}, {MAX_SAMPLE_FPS}]"
+            "invalid media_io_kwargs.video.fps: {fps} is outside [{min}, {max}]"
         )));
     }
     Ok(fps)

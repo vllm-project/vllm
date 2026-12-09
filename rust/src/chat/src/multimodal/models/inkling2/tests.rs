@@ -1,21 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeMap;
-
+use base64::Engine as _;
+use dynamo_multimodal::image::decode::DecodeLimits;
+use dynamo_multimodal::token_layout::apply_layout;
 use expect_test::expect;
-use image::{GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage};
-use llm_multimodal::MediaContentPart;
+use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage};
 use serde_json::json;
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
-use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
-use vllm_tokenizer::test_utils::TestTokenizer;
 
 use super::*;
-use crate::multimodal::tests::test_info;
+use crate::multimodal::models::hy_v4_vl::f32s;
 
-const IMAGE_MARKER_ID: u32 = 200005;
-const PAD: u32 = IMAGE_PAD_ID as u32;
+const IMAGE_MARKER_ID: i32 = 200005;
+const PAD: i32 = IMAGE_PAD_ID;
+
+fn processor_for(model_type: &str) -> Result<Option<Inkling2Processor>> {
+    let config = json!({"model_type": model_type});
+    let token_id = |token: &str| (token == IMAGE_PLACEHOLDER).then_some(IMAGE_MARKER_ID as u32);
+    Inkling2Processor::from_checkpoint(&Checkpoint {
+        model_type,
+        config: &config,
+        image_processor: None,
+        video_processor: None,
+        token_id: &token_id,
+        token: &|_| None,
+    })
+}
+
+fn processor() -> Inkling2Processor {
+    processor_for(INKLING2_MODEL_TYPE).unwrap().unwrap()
+}
+
+fn rgb_media(image: RgbImage) -> DecodedMedia {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    DecodedMedia::Image {
+        rgb: image.into_raw(),
+        height,
+        width,
+    }
+}
+
+fn grid_thw(item: &ProcessedItem) -> (&[usize], &[i64]) {
+    let [(key, tensor)] = item.aux.as_slice() else {
+        panic!("expected one aux tensor");
+    };
+    assert_eq!(key, VISION_GRID_THW_KEY);
+    let TensorData::I64(values) = &tensor.data else {
+        panic!("{VISION_GRID_THW_KEY} is not an int tensor");
+    };
+    (&tensor.shape, values)
+}
 
 /// FNV-1a over little-endian bf16 bits.
 fn fnv1a_bf16(values: &[f32]) -> u64 {
@@ -39,113 +73,114 @@ fn patches_match_python_processor() {
     let rgb = RgbImage::from_fn(81, 40, |x, y| {
         Rgb([x * 5, y * 9, (x ^ y) * 3].map(|v| (v % 256) as u8))
     });
-    let gray = GrayImage::from_pixel(1, 1, Luma([77]));
-    let images = [rgba.into(), rgb.into(), gray.into()];
+    let gray = DynamicImage::from(GrayImage::from_pixel(1, 1, Luma([77]))).to_rgb8();
+    let media = [
+        DecodedMedia::ImageRgba {
+            rgba: rgba.into_raw(),
+            height: 83,
+            width: 45,
+        },
+        rgb_media(rgb),
+        rgb_media(gray),
+    ];
 
-    let output = Inkling2ImageProcessor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
+    let items = processor().process_items(&[], &media).unwrap();
 
-    assert_eq!(output.encoder_input.shape(), [10, 40, 40, 3]);
-    assert_eq!(output.feature_token_counts, [6, 3, 1]);
-    let ModelSpecificValue::IntTensor { data, shape } = &output.model_specific[VISION_GRID_THW_KEY]
-    else {
-        panic!("{VISION_GRID_THW_KEY} is not an int tensor");
-    };
-    assert_eq!(
-        (data.as_slice(), shape.as_slice()),
-        ([1, 3, 2, 1, 1, 3, 1, 1, 1].as_slice(), [3, 3].as_slice())
-    );
-    let patches = output.encoder_input.as_f32();
-    let patches = patches.as_slice().unwrap();
-    assert_eq!(fnv1a_bf16(patches), 0x167dd634e06ac81d);
-}
-
-/// Engine inputs follow `Inkling2MultiModalProcessor`: marker kept, pad tokens
-/// embedded, patches flat by grid size, and grid batched on CPU.
-#[tokio::test]
-async fn prepares_engine_inputs_like_python_processor() {
-    let tokenizer = TestTokenizer::new().with_regular_token(IMAGE_PLACEHOLDER, IMAGE_MARKER_ID);
-    let info = test_info(MODEL_TYPE, json!({"model_type": MODEL_TYPE}), tokenizer);
-    // 41x2 RGBA PNG.
-    let image = MediaContentPart::ImageUrl {
-        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=".to_string().into(),
-        detail: None,
-        uuid: None,
-        max_long_side_pixel: None,
-    };
-    let mut tokens = vec![11, IMAGE_MARKER_ID, 12, IMAGE_MARKER_ID];
-
-    let features = info
-        .prepare_multimodal(
-            vec![image.clone(), image],
-            &mut tokens,
-            ModelDtype::BFloat16,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let summary = features
+    let summary = items
         .iter()
-        .map(|feature| {
-            let position = &feature.mm_position;
-            let is_embed = position.is_embed.as_ref().unwrap().data.as_raw_view().unwrap();
-            let is_embed = is_embed.iter().map(|&byte| byte != 0).collect::<Vec<_>>();
-            let fields = feature
-                .data
-                .as_ref()
-                .unwrap()
-                .iter()
-                .map(|(key, elem)| {
-                    let Some(MmKwargValue::Tensor(tensor)) = &elem.data else {
-                        panic!("{key} is not a tensor");
-                    };
-                    let values = (key == VISION_GRID_THW_KEY).then(|| {
-                        let bytes = tensor.data.as_raw_view().unwrap();
-                        bytes
-                            .chunks_exact(8)
-                            .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()))
-                            .collect::<Vec<_>>()
-                    });
-                    let summary = (&elem.field, tensor.dtype, tensor.shape.clone(), values);
-                    (key.clone(), format!("{summary:?}"))
-                })
-                .collect::<BTreeMap<_, _>>();
-            (position.offset, position.length, is_embed, fields)
+        .map(|item| {
+            let (shape, grid) = grid_thw(item);
+            (
+                item.feature_token_count,
+                item.feature.shape.clone(),
+                shape.to_vec(),
+                grid.to_vec(),
+            )
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        tokens,
+        summary,
+        [
+            (6, vec![6, 40, 40, 3], vec![3], vec![1, 3, 2]),
+            (3, vec![3, 40, 40, 3], vec![3], vec![1, 1, 3]),
+            (1, vec![1, 40, 40, 3], vec![3], vec![1, 1, 1]),
+        ]
+    );
+    let patches = items
+        .iter()
+        .flat_map(|item| f32s(&item.feature).iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(fnv1a_bf16(&patches), 0x167dd634e06ac81d);
+}
+
+/// The prompt expands like `Inkling2MultiModalProcessor`: marker kept, pad
+/// tokens embedded, one `[1, rows, cols]` grid per image.
+#[test]
+fn expands_prompt_like_python_processor() {
+    let processor = processor();
+    // 41x2 RGBA PNG.
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=")
+        .unwrap();
+    let image = processor.decode_image(&png, &DecodeLimits::default()).unwrap();
+    let media = [
+        image,
+        processor.decode_image(&png, &DecodeLimits::default()).unwrap(),
+    ];
+    let tokens = [11, IMAGE_MARKER_ID, 12, IMAGE_MARKER_ID];
+
+    let items = processor.process_items(&tokens, &media).unwrap();
+    let layout = processor.layout(&tokens, &items).unwrap();
+    let counts = items.iter().map(|item| item.feature_token_count).collect::<Vec<_>>();
+    let expanded = apply_layout(&tokens, &layout, &counts, usize::MAX).unwrap();
+
+    assert_eq!(
+        expanded.input_ids,
         [11, IMAGE_MARKER_ID, PAD, PAD, 12, IMAGE_MARKER_ID, PAD, PAD]
     );
+    let span = processor
+        .num_media_tokens(&MediaMetadata::Image {
+            width: 41,
+            height: 2,
+        })
+        .unwrap();
+    assert_eq!(span, 3);
+    let summary = items
+        .iter()
+        .zip(&expanded.offsets)
+        .zip(&expanded.feature_ranges)
+        .map(|((item, offsets), features)| {
+            let (grid_shape, grid) = grid_thw(item);
+            let pixels = &item.feature.shape;
+            format!(
+                "{offsets:?} embeds={features:?} pixels={pixels:?} grid_thw={grid_shape:?} {grid:?}"
+            )
+        })
+        .collect::<Vec<_>>();
     expect![[r#"
         [
-            (
-                1,
-                3,
-                [
-                    false,
-                    true,
-                    true,
-                ],
-                {
-                    "vision_grid_thw": "(Batched(MmBatchedField { keep_on_cpu: true }), I64, [3], Some([1, 1, 2]))",
-                    "vision_pixels": "(Flat(MmFlatField { slices: [Slice(SliceSpec { start: Some(0), stop: Some(2), step: None })], dim: 0, keep_on_cpu: false }), Bf16, [2, 40, 40, 3], None)",
-                },
-            ),
-            (
-                5,
-                3,
-                [
-                    false,
-                    true,
-                    true,
-                ],
-                {
-                    "vision_grid_thw": "(Batched(MmBatchedField { keep_on_cpu: true }), I64, [3], Some([1, 1, 2]))",
-                    "vision_pixels": "(Flat(MmFlatField { slices: [Slice(SliceSpec { start: Some(0), stop: Some(2), step: None })], dim: 0, keep_on_cpu: false }), Bf16, [2, 40, 40, 3], None)",
-                },
-            ),
+            "(1, 3) embeds=[2..4] pixels=[2, 40, 40, 3] grid_thw=[3] [1, 1, 2]",
+            "(5, 7) embeds=[6..8] pixels=[2, 40, 40, 3] grid_thw=[3] [1, 1, 2]",
         ]
-    "#]].assert_debug_eq(&summary);
+    "#]]
+    .assert_debug_eq(&summary);
+}
+
+/// Only Inkling2 checkpoints resolve, and they need the image marker token.
+#[test]
+fn resolves_inkling2_checkpoints_only() {
+    assert!(processor_for(INKLING2_MODEL_TYPE).unwrap().is_some());
+    assert!(processor_for(INKLING2_LOOP_MODEL_TYPE).unwrap().is_some());
+    assert!(processor_for("inkling").unwrap().is_none());
+
+    let config = json!({"model_type": INKLING2_MODEL_TYPE});
+    let missing = Inkling2Processor::from_checkpoint(&Checkpoint {
+        model_type: INKLING2_MODEL_TYPE,
+        config: &config,
+        image_processor: None,
+        video_processor: None,
+        token_id: &|_| None,
+        token: &|_| None,
+    });
+    assert!(matches!(missing, Err(MmError::InvalidInput { .. })));
 }

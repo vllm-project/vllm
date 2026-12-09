@@ -474,37 +474,30 @@ mod tests {
     /// request got wrong stays 400 and a failure on this side stays 500.
     #[test]
     fn media_fetch_failure_maps_to_unprocessable_entity() {
-        use std::time::Duration;
-
-        use llm_multimodal::{MediaConnectorError, MultiModalError};
+        use dynamo_multimodal::MmError;
 
         let errors = [
-            MediaConnectorError::UnresolvableHost {
-                host: "unreachable.invalid".to_string(),
-                source: std::io::Error::other("no such host"),
-            },
-            MediaConnectorError::Timeout {
-                url: "https://example.com/a.png".to_string(),
-                budget: Duration::from_secs(5),
-            },
-            MediaConnectorError::InvalidUrl("relative URL without a base".to_string()),
-            MediaConnectorError::DataUrl("missing comma".to_string()),
-            MediaConnectorError::DecodeIo(std::io::Error::other("broken pipe")),
+            vllm_chat::Error::MediaFetch(MmError::internal(
+                "media host 'unreachable.invalid' could not be resolved",
+            )),
+            vllm_chat::Error::MediaFetch(MmError::limit_exceeded("media body exceeds 1024 bytes")),
+            vllm_chat::Error::MediaFetch(MmError::invalid_input("invalid media URL")),
+            vllm_chat::Error::from(MmError::invalid_input("cannot decode image")),
+            vllm_chat::Error::from(MmError::internal("preprocessing task failed")),
         ];
         let rendered = errors
             .into_iter()
             .map(|error| {
-                let error = vllm_chat::Error::from(MultiModalError::Media(error));
                 let api_error = chat_request_error("failed to submit chat request", error);
                 serde_json::to_string(&api_error.to_error_response()).unwrap()
             })
             .join("\n");
         expect![[r#"
-            {"error":{"message":"media host 'unreachable.invalid' could not be resolved: no such host","type":"UnprocessableEntityError","param":null,"code":422}}
-            {"error":{"message":"media fetch of https://example.com/a.png timed out after 5s","type":"UnprocessableEntityError","param":null,"code":422}}
-            {"error":{"message":"invalid media URL: relative URL without a base","type":"UnprocessableEntityError","param":null,"code":422}}
-            {"error":{"message":"data URL parse error: missing comma","type":"BadRequestError","param":null,"code":400}}
-            {"error":{"message":"failed to submit chat request: I/O error while decoding media: broken pipe","type":"InternalServerError","param":null,"code":500}}"#]].assert_eq(&rendered);
+            {"error":{"message":"failed to fetch media: media host 'unreachable.invalid' could not be resolved","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"failed to fetch media: media body exceeds 1024 bytes","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"failed to fetch media: invalid media URL","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"cannot decode image","type":"BadRequestError","param":null,"code":400}}
+            {"error":{"message":"failed to submit chat request: preprocessing task failed","type":"InternalServerError","param":null,"code":500}}"#]].assert_eq(&rendered);
     }
 
     #[test]

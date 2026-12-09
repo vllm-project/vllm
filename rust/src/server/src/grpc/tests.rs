@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::future::Future;
 use std::io;
 use std::os::fd::IntoRawFd;
@@ -348,39 +347,10 @@ fn multimodal_backend_with_limits(
     limit_mm_per_prompt: MmLimitPerPrompt,
 ) -> Arc<dyn ChatTextBackend> {
     Arc::new(FakeMultimodalBackend {
-        model_info: qwen_multimodal_model_info(limit_mm_per_prompt),
+        model_info: crate::routes::tests::qwen_multimodal_model_info_with_limits(
+            limit_mm_per_prompt,
+        ),
     })
-}
-
-fn qwen_multimodal_model_info(
-    limit_mm_per_prompt: MmLimitPerPrompt,
-) -> vllm_chat::multimodal::MultimodalModelInfo {
-    let config_path = std::env::temp_dir().join(format!(
-        "vllm-grpc-qwen-config-{}.json",
-        uuid::Uuid::new_v4()
-    ));
-    fs::write(
-        &config_path,
-        r#"{"model_type":"qwen2_vl","image_token_id":151655}"#,
-    )
-    .expect("write qwen test config");
-    let model_info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
-        "qwen2-vl-test".to_string(),
-        Some("qwen2_vl".to_string()),
-        vllm_chat::multimodal::MultimodalConfigFiles {
-            config: Some(&config_path),
-            ..Default::default()
-        },
-        Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
-        limit_mm_per_prompt,
-        &std::collections::HashMap::new(),
-        &Default::default(),
-        &crate::builtin_registry().multimodal,
-    )
-    .expect("load multimodal info")
-    .expect("qwen multimodal info is registered");
-    let _ = fs::remove_file(config_path);
-    model_info
 }
 
 /// Build the gRPC service + mock engine that serves a single request with the
@@ -1930,7 +1900,9 @@ async fn generate_rejects_media_without_placeholder_in_token_ids() {
 
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
     assert!(
-        status.message().contains("was not found in tokenized prompt"),
+        status
+            .message()
+            .contains("prompt has 0 media placeholder(s) but 1 media item(s)"),
         "{status:?}"
     );
     server_task.abort();

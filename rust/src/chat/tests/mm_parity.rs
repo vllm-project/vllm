@@ -155,7 +155,7 @@ launch error: {error}
             ));
         }
     };
-    let processor = ChatRequestProcessor::new(backends.chat_backend, Some(dtype), None);
+    let processor = ChatRequestProcessor::new(backends.chat_backend, Some(dtype));
 
     let mut out = format!("model: {model_id}\ndtype: {}\n", dtype.as_str());
     for &media in media {

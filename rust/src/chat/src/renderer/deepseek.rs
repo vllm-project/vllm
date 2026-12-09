@@ -9,7 +9,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use llm_multimodal::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use serde_json_fmt::JsonFormat;
@@ -30,6 +29,7 @@ const EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
 const THINKING_START_TOKEN: &str = "<think>";
 const THINKING_END_TOKEN: &str = "</think>";
 const DSML_TOKEN: &str = "｜DSML｜";
+const DEEPSEEK_V41_IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 const USER_SP_TOKEN: &str = "<｜User｜>";
 const SYSTEM_SP_TOKEN: &str = "<｜System｜>";
 const ASSISTANT_SP_TOKEN: &str = "<｜Assistant｜>";

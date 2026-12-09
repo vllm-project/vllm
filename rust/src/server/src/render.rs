@@ -229,7 +229,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     let max_model_len = config.max_model_len.unwrap_or(u32::MAX);
     let text = TextRequestProcessor::new(loaded.text_backend, max_model_len)
         .with_max_logprobs(config.max_logprobs);
-    let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype, config.max_model_len)
+    let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype)
         .with_tool_strict_level(config.tool_strict_level)
         .with_reasoning_effort_map(
             config

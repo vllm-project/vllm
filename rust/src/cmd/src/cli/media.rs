@@ -3,7 +3,7 @@
 
 //! Python's media access, fetching and decoding settings. The ones Python
 //! reads from environment variables are hidden flags bound to them. The Rust
-//! frontend fetches and decodes media through llm-multimodal with its own
+//! frontend fetches and decodes media through dynamo-multimodal with its own
 //! settings, so each type accepts only the values that match what it does.
 
 use std::path::PathBuf;
@@ -76,8 +76,9 @@ pub struct MediaArgs {
     #[serde(default)]
     pub max_media_preprocessing_bytes: Option<AtMost<0>>,
 
-    /// Maximum decoded pixels of an image or a video frame. llm-multimodal
-    /// applies its own decode limits, so no value is accepted.
+    /// Maximum decoded pixels of an image or a video frame. The Rust frontend
+    /// refuses an image over Python's default of 178,956,970 pixels and bounds
+    /// video frames by dynamo-multimodal's own limits, so no value is accepted.
     #[arg(long, hide = true, env = "VLLM_MAX_IMAGE_PIXELS")]
     #[serde(default)]
     pub max_image_pixels: Option<Unsupported>,
@@ -114,10 +115,10 @@ impl MediaArgs {
     }
 }
 
-/// The video loaders the Rust frontend implements: it decodes with ffmpeg and
-/// picks frames like Python's default `opencv` loader (`numpy.linspace` over
-/// the clip), whose `cv2.VideoCapture` decodes through FFmpeg too. Python's
-/// other loaders are plugins or sample frames differently.
+/// The video loaders the Rust frontend implements: it decodes with NVDEC, or
+/// with libvpx for VP8 and VP9, and picks frames like Python's default
+/// `opencv` loader (`numpy.linspace` over the clip). Python's other loaders
+/// are plugins or sample frames differently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoLoaderBackend {

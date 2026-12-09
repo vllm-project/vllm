@@ -50,6 +50,7 @@ chrono = "0.4.42"
 clap = { version = "4.5.38", features = ["derive", "env"] }
 criterion = "0.5.1"
 dirs = "6.0.0"
+dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "729d9c11fe9dbbe96d843ca145f2da1a2537e665", default-features = false, features = ["parallel", "fetch-native-tls", "video-decode", "audio-decode"] }
 easy-ext = "1.0.3"
 educe = "0.6.0"
 enum-as-inner = "0.7.0"
@@ -74,14 +75,12 @@ indicatif = "0.18.4"
 itertools = "0.14.0"
 json5 = "1.3.8"
 libc = "0.2.177"
-llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"
 minijinja = { version = "2.24", features = ["unstable_machinery", "json", "builtins", "loader", "loop_controls", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 native-tls-vendored = { package = "native-tls", version = "0.2.18", features = ["vendored"] }
-ndarray = { version = "0.17", features = ["serde"] }
 openssl = "0.10"
 parking_lot = "0.12.5"
 parquet = { version = "59.2.0", default-features = false, features = ["json", "snap", "zstd", "flate2", "flate2-rust_backend", "lz4", "brotli"] }
@@ -98,7 +97,6 @@ rayon = "1.11.0"
 reasoning-parser = "1.2.2"
 regex = "1.12.3"
 reqwest = { version = "0.12.8", default-features = false, features = ["native-tls"] }
-reqwest-0-13 = { package = "reqwest", version = "0.13.4", default-features = false, features = ["native-tls"] }
 riptoken = { version = "0.3.0", default-features = false }
 rlimit = "0.11.0"
 rmp-serde = "1.3.1"
@@ -120,6 +118,7 @@ socket2 = "0.6.3"
 strum = { version = "0.27.2", features = ["derive"] }
 subenum = "1.1.3"
 subtle = "2.6"
+symphonia = { version = "0.6.0", default-features = false }
 task-local = "0.1.1"
 tekken = { version = "0.2.0", default-features = false }
 tempfile = "3.23.0"

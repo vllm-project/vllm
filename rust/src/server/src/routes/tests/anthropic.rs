@@ -500,7 +500,7 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
-        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        chat: ChatRequestProcessor::new(backend.clone(), None),
         lora_modules: Vec::new(),
     }));
     let mut render_body = body.clone();
@@ -545,7 +545,7 @@ async fn messages_render_keeps_tool_calls_of_a_final_assistant_turn() {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, None),
         lora_modules: Vec::new(),
     }));
     for (assistant, expected) in [

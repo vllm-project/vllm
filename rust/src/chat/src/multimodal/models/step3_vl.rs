@@ -7,386 +7,385 @@
 //! placeholder expands to per-patch spans (`<patch_start>` + 81 embed tokens +
 //! `<patch_end>`, with `<patch_newline>` after row-final patches) followed by the
 //! global-view span (`<im_start>` + 169 embed tokens + `<im_end>`). The per-image
-//! patch counts and newline flags come from the preprocessor's `num_patches` and
-//! `patch_newline_mask` model-specific outputs.
+//! patch counts and newline flags come from each item's patch grid.
 
-use std::collections::HashMap;
-
+use dynamo_multimodal::models::clip::ClipPipeline;
+use dynamo_multimodal::models::qwen_vl::Resampler;
+use dynamo_multimodal::processor::{
+    DecodedMedia, ExpansionPart, Geometry, MediaMetadata, MmFamilyProcessor, ProcessedItem,
+    TokenLayout,
+};
+use dynamo_multimodal::token_layout::layout_by_placeholder_with;
+use dynamo_multimodal::{MmError, Result};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
-use llm_multimodal::{
-    FieldLayout, Modality, ModelMetadata, ModelProcessorSpec, ModelSpecificValue,
-    PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement, TokenId, VisionPreProcessor,
-};
-
-use self::processor::Step3VLProcessor;
+use self::processor::{RgbView, newline_mask};
+use super::Checkpoint;
 
 mod processor;
 
-pub(super) struct Step3VLVisionSpec;
+const IMAGE_TOKEN: &str = "<im_patch>";
+const IMAGE_START_TOKEN: &str = "<im_start>";
+const IMAGE_END_TOKEN: &str = "<im_end>";
+const PATCH_START_TOKEN: &str = "<patch_start>";
+const PATCH_END_TOKEN: &str = "<patch_end>";
+const PATCH_NEWLINE_TOKEN: &str = "<patch_newline>";
 
-impl Step3VLVisionSpec {
-    const IMAGE_TOKEN: &'static str = "<im_patch>";
-    const IMAGE_START_TOKEN: &'static str = "<im_start>";
-    const IMAGE_END_TOKEN: &'static str = "<im_end>";
-    const PATCH_START_TOKEN: &'static str = "<patch_start>";
-    const PATCH_END_TOKEN: &'static str = "<patch_end>";
-    const PATCH_NEWLINE_TOKEN: &'static str = "<patch_newline>";
+// Defaults from Step3VLImageProcessor; the processor reads overrides from
+// the image processor config and falls back to these values.
+const DEFAULT_IMAGE_SIZE: u32 = 728;
+const DEFAULT_PATCH_SIZE: u32 = 504;
+const DEFAULT_NUM_IMAGE_FEATURE_SIZE: usize = 169;
+const DEFAULT_NUM_PATCH_FEATURE_SIZE: usize = 81;
 
-    // Defaults from Step3VLImageProcessor; the processor reads overrides from
-    // PreProcessorConfig extras and falls back to these values.
-    const NUM_IMAGE_FEATURE_SIZE: usize = 169;
-    const NUM_PATCH_FEATURE_SIZE: usize = 81;
+const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
-    /// Per-image patch counts from the preprocessor output. Missing or
-    /// malformed data falls back to zero patches per image (global view only).
-    fn extract_num_patches(preprocessed: &PreprocessedEncoderInputs) -> Vec<usize> {
-        if let Some(ModelSpecificValue::IntTensor { data, .. }) =
-            preprocessed.model_specific.get("num_patches")
-        {
-            return data.iter().map(|&n| n.max(0) as usize).collect();
+/// The ids of the six multimodal special tokens.
+struct TokenIds {
+    image: i32,
+    image_start: i32,
+    image_end: i32,
+    patch_start: i32,
+    patch_end: i32,
+    patch_newline: i32,
+}
+
+/// Step3-VL per-image transform and prompt expansion (also the Step5-VL
+/// frontend in vLLM).
+pub(crate) struct Step3VLProcessor {
+    /// Normalizes the square global view.
+    image_view: ClipPipeline,
+    /// Normalizes each square patch.
+    patch_view: ClipPipeline,
+    num_image_feature_size: usize,
+    num_patch_feature_size: usize,
+    enable_patch: bool,
+    tokens: TokenIds,
+}
+
+impl Step3VLProcessor {
+    /// Ok(None) when config.json's model_type is not this family.
+    pub(crate) fn from_checkpoint(ckpt: &Checkpoint<'_>) -> Result<Option<Self>> {
+        if !matches!(ckpt.model_type, "step3_vl" | "step5_vl" | "step_robotics") {
+            return Ok(None);
         }
-        vec![0; preprocessed.feature_token_counts.len()]
+        let token = |name: &str| {
+            (ckpt.token_id)(name)
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| MmError::invalid_input(format!("step3_vl: no token id for {name}")))
+        };
+        let tokens = TokenIds {
+            image: token(IMAGE_TOKEN)?,
+            image_start: token(IMAGE_START_TOKEN)?,
+            image_end: token(IMAGE_END_TOKEN)?,
+            patch_start: token(PATCH_START_TOKEN)?,
+            patch_end: token(PATCH_END_TOKEN)?,
+            patch_newline: token(PATCH_NEWLINE_TOKEN)?,
+        };
+
+        let config = ckpt.image_processor;
+        let image_size = setting(config, "image_size").unwrap_or(DEFAULT_IMAGE_SIZE);
+        let patch_size = config
+            .and_then(|config| config.get("patch_size"))
+            .map(|size| size.get("height").unwrap_or(size))
+            .and_then(|size| u32::deserialize(size).ok())
+            .unwrap_or(DEFAULT_PATCH_SIZE);
+        let view = |size| {
+            let (mean, std) = (CLIP_MEAN.map(|m| m as f32), CLIP_STD.map(|s| s as f32));
+            ClipPipeline::new(size, [size, size], mean, std, Resampler::AtenU8)
+        };
+        Ok(Some(Self {
+            image_view: view(image_size)?,
+            patch_view: view(patch_size)?,
+            num_image_feature_size: setting(config, "num_image_feature_size")
+                .unwrap_or(DEFAULT_NUM_IMAGE_FEATURE_SIZE),
+            num_patch_feature_size: setting(config, "num_patch_feature_size")
+                .unwrap_or(DEFAULT_NUM_PATCH_FEATURE_SIZE),
+            enable_patch: setting(config, "enable_patch").unwrap_or(true),
+            tokens,
+        }))
     }
 
-    /// Flat per-patch newline flags from the preprocessor output.
-    fn extract_newline_mask(preprocessed: &PreprocessedEncoderInputs) -> Vec<u32> {
-        if let Some(ModelSpecificValue::UintTensor { data, .. }) =
-            preprocessed.model_specific.get("patch_newline_mask")
-        {
-            return data.clone();
+    /// Mirrors Step3VLProcessor.get_image_repl_feature_ids: patch spans
+    /// first, then the global-view span.
+    fn expansion(&self, grid: [u32; 3]) -> Vec<ExpansionPart> {
+        let t = &self.tokens;
+        let mut parts = Vec::new();
+        for newline in newline_mask(grid) {
+            parts.push(ExpansionPart::Literal(vec![t.patch_start]));
+            parts.push(ExpansionPart::Feature {
+                id: t.image,
+                n: self.num_patch_feature_size,
+            });
+            parts.push(ExpansionPart::Literal(if newline {
+                vec![t.patch_end, t.patch_newline]
+            } else {
+                vec![t.patch_end]
+            }));
         }
-        Vec::new()
+        parts.push(ExpansionPart::Literal(vec![t.image_start]));
+        parts.push(ExpansionPart::Feature {
+            id: t.image,
+            n: self.num_image_feature_size,
+        });
+        parts.push(ExpansionPart::Literal(vec![t.image_end]));
+        parts
     }
 }
 
-impl ModelProcessorSpec for Step3VLVisionSpec {
-    fn name(&self) -> &'static str {
-        "step3_vl"
-    }
+/// `key` of the image processor config; `None` when absent or of another type.
+fn setting<T: DeserializeOwned>(config: Option<&Value>, key: &str) -> Option<T> {
+    T::deserialize(config?.get(key)?).ok()
+}
 
-    fn matches(&self, metadata: &ModelMetadata) -> bool {
-        if metadata
-            .config_model_type()
-            .is_some_and(|mt| mt == "step5_vl" || mt == "step3_vl")
-        {
-            return true;
-        }
-        let id = metadata.model_id.to_ascii_lowercase();
-        id.contains("step5-vl")
-            || id.contains("step5_vl")
-            || id.contains("step3-vl")
-            || id.contains("step3_vl")
-    }
-
-    fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {
-        Ok(Self::IMAGE_TOKEN.to_string())
-    }
-
-    fn placeholder_token_id(&self, metadata: &ModelMetadata) -> RegistryResult<TokenId> {
-        metadata.token_id(Self::IMAGE_TOKEN)
-    }
-
-    fn modality_limits(
-        &self,
-        _metadata: &ModelMetadata,
-    ) -> RegistryResult<HashMap<Modality, usize>> {
-        Ok(HashMap::from([(Modality::Image, usize::MAX)]))
-    }
-
-    fn vision_processor(
-        &self,
-        _model_config: &Value,
-        config: &PreProcessorConfig,
-        modality: Modality,
-    ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
-        match modality {
-            Modality::Image => Ok(Box::new(Step3VLProcessor::from_preprocessor_config(config))),
-            _ => Err(ModelRegistryError::UnsupportedModality {
-                spec: self.name(),
-                modality,
-            }),
+impl MmFamilyProcessor for Step3VLProcessor {
+    fn num_media_tokens(&self, media: &MediaMetadata) -> Result<usize> {
+        match *media {
+            MediaMetadata::Image { width, height } => Ok(self.calculate_num_tokens(width, height)),
+            _ => Err(MmError::unsupported("step3_vl supports only images")),
         }
     }
 
-    fn prompt_replacements(
-        &self,
-        metadata: &ModelMetadata,
-        preprocessed: &PreprocessedEncoderInputs,
-    ) -> RegistryResult<Vec<PromptReplacement>> {
-        let image_token_id = metadata.token_id(Self::IMAGE_TOKEN)?;
-        let im_start_id = metadata.token_id(Self::IMAGE_START_TOKEN)?;
-        let im_end_id = metadata.token_id(Self::IMAGE_END_TOKEN)?;
-        let patch_start_id = metadata.token_id(Self::PATCH_START_TOKEN)?;
-        let patch_end_id = metadata.token_id(Self::PATCH_END_TOKEN)?;
-        let patch_newline_id = metadata.token_id(Self::PATCH_NEWLINE_TOKEN)?;
-
-        let num_patches = Self::extract_num_patches(preprocessed);
-        let newline_mask = Self::extract_newline_mask(preprocessed);
-
-        let mut replacements = Vec::with_capacity(num_patches.len());
-        let mut offset = 0usize;
-        for &n in &num_patches {
-            // Mirrors Step3VLProcessor.get_image_repl_feature_ids: patch spans
-            // first, then the global-view span.
-            let mut tokens = Vec::with_capacity(
-                n * (Self::NUM_PATCH_FEATURE_SIZE + 2) + Self::NUM_IMAGE_FEATURE_SIZE + 2,
-            );
-            for p in 0..n {
-                tokens.push(patch_start_id);
-                tokens.extend(std::iter::repeat_n(
-                    image_token_id,
-                    Self::NUM_PATCH_FEATURE_SIZE,
-                ));
-                tokens.push(patch_end_id);
-                if newline_mask.get(offset + p).copied().unwrap_or(0) == 1 {
-                    tokens.push(patch_newline_id);
-                }
-            }
-            offset += n;
-
-            tokens.push(im_start_id);
-            tokens.extend(std::iter::repeat_n(
-                image_token_id,
-                Self::NUM_IMAGE_FEATURE_SIZE,
-            ));
-            tokens.push(im_end_id);
-
-            replacements.push(PromptReplacement::sequence(
-                Modality::Image,
-                Self::IMAGE_TOKEN,
-                tokens,
-            ));
-        }
-        Ok(replacements)
+    fn process_item(&self, media: &DecodedMedia) -> Result<ProcessedItem> {
+        let DecodedMedia::Image { rgb, height, width } = media else {
+            return Err(MmError::unsupported("step3_vl: expects an RGB image"));
+        };
+        let image = u32::try_from(*width)
+            .ok()
+            .zip(u32::try_from(*height).ok())
+            .and_then(|(width, height)| RgbView::from_raw(width, height, rgb.as_slice()))
+            .ok_or_else(|| {
+                MmError::invalid_input("step3_vl: rgb length does not match height * width * 3")
+            })?;
+        self.preprocess(&image)
     }
 
-    fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        HashMap::from([
-            ("pixel_values".to_string(), FieldLayout::Batched),
-            (
-                "patch_pixel_values".to_string(),
-                FieldLayout::flat("num_patches"),
-            ),
-            (
-                "patch_newline_mask".to_string(),
-                FieldLayout::flat("num_patches"),
-            ),
-            ("num_patches".to_string(), FieldLayout::Batched),
-        ])
+    fn layout(&self, input_ids: &[i32], items: &[ProcessedItem]) -> Result<TokenLayout> {
+        layout_by_placeholder_with(
+            input_ids,
+            self.tokens.image,
+            items.len(),
+            |item| match items[item].geometry {
+                Some(Geometry::Grid(grid)) => Ok(self.expansion(grid)),
+                _ => Err(MmError::internal("step3_vl: item has no patch grid")),
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
-
-    use llm_multimodal::registry::ModelRegistryError;
-    use llm_multimodal::{ImageSize, Tokenizer};
+    use dynamo_multimodal::processor::{Modality, Tensor, TensorData};
+    use dynamo_multimodal::token_layout::apply_layout;
+    use serde_json::json;
 
     use super::*;
 
-    struct TestTokenizer {
-        vocab: HashMap<String, u32>,
-    }
+    const IM_PATCH: i32 = 100;
+    const IM_START: i32 = 101;
+    const IM_END: i32 = 102;
+    const PATCH_START: i32 = 103;
+    const PATCH_END: i32 = 104;
+    const PATCH_NEWLINE: i32 = 105;
 
-    impl TestTokenizer {
-        fn new(pairs: &[(&str, u32)]) -> Self {
-            let vocab = pairs.iter().map(|(token, id)| ((*token).to_string(), *id)).collect();
-            Self { vocab }
-        }
-    }
-
-    impl Tokenizer for TestTokenizer {
-        fn token_to_id(&self, token: &str) -> Option<u32> {
-            self.vocab.get(token).copied()
-        }
-
-        fn id_to_token(&self, id: u32) -> Option<String> {
-            self.vocab.iter().find(|&(_, &v)| v == id).map(|(k, _)| k.clone())
-        }
-
-        fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
-            Some(Vec::new())
-        }
-    }
-
-    fn test_preprocessed_with_tokens(
-        item_sizes: &[ImageSize],
-        feature_token_counts: &[usize],
-    ) -> PreprocessedEncoderInputs {
-        let sizes: Vec<(u32, u32)> = item_sizes.iter().map(|s| (s.height, s.width)).collect();
-        PreprocessedEncoderInputs {
-            encoder_input: ndarray::ArrayD::zeros(vec![1, 3, 336, 336]).into(),
-            feature_token_counts: feature_token_counts.to_vec(),
-            item_sizes: sizes,
-            model_specific: HashMap::new(),
-        }
-    }
-
-    const IM_PATCH: u32 = 100;
-    const IM_START: u32 = 101;
-    const IM_END: u32 = 102;
-    const PATCH_START: u32 = 103;
-    const PATCH_END: u32 = 104;
-    const PATCH_NEWLINE: u32 = 105;
-
-    fn step3_tokenizer() -> TestTokenizer {
-        TestTokenizer::new(&[
+    fn step3_vocab(token: &str) -> Option<u32> {
+        [
             ("<im_patch>", IM_PATCH),
             ("<im_start>", IM_START),
             ("<im_end>", IM_END),
             ("<patch_start>", PATCH_START),
             ("<patch_end>", PATCH_END),
             ("<patch_newline>", PATCH_NEWLINE),
-        ])
+        ]
+        .into_iter()
+        .find(|(name, _)| *name == token)
+        .map(|(_, id)| id as u32)
     }
 
-    fn metadata<'a>(tokenizer: &'a TestTokenizer, config: &'a Value) -> ModelMetadata<'a> {
-        ModelMetadata {
-            model_id: "stepfun/Step5-VL",
-            tokenizer,
-            config,
-        }
-    }
-
-    fn preprocessed_with_patches(
-        num_patches: &[i64],
-        newline_mask: &[u32],
-    ) -> PreprocessedEncoderInputs {
-        let feature_counts: Vec<usize> =
-            num_patches.iter().map(|&n| 169 + 81 * n as usize).collect();
-        let sizes: Vec<ImageSize> = num_patches.iter().map(|_| ImageSize::new(1024, 768)).collect();
-        test_preprocessed_with_tokens(&sizes, &feature_counts)
-            .with_extra(
-                "num_patches",
-                ModelSpecificValue::int_1d(num_patches.to_vec()),
-            )
-            .with_extra(
-                "patch_newline_mask",
-                ModelSpecificValue::uint_1d(newline_mask.to_vec()),
-            )
-    }
-
-    #[test]
-    fn matches_step5_vl_and_step3_vl_model_types() {
-        let tokenizer = step3_tokenizer();
-        for model_type in ["step5_vl", "step3_vl"] {
-            let config = json!({"model_type": model_type});
-            let metadata = ModelMetadata {
-                model_id: "some-custom-model",
-                tokenizer: &tokenizer,
-                config: &config,
-            };
-            let spec = super::super::test_helpers::lookup_spec(&metadata).expect("step3_vl spec");
-            assert_eq!(spec.name(), "step3_vl");
-        }
-    }
-
-    #[test]
-    fn matches_model_id_case_insensitively() {
-        let tokenizer = step3_tokenizer();
-        let config = json!({});
-        for model_id in ["stepfun/Step5-VL", "stepfun/step3-vl", "STEP5_VL"] {
-            let metadata = ModelMetadata {
-                model_id,
-                tokenizer: &tokenizer,
-                config: &config,
-            };
-            assert!(Step3VLVisionSpec.matches(&metadata), "{model_id}");
-        }
-    }
-
-    #[test]
-    fn does_not_match_unrelated_models() {
-        let tokenizer = step3_tokenizer();
-        let config = json!({"model_type": "step5"});
-        let metadata = ModelMetadata {
-            model_id: "stepfun/Step5-Text",
-            tokenizer: &tokenizer,
+    fn from_checkpoint(
+        model_type: &str,
+        image_processor: Option<&Value>,
+        token_id: &dyn Fn(&str) -> Option<u32>,
+    ) -> Result<Option<Step3VLProcessor>> {
+        let config = json!({"model_type": model_type});
+        Step3VLProcessor::from_checkpoint(&Checkpoint {
+            model_type,
             config: &config,
+            image_processor,
+            video_processor: None,
+            token_id,
+            token: &|_| None,
+        })
+    }
+
+    /// The processor over the test vocabulary, with `image_processor` as its
+    /// config.
+    pub(super) fn processor(image_processor: Value) -> Step3VLProcessor {
+        from_checkpoint("step5_vl", Some(&image_processor), &step3_vocab)
+            .unwrap()
+            .expect("step5_vl resolves")
+    }
+
+    /// The layout stub of an item with the `[1, rows, columns]` patch grid: no
+    /// tensors, as a cached item carries.
+    fn stub(grid: [u32; 3]) -> ProcessedItem {
+        let empty = || Tensor {
+            shape: vec![0],
+            data: TensorData::F32(Vec::new()),
         };
-        assert!(!Step3VLVisionSpec.matches(&metadata));
+        ProcessedItem {
+            modality: Modality::Image,
+            feature_token_count: 169 + 81 * (grid[1] * grid[2]) as usize,
+            feature: empty(),
+            aux: Vec::new(),
+            geometry: Some(Geometry::Grid(grid)),
+        }
+    }
+
+    fn expand(input_ids: &[i32], items: &[ProcessedItem]) -> (Vec<i32>, Vec<(u32, u32)>) {
+        let processor = processor(json!({}));
+        let layout = processor.layout(input_ids, items).unwrap();
+        let counts: Vec<usize> = items.iter().map(|item| item.feature_token_count).collect();
+        let expanded = apply_layout(input_ids, &layout, &counts, usize::MAX).unwrap();
+        (expanded.input_ids, expanded.offsets)
     }
 
     #[test]
-    fn prompt_replacements_expand_patches_and_global_view() {
-        let tokenizer = step3_tokenizer();
-        let config = json!({"model_type": "step5_vl"});
-        let metadata = metadata(&tokenizer, &config);
+    fn resolves_step5_vl_step3_vl_and_step_robotics_model_types() {
+        for model_type in ["step5_vl", "step3_vl", "step_robotics"] {
+            let processor = from_checkpoint(model_type, None, &step3_vocab).unwrap();
+            assert!(processor.is_some(), "{model_type}");
+        }
+    }
 
+    #[test]
+    fn does_not_resolve_unrelated_models() {
+        let processor = from_checkpoint("step5", None, &step3_vocab).unwrap();
+        assert!(processor.is_none());
+    }
+
+    #[test]
+    fn from_checkpoint_requires_special_tokens_in_vocab() {
+        let vocab = |token: &str| (token == "<im_patch>").then_some(IM_PATCH as u32);
+        let result = from_checkpoint("step5_vl", None, &vocab);
+        assert!(matches!(result, Err(MmError::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn takes_images_only() {
+        let processor = processor(json!({}));
+        let capabilities = processor.capabilities();
+        assert!(capabilities.supports(Modality::Image));
+        assert!(!capabilities.supports(Modality::Video));
+        assert!(!capabilities.supports(Modality::Audio));
+    }
+
+    #[test]
+    fn layout_expands_patches_and_global_view() {
         // Image 0: 2 patches, newline after the first; image 1: 1 patch, no newline.
-        let preprocessed = preprocessed_with_patches(&[2, 1], &[1, 0, 0]);
-        let replacements = Step3VLVisionSpec.prompt_replacements(&metadata, &preprocessed).unwrap();
-
-        assert_eq!(replacements.len(), 2);
-
-        let mut expected0 = vec![PATCH_START as TokenId];
-        expected0.extend(std::iter::repeat_n(IM_PATCH as TokenId, 81));
-        expected0.push(PATCH_END as TokenId);
-        expected0.push(PATCH_NEWLINE as TokenId);
-        expected0.push(PATCH_START as TokenId);
-        expected0.extend(std::iter::repeat_n(IM_PATCH as TokenId, 81));
-        expected0.push(PATCH_END as TokenId);
-        expected0.push(IM_START as TokenId);
-        expected0.extend(std::iter::repeat_n(IM_PATCH as TokenId, 169));
-        expected0.push(IM_END as TokenId);
-        assert_eq!(replacements[0].tokens, expected0);
-        assert_eq!(replacements[0].modality, Modality::Image);
-        assert_eq!(replacements[0].placeholder_token, "<im_patch>");
-
-        let mut expected1 = vec![PATCH_START as TokenId];
-        expected1.extend(std::iter::repeat_n(IM_PATCH as TokenId, 81));
-        expected1.push(PATCH_END as TokenId);
-        expected1.push(IM_START as TokenId);
-        expected1.extend(std::iter::repeat_n(IM_PATCH as TokenId, 169));
-        expected1.push(IM_END as TokenId);
-        assert_eq!(replacements[1].tokens, expected1);
-    }
-
-    #[test]
-    fn prompt_replacements_handle_zero_patches() {
-        let tokenizer = step3_tokenizer();
-        let config = json!({"model_type": "step5_vl"});
-        let metadata = metadata(&tokenizer, &config);
-
-        let preprocessed = preprocessed_with_patches(&[0], &[]);
-        let replacements = Step3VLVisionSpec.prompt_replacements(&metadata, &preprocessed).unwrap();
-
-        assert_eq!(replacements.len(), 1);
-        let mut expected = vec![IM_START as TokenId];
-        expected.extend(std::iter::repeat_n(IM_PATCH as TokenId, 169));
-        expected.push(IM_END as TokenId);
-        assert_eq!(replacements[0].tokens, expected);
-    }
-
-    #[test]
-    fn prompt_replacements_require_special_tokens_in_vocab() {
-        let tokenizer = TestTokenizer::new(&[("<im_patch>", IM_PATCH)]);
-        let config = json!({"model_type": "step5_vl"});
-        let metadata = metadata(&tokenizer, &config);
-
-        let preprocessed = preprocessed_with_patches(&[1], &[0]);
-        let result = Step3VLVisionSpec.prompt_replacements(&metadata, &preprocessed);
-        assert!(matches!(
-            result,
-            Err(ModelRegistryError::TokenNotFound { .. })
-        ));
-    }
-
-    #[test]
-    fn field_layouts_mark_patch_fields_flat() {
-        let layouts = Step3VLVisionSpec.field_layouts();
-        assert_eq!(
-            layouts.get("patch_pixel_values"),
-            Some(&FieldLayout::flat("num_patches"))
+        let (ids, offsets) = expand(
+            &[7, IM_PATCH, IM_PATCH, 9],
+            &[stub([1, 2, 1]), stub([1, 1, 1])],
         );
+
+        let mut expected0 = vec![PATCH_START];
+        expected0.extend(std::iter::repeat_n(IM_PATCH, 81));
+        expected0.push(PATCH_END);
+        expected0.push(PATCH_NEWLINE);
+        expected0.push(PATCH_START);
+        expected0.extend(std::iter::repeat_n(IM_PATCH, 81));
+        expected0.push(PATCH_END);
+        expected0.push(IM_START);
+        expected0.extend(std::iter::repeat_n(IM_PATCH, 169));
+        expected0.push(IM_END);
+
+        let mut expected1 = vec![PATCH_START];
+        expected1.extend(std::iter::repeat_n(IM_PATCH, 81));
+        expected1.push(PATCH_END);
+        expected1.push(IM_START);
+        expected1.extend(std::iter::repeat_n(IM_PATCH, 169));
+        expected1.push(IM_END);
+
+        let mut expected = vec![7];
+        expected.extend(&expected0);
+        expected.extend(&expected1);
+        expected.push(9);
+        assert_eq!(ids, expected);
+        let end0 = expected0.len() as u32;
         assert_eq!(
-            layouts.get("patch_newline_mask"),
-            Some(&FieldLayout::flat("num_patches"))
+            offsets,
+            [(1, end0), (end0 + 1, end0 + expected1.len() as u32)]
         );
-        assert_eq!(layouts.get("pixel_values"), Some(&FieldLayout::Batched));
-        assert_eq!(layouts.get("num_patches"), Some(&FieldLayout::Batched));
+    }
+
+    #[test]
+    fn layout_handles_zero_patches() {
+        let (ids, _) = expand(&[IM_PATCH], &[stub([1, 0, 0])]);
+
+        let mut expected = vec![IM_START];
+        expected.extend(std::iter::repeat_n(IM_PATCH, 169));
+        expected.push(IM_END);
+        assert_eq!(ids, expected);
+    }
+
+    /// `<im_patch>` is both the prompt marker and the embed token; the other
+    /// five special tokens are structural.
+    #[test]
+    fn layout_marks_only_im_patch_tokens_as_features() {
+        let processor = processor(json!({}));
+        let input_ids = [97, 32, IM_PATCH, 32, 98];
+        let items = [stub([1, 2, 1])];
+        let layout = processor.layout(&input_ids, &items).unwrap();
+        let expanded = apply_layout(
+            &input_ids,
+            &layout,
+            &[items[0].feature_token_count],
+            usize::MAX,
+        )
+        .unwrap();
+
+        // Two text tokens precede the marker; the span covers both patch spans
+        // and the global-view span.
+        let (start, end) = expanded.offsets[0];
+        assert_eq!(start, 2);
+        let span = &expanded.input_ids[start as usize..=end as usize];
+        let mut features = vec![false; span.len()];
+        for range in &expanded.feature_ranges[0] {
+            features[(range.start - start) as usize..(range.end - start) as usize].fill(true);
+        }
+        let expected: Vec<bool> = span.iter().map(|&token| token == IM_PATCH).collect();
+        assert_eq!(features, expected);
+    }
+
+    #[test]
+    fn metadata_token_count_matches_processed_expansion() {
+        let processor = processor(json!({}));
+        for (width, height) in [
+            (1008, 1008),
+            (504, 1008),
+            (2000, 300),
+            (400, 300),
+            (800, 300),
+        ] {
+            let media = DecodedMedia::Image {
+                rgb: vec![120; width * height * 3],
+                height,
+                width,
+            };
+            let items = processor.process_items(&[IM_PATCH], &[media]).unwrap();
+            let (ids, _) = expand(&[IM_PATCH], &items);
+            let metadata = MediaMetadata::Image {
+                width: width as u32,
+                height: height as u32,
+            };
+            assert_eq!(
+                processor.num_media_tokens(&metadata).unwrap(),
+                ids.len(),
+                "{width}x{height}"
+            );
+        }
     }
 }

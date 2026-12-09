@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
-use llm_multimodal::ImageDetail;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
@@ -19,7 +18,7 @@ use crate::error::{
     invalid_chat_template_kwargs,
 };
 use crate::event::{AssistantContentBlock, AssistantMessage};
-use crate::multimodal::InputAudioFormat;
+use crate::multimodal::{ImageDetail, InputAudioFormat, MmModality};
 use crate::{AssistantMessageExt, EffortValue};
 
 /// One RAG document for the chat template, such as its `title` and `text`.
@@ -144,14 +143,14 @@ impl ChatContentPart {
         matches!(self, Self::Text { text } if text.is_empty())
     }
 
-    /// Return whether this part contains any multimodal content.
-    pub(crate) fn is_multimodal(&self) -> bool {
+    /// Return the modality of this part's media, or `None` for a part
+    /// without media.
+    pub(crate) fn modality(&self) -> Option<MmModality> {
         match self {
-            Self::Text { .. } | Self::ToolReference { .. } => false,
-            Self::ImageUrl { .. }
-            | Self::VideoUrl { .. }
-            | Self::InputAudio { .. }
-            | Self::AudioUrl { .. } => true,
+            Self::Text { .. } | Self::ToolReference { .. } => None,
+            Self::ImageUrl { .. } => Some(MmModality::Image),
+            Self::VideoUrl { .. } => Some(MmModality::Video),
+            Self::InputAudio { .. } | Self::AudioUrl { .. } => Some(MmModality::Audio),
         }
     }
 }
@@ -234,7 +233,7 @@ impl ChatContent {
     pub fn has_multimodal(&self) -> bool {
         match self {
             Self::Text(_) => false,
-            Self::Parts(parts) => parts.iter().any(ChatContentPart::is_multimodal),
+            Self::Parts(parts) => parts.iter().any(|part| part.modality().is_some()),
         }
     }
 

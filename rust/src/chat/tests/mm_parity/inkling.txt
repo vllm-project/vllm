@@ -1,17 +1,2 @@
 model: thinkingmachines/Inkling-Small
-dtype: float32
-
-## images
-prompt (292 tokens): 200002 200004 133850 6942 3211 25 220 15 13 24 200010 200000 200005 200054*204 200010 200000 200005 200054*63 200010 200000 200004 61443 290 5049 13 200010 200001
-feature 0: image at 12+205 (204 embeds: 0 1*204)
-  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(204), step: None })] cpu=false F32 [204, 2, 40, 40, 3] sha256:2ff54e210bebf4539f1f2ed7
-  tokens_per_item: batched cpu=false I64 [] sha256:0bcb6d9b00c110d1020edc0f = [204]
-feature 1: image at 219+64 (63 embeds: 0 1*63)
-  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(63), step: None })] cpu=false F32 [63, 2, 40, 40, 3] sha256:0ced6c54c99fa75a897481a9
-  tokens_per_item: batched cpu=false I64 [] sha256:8250ab532e40d24a67c08f58 = [63]
-
-## audio
-prompt (43 tokens): 200002 200004 133850 6942 3211 25 220 15 13 24 200010 200000 200020 200053*20 200043 200010 200000 200004 61443 290 5049 13 200010 200001
-feature 0: audio at 12+21 (20 embeds: 0 1*20)
-  input_audio_features: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(20), step: None })] cpu=false F32 [20, 80] sha256:288bd7029e73a10a4fc0e6ec
-  tokens_per_item: batched cpu=false I64 [] sha256:0c27700c82d333aa295692f1 = [20]
+launch error: the Rust frontend cannot serve multimodal input for model `thinkingmachines/Inkling-Small` (model_type `inkling_mm_model`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend

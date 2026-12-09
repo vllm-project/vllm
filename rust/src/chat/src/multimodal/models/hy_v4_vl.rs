@@ -11,8 +11,7 @@
 //!   strings, matching `HYV4VLProcessor.get_placeholder` and the checkpoint
 //!   chat template. Matching the complete marker is essential: replacing only
 //!   the embed token with the sequence below would duplicate the structural
-//!   boundaries. The plain-text `<image>` / `<video>` markers are fallbacks
-//!   when any structural token is absent from the tokenizer vocabulary.
+//!   boundaries.
 //! - Image expansion: `[image_start] + [image_token] * count + [image_end]`
 //!   with `count` the processor's per-item feature-token count
 //!   (`vision_token_count(grid, config, "image")`).
@@ -22,1283 +21,756 @@
 //!   `[video_end]`. `per_frame` is `vision_token_count(grid) // frames`,
 //!   taken from the processor's feature-token count divided by the merged
 //!   frame count so checkpoint overrides of `use_image_newline_token` /
-//!   `cat_extra_token` stay in one place (the processor). The stamp values
-//!   are exact for the frames actually served: computed from the clip's
-//!   decoder-reported sampled frame indices when the media path reports
-//!   them (`prompt_replacements_with_media`), falling back to the
-//!   processor-synthesized `video_timestamps` otherwise.
-//!
-//! The engine consumes flat normalized patch rows (`pixel_values`,
-//! `pixel_values_videos`) with per-item grids kept on CPU, mirroring
-//! `_get_mm_fields_config`. Normalization happens in the processor: the Rust
-//! frontend always launches the engine with `VLLM_USE_RUST_FRONTEND=1`, which
-//! forces `mm_device_do_normalize=False`, so the model builds
-//! `IdentityInputNorm` and pixels would otherwise pass through unnormalized.
-//! Both lanes use the image processor's CLIP stats — what the Python serving
-//! path's on-device `FusedMMInputNorm` applies to `pixel_values` and
-//! `pixel_values_videos` alike. The frontend's flat
-//! slicing reads per-item sizes from a companion tensor (the
-//! `FieldLayout::Flat` contract, as in `muse_spark`), so the processor emits
-//! per-item patch-count (`*_patch_counts`) and timestamp-count tensors the
-//! layouts name for that purpose; they ride the wire as keep-on-CPU kwargs
-//! the model's `embed_multimodal` ignores (it only parses `pixel_values` /
-//! `pixel_values_videos` and their grids, skipping every other key).
-//! `video_timestamps` ships as a declared flat field — a per-clip 1-D f32
-//! tensor, matching the reference's
-//! `flat_from_sizes("video", ceil(t / tau), keep_on_cpu=True)` field config:
-//! engine-side batching concatenates flat fields across items without
-//! constraining grouping, while a shared field with per-clip (almost always
-//! unequal) values would make `_can_batch_mm_items`
-//! (`vllm/multimodal/utils.py`) split encoder groups on every multi-video
-//! request. Nothing model-side reads the value — prompt expansion is
-//! frontend-side and `get_mrope_input_positions` gathers only the grids —
-//! so it is carried for field-contract parity.
+//!   `cat_extra_token` stay in one place (the processor).
 
-use std::collections::HashMap;
-
+use dynamo_multimodal::processor::{
+    Capabilities, DecodedMedia, ExpansionPart, Geometry, MediaMetadata, MmFamilyProcessor,
+    Modality, ProcessedItem, Segment, TextEncoder, TokenLayout,
+};
+use dynamo_multimodal::{MmError, Result};
 use serde_json::Value;
 
-use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
-use llm_multimodal::{
-    EncoderFieldLayouts, FieldLayout, FrameSampling, MediaItemInfo, Modality, ModelMetadata,
-    ModelProcessorSpec, ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs,
-    PromptReplacement, TokenId, VideoSamplingInfo, VisionPreProcessor,
-};
-
 use self::processor::{HyV4VLImageProcessor, HyV4VLVideoProcessor, HyV4VisionParams};
+use super::Checkpoint;
 
 mod processor;
 mod sampling;
 
-pub(super) struct Hy4VLSpec;
+// The tensor views the model test modules share.
+#[cfg(test)]
+pub(super) use self::processor::tests::{aux, f32s, i64s};
 
-impl Hy4VLSpec {
-    const IMAGE_PLACEHOLDER: &'static str = "<image>";
-    const VIDEO_PLACEHOLDER: &'static str = "<video>";
+// `HYV4VLConfig` defaults (transformers_utils/configs/hy_v4.py), used when
+// the model config does not carry the field.
+const IMAGE_START_TOKEN_ID: i32 = 120118;
+const IMAGE_END_TOKEN_ID: i32 = 120119;
+const IMAGE_TOKEN_ID: i32 = 120120;
+const VIDEO_START_TOKEN_ID: i32 = 120122;
+const VIDEO_END_TOKEN_ID: i32 = 120123;
+const VIDEO_TOKEN_ID: i32 = 120124;
 
-    // `HYV4VLConfig` defaults (transformers_utils/configs/hy_v4.py), used when
-    // the model config does not carry the field.
-    const IMAGE_START_TOKEN_ID: TokenId = 120118;
-    const IMAGE_END_TOKEN_ID: TokenId = 120119;
-    const IMAGE_TOKEN_ID: TokenId = 120120;
-    const VIDEO_START_TOKEN_ID: TokenId = 120122;
-    const VIDEO_END_TOKEN_ID: TokenId = 120123;
-    const VIDEO_TOKEN_ID: TokenId = 120124;
+pub(crate) struct HyV4VLProcessor {
+    tokens: StructuralTokens,
+    image: HyV4VLImageProcessor,
+    video: HyV4VLVideoProcessor,
+}
 
-    /// The structural token ids framing image and video expansions, resolved
-    /// from the model config. Mirrors the id resolution in
-    /// `HYV4VLProcessor.__init__`.
-    fn structural_tokens(metadata: &ModelMetadata) -> RegistryResult<StructuralTokens> {
-        Ok(StructuralTokens {
-            image_start: Self::config_token_id(
-                metadata,
-                "image_start_token_id",
-                Self::IMAGE_START_TOKEN_ID,
-            )?,
-            image_end: Self::config_token_id(
-                metadata,
-                "image_end_token_id",
-                Self::IMAGE_END_TOKEN_ID,
-            )?,
-            image: Self::config_token_id(metadata, "image_token_id", Self::IMAGE_TOKEN_ID)?,
-            video_start: Self::config_token_id(
-                metadata,
-                "video_start_token_id",
-                Self::VIDEO_START_TOKEN_ID,
-            )?,
-            video_end: Self::config_token_id(
-                metadata,
-                "video_end_token_id",
-                Self::VIDEO_END_TOKEN_ID,
-            )?,
-            video: Self::config_token_id(metadata, "video_token_id", Self::VIDEO_TOKEN_ID)?,
+/// The structural token ids framing image and video expansions, resolved
+/// from the model config. Mirrors the id resolution in
+/// `HYV4VLProcessor.__init__`.
+struct StructuralTokens {
+    image_start: i32,
+    image_end: i32,
+    image: i32,
+    video_start: i32,
+    video_end: i32,
+    video: i32,
+}
+
+impl StructuralTokens {
+    fn from_checkpoint(ckpt: &Checkpoint<'_>) -> Result<Self> {
+        let id = |field, default| config_token_id(ckpt, field, default);
+        Ok(Self {
+            image_start: id("image_start_token_id", IMAGE_START_TOKEN_ID)?,
+            image_end: id("image_end_token_id", IMAGE_END_TOKEN_ID)?,
+            image: id("image_token_id", IMAGE_TOKEN_ID)?,
+            video_start: id("video_start_token_id", VIDEO_START_TOKEN_ID)?,
+            video_end: id("video_end_token_id", VIDEO_END_TOKEN_ID)?,
+            video: id("video_token_id", VIDEO_TOKEN_ID)?,
+        })
+    }
+}
+
+/// A structural token id from the model config: an integer id directly, a
+/// token string resolved against the tokenizer vocabulary (checkpoints
+/// spell their structural tokens either way), or the `HYV4VLConfig` class
+/// default when the field is absent.
+fn config_token_id(ckpt: &Checkpoint<'_>, field: &str, default: i32) -> Result<i32> {
+    let invalid =
+        |reason: String| MmError::invalid_input(format!("hy_v4_vl: config {field}: {reason}"));
+    match ckpt.config.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(id)) => (id.as_i64())
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| invalid(format!("token id {id} does not fit a token id"))),
+        Some(Value::String(token)) => ((ckpt.token_id)(token))
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| invalid(format!("token {token} is not in the tokenizer vocabulary"))),
+        Some(_) => Err(invalid(
+            "expected an integer token id or a token string".to_string(),
+        )),
+    }
+}
+
+impl HyV4VLProcessor {
+    /// Ok(None) when config.json's model_type is not this family.
+    pub(crate) fn from_checkpoint(ckpt: &Checkpoint<'_>) -> Result<Option<Self>> {
+        if !matches!(ckpt.model_type, "hy_v4_vl" | "hy_v4_flash") {
+            return Ok(None);
+        }
+        let vision = ckpt.config.get("vision_config");
+        let image = HyV4VisionParams::image().resolve(ckpt.image_processor, vision)?;
+        let video = HyV4VisionParams::video().resolve(ckpt.video_processor, vision)?;
+        Ok(Some(Self {
+            tokens: StructuralTokens::from_checkpoint(ckpt)?,
+            image: HyV4VLImageProcessor::with_params(image),
+            video: HyV4VLVideoProcessor::with_params(video),
+        }))
+    }
+
+    /// The reference `sample_frames` count rule (`floor(duration x fps)`
+    /// frames) with two divergences: picks sit at the rounded
+    /// `linspace(0, n - 1, count)` positions, not at segment midpoints, and
+    /// the count clamps to [4, 768], not [4, 100], so `process` rejects a clip
+    /// that samples to more than 100 frames where Python serves 100.
+    // TODO(video-sampling parity): sample with `sampling::sample_frame_indices`.
+    pub(crate) fn frame_indices(
+        &self,
+        total_frames: u64,
+        source_fps: f64,
+        requested_fps: Option<f64>,
+    ) -> Result<Vec<u64>> {
+        let fps = requested_fps.unwrap_or(self.video.params.sample_fps);
+        crate::multimodal::video::even_rounded(total_frames, source_fps, fps)
+    }
+
+    /// The text the chat template writes for an image and a video: the
+    /// structural start, embed and end tokens joined, as in
+    /// `HYV4VLProcessor.get_placeholder`; `None` when the tokenizer lacks one.
+    pub(crate) fn markers(&self, token: &dyn Fn(u32) -> Option<String>) -> [Option<String>; 3] {
+        let t = &self.tokens;
+        let marker = |ids: [i32; 3]| ids.into_iter().map(|id| token(id as u32)).collect();
+        [
+            marker([t.image_start, t.image, t.image_end]),
+            marker([t.video_start, t.video, t.video_end]),
+            None,
+        ]
+    }
+
+    /// Each `[start, embed, end]` prompt marker's position and modality.
+    fn placeholders<'a>(
+        &'a self,
+        input_ids: &'a [i32],
+    ) -> impl Iterator<Item = (usize, Modality)> + 'a {
+        let t = &self.tokens;
+        input_ids.windows(3).enumerate().filter_map(move |(pos, window)| {
+            if window == [t.image_start, t.image, t.image_end] {
+                Some((pos, Modality::Image))
+            } else if window == [t.video_start, t.video, t.video_end] {
+                Some((pos, Modality::Video))
+            } else {
+                None
+            }
         })
     }
 
-    /// A structural token id from the model config: an integer id directly, a
-    /// token string resolved against the tokenizer vocabulary (checkpoints
-    /// spell their structural tokens either way), or the `HYV4VLConfig` class
-    /// default when the field is absent.
-    fn config_token_id(
-        metadata: &ModelMetadata,
-        field: &str,
-        default: TokenId,
-    ) -> RegistryResult<TokenId> {
-        match metadata.config.get(field) {
-            None | Some(Value::Null) => Ok(default),
-            Some(Value::Number(id)) => id
-                .as_i64()
-                .and_then(|id| TokenId::try_from(id).ok())
-                .ok_or_else(|| ModelRegistryError::InvalidConfigField {
-                    field: field.to_string(),
-                    reason: format!("token id {id} does not fit the wire's token id type"),
-                }),
-            Some(Value::String(token)) => metadata.token_id(token),
-            Some(_) => Err(ModelRegistryError::InvalidConfigField {
-                field: field.to_string(),
-                reason: "expected an integer token id or a token string".to_string(),
-            }),
-        }
-    }
-
-    /// Rows of an `(n, 3)` integer model-specific tensor, the shape of the HF
-    /// processor's `<modality>_grid_thw` (`[t, H / 16, W / 16]` per item).
-    fn grid_rows(
-        preprocessed: &PreprocessedEncoderInputs,
-        key: &str,
-    ) -> RegistryResult<Vec<[i64; 3]>> {
-        match preprocessed.model_specific.get(key) {
-            Some(ModelSpecificValue::IntTensor { data, shape })
-                if shape.len() == 2 && shape[1] == 3 && data.len() == shape[0] * 3 =>
-            {
-                Ok(data.chunks_exact(3).map(|row| [row[0], row[1], row[2]]).collect())
-            }
-            _ => Err(ModelRegistryError::InvalidPreprocessedField {
-                field: key.to_string(),
-            }),
-        }
-    }
-
-    /// `vision_config.temporal_patch_size` from the model config, defaulting
-    /// to the `HYV4VLVisionConfig` class default.
-    fn temporal_patch_size(metadata: &ModelMetadata) -> i64 {
-        i64::from(
-            metadata
-                .config_u32(&["vision_config", "temporal_patch_size"])
-                .unwrap_or(1)
-                .max(1),
-        )
-    }
-
-    /// The prompt marker for one modality: the structural start, embed and end
-    /// token strings joined exactly as in `HYV4VLProcessor.get_placeholder`
-    /// and the checkpoint chat template. If any structural token is absent
-    /// from the tokenizer, falls back to the plain-text reference marker.
-    fn framed_placeholder(
-        metadata: &ModelMetadata,
-        fields: [(&'static str, TokenId); 3],
-        fallback: &'static str,
-    ) -> RegistryResult<String> {
-        let mut marker = String::new();
-        for (field, default) in fields {
-            let id = Self::config_token_id(metadata, field, default)?;
-            let Some(token) = metadata.tokenizer.id_to_token(id as u32) else {
-                return Ok(fallback.to_string());
-            };
-            marker.push_str(&token);
-        }
-        Ok(marker)
-    }
-
-    /// Mirrors `mm_preprocess._get_prompt_updates` wrapping
-    /// `HYV4VLProcessor.get_replacement("image", grid)`:
-    /// `[image_start] + [image_token] * count + [image_end]`, with `count`
-    /// the processor's `vision_token_count` for the item.
-    fn image_replacements(
+    fn expansion(
         &self,
-        metadata: &ModelMetadata,
-        preprocessed: &PreprocessedEncoderInputs,
-    ) -> RegistryResult<Vec<PromptReplacement>> {
-        let tokens = Self::structural_tokens(metadata)?;
-        let placeholder = self.placeholder_token_for(metadata, Modality::Image)?;
-
-        Ok(preprocessed
-            .feature_token_counts
-            .iter()
-            .map(|&count| {
-                let mut sequence = Vec::with_capacity(count + 2);
-                sequence.push(tokens.image_start);
-                sequence.extend(std::iter::repeat_n(tokens.image, count));
-                sequence.push(tokens.image_end);
-                PromptReplacement::sequence(Modality::Image, &placeholder, sequence)
-            })
-            .collect())
-    }
-
-    /// The exact stamp of each merged group of a clip whose decoder reported
-    /// its sampling, mirroring the non-interval timestamp branch of
-    /// `HYV4VLProcessor.__call__` (`transformers_utils/processors/hy_v4.py`):
-    /// the picked frame indices padded by repeating the last index to a
-    /// `temporal_patch_size` multiple (`indices += [indices[-1]] *
-    /// (-len(indices) % tau)`), then `sum(indices[i:i+tau]) / tau /
-    /// source_fps` per group. The reference's offset is 0 and its interval
-    /// branch is unreachable here — the Rust frontend rejects
-    /// `mm_processor_kwargs`. `None` when the sampling is unusable (no
-    /// indices or a non-positive/non-finite source fps); the caller then
-    /// keeps the processor-synthesized stamps.
-    fn sampled_frame_seconds(sampling: &VideoSamplingInfo, tau: usize) -> Option<Vec<f64>> {
-        if !(sampling.source_fps.is_finite() && sampling.source_fps > 0.0) {
-            return None;
+        item: &ProcessedItem,
+        text: &dyn TextEncoder,
+    ) -> Result<Vec<ExpansionPart>> {
+        let t = &self.tokens;
+        if item.modality == Modality::Image {
+            return Ok(vec![
+                ExpansionPart::Literal(vec![t.image_start]),
+                ExpansionPart::Feature {
+                    id: t.image,
+                    n: item.feature_token_count,
+                },
+                ExpansionPart::Literal(vec![t.image_end]),
+            ]);
         }
-        let &last = sampling.frame_indices.last()?;
-        let tau = tau.max(1);
-        Some(
-            sampling
-                .frame_indices
-                .chunks(tau)
-                .map(|group| {
-                    let sum = group.iter().sum::<usize>() + last * (tau - group.len());
-                    sum as f64 / tau as f64 / sampling.source_fps
-                })
-                .collect(),
-        )
-    }
-
-    /// Mirrors `mm_preprocess._get_prompt_updates` wrapping
-    /// `HYV4VLProcessor.get_replacement("video", grid, timestamps)`:
-    /// `[video_start]`, then per merged frame the encoded stamp text
-    /// `"<{ts:.1f} seconds>"`, `[image_start]`, `[video_token] * per_frame`,
-    /// `[image_end]`, closed by `[video_end]`.
-    ///
-    /// `sampled_seconds` carries one optional per-group stamp list per clip
-    /// ([`Self::sampled_frame_seconds`], empty when the caller has no media
-    /// info): it overrides only the stamp VALUES of the groups it covers —
-    /// the reference's `sum(sampled_indices) / tau / source_fps` for the
-    /// frames actually served — while groups and clips it does not cover
-    /// keep the processor-synthesized `video_timestamps` fallback. The
-    /// replacement token structure is identical either way.
-    fn video_replacements(
-        &self,
-        metadata: &ModelMetadata,
-        preprocessed: &PreprocessedEncoderInputs,
-        sampled_seconds: &[Option<Vec<f64>>],
-    ) -> RegistryResult<Vec<PromptReplacement>> {
-        let tokens = Self::structural_tokens(metadata)?;
-        let placeholder = self.placeholder_token_for(metadata, Modality::Video)?;
-        let grids = Self::grid_rows(preprocessed, "video_grid_thw")?;
-        let timestamps = match preprocessed.model_specific.get("video_timestamps") {
-            Some(ModelSpecificValue::Tensor { data, shape }) if shape.len() == 1 => data,
-            _ => {
-                return Err(ModelRegistryError::InvalidPreprocessedField {
-                    field: "video_timestamps".to_string(),
-                });
-            }
+        let Some(Geometry::TimedGrid { timestamps, .. }) = &item.geometry else {
+            return Err(MmError::invalid_input(
+                "hy_v4_vl: video item is missing its timestamps",
+            ));
         };
-        if grids.len() != preprocessed.feature_token_counts.len() {
-            return Err(ModelRegistryError::InvalidPreprocessedField {
-                field: "video_grid_thw".to_string(),
+        // `vision_token_grid`: merged frames, and `get_replacement`'s
+        // `vision_token_count(grid) // frames` per-frame token count.
+        let frames = timestamps.len();
+        let per_frame = (frames > 0 && item.feature_token_count.is_multiple_of(frames))
+            .then(|| item.feature_token_count / frames)
+            .ok_or_else(|| {
+                MmError::invalid_input(
+                    "hy_v4_vl: video feature count does not divide into its frames",
+                )
+            })?;
+        let mut parts = Vec::with_capacity(2 * frames + 1);
+        let mut literal = vec![t.video_start];
+        for ts in timestamps {
+            // `f"<{float(timestamp):.1f} seconds>"`: Rust's `{:.1}`
+            // rounds the exact binary value with ties to even, as
+            // Python's `:.1f` does.
+            literal.extend(text.encode(&format!("<{ts:.1} seconds>"))?);
+            literal.push(t.image_start);
+            parts.push(ExpansionPart::Literal(std::mem::take(&mut literal)));
+            parts.push(ExpansionPart::Feature {
+                id: t.video,
+                n: per_frame,
             });
+            literal.push(t.image_end);
         }
-
-        let temporal = Self::temporal_patch_size(metadata);
-        let mut timestamp_offset = 0usize;
-        grids
-            .iter()
-            .zip(&preprocessed.feature_token_counts)
-            .enumerate()
-            .map(|(item, ([t, _, _], &count))| {
-                // `vision_token_grid`: merged frames, and `get_replacement`'s
-                // `vision_token_count(grid) // frames` per-frame token count.
-                let frames = (t + temporal - 1) / temporal;
-                let per_frame = (frames > 0 && count % frames as usize == 0)
-                    .then_some(count / frames as usize)
-                    .ok_or_else(|| ModelRegistryError::InvalidPreprocessedField {
-                        field: "video_grid_thw".to_string(),
-                    })?;
-                let frames = frames as usize;
-                let stamps = timestamps
-                    .get(timestamp_offset..timestamp_offset + frames)
-                    .ok_or_else(|| ModelRegistryError::InvalidPreprocessedField {
-                        field: "video_timestamps".to_string(),
-                    })?;
-                timestamp_offset += frames;
-                let sampled = sampled_seconds.get(item).and_then(Option::as_deref);
-
-                let mut sequence = vec![tokens.video_start];
-                for (group, &fallback) in stamps.iter().enumerate() {
-                    let ts = sampled
-                        .and_then(|seconds| seconds.get(group).copied())
-                        .unwrap_or(f64::from(fallback));
-                    // `f"<{float(timestamp):.1f} seconds>"`: Rust's `{:.1}`
-                    // rounds the exact binary value with ties to even, as
-                    // Python's `:.1f` does.
-                    sequence
-                        .extend(metadata.encode_plain(self.name(), &format!("<{ts:.1} seconds>"))?);
-                    sequence.push(tokens.image_start);
-                    sequence.extend(std::iter::repeat_n(tokens.video, per_frame));
-                    sequence.push(tokens.image_end);
-                }
-                sequence.push(tokens.video_end);
-                Ok(PromptReplacement::sequence(
-                    Modality::Video,
-                    &placeholder,
-                    sequence,
-                ))
-            })
-            .collect()
-    }
-
-    /// The preprocessing knobs for one modality: the preprocessor config's
-    /// values over the reference defaults, then the token knobs and the
-    /// geometry check against the model config's `vision_config`, which the
-    /// reference reads there (`vision_token_grid`,
-    /// `HYV4VLProcessor.__init__`).
-    fn vision_params(
-        &self,
-        model_config: &Value,
-        config: &PreProcessorConfig,
-        modality: Modality,
-        defaults: HyV4VisionParams,
-    ) -> RegistryResult<HyV4VisionParams> {
-        let mut params = defaults.apply_preprocessor_config(config);
-        let vision = model_config.get("vision_config");
-
-        // Mirrors `HYV4VLProcessor.__init__`: the preprocessor config's patch
-        // geometry must agree with `vision_config`, or the checkpoint is
-        // inconsistent and serving would fail later at request time.
-        for (field, actual) in [
-            ("patch_size", params.patch_size),
-            ("spatial_merge_size", params.merge_size),
-            ("spatial_patch_size", params.spatial_patch_size),
-            ("temporal_patch_size", params.temporal_patch_size),
-        ] {
-            if let Some(expected) =
-                vision.and_then(|vision| vision.get(field)).and_then(Value::as_u64)
-                && expected as usize != actual
-            {
-                return Err(ModelRegistryError::InvalidPreprocessorConfig {
-                    spec: self.name(),
-                    modality,
-                    reason: format!(
-                        "preprocessor config {field} {actual} disagrees with \
-                         vision_config's {expected}"
-                    ),
-                });
-            }
-        }
-
-        // `vision_token_grid` reads these from `vision_config`
-        // (`HYV4VLVisionConfig` defaults: true / 0).
-        if let Some(vision) = vision {
-            if let Some(value) = vision.get("use_image_newline_token").and_then(Value::as_bool) {
-                params.use_image_newline_token = value;
-            }
-            if let Some(value) = vision.get("cat_extra_token").and_then(Value::as_u64) {
-                params.cat_extra_token = value as usize;
-            }
-        }
-        Ok(params)
-    }
-
-    fn unsupported(&self, modality: Modality) -> ModelRegistryError {
-        ModelRegistryError::UnsupportedModality {
-            spec: self.name(),
-            modality,
-        }
+        literal.push(t.video_end);
+        parts.push(ExpansionPart::Literal(literal));
+        Ok(parts)
     }
 }
 
-/// The structural token ids of one loaded model; see
-/// [`Hy4VLSpec::structural_tokens`].
-struct StructuralTokens {
-    image_start: TokenId,
-    image_end: TokenId,
-    image: TokenId,
-    video_start: TokenId,
-    video_end: TokenId,
-    video: TokenId,
+impl MmFamilyProcessor for HyV4VLProcessor {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::new(true, true, false)
+    }
+
+    fn num_media_tokens(&self, media: &MediaMetadata) -> Result<usize> {
+        match *media {
+            // The image_start and image_end literals frame the feature tokens.
+            MediaMetadata::Image { width, height } => {
+                Ok(self.image.num_tokens(width as usize, height as usize)? + 2)
+            }
+            _ => Err(MmError::unsupported(
+                "hy_v4_vl: only image token accounting is supported",
+            )),
+        }
+    }
+
+    fn process_item(&self, media: &DecodedMedia) -> Result<ProcessedItem> {
+        match media {
+            DecodedMedia::Image { rgb, height, width } => self.image.process(rgb, *height, *width),
+            DecodedMedia::Video {
+                rgb,
+                height,
+                width,
+                frame_indices,
+                fps,
+            } => self.video.process(rgb, (*height, *width), frame_indices, *fps),
+            _ => Err(MmError::unsupported(
+                "hy_v4_vl: expects an RGB image or video",
+            )),
+        }
+    }
+
+    fn layout(&self, input_ids: &[i32], items: &[ProcessedItem]) -> Result<TokenLayout> {
+        self.layout_with_text(input_ids, items, &NoTextEncoder)
+    }
+
+    fn placeholder_modalities(&self, input_ids: &[i32]) -> Result<Vec<Modality>> {
+        Ok(self.placeholders(input_ids).map(|(_, modality)| modality).collect())
+    }
+
+    fn layout_with_text(
+        &self,
+        input_ids: &[i32],
+        items: &[ProcessedItem],
+        text: &dyn TextEncoder,
+    ) -> Result<TokenLayout> {
+        let placeholders: Vec<_> = self.placeholders(input_ids).collect();
+        if placeholders.len() != items.len() {
+            return Err(MmError::invalid_input(format!(
+                "hy_v4_vl: prompt has {} media placeholder(s) but {} media item(s)",
+                placeholders.len(),
+                items.len()
+            )));
+        }
+        let mut segments = Vec::with_capacity(2 * items.len() + 1);
+        let mut text_start = 0;
+        for (index, ((pos, modality), item)) in placeholders.into_iter().zip(items).enumerate() {
+            if modality != item.modality {
+                return Err(MmError::invalid_input(format!(
+                    "hy_v4_vl: media placeholder {index} is {modality:?} but its item is {:?}",
+                    item.modality
+                )));
+            }
+            if text_start < pos {
+                segments.push(Segment::Text(text_start..pos));
+            }
+            segments.push(Segment::Media {
+                item: index,
+                src: pos..pos + 3,
+                expansion: self.expansion(item, text)?,
+            });
+            text_start = pos + 3;
+        }
+        if text_start < input_ids.len() {
+            segments.push(Segment::Text(text_start..input_ids.len()));
+        }
+        Ok(TokenLayout { segments })
+    }
 }
 
-impl ModelProcessorSpec for Hy4VLSpec {
-    fn name(&self) -> &'static str {
-        "hy_v4_vl"
-    }
+struct NoTextEncoder;
 
-    fn matches(&self, metadata: &ModelMetadata) -> bool {
-        if metadata
-            .config_model_type()
-            .is_some_and(|mt| matches!(mt, "hy_v4_vl" | "hy_v4_flash"))
-        {
-            return true;
-        }
-        let id = metadata.model_id.to_ascii_lowercase();
-        id.contains("hy4-vl") || id.contains("hy4_vl") || id.contains("hy_v4_vl")
-    }
-
-    fn placeholder_token(&self, metadata: &ModelMetadata) -> RegistryResult<String> {
-        self.placeholder_token_for(metadata, Modality::Image)
-    }
-
-    fn placeholder_token_id(&self, metadata: &ModelMetadata) -> RegistryResult<TokenId> {
-        self.placeholder_token_id_for(metadata, Modality::Image)
-    }
-
-    fn placeholder_token_for(
-        &self,
-        metadata: &ModelMetadata,
-        modality: Modality,
-    ) -> RegistryResult<String> {
-        match modality {
-            Modality::Image => Self::framed_placeholder(
-                metadata,
-                [
-                    ("image_start_token_id", Self::IMAGE_START_TOKEN_ID),
-                    ("image_token_id", Self::IMAGE_TOKEN_ID),
-                    ("image_end_token_id", Self::IMAGE_END_TOKEN_ID),
-                ],
-                Self::IMAGE_PLACEHOLDER,
-            ),
-            Modality::Video => Self::framed_placeholder(
-                metadata,
-                [
-                    ("video_start_token_id", Self::VIDEO_START_TOKEN_ID),
-                    ("video_token_id", Self::VIDEO_TOKEN_ID),
-                    ("video_end_token_id", Self::VIDEO_END_TOKEN_ID),
-                ],
-                Self::VIDEO_PLACEHOLDER,
-            ),
-            _ => Err(self.unsupported(modality)),
-        }
-    }
-
-    fn placeholder_token_id_for(
-        &self,
-        metadata: &ModelMetadata,
-        modality: Modality,
-    ) -> RegistryResult<TokenId> {
-        match modality {
-            Modality::Image => {
-                Self::config_token_id(metadata, "image_token_id", Self::IMAGE_TOKEN_ID)
-            }
-            Modality::Video => {
-                Self::config_token_id(metadata, "video_token_id", Self::VIDEO_TOKEN_ID)
-            }
-            _ => Err(self.unsupported(modality)),
-        }
-    }
-
-    fn modality_limits(
-        &self,
-        _metadata: &ModelMetadata,
-    ) -> RegistryResult<HashMap<Modality, usize>> {
-        // Mirrors the reference processor: it accepts any number of image and
-        // video items.
-        Ok(HashMap::from([
-            (Modality::Image, usize::MAX),
-            (Modality::Video, usize::MAX),
-        ]))
-    }
-
-    fn vision_processor(
-        &self,
-        model_config: &Value,
-        config: &PreProcessorConfig,
-        modality: Modality,
-    ) -> RegistryResult<Box<dyn VisionPreProcessor>> {
-        match modality {
-            Modality::Image => Ok(Box::new(HyV4VLImageProcessor::with_params(
-                self.vision_params(model_config, config, modality, HyV4VisionParams::image())?,
-            ))),
-            Modality::Video => Ok(Box::new(HyV4VLVideoProcessor::with_params(
-                self.vision_params(model_config, config, modality, HyV4VisionParams::video())?,
-            ))),
-            _ => Err(self.unsupported(modality)),
-        }
-    }
-
-    /// The reference video processor's `fps`: clips arrive pre-sampled by the
-    /// media connector at this rate.
-    fn default_video_sample_fps(&self) -> Option<f64> {
-        Some(processor::DEFAULT_SAMPLING_FPS)
-    }
-
-    fn default_video_sample_fps_with(&self, config: &PreProcessorConfig) -> Option<f64> {
-        Some(
-            config
-                .get_extra::<f64>("fps")
-                .filter(|fps| fps.is_finite() && *fps > 0.0)
-                .unwrap_or(processor::DEFAULT_SAMPLING_FPS),
-        )
-    }
-
-    /// Closest available rule to the reference's `sample_frames`
-    /// (`HYV4VLVideoProcessor`): `floor(duration x fps)` frames clamped to
-    /// `[min_frames, max_frames]` and the clip length. `EvenRounded`
-    /// reproduces that count rule exactly but places picks at the rounded
-    /// `linspace(0, n - 1, count)` positions, while the reference takes each
-    /// segment's midpoint (`(round(segment * i) + round(segment * (i + 1)))
-    /// // 2`), so the selected frames differ for most clips.
-    // TODO(video-sampling parity): exact frame picks await the crate's
-    // upcoming `fetch_video_frames(source, cfg, indices)` integration;
-    // `sampling.rs` already ports the reference's index rule
-    // (`sample_frame_indices`), so the integration only needs to drive the
-    // connector with those indices. The accepted deviations until then:
-    // (a) `EvenRounded` places picks at the rounded `linspace(0, n - 1,
-    // count)` endpoints while the reference takes segment midpoints —
-    // different frames on essentially every clip;
-    // (b) the connector clamps to its `VideoFetchConfig` bounds [4, 768]
-    // while the reference clamps to [min_frames=4, max_frames=100] from the
-    // video preprocessor config, and clips where `floor(duration * fps)` >
-    // 100 are REJECTED by the processor (`preprocess_clip`'s max_frames
-    // check, fail-closed) where Python serves 100 frames.
-    // The timestamps are already exact for the frames actually served:
-    // `prompt_replacements_with_media` stamps each merged group from the
-    // decoder-reported sampled frame indices when available
-    // (`sampled_frame_seconds`), falling back to the processor-synthesized
-    // uniform-grid stamps otherwise.
-    fn video_frame_sampling(&self) -> FrameSampling {
-        FrameSampling::EvenRounded
-    }
-
-    /// The HY4 engine reads its primary tensors under the reference
-    /// processor's kwarg names (`mm_preprocess._get_mm_fields_config`).
-    fn encoder_input_key_for(&self, modality: Modality) -> Option<String> {
-        match modality {
-            Modality::Image => Some("pixel_values".to_owned()),
-            Modality::Video => Some("pixel_values_videos".to_owned()),
-            _ => None,
-        }
-    }
-
-    fn prompt_replacements(
-        &self,
-        metadata: &ModelMetadata,
-        preprocessed: &PreprocessedEncoderInputs,
-    ) -> RegistryResult<Vec<PromptReplacement>> {
-        self.image_replacements(metadata, preprocessed)
-    }
-
-    fn prompt_replacements_for(
-        &self,
-        metadata: &ModelMetadata,
-        preprocessed: &PreprocessedEncoderInputs,
-        modality: Modality,
-    ) -> RegistryResult<Vec<PromptReplacement>> {
-        match modality {
-            Modality::Image => self.image_replacements(metadata, preprocessed),
-            Modality::Video => self.video_replacements(metadata, preprocessed, &[]),
-            _ => Err(self.unsupported(modality)),
-        }
-    }
-
-    /// Video stamps are exact for the frames actually served when the
-    /// decoder reported each clip's sampling (`sampled_frame_seconds`);
-    /// clips without usable sampling info keep the processor-synthesized
-    /// `video_timestamps` fallback. Other modalities are unaffected.
-    fn prompt_replacements_with_media(
-        &self,
-        metadata: &ModelMetadata,
-        preprocessed: &PreprocessedEncoderInputs,
-        modality: Modality,
-        media: &[MediaItemInfo],
-        _preprocessor_config: &PreProcessorConfig,
-    ) -> RegistryResult<Vec<PromptReplacement>> {
-        if modality != Modality::Video {
-            return self.prompt_replacements_for(metadata, preprocessed, modality);
-        }
-        let temporal = Self::temporal_patch_size(metadata) as usize;
-        let seconds: Vec<Option<Vec<f64>>> = media
-            .iter()
-            .map(|item| {
-                item.video_sampling
-                    .as_ref()
-                    .and_then(|sampling| Self::sampled_frame_seconds(sampling, temporal))
-            })
-            .collect();
-        self.video_replacements(metadata, preprocessed, &seconds)
-    }
-
-    /// Mirrors `mm_preprocess._get_mm_fields_config`: patch rows are flat over
-    /// items and grids are batched (one `[t, H / 16, W / 16]` row per item).
-    /// The flat sizes keys name companion per-item count tensors (per-item
-    /// patch counts are the grid row products `t * (H / 16) * (W / 16)`;
-    /// per-clip timestamp counts are `ceil(t / temporal_patch_size)`): the
-    /// frontend's batched item splitting reads per-item flat sizes from the
-    /// companion tensor named here (`FieldLayout::Flat`), it cannot derive
-    /// them from the grid. The video lane is built one clip at a time and
-    /// ships flat fields full-range, so its sizes keys are declarative only;
-    /// the processor still emits them, keeping every declared sizes key
-    /// resolvable. `video_timestamps` is declared flat like the reference's
-    /// `flat_from_sizes` config: the processor emits a per-clip 1-D f32
-    /// tensor, so each item carries exactly its own clip's stamps and
-    /// engine-side batching concatenates them across items.
-    fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
-        match modality {
-            Modality::Image => EncoderFieldLayouts::new(
-                FieldLayout::flat("image_patch_counts"),
-                HashMap::from([
-                    ("image_grid_thw".to_string(), FieldLayout::Batched),
-                    ("image_patch_counts".to_string(), FieldLayout::Batched),
-                ]),
-            ),
-            Modality::Video => EncoderFieldLayouts::new(
-                FieldLayout::flat("video_patch_counts"),
-                HashMap::from([
-                    ("video_grid_thw".to_string(), FieldLayout::Batched),
-                    ("video_patch_counts".to_string(), FieldLayout::Batched),
-                    (
-                        "video_timestamps".to_string(),
-                        FieldLayout::flat("video_timestamp_counts"),
-                    ),
-                    ("video_timestamp_counts".to_string(), FieldLayout::Batched),
-                ]),
-            ),
-            _ => EncoderFieldLayouts::default(),
-        }
-    }
-
-    /// Mirrors the reference's `keep_on_cpu=True` field configs: grids,
-    /// timestamps and the flat-slicing counts are prompt-expansion metadata
-    /// only.
-    fn keep_on_cpu_keys_for(&self, modality: Modality) -> Vec<String> {
-        let keys: &[&str] = match modality {
-            Modality::Image => &["image_grid_thw", "image_patch_counts"],
-            Modality::Video => &[
-                "video_grid_thw",
-                "video_patch_counts",
-                "video_timestamps",
-                "video_timestamp_counts",
-            ],
-            _ => &[],
-        };
-        keys.iter().map(|key| key.to_string()).collect()
+impl TextEncoder for NoTextEncoder {
+    fn encode(&self, _text: &str) -> Result<Vec<i32>> {
+        Err(MmError::unsupported(
+            "hy_v4_vl: video layout needs a text encoder (layout_with_text)",
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use base64::Engine as _;
+    use dynamo_multimodal::image::decode::DecodeLimits;
+    use dynamo_multimodal::processor::{Tensor, TensorData};
+    use dynamo_multimodal::token_layout::{ExpandedPrompt, apply_layout};
+    use serde_json::json;
 
-    use image::{DynamicImage, Rgb, RgbImage};
-    use serde_json::{Value, json};
-
-    use llm_multimodal::registry::Tokenizer;
-    use llm_multimodal::{ImageSize, ModelSpecificValue, VideoClip, VideoSource};
-    use vllm_engine_core_client::protocol::dtype::ModelDtype;
-    use vllm_engine_core_client::protocol::multimodal::{
-        MmField, MmFlatField, MmKwargValue, MmSlice, SliceSpec,
-    };
-    use vllm_tokenizer::test_utils::TestTokenizer as WireTestTokenizer;
-
-    use super::super::super::{
-        MultimodalModelContext, MultimodalModelInfo, ResolvedMultimodalSpec, TokenizerResolver,
-        item,
-    };
-    use super::super::test_helpers::*;
+    use super::processor::tests::{aux, f32s, i64s, normalized, solid};
     use super::*;
 
-    fn test_metadata<'a>(tokenizer: &'a dyn Tokenizer, config: &'a Value) -> ModelMetadata<'a> {
-        ModelMetadata {
-            model_id: "test-model",
-            tokenizer,
-            config,
+    // Structural token ids from the real HY4-VL checkpoint's `config.json`.
+    const HY4_IMAGE_START_ID: i32 = 120118;
+    const HY4_IMAGE_END_ID: i32 = 120119;
+    const HY4_IMAGE_TOKEN_ID: i32 = 120120;
+    const HY4_VIDEO_START_ID: i32 = 120122;
+    const HY4_VIDEO_END_ID: i32 = 120123;
+    const HY4_VIDEO_TOKEN_ID: i32 = 120124;
+    const IMAGE_MARKER: [i32; 3] = [HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID];
+    const VIDEO_MARKER: [i32; 3] = [HY4_VIDEO_START_ID, HY4_VIDEO_TOKEN_ID, HY4_VIDEO_END_ID];
+
+    /// Test encoder that encodes stamp text one byte per token, so tests
+    /// can assert the exact `"<{ts:.1f} seconds>"` text in expansions.
+    struct ByteEncoder;
+
+    impl TextEncoder for ByteEncoder {
+        fn encode(&self, text: &str) -> Result<Vec<i32>> {
+            Ok(stamp(text))
         }
+    }
+
+    fn stamp(text: &str) -> Vec<i32> {
+        text.bytes().map(i32::from).collect()
     }
 
     fn hy4_config() -> Value {
         json!({"model_type": "hy_v4_vl"})
     }
 
-    /// Test tokenizer that encodes stamp text one byte per token, so tests
-    /// can assert the exact `"<{ts:.1f} seconds>"` text in replacements.
-    struct ByteTokenizer(TestTokenizer);
+    fn processor_with(
+        config: Value,
+        image: Option<Value>,
+        video: Option<Value>,
+        token_id: &dyn Fn(&str) -> Option<u32>,
+    ) -> Result<Option<HyV4VLProcessor>> {
+        let model_type = config["model_type"].as_str().unwrap_or_default().to_string();
+        HyV4VLProcessor::from_checkpoint(&Checkpoint {
+            model_type: &model_type,
+            config: &config,
+            image_processor: image.as_ref(),
+            video_processor: video.as_ref(),
+            token_id,
+            token: &|_| None,
+        })
+    }
 
-    impl ByteTokenizer {
-        fn stamp(text: &str) -> Vec<TokenId> {
-            text.bytes().map(|byte| byte as TokenId + 1000).collect()
+    fn hy4(config: Value) -> HyV4VLProcessor {
+        processor_with(config, None, None, &|_| None).unwrap().unwrap()
+    }
+
+    /// Expand `prompt` around `items` the way the host does.
+    fn expand(
+        processor: &HyV4VLProcessor,
+        prompt: &[i32],
+        items: &[ProcessedItem],
+    ) -> Result<ExpandedPrompt> {
+        let layout = processor.layout_with_text(prompt, items, &ByteEncoder)?;
+        let counts: Vec<usize> = items.iter().map(|item| item.feature_token_count).collect();
+        apply_layout(prompt, &layout, &counts, usize::MAX)
+    }
+
+    /// The `start..end` of every feature range, over all items.
+    fn embeds(expanded: &ExpandedPrompt) -> Vec<(u32, u32)> {
+        let ranges = expanded.feature_ranges.iter().flatten();
+        ranges.map(|range| (range.start, range.end)).collect()
+    }
+
+    /// A layout-only item, as the host's processor cache keeps it.
+    fn stub(modality: Modality, count: usize, geometry: Option<Geometry>) -> ProcessedItem {
+        ProcessedItem {
+            modality,
+            feature_token_count: count,
+            feature: Tensor {
+                shape: vec![0],
+                data: TensorData::F32(Vec::new()),
+            },
+            aux: Vec::new(),
+            geometry,
         }
     }
 
-    impl Tokenizer for ByteTokenizer {
-        fn token_to_id(&self, token: &str) -> Option<u32> {
-            self.0.token_to_id(token)
-        }
+    fn video_stub(count: usize, timestamps: &[f64]) -> ProcessedItem {
+        let grid = [timestamps.len() as u32, 4, 4];
+        let timestamps = timestamps.to_vec();
+        stub(
+            Modality::Video,
+            count,
+            Some(Geometry::TimedGrid { grid, timestamps }),
+        )
+    }
 
-        fn id_to_token(&self, id: u32) -> Option<String> {
-            self.0.id_to_token(id)
-        }
-
-        fn encode_text(&self, text: &str) -> Option<Vec<u32>> {
-            Some(text.bytes().map(|byte| byte as u32 + 1000).collect())
+    fn video(frames: usize, frame_indices: Vec<u64>, fps: f64) -> DecodedMedia {
+        DecodedMedia::Video {
+            rgb: solid(64, 64, [1, 2, 3]).repeat(frames),
+            height: 64,
+            width: 64,
+            frame_indices,
+            fps,
         }
     }
 
-    fn byte_tokenizer() -> ByteTokenizer {
-        ByteTokenizer(TestTokenizer::new(&[]))
+    /// The expected video expansion: one stamp and `per_frame` embeds per
+    /// merged frame.
+    fn video_span(stamps: &[&str], per_frame: usize) -> Vec<i32> {
+        let mut expected = vec![HY4_VIDEO_START_ID];
+        for text in stamps {
+            expected.extend(stamp(text));
+            expected.push(HY4_IMAGE_START_ID);
+            expected.extend(std::iter::repeat_n(HY4_VIDEO_TOKEN_ID, per_frame));
+            expected.push(HY4_IMAGE_END_ID);
+        }
+        expected.push(HY4_VIDEO_END_ID);
+        expected
     }
 
-    /// Per-clip `video_timestamps` as the processor emits it: a 1-D f32
-    /// tensor with one value per merged frame.
-    fn timestamps_1d(data: &[f32]) -> ModelSpecificValue {
-        ModelSpecificValue::Tensor {
-            data: data.to_vec(),
-            shape: vec![data.len()],
+    /// Render a HY4-VL replacement compactly: stamp-text bytes (ids in the
+    /// tokenizer's byte range) as their string, runs of a repeated token as
+    /// `id xN`, structural ids bare.
+    fn hy4_signature(tokens: &[i32]) -> String {
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        let mut index = 0;
+        while index < tokens.len() {
+            let token = tokens[index];
+            if (0..=255).contains(&token) {
+                text.push(char::from(token as u8));
+                index += 1;
+                continue;
+            }
+            if !text.is_empty() {
+                parts.push(format!("{text:?}"));
+                text.clear();
+            }
+            let mut end = index + 1;
+            while end < tokens.len() && tokens[end] == token {
+                end += 1;
+            }
+            if end - index > 1 {
+                parts.push(format!("{token} x{}", end - index));
+            } else {
+                parts.push(token.to_string());
+            }
+            index = end;
         }
+        if !text.is_empty() {
+            parts.push(format!("{text:?}"));
+        }
+        parts.join(" ")
     }
 
     #[test]
-    fn matches_model_type_and_model_id() {
-        let tokenizer = TestTokenizer::new(&[]);
-
+    fn matches_the_hy4_model_types() {
         for model_type in ["hy_v4_vl", "hy_v4_flash"] {
             let config = json!({"model_type": model_type});
-            let spec = lookup_spec(&test_metadata(&tokenizer, &config)).unwrap();
-            assert_eq!(spec.name(), "hy_v4_vl");
+            assert!(processor_with(config, None, None, &|_| None).unwrap().is_some());
         }
-
-        let config = json!({});
-        for model_id in ["nvidia/HY4-VL", "example/hy4_vl", "HY_V4_VL-preview"] {
-            let id_metadata = ModelMetadata {
-                model_id,
-                ..test_metadata(&tokenizer, &config)
-            };
-            assert!(Hy4VLSpec.matches(&id_metadata), "{model_id}");
-        }
-
-        // An unrelated model_type with an unrelated model id must not match.
+        // An unrelated model_type must not match.
         let config = json!({"model_type": "hy_v4"});
-        let other = ModelMetadata {
-            model_id: "nvidia/HY4-text",
-            ..test_metadata(&tokenizer, &config)
-        };
-        assert!(!Hy4VLSpec.matches(&other));
+        assert!(processor_with(config, None, None, &|_| None).unwrap().is_none());
     }
 
     #[test]
     fn placeholders_and_embed_ids_come_from_config_with_defaults() {
-        let tokenizer = TestTokenizer::new(&[
-            ("<image_start>", 120118),
-            ("<image_pad>", 120120),
-            ("<image_end>", 120119),
-            ("<video_start>", 120122),
-            ("<video_pad>", 120124),
-            ("<video_end>", 120123),
-        ]);
-
-        let config = hy4_config();
-        let metadata = test_metadata(&tokenizer, &config);
-        let spec = lookup_spec(&metadata).unwrap();
-        assert_eq!(
-            spec.placeholder_token_for(&metadata, Modality::Image).unwrap(),
-            "<image_start><image_pad><image_end>"
-        );
-        assert_eq!(
-            spec.placeholder_token_for(&metadata, Modality::Video).unwrap(),
-            "<video_start><video_pad><video_end>"
-        );
-        assert_eq!(
-            spec.placeholder_token_id_for(&metadata, Modality::Image).unwrap(),
-            120120
-        );
-        assert_eq!(
-            spec.placeholder_token_id_for(&metadata, Modality::Video).unwrap(),
-            120124
-        );
-        assert!(matches!(
-            spec.placeholder_token_for(&metadata, Modality::Audio),
-            Err(ModelRegistryError::UnsupportedModality {
-                spec: "hy_v4_vl",
-                ..
-            })
-        ));
-
-        // Without the structural tokens in the vocabulary, the markers fall
-        // back to the plain-text reference markers.
-        let tokenizer = TestTokenizer::new(&[]);
-        let fallback = test_metadata(&tokenizer, &config);
-        assert_eq!(
-            spec.placeholder_token_for(&fallback, Modality::Image).unwrap(),
-            "<image>"
-        );
-        assert_eq!(
-            spec.placeholder_token_for(&fallback, Modality::Video).unwrap(),
-            "<video>"
-        );
+        // Structural ids spelled the way the real checkpoint's config.json
+        // carries them (they coincide with the class defaults).
+        let checkpoint = hy4(json!({
+            "model_type": "hy_v4_vl",
+            "image_start_token_id": HY4_IMAGE_START_ID,
+            "image_end_token_id": HY4_IMAGE_END_ID,
+            "image_token_id": HY4_IMAGE_TOKEN_ID,
+            "video_start_token_id": HY4_VIDEO_START_ID,
+            "video_end_token_id": HY4_VIDEO_END_ID,
+            "video_token_id": HY4_VIDEO_TOKEN_ID,
+        }));
+        let prompt = [
+            &[7][..],
+            &IMAGE_MARKER,
+            &[8],
+            &VIDEO_MARKER,
+            &[HY4_IMAGE_TOKEN_ID],
+        ]
+        .concat();
+        for processor in [checkpoint, hy4(hy4_config())] {
+            assert_eq!(
+                processor.placeholder_modalities(&prompt).unwrap(),
+                [Modality::Image, Modality::Video]
+            );
+        }
 
         // Integer config fields override the class defaults.
-        let config = json!({"model_type": "hy_v4_vl", "image_token_id": 42, "video_token_id": 43});
-        let overridden = test_metadata(&tokenizer, &config);
+        let overridden =
+            hy4(json!({"model_type": "hy_v4_vl", "image_token_id": 42, "video_token_id": 43}));
+        let prompt = [
+            120118, 42, 120119, 120122, 43, 120123, 120118, 120120, 120119,
+        ];
         assert_eq!(
-            Hy4VLSpec.placeholder_token_id_for(&overridden, Modality::Image).unwrap(),
-            42
-        );
-        assert_eq!(
-            Hy4VLSpec.placeholder_token_id_for(&overridden, Modality::Video).unwrap(),
-            43
+            overridden.placeholder_modalities(&prompt).unwrap(),
+            [Modality::Image, Modality::Video]
         );
 
         // A config that carries token strings resolves them via the tokenizer.
-        let tokenizer = TestTokenizer::new(&[
-            ("<|image_start|>", 120118),
-            ("<|img|>", 7),
-            ("<|image_end|>", 120119),
-            ("<|vid|>", 8),
-        ]);
+        let vocab = |token: &str| match token {
+            "<|img|>" => Some(7),
+            "<|vid|>" => Some(8),
+            _ => None,
+        };
         let config = json!({"model_type": "hy_v4_vl", "image_token_id": "<|img|>", "video_token_id": "<|vid|>"});
-        let named = test_metadata(&tokenizer, &config);
+        let named = processor_with(config, None, None, &vocab).unwrap().unwrap();
         assert_eq!(
-            Hy4VLSpec.placeholder_token_id_for(&named, Modality::Image).unwrap(),
-            7
+            named.placeholder_modalities(&[120118, 7, 120119, 120122, 8, 120123]).unwrap(),
+            [Modality::Image, Modality::Video]
         );
-        assert_eq!(
-            Hy4VLSpec.placeholder_token_id_for(&named, Modality::Video).unwrap(),
-            8
-        );
-        assert_eq!(
-            Hy4VLSpec.placeholder_token_for(&named, Modality::Image).unwrap(),
-            "<|image_start|><|img|><|image_end|>"
-        );
+        for field in [json!("<|missing|>"), json!([7]), json!(1_i64 << 40)] {
+            let config = json!({"model_type": "hy_v4_vl", "image_token_id": field});
+            assert!(processor_with(config, None, None, &vocab).is_err());
+        }
     }
 
     #[test]
-    fn image_replacement_wraps_feature_tokens_with_markers() {
-        let tokenizer = TestTokenizer::new(&[
-            ("<image_start>", 120118),
-            ("<image_pad>", 120120),
-            ("<image_end>", 120119),
-        ]);
-        let config = hy4_config();
-        let metadata = test_metadata(&tokenizer, &config);
-        let spec = lookup_spec(&metadata).unwrap();
+    fn image_layout_wraps_feature_tokens_with_markers() {
+        let processor = hy4(hy4_config());
+        let prompt = [&[11][..], &IMAGE_MARKER, &[12]].concat();
+        let image = stub(Modality::Image, 3, Some(Geometry::Grid([1, 4, 4])));
 
-        let replacements = spec
-            .prompt_replacements_for(
-                &metadata,
-                &test_preprocessed_with_tokens(&[ImageSize::new(1024, 512)], &[3]),
-                Modality::Image,
-            )
-            .unwrap();
+        let expanded = expand(&processor, &prompt, &[image]).unwrap();
 
-        assert_eq!(replacements.len(), 1);
         assert_eq!(
-            replacements[0].tokens,
-            vec![120118, 120120, 120120, 120120, 120119]
+            expanded.input_ids,
+            [11, 120118, 120120, 120120, 120120, 120119, 12]
         );
-        assert_eq!(replacements[0].modality, Modality::Image);
-        assert_eq!(
-            replacements[0].placeholder_token,
-            "<image_start><image_pad><image_end>"
-        );
+        assert_eq!(expanded.offsets, [(1, 5)]);
+        assert_eq!(embeds(&expanded), [(2, 5)]);
     }
 
     #[test]
-    fn video_replacement_interleaves_stamps_and_frame_spans() {
-        let tokenizer = byte_tokenizer();
-        let config = hy4_config();
-        let metadata = test_metadata(&tokenizer, &config);
-        let spec = lookup_spec(&metadata).unwrap();
+    fn video_layout_interleaves_stamps_and_frame_spans() {
+        let processor = hy4(hy4_config());
 
         // One video, grid [2, 64, 96]: 2 merged frames, rows = 64 / 2 = 32,
         // cols = 96 / 2 + 1 = 49, so 1568 embed tokens per frame.
         let per_frame = 32 * 49;
-        let preprocessed =
-            test_preprocessed_with_tokens(&[ImageSize::new(1536, 1024)], &[2 * per_frame])
-                .with_extra(
-                    "video_grid_thw",
-                    ModelSpecificValue::int_2d(vec![2, 64, 96], 1, 3),
-                )
-                .with_extra("video_timestamps", timestamps_1d(&[0.0, 2.0]));
+        let expanded = expand(
+            &processor,
+            &VIDEO_MARKER,
+            &[video_stub(2 * per_frame, &[0.0, 2.0])],
+        )
+        .unwrap();
 
-        let replacements =
-            spec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video).unwrap();
-
-        assert_eq!(replacements.len(), 1);
-        let mut expected = vec![120122];
-        expected.extend(ByteTokenizer::stamp("<0.0 seconds>"));
-        expected.push(120118);
-        expected.extend(std::iter::repeat_n(120124, per_frame));
-        expected.push(120119);
-        expected.extend(ByteTokenizer::stamp("<2.0 seconds>"));
-        expected.push(120118);
-        expected.extend(std::iter::repeat_n(120124, per_frame));
-        expected.push(120119);
-        expected.push(120123);
-        assert_eq!(replacements[0].tokens, expected);
-        assert_eq!(replacements[0].placeholder_token, "<video>");
-    }
-
-    #[test]
-    fn video_replacement_reads_temporal_patch_size_from_config() {
-        let tokenizer = byte_tokenizer();
-        let config = json!({
-            "model_type": "hy_v4_vl",
-            "vision_config": {"temporal_patch_size": 2},
-        });
-        let metadata = test_metadata(&tokenizer, &config);
-
-        // 3 sampled frames merge into ceil(3 / 2) = 2 stamped frames.
-        let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[8])
-            .with_extra(
-                "video_grid_thw",
-                ModelSpecificValue::int_2d(vec![3, 4, 4], 1, 3),
-            )
-            .with_extra("video_timestamps", timestamps_1d(&[0.0, 1.0]));
-
-        let replacements = Hy4VLSpec
-            .prompt_replacements_for(&metadata, &preprocessed, Modality::Video)
-            .unwrap();
-
-        let mut expected = vec![120122];
-        for text in ["<0.0 seconds>", "<1.0 seconds>"] {
-            expected.extend(ByteTokenizer::stamp(text));
-            expected.push(120118);
-            expected.extend(std::iter::repeat_n(120124, 4));
-            expected.push(120119);
-        }
-        expected.push(120123);
-        assert_eq!(replacements[0].tokens, expected);
+        let expected = video_span(&["<0.0 seconds>", "<2.0 seconds>"], per_frame);
+        assert_eq!(expanded.input_ids, expected);
+        assert_eq!(expanded.offsets, [(0, expected.len() as u32 - 1)]);
+        // Each frame's embeds follow its 13-byte stamp and image_start.
+        assert_eq!(embeds(&expanded), [(15, 1583), (1598, 3166)]);
     }
 
     /// With the decoder-reported sampling the stamps are the reference's
-    /// `sum(group) / tau / source_fps` of the actually-served frames, not
-    /// the processor-synthesized fallback values.
+    /// `sum(group) / tau / source_fps` of the actually-served frames, while
+    /// the `video_timestamps` kwarg keeps the synthesized uniform grid.
     #[test]
-    fn video_replacements_stamp_from_the_sampled_frame_indices() {
-        let tokenizer = byte_tokenizer();
-        let config = hy4_config();
-        let metadata = test_metadata(&tokenizer, &config);
-
-        // One video, grid [4, 4, 4]: 4 merged frames, 2 embed tokens each.
-        // The fallback stamps (9.x) must not leak into the output.
-        let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[8])
-            .with_extra(
-                "video_grid_thw",
-                ModelSpecificValue::int_2d(vec![4, 4, 4], 1, 3),
-            )
-            .with_extra("video_timestamps", timestamps_1d(&[9.0, 9.1, 9.2, 9.3]));
-        let media = [MediaItemInfo {
-            video_sampling: Some(VideoSamplingInfo {
-                source_fps: 24.0,
-                frame_indices: vec![6, 18, 30, 42],
-            }),
-        }];
-
-        let replacements = Hy4VLSpec
-            .prompt_replacements_with_media(
-                &metadata,
-                &preprocessed,
-                Modality::Video,
-                &media,
-                &PreProcessorConfig::default(),
-            )
-            .unwrap();
+    fn video_stamps_come_from_the_sampled_frame_indices() {
+        // 64x64 frames keep their size: 4x4 patches, 2 x (2 + 1) = 6 embed
+        // tokens per merged frame.
+        let processor = hy4(hy4_config());
+        let item = processor.process_item(&video(4, vec![6, 18, 30, 42], 24.0)).unwrap();
+        assert_eq!(f32s(aux(&item, "video_timestamps")), [0.0, 0.5, 1.0, 1.5]);
+        let expanded = expand(&processor, &VIDEO_MARKER, &[item]).unwrap();
 
         // tau = 1: each frame stamps at index / 24 — 6/24 = 0.25 rounds
         // ties-to-even to "<0.2 seconds>", 18/24 = 0.75 to "<0.8 seconds>".
-        let mut expected = vec![120122];
-        for text in [
+        let stamps = [
             "<0.2 seconds>",
             "<0.8 seconds>",
             "<1.2 seconds>",
             "<1.8 seconds>",
-        ] {
-            expected.extend(ByteTokenizer::stamp(text));
-            expected.push(120118);
-            expected.extend(std::iter::repeat_n(120124, 2));
-            expected.push(120119);
-        }
-        expected.push(120123);
-        assert_eq!(replacements[0].tokens, expected);
-    }
-
-    /// The reference's merged-group stamp (`HYV4VLProcessor.__call__`):
-    /// indices padded by repeating the last to a `temporal_patch_size`
-    /// multiple, then `sum(group) / tau / source_fps` per group.
-    #[test]
-    fn video_replacements_stamp_merged_groups_from_the_sampled_indices() {
-        let tokenizer = byte_tokenizer();
-        let config = json!({
-            "model_type": "hy_v4_vl",
-            "vision_config": {"temporal_patch_size": 2},
-        });
-        let metadata = test_metadata(&tokenizer, &config);
+        ];
+        assert_eq!(expanded.input_ids, video_span(&stamps, 6));
 
         // 3 sampled frames merge into ceil(3 / 2) = 2 stamped frames.
-        let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[8])
-            .with_extra(
-                "video_grid_thw",
-                ModelSpecificValue::int_2d(vec![3, 4, 4], 1, 3),
-            )
-            .with_extra("video_timestamps", timestamps_1d(&[9.0, 9.5]));
-        let media = [MediaItemInfo {
-            video_sampling: Some(VideoSamplingInfo {
-                source_fps: 24.0,
-                frame_indices: vec![6, 18, 30],
-            }),
-        }];
-
-        let replacements = Hy4VLSpec
-            .prompt_replacements_with_media(
-                &metadata,
-                &preprocessed,
-                Modality::Video,
-                &media,
-                &PreProcessorConfig::default(),
-            )
+        let tau = json!({"temporal_patch_size": 2});
+        let config = json!({"model_type": "hy_v4_vl", "vision_config": tau});
+        let processor = processor_with(config, Some(tau.clone()), Some(tau), &|_| None)
+            .unwrap()
             .unwrap();
+        let item = processor.process_item(&video(3, vec![6, 18, 30], 24.0)).unwrap();
+        let expanded = expand(&processor, &VIDEO_MARKER, &[item]).unwrap();
 
         // tau = 2: indices pad to [6, 18, 30, 30]; groups (6, 18) and
         // (30, 30) stamp at 24/2/24 = 0.5 and 60/2/24 = 1.25 ("<1.2
         // seconds>", ties to even).
-        let mut expected = vec![120122];
-        for text in ["<0.5 seconds>", "<1.2 seconds>"] {
-            expected.extend(ByteTokenizer::stamp(text));
-            expected.push(120118);
-            expected.extend(std::iter::repeat_n(120124, 4));
-            expected.push(120119);
-        }
-        expected.push(120123);
-        assert_eq!(replacements[0].tokens, expected);
+        assert_eq!(
+            expanded.input_ids,
+            video_span(&["<0.5 seconds>", "<1.2 seconds>"], 6)
+        );
     }
 
-    /// Clips without decoder-reported sampling keep the
-    /// processor-synthesized `video_timestamps`; a mixed batch overrides
-    /// per clip and advances the flat fallback offsets across clips.
+    /// A mixed prompt expands each placeholder from its own item, in prompt
+    /// order.
     #[test]
-    fn video_replacements_fall_back_to_synthesized_stamps_per_clip() {
-        let tokenizer = byte_tokenizer();
-        let config = hy4_config();
-        let metadata = test_metadata(&tokenizer, &config);
-
-        // Two clips, grid [2, 4, 4] each: 2 merged frames, 2 embed tokens
-        // per frame; the flat fallback holds both clips' stamps.
-        let preprocessed = test_preprocessed_with_tokens(
-            &[ImageSize::new(64, 64), ImageSize::new(64, 64)],
-            &[4, 4],
-        )
-        .with_extra(
-            "video_grid_thw",
-            ModelSpecificValue::int_2d(vec![2, 4, 4, 2, 4, 4], 2, 3),
-        )
-        .with_extra("video_timestamps", timestamps_1d(&[1.0, 3.0, 7.0, 9.0]));
-
-        // Clip 1 reports its sampling (indices 0 and 12 of a 24 fps source
-        // stamp at 0.0 and 0.5); clip 2 does not and keeps its synthesized
-        // fallback slice [7.0, 9.0].
-        let media = [
-            MediaItemInfo {
-                video_sampling: Some(VideoSamplingInfo {
-                    source_fps: 24.0,
-                    frame_indices: vec![0, 12],
-                }),
-            },
-            MediaItemInfo::default(),
+    fn mixed_prompt_expands_each_item_in_order() {
+        let processor = hy4(hy4_config());
+        let prompt = [
+            &[1][..],
+            &IMAGE_MARKER,
+            &[2],
+            &VIDEO_MARKER,
+            &[3],
+            &VIDEO_MARKER,
+        ]
+        .concat();
+        let items = [
+            stub(Modality::Image, 3, Some(Geometry::Grid([1, 4, 4]))),
+            video_stub(4, &[0.0, 0.5]),
+            video_stub(4, &[7.0, 9.0]),
         ];
-        let replacements = Hy4VLSpec
-            .prompt_replacements_with_media(
-                &metadata,
-                &preprocessed,
-                Modality::Video,
-                &media,
-                &PreProcessorConfig::default(),
-            )
-            .unwrap();
 
-        assert_eq!(replacements.len(), 2);
-        let expected_tokens = |texts: [&str; 2]| {
-            let mut expected = vec![120122];
-            for text in texts {
-                expected.extend(ByteTokenizer::stamp(text));
-                expected.push(120118);
-                expected.extend(std::iter::repeat_n(120124, 2));
-                expected.push(120119);
-            }
-            expected.push(120123);
-            expected
-        };
-        assert_eq!(
-            replacements[0].tokens,
-            expected_tokens(["<0.0 seconds>", "<0.5 seconds>"])
-        );
-        assert_eq!(
-            replacements[1].tokens,
-            expected_tokens(["<7.0 seconds>", "<9.0 seconds>"])
-        );
+        let expanded = expand(&processor, &prompt, &items).unwrap();
 
-        // No media at all behaves exactly like prompt_replacements_for.
-        let plain = Hy4VLSpec
-            .prompt_replacements_for(&metadata, &preprocessed, Modality::Video)
-            .unwrap();
-        let with_empty = Hy4VLSpec
-            .prompt_replacements_with_media(
-                &metadata,
-                &preprocessed,
-                Modality::Video,
-                &[],
-                &PreProcessorConfig::default(),
-            )
-            .unwrap();
-        assert_eq!(
-            plain.iter().map(|r| &r.tokens).collect::<Vec<_>>(),
-            with_empty.iter().map(|r| &r.tokens).collect::<Vec<_>>()
-        );
+        let spans: Vec<String> = (expanded.offsets.iter())
+            .map(|&(start, end)| hy4_signature(&expanded.input_ids[start as usize..=end as usize]))
+            .collect();
+        expect_test::expect![[r#"
+            [
+                "120118 120120 x3 120119",
+                "120122 \"<0.0 seconds>\" 120118 120124 x2 120119 \"<0.5 seconds>\" 120118 120124 x2 120119 120123",
+                "120122 \"<7.0 seconds>\" 120118 120124 x2 120119 \"<9.0 seconds>\" 120118 120124 x2 120119 120123",
+            ]
+        "#]]
+        .assert_debug_eq(&spans);
+        assert_eq!(&expanded.input_ids[..2], [1, 120118]);
     }
 
     /// Unusable sampling reports (no indices, a non-positive or non-finite
     /// source fps) fall back to the synthesized stamps like absent media.
     #[test]
-    fn video_replacements_fall_back_when_sampling_is_unusable() {
-        let tokenizer = byte_tokenizer();
-        let config = hy4_config();
-        let metadata = test_metadata(&tokenizer, &config);
-
-        let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[4])
-            .with_extra(
-                "video_grid_thw",
-                ModelSpecificValue::int_2d(vec![2, 4, 4], 1, 3),
-            )
-            .with_extra("video_timestamps", timestamps_1d(&[1.0, 3.0]));
-
-        for sampling in [
-            VideoSamplingInfo {
-                source_fps: 24.0,
-                frame_indices: vec![],
-            },
-            VideoSamplingInfo {
-                source_fps: 0.0,
-                frame_indices: vec![0, 12],
-            },
-            VideoSamplingInfo {
-                source_fps: f64::NAN,
-                frame_indices: vec![0, 12],
-            },
+    fn video_stamps_fall_back_when_sampling_is_unusable() {
+        let processor = hy4(hy4_config());
+        let span = |media: &DecodedMedia| {
+            let item = processor.process_item(media).unwrap();
+            expand(&processor, &VIDEO_MARKER, &[item]).unwrap().input_ids
+        };
+        for media in [
+            video(2, vec![], 24.0),
+            video(2, vec![24, 36], 0.0),
+            video(2, vec![24, 36], f64::NAN),
         ] {
-            let media = [MediaItemInfo {
-                video_sampling: Some(sampling),
-            }];
-            let replacements = Hy4VLSpec
-                .prompt_replacements_with_media(
-                    &metadata,
-                    &preprocessed,
-                    Modality::Video,
-                    &media,
-                    &PreProcessorConfig::default(),
-                )
-                .unwrap();
-            let mut expected = vec![120122];
-            for text in ["<1.0 seconds>", "<3.0 seconds>"] {
-                expected.extend(ByteTokenizer::stamp(text));
-                expected.push(120118);
-                expected.extend(std::iter::repeat_n(120124, 2));
-                expected.push(120119);
-            }
-            expected.push(120123);
-            assert_eq!(replacements[0].tokens, expected);
+            let expected = video_span(&["<0.0 seconds>", "<0.5 seconds>"], 6);
+            assert_eq!(span(&media), expected);
         }
+
+        // Indices 24 and 36 of a 24 fps source stamp only the first two of
+        // four groups; the rest keep the synthesized 1.0 and 1.5.
+        let stamps = [
+            "<1.0 seconds>",
+            "<1.5 seconds>",
+            "<1.0 seconds>",
+            "<1.5 seconds>",
+        ];
+        assert_eq!(span(&video(4, vec![24, 36], 24.0)), video_span(&stamps, 6));
     }
 
     #[test]
-    fn video_replacements_error_cleanly_on_missing_or_mismatched_fields() {
-        let tokenizer = TestTokenizer::new(&[]);
-        let config = hy4_config();
-        let metadata = test_metadata(&tokenizer, &config);
+    fn layout_errors_cleanly_on_missing_or_mismatched_items() {
+        let processor = hy4(hy4_config());
+        let image = || stub(Modality::Image, 3, Some(Geometry::Grid([1, 4, 4])));
+        let layout = |prompt: &[i32], items: &[ProcessedItem]| {
+            processor.layout_with_text(prompt, items, &ByteEncoder)
+        };
 
-        let base = || test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[4]);
-
-        // Missing grid.
-        let result = Hy4VLSpec.prompt_replacements_for(&metadata, &base(), Modality::Video);
-        assert!(matches!(
-            result,
-            Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_grid_thw"
-        ));
-
-        // Missing timestamps.
-        let preprocessed = base().with_extra(
-            "video_grid_thw",
-            ModelSpecificValue::int_2d(vec![1, 4, 4], 1, 3),
-        );
-        let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
-            result,
-            Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_timestamps"
-        ));
-
-        // Fewer timestamps than merged frames.
-        let preprocessed = preprocessed.with_extra("video_timestamps", timestamps_1d(&[]));
-        let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
-            result,
-            Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_timestamps"
-        ));
-
+        // A video without its timestamps.
+        assert!(layout(&VIDEO_MARKER, &[stub(Modality::Video, 4, None)]).is_err());
         // A feature count that does not divide into whole frames.
-        let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[5])
-            .with_extra(
-                "video_grid_thw",
-                ModelSpecificValue::int_2d(vec![2, 4, 4], 1, 3),
-            )
-            .with_extra("video_timestamps", timestamps_1d(&[0.0, 1.0]));
-        let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
+        assert!(layout(&VIDEO_MARKER, &[video_stub(5, &[0.0, 1.0])]).is_err());
+        // More items than placeholders, and an item of another modality.
+        assert!(layout(&IMAGE_MARKER, &[image(), image()]).is_err());
+        assert!(layout(&VIDEO_MARKER, &[image()]).is_err());
+        // A bare embed token is not a placeholder.
+        assert!(layout(&[HY4_IMAGE_TOKEN_ID], &[image()]).is_err());
+        // Without a text encoder only images lay out.
+        assert!(processor.layout(&IMAGE_MARKER, &[image()]).is_ok());
         assert!(matches!(
-            result,
-            Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_grid_thw"
+            processor.layout(&VIDEO_MARKER, &[video_stub(4, &[0.0, 1.0])]),
+            Err(MmError::Unsupported { .. })
         ));
-    }
-
-    #[test]
-    fn layouts_cpu_keys_and_primary_keys_match_the_engine_contract() {
-        let image = Hy4VLSpec.encoder_field_layouts_for(Modality::Image);
-        assert_eq!(image.encoder_input, FieldLayout::flat("image_patch_counts"));
-        assert_eq!(
-            image.model_specific.get("image_grid_thw"),
-            Some(&FieldLayout::Batched)
-        );
-
-        let video = Hy4VLSpec.encoder_field_layouts_for(Modality::Video);
-        assert_eq!(video.encoder_input, FieldLayout::flat("video_patch_counts"));
-        assert_eq!(
-            video.model_specific.get("video_grid_thw"),
-            Some(&FieldLayout::Batched)
-        );
-        // `video_timestamps` is a declared flat field like the reference's
-        // `flat_from_sizes` config: the processor emits a per-clip 1-D f32
-        // tensor, so engine-side batching concatenates stamps across clips.
-        assert_eq!(
-            video.model_specific.get("video_timestamps"),
-            Some(&FieldLayout::flat("video_timestamp_counts"))
-        );
-
-        for key in ["image_grid_thw", "image_patch_counts"] {
-            assert!(Hy4VLSpec.keep_on_cpu_keys_for(Modality::Image).contains(&key.to_string()));
-        }
-        for key in [
-            "video_grid_thw",
-            "video_patch_counts",
-            "video_timestamps",
-            "video_timestamp_counts",
-        ] {
-            assert!(Hy4VLSpec.keep_on_cpu_keys_for(Modality::Video).contains(&key.to_string()));
-        }
-
-        assert_eq!(
-            Hy4VLSpec.encoder_input_key_for(Modality::Image).as_deref(),
-            Some("pixel_values")
-        );
-        assert_eq!(
-            Hy4VLSpec.encoder_input_key_for(Modality::Video).as_deref(),
-            Some("pixel_values_videos")
-        );
     }
 
     #[test]
     fn video_sampling_follows_the_reference_processor_and_its_config() {
-        assert_eq!(Hy4VLSpec.default_video_sample_fps(), Some(2.0));
-        assert_eq!(Hy4VLSpec.video_frame_sampling(), FrameSampling::EvenRounded);
+        let with_video = |video: Value| {
+            processor_with(hy4_config(), None, Some(video), &|_| None).unwrap().unwrap()
+        };
+        // The `EvenRounded` cases of the media connector's own tests.
+        for (fps, total, source_fps, expected) in [
+            (0.3, 70, 3.0, &[0, 14, 28, 41, 55, 69][..]),
+            (0.7, 30, 3.0, &[0, 5, 10, 14, 19, 24, 29][..]),
+            (0.9, 20, 3.0, &[0, 4, 8, 11, 15, 19][..]),
+        ] {
+            let processor = with_video(json!({ "fps": fps }));
+            assert_eq!(
+                processor.frame_indices(total, source_fps, None).unwrap(),
+                expected
+            );
+        }
 
-        let config = PreProcessorConfig::from_value(json!({"fps": 1.5})).unwrap();
-        assert_eq!(Hy4VLSpec.default_video_sample_fps_with(&config), Some(1.5));
+        // fps 2 within the connector's [4, 768] and the clip length; the
+        // checkpoint's min_frames 2 does not apply.
+        let processor = with_video(json!({"fps": 2, "min_frames": 2, "max_frames": 1024}));
         assert_eq!(
-            Hy4VLSpec.video_frame_sampling_with(&config),
-            FrameSampling::EvenRounded
+            processor.frame_indices(8, 24.0, None).unwrap(),
+            [0, 2, 5, 7]
+        );
+        assert_eq!(processor.frame_indices(3, 24.0, None).unwrap(), [0, 1, 2]);
+        assert_eq!(
+            processor.frame_indices(14_400, 24.0, None).unwrap().len(),
+            768
+        );
+        assert!(processor.frame_indices(0, 24.0, None).unwrap().is_empty());
+        // An unknown source rate takes the 768 bound, capped by the clip.
+        assert_eq!(processor.frame_indices(100, 0.0, None).unwrap().len(), 100);
+        // A non-positive configured fps keeps the reference's 2.
+        let processor = with_video(json!({"fps": 0}));
+        assert_eq!(processor.frame_indices(240, 24.0, None).unwrap().len(), 20);
+        // The request's fps replaces the configured one.
+        assert_eq!(
+            processor.frame_indices(240, 24.0, Some(1.0)).unwrap().len(),
+            10
         );
     }
 
     #[test]
-    fn hy4_spec_builds_image_and_video_processors() {
-        let config = hy4_config();
-        for modality in [Modality::Image, Modality::Video] {
-            assert!(
-                Hy4VLSpec
-                    .vision_processor(&config, &PreProcessorConfig::default(), modality)
-                    .is_ok()
-            );
-        }
+    fn serves_images_and_video_only() {
+        let processor = hy4(hy4_config());
+        let capabilities = processor.capabilities();
+        assert!(capabilities.supports(Modality::Image));
+        assert!(capabilities.supports(Modality::Video));
+        assert!(!capabilities.supports(Modality::Audio));
+        assert!(capabilities.tensors());
+
+        let audio = DecodedMedia::Audio {
+            samples: vec![0.0; 16],
+            sample_rate: 16_000,
+            channels: 1,
+        };
         assert!(matches!(
-            Hy4VLSpec.vision_processor(&config, &PreProcessorConfig::default(), Modality::Audio),
-            Err(ModelRegistryError::UnsupportedModality {
-                spec: "hy_v4_vl",
-                modality: Modality::Audio,
-            })
+            processor.process_item(&audio),
+            Err(MmError::Unsupported { .. })
+        ));
+        let clip = MediaMetadata::Video {
+            width: 64,
+            height: 64,
+            num_frames: 2,
+        };
+        assert!(matches!(
+            processor.num_media_tokens(&clip),
+            Err(MmError::Unsupported { .. })
         ));
     }
 
@@ -1308,84 +780,50 @@ mod tests {
     /// processor fails instead of serving wrong-shaped requests later.
     #[test]
     fn vision_config_geometry_mismatch_fails_processor_construction() {
-        for modality in [Modality::Image, Modality::Video] {
-            // vision_config.patch_size 14 vs the preprocessor default 16.
-            let config = json!({"model_type": "hy_v4_vl", "vision_config": {"patch_size": 14}});
-            assert!(matches!(
-                Hy4VLSpec.vision_processor(&config, &PreProcessorConfig::default(), modality),
-                Err(ModelRegistryError::InvalidPreprocessorConfig {
-                    spec: "hy_v4_vl",
-                    modality: m,
-                    ..
-                }) if m == modality
-            ));
-
-            // vision_config.spatial_merge_size 1 vs the preprocessor default
-            // merge_size 2 (the reference's merge_size/spatial_merge_size
-            // field-name mapping).
-            let config =
-                json!({"model_type": "hy_v4_vl", "vision_config": {"spatial_merge_size": 1}});
-            assert!(matches!(
-                Hy4VLSpec.vision_processor(&config, &PreProcessorConfig::default(), modality),
-                Err(ModelRegistryError::InvalidPreprocessorConfig { .. })
-            ));
-
-            // vision_config.temporal_patch_size 2 vs the preprocessor default
-            // 1; agreeing values build fine.
-            let config =
-                json!({"model_type": "hy_v4_vl", "vision_config": {"temporal_patch_size": 2}});
-            assert!(matches!(
-                Hy4VLSpec.vision_processor(&config, &PreProcessorConfig::default(), modality),
-                Err(ModelRegistryError::InvalidPreprocessorConfig { .. })
-            ));
-            let preprocessor =
-                PreProcessorConfig::from_value(json!({"temporal_patch_size": 2})).unwrap();
-            assert!(Hy4VLSpec.vision_processor(&config, &preprocessor, modality).is_ok());
-        }
+        let build = |vision: Value, preprocessor: Option<Value>| {
+            let config = json!({"model_type": "hy_v4_vl", "vision_config": vision});
+            processor_with(config, preprocessor.clone(), preprocessor, &|_| None)
+        };
+        // vision_config.patch_size 14 vs the preprocessor default 16.
+        assert!(build(json!({"patch_size": 14}), None).is_err());
+        // vision_config.spatial_merge_size 1 vs the preprocessor default
+        // merge_size 2 (the reference's merge_size/spatial_merge_size
+        // field-name mapping).
+        assert!(build(json!({"spatial_merge_size": 1}), None).is_err());
+        // vision_config.temporal_patch_size 2 vs the preprocessor default
+        // 1; agreeing values build fine.
+        let tau = json!({"temporal_patch_size": 2});
+        assert!(build(tau.clone(), None).is_err());
+        assert!(build(tau.clone(), Some(tau)).is_ok());
+        // One lane that disagrees fails the whole processor.
+        let config = json!({"model_type": "hy_v4_vl", "vision_config": {"temporal_patch_size": 2}});
+        let image_only = Some(json!({"temporal_patch_size": 2}));
+        assert!(processor_with(config, image_only, None, &|_| None).is_err());
 
         // An absent vision_config skips the check entirely.
-        let config = hy4_config();
-        assert!(
-            Hy4VLSpec
-                .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
-                .is_ok()
-        );
+        assert!(processor_with(hy4_config(), None, None, &|_| None).is_ok());
     }
 
     /// The reference reads `use_image_newline_token` / `cat_extra_token` from
     /// the model config's `vision_config` (`vision_token_grid`), not the
-    /// preprocessor config; the spec threads them into the processors.
+    /// preprocessor config.
     #[test]
     fn vision_config_token_knobs_drive_token_counts() {
+        let tokens = |vision: Value| {
+            let processor = hy4(json!({"model_type": "hy_v4_vl", "vision_config": vision}));
+            let image = MediaMetadata::Image {
+                width: 512,
+                height: 512,
+            };
+            // Less the image_start and image_end literals.
+            processor.num_media_tokens(&image).unwrap() - 2
+        };
         // 512x512 -> 16 rows x 16 cols; the newline column adds 1.
-        let config = json!({
-            "model_type": "hy_v4_vl",
-            "vision_config": {"use_image_newline_token": false},
-        });
-        let processor = Hy4VLSpec
-            .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
-            .unwrap();
-        assert_eq!(processor.calculate_num_tokens(512, 512).unwrap(), 256);
-
+        assert_eq!(tokens(json!({"use_image_newline_token": false})), 256);
         // The reference adds 2 * bool(cat_extra_token) structural tokens.
-        let config = json!({
-            "model_type": "hy_v4_vl",
-            "vision_config": {"cat_extra_token": 1},
-        });
-        let processor = Hy4VLSpec
-            .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
-            .unwrap();
-        assert_eq!(processor.calculate_num_tokens(512, 512).unwrap(), 274);
-
-        // Defaults (absent vision_config): 16 * 17 = 272.
-        let processor = Hy4VLSpec
-            .vision_processor(
-                &hy4_config(),
-                &PreProcessorConfig::default(),
-                Modality::Image,
-            )
-            .unwrap();
-        assert_eq!(processor.calculate_num_tokens(512, 512).unwrap(), 272);
+        assert_eq!(tokens(json!({"cat_extra_token": 1})), 274);
+        // Defaults (absent knobs): 16 * 17 = 272.
+        assert_eq!(tokens(json!({})), 272);
     }
 
     #[test]
@@ -1408,148 +846,66 @@ mod tests {
         }
     }
 
-    /// A flat field's full-range slice `0..len` (`dim = 0`).
-    fn flat_full_range(len: usize, keep_on_cpu: bool) -> MmField {
-        MmField::Flat(MmFlatField {
-            slices: vec![MmSlice::Slice(SliceSpec {
-                start: Some(0),
-                stop: Some(len as isize),
-                step: None,
-            })],
-            dim: 0,
-            keep_on_cpu,
-        })
-    }
-
-    fn solid_rgb(width: u32, height: u32) -> DynamicImage {
-        DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([120, 30, 200])))
-    }
-
-    /// The image lane's primary is declared `Flat` with sizes key
-    /// `image_patch_counts`: per-item slices of a multi-image batch must come
-    /// from the processor-emitted counts tensor (the grid row products), or
-    /// `build_batched_items` fails on the missing sizes key.
     #[test]
-    fn image_items_slice_flat_pixels_by_emitted_patch_counts() {
-        let processor = HyV4VLImageProcessor::default();
-        // 512x512 -> 32x32 grid (1024 rows); 1024x512 -> 32x64 (2048 rows).
-        let images = [solid_rgb(512, 512), solid_rgb(1024, 512)];
-        let preprocessed = processor.preprocess(&images.each_ref()).unwrap();
+    fn hy4_vl_preprocessing_builds_engine_features() {
+        let processor = hy4(hy4_config());
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgAQAAAAAdquFJAAAAPUlEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgzwCX4AABS8wbSgAAAABJRU5ErkJggg==")
+            .unwrap();
+        let image = processor.decode_image(&png, &DecodeLimits::default()).unwrap();
+        // The chat template frames its embed marker with structural tokens;
+        // expansion must consume the complete marker without duplicating them.
+        let prompt = [&[11; 100][..], &IMAGE_MARKER].concat();
 
-        let spec = ResolvedMultimodalSpec::new(&Hy4VLSpec, Modality::Image);
-        let items = item::build_batched_items(
-            &spec,
-            preprocessed,
-            vec!["first".to_string(), "second".to_string()],
-            ModelDtype::Float32,
-        )
-        .unwrap();
+        let items = processor.process_items(&prompt, &[image]).unwrap();
+        let expanded = expand(&processor, &prompt, &items).unwrap();
 
-        assert_eq!(items.len(), 2);
-        for (item, rows) in items.iter().zip([1024usize, 2048]) {
-            let pixels = &item.data["pixel_values"];
-            assert_eq!(pixels.field, flat_full_range(rows, false));
-            let Some(MmKwargValue::Tensor(tensor)) = &pixels.data else {
-                panic!("pixel_values must be a tensor");
-            };
-            assert_eq!(tensor.shape, vec![rows, 768]);
+        // The 640x480 image is already a 32-multiple inside the 512^2..2048^2
+        // pixel budget, so smart_resize keeps it: the 30x40 patch grid merges
+        // to 15 rows x (20 + 1 newline) cols = 315 embed tokens wrapped in
+        // image_start/image_end.
+        assert_eq!(expanded.offsets, [(100, 416)]);
+        assert_eq!(embeds(&expanded), [(101, 416)]);
+        let tokens = &expanded.input_ids;
+        assert_eq!(tokens.len(), 417);
+        assert_eq!(tokens[100], HY4_IMAGE_START_ID);
+        assert!(tokens[101..416].iter().all(|&token| token == HY4_IMAGE_TOKEN_ID));
+        assert_eq!(tokens[416], HY4_IMAGE_END_ID);
 
-            let grid = &item.data["image_grid_thw"];
-            assert!(matches!(&grid.field, MmField::Batched(_)));
-            let Some(MmKwargValue::Tensor(tensor)) = &grid.data else {
-                panic!("image_grid_thw must be a tensor");
-            };
-            assert_eq!(tensor.shape, vec![3]);
-
-            let counts = &item.data["image_patch_counts"];
-            assert!(matches!(&counts.field, MmField::Batched(_)));
-        }
-        let Some(MmKwargValue::Tensor(tensor)) = &items[1].data["image_grid_thw"].data else {
-            panic!("image_grid_thw must be a tensor");
-        };
-        assert_eq!(
-            tensor.data.as_raw_view().unwrap().as_ref(),
-            [1_i64, 32, 64].into_iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>()
-        );
+        // Normalized f32 patches flat over the image's 30x40 grid: the
+        // frontend rescales (1/255) and CLIP-normalizes in the processor
+        // because the engine runs with `mm_device_do_normalize=False` (an
+        // IdentityInputNorm pass-through).
+        let item = &items[0];
+        assert_eq!(item.feature.shape, [1200, 3 * 16 * 16]);
+        let min = (0..3).map(|channel| normalized(0, channel)).fold(f32::INFINITY, f32::min);
+        let max = (0..3).map(|channel| normalized(255, channel)).fold(f32::NEG_INFINITY, f32::max);
+        assert!(f32s(&item.feature).iter().all(|value| (min..=max).contains(value)));
+        let grid = aux(item, "image_grid_thw");
+        assert_eq!(grid.shape, [3]);
+        assert_eq!(i64s(grid), [1, 30, 40]);
     }
 
-    /// Multi-video wire shape: each clip's item carries its own flat
-    /// `video_timestamps` tensor (one f32 per merged frame) and the
-    /// declarative count tensors, so engine-side batching concatenates flat
-    /// fields across clips instead of splitting encoder groups on unequal
-    /// shared values (`_can_batch_mm_items`).
-    #[tokio::test]
-    async fn video_items_ship_per_clip_flat_timestamps_and_counts() {
-        let context = MultimodalModelContext {
-            model_id: "hy4-vl-test".to_string(),
-            model_type: Some("hy_v4_vl".to_string()),
-            config: hy4_config(),
-            tokenizer: TokenizerResolver(Arc::new(WireTestTokenizer::new())),
+    #[test]
+    fn hy4_vl_video_expansion_stamps_each_merged_frame() {
+        let processor = hy4(hy4_config());
+        let clip = DecodedMedia::Video {
+            rgb: solid(512, 512, [120, 30, 200]).repeat(2),
+            height: 512,
+            width: 512,
+            frame_indices: vec![0, 1],
+            fps: 2.0,
         };
-        let registry = crate::multimodal::models::test_helpers::builtin();
-        let model_spec =
-            context.resolve_model_spec(&registry).expect("hy_v4_vl spec should resolve");
-        let info = MultimodalModelInfo::from_loaded(
-            context,
-            model_spec,
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            HashMap::new(),
-            &Default::default(),
-            &registry,
-        )
-        .unwrap()
-        .expect("hy_v4_vl multimodal support should resolve");
+        let prompt = [&[11; 100][..], &VIDEO_MARKER].concat();
 
-        let clip = |frames: usize, hash: &str| {
-            let frames = vec![solid_rgb(512, 512); frames];
-            Arc::new(VideoClip::new_with_sample_fps(
-                frames,
-                bytes::Bytes::from_static(b"video"),
-                VideoSource::InlineBytes,
-                hash.to_string(),
-                2.0,
-            ))
-        };
-        let support = info.video.as_ref().unwrap();
-        let mut items = Vec::new();
-        for (frames, hash) in [(2usize, "two"), (5, "five")] {
-            let (_, item) = info
-                .preprocess_video_item(
-                    support,
-                    clip(frames, hash),
-                    format!("content:{hash}"),
-                    ModelDtype::Float32,
-                )
-                .await
-                .unwrap();
-            items.push(item);
-        }
+        let items = processor.process_items(&prompt, &[clip]).unwrap();
+        let expanded = expand(&processor, &prompt, &items).unwrap();
 
-        assert_eq!(items.len(), 2);
-        for (item, (frames, stamps)) in items.iter().zip([
-            (2usize, &[0.0_f32, 0.5][..]),
-            (5, &[0.0, 0.5, 1.0, 1.5, 2.0][..]),
-        ]) {
-            let pixels = &item.data["pixel_values_videos"];
-            assert_eq!(pixels.field, flat_full_range(frames * 32 * 32, false));
-
-            let timestamps = &item.data["video_timestamps"];
-            assert_eq!(timestamps.field, flat_full_range(stamps.len(), true));
-            let Some(MmKwargValue::Tensor(tensor)) = &timestamps.data else {
-                panic!("video_timestamps must be a tensor");
-            };
-            assert_eq!(tensor.shape, vec![stamps.len()]);
-            assert_eq!(
-                tensor.data.as_raw_view().unwrap().as_ref(),
-                stamps.iter().flat_map(|ts| ts.to_ne_bytes()).collect::<Vec<_>>()
-            );
-
-            let timestamp_counts = &item.data["video_timestamp_counts"];
-            assert!(matches!(&timestamp_counts.field, MmField::Batched(_)));
-            let patch_counts = &item.data["video_patch_counts"];
-            assert!(matches!(&patch_counts.field, MmField::Batched(_)));
-        }
+        // 512x512 frames survive adaptive_resize; each frame's 32x32 patch
+        // grid merges to 16 x (16 + 1 newline) = 272 embed tokens, and the
+        // 2 fps clip stamps its frames at 0.0s and 0.5s.
+        let expected = video_span(&["<0.0 seconds>", "<0.5 seconds>"], 272);
+        assert_eq!(expanded.input_ids[100..], expected);
+        assert_eq!(expanded.offsets, [(100, 100 + expected.len() as u32 - 1)]);
     }
 }

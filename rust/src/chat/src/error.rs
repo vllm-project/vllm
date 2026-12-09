@@ -88,13 +88,10 @@ pub enum Error {
     /// The prompt has no placeholder left for some media items: the request's
     /// token IDs or chat template leave it out, or the media sits where the
     /// template renders none. Python's `PromptUpdateMismatchError`.
-    #[error(
-        "placeholder token `{placeholder}` was not found in tokenized prompt for {remaining} remaining `{modality}` item(s)"
-    )]
+    #[error("the tokenized prompt has no placeholder for {remaining} `{modality}` item(s)")]
     MissingMultimodalPlaceholder {
-        placeholder: String,
         remaining: usize,
-        modality: llm_multimodal::Modality,
+        modality: &'static str,
     },
     #[error(
         "`{modality}` features without encoder inputs require an engine that consumes encoder outputs from an EC or KV transfer"
@@ -116,15 +113,17 @@ pub enum Error {
     MultimodalModelUnsupported {
         model_id: String,
         model_type: String,
+        /// Why dynamo-multimodal resolves no family for the checkpoint.
+        #[source]
+        source: Option<dynamo_multimodal::MmError>,
     },
     #[error("multimodal preprocessing error: {0}")]
     Multimodal(#[message] String),
     #[error(transparent)]
-    Media(#[from] llm_multimodal::MultiModalError),
-    #[error(transparent)]
-    MultimodalTransform(#[from] llm_multimodal::TransformError),
-    #[error(transparent)]
-    MultimodalSpec(#[from] llm_multimodal::registry::ModelRegistryError),
+    Mm(#[from] dynamo_multimodal::MmError),
+    /// A media URL or local file that was fetched or read and failed.
+    #[error("failed to fetch media")]
+    MediaFetch(#[source] dynamo_multimodal::MmError),
     #[error("{kind} parsing is not available for model `{model_id}`")]
     ParserUnavailableForModel {
         kind: &'static str,
@@ -262,9 +261,8 @@ impl Error {
                 }
                 _ => ErrorKind::Internal,
             },
-            Self::Media(error) => media_error_kind(error),
-            Self::MultimodalTransform(error) => transform_error_kind(error),
-            Self::MultimodalSpec(error) => spec_error_kind(error),
+            Self::Mm(error) => mm_error_kind(error),
+            Self::MediaFetch(_) => ErrorKind::Unprocessable,
             Self::MissingChatTemplate
             | Self::ChatTemplate(_)
             | Self::UnsupportedChatTemplateOption { .. }
@@ -285,70 +283,16 @@ impl Error {
     }
 }
 
-impl From<llm_multimodal::MediaConnectorError> for Error {
-    fn from(error: llm_multimodal::MediaConnectorError) -> Self {
-        Self::Media(error.into())
-    }
-}
-
-/// Classify a media tracker error: media the request got wrong and a content
-/// part it may not send are the request's. A media URL that could not be
-/// fetched (malformed, a host that cannot be resolved or reached, that
-/// answered an error status or ran out of the fetch budget, or a download
-/// over the size cap) is unprocessable, as in Python. A decoder that failed
-/// on this side stays a server error; so do a failed tracker task and a
-/// broken tracker invariant.
-fn media_error_kind(error: &llm_multimodal::MultiModalError) -> ErrorKind {
-    use llm_multimodal::{MediaConnectorError, MediaErrorCode, MediaFault, MultiModalError};
+/// Classify a multimodal processing error: media the request got wrong, over
+/// a limit, or in a form the family does not take is the request's; a failure
+/// on this side stays a server error.
+fn mm_error_kind(error: &dynamo_multimodal::MmError) -> ErrorKind {
+    use dynamo_multimodal::MmError;
     match error {
-        MultiModalError::Media(error) => match (error.fault(), error) {
-            (MediaFault::Internal, _) => ErrorKind::Internal,
-            (
-                _,
-                MediaConnectorError::InvalidUrl(_) | MediaConnectorError::PayloadTooLarge { .. },
-            ) => ErrorKind::Unprocessable,
-            _ if error.code() == MediaErrorCode::FetchFailed => ErrorKind::Unprocessable,
-            (MediaFault::Client, _) => ErrorKind::invalid_request(),
-            (MediaFault::Transient, _) => ErrorKind::Internal,
-        },
-        MultiModalError::UnsupportedContent(_) => ErrorKind::invalid_request(),
-        MultiModalError::Join(_) | MultiModalError::Validation(_) => ErrorKind::Internal,
-    }
-}
-
-/// Classify a processor error on already decoded media: only a payload over
-/// its decoded-size cap is the request's. The shape errors describe this
-/// process's preprocessing output or the checkpoint's processor config.
-// TODO: `ShapeError` also carries refusals of the request's media geometry
-// (Step3-VL collapsing a 100000x32 image to 3024x0), which Python answers
-// with 400; classify those once their producers report them apart.
-fn transform_error_kind(error: &llm_multimodal::TransformError) -> ErrorKind {
-    use llm_multimodal::TransformError;
-    match error {
-        TransformError::DecodedTooLarge { .. } => ErrorKind::invalid_request(),
-        TransformError::InvalidShape { .. }
-        | TransformError::EmptyBatch
-        | TransformError::InconsistentShapes
-        | TransformError::ShapeError(_) => ErrorKind::Internal,
-    }
-}
-
-/// Classify a model spec error: more items of a modality, or a modality, than
-/// the model takes are the request's. The rest describe the model's files and
-/// config, or this process's preprocessing output.
-fn spec_error_kind(error: &llm_multimodal::registry::ModelRegistryError) -> ErrorKind {
-    use llm_multimodal::registry::ModelRegistryError;
-    match error {
-        ModelRegistryError::ModalityLimitExceeded { .. }
-        | ModelRegistryError::UnsupportedModality { .. } => ErrorKind::invalid_request(),
-        ModelRegistryError::UnsupportedModel(_)
-        | ModelRegistryError::TokenNotFound { .. }
-        | ModelRegistryError::MissingConfigField { .. }
-        | ModelRegistryError::InvalidPreprocessedField { .. }
-        | ModelRegistryError::InvalidConfigField { .. }
-        | ModelRegistryError::TextEncodingFailed { .. }
-        | ModelRegistryError::InvalidPreprocessorConfig { .. }
-        | ModelRegistryError::DuplicateModality { .. } => ErrorKind::Internal,
+        MmError::InvalidInput { .. }
+        | MmError::LimitExceeded { .. }
+        | MmError::Unsupported { .. } => ErrorKind::invalid_request(),
+        _ => ErrorKind::Internal,
     }
 }
 
@@ -363,72 +307,39 @@ fn available_parser_hint(available_names: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use expect_test::expect;
     use itertools::Itertools as _;
-    use llm_multimodal::registry::ModelRegistryError;
-    use llm_multimodal::{MediaConnectorError, Modality, MultiModalError, TransformError};
 
     use super::*;
 
-    /// Only what the request got wrong is a validation error: its media, a
-    /// content part it may not send, a payload over its decoded-size cap, too
-    /// many items or a modality the model does not take. A media host that
-    /// timed out, a decoder or preprocessing step that failed on this side,
-    /// and the model's own files are not.
+    /// Only what the request got wrong is a validation error, and a media URL
+    /// that cannot be fetched is unprocessable; a failure on this side is not.
     #[test]
     fn multimodal_error_is_request_validation_error_only_when_the_request_is_at_fault() {
+        use dynamo_multimodal::MmError;
         let errors = [
-            Error::from(MediaConnectorError::DataUrl("missing comma".to_string())),
-            Error::from(MediaConnectorError::Timeout {
-                url: "https://example.com/a.png".to_string(),
-                budget: Duration::from_secs(5),
-            }),
-            Error::from(MediaConnectorError::DecodeIo(std::io::Error::other(
-                "broken pipe",
-            ))),
-            Error::from(MultiModalError::UnsupportedContent("image_embeds")),
-            Error::from(MultiModalError::Validation(
-                "image slot refers to a slot that was never fetched".to_string(),
+            Error::from(MmError::invalid_input("image is truncated")),
+            Error::from(MmError::limit_exceeded("image is too large")),
+            Error::from(MmError::unsupported("CMYK images are not supported")),
+            Error::from(MmError::internal("preprocessing failed")),
+            Error::MediaFetch(MmError::invalid_input(
+                "media url returned HTTP 404 Not Found",
             )),
-            Error::from(TransformError::DecodedTooLarge {
-                bytes: 2048,
-                limit: 1024,
-                knob: "SMG_AUDIO_MAX_DECODED_BYTES",
-            }),
-            Error::from(TransformError::ShapeError(
-                "invalid resize inputs: image 28x28, token patch 0x0".to_string(),
-            )),
-            Error::from(ModelRegistryError::ModalityLimitExceeded {
-                spec: "test",
-                modality: Modality::Audio,
-                limit: 1,
-                requested: 2,
-            }),
-            Error::from(ModelRegistryError::UnsupportedModality {
-                spec: "test",
-                modality: Modality::Video,
-            }),
-            Error::from(ModelRegistryError::MissingConfigField {
-                field: "image_token_id".to_string(),
-            }),
+            Error::MediaFetch(MmError::internal("connection refused")),
+            Error::MediaFetch(MmError::limit_exceeded("body is over the cap")),
         ];
         let rendered = errors
             .into_iter()
-            .map(|error| format!("{}: {error}", error.kind().is_invalid_request()))
+            .map(|error| format!("{:?}: {error}", error.kind()))
             .join("\n");
         expect![[r#"
-            true: data URL parse error: missing comma
-            false: media fetch of https://example.com/a.png timed out after 5s
-            false: I/O error while decoding media: broken pipe
-            true: unsupported content part: image_embeds
-            false: tracker validation error: image slot refers to a slot that was never fetched
-            true: decoded audio payload is 2048 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=1024
-            false: Shape error: invalid resize inputs: image 28x28, token patch 0x0
-            true: model spec test supports at most 1 audio inputs; got 2
-            true: modality video is not supported by model spec test
-            false: missing config field 'image_token_id'"#]]
+            InvalidRequest { param: None }: image is truncated
+            InvalidRequest { param: None }: image is too large
+            InvalidRequest { param: None }: CMYK images are not supported
+            Internal: preprocessing failed
+            Unprocessable: failed to fetch media
+            Unprocessable: failed to fetch media
+            Unprocessable: failed to fetch media"#]]
         .assert_eq(&rendered);
     }
 }

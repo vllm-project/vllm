@@ -1692,7 +1692,7 @@ async fn responses_render_matches_the_prompt_responses_prefills() {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
-        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        chat: ChatRequestProcessor::new(backend.clone(), None),
         lora_modules: Vec::new(),
     }));
     let mut render_body = body.clone();

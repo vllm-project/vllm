@@ -17,4 +17,4 @@ feature 0: image at 4+272 (270 embeds: 0 1*270 0)
   pixel_values: batched cpu=false F32 [2520, 768] sha256:ca616767a17c2ebad2d0c975
 
 ## audio
-error (InvalidRequest { param: None }): unsupported multimodal content: audio
+error (InvalidRequest { param: None }): `audio` input is not supported by the Rust frontend for this model; set VLLM_USE_RUST_FRONTEND=0 to serve it with the Python frontend, or pass --limit-mm-per-prompt '{"audio": 0}' to disable it

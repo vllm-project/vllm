@@ -1,23 +1,2 @@
 model: nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
-dtype: float32
-
-## images
-prompt (602 tokens): 10 25708 1010 11 1010 10 3263 1010 1060 5497 1032 1049 1062 19 18*300 20 1534 5497 1032 1050 1062 19 18*266 20 1010 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
-feature 0: image at 13+302 (300 embeds: 0 1*300 0)
-  image_num_patches: batched cpu=true I64 [] sha256:b5b892a4bd079fc8fb3ea409 = [1200]
-  imgs_sizes: batched cpu=true List([Int(480), Int(640)])
-  num_tokens_per_image: batched cpu=true Int(300)
-  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1200), step: None })] cpu=false F32 [1200, 768] sha256:fc545a74aac2bd7761c441ea
-feature 1: image at 320+268 (266 embeds: 0 1*266 0)
-  image_num_patches: batched cpu=true I64 [] sha256:165ef7298dbc821a0adc210a = [1064]
-  imgs_sizes: batched cpu=true List([Int(448), Int(608)])
-  num_tokens_per_image: batched cpu=true Int(266)
-  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1064), step: None })] cpu=false F32 [1064, 768] sha256:cf5bc20225aafb0ca145062a
-
-## alpha
-prompt (280 tokens): 10 25708 1010 11 1010 10 3263 1010 19 18*256 20 1010 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
-feature 0: image at 8+258 (256 embeds: 0 1*256 0)
-  image_num_patches: batched cpu=true I64 [] sha256:fef02424157f106b48d04276 = [1024]
-  imgs_sizes: batched cpu=true List([Int(512), Int(512)])
-  num_tokens_per_image: batched cpu=true Int(256)
-  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1024), step: None })] cpu=false F32 [1024, 768] sha256:190e260a451c759f23c9594a
+launch error: the Rust frontend cannot serve multimodal input for model `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` (model_type `NemotronH_Nano_Omni_Reasoning_V3`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend

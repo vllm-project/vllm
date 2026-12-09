@@ -6,12 +6,8 @@
 //! Port of `HYV4VLVideoProcessor.sample_frames` in
 //! `transformers_utils/processors/hy_v4.py` (the `fps` branch; the mutually
 //! exclusive `num_frames` branch is not ported — serving samples by rate).
-//! This is the index rule the media connector will be driven with through
-//! the upcoming `fetch_video_frames(source, cfg, indices)` integration in
-//! llm-multimodal; until that lands the connector keeps the spec-declared
-//! `FrameSampling::EvenRounded` and this module has no caller outside tests.
-
-use llm_multimodal::vision::transforms::round_half_to_even;
+//! The host does not sample with it yet (see `HyV4VLProcessor::frame_indices`),
+//! so this module has no caller outside tests.
 
 /// The picked source-frame indices of the reference `sample_frames`:
 /// `count = min(total, max(min_frames, min(max_frames, floor(total /
@@ -25,7 +21,7 @@ use llm_multimodal::vision::transforms::round_half_to_even;
 ///
 /// Returns `None` where the reference raises `ValueError`: no frames in the
 /// container or a non-positive/non-finite container fps.
-// TODO(fetch_video_frames): dead until the connector integration lands.
+// TODO(video-sampling parity): sample with this in `frame_indices`.
 #[allow(dead_code)]
 pub(super) fn sample_frame_indices(
     total_frames: usize,
@@ -47,8 +43,8 @@ pub(super) fn sample_frame_indices(
     Some(
         (0..count)
             .map(|i| {
-                let lo = round_half_to_even(segment * i as f64) as usize;
-                let hi = round_half_to_even(segment * (i + 1) as f64) as usize;
+                let lo = (segment * i as f64).round_ties_even() as usize;
+                let hi = (segment * (i + 1) as f64).round_ties_even() as usize;
                 ((lo + hi) / 2).min(total_frames - 1)
             })
             .collect(),

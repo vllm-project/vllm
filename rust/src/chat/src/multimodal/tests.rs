@@ -1,138 +1,30 @@
-use std::sync::Arc;
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use base64::Engine as _;
 use expect_test::expect;
-use llm_multimodal::TokenId;
 use serde_json::json;
+use thiserror_ext::AsReport as _;
 use vllm_tokenizer::test_utils::TestTokenizer;
 
 use super::*;
-use crate::ChatRequestProcessor;
-use crate::backend::{ChatBackend, NewChatOutputProcessorOptions};
-use crate::output::DynChatOutputProcessor;
-use crate::renderer::{ChatRenderer, DynChatRenderer};
-
-pub(super) const LLAMA4_IMAGE_START_ID: u32 = 200088;
-pub(super) const LLAMA4_IMAGE_END_ID: u32 = 200089;
-pub(super) const LLAMA4_IMAGE_ID: u32 = 200090;
-pub(super) const LLAMA4_PATCH_ID: u32 = 200092;
-pub(super) const LLAMA4_TILE_X_SEPARATOR_ID: u32 = 200093;
-pub(super) const LLAMA4_TILE_Y_SEPARATOR_ID: u32 = 200094;
+use crate::request::ChatMessage;
 
 pub(super) const QWEN3_IMAGE_PAD_ID: u32 = 151655;
-pub(super) const QWEN3_VIDEO_PAD_ID: u32 = 151656;
+const QWEN3_VIDEO_PAD_ID: u32 = 151656;
 
-pub(super) const STEP3_IM_PATCH_ID: u32 = 151680;
-pub(super) const STEP3_IM_START_ID: u32 = 151681;
-pub(super) const STEP3_IM_END_ID: u32 = 151682;
-pub(super) const STEP3_PATCH_START_ID: u32 = 151683;
-pub(super) const STEP3_PATCH_END_ID: u32 = 151684;
-pub(super) const STEP3_PATCH_NEWLINE_ID: u32 = 151685;
+/// A 4-frame VP8 WebM clip.
+const TEST_VP8_WEBM_BASE64: &str = "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAQtEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEqTbuMU6uEHFO7a1OsggQX7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjMuMS4xMDJXQYxMYXZmNjMuMS4xMDJEiYhAj0AAAAAAABZUrmvPrgEAAAAAAABG14EBc8WIVER+beLZQMycgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QF9eEA4IiwggEAuoIBAFXugQDsAQAAAAAAAAIAABJUw2fXc3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2My4xLjEwMnNzsmPAi2PFiFREfm3i2UDMZ8ihRaOIRFVSQVRJT05Eh5MwMDowMDowMS4wMDAwMDAwMDAAH0O2dUKL54EAo0CrgQAAgHAQAJ0BKgABAAEARwiFhYiFhIgCAgJ1qgP4AgaGhPcGgWSfa9ubJzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7JzhkAP7rZF/9nd+nd+nd/gY//esr71lfesr/vSEAo+eBAGQAcQkAARAQABgAGG/n9AAD+EhVVqqtVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqoA/sDP/6En4JPwSfun/1ZT3Vz3ZUgAo8WBAMgAMQUAARAQABgAGG/n9Bf6BgYAA/hIlKlUqlSqVSpVKpUqlUqVSqVKpVKlUmD+wM//oSfgk/BJ+6f/VlPdXPdlSACjrYEBLABxAgABEBAAGAcwCBr08s1NPLNQAPzk/sDP/6nBg58/KI/9x/+s2X+vwKOmgQGQANEBAAEQEAAYABhv9AwAAPzk/t7WHlDkWOQE//TRRhTH20CjqoEB9AARAgABEBAAGAAYb+f0AAP4T2jQ/sDP/6EdFDQ90/+rKe6ue7KkAKOpgQJYABECAAEQEAAYABhv9AwAA/JAsAD+34A/9GC4Dge+l5ExI9JIQACjo4ECvADRAQABEBAAGAAYb/QMAAD85P7ESGF/5Z2KzsVn/CAAo6aBAyAA0QEAARAQABgAGG/0DAAA/OSb/9COihoe6f/9b/6ggP0gAKOtgQOEABECAAEQEAAYABhv5/QAA/hPaND+7c7f/v9V4v4H/uN/84ia4ia4l8wAHFO7a5G7j7OBALeK94EB8YIBhvCBAw==";
 
-pub(super) const DEEPSEEK_V41_IMAGE_ID: u32 = 129264;
-pub(super) const DEEPSEEK_V41_IMAGE_PAD_ID: u32 = 129265;
+/// A 64x64 opaque PNG.
+const TEST_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAeklEQVR4nO3PUQkAIBTAwBfNaEYzmiH8OITBAtxm7fN1wwUNaEEDWtCAFjSgBQ1oQQNa0IAWNKAFDWhBA1rQgBY0oAUNaEEDWtCAFjSgBQ1oQQNa0IAWNKAFDWhBA1rQgBY0oAUNaEEDWtCAFjSgBQ1oQQNa0IAWPHYBHsYBafyS08sAAAAASUVORK5CYII=";
 
-fn llama4_tokenizer() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_regular_token("<|image_start|>", LLAMA4_IMAGE_START_ID)
-        .with_regular_token("<|image_end|>", LLAMA4_IMAGE_END_ID)
-        .with_regular_token("<|image|>", LLAMA4_IMAGE_ID)
-        .with_regular_token("<|patch|>", LLAMA4_PATCH_ID)
-        .with_regular_token("<|tile_x_separator|>", LLAMA4_TILE_X_SEPARATOR_ID)
-        .with_regular_token("<|tile_y_separator|>", LLAMA4_TILE_Y_SEPARATOR_ID)
-}
-
-pub(super) fn qwen3_vl_tokenizer() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_regular_token("<|image_pad|>", QWEN3_IMAGE_PAD_ID)
-        .with_regular_token("<|video_pad|>", QWEN3_VIDEO_PAD_ID)
-}
-
-/// Step5-VL reuses Step3-VL's six multimodal special tokens.
-pub(super) fn step3_vl_tokenizer() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_regular_token("<im_patch>", STEP3_IM_PATCH_ID)
-        .with_regular_token("<im_start>", STEP3_IM_START_ID)
-        .with_regular_token("<im_end>", STEP3_IM_END_ID)
-        .with_regular_token("<patch_start>", STEP3_PATCH_START_ID)
-        .with_regular_token("<patch_end>", STEP3_PATCH_END_ID)
-        .with_regular_token("<patch_newline>", STEP3_PATCH_NEWLINE_ID)
-}
-
-/// Resolve multimodal support as model loading does after its spec lookup
-/// succeeded.
-pub(super) fn from_context(
-    context: MultimodalModelContext,
-    preprocessor_config: PreProcessorConfig,
-    video_preprocessor_config: PreProcessorConfig,
-    audio_preprocessor_config: PreProcessorConfig,
-    limit_mm_per_prompt: MmLimitPerPrompt,
-) -> Result<Option<MultimodalModelInfo>> {
-    let registry = models::test_helpers::builtin();
-    let model_spec = context.resolve_model_spec(&registry).expect("model spec should resolve");
-    MultimodalModelInfo::from_loaded(
-        context,
-        model_spec,
-        preprocessor_config,
-        video_preprocessor_config,
-        audio_preprocessor_config,
-        limit_mm_per_prompt,
-        &MediaAccess::default(),
-        &registry,
-    )
-}
-
-fn test_context_info(
-    model_type: &str,
-    config: serde_json::Value,
-    tokenizer: TestTokenizer,
-    limit_mm_per_prompt: MmLimitPerPrompt,
-) -> Result<Option<MultimodalModelInfo>> {
-    let context = MultimodalModelContext {
-        model_id: format!("{model_type}-test"),
-        model_type: Some(model_type.to_string()),
-        config,
-        tokenizer: TokenizerResolver(Arc::new(tokenizer)),
-    };
-
-    from_context(
-        context,
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
-        limit_mm_per_prompt,
-    )
-}
-
-fn test_info_with_limits(
-    model_type: &str,
-    config: serde_json::Value,
-    tokenizer: TestTokenizer,
-    limit_mm_per_prompt: MmLimitPerPrompt,
-) -> MultimodalModelInfo {
-    test_context_info(model_type, config, tokenizer, limit_mm_per_prompt)
-        .unwrap()
-        .unwrap_or_else(|| panic!("{model_type} multimodal support should resolve"))
-}
-
-pub(super) fn test_info(
-    model_type: &str,
-    config: serde_json::Value,
-    tokenizer: TestTokenizer,
-) -> MultimodalModelInfo {
-    test_info_with_limits(model_type, config, tokenizer, HashMap::new())
-}
-
-fn llama4_info() -> MultimodalModelInfo {
-    let config = serde_json::json!({
-        "model_type": "llama4",
-        "image_token_index": LLAMA4_PATCH_ID,
-        "vision_config": {"image_size": 336, "patch_size": 14}
-    });
-    test_info("llama4", config, llama4_tokenizer())
-}
-
-fn qwen3_vl_config() -> serde_json::Value {
-    serde_json::json!({
+fn qwen3_vl_config() -> Value {
+    json!({
         "model_type": "qwen3_vl",
         "image_token_id": QWEN3_IMAGE_PAD_ID,
         "video_token_id": QWEN3_VIDEO_PAD_ID,
@@ -142,788 +34,937 @@ fn qwen3_vl_config() -> serde_json::Value {
     })
 }
 
-pub(super) fn qwen3_vl_info() -> MultimodalModelInfo {
-    test_info("qwen3_vl", qwen3_vl_config(), qwen3_vl_tokenizer())
-}
-
-/// Renderer producing one `<|image_pad|>` placeholder for the request's
-/// single image part.
-struct PadRenderer;
-
-impl ChatRenderer for PadRenderer {
-    fn render(&self, _request: &ChatRequest) -> Result<RenderedPrompt> {
-        Ok(RenderedPrompt {
-            prompt: Prompt::Text("a<|image_pad|>b".to_string()),
-            media_order: None,
-            effective_template_kwargs: HashMap::new(),
+/// Qwen3-VL-2B-Instruct's image and video processor configs.
+fn qwen3_vl_files() -> Vec<(&'static str, Value)> {
+    let processor = |longest_edge: u32, shortest_edge: u32, class: (&str, &str)| {
+        json!({
+            "size": {"longest_edge": longest_edge, "shortest_edge": shortest_edge},
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "processor_class": "Qwen3VLProcessor",
+            class.0: class.1,
         })
+    };
+    vec![
+        (
+            "preprocessor_config.json",
+            processor(
+                16777216,
+                65536,
+                ("image_processor_type", "Qwen2VLImageProcessorFast"),
+            ),
+        ),
+        (
+            "video_preprocessor_config.json",
+            processor(
+                25165824,
+                4096,
+                ("video_processor_type", "Qwen3VLVideoProcessor"),
+            ),
+        ),
+    ]
+}
+
+/// Resolve multimodal support from a temporary checkpoint holding
+/// `config.json` and `files`, as model loading does.
+fn load(
+    config: Value,
+    files: &[(&str, Value)],
+    limits: MmLimitPerPrompt,
+    mm_processor_kwargs: &HashMap<String, Value>,
+    media_access: &MediaAccess,
+) -> Result<Option<MultimodalModelInfo>> {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: &Value| {
+        let path = dir.path().join(name);
+        fs::write(&path, value.to_string()).unwrap();
+        path
+    };
+    let config_path = write("config.json", &config);
+    let paths = (files.iter())
+        .map(|(name, value)| (*name, write(name, value)))
+        .collect::<HashMap<_, _>>();
+    let path = |name: &str| paths.get(name).map(PathBuf::as_path);
+    let files = MultimodalConfigFiles {
+        config: Some(&config_path),
+        preprocessor_config: path("preprocessor_config.json"),
+        video_preprocessor_config: path("video_preprocessor_config.json"),
+        processor_config: path("processor_config.json"),
+        ..MultimodalConfigFiles::default()
+    };
+    resolve(&config, files, limits, mm_processor_kwargs, media_access)
+}
+
+/// Resolve multimodal support from the checkpoint `files`.
+fn resolve(
+    config: &Value,
+    files: MultimodalConfigFiles<'_>,
+    limits: MmLimitPerPrompt,
+    mm_processor_kwargs: &HashMap<String, Value>,
+    media_access: &MediaAccess,
+) -> Result<Option<MultimodalModelInfo>> {
+    let mut registry = MultimodalRegistry::default();
+    register_builtin(&mut registry);
+    let tokenizer = TestTokenizer::new()
+        .with_regular_token("<|image_pad|>", QWEN3_IMAGE_PAD_ID)
+        .with_regular_token("<|video_pad|>", QWEN3_VIDEO_PAD_ID);
+    MultimodalModelInfo::from_paths(
+        "test-model".to_owned(),
+        config["model_type"].as_str().map(str::to_owned),
+        files,
+        Arc::new(tokenizer),
+        limits,
+        mm_processor_kwargs,
+        media_access,
+        &registry,
+    )
+}
+
+fn qwen3_vl_info_with(limits: MmLimitPerPrompt, media_access: &MediaAccess) -> MultimodalModelInfo {
+    load(
+        qwen3_vl_config(),
+        &qwen3_vl_files(),
+        limits,
+        &HashMap::new(),
+        media_access,
+    )
+    .unwrap()
+    .expect("qwen3_vl should resolve")
+}
+
+fn qwen3_vl_info_with_limits(limits: MmLimitPerPrompt) -> MultimodalModelInfo {
+    qwen3_vl_info_with(limits, &MediaAccess::default())
+}
+
+pub(crate) fn qwen3_vl_info() -> MultimodalModelInfo {
+    qwen3_vl_info_with_limits(HashMap::new())
+}
+
+fn png_part(url: impl Into<String>, uuid: Option<&str>) -> MediaContentPart {
+    MediaContentPart::ImageUrl {
+        url: Arc::new(url.into()),
+        detail: None,
+        uuid: uuid.map(str::to_owned),
+        max_long_side_pixel: None,
     }
 }
 
-struct MmTestBackend {
-    info: MultimodalModelInfo,
+fn test_png() -> MediaContentPart {
+    png_part(format!("data:image/png;base64,{TEST_PNG_BASE64}"), None)
 }
 
-impl ChatBackend for MmTestBackend {
-    fn chat_renderer(&self) -> DynChatRenderer {
-        Arc::new(PadRenderer)
-    }
+fn test_shm_cache(max_object_size: usize) -> MmProcessorCache {
+    let cache = MmProcessorCache::create(vllm_mm_cache::MmCacheConfig {
+        shm_name: vllm_mm_cache::MmCacheConfig::unique_shm_name(),
+        data_buffer_size: 16 * 1024 * 1024,
+        max_object_size,
+    })
+    .unwrap();
+    cache.set_n_readers(1);
+    cache
+}
 
-    fn multimodal_model_info(&self) -> Option<&MultimodalModelInfo> {
-        Some(&self.info)
-    }
+fn is_address_item(item: &MmKwargsItem) -> bool {
+    item.contains_key("address") && item.contains_key("monotonic_id")
+}
 
-    fn new_chat_output_processor(
-        &self,
-        _request: &mut ChatRequest,
-        _options: NewChatOutputProcessorOptions,
-    ) -> Result<DynChatOutputProcessor> {
-        Err(Error::ChatTemplate(
-            "test backend has no output processor".to_string(),
-        ))
-    }
+/// Prepare `parts` for a prompt with one `<|image_pad|>` per part.
+async fn prepare(
+    info: &MultimodalModelInfo,
+    parts: Vec<MediaContentPart>,
+    cache: Option<&MmProcessorCache>,
+) -> Result<(Vec<u32>, MmFeatures)> {
+    let mut tokens = vec![1];
+    tokens.extend(parts.iter().flat_map(|_| [QWEN3_IMAGE_PAD_ID, 2]));
+    let features =
+        (info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, cache)).await?;
+    Ok((tokens, features))
 }
 
 #[tokio::test]
-async fn prepare_for_tokenization_bypasses_mm_processor_cache() {
-    use super::cache::{TEST_PNG_BASE64, is_address_item, test_shm_cache};
-
-    let cache = test_shm_cache();
-    let processor = ChatRequestProcessor {
-        mm_processor_cache: Some(Arc::clone(&cache)),
-        ..ChatRequestProcessor::new(
-            Arc::new(MmTestBackend {
-                info: qwen3_vl_info(),
-            }),
-            Some(ModelDtype::Float32),
-            Some(4096),
+async fn image_placeholders_expand_into_features_keyed_by_content() {
+    let (tokens, features) = prepare(&qwen3_vl_info(), vec![test_png()], None).await.unwrap();
+    let feature = &features[0];
+    let keys = feature.data.as_ref().unwrap().keys().collect::<Vec<_>>();
+    let position = &feature.mm_position;
+    let mask = position.is_embed.as_ref().unwrap().data.as_raw_view().unwrap();
+    expect![[r#"
+        (
+            66,
+            1,
+            64,
+            [
+                64,
+            ],
+            64,
+            "content",
+            [
+                "image_grid_thw",
+                "patches_per_image",
+                "pixel_values",
+            ],
         )
-    };
-    let request = ChatRequest {
-        messages: vec![ChatMessage::user(vec![
-            ChatContentPart::text("describe"),
-            ChatContentPart::ImageUrl {
-                image_url: format!("data:image/png;base64,{TEST_PNG_BASE64}"),
-                detail: None,
-                uuid: None,
-            },
-        ])],
-        ..ChatRequest::for_test()
-    };
+    "#]]
+    .assert_debug_eq(&(
+        tokens.len(),
+        position.offset,
+        position.length,
+        &position.is_embed.as_ref().unwrap().shape,
+        mask.iter().filter(|&&embed| embed == 1).count(),
+        feature.mm_hash.as_deref().unwrap().split_once(':').unwrap().0,
+        keys,
+    ));
+}
 
-    let text_request = processor
-        .prepare_for_tokenization(request)
-        .await
-        .expect("tokenize preparation should succeed");
-    let Prompt::TokenIds(token_ids) = &text_request.prompt else {
-        panic!("multimodal prompts are tokenized in chat");
-    };
-    assert_eq!(token_ids[0], u32::from(b'a'));
-    assert!(
-        token_ids.len() > 3,
-        "the image placeholder should be expanded"
-    );
-    let features = text_request.mm_features.as_ref().expect("mm features");
-    assert_eq!(features.len(), 1);
-    assert!(
-        !is_address_item(features[0].data.as_ref().expect("feature data")),
-        "tokenize must send inline feature data"
-    );
+/// Qwen3-VL serves video at a request's `fps` in the loader's range, and one
+/// outside it is refused before any fetch.
+#[tokio::test]
+async fn qwen3_vl_serves_video_at_a_request_fps_in_range() {
+    let info = qwen3_vl_info();
     assert_eq!(
-        cache.cached_len(),
-        0,
-        "tokenize must not put into the shm cache"
+        info.placeholder_token(MmModality::Image),
+        Some("<|image_pad|>")
     );
-}
-
-pub(super) const GLM53_IMAGE_ID: u32 = 154854;
-pub(super) const GLM53_VIDEO_ID: u32 = 154855;
-pub(super) const GLM53_BEGIN_ID: u32 = 154830;
-pub(super) const GLM53_END_ID: u32 = 154831;
-
-pub(super) fn glm53_flash_tokenizer() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_regular_token("<|image|>", GLM53_IMAGE_ID)
-        .with_regular_token("<|video|>", GLM53_VIDEO_ID)
-        .with_regular_token("<|begin_of_image|>", GLM53_BEGIN_ID)
-        .with_regular_token("<|end_of_image|>", GLM53_END_ID)
-}
-
-pub(super) fn glm53_flash_video_config() -> PreProcessorConfig {
-    PreProcessorConfig::from_value(serde_json::json!({
-        "do_resize": true,
-        "patch_size": 14,
-        "merge_size": 2,
-        "temporal_patch_size": 2,
-        "patch_expand_factor": 1,
-        "min_image_tokens": 16,
-        "max_image_tokens": 240_000,
-        "fps": 1
-    }))
-    .unwrap()
-}
-
-pub(super) fn glm53_flash_info(video_config: PreProcessorConfig) -> MultimodalModelInfo {
-    let context = MultimodalModelContext {
-        model_id: "zai-org/GLM-5.3-Flash".to_string(),
-        model_type: Some("glm53_flash".to_string()),
-        config: serde_json::json!({
-            "model_type": "glm53_flash",
-            "image_token_id": GLM53_IMAGE_ID,
-        }),
-        tokenizer: TokenizerResolver(Arc::new(glm53_flash_tokenizer())),
+    let clip = |fps| MediaContentPart::VideoUrl {
+        url: Arc::new(format!("data:video/webm;base64,{TEST_VP8_WEBM_BASE64}")),
+        uuid: None,
+        fps: Some(fps),
+        max_long_side_pixel: None,
     };
-    from_context(
-        context,
-        PreProcessorConfig::default(),
-        video_config,
-        PreProcessorConfig::default(),
+    let mut tokens = vec![1, QWEN3_VIDEO_PAD_ID, 2];
+    let features =
+        (info.prepare_multimodal(vec![clip(5.0)], &mut tokens, ModelDtype::Float32, None))
+            .await
+            .unwrap();
+    let position = &features[0].mm_position;
+    let shapes = (features[0].data.as_ref().unwrap().iter())
+        .map(|(key, elem)| match &elem.data {
+            Some(vllm_engine_core_client::protocol::multimodal::MmKwargValue::Tensor(tensor)) => {
+                format!("{key}: {:?}", tensor.shape)
+            }
+            _ => key.clone(),
+        })
+        .collect::<Vec<_>>();
+    expect![[r#"
+        (
+            239,
+            1,
+            237,
+            [
+                "patches_per_video: []",
+                "pixel_values_videos: [768, 1536]",
+                "video_grid_thw: [3]",
+            ],
+        )
+    "#]]
+    .assert_debug_eq(&(tokens.len(), position.offset, position.length, shapes));
+
+    let error = prepare(&info, vec![clip(6.0)], None).await.unwrap_err();
+    expect!["fps must be between 0.2 and 5, got 6"].assert_eq(&error.to_report_string());
+}
+
+/// A modality the config declares but the family does not serve is warned
+/// about at launch and named as the Rust frontend's gap per request.
+#[tokio::test]
+async fn a_declared_modality_the_family_lacks_names_the_rust_frontend() {
+    let image_only = &qwen3_vl_files()[..1];
+    let info = load(
+        qwen3_vl_config(),
+        image_only,
         HashMap::new(),
+        &HashMap::new(),
+        &MediaAccess::default(),
     )
     .unwrap()
-    .expect("GLM-5.3-Flash multimodal support")
+    .unwrap();
+    assert_eq!(info.placeholder_token(MmModality::Video), None);
+    let error = prepare(&info, vec![video_url_part()], None).await.unwrap_err();
+    expect![[r#"`video` input is not supported by the Rust frontend for this model; set VLLM_USE_RUST_FRONTEND=0 to serve it with the Python frontend, or pass --limit-mm-per-prompt '{"video": 0}' to disable it"#]].assert_eq(&error.to_report_string());
 }
 
+/// A modality declared in a config directly inside config.json, as some
+/// checkpoints nest their token ids under the language model's config, is
+/// declared too.
+#[tokio::test]
+async fn a_modality_declared_in_a_nested_config_names_the_rust_frontend() {
+    let config = json!({
+        "model_type": "qwen3_omni_moe",
+        "thinker_config": {
+            "audio_token_id": 151675,
+            "image_token_id": QWEN3_IMAGE_PAD_ID,
+            "video_token_id": QWEN3_VIDEO_PAD_ID,
+            "vision_config": {"patch_size": 16, "spatial_merge_size": 2}
+        }
+    });
+    let preprocessor = json!({
+        "feature_extractor_type": "WhisperFeatureExtractor",
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_processor_type": "Qwen2VLImageProcessor",
+        "image_std": [0.5, 0.5, 0.5],
+        "max_pixels": 12845056,
+        "merge_size": 2,
+        "min_pixels": 3136,
+        "patch_size": 16,
+        "processor_class": "Qwen3OmniMoeProcessor",
+        "sampling_rate": 16000,
+        "temporal_patch_size": 2
+    });
+    let info = load(
+        config,
+        &[("preprocessor_config.json", preprocessor)],
+        HashMap::new(),
+        &HashMap::new(),
+        &MediaAccess::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        info.placeholder_token(MmModality::Image),
+        Some("<|image_pad|>")
+    );
+    let error = prepare(&info, vec![video_url_part()], None).await.unwrap_err();
+    expect![[r#"`video` input is not supported by the Rust frontend for this model; set VLLM_USE_RUST_FRONTEND=0 to serve it with the Python frontend, or pass --limit-mm-per-prompt '{"video": 0}' to disable it"#]].assert_eq(&error.to_report_string());
+}
+
+/// The chat path refuses a declared modality the family lacks as the raw path
+/// does, before the template renders the request.
+#[tokio::test]
+async fn a_declared_modality_the_family_lacks_names_the_rust_frontend_on_the_chat_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: Value| {
+        fs::write(dir.path().join(name), value.to_string()).unwrap();
+    };
+    write("config.json", qwen3_vl_config());
+    write(
+        "preprocessor_config.json",
+        qwen3_vl_files().swap_remove(0).1,
+    );
+    write("tokenizer.json", json!({}));
+    write(
+        "tokenizer_config.json",
+        json!({"chat_template": "{{ messages[0].content }}"}),
+    );
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let tokenizer = TestTokenizer::new()
+        .with_regular_token("<|image_pad|>", QWEN3_IMAGE_PAD_ID)
+        .with_regular_token("<|video_pad|>", QWEN3_VIDEO_PAD_ID);
+    let backend = crate::HfChatBackend::from_resolved_model_files(
+        files,
+        "test-model".to_owned(),
+        crate::LoadModelBackendsOptions::default(),
+        Arc::new(tokenizer),
+        &crate::registry::builtin(),
+    )
+    .unwrap();
+    let processor = crate::ChatRequestProcessor::new(Arc::new(backend), Some(ModelDtype::Float32));
+    let request = ChatRequest {
+        messages: vec![ChatMessage::user(vec![ChatContentPart::video_url(
+            "https://example.com/a.mp4",
+        )])],
+        ..ChatRequest::for_test()
+    };
+    let error = processor.prepare_for_tokenization(request).await.unwrap_err();
+    expect![[r#"`video` input is not supported by the Rust frontend for this model; set VLLM_USE_RUST_FRONTEND=0 to serve it with the Python frontend, or pass --limit-mm-per-prompt '{"video": 0}' to disable it"#]].assert_eq(&error.to_report_string());
+}
+
+/// The checkpoint files are read in place when one directory holds them under
+/// their own names. Split files are linked into a directory only its owner may
+/// enter, and only for a checkpoint that names media.
 #[test]
-fn request_video_fps_scopes_the_uuid_and_needs_a_rate_based_sampling() {
+fn checkpoint_files_are_linked_only_when_split_for_a_media_checkpoint() {
+    let (model, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let config = model.path().join("config.json");
+    let tokenizer = model.path().join("tokenizer.json");
+    let moved = elsewhere.path().join("config.json");
+    for path in [&config, &tokenizer, &moved] {
+        fs::write(path, "{}").unwrap();
+    }
+    let files = |config| MultimodalConfigFiles {
+        config: Some(config),
+        tokenizer: Some(&tokenizer),
+        ..MultimodalConfigFiles::default()
+    };
+    let in_place = checkpoint_dir(&files(&config), true).unwrap();
+    assert!(matches!(in_place, Some(Either::Left(dir)) if dir == model.path()));
+    assert!(checkpoint_dir(&files(&moved), false).unwrap().is_none());
+    let Some(Either::Right(links)) = checkpoint_dir(&files(&moved), true).unwrap() else {
+        panic!("expected a link directory");
+    };
+    let mode = links.path().metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(format!("{mode:o}"), "700");
+    assert_eq!(
+        fs::read_link(links.path().join("config.json")).unwrap(),
+        moved.canonicalize().unwrap()
+    );
+    let unresolved = model.path().join("processor_config.json");
+    std::os::unix::fs::symlink(&unresolved, &unresolved).unwrap();
+    let split = checkpoint_dir(&files(&config), true).unwrap();
+    assert!(matches!(split, Some(Either::Right(_))));
+}
+
+/// `--hf-config-path` and `--hf-overrides` place config.json outside the
+/// model directory.
+#[test]
+fn a_config_outside_the_model_dir_resolves_the_family() {
+    let (model, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let config_path = elsewhere.path().join("config.json");
+    fs::write(&config_path, qwen3_vl_config().to_string()).unwrap();
+    let [image, video] = ["preprocessor_config.json", "video_preprocessor_config.json"]
+        .map(|name| model.path().join(name));
+    for ((_, value), path) in qwen3_vl_files().iter().zip([&image, &video]) {
+        fs::write(path, value.to_string()).unwrap();
+    }
+    let files = MultimodalConfigFiles {
+        config: Some(&config_path),
+        preprocessor_config: Some(&image),
+        video_preprocessor_config: Some(&video),
+        ..MultimodalConfigFiles::default()
+    };
+    let info = resolve(
+        &qwen3_vl_config(),
+        files,
+        HashMap::new(),
+        &HashMap::new(),
+        &MediaAccess::default(),
+    )
+    .unwrap()
+    .expect("qwen3_vl should resolve");
+    assert_eq!(
+        info.placeholder_token(MmModality::Video),
+        Some("<|video_pad|>")
+    );
+}
+
+/// A processor config that model-file resolution did not select, beside the
+/// config and tokenizer of `--hf-config-path` and `--tokenizer`, does not
+/// reach dynamo-multimodal.
+#[test]
+fn an_unselected_processor_config_beside_the_config_is_not_read() {
+    let overrides = tempfile::tempdir().unwrap();
+    let [config, tokenizer, unselected] =
+        ["config.json", "tokenizer.json", "preprocessor_config.json"]
+            .map(|name| overrides.path().join(name));
+    fs::write(&config, qwen3_vl_config().to_string()).unwrap();
+    fs::write(&tokenizer, "{}").unwrap();
+    fs::write(&unselected, qwen3_vl_files()[0].1.to_string()).unwrap();
+    let files = MultimodalConfigFiles {
+        config: Some(&config),
+        tokenizer: Some(&tokenizer),
+        ..MultimodalConfigFiles::default()
+    };
+    let dir = checkpoint_dir(&files, true).unwrap().unwrap();
+    let dir = dir.as_ref().either(|dir| *dir, tempfile::TempDir::path);
+    let spec = dynamo_multimodal::registry::spec_from_model_dir(dir);
+    expect![[r#"
+        Err(
+            "no image processor object in preprocessor_config.json or processor_config.json",
+        )
+    "#]]
+    .assert_debug_eq(&spec.map(|_| ()).map_err(|error| error.to_report_string()));
+}
+
+#[tokio::test]
+async fn request_video_fps_scopes_the_uuid() {
     let part = |fps| MediaContentPart::VideoUrl {
-        url: "https://example.com/clip.mp4".to_owned().into(),
+        url: Arc::new(String::new()),
         uuid: Some("clip".to_owned()),
         fps,
         max_long_side_pixel: None,
     };
-    let results = [
-        (part(None), Some(FrameSampling::EvenRounded)),
-        (part(Some(1.0)), Some(FrameSampling::EvenRounded)),
-        (
-            part(Some(1.0)),
-            Some(FrameSampling::UpTo { max_frames: 32 }),
-        ),
-    ]
-    .map(|(mut part, sampling)| {
-        apply_video_fps(&mut part, sampling)
-            .map(|()| part)
-            .map_err(|error| error.to_report_string())
-    });
-    expect_test::expect![[r#"
+    let items = (qwen3_vl_info().fetcher)
+        .fetch_all(vec![part(None), part(Some(1.0))], |_| true)
+        .await
+        .unwrap();
+    let keys = items.iter().map(|item| &item.key).collect::<Vec<_>>();
+    expect![[r#"
         [
-            Ok(
-                VideoUrl {
-                    url: "https://example.com/clip.mp4",
-                    uuid: Some(
-                        "clip",
-                    ),
-                    fps: None,
-                    max_long_side_pixel: None,
-                },
-            ),
-            Ok(
-                VideoUrl {
-                    url: "https://example.com/clip.mp4",
-                    uuid: Some(
-                        "clip@fps=1",
-                    ),
-                    fps: Some(
-                        1.0,
-                    ),
-                    max_long_side_pixel: None,
-                },
-            ),
-            Err(
-                "unsupported multimodal content: video fps for a model that samples a fixed number of frames",
-            ),
+            "uuid:clip",
+            "uuid:clip@fps=1",
         ]
-    "#]].assert_debug_eq(&results);
+    "#]]
+    .assert_debug_eq(&keys);
 }
 
-#[test]
-fn video_sampling_policy_comes_from_the_video_spec() {
-    // GLM-5.3-Flash: the GLM-5 family's own loader rule walks the clip
-    // at its fixed rate (`RateWalk`); the processor config's `fps` does
-    // not change the loader's sampling rate.
-    let info = glm53_flash_info(glm53_flash_video_config());
-    assert_eq!(
-        info.video_sampling_policy(),
-        Some((
-            FrameSampling::RateWalk {
-                max_frames: 2048,
-                temporal_patch_size: 2
-            },
-            Some(2.0)
-        ))
-    );
-    let info = glm53_flash_info(PreProcessorConfig::default());
-    assert_eq!(
-        info.video_sampling_policy(),
-        Some((
-            FrameSampling::RateWalk {
-                max_frames: 2048,
-                temporal_patch_size: 2
-            },
-            Some(2.0)
-        ))
-    );
-
-    // Qwen3-VL declares its family's even-rounded rule and no rate, so a
-    // request without `fps` keeps the connector default.
-    assert_eq!(
-        qwen3_vl_info().video_sampling_policy(),
-        Some((FrameSampling::EvenRounded, None))
-    );
-
-    // A model without a video lane leaves the tracker at connector
-    // defaults.
-    assert_eq!(llama4_info().video_sampling_policy(), None);
-}
-
-#[test]
-fn qwen3_vl_resolves_image_and_video_support() {
-    let info = qwen3_vl_info();
-
-    assert_eq!(
-        info.placeholder_token(Modality::Image),
-        Some("<|image_pad|>")
-    );
-    assert_eq!(
-        info.placeholder_token(Modality::Video),
-        Some("<|video_pad|>")
-    );
-    assert_ne!(
-        info.image.as_ref().unwrap().placeholder.marker_token_ids,
-        info.video.as_ref().unwrap().placeholder.marker_token_ids,
-    );
-}
-
-/// A transparent pixel reaches the encoder as white, the background
-/// Python's image loader composites it over.
 #[tokio::test]
 async fn transparent_pixels_reach_the_encoder_as_white() {
-    let info = qwen3_vl_info();
-    let encoder_input = async |pixel: [u8; 4]| {
-        let mut png = Vec::new();
-        ::image::RgbaImage::from_pixel(32, 32, ::image::Rgba(pixel))
-            .write_to(
-                &mut std::io::Cursor::new(&mut png),
-                ::image::ImageFormat::Png,
-            )
-            .unwrap();
-        let media = MediaContentPart::ImageData {
-            data: png,
-            mime_type: Some("image/png".to_string()),
-            uuid: None,
-            detail: None,
-        };
-        let mut tokens = vec![11, QWEN3_IMAGE_PAD_ID, 12];
-        let mut features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
-            .await
-            .unwrap();
-        features.remove(0).data
-    };
-
-    let transparent = encoder_input([0, 0, 0, 0]).await;
-    assert_eq!(transparent, encoder_input([255, 255, 255, 255]).await);
-    assert_ne!(transparent, encoder_input([0, 0, 0, 255]).await);
-}
-
-pub(super) fn kimi_k3_info() -> MultimodalModelInfo {
-    test_info(
-        "kimi_k3",
-        serde_json::json!({"model_type": "kimi_k3", "media_placeholder_token_id": 163_605}),
-        TestTokenizer::new()
-            .with_regular_token("<|media_begin|>", 163_602)
-            .with_regular_token("<|media_content|>", 163_603)
-            .with_regular_token("<|media_end|>", 163_604)
-            .with_regular_token("<|media_pad|>", 163_605),
-    )
-}
-
-/// A processor that handles the alpha channel itself gets the image as
-/// decoded; every other one gets it composited over white.
-#[tokio::test]
-async fn image_transparency_follows_the_processor() {
-    let mut png = Vec::new();
-    ::image::RgbaImage::from_pixel(8, 8, ::image::Rgba([0, 0, 0, 0]))
-        .write_to(
-            &mut std::io::Cursor::new(&mut png),
-            ::image::ImageFormat::Png,
-        )
-        .unwrap();
-    for (info, expected) in [
-        (qwen3_vl_info(), TransparencyPolicy::CompositeOverWhite),
-        (kimi_k3_info(), TransparencyPolicy::KeepAlpha),
-    ] {
-        let media = MediaContentPart::ImageData {
-            data: png.clone(),
-            mime_type: Some("image/png".to_string()),
-            uuid: None,
-            detail: None,
-        };
-        let fetched = info.fetch_raw_media(vec![media], None).await.unwrap();
-        let (input, key) = fetched.images.into_iter().next().unwrap();
-        let frame = info.decode_image_input(input, &key).await.unwrap();
-        assert_eq!(frame.transparency(), expected);
-    }
-}
-
-#[test]
-fn vision_preprocessing_context_uses_runtime_budget_and_text_tokens() {
-    let info = qwen3_vl_info();
-    let context = info.vision_preprocessing_context(
-        &[11, QWEN3_IMAGE_PAD_ID, 12, QWEN3_VIDEO_PAD_ID, 13],
-        Some(4096),
-    );
-
-    assert_eq!(context.token_budget, Some(4096 - 3));
-    assert_eq!(
-        info.vision_preprocessing_context(&[11, 12, 13], Some(2)).token_budget,
-        Some(0)
-    );
-    assert_eq!(
-        info.vision_preprocessing_context(&[11], None).token_budget,
-        None
-    );
-}
-
-pub(super) fn nemotron_omni_info() -> MultimodalModelInfo {
-    let tokenizer = TestTokenizer::new()
-        .with_regular_token("<image>", 1018)
-        .with_regular_token("<img>", 1019)
-        .with_regular_token("</img>", 1020)
-        .with_regular_token("<SPECIAL_30>", 1030);
-    // The fields of the Nemotron 3 Nano Omni config the spec reads.
-    let config = serde_json::json!({
-        "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
-        "patch_size": 16,
-        "downsample_ratio": 0.5,
-        "force_image_size": 512,
-        "norm_mean": [0.48145466, 0.4578275, 0.40821073],
-        "norm_std": [0.26862954, 0.26130258, 0.27577711],
-        "vision_config": {
-            "args": {"min_num_patches": 1024, "max_num_patches": 13312},
-            "video_target_num_patches": 1024,
-            "video_temporal_patch_size": 2,
-            "video_maintain_aspect_ratio": true
-        }
+    let rgba = image::RgbaImage::from_fn(4, 2, |x, _| {
+        image::Rgba([10, 20, 30, if x < 2 { 0 } else { 255 }])
     });
-    let context = MultimodalModelContext {
-        model_id: "nemotron-omni-test".to_string(),
-        model_type: Some("NemotronH_Nano_Omni_Reasoning_V3".to_string()),
-        config,
-        tokenizer: TokenizerResolver(Arc::new(tokenizer)),
-    };
-    from_context(
-        context,
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
-        HashMap::new(),
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let info = qwen3_vl_info();
+    let DecodedMedia::Image { rgb, .. } = decode(
+        info.processor.as_ref(),
+        MmModality::Image,
+        png.get_ref(),
+        None,
+        false,
     )
-    .unwrap()
-    .expect("Nemotron-H Omni multimodal support")
-}
-
-const ONE_PIXEL_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-
-#[tokio::test]
-async fn nemotron_preprocessing_builds_engine_features() {
-    use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
-
-    let info = nemotron_omni_info();
-    let media = MediaContentPart::ImageUrl {
-        url: ONE_PIXEL_PNG.to_string().into(),
-        detail: None,
-        uuid: None,
-        max_long_side_pixel: None,
+    .unwrap() else {
+        panic!("expected an RGB image");
     };
-    let mut tokens = vec![11; 100];
-    tokens.push(1018);
-
-    let features = info
-        .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
-        .await
-        .unwrap();
-    assert_eq!(features.len(), 1);
-    let feature = &features[0];
     assert_eq!(
-        (feature.mm_position.offset, feature.mm_position.length),
-        (100, 258)
+        rgb[..12],
+        [255, 255, 255, 255, 255, 255, 10, 20, 30, 10, 20, 30]
     );
-    assert_eq!(tokens.len(), 358);
-    assert_eq!(tokens[100], 1019);
-    assert!(tokens[101..357].iter().all(|&token| token == 1018));
-    assert_eq!(tokens[357], 1020);
-    let data = feature.data.as_ref().unwrap();
-    // The 1x1 image is upscaled to the 1024-patch minimum grid of 16px
-    // patches; the 2x2 pixel shuffle turns them into 256 feature tokens.
-    assert!(matches!(
-        data["pixel_values_flat"].data.as_ref(),
-        Some(MmKwargValue::Tensor(tensor)) if tensor.shape == [1024, 3 * 16 * 16]
-    ));
-    assert!(matches!(
-        data["imgs_sizes"].data.as_ref(),
-        Some(MmKwargValue::List(size)) if size.len() == 2
-    ));
-    assert!(matches!(
-        data["num_tokens_per_image"].data.as_ref(),
-        Some(MmKwargValue::Int(256))
-    ));
 }
 
-/// Llama 4 keeps no image field on the CPU, so the CPU subset of its
-/// image feature is an empty kwargs map, accepted again as a preprocessed
-/// feature without encoder input.
-#[tokio::test]
-async fn features_without_cpu_fields_round_trip_as_empty_kwargs() {
-    let info = llama4_info();
-    let mut tokens = vec![11; 100];
-    tokens.push(LLAMA4_IMAGE_ID);
-    let features = info
-        .prepare_multimodal(
-            vec![png_640x480()],
-            &mut tokens,
-            ModelDtype::Float32,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(features[0].has_encoder_input());
-    let subset: MmFeatures = features.iter().map(MmFeatureSpec::cpu_subset).collect();
-    assert_eq!(subset[0].data, Some(MmKwargsItem::new()));
-
-    let prepared = info.prepare_preprocessed(subset.clone(), tokens.len()).unwrap();
-    assert_eq!(prepared, subset);
-    assert!(!prepared[0].has_encoder_input());
-}
-
-/// A 640x480 image, which keeps a 30x40 patch grid (300 tokens inside
-/// `<img>`) on Nemotron-H Omni when the token budget allows.
-fn png_640x480() -> MediaContentPart {
-    MediaContentPart::ImageUrl {
-        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgAQAAAAAdquFJAAAAPUlEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgzwCX4AABS8wbSgAAAABJRU5ErkJggg==".to_string().into(),
-        detail: None,
-        uuid: None,
-        max_long_side_pixel: None,
-    }
-}
-
-#[tokio::test]
-async fn nemotron_image_grid_fits_the_vision_token_budget() {
-    use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
-
-    /// Prepare a 640x480 image after 100 text tokens, returning its
-    /// placeholder length and patch count.
-    async fn prepare(
-        info: &MultimodalModelInfo,
-        cache: &MmProcessorCache,
-        max_model_len: Option<usize>,
-    ) -> (usize, usize) {
-        let mut tokens = vec![11; 100];
-        tokens.push(1018);
-        let features = info
-            .prepare_multimodal(
-                vec![png_640x480()],
-                &mut tokens,
-                ModelDtype::Float32,
-                max_model_len,
-                Some(cache),
-            )
-            .await
-            .unwrap();
-        let feature = &features[0];
-        let Some(MmKwargValue::Tensor(pixel_values)) =
-            feature.data.as_ref().unwrap()["pixel_values_flat"].data.as_ref()
-        else {
-            panic!("pixel_values_flat should be a tensor");
-        };
-        (feature.mm_position.length, pixel_values.shape[0])
-    }
-
-    let info = nemotron_omni_info();
-    let cache = cache::test_shm_cache();
-    // Without a budget, or with one the image fits beside the 100 text
-    // tokens, it keeps its 30x40 patch grid: 300 tokens inside `<img>`.
-    assert_eq!(prepare(&info, &cache, None).await, (302, 1200));
-    assert_eq!(prepare(&info, &cache, Some(404)).await, (302, 1200));
-    // 303 tokens left, one short of those 300 plus the tiler's 4-token
-    // reserve: the grid shrinks to 30x38.
-    assert_eq!(prepare(&info, &cache, Some(403)).await, (287, 1140));
-    // No room left: the image still gets the minimum grid of 28x36, as
-    // Python's tiler does, and the length check refuses the prompt
-    // downstream.
-    assert_eq!(prepare(&info, &cache, Some(100)).await, (254, 1008));
-}
-
-/// One flat preprocessing batch is split into per-image engine items,
-/// preserving each image's patch count and identifier.
-#[tokio::test]
-async fn nemotron_images_of_different_sizes_are_separate_items() {
-    use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
-
-    let info = nemotron_omni_info();
-    let small = MediaContentPart::ImageUrl {
-        url: ONE_PIXEL_PNG.to_string().into(),
-        detail: None,
-        uuid: Some("small".to_string()),
-        max_long_side_pixel: None,
-    };
-    let mut tokens = vec![1018, 11, 1018];
-    let features = info
-        .prepare_multimodal(
-            vec![small, png_640x480()],
-            &mut tokens,
-            ModelDtype::Float32,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let summary = features
-        .iter()
-        .map(|feature| {
-            let Some(MmKwargValue::Tensor(pixel_values)) =
-                feature.data.as_ref().unwrap()["pixel_values_flat"].data.as_ref()
-            else {
-                panic!("pixel_values_flat should be a tensor");
-            };
-            let position = &feature.mm_position;
-            (
-                feature.identifier == "uuid:small",
-                position.offset,
-                position.length,
-                pixel_values.shape.clone(),
-            )
+/// A PNG whose header declares `width` x `height` pixels of `bit_depth` and
+/// `color_type` (2 is RGB, 6 is RGBA), with no pixel data.
+fn png_header(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+    let crc = |bytes: &[u8]| {
+        !bytes.iter().fold(!0u32, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+            })
         })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        summary,
-        [
-            (true, 0, 258, vec![1024, 3 * 16 * 16]),
-            (false, 259, 302, vec![1200, 3 * 16 * 16]),
-        ]
-    );
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let ihdr = [
+        &width.to_be_bytes()[..],
+        &height.to_be_bytes(),
+        &[bit_depth, color_type, 0, 0, 0],
+    ]
+    .concat();
+    for (kind, data) in [
+        (&b"IHDR"[..], &ihdr[..]),
+        (b"IDAT", &[0; 4]),
+        (b"IEND", &[]),
+    ] {
+        png.extend((data.len() as u32).to_be_bytes());
+        let chunk = [kind, data].concat();
+        png.extend(&chunk);
+        png.extend(crc(&chunk).to_be_bytes());
+    }
+    png
 }
 
-/// The template's `<video>` text becomes the video placeholder token
-/// before tokenizing, once per video in the request.
 #[test]
-fn rewrites_one_rendered_marker_per_media_item() {
-    let mut info = nemotron_omni_info();
-    info.context.tokenizer = TokenizerResolver(Arc::new(
-        TestTokenizer::new()
-            .with_regular_token("<SPECIAL_30>", 1030)
-            .with_regular_token("prefix <video>", 1040),
-    ));
+fn images_over_the_pixel_cap_are_refused_before_decoding() {
+    let info = qwen3_vl_info();
+    let errors = [2, 6].map(|color_type| {
+        let png = png_header(20_000, 10_000, 8, color_type);
+        let Err(error) = decode(
+            info.processor.as_ref(),
+            MmModality::Image,
+            &png,
+            None,
+            false,
+        ) else {
+            panic!("expected a refusal");
+        };
+        (error.kind(), error.to_report_string())
+    });
+    expect![[r#"
+        [
+            (
+                InvalidRequest {
+                    param: None,
+                },
+                "image 20000x10000 exceeds decode limits DecodeLimits { max_width: None, max_height: None, max_pixels: Some(178956970) }",
+            ),
+            (
+                InvalidRequest {
+                    param: None,
+                },
+                "image 20000x10000 exceeds decode limits DecodeLimits { max_width: None, max_height: None, max_pixels: Some(178956970) }",
+            ),
+        ]
+    "#]].assert_debug_eq(&errors);
+}
+
+/// An image under the pixel cap whose decoded pixels exceed the allocation
+/// limit, such as 16-bit RGBA, is refused before they are allocated.
+#[test]
+fn images_over_the_decoded_byte_cap_are_refused_before_decoding() {
+    let info = qwen3_vl_info();
+    let png = png_header(10_000, 10_000, 16, 6);
+    let Err(error) = decode(
+        info.processor.as_ref(),
+        MmModality::Image,
+        &png,
+        None,
+        false,
+    ) else {
+        panic!("expected a refusal");
+    };
+    expect![[r#"
+        (
+            InvalidRequest {
+                param: None,
+            },
+            "image 10000x10000: Memory limit exceeded",
+        )
+    "#]]
+    .assert_debug_eq(&(error.kind(), error.to_report_string()));
+}
+
+#[tokio::test]
+async fn repeated_images_preprocess_once_and_match_uncached_features() {
+    let mut info = qwen3_vl_info();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (kwargs, counter) = (Arc::clone(&info.kwargs), Arc::clone(&calls));
+    info.kwargs = Arc::new(move |batch: &mut Batch, index| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        kwargs(batch, index)
+    });
+    let parts = vec![test_png(), test_png()];
+    // Too small to hold an item, so the cache sends both inline.
+    let tiny = test_shm_cache(1);
+    let uncached = prepare(&info, parts.clone(), None).await.unwrap();
+    calls.store(0, Ordering::Relaxed);
+    assert_eq!(prepare(&info, parts, Some(&tiny)).await.unwrap(), uncached);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(uncached.1[0].mm_hash, uncached.1[1].mm_hash);
+}
+
+#[tokio::test]
+async fn image_stage_timings_are_attributed_to_the_request() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use vllm_tracing::timing::RequestTimingStats;
+
+    // Installed globally, like `vllm-bench mm-processor` does: callsite
+    // interest is cached process-wide, so a scoped subscriber misses the
+    // stages whose callsites a concurrent test registers first without it.
+    static TIMINGS: LazyLock<RequestTimingStats> = LazyLock::new(|| {
+        let (layer, timings) = mm_timing_layer();
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+            .expect("install global subscriber");
+        timings
+    });
+    // Multimodal requests of other tests also reach the global layer.
+    const REQUEST_ID: &str = "image-stage-timings";
+
+    let info = qwen3_vl_info();
+    LazyLock::force(&TIMINGS);
+    prepare(&info, vec![test_png()], None)
+        .instrument(mm_request_span(REQUEST_ID))
+        .await
+        .unwrap();
+
+    let mut stages = (TIMINGS.stat().remove(REQUEST_ID))
+        .expect("request timings")
+        .into_keys()
+        .collect::<Vec<_>>();
+    stages.sort();
+    expect![[r#"
+        [
+            "media_fetch_secs",
+            "preprocess_image_secs",
+            "preprocessor_total_secs",
+            "prompt_expansion_secs",
+        ]
+    "#]]
+    .assert_debug_eq(&stages);
+}
+
+/// A uuid names the item in the cache: a later request may send the uuid
+/// alone, and the cached item is reused without fetching.
+#[tokio::test]
+async fn uuid_cache_hit_skips_the_fetch_and_reuses_the_address() {
+    let info = qwen3_vl_info();
+    let cache = test_shm_cache(4 * 1024 * 1024);
+    let with_data = png_part(
+        format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+        Some("img"),
+    );
+    let first = prepare(&info, vec![with_data], Some(&cache)).await.unwrap();
+    let feature = &first.1[0];
+    assert!(is_address_item(feature.data.as_ref().unwrap()));
+    assert_eq!(feature.mm_hash.as_deref(), Some("uuid:img"));
+    assert!(cache.is_cached("uuid:img"));
+
+    let uuid_only = prepare(&info, vec![png_part("", Some("img"))], Some(&cache)).await.unwrap();
+    assert_eq!(uuid_only, first);
+}
+
+#[tokio::test]
+async fn uuid_without_data_or_cache_entry_is_invalid() {
+    let cache = test_shm_cache(4 * 1024 * 1024);
+    let error = prepare(
+        &qwen3_vl_info(),
+        vec![png_part("", Some("img"))],
+        Some(&cache),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.kind().is_invalid_request());
+    expect!["Cache miss for image at index 0 but data is not provided."]
+        .assert_eq(&error.to_report_string());
+}
+
+#[tokio::test]
+async fn file_urls_read_only_under_the_allowed_local_media_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().join("allowed");
+    fs::create_dir(&allowed).unwrap();
+    let png = base64::engine::general_purpose::STANDARD.decode(TEST_PNG_BASE64).unwrap();
+    for name in ["allowed/image.png", "outside.png"] {
+        fs::write(dir.path().join(name), &png).unwrap();
+    }
+    let url = |name: &str| format!("file://{}", dir.path().join(name).display());
+    let access = MediaAccess {
+        allowed_local_media_path: Some(allowed),
+        ..MediaAccess::default()
+    };
+    let info = qwen3_vl_info_with(HashMap::new(), &access);
+    assert!(
+        prepare(&info, vec![png_part(url("allowed/image.png"), None)], None)
+            .await
+            .is_ok()
+    );
+
+    let refused = |info: &MultimodalModelInfo, url: String| {
+        let info = info.clone();
+        async move { prepare(&info, vec![png_part(url, None)], None).await.unwrap_err() }
+    };
+    let errors = [
+        refused(&info, url("outside.png")).await,
+        refused(&info, url("allowed/missing.png")).await,
+        refused(&info, "file://example.com/image.png".to_owned()).await,
+        refused(&qwen3_vl_info(), url("allowed/image.png")).await,
+    ]
+    .map(|error| {
+        let message = error.to_report_string();
+        (
+            error.kind(),
+            message.replace(&dir.path().display().to_string(), "<dir>"),
+        )
+    });
+    expect![[r#"
+        [
+            (
+                InvalidRequest {
+                    param: None,
+                },
+                "The file path <dir>/outside.png must be a subpath of `--allowed-local-media-path <dir>/allowed`.",
+            ),
+            (
+                Unprocessable,
+                "failed to fetch media: cannot read media file: No such file or directory (os error 2)",
+            ),
+            (
+                InvalidRequest {
+                    param: None,
+                },
+                "local media path is not allowed: file://example.com/image.png",
+            ),
+            (
+                InvalidRequest {
+                    param: None,
+                },
+                "Cannot load local files without `--allowed-local-media-path`.",
+            ),
+        ]
+    "#]].assert_debug_eq(&errors);
+}
+
+/// Some media hosts (e.g. Wikimedia Commons) reject requests without a
+/// `User-Agent`; Python sends `vLLM/<version>`.
+#[tokio::test]
+async fn media_fetch_sends_vllm_user_agent() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut user_agent = None;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > "\r\n".len() {
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("user-agent")
+            {
+                user_agent = Some(value.trim().to_owned());
+            }
+            line.clear();
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .unwrap();
+        user_agent
+    });
+
+    let access = MediaAccess {
+        allowed_domains: Some(vec!["127.0.0.1".to_owned()]),
+        ..MediaAccess::default()
+    };
+    let info = qwen3_vl_info_with(HashMap::new(), &access);
+    info.fetcher.http.fetch(url).await.unwrap();
+
+    let expected = format!("vLLM/{}", vllm_build_info::VERSION);
+    assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
+}
+
+/// Allowed domains are trimmed and lowercased, a host must match one exactly,
+/// trailing dot included, and a list of only empty names allows any public
+/// host, as in Python.
+#[test]
+fn allowed_domains_are_normalized() {
+    let allows = |domains: &[&str], url: &str| {
+        let access = MediaAccess {
+            allowed_domains: Some(domains.iter().map(|domain| domain.to_string()).collect()),
+            ..MediaAccess::default()
+        };
+        Fetcher::new(&access).unwrap().check_url(url).is_ok()
+    };
+    let checks = [
+        allows(&[" EXAMPLE.com "], "https://example.com/a.png"),
+        allows(&[" EXAMPLE.com "], "https://other.com/a.png"),
+        allows(&["media.example."], "https://media.example/a.png"),
+        allows(&["media.example"], "https://media.example./a.png"),
+        allows(&["media.example."], "https://MEDIA.example./a.png"),
+        allows(&["", " "], "https://other.com/a.png"),
+        allows(&["", " "], "http://127.0.0.1/a.png"),
+    ];
+    assert_eq!(checks, [true, false, false, false, true, true, false]);
+}
+
+/// Inline media over the byte cap is refused, as a fetch over the cap is.
+#[tokio::test]
+async fn inline_media_over_the_byte_cap_is_refused() {
+    let fetcher = Fetcher::new(&MediaAccess::default()).unwrap();
+    let over = (256 << 20) + 1;
+    let base64 = format!("{}=", "A".repeat(usize::div_ceil(over, 3) * 4 - 1));
+    let parts = [
+        MediaContentPart::VideoData {
+            data: vec![0; over],
+            mime_type: None,
+            uuid: None,
+        },
+        MediaContentPart::ImageBase64 {
+            media_type: "image/png".to_owned(),
+            data: Arc::new(base64),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        },
+    ];
+    let mut errors = Vec::new();
+    for part in parts {
+        let Err(error) = fetcher.fetch_all(vec![part], |_| false).await else {
+            panic!("expected a refusal");
+        };
+        errors.push((error.kind(), error.to_report_string()));
+    }
+    expect![[r#"
+        [
+            (
+                Unprocessable,
+                "failed to fetch media: media is larger than 268435456 bytes",
+            ),
+            (
+                Unprocessable,
+                "failed to fetch media: media is larger than 268435456 bytes",
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&errors);
+}
+
+/// The same bytes sent as an image and as a video get a cache key each.
+#[tokio::test]
+async fn the_same_bytes_get_a_cache_key_per_modality() {
+    let fetcher = Fetcher::new(&MediaAccess::default()).unwrap();
+    let url = Arc::new(format!("data:image/png;base64,{TEST_PNG_BASE64}"));
     let video = MediaContentPart::VideoUrl {
-        url: "https://example.com/clip.mp4".to_owned().into(),
+        url: url.clone(),
         uuid: None,
         fps: None,
         max_long_side_pixel: None,
     };
-    let tokenizer = info.context.tokenizer();
-    for (prompt, expected) in [
-        ("prefix <video>\n", "prefix <SPECIAL_30>\n"),
-        ("<video> <SPECIAL_30>", "<SPECIAL_30> <SPECIAL_30>"),
-    ] {
-        let mut tokens = tokenizer.encode(prompt, false).unwrap();
-        info.rewrite_tokenized_markers(&mut tokens, std::slice::from_ref(&video))
-            .unwrap();
-        assert_eq!(tokenizer.decode(&tokens, false).unwrap(), expected);
-    }
-
-    let prompt = "<image> <video>\nwhat is a <video> tag?".to_string();
-    assert_eq!(
-        info.rewrite_rendered_markers(prompt.clone(), &[video]),
-        "<image> <SPECIAL_30>\nwhat is a <video> tag?"
-    );
-    assert_eq!(
-        info.rewrite_rendered_markers(prompt.clone(), &[png_640x480()]),
-        prompt
-    );
-}
-
-/// Prepare a full-size 640x480 image after 100 text tokens, then append
-/// one more image placeholder: the prompt a later turn sends with the
-/// first image as preprocessed features.
-async fn nemotron_prompt_with_preprocessed_image(
-    info: &MultimodalModelInfo,
-) -> (Vec<u32>, MmFeatures) {
-    let mut tokens = vec![11; 100];
-    tokens.push(1018);
-    let features = info
-        .prepare_multimodal(
-            vec![png_640x480()],
-            &mut tokens,
-            ModelDtype::Float32,
-            None,
-            None,
-        )
+    let items = (fetcher.fetch_all(vec![png_part(url.as_str(), None), video], |_| false))
         .await
         .unwrap();
-    assert_eq!(tokens.len(), 402);
-    tokens.push(1018);
-    (tokens, features)
+    assert_ne!(items[0].key, items[1].key);
 }
 
-#[tokio::test]
-async fn append_multimodal_budgets_new_media_after_the_preprocessed_prefix() {
-    let info = nemotron_omni_info();
-    let (mut tokens, mut features) = nemotron_prompt_with_preprocessed_image(&info).await;
-
-    // 303 tokens left after the 402-token prefix, one short of the full
-    // grid plus the tiler's reserve: the new image shrinks to 30x38.
-    info.append_multimodal(
-        &mut features,
-        vec![png_640x480()],
-        &mut tokens,
-        ModelDtype::Float32,
-        Some(402 + 303),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let positions: Vec<_> = features
-        .iter()
-        .map(|feature| (feature.mm_position.offset, feature.mm_position.length))
-        .collect();
-    assert_eq!(positions, [(100, 302), (402, 287)]);
-    assert_eq!(tokens.len(), 402 + 287);
-}
-
-#[tokio::test]
-async fn append_multimodal_rejects_media_batched_unlike_the_preprocessed_features() {
-    use vllm_engine_core_client::protocol::multimodal::MmField;
-
-    let info = nemotron_omni_info();
-    let (mut tokens, mut features) = nemotron_prompt_with_preprocessed_image(&info).await;
-    let data = features[0].data.as_mut().unwrap();
-    match &mut data.get_mut("pixel_values_flat").unwrap().field {
-        MmField::Flat(field) => field.dim = 1,
-        other => panic!("unexpected pixel_values_flat batching: {other:?}"),
-    }
-
-    let error = info
-        .append_multimodal(
-            &mut features,
-            vec![png_640x480()],
-            &mut tokens,
-            ModelDtype::Float32,
-            None,
-            None,
+#[test]
+fn media_config_without_a_served_family_fails_launch_unless_media_is_disabled() {
+    let config = json!({"model_type": "unknown_vl"});
+    let files = [("preprocessor_config.json", json!({"patch_size": 14}))];
+    let load = |limits| {
+        load(
+            config.clone(),
+            &files,
+            limits,
+            &HashMap::new(),
+            &MediaAccess::default(),
         )
-        .await
-        .unwrap_err();
+    };
+    expect![[r#"the Rust frontend cannot serve multimodal input for model `test-model` (model_type `unknown_vl`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend: no native processor for model_type "unknown_vl""#]].assert_eq(&load(HashMap::new()).err().unwrap().to_report_string());
 
-    assert_eq!(
-        error.to_report_string(),
-        r#"invalid inline multimodal features: incompatible batching for image field "pixel_values_flat""#
+    let disabled = MODALITIES.map(|modality| (modality, MmLimitSpec::Count(0)));
+    assert!(load(HashMap::from(disabled)).unwrap().is_none());
+}
+
+#[test]
+fn processor_config_without_media_sections_is_text_only() {
+    let files = [(
+        "processor_config.json",
+        json!({"processor_class": "AutoProcessor"}),
+    )];
+    let config = json!({"model_type": "text_model"});
+    assert!(
+        load(
+            config,
+            &files,
+            HashMap::new(),
+            &HashMap::new(),
+            &MediaAccess::default()
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
 #[test]
-fn qwen3_vl_without_video_token_id_disables_video_support_only() {
-    let config = serde_json::json!({
-        "model_type": "qwen3_vl",
-        "image_token_id": QWEN3_IMAGE_PAD_ID,
-        "vision_config": {"patch_size": 16}
-    });
-    let info = test_info("qwen3_vl", config, qwen3_vl_tokenizer());
-
-    assert_eq!(
-        info.placeholder_token(Modality::Image),
-        Some("<|image_pad|>")
-    );
-    assert_eq!(info.placeholder_token(Modality::Video), None);
+fn processor_kwargs_fail_launch_for_dmm_families() {
+    let kwargs = HashMap::from([("max_pixels".to_owned(), json!(1024))]);
+    let error = load(
+        qwen3_vl_config(),
+        &qwen3_vl_files(),
+        HashMap::new(),
+        &kwargs,
+        &MediaAccess::default(),
+    )
+    .err()
+    .unwrap();
+    expect!["multimodal preprocessing error: mm_processor_kwargs is not supported by the Rust frontend for this model"].assert_eq(&error.to_report_string());
 }
 
 #[test]
-fn llama4_resolves_image_support_only() {
-    let info = llama4_info();
-
-    assert_eq!(info.placeholder_token(Modality::Image), Some("<|image|>"));
-    assert_eq!(info.placeholder_token(Modality::Video), None);
-}
-
-// Token IDs from the Muse Spark Open checkpoint's `tokenizer_config.json`.
-fn muse_spark_tokenizer() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_regular_token("<|audio|>", 200038)
-        .with_regular_token("<|image_start|>", 200080)
-        .with_regular_token("<|image_end|>", 200081)
-        .with_regular_token("<|vid_start|>", 200082)
-        .with_regular_token("<|vid_end|>", 200083)
-        .with_regular_token("<|vid_frame_separator|>", 200087)
-        .with_regular_token("<|image|>", 200090)
-        .with_regular_token("<|video|>", 200091)
-        .with_regular_token("<|patch|>", 200092)
-        .with_regular_token("<|soft_audio_start|>", 201463)
-        .with_regular_token("<|soft_audio_end|>", 201464)
-}
-
-pub(super) fn muse_spark_info() -> MultimodalModelInfo {
-    let config = serde_json::json!({
-        "model_type": "muse_spark",
-        "audio_config": {"patch_sizes": [16, 6, 5, 4]},
-    });
-    test_info("muse_spark", config, muse_spark_tokenizer())
-}
-
-#[test]
-fn model_specific_values_survive_scoped_config_merging() {
-    let kwargs = serde_json::from_value(json!({
-        "custom_options": {"width": 512, "height": 256},
-        "images_kwargs": {"custom_options": {"width": 1024}},
-        "audio_kwargs": {"max_samples": 16000},
+fn processor_kwargs_merge_into_the_checkpoint_keys_by_scope() {
+    let checkpoint = json!({"resample": 2, "size": {"shortest_edge": 1, "longest_edge": 2}});
+    let kwargs = serde_json::from_value::<HashMap<String, Value>>(json!({
+        "resample": 3,
+        "images_kwargs": {"size": {"longest_edge": 5}},
+        "videos_kwargs": {"fps": 1},
     }))
     .unwrap();
-    let checkpoint = CheckpointProcessorConfig {
-        source: "preprocessor_config.json".to_owned(),
-        config: serde_json::from_value(json!({"custom_options": {"checkpoint": true}})).unwrap(),
-    };
-    let config = |scope| {
-        resolve_processor_config_overrides(checkpoint.clone(), &kwargs, scope)
-            .unwrap()
-            .extra
-    };
-    let configs = json!({
-        "audio": config("audio_kwargs"),
-        "image": config("images_kwargs"),
-        "video": config("videos_kwargs"),
-    });
+    let merged = resolve_processor_config_overrides(
+        checkpoint.as_object().unwrap().clone(),
+        &kwargs,
+        "images_kwargs",
+    )
+    .unwrap();
     assert_eq!(
-        configs,
-        json!({
-            "audio": {
-                "custom_options": {"checkpoint": true, "height": 256, "width": 512},
-                "max_samples": 16000,
-            },
-            "image": {
-                "custom_options": {"checkpoint": true, "height": 256, "width": 1024},
-            },
-            "video": {
-                "custom_options": {"checkpoint": true, "height": 256, "width": 512},
-            },
-        })
+        merged,
+        json!({"resample": 3, "size": {"shortest_edge": 1, "longest_edge": 5}})
     );
-}
 
-/// Options use the HF key names the checkpoint config uses, including
-/// ones the parsed config renames (`resample` → `resampling`).
-#[test]
-fn processor_kwargs_override_checkpoint_keys_by_hf_name() {
-    let kwargs = serde_json::from_value(json!({"resample": 3})).unwrap();
-    for checkpoint in [json!({"resample": 2}), json!({})] {
-        let checkpoint = CheckpointProcessorConfig {
-            source: "preprocessor_config.json".to_owned(),
-            config: serde_json::from_value(checkpoint).unwrap(),
-        };
-        let config =
-            resolve_processor_config_overrides(checkpoint, &kwargs, "images_kwargs").unwrap();
-        assert_eq!(config.resampling, Some(3));
-    }
+    let text = HashMap::from([("text_kwargs".to_owned(), json!({"padding": true}))]);
+    let error = resolve_processor_config_overrides(Default::default(), &text, "images_kwargs");
+    assert_eq!(
+        error.unwrap_err().to_report_string(),
+        "multimodal preprocessing error: mm_processor_kwargs.text_kwargs is not supported"
+    );
 }
 
 #[test]
@@ -931,33 +972,24 @@ fn processor_sections_take_precedence_over_legacy_files() {
     let dir = tempfile::tempdir().unwrap();
     let legacy = dir.path().join("preprocessor_config.json");
     let combined = dir.path().join("processor_config.json");
-    fs::write(&legacy, r#"{"sampling_rate":8000}"#).unwrap();
-    for section in ["image_processor", "video_processor", "feature_extractor"] {
-        fs::write(
-            &combined,
-            serde_json::json!({section: {"sampling_rate":24000}}).to_string(),
-        )
-        .unwrap();
-        let config = load_preprocessor_config(
+    fs::write(&legacy, r#"{"patch_size": 14}"#).unwrap();
+    fs::write(
+        &combined,
+        r#"{"image_processor": {"patch_size": 16}, "video_processor": null}"#,
+    )
+    .unwrap();
+    let load = |section| {
+        load_preprocessor_config(
             Some(&legacy),
             "preprocessor_config.json",
             Some(&combined),
             section,
         )
         .unwrap()
-        .unwrap();
-        assert_eq!(config.config["sampling_rate"], 24000);
-    }
-    fs::write(&combined, "{}").unwrap();
-    let config = load_preprocessor_config(
-        Some(&legacy),
-        "preprocessor_config.json",
-        Some(&combined),
-        "feature_extractor",
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(config.config["sampling_rate"], 8000);
+        .map(Value::Object)
+    };
+    assert_eq!(load("image_processor"), Some(json!({"patch_size": 16})));
+    assert_eq!(load("video_processor"), Some(json!({"patch_size": 14})));
 }
 
 #[test]
@@ -971,412 +1003,18 @@ fn processor_configs_accept_python_json_non_finite_literals() {
         r#"{"image_processor":{"sampling_rate":24000,"min_value":-Infinity},"eps":NaN}"#,
     )
     .unwrap();
-
-    let config = load_preprocessor_config(
-        Some(&legacy),
-        "preprocessor_config.json",
-        Some(&combined),
-        "image_processor",
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(config.config["sampling_rate"], 24000);
-
-    let config = load_preprocessor_config(Some(&legacy), "preprocessor_config.json", None, "")
-        .unwrap()
-        .unwrap();
-    assert_eq!(config.config["sampling_rate"], 8000);
-}
-
-#[tokio::test]
-async fn muse_spark_combined_processor_config_controls_media_features() {
-    use llm_multimodal::{
-        AudioSource, VideoSource,
-        audio::DecodedAudio,
-        types::{DecodedRgbFrame, DecodedRgbVideo},
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.json");
-    let processor = dir.path().join("processor_config.json");
-    fs::write(
-        &config,
-        r#"{"model_type":"muse_spark","audio_config":{"patch_sizes":[16,6,5,4]}}"#,
-    )
-    .unwrap();
-    fs::write(
-        &processor,
-        r#"{
-        "image_processor": {"patch_size":14,"merge_size":2},
-        "video_processor": {"patch_size":14,"merge_size":2,"temporal_patch_size":2},
-        "feature_extractor": {"sampling_rate":8000,"samples_per_token":80}
-    }"#,
-    )
-    .unwrap();
-    let info = MultimodalModelInfo::from_paths(
-        "generic-checkpoint".to_owned(),
-        Some("muse_spark".to_owned()),
-        MultimodalConfigFiles {
-            config: Some(&config),
-            processor_config: Some(&processor),
-            preprocessor_config: None,
-            video_preprocessor_config: None,
-        },
-        Arc::new(muse_spark_tokenizer()),
-        HashMap::new(),
-        &std::collections::HashMap::new(),
-        &MediaAccess::default(),
-        &models::test_helpers::builtin(),
-    )
-    .unwrap()
-    .unwrap();
-    let audio = Arc::new(AudioClip::new(
-        bytes::Bytes::new(),
-        DecodedAudio {
-            samples: vec![0.25; 160],
-            sample_rate: 16000,
-        },
-        AudioSource::InlineBytes,
-        "audio".to_owned(),
-    ));
-    let audio_support = info.audio.as_ref().unwrap();
-    let preprocessed = info.preprocess_audios(audio_support, &[audio]).await.unwrap();
-    let (replacements, _) = audio_support
-        .spec
-        .build_batch(
-            &info.context,
-            preprocessed,
-            vec!["content:audio".to_owned()],
-            ModelDtype::Float32,
-        )
-        .unwrap();
-    assert_eq!(replacements[0].tokens, [201463, 200038, 201464]);
-
-    let frame_len = 3 * 28 * 28;
-    let video = DecodedRgbVideo::new(
-        bytes::Bytes::from(vec![128; frame_len * 2]),
-        (0..2)
-            .map(|index| DecodedRgbFrame {
-                width: 28,
-                height: 28,
-                offset: index * frame_len,
-                len: frame_len,
-            })
-            .collect(),
-    );
-    let clip = Arc::new(VideoClip::new_rgb_with_sample_fps(
-        video,
-        bytes::Bytes::new(),
-        VideoSource::InlineBytes,
-        "video".to_owned(),
-        2.0,
-    ));
-    let (replacement, _) = info
-        .preprocess_video_item(
-            info.video.as_ref().unwrap(),
-            clip,
-            "content:video".to_owned(),
-            ModelDtype::Float32,
-        )
-        .await
-        .unwrap();
-    let token_ids = replacement.tokens.iter().map(|&id| id as u32).collect::<Vec<_>>();
-    // Two frames uniformly sampled at 2 fps with temporal_patch_size=2
-    // form one clip whose first frame is stamped at 0/2.0 = 0.00s.
-    assert_eq!(
-        info.context.tokenizer().decode(&token_ids, false).unwrap(),
-        "<|vid_start|>Time: 0.00s<|video|><|vid_end|>"
-    );
-}
-
-#[test]
-fn muse_spark_resolves_all_modalities_with_model_kwarg_names() {
-    let info = muse_spark_info();
-
-    assert_eq!(info.placeholder_token(Modality::Image), Some("<|patch|>"));
-    assert_eq!(info.placeholder_token(Modality::Video), Some("<|video|>"));
-    assert_eq!(info.placeholder_token(Modality::Audio), Some("<|audio|>"));
-    let image = info.image.as_ref().unwrap();
-    assert_eq!(image.placeholder.marker_token_ids, vec![200092]);
-    assert_eq!(image.placeholder.embed_token_id, 200092); // <|patch|>
-    let video = info.video.as_ref().unwrap();
-    assert_eq!(video.placeholder.embed_token_id, 200091); // <|video|>
-    let audio = info.audio.as_ref().unwrap();
-    assert_eq!(audio.placeholder.embed_token_id, 200038); // <|audio|>
-
-    // The MuseSpark engine reads its forward kwargs under model-specific
-    // names rather than the per-modality defaults.
-    assert_eq!(image.spec.primary_key(), "images");
-    assert_eq!(video.spec.primary_key(), "videos");
-    assert_eq!(audio.spec.primary_key(), "input_features");
-}
-
-#[test]
-fn muse_spark_without_audio_encoder_disables_audio_lane_only() {
-    let config = serde_json::json!({
-        "model_type": "muse_spark",
-        "audio_config": null,
-    });
-    let info = test_info("muse_spark", config, muse_spark_tokenizer());
-
-    assert_eq!(info.placeholder_token(Modality::Image), Some("<|patch|>"));
-    assert_eq!(info.placeholder_token(Modality::Video), Some("<|video|>"));
-    assert!(info.audio.is_none());
-}
-
-fn step5_vl_info() -> MultimodalModelInfo {
-    let config = serde_json::json!({"model_type": "step5_vl"});
-    test_info("step5_vl", config, step3_vl_tokenizer())
-}
-
-#[test]
-fn step5_vl_resolves_image_support_only() {
-    let info = step5_vl_info();
-
-    assert_eq!(info.placeholder_token(Modality::Image), Some("<im_patch>"));
-    assert_eq!(info.placeholder_token(Modality::Video), None);
-    assert_eq!(info.placeholder_token(Modality::Audio), None);
-
-    let image = info.image.as_ref().expect("image support should resolve");
-    // The marker and the embed token are the same `<im_patch>` token; the
-    // structural tokens only appear inside the replacement sequence.
-    assert_eq!(image.placeholder.marker_token_ids, vec![STEP3_IM_PATCH_ID]);
-    assert_eq!(image.placeholder.embed_token_id, STEP3_IM_PATCH_ID);
-    assert_eq!(image.processor.model_name(), "step3_vl");
-}
-
-#[test]
-fn step5_vl_declares_unlimited_image_modality_only() {
-    let info = step5_vl_info();
-    let raw = info
-        .context
-        .resolve_model_spec(&models::test_helpers::builtin())
-        .expect("step3_vl spec should resolve");
-    let limits = raw.modality_limits(&info.context.metadata()).unwrap();
-
-    assert_eq!(limits.get(&Modality::Image), Some(&usize::MAX));
-    assert_eq!(limits.get(&Modality::Video), None);
-    assert_eq!(limits.get(&Modality::Audio), None);
-}
-
-#[test]
-fn step5_text_only_model_does_not_resolve_multimodal_support() {
-    let config = serde_json::json!({"model_type": "step5"});
-    let info = load_from_files(config, &[], HashMap::new()).expect("resolution should not error");
-
-    assert!(info.is_none());
-}
-
-/// Load multimodal support from a temporary model directory holding
-/// `config.json` and the given `(file name, content)` media config files.
-fn load_from_files(
-    config: serde_json::Value,
-    media_files: &[(&str, &str)],
-    limit_mm_per_prompt: MmLimitPerPrompt,
-) -> Result<Option<MultimodalModelInfo>> {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.json");
-    fs::write(&config_path, config.to_string()).unwrap();
-    let path_of = |name: &str| {
-        let (name, content) = media_files.iter().find(|(file, _)| *file == name)?;
-        let path = dir.path().join(name);
-        fs::write(&path, content).unwrap();
-        Some(path)
-    };
-    let preprocessor_config = path_of("preprocessor_config.json");
-    let processor_config = path_of("processor_config.json");
-    MultimodalModelInfo::from_paths(
-        "test-model".to_string(),
-        config["model_type"].as_str().map(str::to_string),
-        MultimodalConfigFiles {
-            config: Some(&config_path),
-            preprocessor_config: preprocessor_config.as_deref(),
-            processor_config: processor_config.as_deref(),
-            ..Default::default()
-        },
-        Arc::new(qwen3_vl_tokenizer()),
-        limit_mm_per_prompt,
-        &HashMap::new(),
-        &MediaAccess::default(),
-        &models::test_helpers::builtin(),
-    )
-}
-
-#[test]
-fn multimodal_model_without_spec_fails_launch_unless_media_is_disabled() {
-    let config = serde_json::json!({"model_type": "gemma3", "image_token_index": 262144});
-    // Each media section the Rust processors read, standalone or inside
-    // the combined processor config.
-    let cases = [
-        (
+    let load = |combined: Option<&Path>| {
+        load_preprocessor_config(
+            Some(&legacy),
             "preprocessor_config.json",
-            r#"{"image_processor_type": "Gemma3ImageProcessor"}"#,
-        ),
-        (
-            "processor_config.json",
-            r#"{"image_processor": {"image_processor_type": "Gemma3ImageProcessor"}}"#,
-        ),
-        (
-            "processor_config.json",
-            r#"{"video_processor": {"video_processor_type": "Qwen2VLVideoProcessor"}}"#,
-        ),
-        (
-            "processor_config.json",
-            r#"{"feature_extractor": {"feature_extractor_type": "WhisperFeatureExtractor"}}"#,
-        ),
-    ];
-    // Every modality limited to 0 is `--language-model-only`.
-    let disabled = [MmModality::Image, MmModality::Video, MmModality::Audio]
-        .map(|modality| (modality, MmLimitSpec::Count(0)));
-
-    for media_file in cases {
-        let error = load_from_files(config.clone(), &[media_file], HashMap::new())
-            .err()
-            .unwrap_or_else(|| panic!("{media_file:?} without a spec should fail to load"));
-        expect!["the Rust frontend cannot serve multimodal input for model `test-model` (model_type `gemma3`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend"].assert_eq(&error.to_report_string());
-
-        let info = load_from_files(
-            config.clone(),
-            &[media_file],
-            HashMap::from(disabled.clone()),
+            combined,
+            "image_processor",
         )
-        .unwrap_or_else(|error| panic!("{media_file:?} with all media disabled: {error}"));
-        assert!(info.is_none());
-    }
-}
-
-#[test]
-fn processor_config_without_media_sections_is_text_only() {
-    let config = serde_json::json!({"model_type": "qwen3"});
-    let media_files = [(
-        "processor_config.json",
-        r#"{"processor_class": "TextOnlyProcessor"}"#,
-    )];
-
-    let info = load_from_files(config, &media_files, HashMap::new())
-        .expect("a text-only processor config should load");
-    assert!(info.is_none());
-}
-
-#[tokio::test]
-async fn unsupported_declared_modality_is_rejected_per_request() {
-    // The checkpoint declares video (`video_token_id`), but the tokenizer
-    // has no `<|video_pad|>` placeholder, so only the image lane resolves.
-    let tokenizer = TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN3_IMAGE_PAD_ID);
-    let info = test_info_with_limits("qwen3_vl", qwen3_vl_config(), tokenizer, HashMap::new());
-    assert_eq!(
-        info.placeholder_token(Modality::Image),
-        Some("<|image_pad|>")
-    );
-
-    let error = info
-        .prepare_videos(Vec::new(), ModelDtype::Float32, None)
-        .await
-        .err()
-        .expect("video input should be rejected");
-    expect![[r#"`video` input is not supported by the Rust frontend for this model; set VLLM_USE_RUST_FRONTEND=0 to serve it with the Python frontend, or pass --limit-mm-per-prompt '{"video": 0}' to disable it"#]].assert_eq(&error.to_report_string());
-
-    // The checkpoint does not declare audio, so the model itself does not
-    // take it.
-    let error = info
-        .prepare_audios(Vec::new(), None)
-        .await
-        .err()
-        .expect("audio input should be rejected");
-    expect!["`audio` input is not supported by this model"].assert_eq(&error.to_report_string());
-}
-
-#[test]
-fn spec_without_resolved_modality_fails_launch_unless_limited_to_zero() {
-    // Neither placeholder is in the tokenizer, so no declared modality
-    // resolves.
-    let load = |limit_mm_per_prompt| {
-        test_context_info(
-            "qwen3_vl",
-            qwen3_vl_config(),
-            TestTokenizer::new(),
-            limit_mm_per_prompt,
-        )
+        .unwrap()
+        .unwrap()
     };
-
-    let error = load(HashMap::new())
-        .err()
-        .expect("a spec serving no declared modality should fail to load");
-    expect!["the Rust frontend cannot serve multimodal input for model `qwen3_vl-test` (model_type `qwen3_vl`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend"].assert_eq(&error.to_report_string());
-
-    let disabled =
-        [MmModality::Image, MmModality::Video].map(|modality| (modality, MmLimitSpec::Count(0)));
-    let info = load(HashMap::from(disabled)).expect("disabled media should load text-only");
-    assert!(info.is_none());
-}
-
-#[test]
-fn deepseek_v41_uses_spec_declared_encoder_input_key() {
-    let context = MultimodalModelContext {
-        model_id: "deepseek-v4.1-test".to_string(),
-        model_type: Some("deepseek_v41".to_string()),
-        config: serde_json::json!({"model_type": "deepseek_v41"}),
-        tokenizer: TokenizerResolver(Arc::new(TestTokenizer::new())),
-    };
-    let raw = context
-        .resolve_model_spec(&models::test_helpers::builtin())
-        .expect("deepseek_v41 spec should resolve");
-    let spec = ResolvedMultimodalSpec::new(raw, Modality::Image);
-
-    assert_eq!(spec.primary_key(), "patches");
-    assert!(matches!(
-        spec.field_layout_for("patches"),
-        Some(FieldLayout::Flat { sizes_key }) if sizes_key == "patches_per_image"
-    ));
-}
-
-fn deepseek_v41_info() -> MultimodalModelInfo {
-    let config = serde_json::json!({
-        "model_type": "deepseek_v41",
-        "image_token_id": DEEPSEEK_V41_IMAGE_ID,
-    });
-    let tokenizer = TestTokenizer::new()
-        .with_regular_token("<｜deepseek_image｜>", DEEPSEEK_V41_IMAGE_ID)
-        .with_regular_token("<|place_holder_mm_span_0436|>", DEEPSEEK_V41_IMAGE_PAD_ID);
-    test_info("deepseek_v41", config, tokenizer)
-}
-
-#[test]
-fn kimi_k31_resolves_kimi_k3_image_support_by_model_type() {
-    const KIMI_MEDIA_PAD_ID: u32 = 163605;
-    let config = serde_json::json!({
-        "model_type": "kimi_k31",
-        "media_placeholder_token_id": KIMI_MEDIA_PAD_ID,
-    });
-    let tokenizer = TestTokenizer::new().with_regular_token("<|media_pad|>", KIMI_MEDIA_PAD_ID);
-    // The test model ID (`kimi_k31-test`) does not contain `kimi-k3`, so
-    // only the model type can select the K3 spec.
-    let info = test_info("kimi_k31", config, tokenizer);
-
-    assert_eq!(
-        info.placeholder_token(Modality::Image),
-        Some("<|media_pad|>")
-    );
-    assert_eq!(info.placeholder_token(Modality::Video), None);
-}
-
-#[test]
-fn deepseek_v41_resolves_image_support_only() {
-    let info = deepseek_v41_info();
-
-    assert_eq!(
-        info.placeholder_token(Modality::Image),
-        Some("<｜deepseek_image｜>")
-    );
-    assert_eq!(info.placeholder_token(Modality::Video), None);
-    let image = info.image.as_ref().expect("image support");
-    assert_eq!(
-        image.placeholder.marker_token_ids,
-        vec![DEEPSEEK_V41_IMAGE_ID]
-    );
-    assert_eq!(image.placeholder.embed_token_id, DEEPSEEK_V41_IMAGE_ID);
-    // The engine's forward kwargs pop `patches` (not `pixel_values`).
-    assert_eq!(image.spec.primary_key(), "patches");
+    assert_eq!(load(Some(&combined))["sampling_rate"], 24000);
+    assert_eq!(load(None)["sampling_rate"], 8000);
 }
 
 #[test]
@@ -1471,15 +1109,6 @@ fn image_url_part() -> MediaContentPart {
         uuid: None,
         max_long_side_pixel: None,
     }
-}
-
-fn qwen3_vl_info_with_limits(limit_mm_per_prompt: MmLimitPerPrompt) -> MultimodalModelInfo {
-    test_info_with_limits(
-        "qwen3_vl",
-        qwen3_vl_config(),
-        qwen3_vl_tokenizer(),
-        limit_mm_per_prompt,
-    )
 }
 
 #[test]
@@ -1617,30 +1246,19 @@ fn validate_mm_limits_applies_the_model_default_without_a_configured_count() {
         qwen3_vl_info_with_limits(HashMap::from([(MmModality::Video, MmLimitSpec::Count(64))]));
     assert!(configured.validate_mm_limits(&videos(64)).is_ok());
 
-    // The default follows the checkpoint's architecture, not a path that
-    // happens to select the `qwen3_vl` spec.
+    // The default follows the checkpoint's architecture.
     let mut config = qwen3_vl_config();
     config["model_type"] = "qwen2_5_vl".into();
-    let context = MultimodalModelContext {
-        model_id: "qwen3-eval/Qwen2.5-VL-3B-Instruct".to_string(),
-        model_type: Some("qwen2_5_vl".to_string()),
+    let qwen2_5_vl = load(
         config,
-        tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
-    };
-    assert_eq!(
-        context.resolve_model_spec(&models::test_helpers::builtin()).unwrap().name(),
-        "qwen3_vl"
-    );
-    let path_matched = from_context(
-        context,
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
-        PreProcessorConfig::default(),
+        &qwen3_vl_files(),
         HashMap::new(),
+        &HashMap::new(),
+        &MediaAccess::default(),
     )
     .unwrap()
     .unwrap();
-    assert!(path_matched.validate_mm_limits(&videos(999)).is_ok());
+    assert!(qwen2_5_vl.validate_mm_limits(&videos(999)).is_ok());
 }
 
 fn parse_limits(json: &str) -> MmLimitPerPrompt {
@@ -1670,361 +1288,4 @@ fn limit_map_round_trips_without_emitting_a_null_count() {
     let encoded = serde_json::to_string(&parse_limits(source)).expect("map should serialize");
 
     assert_eq!(encoded, source);
-}
-
-// Structural token ids from the real HY4-VL checkpoint's `config.json`.
-pub(super) const HY4_IMAGE_START_ID: u32 = 120118;
-pub(super) const HY4_IMAGE_END_ID: u32 = 120119;
-pub(super) const HY4_IMAGE_TOKEN_ID: u32 = 120120;
-pub(super) const HY4_VIDEO_START_ID: u32 = 120122;
-pub(super) const HY4_VIDEO_END_ID: u32 = 120123;
-pub(super) const HY4_VIDEO_TOKEN_ID: u32 = 120124;
-
-const HY4_IMAGE_START_TOKEN: &str = "<｜hy_image▁start:opensource｜>";
-const HY4_IMAGE_PAD_TOKEN: &str = "<｜hy_image▁pad:opensource｜>";
-const HY4_IMAGE_END_TOKEN: &str = "<｜hy_image▁end:opensource｜>";
-const HY4_VIDEO_START_TOKEN: &str = "<｜hy_video▁start:opensource｜>";
-const HY4_VIDEO_PAD_TOKEN: &str = "<｜hy_video▁pad:opensource｜>";
-const HY4_VIDEO_END_TOKEN: &str = "<｜hy_video▁end:opensource｜>";
-pub(super) const HY4_IMAGE_TOKEN: &str =
-    "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>";
-pub(super) const HY4_VIDEO_TOKEN: &str =
-    "<｜hy_video▁start:opensource｜><｜hy_video▁pad:opensource｜><｜hy_video▁end:opensource｜>";
-
-fn hy4_vl_tokenizer() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_regular_token(HY4_IMAGE_START_TOKEN, HY4_IMAGE_START_ID)
-        .with_regular_token(HY4_IMAGE_PAD_TOKEN, HY4_IMAGE_TOKEN_ID)
-        .with_regular_token(HY4_IMAGE_END_TOKEN, HY4_IMAGE_END_ID)
-        .with_regular_token(HY4_VIDEO_START_TOKEN, HY4_VIDEO_START_ID)
-        .with_regular_token(HY4_VIDEO_PAD_TOKEN, HY4_VIDEO_TOKEN_ID)
-        .with_regular_token(HY4_VIDEO_END_TOKEN, HY4_VIDEO_END_ID)
-}
-
-fn hy4_vl_info() -> MultimodalModelInfo {
-    // Structural ids spelled the way the real checkpoint's config.json
-    // carries them (they coincide with the spec's class defaults, so this
-    // also exercises the integer config-field resolution path).
-    let config = serde_json::json!({
-        "model_type": "hy_v4_vl",
-        "image_start_token_id": HY4_IMAGE_START_ID,
-        "image_end_token_id": HY4_IMAGE_END_ID,
-        "image_token_id": HY4_IMAGE_TOKEN_ID,
-        "video_start_token_id": HY4_VIDEO_START_ID,
-        "video_end_token_id": HY4_VIDEO_END_ID,
-        "video_token_id": HY4_VIDEO_TOKEN_ID,
-    });
-    test_info("hy_v4_vl", config, hy4_vl_tokenizer())
-}
-
-#[test]
-fn hy4_vl_resolves_image_and_video_support_with_checkpoint_ids() {
-    let info = hy4_vl_info();
-
-    assert_eq!(
-        info.placeholder_token(Modality::Image),
-        Some(HY4_IMAGE_TOKEN)
-    );
-    assert_eq!(
-        info.placeholder_token(Modality::Video),
-        Some(HY4_VIDEO_TOKEN)
-    );
-    let image = info.image.as_ref().expect("image support should resolve");
-    assert_eq!(
-        image.placeholder.marker_token_ids,
-        vec![HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]
-    );
-    assert_eq!(image.placeholder.embed_token_id, HY4_IMAGE_TOKEN_ID);
-    let video = info.video.as_ref().expect("video support should resolve");
-    assert_eq!(
-        video.placeholder.marker_token_ids,
-        vec![HY4_VIDEO_START_ID, HY4_VIDEO_TOKEN_ID, HY4_VIDEO_END_ID]
-    );
-    assert_eq!(video.placeholder.embed_token_id, HY4_VIDEO_TOKEN_ID);
-    // The HY4 engine reads its forward kwargs under the reference
-    // processor's names, with the grids kept on CPU.
-    assert_eq!(image.spec.primary_key(), "pixel_values");
-    assert_eq!(video.spec.primary_key(), "pixel_values_videos");
-    assert_eq!(
-        info.video_sampling_policy(),
-        Some((FrameSampling::EvenRounded, Some(2.0)))
-    );
-}
-
-#[tokio::test]
-async fn hy4_vl_preprocessing_builds_engine_features() {
-    use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
-
-    let info = hy4_vl_info();
-    let media = MediaContentPart::ImageUrl {
-        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAoAAAAHgAQAAAAAdquFJAAAAPUlEQVR42u3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgzwCX4AABS8wbSgAAAABJRU5ErkJggg==".to_string().into(),
-        detail: None,
-        uuid: None,
-        max_long_side_pixel: None,
-    };
-    let mut tokens = vec![11; 100];
-    // The chat template frames its embed marker with structural tokens;
-    // expansion must consume the complete marker without duplicating them.
-    tokens.extend([HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]);
-
-    let features = info
-        .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
-        .await
-        .unwrap();
-
-    // The 640x480 image is already a 32-multiple inside the 512^2..2048^2
-    // pixel budget, so smart_resize keeps it: the 30x40 patch grid merges
-    // to 15 rows x (20 + 1 newline) cols = 315 embed tokens wrapped in
-    // image_start/image_end.
-    assert_eq!(features.len(), 1);
-    let feature = &features[0];
-    assert_eq!(
-        (feature.mm_position.offset, feature.mm_position.length),
-        (100, 317)
-    );
-    assert_eq!(
-        feature.mm_position.is_embed.as_ref().expect("is_embed mask").shape,
-        [317]
-    );
-    assert_eq!(tokens.len(), 417);
-    assert_eq!(tokens[100], HY4_IMAGE_START_ID);
-    assert!(tokens[101..416].iter().all(|&token| token == HY4_IMAGE_TOKEN_ID));
-    assert_eq!(tokens[416], HY4_IMAGE_END_ID);
-
-    let data = feature.data.as_ref().unwrap();
-    // Normalized f32 patches flat over the image's 30x40 grid: the
-    // frontend rescales (1/255) and CLIP-normalizes in the processor
-    // because the engine runs with `mm_device_do_normalize=False` (an
-    // IdentityInputNorm pass-through).
-    let pixels = &data["pixel_values"];
-    assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
-    let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
-        panic!("pixel_values should be a tensor");
-    };
-    assert_eq!(pixel_values.dtype.as_str(), "float32");
-    assert_eq!(pixel_values.shape, [1200, 3 * 16 * 16]);
-    let fused = |byte: u8, mean: f64, std: f64| {
-        (f32::from(byte) - mean as f32 * 255.0) / (std as f32 * 255.0)
-    };
-    let stats = PreProcessorConfig::CLIP_MEAN.iter().zip(PreProcessorConfig::CLIP_STD);
-    let min = stats.clone().map(|(&m, s)| fused(0, m, s)).fold(f32::INFINITY, f32::min);
-    let max = stats.map(|(&m, s)| fused(255, m, s)).fold(f32::NEG_INFINITY, f32::max);
-    assert!(
-        pixel_values
-            .data
-            .as_raw_view()
-            .unwrap()
-            .as_ref()
-            .chunks_exact(4)
-            .all(|bytes| (min..=max).contains(&f32::from_ne_bytes(bytes.try_into().unwrap())))
-    );
-    let grid = &data["image_grid_thw"];
-    assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
-    let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
-        panic!("image_grid_thw should be a tensor");
-    };
-    assert_eq!(grid_tensor.shape, [3]);
-    assert_eq!(
-        grid_tensor.data.as_raw_view().unwrap().as_ref(),
-        [1_i64, 30, 40].into_iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>()
-    );
-    // The flat primary's per-item slicing sizes ride along as a
-    // keep-on-CPU companion tensor the engine ignores.
-    let counts = &data["image_patch_counts"];
-    assert!(matches!(&counts.field, MmField::Batched(field) if field.keep_on_cpu));
-}
-
-/// Render a HY4-VL replacement compactly: stamp-text bytes (ids in the
-/// tokenizer's byte range) as their string, runs of a repeated token as
-/// `id xN`, structural ids bare.
-fn hy4_signature(tokens: &[TokenId]) -> String {
-    let mut parts = Vec::new();
-    let mut text = String::new();
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        if (0..=255).contains(&token) {
-            text.push(char::from(token as u8));
-            index += 1;
-            continue;
-        }
-        if !text.is_empty() {
-            parts.push(format!("{text:?}"));
-            text.clear();
-        }
-        let mut end = index + 1;
-        while end < tokens.len() && tokens[end] == token {
-            end += 1;
-        }
-        if end - index > 1 {
-            parts.push(format!("{token} x{}", end - index));
-        } else {
-            parts.push(token.to_string());
-        }
-        index = end;
-    }
-    if !text.is_empty() {
-        parts.push(format!("{text:?}"));
-    }
-    parts.join(" ")
-}
-
-/// The connector's container decode needs a real video file, so the
-/// in-process harness feeds `preprocess_video_item` a synthesized clip
-/// directly (the same reach the muse_spark and GLM video tests use) and
-/// then runs the shared prompt-expansion step, covering everything but
-/// the fetch.
-#[tokio::test]
-async fn hy4_vl_video_preprocessing_stamps_frames_and_builds_engine_features() {
-    use ::image::{DynamicImage, Rgb, RgbImage};
-    use llm_multimodal::VideoSource;
-    use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
-
-    let info = hy4_vl_info();
-    let frames =
-        vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, Rgb([120, 30, 200]))); 2];
-    let clip = Arc::new(VideoClip::new_with_sample_fps(
-        frames,
-        bytes::Bytes::from_static(b"video"),
-        VideoSource::InlineBytes,
-        "clip".to_string(),
-        2.0,
-    ));
-    let support = info.video.as_ref().unwrap();
-    let (replacement, item) = info
-        .preprocess_video_item(
-            support,
-            clip,
-            "content:clip".to_string(),
-            ModelDtype::Float32,
-        )
-        .await
-        .unwrap();
-    let prepared = PreparedMedia::from_preprocessed(
-        Modality::Video,
-        support.placeholder.clone(),
-        vec![replacement],
-        vec![item],
-    );
-
-    // 512x512 frames survive adaptive_resize; each frame's 32x32 patch
-    // grid merges to 16 x (16 + 1 newline) = 272 embed tokens, and the
-    // 2 fps clip stamps its frames at 0.0s and 0.5s.
-    let stamp = |text: &str| {
-        info.context
-            .tokenizer()
-            .encode(text, false)
-            .unwrap()
-            .into_iter()
-            .map(|id| id as TokenId)
-            .collect::<Vec<_>>()
-    };
-    let mut expected = vec![HY4_VIDEO_START_ID as TokenId];
-    for text in ["<0.0 seconds>", "<0.5 seconds>"] {
-        expected.extend(stamp(text));
-        expected.push(HY4_IMAGE_START_ID as TokenId);
-        expected.extend(std::iter::repeat_n(HY4_VIDEO_TOKEN_ID as TokenId, 272));
-        expected.push(HY4_IMAGE_END_ID as TokenId);
-    }
-    expected.push(HY4_VIDEO_END_ID as TokenId);
-    assert_eq!(prepared.replacements.len(), 1);
-    let replacement = &prepared.replacements[0];
-    assert_eq!(replacement.modality, Modality::Video);
-    assert_eq!(replacement.placeholder_token, HY4_VIDEO_TOKEN);
-    assert_eq!(replacement.tokens, expected);
-    expect_test::expect![[r#"120122 "<0.0 seconds>" 120118 120124 x272 120119 "<0.5 seconds>" 120118 120124 x272 120119 120123"#]]
-        .assert_eq(&hy4_signature(&replacement.tokens));
-
-    let mut prompt = vec![11; 100];
-    prompt.extend([HY4_VIDEO_START_ID, HY4_VIDEO_TOKEN_ID, HY4_VIDEO_END_ID]);
-    let mut ranges = expand_prompt_token_ids(&mut prompt, std::slice::from_ref(&prepared)).unwrap();
-    let video_ranges = ranges.remove(&Modality::Video).unwrap_or_default();
-    assert_eq!(video_ranges.len(), 1);
-    assert_eq!(
-        (video_ranges[0].offset, video_ranges[0].length),
-        (100, expected.len())
-    );
-    assert_eq!(prompt.len(), 100 + expected.len());
-
-    assert_eq!(prepared.items.len(), 1);
-    let item = &prepared.items[0];
-    let pixels = &item.data["pixel_values_videos"];
-    assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
-    let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
-        panic!("pixel_values_videos should be a tensor");
-    };
-    assert_eq!(pixel_values.dtype.as_str(), "float32");
-    assert_eq!(pixel_values.shape, [2 * 32 * 32, 3 * 16 * 16]);
-
-    let grid = &item.data["video_grid_thw"];
-    assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
-    let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
-        panic!("video_grid_thw should be a tensor");
-    };
-    assert_eq!(grid_tensor.shape, [3]);
-    assert_eq!(
-        grid_tensor.data.as_raw_view().unwrap().as_ref(),
-        [2_i64, 32, 32].into_iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>()
-    );
-
-    // One f32 timestamp per merged frame, shipped flat and kept on CPU
-    // like the reference's `flat_from_sizes` field config.
-    let timestamps = &item.data["video_timestamps"];
-    assert!(matches!(&timestamps.field, MmField::Flat(field) if field.keep_on_cpu));
-    let Some(MmKwargValue::Tensor(timestamp_tensor)) = timestamps.data.as_ref() else {
-        panic!("video_timestamps should be a tensor");
-    };
-    assert_eq!(timestamp_tensor.shape, [2]);
-    assert_eq!(
-        timestamp_tensor.data.as_raw_view().unwrap().as_ref(),
-        [0.0_f32, 0.5].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>()
-    );
-
-    for key in ["video_patch_counts", "video_timestamp_counts"] {
-        assert!(
-            matches!(&item.data[key].field, MmField::Batched(field) if field.keep_on_cpu),
-            "{key}"
-        );
-    }
-}
-
-/// Some media hosts (e.g. Wikimedia Commons) reject requests without a
-/// `User-Agent`; Python sends `vLLM/<version>`.
-#[tokio::test]
-async fn media_fetch_sends_vllm_user_agent() {
-    use std::io::{BufRead as _, BufReader, Write as _};
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut user_agent = None;
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap() > "\r\n".len() {
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("user-agent")
-            {
-                user_agent = Some(value.trim().to_owned());
-            }
-            line.clear();
-        }
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
-            .unwrap();
-        user_agent
-    });
-
-    let connector = new_media_connector(MediaConnectorConfig {
-        allow_private_hosts: true,
-        ..MediaConnectorConfig::default()
-    })
-    .unwrap();
-    connector
-        .fetch_image_bytes(llm_multimodal::MediaSource::Url(Arc::new(url)))
-        .await
-        .unwrap();
-
-    let expected = format!("vLLM/{}", vllm_build_info::VERSION);
-    assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
 }

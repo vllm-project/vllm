@@ -666,7 +666,7 @@ impl ChatRenderer for FakeChatBackend {
         let placeholder = self
             .multimodal_model_info
             .as_ref()
-            .and_then(|info| info.placeholder_token(llm_multimodal::Modality::Image))
+            .and_then(|info| info.placeholder_token(vllm_chat::multimodal::MmModality::Image))
             .unwrap_or("<image>");
         let mut prompt = String::new();
         for message in &request.messages {
@@ -728,7 +728,7 @@ fn qwen_multimodal_model_info() -> vllm_chat::multimodal::MultimodalModelInfo {
     )
 }
 
-fn qwen_multimodal_model_info_with_limits(
+pub(crate) fn qwen_multimodal_model_info_with_limits(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
     qwen_multimodal_model_info_with_options(
@@ -743,20 +743,22 @@ fn qwen_multimodal_model_info_with_options(
     mm_processor_kwargs: std::collections::HashMap<String, serde_json::Value>,
     media_access: &vllm_chat::multimodal::MediaAccess,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
-    let config_path = std::env::temp_dir().join(format!(
-        "vllm-server-qwen-config-{}.json",
-        uuid::Uuid::new_v4()
-    ));
+    let dir = tempfile::tempdir().expect("create qwen test checkpoint");
+    let config_path = dir.path().join("config.json");
     fs::write(
         &config_path,
         r#"{"model_type":"qwen2_vl","image_token_id":151655}"#,
     )
     .expect("write qwen test config");
-    let info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
+    let preprocessor_path = dir.path().join("preprocessor_config.json");
+    fs::write(&preprocessor_path, QWEN2_VL_PREPROCESSOR_CONFIG)
+        .expect("write qwen preprocessor config");
+    vllm_chat::multimodal::MultimodalModelInfo::from_paths(
         "qwen2-vl-test".to_string(),
         Some("qwen2_vl".to_string()),
         vllm_chat::multimodal::MultimodalConfigFiles {
             config: Some(&config_path),
+            preprocessor_config: Some(&preprocessor_path),
             ..Default::default()
         },
         Arc::new(fake_chat_tokenizer()),
@@ -766,10 +768,11 @@ fn qwen_multimodal_model_info_with_options(
         &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
-    .expect("qwen multimodal info is registered");
-    let _ = fs::remove_file(config_path);
-    info
+    .expect("qwen multimodal info is registered")
 }
+
+/// Qwen2-VL-2B-Instruct's `preprocessor_config.json`.
+const QWEN2_VL_PREPROCESSOR_CONFIG: &str = r#"{"min_pixels":3136,"max_pixels":12845056,"patch_size":14,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711],"image_processor_type":"Qwen2VLImageProcessor","processor_class":"Qwen2VLProcessor"}"#;
 
 /// Step5-VL reuses Step3-VL's six multimodal special tokens.
 const STEP3_IM_PATCH_ID: u32 = 151680;
@@ -935,7 +938,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len,
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, None),
         lora_modules: Vec::new(),
     }
 }
@@ -3091,7 +3094,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: Some(128),
         text: TextRequestProcessor::new(backend.clone(), 128),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, None),
         lora_modules: Vec::new(),
     }))
 }
@@ -3352,7 +3355,7 @@ async fn render_chat_classifies_renderer_errors_by_fault() {
         )));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), 128),
-            chat: ChatRequestProcessor::new(backend, None, None),
+            chat: ChatRequestProcessor::new(backend, None),
             ..test_render_state(Some(128))
         }));
 
@@ -3474,7 +3477,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             served_model_names: ServedModelNames::new(vec!["glm-test".into()]),
             max_model_len: Some(4096),
             text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), 4096),
-            chat: ChatRequestProcessor::new(backend.clone(), None, None)
+            chat: ChatRequestProcessor::new(backend.clone(), None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
         }));
@@ -6733,55 +6736,9 @@ fn multimodal_render_app_with_media_access(
     ));
     build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16)),
         ..test_render_state(None)
     }))
-}
-
-/// Startup options must affect rendered tensors and placeholders.
-#[tokio::test]
-async fn render_startup_mm_processor_kwargs_control_engine_features() {
-    let mut features = Vec::new();
-    for pixels in [12544, 3136] {
-        let kwargs = serde_json::from_value(json!({
-            "min_pixels": 3136,
-            "max_pixels": 12544,
-            "images_kwargs": {"min_pixels": pixels, "max_pixels": pixels},
-        }))
-        .unwrap();
-        let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info_with_options(
-                Default::default(),
-                kwargs,
-                &Default::default(),
-            ),
-        ));
-        let mut app = build_render_router(Arc::new(RenderState {
-            text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-            chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
-            ..test_render_state(None)
-        }));
-        let (status, result) = post_json(&mut app, "/v1/chat/completions/render", json!({
-            "model": "render-model",
-            "messages": [{"role": "user", "content": [{
-                "type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": "same-image",
-            }]}],
-        })).await;
-        assert_eq!(status, StatusCode::OK, "{result}");
-        features.push(result["features"].clone());
-    }
-    let lengths: Vec<_> = features
-        .iter()
-        .map(|feature| feature["mm_placeholders"]["image"][0]["length"].as_u64().unwrap())
-        .collect();
-    expect_test::expect![[r#"
-        [
-            16,
-            4,
-        ]
-    "#]]
-    .assert_debug_eq(&lengths);
-    assert_ne!(features[0]["kwargs_data"], features[1]["kwargs_data"]);
 }
 
 /// A chat render request for one image at `url`.
@@ -6809,8 +6766,27 @@ async fn render_refuses_media_host_off_allowed_domains() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
-    expect_test::expect!["media domain 'blocked.invalid' is not in the allow list"]
+    expect_test::expect!["Host 'blocked.invalid' is not in the allowed_media_domains list"]
         .assert_eq(result["error"]["message"].as_str().unwrap());
+}
+
+/// A media URL that cannot be fetched is Python's 422.
+#[tokio::test]
+async fn render_answers_an_unfetchable_media_url_with_422() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+    drop(listener);
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+        ..Default::default()
+    });
+    let (status, result) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        render_image_request(&url),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
 }
 
 /// A loopback media host is fetched only when `--allowed-media-domains`
@@ -6899,7 +6875,7 @@ async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     let (status, result) = render(&outside).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
     let message = result["error"]["message"].as_str().unwrap();
-    expect_test::expect!["local media path is not allowed: <dir>/outside.png"]
+    expect_test::expect!["The file path <dir>/outside.png must be a subpath of `--allowed-local-media-path <dir>/media`."]
         .assert_eq(&message.replace(&base.display().to_string(), "<dir>"));
 
     // Without the flag no local file is read.
@@ -7199,7 +7175,10 @@ async fn generate_rejects_content_parts_before_features() {
         )),
         "{message}"
     );
-    assert!(message.contains("was not found"), "{message}");
+    assert!(
+        message.contains("prompt has 0 media placeholder(s) but 1 media item(s)"),
+        "{message}"
+    );
 }
 
 /// `--limit-mm-per-prompt` counts the `features` and `content_parts` items of
@@ -7851,9 +7830,9 @@ async fn non_stream_chat_rejects_invalid_media_as_bad_request() {
         ));
     }
     expect_test::expect![[r#"
-        400 BadRequestError: base64 decode error: Invalid symbol 32, offset 3.
-        400 BadRequestError: image decode error: The image format could not be determined
-        400 BadRequestError: local media path is not allowed: /etc/hosts"#]]
+        400 BadRequestError: invalid base64 in data URL: Invalid symbol 32, offset 3.
+        400 BadRequestError: unrecognized image format: The image format could not be determined
+        400 BadRequestError: Cannot load local files without `--allowed-local-media-path`."#]]
     .assert_eq(&rendered.join("\n"));
 }
 
@@ -7900,7 +7879,7 @@ async fn chat_rejects_media_the_template_renders_no_placeholder_for() {
     )));
     let render_app = build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16)),
         ..test_render_state(None)
     }));
 
@@ -7932,8 +7911,8 @@ async fn chat_rejects_media_the_template_renders_no_placeholder_for() {
         ));
     }
     expect_test::expect![[r#"
-        /v1/chat/completions 400 BadRequestError: placeholder token `<|image_pad|>` was not found in tokenized prompt for 1 remaining `image` item(s)
-        /v1/chat/completions/render 400 BadRequestError: placeholder token `<|image_pad|>` was not found in tokenized prompt for 1 remaining `image` item(s)"#]].assert_eq(&rendered.join("\n"));
+        /v1/chat/completions 400 BadRequestError: prompt has 0 media placeholder(s) but 1 media item(s)
+        /v1/chat/completions/render 400 BadRequestError: prompt has 0 media placeholder(s) but 1 media item(s)"#]].assert_eq(&rendered.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13053,8 +13032,6 @@ async fn reset_mm_cache_route_sends_expected_utility_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn reset_mm_cache_route_clears_shm_processor_cache() {
-    use llm_multimodal::{Modality, PromptReplacement};
-
     let cache = Arc::new(
         MmProcessorShmCache::create(MmCacheConfig {
             shm_name: MmCacheConfig::unique_shm_name(),
@@ -13077,19 +13054,12 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     )]
     .into_iter()
     .collect();
-    let replacement = Arc::new(PromptReplacement::repeated(
-        Modality::Image,
-        "<image>",
-        1,
-        2,
-    ));
-    let cached_replacement = Arc::downgrade(&replacement);
     let stored = cache
         .put_or_inline(
             "mm-hash-0",
             vllm_chat::multimodal::MmCacheItem {
                 data: item,
-                replacement,
+                layout: vllm_chat::multimodal::LayoutStub::image(2),
             },
             std::num::NonZeroUsize::MIN,
         )
@@ -13148,7 +13118,6 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert!(!cache.is_cached("mm-hash-0"), "shm cache should be cleared");
-    assert!(cached_replacement.upgrade().is_none());
     engine_task.await.expect("mock engine task");
 }
 

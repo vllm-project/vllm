@@ -16,8 +16,9 @@ This page teaches you how to pass multi-modal inputs to [multi-modal models](../
 ## GLM-5.3-Flash
 
 `zai-org/GLM-5.3-Flash` (`Glm5NextForConditionalGeneration`) requires the
-Rust frontend for image and video inputs. Its Python multimodal preprocessor
-has been removed. Enable the Rust frontend explicitly:
+Rust frontend for image inputs. Its Python multimodal preprocessor has been
+removed, and the Rust frontend does not serve its video inputs yet. Enable the
+Rust frontend explicitly:
 
 ```bash
 VLLM_USE_RUST_FRONTEND=1 vllm serve zai-org/GLM-5.3-Flash

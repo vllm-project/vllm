@@ -16,13 +16,13 @@
 //! where the crop-resize decision compares the crop size against the post-pad
 //! dimensions rather than the post-preprocess dimensions.
 
-use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
+use dynamo_multimodal::image::resize::{Resample, resize_rgb};
+use dynamo_multimodal::models::clip::ClipPipeline;
+use dynamo_multimodal::processor::{Geometry, Modality, ProcessedItem, Tensor, TensorData};
+use dynamo_multimodal::{MmError, Result};
+use image::{GenericImageView, ImageBuffer, Rgb, RgbImage};
 
-use llm_multimodal::vision::transforms::{resize, stack_batch, to_tensor_and_normalize};
-use llm_multimodal::{
-    ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, TransformError,
-    VisionPreProcessor,
-};
+use super::Step3VLProcessor;
 
 /// Reference `MAX_IMAGE_SIZE`: longer side is downscaled below this.
 const MAX_IMAGE_SIZE: u32 = 3024;
@@ -31,10 +31,11 @@ const WINDOW_LONG_SIDE: u32 = 728;
 /// Hard-coded default window inside the reference `determine_window_size`.
 const WINDOW_DEFAULT: u32 = 504;
 
-const DEFAULT_IMAGE_SIZE: u32 = 728;
-const DEFAULT_PATCH_SIZE: u32 = 504;
-const DEFAULT_NUM_IMAGE_FEATURE_SIZE: usize = 169;
-const DEFAULT_NUM_PATCH_FEATURE_SIZE: usize = 81;
+/// The patch grid of an image that gets the global view only.
+const NO_PATCHES: [u32; 3] = [1, 0, 0];
+
+/// A decoded image borrowed from its `DecodedMedia`.
+pub(super) type RgbView<'a> = ImageBuffer<Rgb<u8>, &'a [u8]>;
 
 /// Long/short side -> sliding window size (0 disables patching).
 fn determine_window_size(long: u32, short: u32) -> u32 {
@@ -127,12 +128,41 @@ fn slide_window(width: u32, height: u32, window_size: u32) -> (Vec<Window>, u32,
 }
 
 /// Reference `ImageOps` square pad: black canvas, paste at top-left.
-fn square_pad(img: &RgbImage) -> RgbImage {
+fn square_pad(img: &impl GenericImageView<Pixel = Rgb<u8>>) -> RgbImage {
     let (w, h) = img.dimensions();
     let size = w.max(h);
     let mut padded = RgbImage::from_pixel(size, size, Rgb([0, 0, 0]));
     image::imageops::overlay(&mut padded, img, 0, 0);
     padded
+}
+
+/// Bilinear resize as `fast_image_resize` runs it on u8 pixels: ATen's i16
+/// weights, with the vertical pass first.
+fn resize(pixels: &[u8], width: u32, height: u32, new_width: u32, new_height: u32) -> RgbImage {
+    let (w, h) = (width as usize, height as usize);
+    let (new_w, new_h) = (new_width as usize, new_height as usize);
+    let tall = resize_rgb(pixels, h, w, new_h, w, Resample::AtenU8Bilinear);
+    let resized = resize_rgb(&tall, new_h, w, new_h, new_w, Resample::AtenU8Bilinear);
+    RgbImage::from_raw(new_width, new_height, resized).expect("resize_rgb fills the new size")
+}
+
+/// Resize `image` to the square `view` crops to and normalize it to planar
+/// `[3, size, size]` f32.
+fn pixel_values(view: &ClipPipeline, image: &RgbImage) -> Result<Vec<f32>> {
+    let [size, _] = view.crop_size();
+    let (width, height) = image.dimensions();
+    let square = resize(image.as_raw(), width, height, size as u32, size as u32);
+    // At its crop size the CLIP pipeline neither resizes nor crops; it only
+    // normalizes, in the fused `(byte - 255 * mean) / (255 * std)` arithmetic.
+    view.pixel_values(square.as_raw(), size, size)
+}
+
+/// Per-patch flags of a `[1, rows, columns]` patch grid in reading order:
+/// `true` = a `<patch_newline>` token follows this patch. Every row end but
+/// the last patch's gets one.
+pub(super) fn newline_mask([_, rows, columns]: [u32; 3]) -> impl Iterator<Item = bool> {
+    let patches = rows * columns;
+    (0..patches).map(move |patch| (patch + 1) % columns == 0 && patch + 1 < patches)
 }
 
 /// One image split into a global view and sliding-window patches.
@@ -141,101 +171,60 @@ struct PatchedImage {
     global: RgbImage,
     /// Window crops in reading order (before the final 504x504 resize).
     patches: Vec<RgbImage>,
-    /// Per-patch 0/1 flags: 1 = a `<patch_newline>` token follows this patch.
-    newline_mask: Vec<u32>,
-}
-
-/// Step3-VL per-image transform (also the Step5-VL frontend in vLLM).
-#[derive(Debug, Clone)]
-pub struct Step3VLProcessor {
-    image_size: u32,
-    patch_size: u32,
-    num_image_feature_size: usize,
-    num_patch_feature_size: usize,
-    enable_patch: bool,
-}
-
-impl Default for Step3VLProcessor {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// The `[1, rows, columns]` window grid of `patches`.
+    grid: [u32; 3],
 }
 
 impl Step3VLProcessor {
-    /// Processor with the reference `Step3VLImageProcessor` defaults.
-    pub fn new() -> Self {
-        Self {
-            image_size: DEFAULT_IMAGE_SIZE,
-            patch_size: DEFAULT_PATCH_SIZE,
-            num_image_feature_size: DEFAULT_NUM_IMAGE_FEATURE_SIZE,
-            num_patch_feature_size: DEFAULT_NUM_PATCH_FEATURE_SIZE,
-            enable_patch: true,
-        }
-    }
-
-    /// Build from a preprocessor config, falling back to the reference
-    /// defaults for absent fields.
-    pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
-        Self {
-            image_size: config.get_extra("image_size").unwrap_or(DEFAULT_IMAGE_SIZE),
-            patch_size: config.get_patch_size(DEFAULT_PATCH_SIZE as usize) as u32,
-            num_image_feature_size: config
-                .get_extra("num_image_feature_size")
-                .unwrap_or(DEFAULT_NUM_IMAGE_FEATURE_SIZE),
-            num_patch_feature_size: config
-                .get_extra("num_patch_feature_size")
-                .unwrap_or(DEFAULT_NUM_PATCH_FEATURE_SIZE),
-            enable_patch: config.get_extra("enable_patch").unwrap_or(true),
-        }
-    }
-
-    /// Reference `ImagePatcher.get_num_patches`: (patch count, newline count).
-    fn get_num_patches(&self, width: u32, height: u32) -> (usize, usize) {
+    /// Reference `ImagePatcher.get_num_patches`, as the `[1, rows, columns]`
+    /// grid of patches.
+    fn patch_grid(&self, width: u32, height: u32) -> [u32; 3] {
         let (width, height) = get_image_size_for_padding(width, height);
         let (width, height) = get_image_size_for_preprocess(width, height);
         let window_size = determine_window_size(width.max(height), width.min(height));
         if window_size == 0 || !self.enable_patch {
-            return (0, 0);
+            return NO_PATCHES;
         }
         let (width, height) = get_image_size_for_crop(width, height, window_size);
-        let (windows, x_num, _y_num) = slide_window(width, height, window_size);
-        let n = windows.len();
-        let mut full_rows = (n - 1) / x_num as usize + 1;
-        if n % x_num as usize == 0 {
-            full_rows -= 1;
-        }
-        (n, full_rows)
+        let (_, x_num, y_num) = slide_window(width, height, window_size);
+        [1, y_num, x_num]
+    }
+
+    /// Placeholder tokens one image occupies, structural tokens included.
+    pub(super) fn calculate_num_tokens(&self, width: u32, height: u32) -> usize {
+        let [_, rows, columns] = self.patch_grid(width, height);
+        let num_patches = rows as usize * columns as usize;
+        let num_newlines = (rows as usize).saturating_sub(1);
+        num_patches * (self.num_patch_feature_size + 2)
+            + self.num_image_feature_size
+            + 2
+            + num_newlines
     }
 
     /// Reference `ImagePatcher.__call__`: split one decoded image into its
-    /// global view and window patches with the newline mask.
-    fn patch_one(&self, image: &DynamicImage) -> Result<PatchedImage, TransformError> {
-        let rgb = image.to_rgb8();
-        let (mut width, mut height) = rgb.dimensions();
+    /// global view and window patches.
+    fn patch_one(&self, image: &RgbView<'_>) -> Result<PatchedImage> {
+        let (mut width, mut height) = image.dimensions();
 
+        let padded;
         let rgb = match get_image_size_for_padding(width, height) {
             (pw, ph) if (pw, ph) != (width, height) => {
                 width = pw;
                 height = ph;
-                square_pad(&rgb)
+                padded = square_pad(image);
+                padded.as_raw().as_slice()
             }
-            _ => rgb,
+            _ => image.as_raw(),
         };
 
         let (new_width, new_height) = get_image_size_for_preprocess(width, height);
         if new_width == 0 || new_height == 0 {
-            return Err(TransformError::ShapeError(format!(
+            return Err(MmError::internal(format!(
                 "step3_vl preprocess size collapsed to {new_width}x{new_height} \
                  for input {width}x{height}"
             )));
         }
-        let global = resize(
-            &DynamicImage::ImageRgb8(rgb),
-            new_width,
-            new_height,
-            FilterType::Triangle,
-        )
-        .to_rgb8();
+        let global = resize(rgb, width, height, new_width, new_height);
 
         let window_size =
             determine_window_size(new_width.max(new_height), new_width.min(new_height));
@@ -243,142 +232,107 @@ impl Step3VLProcessor {
             return Ok(PatchedImage {
                 global,
                 patches: Vec::new(),
-                newline_mask: Vec::new(),
+                grid: NO_PATCHES,
             });
         }
 
         let (crop_width, crop_height) = get_image_size_for_crop(new_width, new_height, window_size);
         // Reference quirk: the resize decision compares against the post-pad
         // dimensions, not the post-preprocess ones.
+        let resized;
         let img_for_crop = if (crop_width, crop_height) != (width, height) {
-            resize(
-                &DynamicImage::ImageRgb8(global.clone()),
+            resized = resize(
+                global.as_raw(),
+                new_width,
+                new_height,
                 crop_width,
                 crop_height,
-                FilterType::Triangle,
-            )
-            .to_rgb8()
+            );
+            &resized
         } else {
-            global.clone()
+            &global
         };
 
-        let (windows, x_num, _y_num) = slide_window(crop_width, crop_height, window_size);
-        let mut patches = Vec::with_capacity(windows.len());
-        let mut newline_mask = vec![0u32; windows.len()];
-        for (patch_id, &(x, y, pw, ph)) in windows.iter().enumerate() {
-            patches.push(image::imageops::crop_imm(&img_for_crop, x, y, pw, ph).to_image());
-            if (patch_id as u32 + 1).is_multiple_of(x_num) {
-                newline_mask[patch_id] = 1;
-            }
-        }
-        if let Some(last) = newline_mask.last_mut() {
-            *last = 0;
-        }
+        let (windows, x_num, y_num) = slide_window(crop_width, crop_height, window_size);
+        let patches = windows
+            .iter()
+            .map(|&(x, y, pw, ph)| image::imageops::crop_imm(img_for_crop, x, y, pw, ph).to_image())
+            .collect();
 
         Ok(PatchedImage {
             global,
             patches,
-            newline_mask,
+            grid: [1, y_num, x_num],
         })
     }
-}
 
-impl VisionPreProcessor for Step3VLProcessor {
-    fn default_mean(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_MEAN
-    }
+    /// The engine inputs of one image: the global view as `pixel_values`, and
+    /// the patches with their count and newline flags.
+    pub(super) fn preprocess(&self, image: &RgbView<'_>) -> Result<ProcessedItem> {
+        let patched = self.patch_one(image)?;
+        let global = pixel_values(&self.image_view, &patched.global)?;
 
-    fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
-    }
-
-    fn preprocess(
-        &self,
-        images: &[&DynamicImage],
-    ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
+        let [patch_size, _] = self.patch_view.crop_size();
+        let mut patch_data =
+            Vec::with_capacity(patched.patches.len() * 3 * patch_size * patch_size);
+        for patch in &patched.patches {
+            patch_data.extend(pixel_values(&self.patch_view, patch)?);
         }
-        let mean = self.default_mean();
-        let std = self.default_std();
-        let image_size = self.image_size;
-        let patch_size = self.patch_size;
+        let num_patches = patched.patches.len();
+        let newline_mask = newline_mask(patched.grid).map(i64::from).collect();
 
-        let mut globals = Vec::with_capacity(images.len());
-        let mut patch_data: Vec<f32> = Vec::new();
-        let mut newline_mask: Vec<u32> = Vec::new();
-        let mut num_patches: Vec<i64> = Vec::with_capacity(images.len());
-        let mut feature_token_counts = Vec::with_capacity(images.len());
-        let mut item_sizes = Vec::with_capacity(images.len());
-
-        for image in images {
-            let patched = self.patch_one(image)?;
-            let global = resize(
-                &DynamicImage::ImageRgb8(patched.global),
-                image_size,
-                image_size,
-                FilterType::Triangle,
-            );
-            globals.push(to_tensor_and_normalize(&global, &mean, &std));
-
-            for patch in &patched.patches {
-                let patch = resize(
-                    &DynamicImage::ImageRgb8(patch.clone()),
-                    patch_size,
-                    patch_size,
-                    FilterType::Triangle,
-                );
-                let tensor = to_tensor_and_normalize(&patch, &mean, &std);
-                patch_data.extend_from_slice(
-                    tensor.as_slice().expect("planar tensor is standard-layout by construction"),
-                );
-            }
-
-            num_patches.push(patched.patches.len() as i64);
-            newline_mask.extend_from_slice(&patched.newline_mask);
-            feature_token_counts.push(
-                self.num_image_feature_size + self.num_patch_feature_size * patched.patches.len(),
-            );
-            item_sizes.push((image.width(), image.height()));
-        }
-
-        let encoder_input = stack_batch(&globals)?;
-        let total_patches = patch_data.len() / (3 * patch_size as usize * patch_size as usize);
-        let patch_pixel_values = ModelSpecificValue::Tensor {
-            data: patch_data,
-            shape: vec![total_patches, 3, patch_size as usize, patch_size as usize],
-        };
-
-        Ok(
-            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
-                .with_extra("patch_pixel_values", patch_pixel_values)
-                .with_extra("num_patches", ModelSpecificValue::int_1d(num_patches))
-                .with_extra(
-                    "patch_newline_mask",
-                    ModelSpecificValue::uint_1d(newline_mask),
+        let [image_size, _] = self.image_view.crop_size();
+        Ok(ProcessedItem {
+            modality: Modality::Image,
+            feature_token_count: self.num_image_feature_size
+                + self.num_patch_feature_size * num_patches,
+            feature: Tensor {
+                shape: vec![3, image_size, image_size],
+                data: TensorData::F32(global),
+            },
+            aux: vec![
+                (
+                    "num_patches".to_string(),
+                    Tensor {
+                        shape: Vec::new(),
+                        data: TensorData::I64(vec![num_patches as i64]),
+                    },
                 ),
-        )
-    }
-
-    fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        let (num_patches, num_newlines) = self.get_num_patches(width, height);
-        Ok(num_patches * (self.num_patch_feature_size + 2)
-            + self.num_image_feature_size
-            + 2
-            + num_newlines)
-    }
-
-    fn model_name(&self) -> &'static str {
-        "step3_vl"
+                (
+                    "patch_newline_mask".to_string(),
+                    Tensor {
+                        shape: vec![num_patches],
+                        data: TensorData::I64(newline_mask),
+                    },
+                ),
+                (
+                    "patch_pixel_values".to_string(),
+                    Tensor {
+                        shape: vec![num_patches, 3, patch_size, patch_size],
+                        data: TensorData::F32(patch_data),
+                    },
+                ),
+            ],
+            geometry: Some(Geometry::Grid(patched.grid)),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
 
-    fn solid(width: u32, height: u32) -> DynamicImage {
-        DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([120, 30, 200])))
+    use super::super::tests::processor;
+    use super::*;
+    use crate::multimodal::models::hy_v4_vl::{aux, f32s, i64s};
+
+    fn solid(width: u32, height: u32) -> RgbImage {
+        RgbImage::from_pixel(width, height, Rgb([120, 30, 200]))
+    }
+
+    fn view(image: &RgbImage) -> RgbView<'_> {
+        let (width, height) = image.dimensions();
+        RgbView::from_raw(width, height, image.as_raw().as_slice()).unwrap()
     }
 
     #[test]
@@ -473,153 +427,121 @@ mod tests {
 
     #[test]
     fn newline_mask_marks_row_ends_and_unflags_trailing() {
-        let processor = Step3VLProcessor::new();
+        let processor = processor(json!({}));
+        let mask = |width, height| {
+            let patched = processor.patch_one(&view(&solid(width, height))).unwrap();
+            assert_eq!(patched.patches.len(), newline_mask(patched.grid).count());
+            newline_mask(patched.grid).collect::<Vec<_>>()
+        };
 
         // Single column, two rows: the first patch ends a row, the last patch's
         // trailing newline flag is popped.
-        let patched = processor.patch_one(&solid(504, 1008)).unwrap();
-        assert_eq!(patched.patches.len(), 2);
-        assert_eq!(patched.newline_mask, vec![1, 0]);
+        assert_eq!(mask(504, 1008), [true, false]);
 
         // 2x2 grid: only the end of the first row keeps its flag.
-        let patched = processor.patch_one(&solid(1008, 1008)).unwrap();
-        assert_eq!(patched.patches.len(), 4);
-        assert_eq!(patched.newline_mask, vec![0, 1, 0, 0]);
+        assert_eq!(mask(1008, 1008), [false, true, false, false]);
 
         // Small image: window size 0, no patches at all.
-        let patched = processor.patch_one(&solid(400, 300)).unwrap();
-        assert!(patched.patches.is_empty());
-        assert!(patched.newline_mask.is_empty());
+        assert!(mask(400, 300).is_empty());
     }
 
     #[test]
     fn calculate_num_tokens_matches_reference_math() {
-        let processor = Step3VLProcessor::new();
+        let processor = processor(json!({}));
 
         // No patches: just the global span (169 + 2).
-        assert_eq!(processor.calculate_num_tokens(504, 504).unwrap(), 171);
-        assert_eq!(processor.calculate_num_tokens(400, 300).unwrap(), 171);
+        assert_eq!(processor.calculate_num_tokens(504, 504), 171);
+        assert_eq!(processor.calculate_num_tokens(400, 300), 171);
 
         // 2x2 grid: 4 * (81 + 2) + 1 newline + (169 + 2).
-        assert_eq!(processor.calculate_num_tokens(1008, 1008).unwrap(), 504);
+        assert_eq!(processor.calculate_num_tokens(1008, 1008), 504);
 
         // Single column, two rows: 2 * 83 + 1 newline + 171.
-        assert_eq!(processor.calculate_num_tokens(504, 1008).unwrap(), 338);
+        assert_eq!(processor.calculate_num_tokens(504, 1008), 338);
 
         // Wide strip: ratio > 4 -> window = short side (300), crop rounds
         // 2000/300 = 6.67 up to 7 windows; trailing newline popped -> 0 rows.
-        assert_eq!(processor.calculate_num_tokens(2000, 300).unwrap(), 752);
+        assert_eq!(processor.calculate_num_tokens(2000, 300), 752);
 
-        // Consistent with the per-image patch counts.
-        let (n, rows) = processor.get_num_patches(1008, 1008);
-        assert_eq!((n, rows), (4, 1));
+        // Consistent with the per-image patch grid.
+        assert_eq!(processor.patch_grid(1008, 1008), [1, 2, 2]);
     }
 
     #[test]
     fn enable_patch_false_disables_patching() {
-        let processor = Step3VLProcessor {
-            enable_patch: false,
-            ..Step3VLProcessor::new()
-        };
-        assert_eq!(processor.calculate_num_tokens(1008, 1008).unwrap(), 171);
-        let patched = processor.patch_one(&solid(1008, 1008)).unwrap();
+        let processor = processor(json!({"enable_patch": false}));
+        assert_eq!(processor.calculate_num_tokens(1008, 1008), 171);
+        let patched = processor.patch_one(&view(&solid(1008, 1008))).unwrap();
         assert!(patched.patches.is_empty());
     }
 
     #[test]
     fn preprocess_emits_engine_contract() {
-        let processor = Step3VLProcessor::new();
-        let images = [solid(1008, 1008), solid(400, 300)];
-        let out = processor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
+        let processor = processor(json!({}));
+        let large = processor.preprocess(&view(&solid(1008, 1008))).unwrap();
+        let small = processor.preprocess(&view(&solid(400, 300))).unwrap();
 
-        // Global views stack to [B, 3, 728, 728].
-        assert_eq!(out.encoder_input.shape(), &[2, 3, 728, 728]);
+        // Each global view is [3, 728, 728].
+        assert_eq!(large.feature.shape, [3, 728, 728]);
+        assert_eq!(small.feature.shape, [3, 728, 728]);
         // Embed positions only: 169 + 81 * num_patches per image.
-        assert_eq!(out.feature_token_counts, vec![169 + 81 * 4, 169]);
-        assert_eq!(out.item_sizes, vec![(1008, 1008), (400, 300)]);
+        assert_eq!(large.feature_token_count, 169 + 81 * 4);
+        assert_eq!(small.feature_token_count, 169);
 
-        // Flat patch tensor across images.
-        let ModelSpecificValue::Tensor {
-            data: patch_data,
-            shape,
-        } = &out.model_specific["patch_pixel_values"]
-        else {
-            panic!("patch_pixel_values must be a float tensor");
-        };
-        assert_eq!(shape, &[4, 3, 504, 504]);
-        assert_eq!(patch_data.len(), 4 * 3 * 504 * 504);
+        let patch_pixel_values = aux(&large, "patch_pixel_values");
+        assert_eq!(patch_pixel_values.shape, [4, 3, 504, 504]);
+        assert_eq!(f32s(patch_pixel_values).len(), 4 * 3 * 504 * 504);
 
-        let ModelSpecificValue::IntTensor { data, shape } = &out.model_specific["num_patches"]
-        else {
-            panic!("num_patches must be an int tensor");
-        };
-        assert_eq!(shape, &[2]);
-        assert_eq!(data, &[4, 0]);
+        let num_patches = aux(&large, "num_patches");
+        assert!(num_patches.shape.is_empty());
+        assert_eq!(i64s(num_patches), [4]);
+        assert_eq!(i64s(aux(&small, "num_patches")), [0]);
 
-        let ModelSpecificValue::UintTensor { data, shape } =
-            &out.model_specific["patch_newline_mask"]
-        else {
-            panic!("patch_newline_mask must be a uint tensor");
-        };
-        assert_eq!(shape, &[4]);
-        assert_eq!(data, &[0, 1, 0, 0]);
+        let patch_newline_mask = aux(&large, "patch_newline_mask");
+        assert_eq!(patch_newline_mask.shape, [4]);
+        assert_eq!(i64s(patch_newline_mask), [0, 1, 0, 0]);
 
         // CLIP-normalized: a solid (120, 30, 200) view lands at the normalized
         // value everywhere (resize preserves the flat field).
         let expected_r = (120.0f32 / 255.0 - 0.481_454_66) / 0.268_629_55;
-        assert!((out.encoder_input.as_f32()[[0, 0, 0, 0]] - expected_r).abs() < 1e-3);
-        assert!((patch_data[0] - expected_r).abs() < 1e-3);
+        assert!((f32s(&large.feature)[0] - expected_r).abs() < 1e-3);
+        assert!((f32s(patch_pixel_values)[0] - expected_r).abs() < 1e-3);
     }
 
     #[test]
     fn preprocess_without_patches_emits_empty_patch_tensor() {
-        let processor = Step3VLProcessor::new();
-        let images = [solid(400, 300)];
-        let out = processor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
+        let processor = processor(json!({}));
+        let item = processor.preprocess(&view(&solid(400, 300))).unwrap();
 
-        assert_eq!(out.encoder_input.shape(), &[1, 3, 728, 728]);
-        let ModelSpecificValue::Tensor { data, shape } = &out.model_specific["patch_pixel_values"]
-        else {
-            panic!("patch_pixel_values must be a float tensor");
-        };
-        assert_eq!(shape, &[0, 3, 504, 504]);
-        assert!(data.is_empty());
-        let ModelSpecificValue::UintTensor { data, .. } = &out.model_specific["patch_newline_mask"]
-        else {
-            panic!("patch_newline_mask must be a uint tensor");
-        };
-        assert!(data.is_empty());
+        assert_eq!(item.feature.shape, [3, 728, 728]);
+        let patch_pixel_values = aux(&item, "patch_pixel_values");
+        assert_eq!(patch_pixel_values.shape, [0, 3, 504, 504]);
+        assert!(f32s(patch_pixel_values).is_empty());
+        assert!(i64s(aux(&item, "patch_newline_mask")).is_empty());
     }
 
     #[test]
     fn tiny_extreme_aspect_image_is_square_padded_first() {
-        let processor = Step3VLProcessor::new();
+        let processor = processor(json!({}));
         // 20x100 pads to 100x100, then ratio 1 -> window size 0.
-        let out = processor.preprocess(&[&solid(20, 100)]).unwrap();
-        assert_eq!(out.encoder_input.shape(), &[1, 3, 728, 728]);
-        assert_eq!(out.feature_token_counts, vec![169]);
-        assert_eq!(out.item_sizes, vec![(20, 100)]);
-        let ModelSpecificValue::Tensor { shape, .. } = &out.model_specific["patch_pixel_values"]
-        else {
-            panic!("patch_pixel_values must be a float tensor");
-        };
-        assert_eq!(shape, &[0, 3, 504, 504]);
+        let item = processor.preprocess(&view(&solid(20, 100))).unwrap();
+        assert_eq!(item.feature.shape, [3, 728, 728]);
+        assert_eq!(item.feature_token_count, 169);
+        assert_eq!(aux(&item, "patch_pixel_values").shape, [0, 3, 504, 504]);
     }
 
     #[test]
     fn config_overrides_feature_sizes_and_patch_flag() {
-        let config: PreProcessorConfig = serde_json::from_value(serde_json::json!({
+        let processor = processor(json!({
             "image_size": 336,
             "num_image_feature_size": 144,
             "num_patch_feature_size": 64,
             "enable_patch": false
-        }))
-        .unwrap();
-        let processor = Step3VLProcessor::from_preprocessor_config(&config);
+        }));
 
-        assert_eq!(processor.calculate_num_tokens(1008, 1008).unwrap(), 146);
-        let out = processor.preprocess(&[&solid(1008, 1008)]).unwrap();
-        assert_eq!(out.encoder_input.shape(), &[1, 3, 336, 336]);
-        assert_eq!(out.feature_token_counts, vec![144]);
+        assert_eq!(processor.calculate_num_tokens(1008, 1008), 146);
+        let item = processor.preprocess(&view(&solid(1008, 1008))).unwrap();
+        assert_eq!(item.feature.shape, [3, 336, 336]);
+        assert_eq!(item.feature_token_count, 144);
     }
 }
