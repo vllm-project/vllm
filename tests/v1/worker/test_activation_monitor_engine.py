@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Activation monitors in the model runner and the engine config."""
 
-import contextlib
-from types import MethodType, SimpleNamespace
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -26,6 +28,7 @@ from vllm.config import (
     replace,
 )
 from vllm.model_executor.layers.activation_monitor import load_activation_monitor
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import ActivationScores
 from vllm.v1.worker.gpu.activation_monitor import (
@@ -156,54 +159,87 @@ def test_speculator_gets_no_aux_hidden_states_with_a_monitor(tmp_path):
     )
 
 
-def test_drafter_timing_hands_the_drafter_what_the_runner_would(tmp_path):
-    """`vllm bench forward` routes the decoder's aux hidden states through the
-    runner's helper, so a monitor's taps never reach the timed drafter."""
-    from vllm.benchmarks.forward.speculator import DraftBench
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
-    config = _write_probe(
-        tmp_path,
-        {"layers.1.weight": torch.randn(1, HIDDEN)},
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Forward graph timing requires CUDA."
+)
+def test_drafter_timing_runs_with_a_monitor(tmp_path):
+    """`vllm bench forward` hands the timed drafter the aux hidden states the
+    runner would: none for EAGLE-1, whose drafter rejects any it is given, so a
+    monitor's taps would fail the run."""
+    hidden = 256
+    config = dict(
+        architectures=["LlamaForCausalLM"],
+        model_type="llama",
+        hidden_size=hidden,
+        intermediate_size=512,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=1024,
+        max_position_embeddings=2048,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=False,
+        dtype="bfloat16",
+    )
+    target, draft, probe = (tmp_path / name for name in ("target", "draft", "probe"))
+    for path, overrides in [
+        (target, {}),
+        (draft, {"architectures": ["EagleLlamaForCausalLM"], "num_hidden_layers": 1}),
+    ]:
+        path.mkdir()
+        (path / "config.json").write_text(json.dumps(config | overrides))
+    probe.mkdir()
+    _write_probe(
+        probe,
+        {f"layers.{n}.weight": torch.randn(1, hidden) for n in (1, 2)},
         architecture="linear",
-        tap_ids=["layer.1.input"],
+        tap_ids=["layer.1.input", "layer.2.input"],
     )
-    proposed = []
-    unused = SimpleNamespace(gpu=None)
-    runner = SimpleNamespace(
-        speculator=SimpleNamespace(propose=lambda *args, **_: proposed.append(args[4])),
-        vllm_config=SimpleNamespace(
-            speculative_config=SimpleNamespace(
-                method="mtp", uses_target_hidden_states=True
-            )
+    output = tmp_path / "output.json"
+    command = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "bench",
+        "forward",
+        "--model",
+        str(target),
+        "--skip-tokenizer-init",
+        "--speculative-config",
+        json.dumps(
+            {
+                "method": "eagle",
+                "model": str(draft),
+                "num_speculative_tokens": 3,
+            }
         ),
-        activation_monitor=ActivationMonitorRunner(
-            load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
-        ),
-        use_aux_hidden_state_outputs=True,
-        model=None,
-        pcp_manager=None,
-        draft_context=contextlib.nullcontext,
-        device=CPU,
-        dp_size=1,
-        req_states=SimpleNamespace(
-            last_sampled_tokens=torch.zeros(2), next_prefill_tokens=None
-        ),
-        sampler=SimpleNamespace(
-            sampling_states=SimpleNamespace(draft_temperature=unused, seeds=unused)
-        ),
-        num_speculative_steps=1,
-    )
-    runner._drafter_aux_hidden_states = MethodType(
-        GPUModelRunner._drafter_aux_hidden_states, runner
-    )
-    bench = DraftBench(runner)
-    bench.prepare(
-        SimpleNamespace(num_reqs=2, num_draft_tokens_per_req=None),
-        SimpleNamespace(attn_metadata=None, slot_mapping=None),
-    )
-    bench.propose((torch.randn(2, HIDDEN), [torch.randn(2, HIDDEN)]))
-    assert proposed == [None]
+        "--activation-monitor-config",
+        json.dumps({"model": str(probe)}),
+        "--max-model-len",
+        "2048",
+        "--max-num-batched-tokens",
+        "256",
+        "--gpu-memory-utilization",
+        "0.2",
+        "--kv-len-jitter",
+        "0",
+        "--case",
+        "verify=4*4@128:3",
+        "--iters",
+        "3",
+        "--samples",
+        "2",
+        "--output-json",
+        str(output),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for row in json.loads(output.read_text()):
+        (rank,) = row["ranks"]
+        assert rank["timing_scope"] == "target_sampler_and_drafter"
+        assert rank["drafter"]["num_draft_tokens"] == 3
+        assert rank["drafter"]["graph_matches_eager"]
+        assert rank["drafter"]["valid_token_ids"]
 
 
 def _speculative_config(tmp_path, method, **kwargs):
