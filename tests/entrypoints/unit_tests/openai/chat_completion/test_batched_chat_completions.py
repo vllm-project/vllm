@@ -38,9 +38,6 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.v1.engine.async_llm import AsyncLLM
 
-# any model with a chat template defined in tokenizer_config should work here
-MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
-
 
 def _make_request_output(
     prompt_idx: int,

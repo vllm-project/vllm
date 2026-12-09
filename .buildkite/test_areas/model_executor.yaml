@@ -29,7 +29,7 @@ steps:
 #     # build timeout. The `thread` method also handles hangs inside C/CUDA
 #     # calls that the signal method cannot interrupt.
 #     - pytest -v -s model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread
-#     - pytest -v -s entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
+#     - pytest -v -s entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
 #   mirror:
 #     amd:
 #       label: ":amd: (MI300) Model Executor"
@@ -54,7 +54,7 @@ steps:
 #       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
 #       - export PYTHONFAULTHANDLER=1
 #       - pytest -v -s model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread
-#       - pytest -v -s entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
+#       - pytest -v -s entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
 
 # Keep the AMD job: its commands do not run this installation.
 - label: ':amd: (MI300) Model Executor'

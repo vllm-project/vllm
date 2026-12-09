@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-# Separate these tests out from test_completion and test_chat, because they
-# require launching a second server with a different flag. Running both servers
-# at the same time on a single node will OOM.
-
 
 def test_responses_api_logprobs_with_return_tokens_as_token_ids():
     """Test that return_tokens_as_token_ids works in Responses API logprobs."""

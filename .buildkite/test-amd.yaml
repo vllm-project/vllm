@@ -1901,8 +1901,6 @@ steps:
   - tests/v1/sample/test_logprobs_e2e.py
   - vllm/platforms/rocm.py
   - tests/entrypoints/e2e/openai/chat_completion/test_include_reasoning.py
-  - tests/entrypoints/unit_tests/openai/chat_completion/test_serving_chat.py
-  - tests/entrypoints/e2e/openai/chat_completion/test_serving_chat.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -1910,7 +1908,6 @@ steps:
   - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_chat_completion.py -k "not test_invalid_json_schema and not test_invalid_regex and not test_kv_transfer_prompt_token_ids_round_trip and not test_kv_transfer_prompt_token_ids_streaming"
   - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_include_reasoning.py
   - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_chat_logit_bias_validation.py -k "not multiple"
-  - pytest -v -s tests/entrypoints/unit_tests/openai/chat_completion/test_serving_chat.py tests/entrypoints/e2e/openai/chat_completion/test_serving_chat.py -k "test_chat_per_request_metrics_follow_server_flag or test_streaming_reasoning_usage_counts_across_deltas or test_completion_tokens_details"
   - pytest -v -s tests/entrypoints/e2e/launchers/test_shutdown.py -k "not engine_failure and not test_abort_timeout_exits_quickly"
   - pytest -v -s tests/entrypoints/e2e/openai/test_return_token_ids.py -k "not test_comparison"
   - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_uds.py
@@ -1931,9 +1928,7 @@ steps:
   - tests/utils.py
   - tests/entrypoints/e2e/serve/dev/rpc/test_collective_rpc.py
   - tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_tokens.py
-  - tests/entrypoints/unit_tests/serve/instrumentator/test_basic.py
   - tests/entrypoints/e2e/serve/instrumentator/test_basic.py
-  - tests/entrypoints/unit_tests/serve/instrumentator/test_metrics.py
   - tests/entrypoints/e2e/serve/instrumentator/test_metrics.py
   - tests/entrypoints/e2e/serve/tokenize/test_tokenization.py
   - vllm/platforms/rocm.py
@@ -1941,9 +1936,9 @@ steps:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/e2e/serve/dev/rpc/test_collective_rpc.py
-  - pytest -v -s tests/entrypoints/unit_tests/serve/instrumentator/test_basic.py tests/entrypoints/e2e/serve/instrumentator/test_basic.py -k "not server_load"
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_basic.py -k "not server_load"
   - pytest -v -s tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_tokens.py -k "not stream and not lora and not test_generate_logprobs and not stop_string_workflow"
-  - pytest -v -s tests/entrypoints/unit_tests/serve/instrumentator/test_metrics.py tests/entrypoints/e2e/serve/instrumentator/test_metrics.py -k "text and not show and not run_batch and not test_metrics_counts and not test_metrics_exist"
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_metrics.py -k "text and not show and not test_metrics_counts and not test_metrics_exist"
   - pytest -v -s tests/entrypoints/e2e/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
 
 - label: ":amd: (MI300 DPX) Rust Frontend Core Correctness" # TBD
@@ -1976,7 +1971,6 @@ steps:
   - vllm/entrypoints/openai/
   - vllm/tool_parsers/
   - tests/utils.py
-  - tests/entrypoints/unit_tests/tool_use/
   - tests/entrypoints/e2e/tool_use/
   - vllm/platforms/rocm.py
   commands:
@@ -1984,7 +1978,6 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/entrypoints/unit_tests/tool_use
     tests/entrypoints/e2e/tool_use
     --ignore=tests/entrypoints/e2e/tool_use/mistral
     --models llama3.2 -k "not test_response_format_with_tool_choice_required and not test_parallel_tool_calls_false and not test_tool_call_and_choice"

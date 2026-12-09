@@ -13,12 +13,6 @@ import numpy as np
 import pytest
 from fastapi.responses import JSONResponse
 
-from tests.entrypoints.unit_tests.scale_out.token_in_token_out.test_generate_stream import (  # noqa: E501
-    MODEL_NAME,
-    _build_serving_tokens,
-    _make_request_output,
-    _mock_engine,
-)
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.scale_out.token_in_token_out import logprobs_render
 from vllm.entrypoints.scale_out.token_in_token_out import serving as serving_mod
@@ -32,6 +26,13 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.outputs import LogprobsLists
+
+from .test_generate_stream import (
+    MODEL_NAME,
+    _build_serving_tokens,
+    _make_request_output,
+    _mock_engine,
+)
 
 
 @pytest.fixture(autouse=True)

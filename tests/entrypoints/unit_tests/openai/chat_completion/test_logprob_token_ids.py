@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end tests for the `logprob_token_ids` field on the OpenAI-compat
+"""Unit tests for the `logprob_token_ids` field on the OpenAI-compat
 chat-completion endpoint.
 
 `logprob_token_ids` lets a caller pin the set of vocab ids whose logprobs

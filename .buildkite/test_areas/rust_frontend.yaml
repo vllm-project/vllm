@@ -2,6 +2,9 @@ group: Rust Frontend E2E
 depends_on:
   - image-build
 steps:
+# Rust twins of the "Entrypoints Integration" steps in entrypoints.yaml: the
+# same commands with VLLM_USE_RUST_FRONTEND=1.
+
 - label: ":nvidia: (H200 MIG 35GB) Rust Frontend Integration (API Server)"
   key: rust-frontend-api-server
   automatic_shard: true
@@ -19,6 +22,7 @@ steps:
   - vllm/entrypoints/serve/
   - vllm/v1/engine/
   - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/serve
   - tests/entrypoints/e2e/scale_out
   - tests/entrypoints/e2e/launchers
@@ -59,6 +63,7 @@ steps:
   - vllm/entrypoints/openai/
   - vllm/entrypoints/serve/
   - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -98,6 +103,7 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai/chat_completion
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -128,6 +134,7 @@ steps:
   - vllm/entrypoints/openai/
   - vllm/tool_parsers/
   - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/tool_use
   - tests/entrypoints/e2e/tool_parsers
   - tests/entrypoints/e2e/generate
@@ -164,6 +171,7 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai/responses
   commands:
   - pytest -v -s tests/entrypoints/e2e/openai/responses
@@ -192,6 +200,7 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/multimodal
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -220,6 +229,7 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - tests/utils.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai/correctness
   working_dir: "/vllm-workspace/"
   commands: # LMEval
@@ -239,7 +249,9 @@ steps:
       - bash tools/install_torchcodec_rocm.sh || exit 1
       - pytest -s tests/entrypoints/e2e/openai/correctness/
 
-# No Rust twin: the Rust frontend serves neither speech-to-text nor pooling.
+# Rust frontend runs of server tests outside tests/entrypoints/e2e, which run on
+# the Python frontend in their own areas. Remove these two steps once those
+# areas follow the default frontend.
 
 - label: ":nvidia: (H200 MIG 18GB) Rust Frontend Other Server Tests"
   key: rust-frontend-other-server-tests
@@ -260,6 +272,7 @@ steps:
   - tests/v1/sample/test_logprobs_e2e.py
   - tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
   - tests/v1/determinism/test_online_batch_invariance.py
+  - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   commands:
   - pytest -v -s tests/benchmarks/test_serve_cli.py

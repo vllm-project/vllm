@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Integration tests for MCP tool support in the Responses API."""
+"""Unit tests for MCP tool support in the Responses API."""
 
 from __future__ import annotations
 

@@ -6,11 +6,10 @@ import json
 import httpx
 import pytest
 
-from tests.entrypoints.unit_tests.openai.chat_completion.test_batched_chat_completions import (  # noqa: E501
-    MODEL_NAME,
-)
 from tests.utils import RemoteOpenAIServer
 
+# any model with a chat template defined in tokenizer_config should work here
+MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 MAX_BATCH_CONVERSATIONS = 2
 
 

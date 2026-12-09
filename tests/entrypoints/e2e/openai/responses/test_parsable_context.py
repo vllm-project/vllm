@@ -18,9 +18,7 @@ from .conftest import (
     retry_for_tool_call,
 )
 
-pytestmark = pytest.mark.skip_rust_frontend(
-    "does not support --tool-server or gpt-oss Harmony"
-)
+pytestmark = pytest.mark.skip_rust_frontend("does not support --tool-server")
 
 logger = logging.getLogger(__name__)
 

@@ -30,13 +30,10 @@ from .conftest import (
 
 
 class TestHandlerOverrideIntegration:
-    """Integration tests simulating real customer usage scenarios.
+    """Integration test of the default handlers on a live model server.
 
-    Each test simulates a fresh server startup where customers:
-    - Use @custom_ping_handler and @custom_invocation_handler decorators
-    - Set environment variables (CUSTOM_FASTAPI_PING_HANDLER, etc.)
-    - Write customer scripts with custom_sagemaker_ping_handler() and
-      custom_sagemaker_invocation_handler() functions
+    The customer override scenarios run in-process in
+    `tests/entrypoints/unit_tests/serve/sagemaker/test_sagemaker_handler_overrides.py`.
     """
 
     def setup_method(self):

@@ -1,20 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Unit tests for streaming derender.
+"""Unit tests for streaming derender (no server).
 
-Tests are split into two layers:
-
-1. Unit tests (no server): covers `_detokenize_delta` correctness
-   (chunked == one-shot) and `derender_completion_stream` /
-   `derender_chat_stream` logic via a real tokenizer on a tiny model.
-   The parser path is covered both with a deterministic stub parser and
-   with the real `HarmonyParser` (skipped without `openai_harmony`).
-
-2. Integration tests (require a running render server): covers the full
-   HTTP round-trip through the streaming endpoint.  Marked with
-   `@pytest.mark.asyncio` and gated by the `server` / `client`
-   fixtures from the sibling `test_derender.py`.
+Covers `_detokenize_delta` correctness (chunked == one-shot) and
+`derender_completion_stream` / `derender_chat_stream` logic via a real
+tokenizer on a tiny model. The parser path is covered both with a
+deterministic stub parser and with the real `HarmonyParser` (skipped
+without `openai_harmony`). The HTTP round-trip through the streaming
+endpoint is tested in `tests/entrypoints/e2e/scale_out/derender/`.
 """
 
 import threading

@@ -1,20 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Unit tests for streaming derender.
+"""Integration tests for streaming derender against a running render server.
 
-Tests are split into two layers:
-
-1. Unit tests (no server): covers `_detokenize_delta` correctness
-   (chunked == one-shot) and `derender_completion_stream` /
-   `derender_chat_stream` logic via a real tokenizer on a tiny model.
-   The parser path is covered both with a deterministic stub parser and
-   with the real `HarmonyParser` (skipped without `openai_harmony`).
-
-2. Integration tests (require a running render server): covers the full
-   HTTP round-trip through the streaming endpoint.  Marked with
-   `@pytest.mark.asyncio` and gated by the `server` / `client`
-   fixtures from the sibling `test_derender.py`.
+Covers the full HTTP round-trip through the streaming endpoint. The
+streaming logic itself is unit-tested in
+`tests/entrypoints/unit_tests/scale_out/derender/test_derender_stream.py`.
 """
 
 import json
@@ -23,12 +14,12 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from tests.entrypoints.e2e.scale_out.derender.utils import stream_chat_derender
 from tests.entrypoints.unit_tests.scale_out.derender.test_derender_stream import (
     MODEL_NAME,
     _generate_logprobs,
     _make_stream_chunk,
 )
-from tests.entrypoints.unit_tests.scale_out.derender.utils import stream_chat_derender
 from tests.utils import RemoteLaunchRenderServer
 from vllm.tokenizers import get_tokenizer
 
@@ -36,20 +27,11 @@ pytestmark = pytest.mark.skip_rust_frontend(
     "`vllm launch render` does not start the Rust frontend yet"
 )
 
-# ---------------------------------------------------------------------------
-# Unit tests — no running server
-# ---------------------------------------------------------------------------
-
 
 @pytest.fixture(scope="module")
 def tokenizer():
-    """Load the tiny tokenizer used across unit tests."""
+    """Load the tiny tokenizer used across tests."""
     return get_tokenizer(MODEL_NAME)
-
-
-# ---------------------------------------------------------------------------
-# Integration tests — require a live render server
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
