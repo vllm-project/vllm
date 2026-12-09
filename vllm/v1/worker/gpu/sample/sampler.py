@@ -240,9 +240,9 @@ class Sampler:
                 and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
             ):
                 return logits
-            # Other batches return FP32 here, and the logprob kernel sums
-            # FP32 and BF16 inputs in a different order.
-            return logits.float()
+            # Match the FP32 copy below: the logprob kernel sums FP32 and BF16
+            # inputs in a different order, and specializes on the row stride.
+            return logits.to(torch.float32, memory_format=torch.contiguous_format)
 
         # Copy logits to a new FP32 tensor. It must be contiguous even for one
         # row: Triton specializes the sampling kernels on the row stride.
