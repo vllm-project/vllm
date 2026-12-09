@@ -147,6 +147,11 @@ def _valid_deep_gemm(
 class DeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
 
+    _FUSED_GATED_ACTIVATIONS = (
+        MoEActivation.SILU,
+        MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+    )
+
     @staticmethod
     def prepare_fp8_weights(
         layer: "RoutedExperts",
@@ -244,6 +249,21 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             return None
         return alignment
 
+    def _uses_direct_output(
+        self,
+        metadata: mk.ExpertTokensMetadata | None,
+        activation: MoEActivation,
+        grouped_input: bool,
+    ) -> bool:
+        return (
+            grouped_input
+            and metadata is not None
+            and metadata.expert_input_ends is not None
+            and activation in self._FUSED_GATED_ACTIVATIONS
+            and current_platform.is_device_capability_family(90)
+            and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
+        )
+
     def workspace_shapes(
         self,
         M: int,
@@ -260,7 +280,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # is the quant block (1 for MXFP8) and would under-size the workspace.
         block_m = get_mk_alignment_for_contiguous_layout()[0]
         align_used = self._grouped_input_alignment(expert_tokens_meta)
-        if align_used is not None:
+        grouped_input = align_used is not None
+        if grouped_input:
             M_sum = M
         else:
             M_sum, align_used = compute_aligned_M_and_alignment(
@@ -278,12 +299,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             self.workspace_dtype(self.moe_config.in_dtype),
         )
         workspace2 = (M_sum, max(N, K))
-        if (
-            expert_tokens_meta is not None
-            and expert_tokens_meta.expert_input_ends is not None
-        ):
-            # Room after the first GEMM's output for the FP8 input of the second
-            # GEMM, which can then write the output even if it is workspace13.
+        if self._uses_direct_output(expert_tokens_meta, activation, grouped_input):
+            # Grow workspace2 only for direct output, where the FP8 input of
+            # the second GEMM must sit outside workspace13 to avoid aliasing.
             fp8_cols = _fp8_workspace_shape(
                 M_sum,
                 activation_out_dim,
@@ -312,10 +330,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # silu and swigluoai are both expressible by the fused gated kernel via
         # (alpha, beta): silu uses alpha=1, beta=0; swigluoai uses config values.
         # The fused kernel reads packed w13, hence SWIGLUOAI_UNINTERLEAVE.
-        fused_gated = activation in (
-            MoEActivation.SILU,
-            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
-        )
+        fused_gated = activation in self._FUSED_GATED_ACTIVATIONS
         fused_relu2 = activation == MoEActivation.RELU2_NO_MUL
 
         if expert_ids is not None and (
@@ -423,10 +438,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             current_platform.is_device_capability_family(100)
             and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
         )
-        gated = activation in (
-            MoEActivation.SILU,
-            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
-        )
+        gated = activation in self._FUSED_GATED_ACTIVATIONS
         if activation == MoEActivation.RELU2_NO_MUL:
             use_psum_layout = sm100_ue8m0
         else:
@@ -441,12 +453,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # top-k weights multiply the fp32 input scales of the second GEMM, which
         # writes the live rows of `output` (padding unwritten). Its input sits in
         # the tail of workspace2, so `output` may be workspace13.
-        in_place = (
-            grouped_input
-            and use_psum_layout
-            and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
-            and expert_tokens_meta is not None
-            and expert_tokens_meta.expert_input_ends is not None
+        in_place = self._uses_direct_output(
+            expert_tokens_meta, activation, grouped_input
         )
         inv_perm = None
         expert_ids = None

@@ -585,7 +585,7 @@ def test_deep_ep_v2_moe(
 @pytest.mark.parametrize("topk", [6])
 @pytest.mark.parametrize("world_dp_size", [(2, 1)])
 @pytest.mark.parametrize("experts_backend", EXPERTS_BACKENDS)
-@pytest.mark.parametrize("do_expand", [False, True])
+@pytest.mark.parametrize("do_expand", [False, True], ids=["compact", "expanded"])
 @pytest.mark.parametrize("do_cpu_sync", [False, True])
 @multi_gpu_test(num_gpus=2)
 @requires_deep_ep_v2
@@ -601,6 +601,7 @@ def test_deep_ep_v2_moe_backends(
     do_cpu_sync: bool,
     workspace_init,
 ):
+    """Check dispatch and combine, including unwritten padding on Hopper."""
     if experts_backend in ("flashinfer_trtllm", "trtllm_fp8") and (
         not has_flashinfer() or not current_platform.has_device_capability(100)
     ):

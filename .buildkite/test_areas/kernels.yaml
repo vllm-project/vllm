@@ -1342,6 +1342,11 @@ steps:
   commands:
     - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer
     - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[2]'
+    # Run the Hopper combine regression for unwritten expert output padding.
+    - >-
+      EP_DISABLE_GIN=1 pytest -v -s
+      tests/kernels/moe/test_deepep_v2_moe.py::test_deep_ep_v2_moe_backends
+      -k 'expanded-deep_gemm-'
   mirror:
     amd:
       label: ":amd: (MI355) FusedMoE Layer Kernels (2 GPUs)"
