@@ -95,6 +95,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
             questions = parse_questions(
                 request, self.limits, self.strategy.question_types
             )
+            read_kwargs = self._read_kwargs(request.read_kwargs)
             media = self._media(request)
             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
             joint = self._admit(questions, request.joint)
@@ -115,6 +116,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
                 media=media,
+                **read_kwargs,
             )
         except StructuredDecisionError as e:
             return self.create_error_response(e)
