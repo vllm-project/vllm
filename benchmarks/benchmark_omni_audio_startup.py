@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from importlib.resources import files
 from pathlib import Path
 from statistics import median
 from threading import Event
@@ -20,7 +21,7 @@ from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.network_utils import get_open_port
 
 MODEL = "Qwen/Qwen2.5-Omni-3B"
-MODELS = Path(__file__).resolve().parents[1] / "vllm/model_executor/models"
+MODELS = files("vllm").joinpath("model_executor", "models")
 KV_CACHE_MEMORY_BYTES = 2 * 2**30
 SAMPLE_INTERVAL_S = 0.05
 ORDER = ("baseline", "fixed", "fixed", "baseline") * 2
