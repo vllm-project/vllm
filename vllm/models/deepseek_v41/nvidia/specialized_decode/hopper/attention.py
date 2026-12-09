@@ -21,22 +21,32 @@ their candidate keys on decode steps. Prefill context parallelism keeps the
 stock layer (the model selects it).
 """
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 
+from vllm.config import VllmConfig
+from vllm.config.cache import CacheDType
+from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Indexer,
     DeepseekV4IndexerCache,
 )
 from vllm.models.deepseek_v41.common.ops import compute_global_topk_indices_and_lens
+from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 from vllm.models.deepseek_v41.nvidia.flashmla import (
     DeepseekSparseSWAFlashMLABackend,
     DeepseekSparseSWAFlashMLAMetadataBuilder,
     DeepseekV4FlashMLAAttention,
 )
-from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.models.deepseek_v41.sparse_mla import (
+    DeepseekV4FlashMLABackend,
+    DeepseekV4FlashMLAMetadata,
+)
+from vllm.platforms import current_platform
 
+from ..ampere import rope_table_f32
+from ..ampere.quantize import store_compressed_records
 from ..ampere.sparse_mla import sparse_mla
 from .indexer import HopperIndexer, HopperIndexerCache
 
@@ -67,10 +77,89 @@ class HopperSWABackend(DeepseekSparseSWAFlashMLABackend):
         return HopperSWAMetadataBuilder
 
 
+class HopperPackedBackend(DeepseekV4FlashMLABackend):
+    """Compressed-cache backend on SM90, adding opt-in V4.1 528/288 support."""
+
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+        *DeepseekV4FlashMLABackend.supported_kv_cache_dtypes,
+        "nvfp4_ds_mla",
+    ]
+
+
+class HopperCompressor(DeepseekCompressor):
+    """Writes 288-byte NVFP4 compressed records on SM90 when compact KV is
+    active; delegates legacy 584-byte records to `DeepseekCompressor`.
+    Shared by both decode and prefill."""
+
+    def insert_cache(
+        self,
+        latent: torch.Tensor | None,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> None:
+        if latent is None:
+            return
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        kv_cache = self._static_forward_context[self.k_cache_prefix].kv_cache
+        if kv_cache.dtype == torch.uint8 and kv_cache.shape[-1] == 288:
+            store_compressed_records(
+                latent,
+                positions,
+                k_cache_metadata.slot_mapping,
+                rope_table_f32(rotary_emb),
+                self.compress_ratio,
+                kv_cache,
+                strict_rope=True,
+            )
+            return
+        super().insert_cache(latent, positions, rotary_emb)
+
+
 class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
     """DeepSeek-V4.1 attention on SM90 with CuTe DSL decode attention."""
 
     swa_backend_cls = HopperSWABackend
+    backend_cls = HopperPackedBackend
+    compressor_cls = HopperCompressor
+    supports_sm90_compact_cache = True
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        self._validate_sm90_compact_cache(vllm_config)
+        super().__init__(vllm_config, *args, **kwargs)
+
+    @classmethod
+    def _validate_sm90_compact_cache(cls, vllm_config: VllmConfig) -> None:
+        """Fail closed before weight/context setup or KV allocation on
+        unvalidated SM90 528/288 configs."""
+        cache_config = vllm_config.cache_config
+        if not (
+            cache_config is not None
+            and current_platform.is_device_capability_family(90)
+            and cache_config.cache_dtype == "nvfp4_ds_mla"
+        ):
+            return
+        if cache_config.enable_prefix_caching:
+            raise ValueError(
+                "nvfp4_ds_mla on SM90 does not yet support prefix caching; "
+                "pass --no-enable-prefix-caching or use --kv-cache-dtype auto."
+            )
+        if cache_config.block_size is not None and cache_config.block_size != 64:
+            raise ValueError(
+                "nvfp4_ds_mla on SM90 currently requires block_size=64, "
+                f"got {cache_config.block_size}."
+            )
+        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+            raise ValueError(
+                "nvfp4_ds_mla on SM90 does not yet support cross-instance KV "
+                "transfer without peer format validation."
+            )
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
@@ -132,5 +221,5 @@ class DeepseekV41HopperAttention(DeepseekV4FlashMLAAttention):
             None,
             None,
             output[:, :heads],
-            v4_records=True,
+            v4_records=not self.kv_mxfp8,
         )
