@@ -194,7 +194,8 @@ class OpenAIServingModels:
             # Validate that the adapter can be loaded into the engine
             # This will also preload it for incoming requests
             try:
-                await self.engine_client.add_lora(lora_request)
+                if not await self.engine_client.add_lora(lora_request):
+                    raise RuntimeError(f"Failed to load LoRA adapter '{lora_name}'.")
             except Exception as e:
                 if str(
                     LoRAAdapterNotFoundError(
@@ -330,7 +331,10 @@ class OpenAIServingModels:
                     lora_request.lora_int_id = unique_id
 
                     try:
-                        await self.engine_client.add_lora(lora_request)
+                        if not await self.engine_client.add_lora(lora_request):
+                            raise RuntimeError(
+                                f"Failed to load LoRA adapter '{lora_name}'."
+                            )
                         self.lora_requests[lora_name] = lora_request
                         logger.info(
                             "Resolved and loaded LoRA adapter '%s' using %s",

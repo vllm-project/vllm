@@ -192,6 +192,15 @@ class KVTransferConfig:
             return self.kv_connector_extra_config.get("connectors", [])
         return [{"kv_connector": self.kv_connector}]
 
+    def connector_names(self) -> list[str]:
+        """The `kv_connector` of each configured connector, with a
+        MultiConnector's children in its place."""
+        return [
+            name
+            for child in self._connector_children()
+            if (name := child.get("kv_connector")) is not None
+        ]
+
     def kv_cache_access(self) -> KVCacheAccess:
         """How the configured connectors reach the device KV cache, directly or
         in MultiConnector. Imports the connector class to ask it, through

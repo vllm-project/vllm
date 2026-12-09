@@ -2297,10 +2297,20 @@ class EngineCoreProc(EngineCore):
                 self.vllm_config.kv_transfer_config is not None
                 and self.vllm_config.kv_transfer_config.is_kv_consumer
             ),
+            writes_aux_objects=(
+                self.vllm_config.aux_output_config.enabled
+                and self.vllm_config.aux_output_config.object_key_prefix is not None
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
+            kv_connectors=(
+                self.vllm_config.kv_transfer_config.connector_names()
+                if self.vllm_config.kv_transfer_config is not None
+                else []
+            ),
+            kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
         )
 
