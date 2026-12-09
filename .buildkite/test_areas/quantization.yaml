@@ -11,6 +11,7 @@ steps:
   timeout_in_minutes: 120
   source_file_dependencies:
   - csrc/
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/models/utils.py
