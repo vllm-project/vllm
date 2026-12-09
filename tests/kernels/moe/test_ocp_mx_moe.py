@@ -2943,6 +2943,56 @@ def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
         mxfp4_oracle.select_mxfp4_moe_backend(moe_config)
 
 
+def test_get_priority_backends_for_gpt_oss_does_not_leak_rocm_backends_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On CUDA, _get_priority_backends_for_gpt_oss() must not include ROCm/AITER,
+    XPU, CPU, or EMULATION backends, preventing cross-vendor diagnostic leaks (#61854).
+    """
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda _: False
+    )
+
+    backends = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    backend_names = [b.value for b in backends]
+
+    assert not any("AITER" in name for name in backend_names), (
+        f"Found ROCm AITER backend on CUDA: {backend_names}"
+    )
+    assert mxfp4_oracle.Mxfp4MoeBackend.EMULATION.value not in backend_names, (
+        f"Found EMULATION backend on CUDA: {backend_names}"
+    )
+    assert mxfp4_oracle.Mxfp4MoeBackend.XPU.value not in backend_names
+    assert mxfp4_oracle.Mxfp4MoeBackend.CPU.value not in backend_names
+
+
+def test_get_priority_backends_for_gpt_oss_returns_rocm_backends_on_rocm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On ROCm, _get_priority_backends_for_gpt_oss() returns ROCm backends (#61854)."""
+    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+
+    backends = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    backend_names = [b.value for b in backends]
+
+    assert mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_MXFP8 in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_BF16 in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.EMULATION.value in backend_names
+    assert not any("FLASHINFER" in name for name in backend_names)
+    assert mxfp4_oracle.Mxfp4MoeBackend.TRITON not in backends
+    assert mxfp4_oracle.Mxfp4MoeBackend.MARLIN not in backends
+
+
 @pytest.mark.parametrize("override", [None, "mxfp8"])
 def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
     """An explicit `moe.activation`, `null` (BF16) included, overrides the
