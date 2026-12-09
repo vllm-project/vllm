@@ -182,6 +182,7 @@ _TEXT_GENERATION_MODELS = {
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
+    "NemotronForDecision": ("nemotron_decision", "NemotronForDecision"),
     "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
     "NemotronHPuzzleForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
     "NemotronLabsDiffusionForCausalLM": (
@@ -226,7 +227,6 @@ _EMBEDDING_MODELS = {
     "DeepseekV3BidirectionalModel": ("deepseek_v2", "DeepseekV3ForCausalLM"),
     "Gemma2Model": ("gemma2", "Gemma2ForCausalLM"),
     "Gemma3TextModel": ("gemma3", "Gemma3Model"),
-    "GteModel": ("bert_with_rope", "SnowflakeGteNewModel"),
     "GteNewModel": ("bert_with_rope", "GteNewModel"),
     "Lfm2BidirectionalModel": ("lfm2", "Lfm2BidirectionalModel"),
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
@@ -275,6 +275,7 @@ _LATE_INTERACTION_MODELS = {
     "ColQwen3": ("colqwen3", "ColQwen3Model"),
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
+    "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
     "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
 }
 
@@ -671,6 +672,10 @@ _MULTIMODAL_MODELS = {
         "cohere_asr",
         "CohereAsrForConditionalGeneration",
     ),
+    "CohereAsrV2ForConditionalGeneration": (
+        "cohere_asr",
+        "CohereAsrForConditionalGeneration",
+    ),
     "HybridAsrForConditionalGeneration": (
         "cohere_asr",
         "HybridAsrForConditionalGeneration",
@@ -839,6 +844,8 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "VaultGemmaForCausalLM": ("transformers", "TransformersForCausalLM"),
     "YoutuForCausalLM": ("transformers", "TransformersForCausalLM"),
     # Embedding models
+    "GteModel": ("transformers", "TransformersEmbeddingModel"),
+    "JinaEmbeddingsV3Model": ("transformers", "TransformersEmbeddingModel"),
     "LlamaModel": ("transformers", "TransformersEmbeddingModel"),
     "MistralModel": ("transformers", "TransformersEmbeddingModel"),
     "Qwen2Model": ("transformers", "TransformersEmbeddingModel"),

@@ -354,9 +354,6 @@ ENV KINETO_CONFIG="/app/libkineto.conf"
 # See: https://github.com/pytorch/pytorch/issues/169857
 ENV MIOPEN_DEBUG_CONV_DIRECT=0
 ENV MIOPEN_DEBUG_CONV_GEMM=0
-# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
-# See: https://github.com/ROCm/rocm-libraries/issues/6266
-ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 ENV UCX_ROCM_COPY_SIGPOOL_MAX_ELEMS=inf
 ENV UCX_ROCM_IPC_SIGPOOL_MAX_ELEMS=inf
 ENV TOKENIZERS_PARALLELISM=false
@@ -401,6 +398,10 @@ RUN --mount=type=bind,from=build_mamba,src=/app/mamba_install,target=/mamba \
     --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system --no-deps /mamba/*.whl
 ENV HF_XET_HIGH_PERFORMANCE=1
+# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
+# Test images only: it needs the amdgpu-dkms driver (#61055).
+# See: https://github.com/ROCm/rocm-libraries/issues/6266
+ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 
 # ==== per-commit stages: nothing below is part of the runtime key ====
 
