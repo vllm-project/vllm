@@ -5,7 +5,7 @@ import torch
 
 from vllm.lora.ops.triton_ops.kernel_utils import do_expand_kernel
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 
 # The token bound and head-major group strides can vary between batches.
@@ -186,4 +186,4 @@ direct_register_custom_op(
     mutates_args=["output_tensor"],
     fake_impl=_lora_grouped_linear_fake,
 )
-lora_grouped_linear = torch.ops.vllm.lora_grouped_linear
+lora_grouped_linear = vllm_ops.lora_grouped_linear

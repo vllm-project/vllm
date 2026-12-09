@@ -15,7 +15,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 
 class _SeparateBAProjection(nn.ModuleDict):
@@ -43,7 +43,7 @@ class OlmoHybridGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         output = torch.empty_like(hidden_states)
-        torch.ops.vllm.olmo_hybrid_gdn_full_forward(hidden_states, output, self.prefix)
+        vllm_ops.olmo_hybrid_gdn_full_forward(hidden_states, output, self.prefix)
         return output
 
     def create_ba_proj(

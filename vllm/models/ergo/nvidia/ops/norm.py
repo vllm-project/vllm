@@ -6,7 +6,7 @@ the next projection's input norm in one kernel."""
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 
 @triton.jit
@@ -128,7 +128,7 @@ def residual_norm(
     assert shared is None or shared.is_contiguous()
     residual_out = torch.empty_like(residual)
     next_input = torch.empty_like(branch)
-    torch.ops.vllm.ergo_residual_norm(
+    vllm_ops.ergo_residual_norm(
         branch,
         shared,
         shared_scale,

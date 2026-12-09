@@ -19,7 +19,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.parameter import permute_param_layout_
 from vllm.scalar_type import scalar_types
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 from .rdna_hybrid_w4a16 import (
@@ -375,7 +375,5 @@ class RDNAW8A16LinearKernel(MPLinearKernel):
 
         w_q, w_s, _ = self._get_weight_params(layer)
         x_2d = x.reshape(-1, x.shape[-1])
-        output = torch.ops.vllm.rdna_w8a16_apply(
-            x_2d, w_q, w_s, bias, num_compute_units()
-        )
+        output = vllm_ops.rdna_w8a16_apply(x_2d, w_q, w_s, bias, num_compute_units())
         return output.reshape(x.shape[:-1] + (w_q.shape[0],))
