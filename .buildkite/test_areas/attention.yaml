@@ -144,3 +144,40 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
+
+# Single-GPU RDNA hosts on AMD DevLab Dispatch, the same steps as the
+# (Strix Halo) and (R9700) Attention entries in test-amd.yaml.
+- label: ":amd: (Strix Halo) [Nightly] Attention"
+  key: attention-gfx1151-amd
+  optional: true
+  soft_fail: true
+  dind: false
+  device: gfx1151
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: &attention-rdna-deps
+  - csrc/attention/
+  - vllm/v1/attention
+  - vllm/model_executor/layers/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/
+  - tests/v1/attention/
+  commands: &attention-rdna-commands
+  - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
+
+- label: ":amd: (R9700) [Nightly] Attention"
+  key: attention-gfx1201-amd
+  optional: true
+  soft_fail: true
+  dind: false
+  device: gfx1201
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *attention-rdna-deps
+  commands: *attention-rdna-commands
