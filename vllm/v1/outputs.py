@@ -309,11 +309,15 @@ class ActivationScores:
     def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray | None:
         """Return the request's first `num_tokens` score rows, or None unless
         its logits rows hold that many finite rows."""
+        if not 0 <= req_idx < len(self.cu_num_logits) - 1:
+            return None
         start, end = (int(i) for i in self.cu_num_logits[req_idx : req_idx + 2])
-        if start + num_tokens > end:
+        if start < 0 or start + num_tokens > end:
             return None
         rows = self.scores[start : start + num_tokens]
-        return rows if np.isfinite(rows).all() else None
+        if len(rows) != num_tokens or not np.isfinite(rows).all():
+            return None
+        return rows
 
 
 # ModelRunnerOutput is serialized and sent to the scheduler process.
