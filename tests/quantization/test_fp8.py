@@ -22,9 +22,9 @@ from vllm.config.cache import CacheConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.model import ModelConfig
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.kernels.linear import MarlinFP8ScaledMMLinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
-    TorchFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear import MarlinFp8LinearKernel
+from vllm.model_executor.kernels.linear.fp8.pytorch import (
+    TorchFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
@@ -811,8 +811,7 @@ def test_torch_fp8_linear_falls_back_for_dims_not_divisible_by_16(
     instead of failing in the forward."""
     monkeypatch.setenv(
         "VLLM_DISABLED_KERNELS",
-        "FlashInferFP8ScaledMMLinearKernel,CutlassFP8ScaledMMLinearKernel,"
-        "B12xTensorFP8ScaledMMLinearKernel",
+        "FlashInferFp8LinearKernel,CutlassFp8LinearKernel,B12xTensorFp8LinearKernel",
     )
     model, vllm_config = load_model_without_vllm_runner(
         "Qwen/Qwen3-0.6B",
@@ -833,12 +832,8 @@ def test_torch_fp8_linear_falls_back_for_dims_not_divisible_by_16(
 
     assert torch.isfinite(hidden_states).all()
     mlp = model.model.layers[0].mlp
-    assert isinstance(
-        mlp.gate_up_proj.quant_method.fp8_linear, TorchFP8ScaledMMLinearKernel
-    )
-    assert isinstance(
-        mlp.down_proj.quant_method.fp8_linear, MarlinFP8ScaledMMLinearKernel
-    )
+    assert isinstance(mlp.gate_up_proj.quant_method.fp8_linear, TorchFp8LinearKernel)
+    assert isinstance(mlp.down_proj.quant_method.fp8_linear, MarlinFp8LinearKernel)
 
 
 @pytest.mark.skipif(

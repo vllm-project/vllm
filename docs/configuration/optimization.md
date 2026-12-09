@@ -53,6 +53,14 @@ Set it below 1.0 only to leave memory for something vLLM doesn't measure:
 - **KV connectors that allocate their own device buffers**, which they do after the
   KV cache is sized (for example the HF3FS connector's copy buffers).
 
+Once the KV cache is sized, vLLM limits how much memory PyTorch's caching allocator
+may reserve, so that it releases cached blocks rather than taking the memory kept for
+other allocations. On ROCm, PyTorch also allocates from
+[expandable segments](https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+from then on, so that at that limit it can release free memory even from a block that
+is partly in use, instead of failing with fragmented memory. Set
+`PYTORCH_ALLOC_CONF=expandable_segments:False` to keep its default segments.
+
 On other platforms (TPU, XPU, CPU and others), and where vLLM falls back to
 estimate-based sizing, `gpu_memory_utilization` still sets the fraction of device memory
 vLLM uses for weights, activations and the KV cache: it defaults to 0.92, and a higher
@@ -342,14 +350,18 @@ Batch-level DP needs to be implemented on a per-model basis,
 and enabled by setting `supports_encoder_tp_data = True` in the model class.
 Regardless, you need to set `mm_encoder_tp_mode="data"` in engine arguments to use this feature.
 
-Known supported models (with corresponding benchmarks):
+Known supported models (with implementation references and benchmarks where available):
 
 - dots_ocr (<https://github.com/vllm-project/vllm/pull/25466>)
+- Gemma 4 (<https://github.com/vllm-project/vllm/pull/60314>)
 - GLM-4.1V or above (<https://github.com/vllm-project/vllm/pull/23168>)
+- HY4 VL and HY4-Flash VL (<https://github.com/vllm-project/vllm/pull/69676>)
 - InternVL (<https://github.com/vllm-project/vllm/pull/23909>)
+- Kimi-K2.5/K2.6 (<https://github.com/vllm-project/vllm/pull/68739>)
 - Kimi-VL (<https://github.com/vllm-project/vllm/pull/23817>)
 - Llama4 (<https://github.com/vllm-project/vllm/pull/18368>)
 - MiniCPM-V-2.5 or above (<https://github.com/vllm-project/vllm/pull/23327>, <https://github.com/vllm-project/vllm/pull/23948>)
+- MiMo-V2.6 (<https://github.com/vllm-project/vllm/pull/64179>)
 - Qwen2-VL or above (<https://github.com/vllm-project/vllm/pull/22742>, <https://github.com/vllm-project/vllm/pull/24955>, <https://github.com/vllm-project/vllm/pull/25445>)
 - Step3 (<https://github.com/vllm-project/vllm/pull/22697>)
 

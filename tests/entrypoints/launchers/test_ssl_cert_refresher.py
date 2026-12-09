@@ -3,7 +3,7 @@
 import asyncio
 import tempfile
 from pathlib import Path
-from ssl import SSLContext
+from ssl import PROTOCOL_TLS_CLIENT, SSLContext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,6 +14,9 @@ from vllm.entrypoints.launchers.utils.ssl import SSLCertRefresher
 
 
 class MockSSLContext(SSLContext):
+    def __new__(cls):
+        return super().__new__(cls, PROTOCOL_TLS_CLIENT)
+
     def __init__(self):
         self.load_cert_chain_count = 0
         self.load_ca_count = 0
@@ -118,7 +121,7 @@ async def test_serve_http_stops_ssl_refresher_when_server_exits(
         load=MagicMock(),
     )
     server_error = RuntimeError("server failed") if failure_stage == "serve" else None
-    server = SimpleNamespace(serve=AsyncMock(side_effect=server_error))
+    server = SimpleNamespace(serve=AsyncMock(side_effect=server_error), started=True)
     ssl_cert_refresher = MagicMock()
     loop = asyncio.get_running_loop()
 
