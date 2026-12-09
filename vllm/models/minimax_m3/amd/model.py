@@ -851,12 +851,22 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # The backend names the metadata builder, which for the MSA path is
         # the one that rebases the block table the indexer's top-k resolves
         # through, so both have to come from the same selection.
-        self.attn_backend, main_impl_cls = select_main_backend_and_impl_cls(
-            topk_blocks=config.index_topk_blocks,
-            kv_cache_dtype=self.kv_cache_dtype,
-            num_kv_heads=self.num_kv_heads,
-            emits_sparse_block_table=self.indexer_emits_table,
-        )
+        if self.nvfp4_kv_triton:
+            from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
+                MiniMaxM3SparseRocmNvfp4TritonBackend,
+                MiniMaxM3SparseRocmNvfp4TritonImpl,
+            )
+
+            logger.info_once("MiniMax M3 sparse attention selected Triton NVFP4")
+            self.attn_backend = MiniMaxM3SparseRocmNvfp4TritonBackend
+            main_impl_cls = MiniMaxM3SparseRocmNvfp4TritonImpl
+        else:
+            self.attn_backend, main_impl_cls = select_main_backend_and_impl_cls(
+                topk_blocks=config.index_topk_blocks,
+                kv_cache_dtype=self.kv_cache_dtype,
+                num_kv_heads=self.num_kv_heads,
+                emits_sparse_block_table=self.indexer_emits_table,
+            )
         # impl is AttentionImplBase (broader than AttentionLayerBase's annotation).
         self.impl: MiniMaxM3SparseImpl = main_impl_cls(  # type: ignore[assignment]
             self.num_heads,
@@ -904,6 +914,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.indexer = None
         elif msa_indexer_impl_cls is None:
             # Self-contained nn.Module: owns its side cache, selects its impl.
+            if self.indexer_kv_dtype == "nvfp4" and _NVFP4_KV_TRITON:
+                from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
+                    MiniMaxM3IndexerRocmNvfp4TritonImpl,
+                )
+
+                logger.info_once("MiniMax M3 indexer: selected Triton NVFP4")
+                indexer_kwargs["impl_cls"] = MiniMaxM3IndexerRocmNvfp4TritonImpl
             self.indexer = MiniMaxM3Indexer(**indexer_kwargs)
         else:
             # The impl has no signature for the Triton fused-table call the

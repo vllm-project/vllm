@@ -9,6 +9,8 @@ per request (DSpark 3/7) and at most 256 4-row requests score
 context-parallel (`ops/index_cp`).
 """
 
+from dataclasses import dataclass, fields
+
 import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -31,6 +33,7 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerDecodeMetadata,
     MiniMaxM3IndexerImpl,
     MiniMaxM3IndexerMetadata,
+    MiniMaxM3IndexerPrefillMetadata,
     MiniMaxM3IndexerTritonImpl,
     MiniMaxM3IndexerTritonMetadataBuilder,
 )
@@ -272,6 +275,17 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
         return decode_topk, prefill_topk
 
 
+@dataclass(slots=True)
+class MiniMaxM3IndexerRocmNvfp4TritonPrefillMetadata(MiniMaxM3IndexerPrefillMetadata):
+    """Adds the compact cache a prefill batch dequantizes its NVFP4 index pages
+    into (``minimax_m3_nvfp4_kv_dequant_layout``). Batches over the budget keep
+    the base metadata and score the NVFP4 pages in the kernel."""
+
+    dequant_total_pages: int = 0
+    dequant_page_start: torch.Tensor | None = None
+    dequant_block_table: torch.Tensor | None = None
+
+
 class MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder(
     MiniMaxM3IndexerTritonMetadataBuilder
 ):
@@ -307,9 +321,14 @@ class MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder(
         block = self.kv_cache_spec.block_size
         total = int(((seq_lens_cpu[metadata.num_decodes :] + block - 1) // block).sum())
         if total <= self.max_dequant_pages:
-            p.dequant_total_pages = total
-            p.dequant_page_start, p.dequant_block_table = (
-                minimax_m3_nvfp4_kv_dequant_layout(p.seq_lens, p.max_seq_len)
+            page_start, block_table = minimax_m3_nvfp4_kv_dequant_layout(
+                p.seq_lens, p.max_seq_len
+            )
+            metadata.prefill = MiniMaxM3IndexerRocmNvfp4TritonPrefillMetadata(
+                **{f.name: getattr(p, f.name) for f in fields(p)},
+                dequant_total_pages=total,
+                dequant_page_start=page_start,
+                dequant_block_table=block_table,
             )
         return metadata
 
@@ -323,6 +342,35 @@ class MiniMaxM3IndexerRocmNvfp4TritonBackend(MiniMaxM3IndexerBackend):
 
 
 class MiniMaxM3IndexerRocmNvfp4TritonImpl(MiniMaxM3IndexerTritonImpl):
-    """Triton indexer over NVFP4 index pages; prefill scores an FP8 copy."""
+    """Triton indexer over NVFP4 index pages (gfx1250). Decode scores them in
+    the kernel; prefill scores a compact FP8 copy when the batch fits."""
 
     indexer_backend_cls = MiniMaxM3IndexerRocmNvfp4TritonBackend
+
+    def _prefill_index_cache(
+        self, kv: torch.Tensor, p: MiniMaxM3IndexerPrefillMetadata
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            not isinstance(p, MiniMaxM3IndexerRocmNvfp4TritonPrefillMetadata)
+            or p.dequant_block_table is None
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return kv, p.block_table
+        from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+            minimax_m3_nvfp4_index_dequant_pages,
+        )
+
+        # Decode each NVFP4 index page once into compact FP8 pages
+        # (`e4m3_rn_satfinite(e2m1 * scale)`, as the NVIDIA Q8KV8 prefill
+        # gathers them) and score those with the e4m3 Q.
+        assert p.dequant_page_start is not None
+        compact = minimax_m3_nvfp4_index_dequant_pages(
+            kv,
+            p.block_table,
+            p.seq_lens,
+            p.dequant_page_start,
+            p.dequant_block_table.shape[1],
+            p.dequant_total_pages,
+            torch.float8_e4m3fn,
+        )
+        return compact, p.dequant_block_table
