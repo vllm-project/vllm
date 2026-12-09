@@ -341,10 +341,8 @@ def _predict_kernel(
     complement_sumexp = tl.sum(
         excl_sumexps * scale + tl.where(blocks == best_block, 0.0, scale), axis=0
     )
-    # With no NaN block max and a finite m*, the complement is finite.
-    valid = (tl.sum((maxes != maxes).to(tl.int32), axis=0) == 0) & (
-        tl.abs(global_max) < float("inf")
-    )
+    # NaN for a NaN logit, a +inf max, or an all -inf row.
+    valid = complement_sumexp < float("inf")
 
     # Shifted by m*, the numerator is e^(m* - m*) = 1, so the feature is just the
     # negated complement log-sum-exponential. A genuinely one-hot row sends it to
