@@ -163,7 +163,7 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 | limit | value |
 | --- | --- |
 | questions per request | 64 |
-| options per `choice` | 26 by default, 100 for [Liquid d1](#liquid-d1) |
+| options per `choice` | 26 by default, 100 for [Liquid d1](#liquid-d1), 255 for [Decision 3.0](#decision-30), [Mammoth-1 and Elephant-1](#mammoth-1-and-elephant-1), and [Bison-1 and Groundhog-1](#bison-1-and-groundhog-1) |
 | levels per `score` | 10 |
 
 #### Joint reads
