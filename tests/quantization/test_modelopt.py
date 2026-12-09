@@ -7,7 +7,6 @@ Run `pytest tests/quantization/test_modelopt.py`.
 
 import json
 import os
-from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -379,8 +378,8 @@ def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config)
     """
     from vllm.config import KernelConfig
     from vllm.config.quantization import QuantSpec
-    from vllm.model_executor.kernels.linear.scaled_mm import (
-        CutlassFP8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.fp8 import (
+        CutlassFp8LinearKernel,
     )
     from vllm.model_executor.layers.quantization import modelopt as m
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -416,7 +415,7 @@ def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config)
         ctx=ctx,
     )
 
-    assert isinstance(method.kernel, CutlassFP8ScaledMMLinearKernel)
+    assert isinstance(method.kernel, CutlassFp8LinearKernel)
     assert method.supports_pre_processed_weights is True
     with weights_already_processed():
         method.process_weights_after_loading(layer)
@@ -1649,12 +1648,23 @@ def test_modelopt_nvfp4_moe_activation_override(quantization, per_token):
             "FLASHINFER_TRTLLM",
             "Unsupported.*activation override",
         ),
-        ("NVFP4", kNvfp4DynamicToken, "MARLIN", "requires the FlashInfer TRTLLM"),
+        (
+            "NVFP4",
+            kNvfp4DynamicToken,
+            "MARLIN",
+            "moe_backend='marlin' does not support per-token NVFP4",
+        ),
     ],
 )
 def test_modelopt_nvfp4_moe_validates_activation_override(
     quant_method, activation, backend, error
 ):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
     from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
 
@@ -1662,17 +1672,41 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
         quant_method=quant_method,
         quantization_args=QuantizationConfigArgs(moe={"activation": activation}),
     )
-    expected = pytest.raises(ValueError, match=error) if error else nullcontext()
-    with (
-        patch(
+    if backend == "MARLIN":
+        assert error is not None
+        # The selector, not the ModelOpt constructor, rejects this backend.
+        moe = FusedMoEConfig(
+            num_experts=4,
+            experts_per_token=2,
+            hidden_dim=256,
+            intermediate_size=256,
+            num_local_experts=4,
+            num_logical_experts=4,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            activation=MoEActivation.SILU,
+            in_dtype=torch.bfloat16,
+            device="cuda",
+            routing_method=RoutingMethodType.TopK,
+            moe_backend="marlin",
+        )
+        with (
+            set_current_vllm_config(VllmConfig()),
+            pytest.raises(ValueError, match=error),
+        ):
+            ModelOptNvFp4FusedMoE(config, moe)
+    elif error is not None:
+        # These activation overrides are rejected before backend selection.
+        with pytest.raises(ValueError, match=error):
+            ModelOptNvFp4FusedMoE(config, Mock())
+    else:
+        # Verify the activation key is forwarded without requiring TRTLLM support.
+        with patch(
             "vllm.model_executor.layers.quantization.modelopt.select_nvfp4_moe_backend",
             return_value=(NvFp4MoeBackend[backend], Mock()),
-        ) as select_backend,
-        expected,
-    ):
-        method = ModelOptNvFp4FusedMoE(config, Mock())
-        assert method.per_token_activation
-        assert select_backend.call_args.kwargs["activation_key"] == activation
+        ) as select_backend:
+            method = ModelOptNvFp4FusedMoE(config, Mock())
+            assert method.per_token_activation
+            assert select_backend.call_args.kwargs["activation_key"] == activation
 
 
 @pytest.mark.parametrize(
