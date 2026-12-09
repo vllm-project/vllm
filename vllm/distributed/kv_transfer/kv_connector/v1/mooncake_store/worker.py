@@ -2179,7 +2179,7 @@ class MooncakeStoreWorker:
                 store_namespace=group_namespace,
             )
             if issubclass(plan.layout_cls, AttentionStoreLayout):
-                attention_layout_cls = cast(type[AttentionStoreLayout], plan.layout_cls)
+                attention_layout_cls = plan.layout_cls
                 store_layout: StoreLayout = attention_layout_cls(
                     group_metadata,
                     plan.local_block_size,
