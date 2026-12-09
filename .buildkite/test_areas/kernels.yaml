@@ -272,7 +272,12 @@ steps:
       source_file_dependencies:
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - tests/models/deepseek_v41/amd/test_expert_placement.py
       - vllm/models/deepseek_v4/amd/
+      - vllm/models/deepseek_v41/amd/expert_counts.py
+      - vllm/models/deepseek_v41/amd/expert_placement_plan.py
+      - vllm/distributed/eplb/plans/
+      - vllm/distributed/eplb/initial_placement.py
       - vllm/models/deepseek_v4/common/
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/activation.py
@@ -288,6 +293,7 @@ steps:
       # Pin the tested BF16 Triton routing and shared-expert path before imports.
       - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
       - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
 # ptxas override.
@@ -719,10 +725,10 @@ steps:
     - pytest -v -s tests/kernels/moe --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
   mirror:
     amd:
-      label: ":amd: (MI300) MoE Kernels"
+      label: ":amd: (MI300 DPX) MoE Kernels"
       automatic_shard: true
       dind: false
-      device: mi300_1
+      device: mi300_dpx
       timeout_in_minutes: 55
       source_file_dependencies:
       - csrc/quantization/w8a8/cutlass/moe/
