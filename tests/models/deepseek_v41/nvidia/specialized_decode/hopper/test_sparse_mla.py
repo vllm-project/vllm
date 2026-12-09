@@ -156,3 +156,150 @@ def test_sparse_mla_matches_flashmla(tokens):
     )
     want, got = want[:, :heads].float(), got[:, :heads].float()
     assert (got - want).abs().max() < 2e-2 * want.abs().max()
+
+
+def _paged_compact(blocks: int, block_size: int, record: int, align: int):
+    page = block_size * record
+    stride = page + (-page % align)
+    raw = torch.zeros(blocks, stride, dtype=torch.uint8, device=DEVICE)
+    return raw, raw[:, :page].view(blocks, block_size, record)
+
+
+@pytest.mark.parametrize("heads", [8, 64])
+def test_sparse_mla_compact_records(heads):
+    """528 B MXFP8 SWA + 288 B NVFP4 compressed records read via CuTe
+    `sparse_mla(..., v4_records=False)` match `reference.sparse_mla`."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
+        quantize,
+        sparse_mla,
+    )
+
+    torch.manual_seed(0)
+    tokens, swa_bs, comp_bs = 16, 32, 32
+    swa_blocks, comp_blocks = 12, 24
+    cos_sin = torch.randn(4096, 64, device=DEVICE, dtype=torch.float32)
+
+    _, swa = _paged_compact(swa_blocks, swa_bs, 528, 512)
+    swa_tokens = swa_blocks * swa_bs
+    swa_kv = torch.randn(swa_tokens, 512, device=DEVICE).bfloat16()
+    swa_pos = torch.arange(swa_tokens, device=DEVICE, dtype=torch.int64)
+    swa_slots = torch.arange(swa_tokens, device=DEVICE, dtype=torch.int64)
+    torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+        swa_kv, swa, swa_slots, swa_pos, cos_sin, swa_bs, None, True
+    )
+
+    _, comp = _paged_compact(comp_blocks, comp_bs, 288, 512)
+    comp_tokens = comp_blocks * comp_bs
+    comp_latent = torch.randn(comp_tokens, 512, device=DEVICE).bfloat16()
+    comp_pos = torch.arange(comp_tokens, device=DEVICE, dtype=torch.int64)
+    comp_slots = torch.arange(comp_tokens, device=DEVICE, dtype=torch.int64)
+    quantize.store_compressed_records(
+        comp_latent, comp_pos, comp_slots, cos_sin, 1, comp
+    )
+
+    swa_indices = torch.randint(
+        0, swa_tokens, (tokens, WINDOW), device=DEVICE, dtype=torch.int32
+    )
+    swa_lens = torch.randint(
+        WINDOW // 2, WINDOW + 1, (tokens,), device=DEVICE, dtype=torch.int32
+    )
+    comp_indices = torch.randint(
+        0, comp_tokens, (tokens, TOP_K), device=DEVICE, dtype=torch.int32
+    )
+    comp_indices[:, 7::37] = -1
+    comp_lens = torch.randint(
+        TOP_K // 2, TOP_K + 1, (tokens,), device=DEVICE, dtype=torch.int32
+    )
+    q = torch.randn(tokens, heads, 512, device=DEVICE).bfloat16()
+    sink = torch.randn(heads, device=DEVICE)
+
+    args = (
+        q,
+        swa,
+        swa_indices,
+        swa_lens,
+        comp,
+        comp_indices,
+        comp_lens,
+        sink,
+        512**-0.5,
+        None,
+        None,
+    )
+    want = reference.sparse_mla(*args, v4_records=False)
+    got = torch.full_like(q, float("nan"))
+    sparse_mla.sparse_mla(*args, got, v4_records=False)
+    assert (got.float() - want.float()).abs().max() < 2e-2 * want.float().abs().max()
+
+
+@pytest.mark.parametrize("record_bytes", [584, 528, 288])
+def test_dequantize_and_gather_k_cache_roundtrip(record_bytes):
+    """Full prefill and suffix (bounded-replay) gather round-trips across
+    584, 528, and 288 SM90 KV records."""
+    from vllm.models.deepseek_v41.common.ops import (
+        dequantize_and_gather_k_cache,
+        quantize_and_insert_k_cache,
+    )
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import quantize
+
+    torch.manual_seed(0)
+    block_size, blocks = 32, 12
+    total_tokens = blocks * block_size
+    align = 576 if record_bytes == 584 else 512
+    raw, cache = _paged_compact(blocks, block_size, record_bytes, align)
+    cos_sin = torch.randn(1024, 64, device=DEVICE, dtype=torch.float32)
+    kv = torch.randn(total_tokens, 512, device=DEVICE).bfloat16()
+    pos = torch.arange(total_tokens, device=DEVICE, dtype=torch.int64)
+    slots = torch.arange(total_tokens, device=DEVICE, dtype=torch.int64)
+
+    if record_bytes == 584:
+        quantize_and_insert_k_cache(kv, raw, slots, block_size=block_size)
+        decoded_all = reference.decode_v4_records(cache, slots)
+    elif record_bytes == 528:
+        torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+            kv, cache, slots, pos, cos_sin, block_size, None, True
+        )
+        decoded_all = reference.decode_mxfp8_record(cache.reshape(-1, 528))
+    else:
+        quantize.store_compressed_records(kv, pos, slots, cos_sin, 1, cache)
+        decoded_all = reference.decode_nvfp4_record(cache.reshape(-1, 288))
+
+    seq_lens = torch.tensor([19, 77, 130], device=DEVICE, dtype=torch.int32)
+    block_table = torch.tensor(
+        [[3, 0, 0, 0, 0], [5, 1, 7, 0, 0], [2, 9, 4, 11, 6]],
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+
+    out_full = torch.zeros((3, 140, 512), device=DEVICE, dtype=torch.bfloat16)
+    dequantize_and_gather_k_cache(
+        out_full, cache, seq_lens, None, block_table, block_size, offset=0
+    )
+    for req in range(3):
+        n = int(seq_lens[req])
+        phys = [
+            int(block_table[req, i // block_size]) * block_size + (i % block_size)
+            for i in range(n)
+        ]
+        torch.testing.assert_close(
+            out_full[req, :n], decoded_all[phys].bfloat16(), rtol=0, atol=0
+        )
+
+    gather_lens = torch.tensor([19, 45, 64], device=DEVICE, dtype=torch.int32)
+    offset = 16
+    out_suffix = torch.zeros((3, 100, 512), device=DEVICE, dtype=torch.bfloat16)
+    dequantize_and_gather_k_cache(
+        out_suffix, cache, seq_lens, gather_lens, block_table, block_size, offset=offset
+    )
+    for req in range(3):
+        n, g = int(seq_lens[req]), int(gather_lens[req])
+        phys = [
+            int(block_table[req, i // block_size]) * block_size + (i % block_size)
+            for i in range(n - g, n)
+        ]
+        torch.testing.assert_close(
+            out_suffix[req, offset : offset + g],
+            decoded_all[phys].bfloat16(),
+            rtol=0,
+            atol=0,
+        )
