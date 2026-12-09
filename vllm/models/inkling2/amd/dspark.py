@@ -31,7 +31,6 @@ from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
-    FlashAttentionMetadata,
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
@@ -136,11 +135,11 @@ class Inkling2DraftSelfAttention(nn.Module):
             persistent=False,
         )
 
-    def _metadata(self) -> FlashAttentionMetadata | None:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict) or self.attn.kv_cache.numel() == 0:
+    def _backend(self) -> FlashAttentionBackend | None:
+        attn_backends = get_forward_context().attn_backends
+        if not isinstance(attn_backends, dict) or self.attn.kv_cache.numel() == 0:
             return None
-        return cast(FlashAttentionMetadata, attn_metadata[self.attn.layer_name])
+        return cast(FlashAttentionBackend, attn_backends[self.attn.layer_name])
 
     def _write_kv(
         self, k: torch.Tensor, v: torch.Tensor, slot_mapping: torch.Tensor
@@ -164,17 +163,17 @@ class Inkling2DraftSelfAttention(nn.Module):
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         out = q.new_zeros((q.shape[0], self.q_size))
-        md = self._metadata()
-        if md is not None:
+        backend = self._backend()
+        if backend is not None:
             self._write_kv(
                 k.view(-1, self.num_kv_heads, self.head_dim),
                 v.view(-1, self.num_kv_heads, self.head_dim),
-                md.slot_mapping[: q.shape[0]],
+                backend.slot_mapping[: q.shape[0]],
             )
             key_cache, value_cache = self.attn.kv_cache.transpose(1, 2).split(
                 self.head_dim, dim=-1
             )
-            num_reqs = min(q.shape[0] // self.block, md.seq_lens.shape[0])
+            num_reqs = min(q.shape[0] // self.block, backend.seq_lens.shape[0])
             num_tokens = num_reqs * self.block
             # The plan's 0 (query tiles, for longer blocks) is one split
             # here.
@@ -194,8 +193,8 @@ class Inkling2DraftSelfAttention(nn.Module):
                 canonicalize_singleton_dim_strides(key_cache),
                 canonicalize_singleton_dim_strides(value_cache),
                 out[:num_tokens],
-                block_table=md.block_table[:num_reqs],
-                cache_seqlens=md.seq_lens[:num_reqs],
+                block_table=backend.block_table[:num_reqs],
+                cache_seqlens=backend.seq_lens[:num_reqs],
                 cu_seqlens_q=self.cu_seqlens_q[: num_reqs + 1],
                 block=self.block,
                 window=self.window,

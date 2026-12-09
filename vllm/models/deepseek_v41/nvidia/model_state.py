@@ -158,10 +158,9 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
     def __init__(self, replay_start: torch.Tensor) -> None:
         self.replay_start = replay_start
 
-    def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
-    ) -> dict[str, Any]:
-        if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
+    def get_extra_attn_kwargs(self, attn_backend: Any, num_reqs: int) -> dict[str, Any]:
+        builder = getattr(attn_backend, "metadata_builder", None)
+        if isinstance(builder, DeepseekSparseSWAMetadataBuilder):
             return {"replay_start": self.replay_start[:num_reqs]}
         return {}
 
@@ -842,8 +841,8 @@ class DeepseekV41ModelState(DefaultModelState):
             for group in groups:
                 if prefixes.isdisjoint(group.layer_names):
                     continue
-                copy = replace(group, metadata_builders=[])
-                copy.create_metadata_builders(
+                copy = replace(group, instances=[])
+                copy.create_instances(
                     self.vllm_config,
                     self.device,
                     group.kernel_block_size,

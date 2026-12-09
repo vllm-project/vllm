@@ -15,6 +15,8 @@ auto-clearing those when `mask_mod` is set; leaving `causal=True` would
 short out the mask_mod on SM90 and clip bidirectional ranges on SM100.
 """
 
+from typing import Any
+
 import numpy as np
 import pytest
 import torch
@@ -49,6 +51,7 @@ if _fa4_available():
     )
     from tests.v1.attention.utils import (
         BatchSpec,
+        backend_forward,
         create_common_attn_metadata,
         create_standard_kv_cache_spec,
         create_vllm_config,
@@ -56,8 +59,8 @@ if _fa4_available():
     from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
     from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionBackend,
         FlashAttentionImpl,
-        FlashAttentionMetadataBuilder,
         _make_mm_prefix_mask_mod,
     )
     from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
@@ -485,14 +488,14 @@ def test_decode_only_batch_reports_no_ranges():
     common = create_common_attn_metadata(decode_batch, BLOCK_SIZE, DEVICE)
     common.mm_req_doc_ranges = {0: [(4, 259)], 1: [(0, 63)], 2: [(1, 64)]}
 
-    builder = FlashAttentionMetadataBuilder(
+    backend = FlashAttentionBackend(
         create_standard_kv_cache_spec(vllm_config),
         ["model.layers.0.self_attn.attn"],
         vllm_config,
         DEVICE,
     )
-    md = builder.build(common_prefix_len=0, common_attn_metadata=common)
-    assert md.mm_prefix_query_range_tensor is None
+    backend.prepare(common)
+    assert backend.mm_prefix_query_range_tensor is None
 
 
 @requires_fa4
@@ -592,10 +595,8 @@ def test_mm_prefix_kv_cache_path(head_size: int):
 
     layer_names = ["model.layers.0.self_attn.attn"]
     with set_current_vllm_config(vllm_config):
-        builder = FlashAttentionMetadataBuilder(
-            kv_cache_spec, layer_names, vllm_config, DEVICE
-        )
-        attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+        backend = FlashAttentionBackend(kv_cache_spec, layer_names, vllm_config, DEVICE)
+        backend.prepare(common)
         # head_size=128 keeps FA4 under local attention on Blackwell (the
         # FA4→FA2 demotion is only for local+256). Window is still encoded in
         # mask_mod at forward; FA's built-in window is cleared there.
@@ -615,12 +616,11 @@ def test_mm_prefix_kv_cache_path(head_size: int):
         assert impl.head_size == head_size == kv_cache_spec.head_size
 
         mock_layer = MockAttentionLayer(DEVICE)
+        mock_layer.use_mm_prefix = True
         output = torch.empty_like(query)
-        impl.do_kv_cache_update(
-            mock_layer, key, value, kv_cache, attn_metadata.slot_mapping
-        )
-        actual = impl.forward(
-            mock_layer, query, key, value, kv_cache, attn_metadata, output=output
+        impl.do_kv_cache_update(mock_layer, key, value, kv_cache, backend.slot_mapping)
+        actual = backend_forward(
+            backend, mock_layer, impl, query, key, value, kv_cache, output
         )
 
     ref_args = (query, k_fulls, v_fulls, PAGED_QUERY_LENS, PAGED_SEQ_LENS)
@@ -691,24 +691,22 @@ def test_composite_shared_cache_across_image_and_causal_steps(
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.attention import Attention
     from vllm.utils.torch_utils import set_default_torch_dtype
-    from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
+    from vllm.v1.attention.backend import (
+        AttentionBackend,
+        AttentionCGSupport,
+        CommonAttentionMetadata,
+    )
     from vllm.v1.attention.backends.composite import (
         MMPrefixAttentionRouting,
         create_composite_attention_backend,
     )
-    from vllm.v1.attention.backends.flash_attn import (
-        FlashAttentionMetadata,
-    )
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
     from vllm.v1.attention.backends.flashinfer import (
         FlashInferBackend,
-        FlashInferMetadata,
         FlashInferTrtllmAPIDecode,
         TRTLLMPrefill,
     )
-    from vllm.v1.attention.backends.triton_attn import (
-        TritonAttentionBackend,
-        TritonAttentionMetadata,
-    )
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
     from vllm.v1.attention.backends.triton_flash_attn import (
         TritonFlashAttentionBackend,
     )
@@ -719,12 +717,12 @@ def test_composite_shared_cache_across_image_and_causal_steps(
 
     if causal_backend_name == "FLASHINFER":
         backend = TritonFlashInferBackend
-        causal_metadata_type = FlashInferMetadata
+        causal_backend: type[AttentionBackend] = FlashInferBackend
         block_size = backend.get_supported_kernel_block_sizes()[0]
         assert isinstance(block_size, int)
     else:
         backend = TritonFlashAttentionBackend
-        causal_metadata_type = FlashAttentionMetadata
+        causal_backend = FlashAttentionBackend
         block_size = backend.get_preferred_block_size(16)
     num_blocks = (209 + block_size - 1) // block_size
     torch.manual_seed(42)
@@ -786,16 +784,14 @@ def test_composite_shared_cache_across_image_and_causal_steps(
             attn_backend=backend,
         ).to(DEVICE)
         layer.mm_prefix_clamp_sliding_window = window is not None
-        assert backend.get_builder_cls().get_cudagraph_support(cfg, spec) == (
+        instance: Any = backend(spec, ["composite_test"], cfg, DEVICE)
+        assert instance.get_cudagraph_support() == (
             AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         )
         if window:
             layer.mm_prefix_clamp_sliding_window = False
-            assert backend.get_builder_cls().get_cudagraph_support(cfg, spec) == (
-                AttentionCGSupport.NEVER
-            )
+            assert instance.get_cudagraph_support() == AttentionCGSupport.NEVER
             layer.mm_prefix_clamp_sliding_window = True
-        builder = backend.get_builder_cls()(spec, ["composite_test"], cfg, DEVICE)
         # Match production, where unwritten page tails are zero-initialized.
         cache = torch.zeros(
             num_blocks,
@@ -812,11 +808,11 @@ def test_composite_shared_cache_across_image_and_causal_steps(
             values = values.to(torch.float8_e4m3fn).to(DTYPE)
         table = torch.arange(num_blocks, dtype=torch.int32, device=DEVICE).unsqueeze(0)
         previous = 0
-        for end, spans, metadata_type in [
-            (128, [(32, 111)], TritonAttentionMetadata),
-            (129, [(32, 111)], causal_metadata_type),
-            (145, [(32, 111)], causal_metadata_type),
-            (209, [(32, 111), (160, 207)], TritonAttentionMetadata),
+        for end, spans, variant_backend in [
+            (128, [(32, 111)], TritonAttentionBackend),
+            (129, [(32, 111)], causal_backend),
+            (145, [(32, 111)], causal_backend),
+            (209, [(32, 111), (160, 207)], TritonAttentionBackend),
         ]:
             qlen = end - previous
             starts = torch.tensor([0, qlen], dtype=torch.int32)
@@ -834,9 +830,11 @@ def test_composite_shared_cache_across_image_and_causal_steps(
                 slot_mapping=torch.arange(previous, end, device=DEVICE),
                 mm_req_doc_ranges={0: spans},
             )
-            metadata = builder.build(0, common)
-            assert isinstance(metadata, metadata_type)
-            if isinstance(metadata, FlashInferMetadata):
+            instance.prepare(common)
+            variant = instance.variants[instance.variant]
+            assert isinstance(variant, variant_backend)
+            metadata = variant.forward_context_entry
+            if isinstance(metadata, FlashInferBackend):
                 if qlen == 1:
                     assert isinstance(metadata.decode, FlashInferTrtllmAPIDecode)
                 else:
@@ -847,7 +845,9 @@ def test_composite_shared_cache_across_image_and_causal_steps(
             key, value = keys[previous:end], values[previous:end]
             output = torch.empty_like(query)
             layer.impl.do_kv_cache_update(layer, key, value, cache, common.slot_mapping)
-            layer.impl.forward(layer, query, key, value, cache, metadata, output)
+            backend_forward(
+                instance, layer, layer.impl, query, key, value, cache, output
+            )
             expected = _dense_reference(
                 query,
                 [keys[:end]],
@@ -861,12 +861,12 @@ def test_composite_shared_cache_across_image_and_causal_steps(
             )
             torch.testing.assert_close(output.float(), expected, atol=2e-2, rtol=2e-2)
             if qlen == 1:
-                metadata = builder.build_for_cudagraph_capture(common)
-                assert isinstance(metadata, metadata_type)
+                instance.prepare(common, for_cudagraph_capture=True)
+                assert isinstance(instance.variants[instance.variant], variant_backend)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    layer.impl.forward(
-                        layer, query, key, value, cache, metadata, output
+                    backend_forward(
+                        instance, layer, layer.impl, query, key, value, cache, output
                     )
                 output.zero_()
                 graph.replay()

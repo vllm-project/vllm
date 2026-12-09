@@ -9,11 +9,13 @@ Run: pytest -v tests/models/deepseek_v41/nvidia/specialized_decode/test_kernels.
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
 from torch import nn
 
+from tests.v1.attention.utils import backend_instance, legacy_attn_backends
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
@@ -75,6 +77,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.sampling.sharded_markov 
     make_sharded_sampler,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
 pytestmark = pytest.mark.skipif(
@@ -979,7 +982,9 @@ class SideBuildStep:
         then its indexer writes the top-k indices; the executor joins after
         its layers. Returns copies of each layer's table."""
         out = []
-        context = ForwardContext({}, self.by_layer, {}, cudagraph_runtime_mode=mode)
+        context = ForwardContext(
+            {}, legacy_attn_backends(self.by_layer), {}, cudagraph_runtime_mode=mode
+        )
         with override_forward_context(context):
             if tables is not None:
                 tables.reset()
@@ -1163,7 +1168,10 @@ def test_sparse_mla_decode_launches_the_stock_decode(
     layer._forward(q, *step.lookup_args(layer), out)
     step.clear_tables()
     context = ForwardContext(
-        {}, step.by_layer, {}, cudagraph_runtime_mode=CUDAGraphMode.FULL
+        {},
+        legacy_attn_backends(step.by_layer),
+        {},
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
     )
     with override_forward_context(context):
         decode = SparseMlaDecode(SparseIndexTables([layer]), TOKENS * padded_heads)
@@ -1230,6 +1238,16 @@ class _ReaderBuilder(_ChainBuilder):
         return {"out": out, "token_to_req": token_to_req}
 
 
+class _ChainBackend(AttentionBackend):
+    @staticmethod
+    def get_name() -> str:
+        return "CHAIN"
+
+    @staticmethod
+    def get_builder_cls() -> Any:
+        return _ChainBuilder
+
+
 @pytest.mark.parametrize("readers", [False, True])
 def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
     """A recorded metadata build of five KV-cache groups (two sharing a block
@@ -1241,7 +1259,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime import (
         metadata_graphs,
     )
-    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
     from vllm.v1.worker.utils import AttentionGroup
 
     num_reqs, query_len, groups = 3, 4, 5
@@ -1266,7 +1284,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
                 layer_names=[f"g{i}.l{j}" for j in range(2)],
                 kv_cache_spec=None,
                 kv_cache_group_id=i,
-                metadata_builders=[builder],  # type: ignore[list-item]
+                instances=[backend_instance(_ChainBackend, builder)],
             )
         ]
         for i, builder in enumerate(builders)
@@ -1282,7 +1300,9 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
                     layer_names=[f"g{i}.r{j}" for j in range(2)],
                     kv_cache_spec=None,
                     kv_cache_group_id=i,
-                    metadata_builders=[_ReaderBuilder(10 + i, 64)],  # type: ignore[list-item]
+                    instances=[
+                        backend_instance(_ChainBackend, _ReaderBuilder(10 + i, 64))
+                    ],
                 )
             )
 
@@ -1292,7 +1312,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
     def build(groups_, query_start_cpu=query_start, query_start_gpu=None):
         if query_start_gpu is None:
             query_start_gpu = persistent_query_start
-        return build_attn_metadata(
+        return prepare_attn_backends(
             attn_groups=groups_,
             num_reqs=num_reqs,
             num_tokens=tokens,
@@ -1307,8 +1327,12 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
             positions=positions,
         )
 
-    def tensors(metadata):
-        return {(name, k): v for name, m in metadata.items() for k, v in m.items()}
+    def tensors(attn_backends):
+        return {
+            (name, k): v
+            for name, backend in attn_backends.items()
+            for k, v in backend.forward_context_entry.items()
+        }
 
     graphs = AttnMetadataCudaGraphs(
         SimpleNamespace(use_cumem_cudagraph_pool=False), query_len

@@ -10,9 +10,10 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.interface import (
@@ -116,7 +117,7 @@ class EncoderDecoderModelState(ModelState):
         kv_cache_config: KVCacheConfig,
         for_capture: bool = False,
         ubatch_idx: int = 0,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         assert ubatch_idx == 0, "DBO is not supported"
         if cudagraph_mode == CUDAGraphMode.FULL:
             num_reqs = input_batch.num_reqs_after_padding
@@ -140,7 +141,7 @@ class EncoderDecoderModelState(ModelState):
             max_seq_len = self.max_model_len
         else:
             max_seq_len = int(seq_lens_cpu_upper_bound[:num_reqs].max())
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -158,7 +159,7 @@ class EncoderDecoderModelState(ModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
-        return attn_metadata
+        return attn_backends
 
     def _get_encoder_seq_lens(
         self,

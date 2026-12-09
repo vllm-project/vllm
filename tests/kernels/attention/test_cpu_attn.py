@@ -845,9 +845,9 @@ def test_encoder_only_attention_ignores_default_causal(
             head_size=head_size,
             dtype=dtype,
         )
-        builder = layer.get_attn_backend().get_builder_cls()(
-            spec, [layer_name], vllm_config, device
-        )
+        builder_cls = layer.get_attn_backend().get_builder_cls()
+        assert builder_cls is not None
+        builder = builder_cls(spec, [layer_name], vllm_config, device)
         common_attn_metadata = create_common_attn_metadata(
             BatchSpec(seq_lens=seq_lens, query_lens=seq_lens),
             block_size,

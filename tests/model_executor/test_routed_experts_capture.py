@@ -46,7 +46,7 @@ _REC_MODULE = "vllm.model_executor.layers.fused_moe.routed_experts_capturer"
 
 def _forward_context(**kwargs):
     return ForwardContext(
-        no_compile_layers={}, attn_metadata={}, slot_mapping={}, **kwargs
+        no_compile_layers={}, attn_backends={}, slot_mapping={}, **kwargs
     )
 
 

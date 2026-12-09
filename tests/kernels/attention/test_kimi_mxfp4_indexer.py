@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 
 
@@ -154,12 +155,12 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for batch in batches:
-            with set_forward_context({"indexer": batch}, config):
+            with set_forward_context(legacy_attn_backends({"indexer": batch}), config):
                 run()
         capture = BreakableCUDAGraphCapture()
         with (
             set_forward_context(
-                {"indexer": batches[0]},
+                legacy_attn_backends({"indexer": batches[0]}),
                 config,
                 cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
             ),
@@ -170,7 +171,7 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
             cache.copy_(initial_cache)
             if scores is not None:
                 scores.fill_(-123)
-            with set_forward_context({"indexer": batch}, config):
+            with set_forward_context(legacy_attn_backends({"indexer": batch}), config):
                 expected = run()
             expected_cache = cache.clone()
             expected_scores = scores.clone() if scores is not None else None
@@ -179,7 +180,7 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
             if scores is not None:
                 scores.fill_(-123)
             with set_forward_context(
-                {"indexer": batch},
+                legacy_attn_backends({"indexer": batch}),
                 config,
                 cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
             ):
@@ -210,7 +211,7 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
         full = BreakableCUDAGraphCapture()
         with (
             set_forward_context(
-                {"indexer": batch},
+                legacy_attn_backends({"indexer": batch}),
                 config,
                 cudagraph_runtime_mode=CUDAGraphMode.FULL,
             ),
@@ -219,7 +220,7 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
             full_out = run()
         assert full.num_eager_breaks == 0
         batch.decode.seq_lens.fill_(64)
-        with set_forward_context({"indexer": batch}, config):
+        with set_forward_context(legacy_attn_backends({"indexer": batch}), config):
             expected = run()
         out.fill_(-2)
         full.replay()

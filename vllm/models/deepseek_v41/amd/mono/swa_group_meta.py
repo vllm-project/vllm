@@ -233,7 +233,7 @@ def prelaunch_swa(
     from vllm.models.deepseek_v41.amd.rocm import (
         DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
     )
-    from vllm.v1.worker.gpu.attn_utils import groups_with_metadata_builders
+    from vllm.v1.worker.gpu.attn_utils import groups_with_instances
 
     num_tokens = input_batch.num_tokens
     if (
@@ -247,8 +247,9 @@ def prelaunch_swa(
     max_query_len = int(input_batch.num_scheduled_tokens.max())
     groups, builders = [], []
     for i, kv_groups in enumerate(attn_groups):
-        for group in groups_with_metadata_builders(kv_groups):
-            builder = group.get_metadata_builder(ubatch_idx)
+        for group in groups_with_instances(kv_groups):
+            instance = group.instances[ubatch_idx]
+            builder = getattr(instance, "metadata_builder", None)
             if (
                 type(builder) is not DeepseekV41ROCMAiterSparseSWAMetadataBuilder
                 or max_query_len > builder.decode_threshold
@@ -256,7 +257,7 @@ def prelaunch_swa(
             ):
                 continue
             extra = (
-                model_specific_attn_metadata.get_extra_attn_kwargs(builder, num_reqs)
+                model_specific_attn_metadata.get_extra_attn_kwargs(instance, num_reqs)
                 if model_specific_attn_metadata is not None
                 else {}
             )

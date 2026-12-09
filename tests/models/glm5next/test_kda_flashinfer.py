@@ -17,7 +17,7 @@ import pytest
 import torch
 from transformers import Glm5NextTextConfig
 
-from tests.v1.attention.utils import create_vllm_config
+from tests.v1.attention.utils import create_vllm_config, legacy_attn_backends
 from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
@@ -139,7 +139,7 @@ def _forward(
     positions = torch.arange(hidden.size(0), device="cuda")
     with (
         set_current_vllm_config(vllm_config),
-        set_forward_context({PREFIX: meta}, vllm_config),
+        set_forward_context(legacy_attn_backends({PREFIX: meta}), vllm_config),
     ):
         return layer(hidden, positions)
 

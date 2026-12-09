@@ -6,10 +6,11 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.cpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.cpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 from vllm.v1.worker.cpu.input_batch import InputBatch
 from vllm.v1.worker.cpu.mm_pruning import maybe_create_mm_pruner
@@ -114,7 +115,7 @@ class DefaultModelState(ModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         num_reqs = input_batch.num_reqs
         num_tokens = input_batch.num_tokens
         query_start_loc = input_batch.query_start_loc[: num_reqs + 1]
@@ -142,7 +143,7 @@ class DefaultModelState(ModelState):
                 span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
             )
 
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -163,4 +164,4 @@ class DefaultModelState(ModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
-        return attn_metadata
+        return attn_backends

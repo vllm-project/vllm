@@ -443,7 +443,7 @@ class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM, SupportsMRoPE):
         )
 
         context = get_forward_context()
-        if context.attn_metadata is not None and input_ids is None:
+        if context.attn_backends is not None and input_ids is None:
             raise ValueError("Unlimited-OCR-2 requires raw input token IDs")
         sp = self.text_config.sparse_attention_config
         if input_ids is not None:

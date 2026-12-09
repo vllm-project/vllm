@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from tests.utils import create_new_process_for_each_test
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm import _custom_ops as ops
 from vllm.models.deepseek_v4.common.ops import (
     dequantize_and_gather_k_cache,
@@ -1395,7 +1396,9 @@ def test_v41_compressor_inserts_main_cache_in_compression_launch(compress_ratio)
 
     separate = (state.clone(), cache.clone())
     fused = (state.clone(), cache.clone())
-    with override_forward_context(ForwardContext({}, metadata, {})):
+    with override_forward_context(
+        ForwardContext({}, legacy_attn_backends(metadata), {})
+    ):
         reference = make_compressor(*separate)
         expected = DeepseekCompressor.forward(reference, raw, positions)
         DeepseekCompressor.insert_cache(reference, expected, positions, rotary)
@@ -1468,7 +1471,9 @@ def test_v41_compressor_plain_row_cache_keeps_insert_cache(compress_ratio, cache
     }
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(64, 64, device=device))
     raw = torch.randn(num_tokens, 512 * compress_ratio, device=device)
-    with override_forward_context(ForwardContext({}, metadata, {})):
+    with override_forward_context(
+        ForwardContext({}, legacy_attn_backends(metadata), {})
+    ):
         latent = DeepseekCompressor.forward(compressor, raw, positions, rotary)
 
     assert len(calls) == 1
@@ -1524,7 +1529,9 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
     )
     rows = torch.zeros(2, 4)
     positions = torch.arange(2)
-    with override_forward_context(ForwardContext({}, metadata, {})):
+    with override_forward_context(
+        ForwardContext({}, legacy_attn_backends(metadata), {})
+    ):
         DeepseekV4Attention._prepare_and_attn(
             attention, rows, rows, rows, None, rows, rows, positions, rows
         )
@@ -1575,7 +1582,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         "main": SimpleNamespace(slot_mapping=cache_slots),
         "index": SimpleNamespace(slot_mapping=cache_slots),
     }
-    context = ForwardContext({}, metadata, {})
+    context = ForwardContext({}, legacy_attn_backends(metadata), {})
     compressor = DeepseekCompressor.__new__(DeepseekCompressor)
     torch.nn.Module.__init__(compressor)
     compressor.pcp_size = 1
@@ -1962,7 +1969,9 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
                 norm=SimpleNamespace(weight=norm),
                 state_cache=SimpleNamespace(prefix="ring", kv_cache=rank_states[rank]),
             )
-            context = ForwardContext({}, {"ring": local.metadata}, {})
+            context = ForwardContext(
+                {}, legacy_attn_backends({"ring": local.metadata}), {}
+            )
             with override_forward_context(context):
                 actual = DeepseekCompressor.forward(
                     compressor, local.raw, local.positions
@@ -2354,7 +2363,10 @@ def test_c128_skip_is_not_baked_into_cuda_graph(monkeypatch):
     positions = torch.arange(num_tokens, device="cuda")
     rotary = SimpleNamespace(cos_sin_cache=torch.zeros(1, 64, device="cuda"))
     context = ForwardContext(
-        {}, metadata, {}, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+        {},
+        legacy_attn_backends(metadata),
+        {},
+        cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
     )
 
     def run():

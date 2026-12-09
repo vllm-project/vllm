@@ -2,12 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with FlashAttention."""
 
-import copy
 import functools
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
-import numpy as np
 import torch
 
 from vllm.model_executor.layers.attention import Attention
@@ -73,7 +71,6 @@ from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
 from vllm.v1.kv_cache_interface import (
@@ -83,6 +80,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.cp_utils import (
     run_split_fa2_dcp_context_attention,
     should_skip_dcp_context_attention,
@@ -524,14 +522,6 @@ class FlashAttentionBackend(AttentionBackend):
         fa_version = get_flash_attn_version()
         return fa_version is not None and fa_version >= 3
 
-    @staticmethod
-    def get_impl_cls() -> type["FlashAttentionImpl"]:
-        return FlashAttentionImpl
-
-    @staticmethod
-    def get_builder_cls() -> type["FlashAttentionMetadataBuilder"]:
-        return FlashAttentionMetadataBuilder
-
     @classmethod
     def supports_head_size(cls, head_size: int) -> bool:
         if head_size % 8 != 0:
@@ -631,67 +621,683 @@ class FlashAttentionBackend(AttentionBackend):
             )
         return None
 
+    @staticmethod
+    def get_impl_cls() -> type["FlashAttentionImpl"]:
+        return FlashAttentionImpl
 
-@dataclass
-class FlashAttentionMetadata:
-    # NOTE(sang): Definition of context_len, query_len, and seq_len.
-    # |---------- N-1 iteration --------|
-    # |---------------- N iteration ---------------------|
-    # |- tokenA -|......................|-- newTokens ---|
-    # |---------- context_len ----------|
-    # |-------------------- seq_len ---------------------|
-    #                                   |-- query_len ---|
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        model_config = vllm_config.model_config
+        scheduler_config = vllm_config.scheduler_config
+        compilation_config = vllm_config.compilation_config
+        max_num_reqs = scheduler_config.max_num_seqs
 
-    num_actual_tokens: int  # Number of tokens excluding padding.
-    max_query_len: int
-    query_start_loc: torch.Tensor
-    max_seq_len: int
-    seq_lens: torch.Tensor
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
+        self.num_heads_q: Final = get_num_attention_heads_from_layers(
+            vllm_config, layer_names
+        ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
+        dcp_world_size, dcp_rank = get_dcp_world_size_and_rank(
+            kv_cache_spec.dcp_sharded
+        )
+        self.dcp_world_size: Final = dcp_world_size
+        self.dcp_rank: Final = dcp_rank
+        self.cp_kv_cache_interleave_size: Final = (
+            vllm_config.parallel_config.cp_kv_cache_interleave_size
+        )
+        self.use_full_cuda_graph: Final = (
+            compilation_config.cudagraph_mode.has_full_cudagraphs()
+        )
+        self.max_cudagraph_size: Final = compilation_config.max_cudagraph_capture_size
 
-    # For GQA DCP
-    max_dcp_context_kv_len: int | None = None
-    dcp_context_kv_lens: torch.Tensor | None = None
+        # Use the FA versions the layers' impls run: they also account for
+        # softcap and sinks, which can keep a layer on FA3.
+        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        fa_versions = {
+            impl.vllm_flash_attn_version
+            for layer in layers.values()
+            if (impl := find_attention_impl_variant(layer.impl, FlashAttentionImpl))
+            is not None
+        }
+        if not fa_versions:  # No registered layers, e.g. in unit tests.
+            fa_versions = {
+                get_flash_attn_version(
+                    head_size=kv_cache_spec.head_size,
+                    head_size_v=getattr(kv_cache_spec, "head_size_v", None),
+                    fp8_kv_cache=(
+                        kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    ),
+                )
+            }
+        self.use_doc_segments: Final = any(
+            getattr(layer, "doc_range_segments", False) for layer in layers.values()
+        )
+        if vllm_config.kernel_config.enable_jit_warmup and fa_versions == {4}:
+            window_sizes = {
+                getattr(layer.impl, "sliding_window", None) for layer in layers.values()
+            }
+            if len(window_sizes) == 1:
+                _FA4_DENSE_ATTENTION_KERNEL.register_warmup(
+                    vllm_config=vllm_config,
+                    kv_cache_spec=kv_cache_spec,
+                    num_qo_heads=self.num_heads_q,
+                    window_size=window_sizes.pop() or (-1, -1),
+                    doc_segments=self.use_doc_segments,
+                )
 
-    # Split counts for FA2 DCP context attention. num_prefill_* tracks
-    # context-bearing extend rows; pure prefills do not attend to DCP context.
-    num_decode_reqs: int = 0
-    num_prefill_reqs: int = 0
-    num_decode_tokens: int = 0
-    num_prefill_tokens: int = 0
+        # The AOT scheduler needs one sliding window for every layer.
+        # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
+        uses_fa3 = 3 in fa_versions
+        window_configs = _get_sliding_window_configs(vllm_config) if uses_fa3 else set()
+        self.aot_schedule: Final = uses_fa3 and len(window_configs) <= 1
+        self.aot_sliding_window: Final = next(iter(window_configs), None) or (-1, -1)
 
-    # Optional aot scheduling
-    scheduler_metadata: torch.Tensor | None = None
-    max_num_splits: int = 0
+        graph_schedule = self.use_full_cuda_graph and self.aot_schedule
+        self.max_num_splits_for_cuda_graph: Final = (
+            vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
+            if graph_schedule
+            else 0
+        )
+        # FA3 scheduler metadata: a tile-count semaphore plus four vectors per
+        # batch element, each padded to a multiple of four.
+        max_batch_size = max(max_num_reqs, self.max_cudagraph_size or 0)
+        self._scheduler_metadata_buffer: Final = (
+            torch.zeros(
+                1 + round_up(max_batch_size, 4) * 4, dtype=torch.int32, device=device
+            )
+            if graph_schedule
+            else None
+        )
 
-    causal: bool | torch.Tensor = True
+        self._dcp_context_kv_lens_buffer: Final = (
+            torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+            if self.dcp_world_size > 1
+            else None
+        )
 
-    # PrefixLM bidirectional range containing each scheduled query token.
-    # Shape: (num_actual_tokens, 2) int32, absolute [start, end] bounds;
-    # (-1, -1) for query tokens outside every multimodal range.
-    mm_prefix_query_range_tensor: torch.Tensor | None = None
+        self.rswa_window: Final = model_config.rswa_window
+        self._rswa_prefix_lens_buffer: Final = (
+            torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+            if self.rswa_window is not None
+            else None
+        )
+        self._rswa_window_tensor: Final = (
+            torch.tensor([self.rswa_window], dtype=torch.int32, device=device)
+            if self.rswa_window is not None
+            else None
+        )
 
-    # Reference Sliding Window Attention (R-SWA) fields.
-    # rswa_prefix_lens:  per-request prompt lengths [num_reqs], int32, CUDA.
-    # rswa_window:       sliding window size (scalar int, for logic checks).
-    # rswa_window_tensor: [1] int32 CUDA tensor — pre-allocated in build() so
-    #   no CPU→CUDA copy is needed inside forward() during CUDA graph capture.
-    # Only populated when the model uses R-SWA (Unlimited-OCR).
-    rswa_prefix_lens: torch.Tensor | None = None
-    rswa_window: int | None = None
-    rswa_window_tensor: torch.Tensor | None = None
+        self._mm_prefix_query_ranges: Final = (
+            CpuGpuBuffer(
+                scheduler_config.max_num_batched_tokens,
+                2,
+                dtype=torch.int32,
+                device=device,
+                pin_memory=PIN_MEMORY,
+            )
+            if model_config.is_mm_prefix_lm and not self.use_doc_segments
+            else None
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # FA2 graphs captured at max_query_len=1 use packed-GQA handling that
+        # does not fit mixed batches, so FA2 drops to FULL_AND_PIECEWISE.
+        if get_flash_attn_version() in (3, 4) or current_platform.is_xpu():
+            return AttentionCGSupport.ALWAYS
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        # DCP's host-side context decisions are not refreshed between replays.
+        return self.dcp_world_size == 1
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        if self.use_doc_segments and (segments := build_doc_range_segments(cm)):
+            cm = segments
+        num_reqs = cm.num_reqs
+        self.num_actual_tokens = cm.num_actual_tokens
+        self.max_query_len = cm.max_query_len
+        self.query_start_loc = cm.query_start_loc
+        self.max_seq_len = (
+            self.vllm_config.model_config.max_model_len
+            if envs.VLLM_BATCH_INVARIANT
+            else cm.max_seq_len
+        )
+        self.seq_lens = cm.seq_lens
+        self.block_table = cm.block_table_tensor
+        self.slot_mapping = cm.slot_mapping
+        self.causal = cm.causal
+        if isinstance(self.causal, torch.Tensor) and self.causal.dtype != torch.int32:
+            raise ValueError(
+                f"Per-request causal tensor must be int32, got {self.causal.dtype}. "
+                "Casting here would allocate a fresh tensor every step and "
+                "break FULL CUDA graph replay; allocate the buffer as int32."
+            )
+        aot_schedule = self.aot_schedule and not envs.VLLM_BATCH_INVARIANT
+
+        # Splits size the intermediate buffers, so bound them only under graphs.
+        self.max_num_splits = 0
+        if (
+            self.use_full_cuda_graph
+            and self.max_cudagraph_size is not None
+            and self.num_actual_tokens <= self.max_cudagraph_size
+        ):
+            self.max_num_splits = self.max_num_splits_for_cuda_graph
+        if envs.VLLM_BATCH_INVARIANT:
+            self.max_num_splits = 1
+
+        self.max_dcp_context_kv_len = 0
+        self.dcp_context_kv_lens = None
+        self.num_decode_reqs = 0
+        self.num_prefill_reqs = 0
+        self.num_decode_tokens = 0
+        self.num_prefill_tokens = 0
+        if self.dcp_world_size > 1:
+            self._prepare_dcp(cm, aot_schedule)
+        else:
+            self.scheduler_metadata = self._schedule(
+                aot_schedule,
+                num_reqs,
+                self.seq_lens,
+                self.max_seq_len,
+                self.causal,
+            )
+
+        self.mm_prefix_query_range_tensor = None
+        ranges = self._mm_prefix_query_ranges
+        if cm.mm_req_doc_ranges is not None and ranges is not None:
+            # The upper bound is exact for the prefill rows that hold ranges.
+            assert cm.seq_lens_cpu_upper_bound is not None, (
+                "mm_prefix requires seq_lens_cpu_upper_bound"
+            )
+            num_mm_tokens = fill_mm_prefix_query_ranges(
+                ranges.np,
+                cm.mm_req_doc_ranges,
+                cm.query_start_loc_cpu,
+                cm.seq_lens_cpu_upper_bound,
+            )
+            if num_mm_tokens > 0:
+                self.mm_prefix_query_range_tensor = ranges.copy_to_gpu(num_mm_tokens)
+
+        self.rswa_prefix_lens = None
+        if self.rswa_window is not None and cm.rswa_prefix_lens is not None:
+            assert self._rswa_prefix_lens_buffer is not None
+            self.rswa_prefix_lens = self._rswa_prefix_lens_buffer[:num_reqs]
+            self.rswa_prefix_lens.copy_(
+                cm.rswa_prefix_lens[:num_reqs], non_blocking=True
+            )
+
+    def _prepare_dcp(self, cm: CommonAttentionMetadata, aot_schedule: bool) -> None:
+        num_reqs = cm.num_reqs
+        query_lens = self.query_start_loc[1:] - self.query_start_loc[:-1]
+        local_context_kv_lens = get_dcp_local_seq_lens(
+            self.seq_lens - query_lens,
+            self.dcp_world_size,
+            self.dcp_rank,
+            self.cp_kv_cache_interleave_size,
+        )
+        assert self._dcp_context_kv_lens_buffer is not None
+        self._dcp_context_kv_lens_buffer[:num_reqs] = local_context_kv_lens
+        self._dcp_context_kv_lens_buffer[num_reqs:] = 0
+        self.dcp_context_kv_lens = self._dcp_context_kv_lens_buffer[:num_reqs]
+
+        skip_context = False
+        if cm.seq_lens_cpu_upper_bound is not None:
+            query_lens_cpu = (
+                cm.query_start_loc_cpu[1 : num_reqs + 1]
+                - cm.query_start_loc_cpu[:num_reqs]
+            )
+            skip_context = should_skip_dcp_context_attention(
+                cm.seq_lens_cpu_upper_bound[:num_reqs] - query_lens_cpu
+            )
+        if self.max_query_len > 1:
+            (
+                self.num_decode_reqs,
+                self.num_prefill_reqs,
+                self.num_decode_tokens,
+                self.num_prefill_tokens,
+            ) = split_dcp_context_queries(
+                cm.query_start_loc_cpu,
+                cm.seq_lens_cpu_upper_bound,
+                self.max_query_len,
+                self.num_actual_tokens,
+            )
+        self.scheduler_metadata = None
+        if skip_context:
+            return
+        # After DCP distribution no rank holds more than ceil(L / (N * I)) * I
+        # context tokens, which bounds the workspace without a host sync.
+        num_partitions = self.dcp_world_size * self.cp_kv_cache_interleave_size
+        self.max_dcp_context_kv_len = (
+            cdiv(self.max_seq_len, num_partitions) * self.cp_kv_cache_interleave_size
+        )
+        self.scheduler_metadata = self._schedule(
+            aot_schedule,
+            num_reqs,
+            self.dcp_context_kv_lens,
+            self.max_dcp_context_kv_len,
+            False,
+        )
+
+    def _schedule(
+        self,
+        aot_schedule: bool,
+        batch_size: int,
+        seqlens: torch.Tensor,
+        max_seq_len: int,
+        causal: bool | torch.Tensor,
+    ) -> torch.Tensor | None:
+        if not aot_schedule:
+            return None
+        spec = self.kv_cache_spec
+        assert isinstance(spec, AttentionSpec)
+        qkv_dtype = (
+            current_platform.fp8_dtype()
+            if is_quantized_kv_cache(self.vllm_config.cache_config.cache_dtype)
+            else spec.dtype
+        )
+        scheduler_metadata = get_scheduler_metadata(
+            batch_size=batch_size,
+            max_seqlen_q=self.max_query_len,
+            max_seqlen_k=max_seq_len,
+            num_heads_q=self.num_heads_q * self.dcp_world_size,
+            num_heads_kv=spec.num_kv_heads,
+            headdim=spec.head_size,
+            cache_seqlens=seqlens,
+            qkv_dtype=qkv_dtype,
+            cu_seqlens_q=self.query_start_loc,
+            page_size=spec.block_size,
+            causal=causal,
+            window_size=_maybe_symmetrize_window(self.aot_sliding_window, causal),
+            num_splits=self.max_num_splits,
+        )
+        buffer = self._scheduler_metadata_buffer
+        if buffer is None:
+            return scheduler_metadata
+        assert scheduler_metadata is not None
+        n = scheduler_metadata.shape[0]
+        buffer[:n] = scheduler_metadata
+        # Stale entries past n would let thread blocks overwrite the output.
+        buffer[n:] = 0
+        return buffer[:n]
+
+    def update_draft_decode(self) -> None:
+        if self.scheduler_metadata is None:
+            return
+        self.scheduler_metadata = self._schedule(
+            True,
+            self.num_decode_reqs or self.seq_lens.shape[0],
+            self.seq_lens,
+            self.max_seq_len,
+            self.causal,
+        )
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        # NOTE(woosuk): With piecewise CUDA graphs this runs in eager mode, where
+        # even views and slices cost measurable CPU time. Keep the op count low
+        # and benchmark any change.
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError(
+                "fused output quantization is not supported for FlashAttention"
+            )
+        num_actual_tokens = self.num_actual_tokens
+        if impl.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
+            self._forward_encoder(
+                impl,
+                layer,
+                query[:num_actual_tokens],
+                key[:num_actual_tokens],
+                value[:num_actual_tokens],
+                output[:num_actual_tokens],
+            )
+            return
+
+        key_cache, value_cache = impl.split_kv_cache(layer.kv_cache)
+        descale_shape = (self.query_start_loc.shape[0] - 1, impl.num_kv_heads)
+        q_descale = (
+            impl.descale(layer._q_scale, layer._q_scale_float, descale_shape)
+            if impl.supports_quant_query_input
+            else None
+        )
+        k_descale = impl.descale(layer._k_scale, layer._k_scale_float, descale_shape)
+        v_descale = impl.descale(layer._v_scale, layer._v_scale_float, descale_shape)
+
+        if self.dcp_world_size > 1:
+            self._forward_dcp(
+                impl,
+                query[:num_actual_tokens],
+                key[:num_actual_tokens],
+                value[:num_actual_tokens],
+                key_cache,
+                value_cache,
+                output[:num_actual_tokens],
+                q_descale,
+                k_descale,
+                v_descale,
+            )
+            return
+
+        causal = self.causal
+        is_dynamic_causal = isinstance(causal, torch.Tensor)
+        # The layer's own window wins over the group's: one KV cache group can
+        # hold windowed and global layers, which its spec cannot describe.
+        window = _maybe_symmetrize_window(impl.sliding_window, causal)
+        sliding_window_size = list(window) if window is not None else None
+        fa_version = impl.vllm_flash_attn_version
+
+        mm_mask_mod = None
+        mm_aux = None
+        if (
+            self.mm_prefix_query_range_tensor is not None
+            and layer.use_mm_prefix
+            and not is_dynamic_causal
+            and causal is True
+            and fa_version == 4
+        ):
+            # Triton convention: 1 + window_size[0]; global layers have no window.
+            layer_window = impl.sliding_window
+            window_left = (
+                1 + layer_window[0]
+                if layer_window is not None and layer_window[0] >= 0
+                else None
+            )
+            clamp = (
+                window_left
+                if layer.mm_prefix_clamp_sliding_window and window_left is not None
+                else 0
+            )
+            mm_mask_mod = _make_mm_prefix_mask_mod(
+                sliding_window=clamp, sliding_window_left=window_left
+            )
+            mm_aux = [self.mm_prefix_query_range_tensor, self.query_start_loc]
+            # mm_prefix is (causal AND window) OR range, not a subset of causal,
+            # so FA's built-in causal and window masks must be off.
+            causal = False
+            sliding_window_size = None
+
+        # R-SWA as an exact token-level mask_mod: causal AND (kv < prefix_len OR
+        # q - kv < window). It supersedes the layer's sliding window.
+        rswa_mask_mod = None
+        rswa_aux = None
+        if (
+            self.rswa_prefix_lens is not None
+            and fa_version == 4
+            and not is_dynamic_causal
+        ):
+            rswa_mask_mod = _make_rswa_mask_mod()
+            rswa_aux = [self.rswa_prefix_lens, self._rswa_window_tensor]
+            sliding_window_size = None
+
+        dynamic_causal = None
+        if isinstance(causal, torch.Tensor):
+            if fa_version != 4 and not (current_platform.is_xpu() and fa_version == 2):
+                raise NotImplementedError(
+                    "Per-sequence causal requires FA4 or XPU FA2. "
+                    f"Current version: FA{fa_version}"
+                )
+            dynamic_causal = causal
+            causal = not (
+                sliding_window_size is not None and sliding_window_size[1] >= 0
+            )
+
+        _FA4_DENSE_ATTENTION_KERNEL(
+            q=query[:num_actual_tokens],
+            k=key_cache,
+            v=value_cache,
+            out=output[:num_actual_tokens],
+            cu_seqlens_q=self.query_start_loc,
+            max_seqlen_q=self.max_query_len,
+            seqused_k=self.seq_lens,
+            max_seqlen_k=self.max_seq_len,
+            softmax_scale=impl.scale,
+            causal=causal,
+            alibi_slopes=impl.alibi_slopes,
+            window_size=sliding_window_size,
+            block_table=self.block_table,
+            softcap=impl.logits_soft_cap,
+            scheduler_metadata=self.scheduler_metadata,
+            fa_version=fa_version,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            dynamic_causal=dynamic_causal,
+            num_splits=self.max_num_splits,
+            s_aux=impl.sinks,
+            mask_mod=rswa_mask_mod or mm_mask_mod,
+            aux_tensors=rswa_aux or mm_aux,
+        )
+
+    def _forward_dcp(
+        self,
+        impl: "FlashAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        q_descale: torch.Tensor | None,
+        k_descale: torch.Tensor | None,
+        v_descale: torch.Tensor | None,
+    ) -> None:
+        fa_version = impl.vllm_flash_attn_version
+        assert fa_version is not None, "FlashAttention version not detected."
+        cu_seqlens_q = self.query_start_loc
+        max_seqlen_q = self.max_query_len
+        sliding_window_size = (
+            list(impl.sliding_window) if impl.sliding_window is not None else None
+        )
+        query = query.contiguous()
+        if self.max_dcp_context_kv_len == 0:
+            flash_attn_varlen_func(
+                q=query,
+                k=key,
+                v=value,
+                out=output,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                cu_seqlens_k=cu_seqlens_q,
+                max_seqlen_k=max_seqlen_q,
+                softmax_scale=impl.scale,
+                causal=self.causal,
+                alibi_slopes=impl.alibi_slopes,
+                window_size=sliding_window_size,
+                softcap=impl.logits_soft_cap,
+                return_softmax_lse=True,
+                fa_version=fa_version,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                num_splits=self.max_num_splits,
+                s_aux=impl.sinks,
+            )
+            return
+
+        query_across_dcp = get_dcp_group().all_gather(query, dim=1)
+        n = query_across_dcp.shape[0]
+        num_reqs = cu_seqlens_q.shape[0] - 1
+        (dcp_context_out_workspace,) = current_workspace_manager().get_simultaneous(
+            (
+                (
+                    max(n, impl.dcp_max_num_tokens),
+                    impl.num_heads * self.dcp_world_size,
+                    output.shape[-1],
+                ),
+                impl.dcp_dtype,
+            ),
+        )
+        dcp_context_out = dcp_context_out_workspace[:n]
+        assert self.dcp_context_kv_lens is not None
+        if should_split_fa2_dcp_context_attention(
+            fa_version,
+            max_seqlen_q,
+            num_reqs,
+            self.num_decode_reqs,
+            self.num_prefill_reqs,
+        ):
+            # TODO: Remove this DCP + FA2 mixed decode/prefill workaround once
+            # FA4 supports this Qwen3.5 shape.
+            context_attn_out, context_lse = run_split_fa2_dcp_context_attention(
+                flash_attn_varlen_func,
+                query_across_dcp,
+                key_cache,
+                value_cache,
+                dcp_context_out,
+                cu_seqlens_q,
+                max_seqlen_q,
+                self.dcp_context_kv_lens,
+                self.max_dcp_context_kv_len,
+                impl.scale,
+                impl.alibi_slopes,
+                sliding_window_size,
+                self.block_table,
+                impl.logits_soft_cap,
+                fa_version,
+                q_descale,
+                k_descale,
+                v_descale,
+                self.max_num_splits,
+                impl.num_heads,
+                self.dcp_world_size,
+                self.num_decode_reqs,
+                self.num_prefill_reqs,
+                self.num_decode_tokens,
+                self.num_prefill_tokens,
+            )
+        else:
+            context_attn_out, context_lse = flash_attn_varlen_func(
+                q=query_across_dcp,
+                k=key_cache,
+                v=value_cache,
+                out=dcp_context_out,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                seqused_k=self.dcp_context_kv_lens,
+                max_seqlen_k=self.max_dcp_context_kv_len,
+                softmax_scale=impl.scale,
+                causal=False,
+                alibi_slopes=impl.alibi_slopes,
+                window_size=sliding_window_size,
+                block_table=self.block_table,
+                softcap=impl.logits_soft_cap,
+                return_softmax_lse=True,
+                scheduler_metadata=self.scheduler_metadata,
+                fa_version=fa_version,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                num_splits=self.max_num_splits,
+            )
+        # FA returns LSE as [H, B]; the DCP combine wants [B, H].
+        context_attn_out_cor, context_lse_cor = impl.dcp_combine(
+            context_attn_out,
+            context_lse.transpose(0, 1),
+            get_dcp_group(),
+            return_lse=True,
+        )
+        context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
+
+        # Include sinks only in the new-token partition so the merged
+        # softmax denominator counts each sink once.
+        query_attn_out, query_lse = flash_attn_varlen_func(
+            q=query,
+            k=key,
+            v=value,
+            out=output,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            cu_seqlens_k=cu_seqlens_q,
+            max_seqlen_k=max_seqlen_q,
+            softmax_scale=impl.scale,
+            causal=self.causal,
+            alibi_slopes=impl.alibi_slopes,
+            window_size=sliding_window_size,
+            softcap=impl.logits_soft_cap,
+            return_softmax_lse=True,
+            fa_version=fa_version,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            num_splits=self.max_num_splits,
+            s_aux=impl.sinks,
+        )
+        assert context_attn_out_cor.shape == query_attn_out.shape
+        assert context_lse_cor.shape == query_lse.shape
+        merge_attn_states(
+            output, context_attn_out_cor, context_lse_cor, query_attn_out, query_lse
+        )
+
+    def _forward_encoder(
+        self,
+        impl: "FlashAttentionImpl",
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        """Bidirectional attention over this step's Q, K and V, without a cache."""
+        assert impl.vllm_flash_attn_version is not None, (
+            "FlashAttention version not detected."
+        )
+        if is_quantized_kv_cache(impl.kv_cache_dtype):
+            raise NotImplementedError(
+                "quantization is not supported for encoder attention"
+            )
+        descale_shape = (self.query_start_loc.shape[0] - 1, impl.num_kv_heads)
+        flash_attn_varlen_func(
+            q=query,
+            k=key,
+            v=value,
+            out=output,
+            cu_seqlens_q=self.query_start_loc,
+            cu_seqlens_k=self.query_start_loc,
+            max_seqlen_q=self.max_query_len,
+            max_seqlen_k=self.max_query_len,
+            softmax_scale=impl.scale,
+            causal=False,
+            alibi_slopes=impl.alibi_slopes,
+            window_size=list(impl.sliding_window)
+            if impl.sliding_window is not None
+            else None,
+            softcap=impl.logits_soft_cap,
+            fa_version=impl.vllm_flash_attn_version,
+            q_descale=layer._q_scale.expand(descale_shape)
+            if impl.supports_quant_query_input
+            else None,
+            k_descale=layer._k_scale.expand(descale_shape),
+            v_descale=layer._v_scale.expand(descale_shape),
+            num_splits=1 if envs.VLLM_BATCH_INVARIANT else 0,
+            s_aux=impl.sinks,
+        )
 
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
 ) -> set[tuple[int, int] | None]:
-    """Get the set of all sliding window configs used in the model.
-
-    Only inspects FlashAttentionImpl layers, including implementations wrapped
-    by a composite backend. Other backends (e.g. TurboQuant, MLA) use their own
-    metadata builders and are skipped.
-    """
+    """The sliding window configs of every FlashAttention layer in the model,
+    including implementations wrapped by a composite backend."""
     sliding_window_configs: set[tuple[int, int] | None] = set()
     layers = get_layers_from_vllm_config(vllm_config, Attention)
     for layer in layers.values():
@@ -715,486 +1321,9 @@ def _maybe_symmetrize_window(
     return window
 
 
-class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
-    # FA3/FA4:
-    # Supports full cudagraphs for all cases.
-    #
-    # FA2:
-    # For FA2, a graph is captured with max_query_len=1, (which is what we
-    # capture by default for num_tokens <= max_num_seqs when there is no
-    # spec-decode) then these graphs will not work for mixed prefill-decode
-    # (unlike FA3). This is due to special max_query_len=1 packed-GQA handling
-    # in FA2.
-    # In summary if we are running with spec decodes the graphs would
-    # work for mixed prefill-decode and uniform-decode. But for non-spec decodes
-    # the graphs would not work for mixed prefill-decode; sorta the inverse
-    # of UNIFORM_SINGLE_TOKEN_DECODE.
-    # There's probably a better way to describe this using `AttentionCGSupport`
-    # but for now just set it to `UNIFORM_BATCH` to get use to drop down
-    # to FULL_AND_PIECEWISE.
-    # TODO(luka, lucas): audit FA2 as part of:
-    #  https://github.com/vllm-project/vllm/issues/22945
-    _cudagraph_support = (
-        AttentionCGSupport.ALWAYS
-        if get_flash_attn_version() in (3, 4) or current_platform.is_xpu()
-        else AttentionCGSupport.UNIFORM_BATCH
-    )
-    supports_update_block_table: bool = True
-
-    @classmethod
-    def get_cudagraph_support(
-        cls,
-        vllm_config: "VllmConfig",
-        kv_cache_spec: "KVCacheSpec",
-    ) -> AttentionCGSupport:
-        return cls._cudagraph_support
-
-    def _get_scheduler_metadata(
-        self,
-        *,
-        aot_schedule: bool,
-        batch_size: int,
-        cu_query_lens: torch.Tensor,
-        max_query_len: int,
-        seqlens: torch.Tensor,
-        max_seq_len: int,
-        causal: bool | torch.Tensor,
-        max_num_splits: int,
-    ) -> torch.Tensor | None:
-        if not aot_schedule:
-            return None
-
-        cache_dtype = self.cache_config.cache_dtype
-        if is_quantized_kv_cache(cache_dtype):
-            qkv_dtype = current_platform.fp8_dtype()
-        else:
-            qkv_dtype = self.kv_cache_dtype
-        return get_scheduler_metadata(
-            batch_size=batch_size,
-            max_seqlen_q=max_query_len,
-            max_seqlen_k=max_seq_len,
-            num_heads_q=self.num_heads_q * self.dcp_world_size,
-            num_heads_kv=self.num_heads_kv,
-            headdim=self.headdim,
-            cache_seqlens=seqlens,
-            qkv_dtype=qkv_dtype,
-            cu_seqlens_q=cu_query_lens,
-            page_size=self.block_size,
-            causal=causal,
-            window_size=_maybe_symmetrize_window(self.aot_sliding_window, causal),
-            num_splits=max_num_splits,
-        )
-
-    def _store_scheduler_metadata(
-        self, scheduler_metadata: torch.Tensor | None
-    ) -> torch.Tensor | None:
-        if self.use_full_cuda_graph and scheduler_metadata is not None:
-            n = scheduler_metadata.shape[0]
-            assert self.scheduler_metadata is not None
-            self.scheduler_metadata[:n] = scheduler_metadata
-            # NOTE(woosuk): We should zero out the rest of the scheduler
-            # metadata to guarantee the correctness. Otherwise, some thread
-            # blocks may use the invalid scheduler metadata and overwrite the
-            # output buffer.
-            self.scheduler_metadata[n:] = 0
-            return self.scheduler_metadata[:n]
-        return scheduler_metadata
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.model_config = vllm_config.model_config
-        self.parallel_config = vllm_config.parallel_config
-        self.cache_config = vllm_config.cache_config
-        self.compilation_config = vllm_config.compilation_config
-        self.attention_config = vllm_config.attention_config
-
-        self.num_heads_q = get_num_attention_heads_from_layers(
-            vllm_config, layer_names
-        ) or self.model_config.get_num_attention_heads(self.parallel_config)
-        self.num_heads_kv = kv_cache_spec.num_kv_heads
-        self.kv_cache_dtype = kv_cache_spec.dtype
-        self.headdim = kv_cache_spec.head_size
-        self.block_size = kv_cache_spec.block_size
-
-        self.max_num_splits = 0  # No upper bound on the number of splits.
-        # Use the FA versions the layers' impls run: they also account for
-        # softcap and sinks, which can keep a layer on FA3.
-        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
-        fa_versions = {
-            impl.vllm_flash_attn_version
-            for layer in layers.values()
-            if (impl := find_attention_impl_variant(layer.impl, FlashAttentionImpl))
-            is not None
-        }
-        if not fa_versions:  # No registered layers, e.g. in unit tests.
-            fa_versions = {
-                get_flash_attn_version(
-                    head_size=self.headdim,
-                    head_size_v=getattr(kv_cache_spec, "head_size_v", None),
-                    fp8_kv_cache=(
-                        kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
-                    ),
-                )
-            }
-        # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
-        self.aot_schedule = 3 in fa_versions
-
-        self.use_doc_segments = any(
-            getattr(layer, "doc_range_segments", False) for layer in layers.values()
-        )
-
-        if vllm_config.kernel_config.enable_jit_warmup and fa_versions == {4}:
-            window_sizes = {
-                getattr(layer.impl, "sliding_window", None) for layer in layers.values()
-            }
-            if len(window_sizes) == 1:
-                _FA4_DENSE_ATTENTION_KERNEL.register_warmup(
-                    vllm_config=vllm_config,
-                    kv_cache_spec=kv_cache_spec,
-                    num_qo_heads=self.num_heads_q,
-                    window_size=window_sizes.pop() or (-1, -1),
-                    doc_segments=self.use_doc_segments,
-                )
-
-        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
-            kv_cache_spec.dcp_sharded
-        )
-
-        # Fused draft decode reuses the captured metadata object across draft
-        # steps. For DCP, build-time host-side decisions such as
-        # skip_dcp_context_attention() can change the metadata shape/control
-        # path (for example max_dcp_context_kv_len), and those Python-side
-        # fields are not refreshed in-place between graph replays. Keep the
-        # fused path disabled until DCP gets a full replay-safe refresh model.
-        self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
-
-        self.cp_kv_cache_interleave_size = (
-            self.parallel_config.cp_kv_cache_interleave_size
-        )
-
-        self.use_full_cuda_graph = (
-            self.compilation_config.cudagraph_mode.has_full_cudagraphs()
-        )
-        self.max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
-
-        if self.use_full_cuda_graph and self.aot_schedule:
-            # FA3 scheduler_metadata size: 1 + round_up(batch_size, 4) * 4
-            # The +1 is for the tile_count_semaphore (synchronization).
-            # The 4 slots per batch element (num_prepare_batch_vectors) are:
-            #   prepare_varlen + dynamic_split + sort_batches + head_swizzle
-            # See: https://github.com/vllm-project/flash-attention/blob/5824e6e/hopper/flash_api.cpp#L664-L671
-            max_batch_size = max(
-                vllm_config.scheduler_config.max_num_seqs,
-                self.max_cudagraph_size or 0,
-            )
-            self.scheduler_metadata = torch.zeros(
-                1 + round_up(max_batch_size, 4) * 4,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            # When using cuda graph, we need to set the upper bound of the
-            # number of splits so that large enough intermediate buffers are
-            # pre-allocated during capture.
-            self.max_num_splits = (
-                self.attention_config.flash_attn_max_num_splits_for_cuda_graph
-            )
-
-        if self.dcp_world_size > 1:
-            max_num_reqs = vllm_config.scheduler_config.max_num_seqs
-            self._dcp_context_kv_lens = torch.zeros(
-                max_num_reqs,
-                dtype=torch.int32,
-                device=self.device,
-            )
-
-        # Sliding window size to be used with the AOT scheduler will be
-        # populated on first build() call.
-        self.aot_sliding_window: tuple[int, int] | None = None
-
-        # R-SWA: persistent CUDA-graph-safe buffers owned by this builder.
-        self.rswa_window: int | None = self.model_config.rswa_window
-        self.persistent_rswa_prefix_lens: torch.Tensor | None = None
-        self.persistent_rswa_window_tensor: torch.Tensor | None = None
-        if self.rswa_window is not None:
-            max_num_reqs = vllm_config.scheduler_config.max_num_seqs
-            self.persistent_rswa_prefix_lens = torch.zeros(
-                max_num_reqs, dtype=torch.int32, device=self.device
-            )
-            self.persistent_rswa_window_tensor = torch.tensor(
-                [self.rswa_window], dtype=torch.int32, device=self.device
-            )
-
-        # mm_prefix: persistent staging + device buffers owned by this builder,
-        # sized by scheduled query tokens so build() never allocates.
-        self.mm_prefix_query_ranges_cpu: torch.Tensor | None = None
-        self.mm_prefix_query_ranges_np: np.ndarray | None = None
-        self.mm_prefix_query_ranges_gpu: torch.Tensor | None = None
-        if self.model_config.is_mm_prefix_lm and not self.use_doc_segments:
-            max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            self.mm_prefix_query_ranges_cpu = torch.empty(
-                (max_num_tokens, 2), dtype=torch.int32, pin_memory=PIN_MEMORY
-            )
-            self.mm_prefix_query_ranges_np = self.mm_prefix_query_ranges_cpu.numpy()
-            self.mm_prefix_query_ranges_gpu = torch.empty(
-                (max_num_tokens, 2), dtype=torch.int32, device=self.device
-            )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> FlashAttentionMetadata:
-        """fast_build disables AOT scheduling, used when there will be few
-        iterations i.e. spec-decode
-        """
-        if self.use_doc_segments and (
-            segments := build_doc_range_segments(common_attn_metadata)
-        ):
-            common_attn_metadata = segments
-        num_reqs = common_attn_metadata.num_reqs
-        num_actual_tokens = common_attn_metadata.num_actual_tokens
-        max_query_len = common_attn_metadata.max_query_len
-        max_seq_len = common_attn_metadata.max_seq_len
-        if envs.VLLM_BATCH_INVARIANT:
-            max_seq_len = self.model_config.max_model_len
-        query_start_loc = common_attn_metadata.query_start_loc
-        seq_lens = common_attn_metadata.seq_lens
-        block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
-        causal = common_attn_metadata.causal
-
-        # Disable AOT schedule for spec-decode proposer (not worth the overhead)
-        # and for batch invariance (schedule varies with max_seqlen_q/k).
-        aot_schedule = (
-            self.aot_schedule and not fast_build and not envs.VLLM_BATCH_INVARIANT
-        )
-
-        if self.aot_sliding_window is None:
-            self.aot_sliding_window = (-1, -1)
-            # For the AOT scheduler we need the sliding window value to be
-            # constant for all layers to. We have to populate this on the first
-            # build() call so the layers are constructed (cannot populate)
-            # in __init__.
-            if aot_schedule:
-                sliding_window_configs = _get_sliding_window_configs(self.vllm_config)
-                if len(sliding_window_configs) == 1:
-                    sliding_window_config = sliding_window_configs.pop()
-                    if sliding_window_config is not None:
-                        self.aot_sliding_window = sliding_window_config
-                elif len(sliding_window_configs) > 1:
-                    self.aot_schedule = False
-                    aot_schedule = False
-
-        max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
-        if (
-            self.use_full_cuda_graph
-            and self.max_cudagraph_size is not None
-            and num_actual_tokens <= self.max_cudagraph_size
-        ):
-            # NOTE(woosuk): Setting num_splits > 1 may increase the memory
-            # usage, because the intermediate buffers of size [num_splits,
-            # num_heads, num_tokens, head_size] are allocated. Therefore,
-            # we only set num_splits when using cuda graphs.
-            max_num_splits = self.max_num_splits
-
-        if envs.VLLM_BATCH_INVARIANT:
-            max_num_splits = 1
-
-        max_dcp_context_kv_len = 0
-        dcp_context_kv_lens = None
-        num_decode_reqs = 0
-        num_prefill_reqs = 0
-        num_decode_tokens = 0
-        num_prefill_tokens = 0
-
-        if self.dcp_world_size > 1:
-            query_lens = query_start_loc[1:] - query_start_loc[:-1]
-            context_kv_lens = seq_lens - query_lens
-            local_context_kv_lens = get_dcp_local_seq_lens(
-                context_kv_lens,
-                self.dcp_world_size,
-                self.dcp_rank,
-                self.cp_kv_cache_interleave_size,
-            )
-            self._dcp_context_kv_lens[:num_reqs] = local_context_kv_lens
-            self._dcp_context_kv_lens[num_reqs:] = 0
-            dcp_context_kv_lens = self._dcp_context_kv_lens[:num_reqs]
-
-            skip_dcp_context_attention = False
-            if common_attn_metadata.seq_lens_cpu_upper_bound is not None:
-                query_lens_cpu = (
-                    common_attn_metadata.query_start_loc_cpu[1 : num_reqs + 1]
-                    - common_attn_metadata.query_start_loc_cpu[:num_reqs]
-                )
-                context_kv_lens_cpu = (
-                    common_attn_metadata.seq_lens_cpu_upper_bound[:num_reqs]
-                    - query_lens_cpu
-                )
-                skip_dcp_context_attention = should_skip_dcp_context_attention(
-                    context_kv_lens_cpu
-                )
-
-            if max_query_len > 1:
-                (
-                    num_decode_reqs,
-                    num_prefill_reqs,
-                    num_decode_tokens,
-                    num_prefill_tokens,
-                ) = split_dcp_context_queries(
-                    common_attn_metadata.query_start_loc_cpu,
-                    common_attn_metadata.seq_lens_cpu_upper_bound,
-                    max_query_len,
-                    num_actual_tokens,
-                )
-
-            # After DCP distribution, the maximum number of tokens for any rank is
-            # ceil(L / (N * I)) * I, where L is max_seq_len, N is dcp_world_size,
-            # and I is cp_kv_cache_interleave_size.
-            # This eliminates GPU->CPU sync while minimizing workspace over-allocation.
-            if skip_dcp_context_attention:
-                max_dcp_context_kv_len = 0
-                scheduler_metadata = None
-            else:
-                num_partitions = self.dcp_world_size * self.cp_kv_cache_interleave_size
-                max_dcp_context_kv_len = (
-                    (max_seq_len + num_partitions - 1) // num_partitions
-                ) * self.cp_kv_cache_interleave_size
-
-                scheduler_metadata = self._get_scheduler_metadata(
-                    aot_schedule=aot_schedule,
-                    batch_size=num_reqs,
-                    cu_query_lens=query_start_loc,
-                    max_query_len=max_query_len,
-                    seqlens=dcp_context_kv_lens,
-                    max_seq_len=max_dcp_context_kv_len,
-                    causal=False,
-                    max_num_splits=max_num_splits,
-                )
-        else:
-            scheduler_metadata = self._get_scheduler_metadata(
-                aot_schedule=aot_schedule,
-                batch_size=num_reqs,
-                cu_query_lens=query_start_loc,
-                max_query_len=max_query_len,
-                seqlens=seq_lens,
-                max_seq_len=max_seq_len,
-                causal=causal,
-                max_num_splits=max_num_splits,
-            )
-        scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
-
-        if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
-            raise ValueError(
-                f"Per-request causal tensor must be int32, got {causal.dtype}. "
-                "Casting here would allocate a fresh tensor each build() and "
-                "break FULL CUDA graph replay; allocate the buffer as int32."
-            )
-
-        attn_metadata = FlashAttentionMetadata(
-            num_actual_tokens=num_actual_tokens,
-            max_query_len=max_query_len,
-            query_start_loc=query_start_loc,
-            max_seq_len=max_seq_len,
-            seq_lens=seq_lens,
-            block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
-            max_dcp_context_kv_len=max_dcp_context_kv_len,
-            dcp_context_kv_lens=dcp_context_kv_lens,
-            num_decode_reqs=num_decode_reqs,
-            num_prefill_reqs=num_prefill_reqs,
-            num_decode_tokens=num_decode_tokens,
-            num_prefill_tokens=num_prefill_tokens,
-            scheduler_metadata=scheduler_metadata,
-            max_num_splits=max_num_splits,
-            causal=causal,
-        )
-
-        # Compute mm_prefix range tensor if the batch contains
-        # multimodal tokens with bidirectional ranges.  Built for every FA
-        # group; Gemma4 nulls the field for its non-sliding layers.
-        mm_ranges = common_attn_metadata.mm_req_doc_ranges
-        if mm_ranges is not None and self.mm_prefix_query_ranges_np is not None:
-            # The upper bound is exact for prefill rows, which is where
-            # mm_prefix ranges live; decode rows only ever get an optimistic
-            # (larger) context, moving them further past every range.
-            assert common_attn_metadata.seq_lens_cpu_upper_bound is not None, (
-                "mm_prefix requires seq_lens_cpu_upper_bound"
-            )
-            num_mm_tokens = fill_mm_prefix_query_ranges(
-                self.mm_prefix_query_ranges_np,
-                mm_ranges,
-                common_attn_metadata.query_start_loc_cpu,
-                common_attn_metadata.seq_lens_cpu_upper_bound,
-            )
-            if num_mm_tokens > 0:
-                assert self.mm_prefix_query_ranges_cpu is not None
-                assert self.mm_prefix_query_ranges_gpu is not None
-                mm_query_ranges = self.mm_prefix_query_ranges_gpu[:num_mm_tokens]
-                mm_query_ranges.copy_(
-                    self.mm_prefix_query_ranges_cpu[:num_mm_tokens],
-                    non_blocking=True,
-                )
-                attn_metadata.mm_prefix_query_range_tensor = mm_query_ranges
-
-        # R-SWA: copy prefix lengths into persistent buffers (outside the
-        # compiled region) so forward() never allocates during CUDA graph
-        # capture.  rswa_window is a static model config scalar read here.
-        if (
-            self.rswa_window is not None
-            and common_attn_metadata.rswa_prefix_lens is not None
-        ):
-            assert self.persistent_rswa_prefix_lens is not None
-            assert self.persistent_rswa_window_tensor is not None
-            src = common_attn_metadata.rswa_prefix_lens
-            rswa_prefix_lens = self.persistent_rswa_prefix_lens[:num_reqs]
-            rswa_prefix_lens.copy_(src[:num_reqs], non_blocking=True)
-            attn_metadata.rswa_prefix_lens = rswa_prefix_lens
-            attn_metadata.rswa_window = self.rswa_window
-            attn_metadata.rswa_window_tensor = self.persistent_rswa_window_tensor
-
-        return attn_metadata
-
-    def update_block_table(
-        self,
-        metadata: FlashAttentionMetadata,
-        blk_table: torch.Tensor,
-        slot_mapping: torch.Tensor,
-    ) -> FlashAttentionMetadata:
-        new_metadata = copy.copy(metadata)
-        new_metadata.block_table = blk_table
-        new_metadata.slot_mapping = slot_mapping
-        return new_metadata
-
-    def update_draft_decode_metadata(self, metadata: FlashAttentionMetadata) -> None:
-        if metadata.scheduler_metadata is None:
-            return
-
-        num_reqs = metadata.num_decode_reqs or metadata.seq_lens.shape[0]
-
-        assert self.dcp_world_size == 1
-
-        scheduler_metadata = self._get_scheduler_metadata(
-            aot_schedule=True,
-            batch_size=num_reqs,
-            cu_query_lens=metadata.query_start_loc,
-            max_query_len=metadata.max_query_len,
-            seqlens=metadata.seq_lens,
-            max_seq_len=metadata.max_seq_len,
-            causal=metadata.causal,
-            max_num_splits=metadata.max_num_splits,
-        )
-
-        metadata.scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
-
-
 class FlashAttentionImpl(AttentionImpl):
+    """A FlashAttention layer's state derived from its `LayerConfig`."""
+
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
 
@@ -1216,9 +1345,11 @@ class FlashAttentionImpl(AttentionImpl):
         self.head_size = head_size
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
-        if alibi_slopes is not None:
-            alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32)
-        self.alibi_slopes = alibi_slopes
+        self.alibi_slopes = (
+            torch.tensor(alibi_slopes, dtype=torch.float32)
+            if alibi_slopes is not None
+            else None
+        )
         if sliding_window is None:
             self.sliding_window = (-1, -1)
         elif attn_type == AttentionType.ENCODER_ONLY:
@@ -1226,16 +1357,11 @@ class FlashAttentionImpl(AttentionImpl):
         else:
             self.sliding_window = (sliding_window - 1, 0)
         self.kv_cache_dtype = kv_cache_dtype
-        if logits_soft_cap is None:
-            # In flash-attn, setting logits_soft_cap as 0 means no soft cap.
-            logits_soft_cap = 0
-        self.logits_soft_cap = logits_soft_cap
+        # FlashAttention reads a soft cap of 0 as none.
+        self.logits_soft_cap = logits_soft_cap or 0
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
-
         self.attn_type = attn_type
-        vllm_config = get_current_vllm_config_or_none()
         self.vllm_flash_attn_version = get_flash_attn_version(
             requires_alibi=alibi_slopes is not None,
             head_size=head_size,
@@ -1244,11 +1370,8 @@ class FlashAttentionImpl(AttentionImpl):
             fp8_kv_cache=self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
         )
         logger.info_once(
-            "Using FlashAttention version %s",
-            self.vllm_flash_attn_version,
+            "Using FlashAttention version %s", self.vllm_flash_attn_version
         )
-        # Cache the batch invariant result for use in forward passes
-        self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
 
         if is_quantized_kv_cache(
             self.kv_cache_dtype
@@ -1293,22 +1416,38 @@ class FlashAttentionImpl(AttentionImpl):
                 "parallelism; use an unquantized KV cache."
             )
 
+        vllm_config = get_current_vllm_config_or_none()
         dcp_a2a = (
             vllm_config is not None
             and vllm_config.parallel_config.decode_context_parallel_size > 1
             and vllm_config.parallel_config.dcp_comm_backend == "a2a"
         )
         self.dcp_combine = dcp_a2a_lse_reduce if dcp_a2a else cp_lse_ag_out_rs
-
-        self._dcp_dtype: torch.dtype | None = None
-        self._dcp_max_num_tokens: int = 0
+        self.dcp_dtype: torch.dtype | None = None
+        self.dcp_max_num_tokens = 0
         if vllm_config is not None and self.dcp_world_size > 1:
-            self._dcp_dtype = vllm_config.model_config.dtype
-            self._dcp_max_num_tokens = (
+            self.dcp_dtype = vllm_config.model_config.dtype
+            self.dcp_max_num_tokens = (
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
 
-    def _descale(
+    def split_kv_cache(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The key and value caches, laid out for the FlashAttention kernels."""
+        # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        # FA3/4 use TMA, which needs 16-byte aligned strides even on size-1
+        # dims (e.g. num_kv_heads=1 under TP).
+        key_cache = canonicalize_singleton_dim_strides(key_cache)
+        value_cache = canonicalize_singleton_dim_strides(value_cache)
+        if is_quantized_kv_cache(self.kv_cache_dtype):
+            # Queries are quantized in the attention layer.
+            key_cache = key_cache.view(current_platform.fp8_dtype())
+            value_cache = value_cache.view(current_platform.fp8_dtype())
+        return key_cache, value_cache
+
+    def descale(
         self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
     ) -> torch.Tensor | None:
         # FA4 reads a missing descale as 1.0. Except on the SM90 native FP8 path
@@ -1324,253 +1463,9 @@ class FlashAttentionImpl(AttentionImpl):
             and scale_float == 1.0
         ):
             return None
-        # A (1, 1) expanded view (one sequence, one KV head per rank) counts
-        # as contiguous, so FA4 skips its copy and its CuTe layout check then
-        # rejects the zero stride.
+        # FA4 skips its copy for a (1, 1) expanded view, whose zero stride its
+        # CuTe layout check then rejects.
         return canonicalize_singleton_dim_strides(scale.expand(shape))
-
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forward pass with FlashAttention.
-
-        Args:
-            layer: The attention layer, providing the q/k/v quantization scales.
-            query: shape = [num_tokens, num_heads, head_size]
-            key: shape = [num_tokens, num_kv_heads, head_size]
-            value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: shape =
-                [num_blocks, num_kv_heads, block_size, 2 * head_size]
-            attn_metadata: Metadata for attention.
-            output: Tensor that the attention result is written into.
-            output_scale: Scale for fused output quantization; not supported
-                by this backend.
-            output_block_scale: Block scale for fused output quantization;
-                not supported by this backend.
-
-        Returns:
-            shape = [num_tokens, num_heads * head_size]
-        NOTE: FP8 quantization, flash-attn expect the size of
-              {q,k,v}_descale to be (num_sequences, num_kv_heads).
-              We use torch's .expand() to avoid duplicating values
-
-        """
-        assert self.vllm_flash_attn_version is not None, (
-            "FlashAttention version not detected."
-        )
-
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError(
-                "fused output quantization is not yet supported for FlashAttentionImpl"
-            )
-
-        if attn_metadata is None:
-            # Profiling run.
-            return output.fill_(0)
-
-        attn_type = self.attn_type
-
-        # IMPORTANT!
-        # NOTE(woosuk): With piece-wise CUDA graphs, this method is executed in
-        # eager-mode PyTorch. Thus, we need to be careful about any CPU overhead
-        # in this method. For example, `view` and `slice` (or `[:n]`) operations
-        # are surprisingly slow even in the case they do not invoke any GPU ops.
-        # Minimize the PyTorch ops in this method as much as possible.
-        # Whenever making a change in this method, please benchmark the
-        # performance to make sure it does not introduce any overhead.
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        # Handle encoder attention differently - no KV cache needed
-        if attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
-            # For encoder attention,
-            # we use direct Q, K, V tensors without caching
-            return self._forward_encoder_attention(
-                query[:num_actual_tokens],
-                key[:num_actual_tokens],
-                value[:num_actual_tokens],
-                output[:num_actual_tokens],
-                attn_metadata,
-                layer,
-            )
-
-        # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        # Fix degenerate strides on size-1 dims (e.g. num_kv_heads=1 with TP).
-        # FA3/4 on H100+ uses TMA, which requires ≥16-byte stride alignment.
-        # See vllm.utils.torch_utils.canonicalize_singleton_dim_strides.
-        fixed_k = canonicalize_singleton_dim_strides(key_cache)
-        fixed_v = canonicalize_singleton_dim_strides(value_cache)
-        if fixed_k is not key_cache or fixed_v is not value_cache:
-            logger.debug(
-                "Canonicalized degenerate KV cache strides (FlashAttention): "
-                "shape=%s, key strides before=%s after=%s, "
-                "value strides before=%s after=%s",
-                key_cache.shape,
-                key_cache.stride(),
-                fixed_k.stride(),
-                value_cache.stride(),
-                fixed_v.stride(),
-            )
-        key_cache, value_cache = fixed_k, fixed_v
-
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            # queries are quantized in the attention layer
-            key_cache = key_cache.view(current_platform.fp8_dtype())
-            value_cache = value_cache.view(current_platform.fp8_dtype())
-
-        cu_seqlens_q = attn_metadata.query_start_loc
-        seqused_k = attn_metadata.seq_lens
-        max_seqlen_q = attn_metadata.max_query_len
-        max_seqlen_k = attn_metadata.max_seq_len
-        block_table = attn_metadata.block_table
-        scheduler_metadata = attn_metadata.scheduler_metadata
-
-        descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
-        q_descale = (
-            self._descale(layer._q_scale, layer._q_scale_float, descale_shape)
-            if self.supports_quant_query_input
-            else None
-        )
-        k_descale = self._descale(layer._k_scale, layer._k_scale_float, descale_shape)
-        v_descale = self._descale(layer._v_scale, layer._v_scale_float, descale_shape)
-
-        if self.dcp_world_size > 1:
-            self._forward_with_dcp(
-                query[:num_actual_tokens],
-                key[:num_actual_tokens],
-                value[:num_actual_tokens],
-                key_cache,
-                value_cache,
-                output[:num_actual_tokens],
-                attn_metadata,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
-            )
-            return output
-        else:
-            causal = attn_metadata.causal
-            is_dynamic_causal = isinstance(causal, torch.Tensor)
-
-            # The layer's own window wins over the group's: one KV cache
-            # group can hold both windowed and global layers (e.g. Gemma-3
-            # with the hybrid KV cache manager disabled), and the group spec
-            # cannot describe both.
-            window = _maybe_symmetrize_window(self.sliding_window, causal)
-            sliding_window_size: list[int] | None = (
-                list(window) if window is not None else None
-            )
-
-            mm_prefix_query_ranges = attn_metadata.mm_prefix_query_range_tensor
-            mm_mask_mod = None
-            mm_aux = None
-            if (
-                mm_prefix_query_ranges is not None
-                and not is_dynamic_causal
-                and causal is True
-                and self.vllm_flash_attn_version == 4
-            ):
-                # Triton convention: 1 + window_size[0]. Global layers store
-                # (-1, -1) → sw stays None.
-                layer_window = self.sliding_window
-                sw_val = (
-                    1 + layer_window[0]
-                    if layer_window is not None and layer_window[0] >= 0
-                    else None
-                )
-                # Gemma4: also clamp the bidirectional block to the
-                # sliding window when the layer opts in
-                # (mm_prefix_clamp_sliding_window flag from PR #47217).
-                mm_clamp_sw = 0
-                if (
-                    getattr(layer, "mm_prefix_clamp_sliding_window", False)
-                    and sw_val is not None
-                ):
-                    mm_clamp_sw = sw_val
-                mm_mask_mod = _make_mm_prefix_mask_mod(
-                    sliding_window=mm_clamp_sw,
-                    sliding_window_left=sw_val,
-                )
-                mm_aux = [mm_prefix_query_ranges, attn_metadata.query_start_loc]
-                # mm_prefix is (causal ∧ window) ∨ bidirectional-range —
-                # not ⊆ causal. FA #155 stopped auto-clearing causal/local
-                # when mask_mod is set, so the caller must disable them or
-                # the built-in causal path shorts out / clips the mask_mod.
-                causal = False
-                sliding_window_size = None
-
-            # R-SWA: use CuTE-DSL mask_mod on FA4 for exact token-level
-            # mask without block-size approximation.  The mask_mod encodes
-            # "causal AND (kv < prefix_len OR q - kv < rswa_window)", which
-            # supersedes any FA-layer sliding_window_size parameter.
-            rswa_mask_mod_fn = None
-            rswa_aux = None
-            if (
-                attn_metadata.rswa_prefix_lens is not None
-                and self.vllm_flash_attn_version == 4
-                and not is_dynamic_causal
-            ):
-                rswa_mask_mod_fn = _make_rswa_mask_mod()
-                rswa_aux = [
-                    attn_metadata.rswa_prefix_lens.to(torch.int32),
-                    attn_metadata.rswa_window_tensor,  # pre-allocated CUDA tensor
-                ]
-                # mask_mod fully expresses R-SWA; disable FA's own window.
-                sliding_window_size = None
-
-            dynamic_causal = None
-            if isinstance(causal, torch.Tensor):
-                fa_version = self.vllm_flash_attn_version
-                if fa_version != 4 and not (
-                    current_platform.is_xpu() and fa_version == 2
-                ):
-                    raise NotImplementedError(
-                        "Per-sequence causal requires FA4 or XPU FA2. "
-                        f"Current version: FA{fa_version}"
-                    )
-                dynamic_causal = causal
-                has_window = (
-                    sliding_window_size is not None and sliding_window_size[1] >= 0
-                )
-                causal = not has_window
-
-            _FA4_DENSE_ATTENTION_KERNEL(
-                q=query[:num_actual_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=seqused_k,
-                max_seqlen_k=max_seqlen_k,
-                softmax_scale=self.scale,
-                causal=causal,
-                alibi_slopes=self.alibi_slopes,
-                window_size=sliding_window_size,
-                block_table=block_table,
-                softcap=self.logits_soft_cap,
-                scheduler_metadata=scheduler_metadata,
-                fa_version=self.vllm_flash_attn_version,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                dynamic_causal=dynamic_causal,
-                num_splits=attn_metadata.max_num_splits,
-                s_aux=self.sinks,
-                mask_mod=rswa_mask_mod_fn or mm_mask_mod,
-                aux_tensors=rswa_aux or mm_aux,
-            )
-            return output
 
     def do_kv_cache_update(
         self,
@@ -1581,22 +1476,11 @@ class FlashAttentionImpl(AttentionImpl):
         slot_mapping: torch.Tensor,
     ) -> None:
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
-            # For encoder attention,
-            # we use direct Q, K, V tensors without caching
             return
-
-        # Scatter write into the KV cache using slot_mapping indices.
-        # No TMA kernel is invoked here, so stride canonicalization is not needed.
         # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-
-        # Reshape the input keys and values and store them in the cache.
-        # Skip this if sharing KV cache with an earlier attention layer.
-        # NOTE(woosuk): Here, key and value are padded while slot_mapping is
-        # not padded. However, we don't need to do key[:num_actual_tokens]
-        # and value[:num_actual_tokens] because the reshape_and_cache_flash
-        # op uses the slot_mapping's shape to determine the number of
-        # actual tokens.
+        # key and value are padded; the kernel takes the token count from
+        # slot_mapping.
         reshape_and_cache_flash(
             key,
             value,
@@ -1607,257 +1491,6 @@ class FlashAttentionImpl(AttentionImpl):
             layer._k_scale,
             layer._v_scale,
         )
-
-    def _forward_with_dcp(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        key_cache: torch.Tensor,
-        value_cache: torch.Tensor,
-        output: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
-        q_descale: torch.Tensor | None = None,
-        k_descale: torch.Tensor | None = None,
-        v_descale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        assert self.vllm_flash_attn_version is not None, (
-            "FlashAttention version not detected."
-        )
-
-        cu_seqlens_q = attn_metadata.query_start_loc
-        max_seqlen_q = attn_metadata.max_query_len
-        block_table = attn_metadata.block_table
-
-        query = query.contiguous()
-        if attn_metadata.max_dcp_context_kv_len == 0:
-            flash_attn_varlen_func(
-                q=query,
-                k=key,
-                v=value,
-                out=output,
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                cu_seqlens_k=cu_seqlens_q,
-                max_seqlen_k=max_seqlen_q,
-                softmax_scale=self.scale,
-                causal=attn_metadata.causal,
-                alibi_slopes=self.alibi_slopes,
-                window_size=list(self.sliding_window)
-                if self.sliding_window is not None
-                else None,
-                softcap=self.logits_soft_cap,
-                return_softmax_lse=True,
-                fa_version=self.vllm_flash_attn_version,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                num_splits=attn_metadata.max_num_splits,
-                s_aux=self.sinks,
-            )
-            return output
-
-        query_across_dcp = get_dcp_group().all_gather(query, dim=1)
-        sliding_window_size = (
-            list(self.sliding_window) if self.sliding_window is not None else None
-        )
-        n = query_across_dcp.shape[0]
-        num_reqs = cu_seqlens_q.shape[0] - 1
-        num_decodes = attn_metadata.num_decode_reqs
-        num_context_prefills = attn_metadata.num_prefill_reqs
-        num_decode_tokens = attn_metadata.num_decode_tokens
-        num_context_prefill_tokens = attn_metadata.num_prefill_tokens
-        split_dcp_context = should_split_fa2_dcp_context_attention(
-            self.vllm_flash_attn_version,
-            max_seqlen_q,
-            num_reqs,
-            num_decodes,
-            num_context_prefills,
-        )
-        dcp_context_out_tokens = max(n, self._dcp_max_num_tokens)
-        dcp_context_out_spec = (
-            (
-                dcp_context_out_tokens,
-                self.num_heads * self.dcp_world_size,
-                output.shape[-1],
-            ),
-            self._dcp_dtype,
-        )
-        (dcp_context_out_workspace,) = current_workspace_manager().get_simultaneous(
-            dcp_context_out_spec,
-        )
-        dcp_context_out = dcp_context_out_workspace[:n]
-
-        if split_dcp_context:
-            # TODO: Remove this DCP + FA2 mixed decode/prefill workaround once
-            # FA4 supports this Qwen3.5 shape.
-            assert attn_metadata.dcp_context_kv_lens is not None
-            assert attn_metadata.max_dcp_context_kv_len is not None
-            assert self.vllm_flash_attn_version is not None
-            context_attn_out, context_lse = run_split_fa2_dcp_context_attention(
-                flash_attn_varlen_func,
-                query_across_dcp,
-                key_cache,
-                value_cache,
-                dcp_context_out,
-                cu_seqlens_q,
-                max_seqlen_q,
-                attn_metadata.dcp_context_kv_lens,
-                attn_metadata.max_dcp_context_kv_len,
-                self.scale,
-                self.alibi_slopes,
-                sliding_window_size,
-                block_table,
-                self.logits_soft_cap,
-                self.vllm_flash_attn_version,
-                q_descale,
-                k_descale,
-                v_descale,
-                attn_metadata.max_num_splits,
-                self.num_heads,
-                self.dcp_world_size,
-                num_decodes,
-                num_context_prefills,
-                num_decode_tokens,
-                num_context_prefill_tokens,
-            )
-        else:
-            context_attn_out, context_lse = flash_attn_varlen_func(
-                q=query_across_dcp,
-                k=key_cache,
-                v=value_cache,
-                out=dcp_context_out,
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=attn_metadata.dcp_context_kv_lens,
-                max_seqlen_k=attn_metadata.max_dcp_context_kv_len,
-                softmax_scale=self.scale,
-                causal=False,
-                alibi_slopes=self.alibi_slopes,
-                window_size=sliding_window_size,
-                block_table=block_table,
-                softcap=self.logits_soft_cap,
-                return_softmax_lse=True,
-                scheduler_metadata=attn_metadata.scheduler_metadata,
-                fa_version=self.vllm_flash_attn_version,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                num_splits=attn_metadata.max_num_splits,
-            )
-        # FA returns LSE in shape [ H, B ] but DCP combine wants [ B, H ]
-        context_attn_out_cor, context_lse_cor = self.dcp_combine(
-            context_attn_out,
-            context_lse.transpose(0, 1),
-            get_dcp_group(),
-            return_lse=True,
-        )
-        context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
-
-        # Include sinks only in the new-token partition so the merged
-        # softmax denominator counts each sink once.
-        query_attn_out, query_lse = flash_attn_varlen_func(
-            q=query,
-            k=key,
-            v=value,
-            out=output,
-            cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_q=max_seqlen_q,
-            cu_seqlens_k=cu_seqlens_q,
-            max_seqlen_k=max_seqlen_q,
-            softmax_scale=self.scale,
-            causal=attn_metadata.causal,
-            alibi_slopes=self.alibi_slopes,
-            window_size=sliding_window_size,
-            softcap=self.logits_soft_cap,
-            return_softmax_lse=True,
-            fa_version=self.vllm_flash_attn_version,
-            q_descale=q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
-            num_splits=attn_metadata.max_num_splits,
-            s_aux=self.sinks,
-        )
-        assert context_attn_out_cor.shape == query_attn_out.shape
-        assert context_lse_cor.shape == query_lse.shape
-        merge_attn_states(
-            output,
-            context_attn_out_cor,
-            context_lse_cor,
-            query_attn_out,
-            query_lse,
-        )
-
-    def _forward_encoder_attention(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        output: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
-        layer: torch.nn.Module,
-    ) -> torch.Tensor:
-        """Forward pass for encoder attention without KV cache.
-
-        Args:
-            query: shape = [num_encoder_tokens, num_heads, head_size]
-            key: shape = [num_encoder_tokens, num_kv_heads, head_size]
-            value: shape = [num_encoder_tokens, num_kv_heads, head_size]
-            output: shape = [num_encoder_tokens, num_heads, head_size]
-            attn_metadata: Encoder attention metadata
-            layer: The attention layer
-
-        """
-        assert self.vllm_flash_attn_version is not None, (
-            "FlashAttention version not detected."
-        )
-
-        # For encoder attention, process FP8 quantization if needed
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            raise NotImplementedError(
-                "quantization is not supported for encoder attention"
-            )
-
-        # Use encoder-specific metadata for sequence information
-        cu_seqlens_q = attn_metadata.query_start_loc
-        cu_seqlens_k = attn_metadata.query_start_loc
-        max_seqlen_q = attn_metadata.max_query_len
-        max_seqlen_k = attn_metadata.max_query_len
-
-        descale_shape = (
-            cu_seqlens_q.shape[0] - 1,  # type: ignore[union-attr]
-            self.num_kv_heads,
-        )
-
-        # Call flash attention directly on Q, K, V tensors
-        sliding_window_size = (
-            list(self.sliding_window) if self.sliding_window is not None else None
-        )
-        flash_attn_varlen_func(
-            q=query,
-            k=key,
-            v=value,
-            out=output,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            softmax_scale=self.scale,
-            causal=False,  # Encoder attention is bidirectional
-            alibi_slopes=self.alibi_slopes,
-            window_size=sliding_window_size,
-            softcap=self.logits_soft_cap,
-            fa_version=self.vllm_flash_attn_version,
-            q_descale=layer._q_scale.expand(descale_shape)  # type: ignore[operator]
-            if self.supports_quant_query_input
-            else None,
-            k_descale=layer._k_scale.expand(descale_shape),  # type: ignore[operator]
-            v_descale=layer._v_scale.expand(descale_shape),  # type: ignore[operator]
-            num_splits=1 if self.batch_invariant_enabled else 0,
-            s_aux=self.sinks,
-        )
-
-        return output
 
 
 @functools.cache

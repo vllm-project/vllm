@@ -39,7 +39,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.utils.torch_version import is_torch_equal_or_newer
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -617,7 +617,7 @@ class NemotronLabsDiffusionModelState(ModelState):
             self._causal_buf[actual_num_reqs:num_reqs] = False
         causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
 
-        return build_attn_metadata(
+        return prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Step5 routing, cache scales, and request-safe PrimTS adapter bindings."""
 
-from typing import Any, cast
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,7 +13,6 @@ from vllm.models.step5.nvidia.prims_ts import (
     uses_prims_ts_attention,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 
 
 @pytest.fixture
@@ -34,8 +33,9 @@ def _metadata(capacity, live, query_len, device="cpu"):
     lengths[live:] = 0
     slots = torch.arange(capacity * query_len, device=device, dtype=torch.int64)
     slots[live * query_len :] = -1
-    metadata = FlashAttentionMetadata(
+    return SimpleNamespace(
         num_actual_tokens=capacity * query_len,
+        num_actual_reqs=capacity,
         max_query_len=query_len,
         query_start_loc=offsets,
         max_seq_len=64,
@@ -43,9 +43,6 @@ def _metadata(capacity, live, query_len, device="cpu"):
         block_table=torch.zeros((capacity, 2), device=device, dtype=torch.int32),
         slot_mapping=slots,
     )
-    # Step5 builders attach the live request count to FlashAttention metadata.
-    cast(Any, metadata).num_actual_reqs = capacity
-    return metadata
 
 
 @pytest.mark.parametrize(

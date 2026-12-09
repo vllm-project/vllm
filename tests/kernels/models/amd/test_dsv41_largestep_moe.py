@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from tests.kernels.models.amd import dsv41_largestep_reference as R
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.platforms import current_platform
 
 E, TOPK, HID = R.EXPERTS, R.TOPK, R.HIDDEN
@@ -478,7 +479,7 @@ def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
     hook = LargeStepHook.__new__(LargeStepHook)
     hook._layer = lambda: layer
     fc = ForwardContext.__new__(ForwardContext)
-    fc.attn_metadata = {"l.swa": swa}  # type: ignore[dict-item]
+    fc.attn_backends = legacy_attn_backends({"l.swa": swa})  # type: ignore[dict-item]
     fc.cudagraph_runtime_mode = CUDAGraphMode.FULL
     x = torch.empty(rows, 8, dtype=torch.bfloat16)
     with override_forward_context(fc):

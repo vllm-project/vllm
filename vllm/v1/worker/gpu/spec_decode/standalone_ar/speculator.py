@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -13,6 +12,7 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
@@ -135,7 +135,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
@@ -144,7 +144,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         num_tokens = input_ids.shape[0]
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
-            attn_metadata,
+            attn_backends,
             self.vllm_config,
             num_tokens=num_tokens,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
@@ -189,7 +189,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         self,
         num_reqs: int,
         num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
@@ -199,7 +199,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         hidden_states = self._run_model(
             self.expanded_input_ids[:num_tokens],
             self.expanded_positions[:num_tokens],
-            attn_metadata,
+            attn_backends,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
@@ -253,7 +253,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         self,
         num_reqs: int,
         num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
@@ -262,7 +262,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         hidden_states = self._run_model(
             self.input_buffers.input_ids[:num_tokens_padded],
             self.input_buffers.positions[:num_tokens_padded],
-            attn_metadata,
+            attn_backends,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
@@ -300,7 +300,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         last_hidden_states: torch.Tensor,  # unused
         aux_hidden_states: list[torch.Tensor] | None,  # unused
@@ -406,7 +406,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 num_tokens,
                 out=self.expanded_slot_mappings,
             )
-            prefill_attn_md = self._build_attn_metadata(
+            prefill_attn_backends = self._prepare_attn_backends(
                 num_reqs=num_reqs,
                 batch_desc=prefill_batch_desc,
                 query_start_loc_np=query_start_loc_cpu,
@@ -426,7 +426,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 self._prefill(
                     prefill_batch_desc.num_reqs or num_reqs,
                     prefill_batch_desc.num_tokens,
-                    prefill_attn_md,
+                    prefill_attn_backends,
                     prefill_slot_maps_by_layer,
                     num_tokens_across_dp,
                     prefill_batch_desc.cg_mode,

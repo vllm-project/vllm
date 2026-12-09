@@ -864,7 +864,6 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     on split-KV when a program holds their queries, and the rest on the query
     tiles; padding tokens come out zero."""
     from vllm.models.inkling2.amd import attention as amd_attention
-    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 
     decode_tokens: list[int] = []
     rel_decode_attention = amd_attention.rel_decode_attention
@@ -887,7 +886,7 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
         window=-1 if window_left is None else window_left,
         max_decode_query_len=8,
     )
-    md = SimpleNamespace(
+    backend = SimpleNamespace(
         seq_lens=batch.seq_lens,
         max_query_len=200,
         block_table=batch.block_table,
@@ -899,7 +898,7 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     out = torch.full_like(batch.gate, float("nan"))
     amd_attention.Inkling2Attention._rel_attention(
         cast(amd_attention.Inkling2Attention, layer),
-        cast(FlashAttentionMetadata, md),
+        cast(amd_attention.Inkling2AttentionBackend, backend),
         batch.q,
         batch.key_cache,
         batch.value_cache,

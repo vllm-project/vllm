@@ -465,7 +465,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         assert self._slot_mappings is not None
         count = desc.num_tokens
         batch = count // self.num_query_per_req
-        metadata = self._build_attn_metadata(
+        metadata = self._prepare_attn_backends(
             num_reqs=batch,
             batch_desc=desc,
             query_start_loc_np=self.arange_np[: batch + 1] * self.num_query_per_req,
@@ -518,7 +518,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, Any],
         slot_mappings: dict[str, torch.Tensor],
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,

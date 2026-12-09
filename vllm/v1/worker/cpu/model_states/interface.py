@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.tasks import GenerationTask
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.cpu.block_table import CPUBlockTables
@@ -27,7 +28,7 @@ class ModelSpecificAttnMetadata:
         return {}
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
         return {}
 
@@ -178,7 +179,7 @@ class ModelState(ABC):
         slot_mappings: torch.Tensor,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         raise NotImplementedError
 
     num_new_sampled_tokens_per_step: int = 1

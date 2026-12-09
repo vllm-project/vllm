@@ -8,9 +8,10 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
-from vllm.v1.worker.cpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.cpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 from vllm.v1.worker.cpu.input_batch import InputBatch
 from vllm.v1.worker.cpu.model_states.interface import (
@@ -112,7 +113,7 @@ class EncoderDecoderModelState(ModelState):
         slot_mappings: torch.Tensor,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         num_reqs = input_batch.num_reqs
         num_tokens = input_batch.num_tokens
         enc_dec_attn_metadata = EncoderDecoderAttnMetadata(
@@ -124,7 +125,7 @@ class EncoderDecoderModelState(ModelState):
         max_query_len = input_batch.num_scheduled_tokens.max().item()
         seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
         max_seq_len = int(seq_lens_cpu_upper_bound[:num_reqs].max())
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -139,7 +140,7 @@ class EncoderDecoderModelState(ModelState):
             model_specific_attn_metadata=enc_dec_attn_metadata,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
-        return attn_metadata
+        return attn_backends
 
     def _get_encoder_seq_lens(
         self,

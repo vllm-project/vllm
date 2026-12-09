@@ -138,7 +138,7 @@ def backbone(config, dist_init):
 def test_model_uses_encoder_only_attention(config, backbone):
     from vllm.model_executor.models.nemotron_decision import (
         NemotronForDecision,
-        NemotronPackedReadImpl,
+        NemotronPackedReadBackend,
         NemotronPackedReadModelState,
     )
     from vllm.v1.worker.gpu.model_states import resolve_model_state_cls
@@ -164,7 +164,10 @@ def test_model_uses_encoder_only_attention(config, backbone):
     assert issubclass(model_state_cls, EncoderOnlyModelState)
     for layer in backbone.model.layers:
         assert layer.self_attn.attn.attn_type == AttentionType.ENCODER_ONLY
-        assert (type(layer.self_attn.attn.impl) is NemotronPackedReadImpl) == packed
+        assert (
+            issubclass(layer.self_attn.attn.attn_backend, NemotronPackedReadBackend)
+            == packed
+        )
     # Transformers' Ministral3 rounds the gain before multiplying BF16 queries. Test
     # positions on both sides of the original context-length boundary.
     attention = backbone.model.layers[0].self_attn
@@ -499,7 +502,7 @@ def test_server_without_packed_reads_is_the_stock_encoder_only_model(config, bac
         create_encoder_only_attention_backend,
     )
     from vllm.model_executor.models.nemotron_decision import (
-        NemotronPackedReadImpl,
+        NemotronPackedReadBackend,
     )
     from vllm.v1.attention.selector import get_attn_backend
     from vllm.v1.worker.gpu.model_states import resolve_model_state_cls
@@ -521,7 +524,7 @@ def test_server_without_packed_reads_is_the_stock_encoder_only_model(config, bac
         assert attn.attn_type == AttentionType.ENCODER_ONLY
         assert attn.attn_backend is create_encoder_only_attention_backend(selected)
         assert type(attn.impl) is selected.get_impl_cls()
-        assert not isinstance(attn.impl, NemotronPackedReadImpl)
+        assert not issubclass(attn.attn_backend, NemotronPackedReadBackend)
 
 
 @pytest.mark.parametrize(

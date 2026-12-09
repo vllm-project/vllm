@@ -8,8 +8,8 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import (
-    build_attn_metadata,
     build_slot_mappings_by_layer,
+    prepare_attn_backends,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -40,7 +40,7 @@ def _prepare_dflash_inputs_to_capture(
         slot_mappings, kv_cache_config
     )
 
-    attn_metadata = None
+    attn_backends = None
     if not skip_attn:
         query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
         if block_tables.cp_size > 1:
@@ -53,7 +53,7 @@ def _prepare_dflash_inputs_to_capture(
                 block_tables.cp_interleave,
                 num_reqs_padded=input_batch.num_reqs_after_padding,
             )
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -69,7 +69,7 @@ def _prepare_dflash_inputs_to_capture(
             for_cudagraph_capture=True,
             causal=causal,
         )
-    return AttentionState(attn_metadata, slot_mappings_by_layer)
+    return AttentionState(attn_backends, slot_mappings_by_layer)
 
 
 class DFlashCudaGraphManager(CudaGraphManager):
@@ -88,7 +88,7 @@ class DFlashCudaGraphManager(CudaGraphManager):
         prepare_forward: Callable[[int, dict[str, Any] | None], None],
         progress_bar_desc: str = "Capturing CUDA graphs",
     ) -> None:
-        """`prepare_forward(num_reqs, attn_metadata)` is captured ahead of the
+        """`prepare_forward(num_reqs, attn_backends)` is captured ahead of the
         query forward."""
 
         def create_forward_fn(
@@ -112,14 +112,14 @@ class DFlashCudaGraphManager(CudaGraphManager):
                 skip_attn=(desc.cg_mode == CUDAGraphMode.PIECEWISE),
                 causal=causal,
             )
-            attn_metadata, slot_mappings = attn_state
+            attn_backends, slot_mappings = attn_state
 
             def forward(cg_mode: CUDAGraphMode) -> None:
-                prepare_forward(num_reqs, attn_metadata)
+                prepare_forward(num_reqs, attn_backends)
                 forward_fn(
                     num_reqs,
                     num_tokens,
-                    attn_metadata,
+                    attn_backends,
                     slot_mappings,
                     num_tokens_across_dp,
                     cg_mode,

@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.platforms import current_platform
 
@@ -244,7 +245,7 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
         )
         with (
             set_current_vllm_config(cfg),
-            set_forward_context({prefix: decode_meta}, cfg),
+            set_forward_context(legacy_attn_backends({prefix: decode_meta}), cfg),
         ):
             out = indexer(
                 hidden_states[:decode_rows],

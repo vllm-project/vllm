@@ -18,6 +18,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
@@ -40,7 +41,7 @@ from vllm.v1.worker.utils import (
     allocate_kv_cache,
     bind_kv_cache_to_layers,
     customize_layer_config,
-    groups_with_metadata_builders,
+    groups_with_instances,
     map_kv_caches_to_kernel_blocks,
     prepare_kernel_block_sizes,
 )
@@ -257,7 +258,7 @@ def init_attn_backend(
 
             # Split on per-rank num_heads_q so layers with different Q-head
             # counts (e.g. a spec-decode draft head and its target) get separate
-            # metadata builders.
+            # backend instances.
             num_heads_q = getattr(attn_layers[layer_name], "num_heads", 0)
             key = (attn_backend.full_cls_name(), layer_kv_cache_spec, num_heads_q)
             if key not in group_map:
@@ -275,38 +276,34 @@ def init_attn_backend(
     if kernel_block_sizes is None:
         kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
 
-    # Phase 3: create metadata builders and determine cudagraph support.
+    # Phase 3: create backend instances and determine cudagraph support.
     attn_backend_workspace: torch.Tensor | None = None
     for kv_cache_group_id, groups in enumerate(attn_groups):
         kernel_block_size: int | None = None
         if kv_cache_group_id < len(kernel_block_sizes):
             kernel_block_size = kernel_block_sizes[kv_cache_group_id]
         for group in groups:
-            group.create_metadata_builders(
+            group.create_instances(
                 vllm_config=vllm_config,
                 device=device,
                 kernel_block_size=kernel_block_size,
                 kv_cache_group=kv_cache_config.kv_cache_groups[kv_cache_group_id],
-                # Microbatches build attention metadata concurrently, and some
-                # builders keep the prepared metadata on themselves (MLA stores
-                # it on the prefill backend), so each ubatch needs its own.
                 # Layers in no_attn_metadata_layer_names get none and keep their
                 # kernel-block layout.
-                num_metadata_builders=(
+                num_instances=(
                     0
                     if set(group.layer_names).issubset(no_attn_metadata_layer_names)
                     else get_num_ubatches(vllm_config.parallel_config)
                 ),
             )
-            # The microbatches' builders share the workspace: they all issue
+            # The microbatches' instances share the workspace: they all issue
             # attention on the one compute stream the threads hand off, so the
             # buffer is written serially, as it already is across steps.
-            for builder in group.metadata_builders:
+            for instance in group.instances:
                 if attn_backend_workspace is None:
-                    if hasattr(builder, "_get_workspace_buffer"):
-                        attn_backend_workspace = builder._get_workspace_buffer()
-                elif hasattr(builder, "set_workspace_buffer"):
-                    builder.set_workspace_buffer(attn_backend_workspace)
+                    attn_backend_workspace = instance.get_workspace_buffer()
+                else:
+                    instance.set_workspace_buffer(attn_backend_workspace)
     attn_cg_support_info = get_attn_cg_support(attn_groups, vllm_config)
     return attn_groups, attn_cg_support_info, kernel_block_sizes
 
@@ -320,16 +317,12 @@ def get_attn_cg_support(
     min_cg_support = AttentionCGSupport.ALWAYS
     min_cg_attn_backend = None
     for groups in attn_groups:
-        for group in groups_with_metadata_builders(groups):
+        for group in groups_with_instances(groups):
             if checked_layer_names is not None and checked_layer_names.isdisjoint(
                 group.layer_names
             ):
                 continue
-            builder = group.get_metadata_builder(0)
-            cg_support = builder.get_cudagraph_support(
-                vllm_config,
-                group.kv_cache_spec,
-            )
+            cg_support = group.instances[0].get_cudagraph_support()
             if cg_support.value < min_cg_support.value:
                 min_cg_support = cg_support
                 min_cg_attn_backend = group.backend.__name__
@@ -369,25 +362,24 @@ def get_varlen_cudagraph_unsupported_backend(
     """Name the first backend whose FULL cudagraphs cannot replay decode batches
     of 1 to max_query_len tokens per request, with its bound, if any.
 
-    ALWAYS builders replay any batch; the others need a bound of at least
-    max_query_len. See AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len().
+    ALWAYS backends replay any batch; the others need a bound of at least
+    max_query_len. See AttentionBackend.get_varlen_cudagraph_max_query_len().
     """
     for groups in attn_groups:
-        for group in groups_with_metadata_builders(groups):
+        for group in groups_with_instances(groups):
             if checked_layer_names is not None and checked_layer_names.isdisjoint(
                 group.layer_names
             ):
                 continue
-            builder = group.get_metadata_builder(0)
-            spec = group.kv_cache_spec
-            support = builder.get_cudagraph_support(vllm_config, spec)
+            instance = group.instances[0]
+            support = instance.get_cudagraph_support()
             if support == AttentionCGSupport.ALWAYS:
                 continue
             bound = (
                 # NEVER means never, whatever an inherited override says.
                 None
                 if support == AttentionCGSupport.NEVER
-                else builder.get_varlen_cudagraph_max_query_len(vllm_config, spec)
+                else instance.get_varlen_cudagraph_max_query_len()
             )
             if bound is None or bound < max_query_len:
                 return group.backend.__name__, bound
@@ -461,7 +453,7 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
-def build_attn_metadata(
+def prepare_attn_backends(
     attn_groups: list[list[AttentionGroup]],
     num_reqs: int,
     num_tokens: int,
@@ -486,7 +478,7 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
-) -> dict[str, Any]:
+) -> dict[str, AttentionBackend]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
         # FULL graphs include inactive padded requests. Their prompt lengths
@@ -503,16 +495,16 @@ def build_attn_metadata(
     if seq_lens_cpu_upper_bound is not None:
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
-    attn_metadata: dict[str, Any] = {}
+    attn_backends: dict[str, AttentionBackend] = {}
     token_to_req_indices: torch.Tensor | None = None
-    # Mamba groups with the same spec and builder differ only in their state
+    # Mamba groups with the same spec and backend differ only in their state
     # indices (when no detached prefill checkpoints are attached), so later
-    # groups re-gather those from the first group's metadata. Also at capture,
+    # groups re-gather those from the first group's state. Also at capture,
     # so FULL graphs share the batch-level buffers.
-    cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
+    sources: dict[tuple[KVCacheSpec, type], AttentionGroup] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
-        groups = groups_with_metadata_builders(attn_groups[i])
+        groups = groups_with_instances(attn_groups[i])
         if not groups:
             continue
         block_table = block_tables[i]
@@ -562,37 +554,30 @@ def build_attn_metadata(
         )
 
         for attn_group in groups:
-            attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
+            instance = attn_group.instances[ubatch_idx]
             reuse_key = None
             if (
-                attn_metadata_builder.supports_update_block_table
+                instance.supports_prepare_from
                 and isinstance(attn_group.kv_cache_spec, MambaSpec)
                 and common_attn_metadata.mamba_prefill_checkpoints is None
             ):
-                reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
-            if reuse_key in cached_metadata:
-                metadata = attn_metadata_builder.update_block_table(
-                    cached_metadata[reuse_key], block_table, slot_mapping
-                )
-            elif for_cudagraph_capture:
-                metadata = attn_group.build_metadata_for_cudagraph_capture(
-                    common_attn_metadata, ubatch_idx
+                reuse_key = (attn_group.kv_cache_spec, type(instance))
+            kwargs = (
+                model_specific_attn_metadata.get_extra_attn_kwargs(instance, num_reqs)
+                if model_specific_attn_metadata is not None
+                else {}
+            )
+            if reuse_key in sources:
+                backend = attn_group.prepare_from(
+                    sources[reuse_key], block_table, slot_mapping, ubatch_idx, **kwargs
                 )
             else:
-                attn_metadata_extra_kwargs = (
-                    model_specific_attn_metadata.get_extra_attn_kwargs(
-                        attn_metadata_builder,
-                        num_reqs,
-                    )
-                    if model_specific_attn_metadata is not None
-                    else {}
+                backend = attn_group.prepare(
+                    common_attn_metadata, ubatch_idx, for_cudagraph_capture, **kwargs
                 )
-                metadata = attn_group.build_metadata(
-                    common_attn_metadata, ubatch_idx, **attn_metadata_extra_kwargs
-                )
-            if reuse_key is not None and reuse_key not in cached_metadata:
-                cached_metadata[reuse_key] = metadata
+                if reuse_key is not None:
+                    sources[reuse_key] = attn_group
             for layer_name in attn_group.layer_names:
-                attn_metadata[layer_name] = metadata
+                attn_backends[layer_name] = backend
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
-    return attn_metadata
+    return attn_backends

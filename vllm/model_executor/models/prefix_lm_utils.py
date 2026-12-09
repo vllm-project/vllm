@@ -2,17 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PrefixLM model state shared by the slot-decision models."""
 
-from typing import Any
-
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.sched.prefix_lm_scheduler import prefix_lm_len
 from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpecKind
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -71,9 +69,9 @@ class PrefixLMMixin(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         ranges = self._block_ranges(input_batch)
-        attn_metadata = super().prepare_attn(
+        attn_backends = super().prepare_attn(
             input_batch,
             cudagraph_mode,
             block_tables,
@@ -99,7 +97,7 @@ class PrefixLMMixin(DefaultModelState):
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
         pcp = input_batch.pcp
-        return attn_metadata | build_attn_metadata(
+        return attn_backends | prepare_attn_backends(
             attn_groups=[
                 g if full else [] for full, g in zip(self.full_groups, attn_groups)
             ],

@@ -513,13 +513,13 @@ def _prompt_ids(tok, device="cuda"):
 def _vllm_manual_forward(obj, token_ids, causal_flag):
     """Single forward of the loaded vLLM model over `token_ids` as one request
     with per-request `causal=causal_flag`, driving the GPU model runner
-    (KV-cache slots, attn metadata, forward context). Returns fp32 logits
+    (KV-cache slots, attention backends, forward context). Returns fp32 logits
     `[len(token_ids), vocab]` on CPU. Runs under `collective_rpc`.
     """
     from vllm.forward_context import set_forward_context
     from vllm.v1.worker.gpu.attn_utils import (
-        build_attn_metadata,
         build_slot_mappings_by_layer,
+        prepare_attn_backends,
     )
 
     worker = getattr(obj, "worker", obj)
@@ -550,7 +550,7 @@ def _vllm_manual_forward(obj, token_ids, causal_flag):
         else torch.tensor([bool(causal_flag)], dtype=torch.bool, device=device)
     )
 
-    attn_metadata = build_attn_metadata(
+    attn_backends = prepare_attn_backends(
         attn_groups=runner.attn_groups,
         num_reqs=1,
         num_tokens=length,
@@ -571,7 +571,7 @@ def _vllm_manual_forward(obj, token_ids, causal_flag):
     input_ids = torch.tensor(token_ids, dtype=torch.int32, device=device)
     with torch.inference_mode():
         with set_forward_context(
-            attn_metadata,
+            attn_backends,
             runner.vllm_config,
             num_tokens=length,
             slot_mapping=slot_mappings_by_layer,

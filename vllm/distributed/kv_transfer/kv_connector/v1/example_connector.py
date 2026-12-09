@@ -195,9 +195,9 @@ class ExampleConnector(KVConnectorBase_V1):
         metadata: KVConnectorMetadata = self._get_connector_metadata()
         assert isinstance(metadata, ExampleConnectorMetadata)
 
-        attn_metadata = forward_context.attn_metadata
-        if attn_metadata is None:
-            logger.warning("In connector.start_load_kv, but the attn_metadata is None")
+        attn_backends = forward_context.attn_backends
+        if attn_backends is None:
+            logger.warning("In connector.start_load_kv, but the attn_backends is None")
             return
 
         # Load the KV for each request each layer
@@ -225,12 +225,12 @@ class ExampleConnector(KVConnectorBase_V1):
                 with gpu_sync_allowed():
                     kv_cache_cpu = safetensors.torch.load_file(filename)["kv_cache"]
                     kv_cache = kv_cache_cpu.to(kv_cache_layer.device, non_blocking=True)
-                if isinstance(attn_metadata, dict):
+                if isinstance(attn_backends, dict):
                     inject_kv_into_layer(
                         kv_cache_layer,
                         kv_cache,
                         request.slot_mapping,
-                        attn_metadata[layer_name],
+                        attn_backends[layer_name].forward_context_entry,
                     )
 
     def wait_for_layer_load(self, layer_name: str) -> None:

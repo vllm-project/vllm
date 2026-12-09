@@ -8,6 +8,7 @@ counts must equal the indexers' live entries and rows must be front-packed.
 import pytest
 import torch
 
+from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.platforms import current_platform
@@ -158,7 +159,9 @@ def _window_metadata(seq_lens, query_lens, num_actual):
 
 def _run_window_indexer(indexer, metadata, rows):
     hidden = torch.empty(rows, 8, device=DEVICE)
-    with set_forward_context({"layer.attn": metadata}, VllmConfig()):
+    with set_forward_context(
+        legacy_attn_backends({"layer.attn": metadata}), VllmConfig()
+    ):
         return indexer(hidden, None, None)
 
 

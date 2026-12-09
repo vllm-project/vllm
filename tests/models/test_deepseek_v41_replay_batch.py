@@ -85,10 +85,10 @@ def state(monkeypatch, request):
             cg_mode=cg_mode,
             slot_mappings=slot_mappings.clone(),
             replay_start=kw["model_specific_attn_metadata"].replay_start,
-            attn_metadata=object(),
+            backend=object(),
         )
         builds.append(build)
-        return {"swa": build.attn_metadata, "swa_first": build.attn_metadata}
+        return {"swa": build.backend, "swa_first": build.backend}
 
     monkeypatch.setattr(DefaultModelState, "prepare_attn", prepare_attn)
     state = DeepseekV41ModelState(cfg, model, None, DEVICE)
@@ -194,9 +194,9 @@ def test_replay_batch_keeps_each_request_window(state):
     assert first.batch is sub and first.cg_mode == CUDAGraphMode.NONE
     assert first.replay_start.tolist() == [0, 0, 50]
     context = replay.forward_context
-    assert context.attn_metadata == {
-        "swa": build.attn_metadata,
-        "swa_first": first.attn_metadata,
+    assert context.attn_backends == {
+        "swa": build.backend,
+        "swa_first": first.backend,
     }
     assert torch.equal(context.slot_mapping["mla"], _slot_mappings(401)[1, rows])
     assert context.dp_metadata is None and not context.is_padding.any()
@@ -409,7 +409,7 @@ def test_graph_steps_trim_only_piecewise_at_threshold(state):
     layers = state.decoder_replay_layers
     graph = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
         cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
         batch_descriptor=BatchDescriptor(num_tokens=512),

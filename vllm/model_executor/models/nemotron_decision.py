@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.llama import (
@@ -29,12 +30,16 @@ from vllm.model_executor.models.nemotron_packed_layout import (
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    AttentionType,
+    CommonAttentionMetadata,
+)
 from vllm.v1.attention.backends import flash_attn
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
-    FlashAttentionMetadata,
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -88,25 +93,35 @@ def _cu_seqlens(lens: list[int], device: torch.device) -> torch.Tensor:
     return async_tensor_h2d(np.cumsum([0, *lens], dtype=np.int32), device)
 
 
-class NemotronPackedReadImpl(FlashAttentionImpl):
-    def _forward_encoder_attention(
+class NemotronPackedReadBackend(FlashAttentionBackend):
+    """FlashAttention whose encoder attention also runs packed reads."""
+
+    def prepare(
         self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        # Set by NemotronPackedReadModelState after prepare on a packed step.
+        self.packed: list[PackedAttention] | None = None
+
+    def _forward_encoder(
+        self,
+        impl: FlashAttentionImpl,
+        layer: torch.nn.Module,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
         output: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
-        layer: torch.nn.Module,
-    ) -> torch.Tensor:
-        packed: list[PackedAttention] | None = getattr(attn_metadata, "packed", None)
-        if packed is None:
-            return super()._forward_encoder_attention(
-                query, key, value, output, attn_metadata, layer
-            )
-        assert self.vllm_flash_attn_version is not None
+    ) -> None:
+        if self.packed is None:
+            super()._forward_encoder(impl, layer, query, key, value, output)
+            return
+        assert impl.vllm_flash_attn_version is not None
         # The call of the base class, with each sequence's own keys.
-        for call in packed:
-            descale_shape = (call.cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
+        for call in self.packed:
+            descale_shape = (call.cu_seqlens_q.shape[0] - 1, impl.num_kv_heads)
             flash_attn.flash_attn_varlen_func(
                 q=query[call.rows],
                 k=key.index_select(0, call.kv_rows),
@@ -116,29 +131,20 @@ class NemotronPackedReadImpl(FlashAttentionImpl):
                 cu_seqlens_k=call.cu_seqlens_k,
                 max_seqlen_q=call.max_seqlen_q,
                 max_seqlen_k=call.max_seqlen_k,
-                softmax_scale=self.scale,
+                softmax_scale=impl.scale,
                 causal=False,
-                alibi_slopes=self.alibi_slopes,
+                alibi_slopes=impl.alibi_slopes,
                 window_size=None,
-                softcap=self.logits_soft_cap,
-                fa_version=self.vllm_flash_attn_version,
+                softcap=impl.logits_soft_cap,
+                fa_version=impl.vllm_flash_attn_version,
                 q_descale=layer._q_scale.expand(descale_shape)  # type: ignore[operator]
-                if self.supports_quant_query_input
+                if impl.supports_quant_query_input
                 else None,
                 k_descale=layer._k_scale.expand(descale_shape),  # type: ignore[operator]
                 v_descale=layer._v_scale.expand(descale_shape),  # type: ignore[operator]
-                num_splits=1 if self.batch_invariant_enabled else 0,
-                s_aux=self.sinks,
+                num_splits=1 if envs.VLLM_BATCH_INVARIANT else 0,
+                s_aux=impl.sinks,
             )
-        return output
-
-
-class NemotronPackedReadBackend(FlashAttentionBackend):
-    """FlashAttention whose encoder attention also runs packed reads."""
-
-    @staticmethod
-    def get_impl_cls() -> type[FlashAttentionImpl]:
-        return NemotronPackedReadImpl
 
 
 class NemotronPackedReadModelState(EncoderOnlyModelState):
@@ -202,24 +208,25 @@ class NemotronPackedReadModelState(EncoderOnlyModelState):
                     )
         return model_inputs
 
-    def _build_encoder_attn_metadata(
+    def _prepare_encoder_attn_backends(
         self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode, for_capture: bool
-    ) -> dict[str, Any]:
-        attn_metadata = super()._build_encoder_attn_metadata(
+    ) -> dict[str, AttentionBackend]:
+        attn_backends = super()._prepare_encoder_attn_backends(
             input_batch, cudagraph_mode, for_capture
         )
         layouts = None if for_capture else self._scheduled_layouts(input_batch)
         if layouts is None:
-            return attn_metadata
+            return attn_backends
         assert cudagraph_mode != CUDAGraphMode.FULL, "a packed read in a full graph"
         packed = packed_attention(
             input_batch.query_start_loc_np[: input_batch.num_reqs + 1].tolist(),
             [None if layout is None else layout[0] for layout in layouts],
             self.device,
         )
-        for metadata in attn_metadata.values():
-            metadata.packed = packed
-        return attn_metadata
+        for backend in attn_backends.values():
+            if isinstance(backend, NemotronPackedReadBackend):
+                backend.packed = packed
+        return attn_backends
 
 
 class NemotronDecisionAttention(MistralAttention):

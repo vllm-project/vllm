@@ -139,7 +139,7 @@ def test_synthetic_expert_ids_preserve_inactive_slots(keyword, dtype):
     ids = torch.tensor([[1, 2], [-1, -1], [3, -1], [-1, 4]], dtype=dtype)
     weights = torch.tensor([[0.6, 0.4], [0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
     hook = RoutingFixture._substitute_ids(fixture, 1, [0], 0)
-    context = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    context = ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     with override_forward_context(context):
         args = (weights,) if keyword else (weights, ids)
         kwargs = {"topk_ids": ids} if keyword else {}

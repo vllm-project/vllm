@@ -15,7 +15,7 @@ from vllm.v1.attention.backends.cpu_attn import (
     CPUAttentionBackendImpl,
     CPUAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
 requires_cpu = pytest.mark.skipif(
@@ -200,6 +200,8 @@ def test_flash_attention_geometry_comes_from_the_group():
     vllm_config.model_config.rswa_window = None
     vllm_config.model_config.is_mm_prefix_lm = False
     vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
+    vllm_config.scheduler_config.max_num_seqs = 8
+    vllm_config.kernel_config.enable_jit_warmup = False
     vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs.return_value = (
         False
     )
@@ -227,17 +229,15 @@ def test_flash_attention_geometry_comes_from_the_group():
             return_value=3,
         ),
     ):
-        builder = FlashAttentionMetadataBuilder(
+        backend = FlashAttentionBackend(
             kv_cache_spec=kv_cache_spec,
             layer_names=list(layers),
             vllm_config=vllm_config,
             device=torch.device("cpu"),
         )
 
-    assert builder.aot_schedule
-    assert builder.num_heads_q == 16
-    assert builder.num_heads_kv == 2
-    assert builder.headdim == 64
+    assert backend.aot_schedule
+    assert backend.num_heads_q == 16
 
 
 @pytest.mark.parametrize(

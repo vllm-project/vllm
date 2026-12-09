@@ -828,9 +828,8 @@ class LMCacheConnectorV1Impl:
         assert len(self.kv_caches) > 0
         kvcaches = list(self.kv_caches.values())
 
-        attn_metadata = forward_context.attn_metadata
-        if attn_metadata is None:
-            logger.debug("In connector.start_load_kv, but the attn_metadata is None")
+        if forward_context.attn_backends is None:
+            logger.debug("In connector.start_load_kv, but the attn_backends is None")
             return
 
         assert self.lmcache_engine is not None

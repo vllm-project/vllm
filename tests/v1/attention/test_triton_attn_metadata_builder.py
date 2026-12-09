@@ -236,15 +236,16 @@ def test_whisper_block_pooling_preserves_expanded_slot_mapping():
     spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
-    backend = create_whisper_attention_backend_with_block_pooling(
+    backend_cls = create_whisper_attention_backend_with_block_pooling(
         TritonAttentionBackend, block_pool_size=4
     )
-    builder = backend.get_builder_cls()(spec, ["layer.0"], config, torch.device("cpu"))
+    backend = backend_cls(spec, ["layer.0"], config, torch.device("cpu"))
     common = _draft_decode_batch([2, 3])
     common.slot_mapping = torch.tensor([2, -1], dtype=torch.int64)
 
-    metadata = builder.build(0, common)
+    backend.prepare(common)
 
     assert torch.equal(
-        metadata.slot_mapping, torch.tensor([8, 9, 10, 11, -1, -1, -1, -1])
+        backend.forward_context_entry.slot_mapping,
+        torch.tensor([8, 9, 10, 11, -1, -1, -1, -1]),
     )

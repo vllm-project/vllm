@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -11,6 +10,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -85,7 +85,7 @@ class ExtractHiddenStatesSpeculator(DraftModelSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
@@ -131,19 +131,19 @@ class ExtractHiddenStatesSpeculator(DraftModelSpeculator):
         num_tokens = stacked_hidden_states.shape[0]
         self.hidden_states[:num_tokens].copy_(stacked_hidden_states)
 
-        attn_metadata, slot_mappings = self._build_drafter_attn_metadata(
-            input_batch, attn_metadata, slot_mappings
+        attn_backends, slot_mappings = self._prepare_drafter_attn_backends(
+            input_batch, attn_backends, slot_mappings
         )
 
-        draft_attn_metadata = {
-            name: attn_metadata[name] for name in self.draft_attn_layer_names
+        draft_attn_backends = {
+            name: attn_backends[name] for name in self.draft_attn_layer_names
         }
         draft_slot_mappings = {
             name: slot_mappings[name][:num_tokens]
             for name in self.draft_attn_layer_names
         }
         with set_forward_context(
-            draft_attn_metadata,
+            draft_attn_backends,
             self.vllm_config,
             num_tokens=num_tokens,
             num_tokens_across_dp=dp_sync_state and dp_sync_state.num_tokens_across_dp,

@@ -487,7 +487,7 @@ class RequestRunner:
 
         self._dummy_ctx: ForwardContext = ForwardContext(
             no_compile_layers={},
-            attn_metadata={},
+            attn_backends={},
             slot_mapping={},
         )
 

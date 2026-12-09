@@ -13,11 +13,15 @@ from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionType, MultipleOf
+from vllm.v1.attention.backend import (
+    AttentionCGSupport,
+    AttentionType,
+    CommonAttentionMetadata,
+    MultipleOf,
+)
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
-    FlashAttentionMetadataBuilder,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -150,84 +154,6 @@ class Step5SplitKVFlashAttentionImpl(FlashAttentionImpl):
     def supports_fused_swa_decode(self) -> bool:
         return self.vllm_flash_attn_version == 2 and self.head_size == 192
 
-    def forward_with_headwise_gate(
-        self, layer, query, key, value, kv_cache, attn_metadata, output, gate
-    ):
-        if self.should_use_prims_ts_for_batch(attn_metadata):
-            from .prims_ts import get_kv_cache_and_scales
-
-            cache, qk_scale, v_scale = get_kv_cache_and_scales(query, kv_cache, layer)
-            return self.prims_ts_swa.run(
-                query,
-                cache,
-                attn_metadata,
-                output,
-                gate,
-                self.scale * qk_scale,
-                v_scale,
-            )
-        if gate is None:
-            return self.forward(
-                layer, query, key, value, kv_cache, attn_metadata, output
-            )
-        if (
-            attn_metadata is None
-            or not attn_metadata.num_actual_tokens
-            or self.dcp_world_size != 1
-            or self.attn_type != AttentionType.DECODER
-            or attn_metadata.causal is not True
-            or query.dtype != torch.bfloat16
-            or gate.dtype != torch.bfloat16
-            or attn_metadata.max_num_splits > 1
-            or attn_metadata.max_seq_len <= 0
-            or is_quantized_kv_cache(self.kv_cache_dtype)
-            or self.alibi_slopes is not None
-            or self.logits_soft_cap != 0
-            or self.sliding_window is None
-            or self.sliding_window[0] < 0
-            or self.sliding_window[1] != 0
-            or self.head_size != 192
-            or self.num_heads // self.num_kv_heads > 16
-            or attn_metadata.max_query_len > 4
-            or attn_metadata.num_actual_tokens
-            != attn_metadata.seq_lens.shape[0] * attn_metadata.max_query_len
-        ):
-            self.forward(layer, query, key, value, kv_cache, attn_metadata, output)
-            gated = headwise_sigmoid_gate(output.flatten(1), gate)
-            return output.copy_(gated.view_as(output))
-
-        n = attn_metadata.num_actual_tokens
-        key_cache, value_cache = self._split_kv_cache(kv_cache)
-        requests = attn_metadata.seq_lens.shape[0]
-        query_len = attn_metadata.max_query_len
-        # Uniform decode and MTP verify: GQA-packed split-window kernel.
-        from .ops.swa_decode import swa_decode_gated, swa_decode_plan
-
-        window = self.sliding_window[0] + 1
-        pack, splits = swa_decode_plan(
-            n,
-            self.num_kv_heads,
-            self.num_heads // self.num_kv_heads,
-            query_len,
-            _num_sms(query.device),
-            window,
-        )
-        swa_decode_gated(
-            query[:n],
-            key_cache,
-            value_cache,
-            attn_metadata.block_table[:requests],
-            attn_metadata.seq_lens,
-            gate[:n],
-            output[:n],
-            scale=self.scale,
-            window=window,
-            query_len=query_len,
-            splits=splits,
-            pack=pack,
-        )
-        return output
-
 
 class Step5PrimsTSSWAImpl(Step5SplitKVFlashAttentionImpl):
     def __init__(self, *args, **kwargs):
@@ -278,82 +204,6 @@ def _validate_step5_dsa_attention_contract(
         raise NotImplementedError("Step5 DSA does not support KV cache sharing.")
     if sinks is not None:
         raise NotImplementedError("Step5 DSA does not support attention sinks.")
-
-
-class Step5FlashAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        step5_metadata = cast(Any, metadata)
-        step5_metadata.num_actual_reqs = common_attn_metadata.num_reqs
-        step5_metadata.query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-        return metadata
-
-
-class Step5DSAMetadataBuilder(Step5FlashAttentionMetadataBuilder):
-    _cudagraph_support = AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
-    supports_update_block_table = False
-
-    @classmethod
-    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
-        # MTP verify batches take the multi-token decode path.
-        if vllm_config.speculative_config is not None:
-            return AttentionCGSupport.UNIFORM_BATCH
-        return cls._cudagraph_support
-
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        step5_metadata = cast(Any, metadata)
-        step5_metadata.step5_runtime = None
-        self._plan_prefill(step5_metadata, common_attn_metadata)
-        return metadata
-
-    def _layer(self):
-        if not self.layer_names:
-            return None
-        context = self.vllm_config.compilation_config.static_forward_context
-        return context.get(self.layer_names[0])
-
-    def _plan_prefill(self, metadata, common) -> None:
-        """Plan prefill steps here, before the forward, so the forward has no
-        host sync: host lengths come from the scheduler and exact positions
-        stay on device. Uniform (decode and MTP verify) batches need no plan.
-        """
-        layer = self._layer()
-        impl = getattr(layer, "impl", None)
-        n, reqs, query_len = (
-            common.num_actual_tokens,
-            common.num_reqs,
-            common.max_query_len,
-        )
-        if (
-            impl is None
-            or impl.adapter is None
-            or impl.summary_cache is None
-            or not n
-            or common.seq_lens_cpu_upper_bound is None
-            or (n == reqs * query_len and query_len <= impl.num_speculative_tokens + 1)
-        ):
-            return
-        # Upper bounds are exact without speculative decoding.
-        positions = common.positions[:n] if impl.num_speculative_tokens else None
-        if impl.num_speculative_tokens and common.positions is None:
-            return
-        spec = cast(AttentionSpec, self.kv_cache_spec)
-        metadata.step5_runtime = impl.plan_prefill_step(
-            metadata,
-            n,
-            common.seq_lens_cpu_upper_bound[:reqs].numpy(),
-            _PrefillLayout(
-                impl.num_heads // spec.num_kv_heads,
-                spec.head_size,
-                spec.num_kv_heads,
-                cast(torch.dtype, self.vllm_config.model_config.dtype),
-                is_quantized_kv_cache(impl.kv_cache_dtype),
-                spec.block_size,
-                kv_page_stride(layer.kv_cache),
-            ),
-            positions,
-        )
 
 
 class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
@@ -454,511 +304,11 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
         self.summary_cache = None
         self.csa_ring = None
 
-    def forward(
-        self,
-        layer,
-        query,
-        key,
-        value,
-        kv_cache,
-        attn_metadata,
-        output=None,
-        output_scale=None,
-        output_block_scale=None,
-        dsa_proxy_query=None,
-        dsa_proxy_key=None,
-        dsa_proxy_weights=None,
-        dsa_proxy_z=None,
-        dsa_summary_updated=False,
-        defer_inactive_clear=False,
-        dsa_gate=None,
-    ):
-        """`dsa_gate` ([tokens, heads]) returns headwise-gated output."""
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError("Step5 does not support output quantization")
-        if output is None:
-            output = torch.empty_like(query, dtype=torch.get_default_dtype())
-        if attn_metadata is None:
-            return output.zero_()
-        assert self.summary_cache is not None and self.adapter is not None
-        n = attn_metadata.num_actual_tokens
-        if n < output.shape[0]:
-            output[n:].zero_()
-        if not n:
-            return output
-        # Uniform batches take the decode kernels, including MTP verify where
-        # each request scores k + 1 tokens as independent rows. That path has
-        # no host metadata, so it is FULL CUDA graph capturable.
-        query_len = attn_metadata.max_query_len
-        is_decode = n == attn_metadata.num_actual_reqs * query_len and (
-            query_len <= self.num_speculative_tokens + 1
-        )
-        prims_ts = self.should_use_prims_ts_for_batch(attn_metadata)
-        if (dsa_summary_updated or defer_inactive_clear) and not is_decode:
-            raise ValueError("Decode attention fusions cannot be used for prefill")
-        # Both prefill paths gate the finished output. Native decode fuses
-        # the gate; the PrimTS adapter applies it after attention.
-        if dsa_gate is not None and not is_decode:
-            self.forward(
-                layer,
-                query,
-                key,
-                value,
-                kv_cache,
-                attn_metadata,
-                output,
-                dsa_proxy_query=dsa_proxy_query,
-                dsa_proxy_key=dsa_proxy_key,
-                dsa_proxy_weights=dsa_proxy_weights,
-                dsa_proxy_z=dsa_proxy_z,
-                dsa_summary_updated=dsa_summary_updated,
-                defer_inactive_clear=defer_inactive_clear,
-            )
-            gated = headwise_sigmoid_gate(output[:n].flatten(1), dsa_gate[:n])
-            output[:n].copy_(gated.view_as(output[:n]))
-            return output
-        if prims_ts:
-            from .prims_ts import get_kv_cache_and_scales
-
-            kv_cache, qk_scale, v_scale = get_kv_cache_and_scales(
-                query, kv_cache, layer
-            )
-            kv_scales = (qk_scale, v_scale)
-        else:
-            kv_scales = (
-                (layer._k_scale, layer._v_scale)
-                if kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
-                else (None, None)
-            )
-        groups = kv_cache.shape[1]
-        if not is_decode and attn_metadata.step5_runtime is None:
-            # Fallback when the builder could not plan ahead: one host sync.
-            count = attn_metadata.num_actual_reqs
-            attn_metadata.step5_runtime = self.plan_prefill_step(
-                attn_metadata,
-                n,
-                attn_metadata.seq_lens[:count].cpu().numpy(),
-                _PrefillLayout(
-                    query.shape[1] // groups,
-                    query.shape[2],
-                    groups,
-                    query.dtype,
-                    kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn),
-                    kv_cache.shape[2],
-                    kv_page_stride(kv_cache),
-                ),
-            )
-        if prims_ts and not is_decode:
-            plan = attn_metadata.step5_runtime[5]
-            plan.bind(
-                query[:n],
-                kv_cache,
-                attn_metadata.block_table[: attn_metadata.num_actual_reqs],
-                output[:n],
-                owners=attn_metadata.step5_runtime[0],
-                positions=attn_metadata.step5_runtime[1],
-                qk_scale=kv_scales[0],
-                v_scale=kv_scales[1],
-            )
-        if groups > 1 and is_decode:
-            # Fold (token, KV group) into rows: one launch chain for all groups.
-            rows, heads, dim = n * groups, query.shape[1] // groups, query.shape[2]
-            self._forward_decode(
-                query[:n].view(rows, heads, dim),
-                kv_cache,
-                attn_metadata,
-                output[:n].view(rows, heads, dim),
-                # Indexer outputs may be group-major; kernels read their strides.
-                dsa_proxy_query[:n],
-                dsa_proxy_key[:n],
-                dsa_proxy_weights[:n],
-                dsa_proxy_z[:n],
-                summary_updated=dsa_summary_updated,
-                defer_inactive_clear=defer_inactive_clear,
-                kv_scales=kv_scales,
-                query_len=query_len,
-                gate=dsa_gate,
-            )
-            return output
-        if groups > 1:
-            heads = query.shape[1] // groups
-            # Native FA2 needs contiguous per-group output. PrimTS collects
-            # all groups' selections, then writes directly into the bound
-            # full output, avoiding temporary group buffers and the final copy.
-            grouped_output = (
-                None
-                if prims_ts
-                else torch.empty(
-                    (groups, n, heads, query.shape[2]),
-                    device=output.device,
-                    dtype=output.dtype,
-                )
-            )
-            for group in range(groups):
-                group_query = query[:n, group * heads : (group + 1) * heads]
-                group_output = (
-                    output[:n, group * heads : (group + 1) * heads]
-                    if prims_ts
-                    else cast(torch.Tensor, grouped_output)[group]
-                )
-                args = (
-                    group_query,
-                    kv_cache[:, group : group + 1],
-                    attn_metadata,
-                    group_output,
-                    dsa_proxy_query[:n, group : group + 1],
-                    dsa_proxy_key[:n],
-                    dsa_proxy_weights[:n, group : group + 1],
-                    dsa_proxy_z[:n],
-                )
-                self._forward_prefill(
-                    *args, summary_updated=group > 0, kv_scales=kv_scales
-                )
-            if grouped_output is not None:
-                output[:n].view(n, groups, heads, query.shape[2]).copy_(
-                    grouped_output.transpose(0, 1)
-                )
-            return output
-        if is_decode:
-            return self._forward_decode(
-                query[:n],
-                kv_cache,
-                attn_metadata,
-                output[:n],
-                dsa_proxy_query[:n],
-                dsa_proxy_key[:n],
-                dsa_proxy_weights[:n],
-                dsa_proxy_z[:n],
-                summary_updated=dsa_summary_updated,
-                defer_inactive_clear=defer_inactive_clear,
-                kv_scales=kv_scales,
-                query_len=query_len,
-                gate=dsa_gate,
-            )
-        return self._forward_prefill(
-            query[:n],
-            kv_cache,
-            attn_metadata,
-            output,
-            dsa_proxy_query[:n],
-            dsa_proxy_key[:n],
-            dsa_proxy_weights[:n],
-            dsa_proxy_z[:n],
-            kv_scales=kv_scales,
-        )
-
-    def plan_prefill_step(self, attn_metadata, n, lengths, layout, positions=None):
-        """Layer-invariant prefill metadata, built once per step.
-
-        `lengths` are host sequence lengths. Without `positions` they must
-        be exact; with exact device `positions` they may be upper bounds
-        (MRv2 speculative decoding), which is what lets the metadata builder
-        plan before the forward without a host sync. Returns None if only the
-        ragged fallback applies and the lengths are not exact. `layout` is a
-        `_PrefillLayout` of the full (all-group) query and KV cache.
-        """
-        assert self.summary_cache is not None and self.adapter is not None
-        exact = positions is None
-        device = attn_metadata.slot_mapping.device
-        count = attn_metadata.num_actual_reqs
-        starts = attn_metadata.query_start_loc_cpu[: count + 1].numpy()
-        query_lens = np.diff(starts)
-        host_positions = np.arange(n) + np.repeat(
-            lengths - query_lens - starts[:-1], query_lens
-        )
-        owners = _upload(
-            np.repeat(np.arange(count), query_lens),
-            device,
-            dtype=np.int32 if self.use_prims_ts else np.int64,
-        )
-        if positions is None:
-            positions = _upload(host_positions, device)
-        table = attn_metadata.block_table[:count]
-        num_regions = (int(lengths.max()) + 7) // 8
-        groups, block_size = layout.groups, layout.block_size
-        # FP8 and multi-group (strided) caches cannot feed the paged FA2
-        # kernels directly; stage live pages into dense BF16 per layer
-        # instead of gathering ~4K tokens of KV for every query row.
-        staging = (layout.quantized or groups > 1) and not self.use_prims_ts
-        staged_pages = int(((lengths + block_size - 1) // block_size).sum())
-        paged_plan = None
-        if not staging or (
-            staged_pages * block_size * layout.head_size * 4 <= _PREFILL_STAGING_BYTES
-        ):
-            query_dtype = (
-                torch.float8_e4m3fn
-                if self.use_prims_ts and layout.quantized
-                else layout.dtype
-            )
-            paged_plan = self.adapter.prepare_prefill_attention(
-                (n, layout.heads_per_group, layout.head_size),
-                query_dtype,
-                device,
-                block_size,
-                host_positions,
-                min(num_regions, self.sparse_topk) + 1,
-                self.scale,
-                contiguous_query=groups == 1,
-                request_offsets=starts,
-                num_kv_groups=groups,
-            )
-        if paged_plan is None and not exact:
-            return None
-        if paged_plan is not None and not exact:
-            paged_plan.fixup_positions(positions)
-        staged = (
-            plan_staged_prefill_pages(table, lengths.tolist(), block_size)
-            if paged_plan is not None and staging
-            else None
-        )
-        attn_table = table if staged is None else staged.table
-        # Staged pages are dense.
-        page_stride = layout.page_stride if staged is None else block_size // 8
-        chunks = (
-            make_prefill_chunks(host_positions.tolist(), self.sparse_topk, device)
-            if paged_plan is None
-            else None
-        )
-        summary_plan = build_prefill_groups(
-            attn_metadata.slot_mapping[:n],
-            positions,
-            owners,
-            attn_metadata.query_start_loc[: count + 1],
-        )
-        indexer = self.adapter.prefill_metadata(
-            owners,
-            positions,
-            num_regions,
-            self.sparse_topk,
-            paged_prefill=(
-                paged_plan.page_metadata(attn_table, owners, page_stride)
-                if paged_plan is not None and num_regions <= self.sparse_topk
-                else None
-            ),
-            out=cast(Any, paged_plan).ids if self.use_prims_ts else None,
-            history_only=self.use_prims_ts,
-        )
-        # Pairs of consecutive rows of one request fill the logits MMA with
-        # their real heads instead of zero-padding each row to eight heads.
-        paired = (
-            self.adapter.prefill_pair_inputs(indexer)
-            if num_regions > self.sparse_topk
-            and self.indexer_heads * 2 == 8
-            and not (query_lens % 2).any()
-            else None
-        )
-        return (
-            owners,
-            positions,
-            num_regions,
-            chunks,
-            indexer,
-            paged_plan,
-            summary_plan,
-            staged,
-            paired,
-        )
-
-    def _forward_prefill(
-        self,
-        query,
-        kv_cache,
-        attn_metadata,
-        output,
-        dsa_proxy_query,
-        dsa_proxy_key,
-        dsa_proxy_weights,
-        dsa_proxy_z,
-        *,
-        summary_updated=False,
-        kv_scales=(None, None),
-    ):
-        assert self.summary_cache is not None and self.adapter is not None
-        n = query.shape[0]
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Step5 prefill requires a breakable CUDA graph")
-        table = attn_metadata.block_table[: attn_metadata.num_actual_reqs]
-        (
-            owners,
-            positions,
-            num_regions,
-            chunks,
-            indexer,
-            paged_plan,
-            summary_plan,
-            staged,
-            paired,
-        ) = attn_metadata.step5_runtime
-        attn_cache, attn_table = kv_cache, table
-        if staged is not None:
-            attn_cache = stage_prefill_pages(kv_cache, staged, query.dtype, *kv_scales)
-            attn_table = staged.table
-        if not summary_updated:
-            self.summary_cache.update_prefill(
-                dsa_proxy_key[:n],
-                dsa_proxy_z[:n],
-                summary_plan,
-                positions,
-                self.csa_ring,
-            )
-        packed_summaries = None
-        if num_regions > self.sparse_topk:
-            packed_summaries = self.adapter.pack_summaries(
-                self.summary_cache.mean, table, num_regions
-            )
-        # Bound logits and gathered KV scratch independently of prefill length.
-        start = 0
-        for chunk, indexer_meta in enumerate(indexer):
-            end = start + indexer_meta.current.numel()
-            current = indexer_meta.current
-            if packed_summaries is None:
-                selected = indexer_meta.selected
-            else:
-                packed, pages = packed_summaries
-                scores = self.adapter.logits(
-                    dsa_proxy_query[start:end],
-                    dsa_proxy_weights[start:end],
-                    packed,
-                    pages,
-                    owners[start:end],
-                    indexer_meta.lengths,
-                    num_regions,
-                    block_table=indexer_meta.block_table,
-                    schedule_meta=indexer_meta.schedule,
-                    pairs=paired[chunk] if paired is not None else None,
-                    paired_heads=self.indexer_heads,
-                )
-                selected = self.adapter.select_regions(
-                    scores,
-                    current,
-                    self.sparse_topk,
-                    topk_lengths=indexer_meta.topk_lengths,
-                    paged_prefill=(
-                        paged_plan.page_metadata(
-                            attn_table, owners, kv_page_stride(attn_cache), start, end
-                        )
-                        if paged_plan is not None
-                        else None
-                    ),
-                    # Attention is order-independent; skipping the 1K sort
-                    # makes selection ~2x cheaper.
-                    sort=False,
-                    out=paged_plan.selection_output(start, end)
-                    if self.use_prims_ts
-                    else None,
-                    history_only=self.use_prims_ts,
-                )
-            if paged_plan is not None:
-                if paged_plan.query_buffer is not None and not self.use_prims_ts:
-                    paged_plan.prepare_chunk(
-                        start,
-                        query[start:end],
-                        attn_cache,
-                        selected,
-                        attn_table,
-                        owners[start:end],
-                    )
-                start = end
-                continue
-            self.adapter.run_attention(
-                query[start:end],
-                kv_cache,
-                selected,
-                table,
-                owners[start:end],
-                positions[start:end],
-                output[start:end],
-                self.scale,
-                prefill_chunks=chunks[start // 32 : (end + 31) // 32],
-                k_scale=kv_scales[0],
-                v_scale=kv_scales[1],
-            )
-            start = end
-        if paged_plan is not None:
-            paged_plan.finish(query[:n], attn_cache, output[:n])
-        return output
-
-    def _forward_decode(
-        self,
-        query,
-        kv_cache,
-        metadata,
-        output,
-        proxy_query,
-        proxy_key,
-        proxy_weights,
-        proxy_z,
-        *,
-        summary_updated=False,
-        defer_inactive_clear=False,
-        kv_scales=(None, None),
-        query_len=1,
-        gate=None,
-    ):
-        assert self.summary_cache is not None and self.adapter is not None
-        n = proxy_key.shape[0]
-        requests = n // query_len
-        slots = metadata.slot_mapping[:n]
-        table = metadata.block_table[:requests]
-        seq_lens = metadata.seq_lens[:requests]
-        if self.num_speculative_tokens:
-            # Tokens of one request fill their open region in order; a region
-            # closed by a rejected draft is summarized again when it recloses.
-            assert not summary_updated
-            self.summary_cache.update_verify(
-                proxy_key,
-                proxy_z,
-                slots,
-                metadata.query_start_loc[: requests + 1],
-                seq_lens,
-                self.csa_ring,
-            )
-        elif not summary_updated:
-            self.summary_cache.update_decode(
-                proxy_key, proxy_z, slots, seq_lens - 1, self.csa_ring
-            )
-        num_regions = min(self.max_num_regions, table.shape[1] * kv_cache.shape[2] // 8)
-        # Rows are (token, KV group): row r is group r % G of token r // G.
-        scores, decode = self.adapter.decode_logits(
-            proxy_query,
-            proxy_weights,
-            self.summary_cache.mean,
-            table,
-            num_regions,
-            slots,
-            seq_lens,
-            row_groups=kv_cache.shape[1],
-            query_len=query_len,
-        )
-        run_decode = self.adapter.select_and_run_decode_attention
-        if self.use_prims_ts and not self.should_use_prims_ts_for_batch(metadata):
-            run_decode = self.adapter.native_decode_attention
-        run_decode(
-            query,
-            kv_cache,
-            scores,
-            decode.current,
-            self.sparse_topk,
-            table,
-            decode.positions,
-            decode.active,
-            output,
-            self.scale,
-            seq_lens=seq_lens,
-            topk_lengths=decode.topk_lengths,
-            clear_inactive=not defer_inactive_clear,
-            k_scale=kv_scales[0],
-            v_scale=kv_scales[1],
-            query_len=query_len,
-            gate=gate,
-        )
-        return output
-
 
 class Step5SplitKVFlashAttentionBackend(FlashAttentionBackend):
     """`FLASH_ATTN` with Step5's fused SWA decode for the non-DSA layers.
 
-    Keeps the inherited `get_name()`: only the impl differs from the parent,
+    Keeps the inherited `get_name()`: it only adds the gated SWA entry point,
     so these layers resolve to the registered `FLASH_ATTN` entry.
     """
 
@@ -966,15 +316,94 @@ class Step5SplitKVFlashAttentionBackend(FlashAttentionBackend):
     def get_impl_cls() -> type[FlashAttentionImpl]:
         return Step5SplitKVFlashAttentionImpl
 
-    @staticmethod
-    def get_builder_cls():
-        config = get_current_vllm_config_or_none()
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        self.num_actual_reqs = common_attn_metadata.num_reqs
+        self.query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+
+    def forward_with_headwise_gate(
+        self,
+        layer: torch.nn.Module,
+        impl: Step5SplitKVFlashAttentionImpl,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        gate: torch.Tensor | None,
+    ) -> None:
+        if impl.should_use_prims_ts_for_batch(self):
+            from .prims_ts import get_kv_cache_and_scales
+
+            cache, qk_scale, v_scale = get_kv_cache_and_scales(
+                query, layer.kv_cache, layer
+            )
+            impl.prims_ts_swa.run(
+                query, cache, self, output, gate, impl.scale * qk_scale, v_scale
+            )
+            return
+        if gate is None:
+            self.forward(layer, impl, query, key, value, output)
+            return
         if (
-            config is not None
-            and config.kernel_config.step5_attention_backend == "prims_ts"
+            not self.num_actual_tokens
+            or impl.dcp_world_size != 1
+            or impl.attn_type != AttentionType.DECODER
+            or self.causal is not True
+            or query.dtype != torch.bfloat16
+            or gate.dtype != torch.bfloat16
+            or self.max_num_splits > 1
+            or self.max_seq_len <= 0
+            or is_quantized_kv_cache(impl.kv_cache_dtype)
+            or impl.alibi_slopes is not None
+            or impl.logits_soft_cap != 0
+            or impl.sliding_window is None
+            or impl.sliding_window[0] < 0
+            or impl.sliding_window[1] != 0
+            or impl.head_size != 192
+            or impl.num_heads // impl.num_kv_heads > 16
+            or self.max_query_len > 4
+            or self.num_actual_tokens != self.seq_lens.shape[0] * self.max_query_len
         ):
-            return Step5FlashAttentionMetadataBuilder
-        return FlashAttentionMetadataBuilder
+            self.forward(layer, impl, query, key, value, output)
+            gated = headwise_sigmoid_gate(output.flatten(1), gate)
+            output.copy_(gated.view_as(output))
+            return
+
+        n = self.num_actual_tokens
+        key_cache, value_cache = impl._split_kv_cache(layer.kv_cache)
+        requests = self.seq_lens.shape[0]
+        query_len = self.max_query_len
+        # Uniform decode and MTP verify: GQA-packed split-window kernel.
+        from .ops.swa_decode import swa_decode_gated, swa_decode_plan
+
+        window = impl.sliding_window[0] + 1
+        pack, splits = swa_decode_plan(
+            n,
+            impl.num_kv_heads,
+            impl.num_heads // impl.num_kv_heads,
+            query_len,
+            _num_sms(query.device),
+            window,
+        )
+        swa_decode_gated(
+            query[:n],
+            key_cache,
+            value_cache,
+            self.block_table[:requests],
+            self.seq_lens,
+            gate[:n],
+            output[:n],
+            scale=impl.scale,
+            window=window,
+            query_len=query_len,
+            splits=splits,
+            pack=pack,
+        )
 
 
 class Step5PrimsTSSWABackend(Step5SplitKVFlashAttentionBackend):
@@ -1134,6 +563,559 @@ class Step5DSAAttentionBackend(Step5SplitKVFlashAttentionBackend):
     def get_impl_cls() -> type[Step5DSAAttentionImpl]:
         return Step5DSAAttentionImpl
 
-    @staticmethod
-    def get_builder_cls() -> type[FlashAttentionMetadataBuilder]:
-        return Step5DSAMetadataBuilder
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # MTP verify batches take the multi-token decode path.
+        if self.vllm_config.speculative_config is not None:
+            return AttentionCGSupport.UNIFORM_BATCH
+        return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        self.step5_runtime = self._plan_prefill(common_attn_metadata)
+
+    def _plan_prefill(self, common: CommonAttentionMetadata) -> tuple | None:
+        """Plan prefill steps here, before the forward, so the forward has no
+        host sync: host lengths come from the scheduler and exact positions
+        stay on device. Uniform (decode and MTP verify) batches need no plan.
+        """
+        context = self.vllm_config.compilation_config.static_forward_context
+        layer = context.get(self.layer_names[0]) if self.layer_names else None
+        impl = getattr(layer, "impl", None)
+        n, reqs, query_len = (
+            common.num_actual_tokens,
+            common.num_reqs,
+            common.max_query_len,
+        )
+        if (
+            impl is None
+            or impl.adapter is None
+            or impl.summary_cache is None
+            or not n
+            or common.seq_lens_cpu_upper_bound is None
+            or (n == reqs * query_len and query_len <= impl.num_speculative_tokens + 1)
+        ):
+            return None
+        assert layer is not None
+        # Upper bounds are exact without speculative decoding.
+        positions = None
+        if impl.num_speculative_tokens:
+            if common.positions is None:
+                return None
+            positions = common.positions[:n]
+        spec = cast(AttentionSpec, self.kv_cache_spec)
+        return self._plan_prefill_step(
+            impl,
+            n,
+            common.seq_lens_cpu_upper_bound[:reqs].numpy(),
+            _PrefillLayout(
+                impl.num_heads // spec.num_kv_heads,
+                spec.head_size,
+                spec.num_kv_heads,
+                cast(torch.dtype, self.vllm_config.model_config.dtype),
+                is_quantized_kv_cache(impl.kv_cache_dtype),
+                spec.block_size,
+                kv_page_stride(layer.kv_cache),
+            ),
+            positions,
+        )
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: Step5DSAAttentionImpl,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+        dsa_proxy_query=None,
+        dsa_proxy_key=None,
+        dsa_proxy_weights=None,
+        dsa_proxy_z=None,
+        dsa_summary_updated=False,
+        defer_inactive_clear=False,
+        dsa_gate=None,
+    ) -> None:
+        """`dsa_gate` ([tokens, heads]) gates the output headwise."""
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError("Step5 does not support output quantization")
+        assert impl.summary_cache is not None and impl.adapter is not None
+        n = self.num_actual_tokens
+        if n < output.shape[0]:
+            output[n:].zero_()
+        if not n:
+            return
+        # Uniform batches take the decode kernels, including MTP verify where
+        # each request scores k + 1 tokens as independent rows. That path has
+        # no host metadata, so it is FULL CUDA graph capturable.
+        query_len = self.max_query_len
+        is_decode = n == self.num_actual_reqs * query_len and (
+            query_len <= impl.num_speculative_tokens + 1
+        )
+        prims_ts = impl.should_use_prims_ts_for_batch(self)
+        if (dsa_summary_updated or defer_inactive_clear) and not is_decode:
+            raise ValueError("Decode attention fusions cannot be used for prefill")
+        # Both prefill paths gate the finished output. Native decode fuses
+        # the gate; the PrimTS adapter applies it after attention.
+        if dsa_gate is not None and not is_decode:
+            self.forward(
+                layer,
+                impl,
+                query,
+                key,
+                value,
+                output,
+                dsa_proxy_query=dsa_proxy_query,
+                dsa_proxy_key=dsa_proxy_key,
+                dsa_proxy_weights=dsa_proxy_weights,
+                dsa_proxy_z=dsa_proxy_z,
+                dsa_summary_updated=dsa_summary_updated,
+                defer_inactive_clear=defer_inactive_clear,
+            )
+            gated = headwise_sigmoid_gate(output[:n].flatten(1), dsa_gate[:n])
+            output[:n].copy_(gated.view_as(output[:n]))
+            return
+        kv_cache = layer.kv_cache
+        if prims_ts:
+            from .prims_ts import get_kv_cache_and_scales
+
+            kv_cache, qk_scale, v_scale = get_kv_cache_and_scales(
+                query, kv_cache, layer
+            )
+            kv_scales = (qk_scale, v_scale)
+        else:
+            kv_scales = (
+                (layer._k_scale, layer._v_scale)
+                if kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+                else (None, None)
+            )
+        groups = kv_cache.shape[1]
+        if not is_decode and self.step5_runtime is None:
+            # Fallback when prepare could not plan ahead: one host sync.
+            count = self.num_actual_reqs
+            self.step5_runtime = self._plan_prefill_step(
+                impl,
+                n,
+                self.seq_lens[:count].cpu().numpy(),
+                _PrefillLayout(
+                    query.shape[1] // groups,
+                    query.shape[2],
+                    groups,
+                    query.dtype,
+                    kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn),
+                    kv_cache.shape[2],
+                    kv_page_stride(kv_cache),
+                ),
+            )
+        if prims_ts and not is_decode:
+            runtime = self.step5_runtime
+            assert runtime is not None
+            plan = runtime[5]
+            plan.bind(
+                query[:n],
+                kv_cache,
+                self.block_table[: self.num_actual_reqs],
+                output[:n],
+                owners=runtime[0],
+                positions=runtime[1],
+                qk_scale=kv_scales[0],
+                v_scale=kv_scales[1],
+            )
+        if groups > 1 and is_decode:
+            # Fold (token, KV group) into rows: one launch chain for all groups.
+            rows, heads, dim = n * groups, query.shape[1] // groups, query.shape[2]
+            self._forward_decode(
+                impl,
+                query[:n].view(rows, heads, dim),
+                kv_cache,
+                output[:n].view(rows, heads, dim),
+                # Indexer outputs may be group-major; kernels read their strides.
+                dsa_proxy_query[:n],
+                dsa_proxy_key[:n],
+                dsa_proxy_weights[:n],
+                dsa_proxy_z[:n],
+                summary_updated=dsa_summary_updated,
+                defer_inactive_clear=defer_inactive_clear,
+                kv_scales=kv_scales,
+                query_len=query_len,
+                gate=dsa_gate,
+            )
+            return
+        if groups > 1:
+            heads = query.shape[1] // groups
+            # Native FA2 needs contiguous per-group output. PrimTS collects
+            # all groups' selections, then writes directly into the bound
+            # full output, avoiding temporary group buffers and the final copy.
+            grouped_output = (
+                None
+                if prims_ts
+                else torch.empty(
+                    (groups, n, heads, query.shape[2]),
+                    device=output.device,
+                    dtype=output.dtype,
+                )
+            )
+            for group in range(groups):
+                group_query = query[:n, group * heads : (group + 1) * heads]
+                group_output = (
+                    output[:n, group * heads : (group + 1) * heads]
+                    if prims_ts
+                    else cast(torch.Tensor, grouped_output)[group]
+                )
+                self._forward_prefill(
+                    impl,
+                    group_query,
+                    kv_cache[:, group : group + 1],
+                    group_output,
+                    dsa_proxy_query[:n, group : group + 1],
+                    dsa_proxy_key[:n],
+                    dsa_proxy_weights[:n, group : group + 1],
+                    dsa_proxy_z[:n],
+                    summary_updated=group > 0,
+                    kv_scales=kv_scales,
+                )
+            if grouped_output is not None:
+                output[:n].view(n, groups, heads, query.shape[2]).copy_(
+                    grouped_output.transpose(0, 1)
+                )
+            return
+        if is_decode:
+            self._forward_decode(
+                impl,
+                query[:n],
+                kv_cache,
+                output[:n],
+                dsa_proxy_query[:n],
+                dsa_proxy_key[:n],
+                dsa_proxy_weights[:n],
+                dsa_proxy_z[:n],
+                summary_updated=dsa_summary_updated,
+                defer_inactive_clear=defer_inactive_clear,
+                kv_scales=kv_scales,
+                query_len=query_len,
+                gate=dsa_gate,
+            )
+            return
+        self._forward_prefill(
+            impl,
+            query[:n],
+            kv_cache,
+            output,
+            dsa_proxy_query[:n],
+            dsa_proxy_key[:n],
+            dsa_proxy_weights[:n],
+            dsa_proxy_z[:n],
+            kv_scales=kv_scales,
+        )
+
+    def _plan_prefill_step(self, impl, n, lengths, layout, positions=None):
+        """Layer-invariant prefill metadata, built once per step.
+
+        `lengths` are host sequence lengths. Without `positions` they must
+        be exact; with exact device `positions` they may be upper bounds
+        (MRv2 speculative decoding), which is what lets `prepare` plan
+        before the forward without a host sync. Returns None if only the
+        ragged fallback applies and the lengths are not exact. `layout` is a
+        `_PrefillLayout` of the full (all-group) query and KV cache.
+        """
+        assert impl.summary_cache is not None and impl.adapter is not None
+        exact = positions is None
+        device = self.slot_mapping.device
+        count = self.num_actual_reqs
+        starts = self.query_start_loc_cpu[: count + 1].numpy()
+        query_lens = np.diff(starts)
+        host_positions = np.arange(n) + np.repeat(
+            lengths - query_lens - starts[:-1], query_lens
+        )
+        owners = _upload(
+            np.repeat(np.arange(count), query_lens),
+            device,
+            dtype=np.int32 if impl.use_prims_ts else np.int64,
+        )
+        if positions is None:
+            positions = _upload(host_positions, device)
+        table = self.block_table[:count]
+        num_regions = (int(lengths.max()) + 7) // 8
+        groups, block_size = layout.groups, layout.block_size
+        # FP8 and multi-group (strided) caches cannot feed the paged FA2
+        # kernels directly; stage live pages into dense BF16 per layer
+        # instead of gathering ~4K tokens of KV for every query row.
+        staging = (layout.quantized or groups > 1) and not impl.use_prims_ts
+        staged_pages = int(((lengths + block_size - 1) // block_size).sum())
+        paged_plan = None
+        if not staging or (
+            staged_pages * block_size * layout.head_size * 4 <= _PREFILL_STAGING_BYTES
+        ):
+            query_dtype = (
+                torch.float8_e4m3fn
+                if impl.use_prims_ts and layout.quantized
+                else layout.dtype
+            )
+            paged_plan = impl.adapter.prepare_prefill_attention(
+                (n, layout.heads_per_group, layout.head_size),
+                query_dtype,
+                device,
+                block_size,
+                host_positions,
+                min(num_regions, impl.sparse_topk) + 1,
+                impl.scale,
+                contiguous_query=groups == 1,
+                request_offsets=starts,
+                num_kv_groups=groups,
+            )
+        if paged_plan is None and not exact:
+            return None
+        if paged_plan is not None and not exact:
+            paged_plan.fixup_positions(positions)
+        staged = (
+            plan_staged_prefill_pages(table, lengths.tolist(), block_size)
+            if paged_plan is not None and staging
+            else None
+        )
+        attn_table = table if staged is None else staged.table
+        # Staged pages are dense.
+        page_stride = layout.page_stride if staged is None else block_size // 8
+        chunks = (
+            make_prefill_chunks(host_positions.tolist(), impl.sparse_topk, device)
+            if paged_plan is None
+            else None
+        )
+        summary_plan = build_prefill_groups(
+            self.slot_mapping[:n],
+            positions,
+            owners,
+            self.query_start_loc[: count + 1],
+        )
+        indexer = impl.adapter.prefill_metadata(
+            owners,
+            positions,
+            num_regions,
+            impl.sparse_topk,
+            paged_prefill=(
+                paged_plan.page_metadata(attn_table, owners, page_stride)
+                if paged_plan is not None and num_regions <= impl.sparse_topk
+                else None
+            ),
+            out=cast(Any, paged_plan).ids if impl.use_prims_ts else None,
+            history_only=impl.use_prims_ts,
+        )
+        # Pairs of consecutive rows of one request fill the logits MMA with
+        # their real heads instead of zero-padding each row to eight heads.
+        paired = (
+            impl.adapter.prefill_pair_inputs(indexer)
+            if num_regions > impl.sparse_topk
+            and impl.indexer_heads * 2 == 8
+            and not (query_lens % 2).any()
+            else None
+        )
+        return (
+            owners,
+            positions,
+            num_regions,
+            chunks,
+            indexer,
+            paged_plan,
+            summary_plan,
+            staged,
+            paired,
+        )
+
+    def _forward_prefill(
+        self,
+        impl,
+        query,
+        kv_cache,
+        output,
+        dsa_proxy_query,
+        dsa_proxy_key,
+        dsa_proxy_weights,
+        dsa_proxy_z,
+        *,
+        summary_updated=False,
+        kv_scales=(None, None),
+    ):
+        assert impl.summary_cache is not None and impl.adapter is not None
+        n = query.shape[0]
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Step5 prefill requires a breakable CUDA graph")
+        table = self.block_table[: self.num_actual_reqs]
+        assert self.step5_runtime is not None
+        (
+            owners,
+            positions,
+            num_regions,
+            chunks,
+            indexer,
+            paged_plan,
+            summary_plan,
+            staged,
+            paired,
+        ) = self.step5_runtime
+        attn_cache, attn_table = kv_cache, table
+        if staged is not None:
+            attn_cache = stage_prefill_pages(kv_cache, staged, query.dtype, *kv_scales)
+            attn_table = staged.table
+        if not summary_updated:
+            impl.summary_cache.update_prefill(
+                dsa_proxy_key[:n],
+                dsa_proxy_z[:n],
+                summary_plan,
+                positions,
+                impl.csa_ring,
+            )
+        packed_summaries = None
+        if num_regions > impl.sparse_topk:
+            packed_summaries = impl.adapter.pack_summaries(
+                impl.summary_cache.mean, table, num_regions
+            )
+        # Bound logits and gathered KV scratch independently of prefill length.
+        start = 0
+        for chunk, indexer_meta in enumerate(indexer):
+            end = start + indexer_meta.current.numel()
+            current = indexer_meta.current
+            if packed_summaries is None:
+                selected = indexer_meta.selected
+            else:
+                packed, pages = packed_summaries
+                scores = impl.adapter.logits(
+                    dsa_proxy_query[start:end],
+                    dsa_proxy_weights[start:end],
+                    packed,
+                    pages,
+                    owners[start:end],
+                    indexer_meta.lengths,
+                    num_regions,
+                    block_table=indexer_meta.block_table,
+                    schedule_meta=indexer_meta.schedule,
+                    pairs=paired[chunk] if paired is not None else None,
+                    paired_heads=impl.indexer_heads,
+                )
+                selected = impl.adapter.select_regions(
+                    scores,
+                    current,
+                    impl.sparse_topk,
+                    topk_lengths=indexer_meta.topk_lengths,
+                    paged_prefill=(
+                        paged_plan.page_metadata(
+                            attn_table, owners, kv_page_stride(attn_cache), start, end
+                        )
+                        if paged_plan is not None
+                        else None
+                    ),
+                    # Attention is order-independent; skipping the 1K sort
+                    # makes selection ~2x cheaper.
+                    sort=False,
+                    out=paged_plan.selection_output(start, end)
+                    if impl.use_prims_ts
+                    else None,
+                    history_only=impl.use_prims_ts,
+                )
+            if paged_plan is not None:
+                if paged_plan.query_buffer is not None and not impl.use_prims_ts:
+                    paged_plan.prepare_chunk(
+                        start,
+                        query[start:end],
+                        attn_cache,
+                        selected,
+                        attn_table,
+                        owners[start:end],
+                    )
+                start = end
+                continue
+            impl.adapter.run_attention(
+                query[start:end],
+                kv_cache,
+                selected,
+                table,
+                owners[start:end],
+                positions[start:end],
+                output[start:end],
+                impl.scale,
+                prefill_chunks=chunks[start // 32 : (end + 31) // 32],
+                k_scale=kv_scales[0],
+                v_scale=kv_scales[1],
+            )
+            start = end
+        if paged_plan is not None:
+            paged_plan.finish(query[:n], attn_cache, output[:n])
+
+    def _forward_decode(
+        self,
+        impl,
+        query,
+        kv_cache,
+        output,
+        proxy_query,
+        proxy_key,
+        proxy_weights,
+        proxy_z,
+        *,
+        summary_updated=False,
+        defer_inactive_clear=False,
+        kv_scales=(None, None),
+        query_len=1,
+        gate=None,
+    ):
+        assert impl.summary_cache is not None and impl.adapter is not None
+        n = proxy_key.shape[0]
+        requests = n // query_len
+        slots = self.slot_mapping[:n]
+        table = self.block_table[:requests]
+        seq_lens = self.seq_lens[:requests]
+        if impl.num_speculative_tokens:
+            # Tokens of one request fill their open region in order; a region
+            # closed by a rejected draft is summarized again when it recloses.
+            assert not summary_updated
+            impl.summary_cache.update_verify(
+                proxy_key,
+                proxy_z,
+                slots,
+                self.query_start_loc[: requests + 1],
+                seq_lens,
+                impl.csa_ring,
+            )
+        elif not summary_updated:
+            impl.summary_cache.update_decode(
+                proxy_key, proxy_z, slots, seq_lens - 1, impl.csa_ring
+            )
+        num_regions = min(impl.max_num_regions, table.shape[1] * kv_cache.shape[2] // 8)
+        # Rows are (token, KV group): row r is group r % G of token r // G.
+        scores, decode = impl.adapter.decode_logits(
+            proxy_query,
+            proxy_weights,
+            impl.summary_cache.mean,
+            table,
+            num_regions,
+            slots,
+            seq_lens,
+            row_groups=kv_cache.shape[1],
+            query_len=query_len,
+        )
+        run_decode = impl.adapter.select_and_run_decode_attention
+        if impl.use_prims_ts and not impl.should_use_prims_ts_for_batch(self):
+            run_decode = impl.adapter.native_decode_attention
+        run_decode(
+            query,
+            kv_cache,
+            scores,
+            decode.current,
+            impl.sparse_topk,
+            table,
+            decode.positions,
+            decode.active,
+            output,
+            impl.scale,
+            seq_lens=seq_lens,
+            topk_lengths=decode.topk_lengths,
+            clear_inactive=not defer_inactive_clear,
+            k_scale=kv_scales[0],
+            v_scale=kv_scales[1],
+            query_len=query_len,
+            gate=gate,
+        )
