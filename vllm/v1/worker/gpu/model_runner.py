@@ -54,6 +54,9 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.logits_processor import (
+    lmhead_step_capacity_context,
+)
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
 )
@@ -912,6 +915,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        join_dp_sampling: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1056,7 +1060,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        if join_dp_sampling and self.pooling_runner is None:
+            step_capacity = self._get_lmhead_dp_step_capacity(dp_sync_state)
+            if step_capacity is not None:
+                with lmhead_step_capacity_context(step_capacity):
+                    self.model_state.compute_sample_logits(sample_hidden_states[:0])
         return hidden_states, sample_hidden_states
+
+    def _get_lmhead_dp_step_capacity(
+        self, dp_sync_state: DPSyncState | None
+    ) -> int | None:
+        if self.parallel_config.lm_head_dp_size <= 1:
+            return None
+        max_capacity = max(1, self.max_num_reqs * self.decode_query_len)
+        if dp_sync_state is None:
+            return max_capacity
+        return min(max_capacity, max(1, dp_sync_state.num_reqs * self.decode_query_len))
 
     @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
@@ -2336,9 +2355,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+        with lmhead_step_capacity_context(
+            self._get_lmhead_dp_step_capacity(dp_sync_state)
+        ):
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).

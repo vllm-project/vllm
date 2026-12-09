@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+import enum
 import os
 import socket
 from collections.abc import Callable, Sequence
@@ -10,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import regex as re
 import torch
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PositiveInt, field_validator, model_validator
 from torch.distributed import ProcessGroup, ReduceOp, Store
 
 import vllm.envs as envs
@@ -41,6 +43,25 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
     return (-num_logical_experts) % ep_size
 
 
+class ParallelGroup(enum.StrEnum):
+    """Layers whose parallelism can differ from the rest of the model's. A group
+    is named by its path, and one without a size of its own uses its parent's."""
+
+    EMBED_TOKENS = "embed_tokens"
+    LM_HEAD = "lm_head"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "ParallelGroup | None":
+        # `-tp.<group>` names a group by the last component of its path.
+        return next((g for g in cls if g.rpartition(".")[2] == value), None)
+
+    @property
+    def parent(self) -> "ParallelGroup | None":
+        path = self.rpartition(".")[0]
+        return ParallelGroup(path) if path else None
+
+
+ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
@@ -253,6 +274,9 @@ class ParallelConfig:
     """Number of pipeline parallel groups."""
     tensor_parallel_size: int = Field(default=1, ge=1)
     """Number of tensor parallel groups."""
+    tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
+    """TP size of a parallelism group's layers (`-tp.<group>`). `embed_tokens`
+    and `lm_head` can span the PCP ranks and then a divisor of the DP ranks."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -780,6 +804,31 @@ class ParallelConfig:
 
         return self
 
+    def for_group(self, group: ParallelGroup | str | None) -> Self:
+        """This config with the sizes of the layers in parallelism group
+        `group`: each its own, or else its parent's."""
+        if group is None:
+            return self
+        group = ParallelGroup(group)
+        parent = self.for_group(group.parent)
+        config = copy.copy(self)
+        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
+            group, parent.tensor_parallel_size
+        )
+        return config
+
+    @property
+    def lm_head_dp_size(self) -> int:
+        """Number of DP ranks sharing each LM head vocabulary shard block."""
+        lm_head_tp = self.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size
+        pcp_tp = self.tensor_parallel_size * self.prefill_context_parallel_size
+        return lm_head_tp // pcp_tp if lm_head_tp > pcp_tp else 1
+
+    @property
+    def supports_prompt_logprobs(self) -> bool:
+        """Whether the parallel layout permits per-request prompt logprob scoring."""
+        return self.lm_head_dp_size == 1
+
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.
 
@@ -1283,6 +1332,22 @@ class ParallelConfig:
             )
 
         self.data_parallel_index = self.data_parallel_rank
+
+        tp = self.tensor_parallel_size
+        pcp = self.prefill_context_parallel_size
+        dp = self.data_parallel_size
+        vocab_allowed = {
+            tp,
+            *(tp * pcp * d for d in range(1, dp + 1) if dp % d == 0),
+        }
+        allowed_tp_sizes = {
+            ParallelGroup.EMBED_TOKENS: vocab_allowed,
+            ParallelGroup.LM_HEAD: vocab_allowed,
+        }
+        for group, size in self.tensor_parallel_group_sizes.items():
+            allowed = allowed_tp_sizes.get(group, {tp})
+            if size not in allowed:
+                raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
 
         if self.distributed_executor_backend == "external_launcher":
             os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
