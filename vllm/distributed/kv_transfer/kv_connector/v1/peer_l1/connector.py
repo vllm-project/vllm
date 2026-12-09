@@ -193,10 +193,10 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
 
     def set_engine_wakeup(self, callback: Callable[[], None]) -> None:
         assert self._scheduler is not None
-        self._scheduler.set_engine_wakeup(callback)
+        self._scheduler.owner.set_engine_wakeup(callback)
 
     def has_pending_push_work(self) -> bool:
-        return bool(self._scheduler and self._scheduler.pending())
+        return bool(self._scheduler and self._scheduler.owner.pending())
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int

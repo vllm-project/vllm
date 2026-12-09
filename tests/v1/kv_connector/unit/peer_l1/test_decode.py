@@ -364,7 +364,8 @@ def test_decode_admission_loss_stays_bounded_across_pin_window_recomputation(
     if absorb_before_alloc:
         peer.build()
     assert (
-        free - pool.free_block_queue.num_free_blocks + peer.admission_reserve() <= cap
+        free - pool.free_block_queue.num_free_blocks + peer.owner.admission_reserve()
+        <= cap
     )
     available = pool.get_num_free_blocks()
     allocated = pool.get_new_blocks(available)
@@ -383,14 +384,14 @@ def test_decode_finishes_wake_once_per_maintenance_step(adaptive_peer):
     setup = adaptive_peer(100, 10, role="decode")
     peer = setup.scheduler
     notifications: list[None] = []
-    peer.set_engine_wakeup(lambda: notifications.append(None))
+    peer.owner.set_engine_wakeup(lambda: notifications.append(None))
     peer.finished("first")
     peer.finished("second")
-    assert peer.pending() and len(notifications) == 1
+    assert peer.owner.pending() and len(notifications) == 1
     peer.build()
-    assert not peer.pending()
+    assert not peer.owner.pending()
     peer.finished("third")
-    assert peer.pending() and len(notifications) == 2
+    assert peer.owner.pending() and len(notifications) == 2
 
 
 def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_peer):
@@ -427,12 +428,12 @@ def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_p
 
     drain(channel.cleanup)
     peer.build()
-    assert not peer.pending()
+    assert not peer.owner.pending()
     for pending in (request, another, third):
         peer.finished(pending.request_id)
-    assert peer.pending()
+    assert peer.owner.pending()
     peer.build()
-    assert not peer.pending()
+    assert not peer.owner.pending()
     assert peer.get_stats().data["gauges"]["decode_gate_open"] == 1
     pd = make_request("pd-load", list(range(17)), 16, sha256)
     pd.kv_transfer_params = {"do_remote_prefill": True}
@@ -607,7 +608,7 @@ def test_decode_scheduler_keeps_lendable_blocks_with_empty_capacity(
 
     wait_prefill_hints(peer, peer_keys)
     peer.update(
-        KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.step))
+        KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.owner.step))
     )
     pool.free_blocks(blocks)
     channel = NativeOwnerChannel(
@@ -668,7 +669,7 @@ def test_decode_scheduler_orders_free_periods_and_clears_them_only_on_reset(
 
     wait_prefill_hints(peer, peer_keys)
     peer.update(
-        KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.step))
+        KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.owner.step))
     )
     pool.free_blocks(blocks[::-1])
     allocated = pool.get_new_blocks(1)
@@ -905,14 +906,14 @@ def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_pe
     pool.free_blocks(blocks, evict_first=True)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == 90
-    assert peer.admission_reserve() == 10
+    assert peer.owner.admission_reserve() == 10
     # The RPC runs after the reserve observed at absorb. Its six new pins make
     # trimming to five unsafe even though the raw free list still has 90 blocks.
     raced = channel.acquire_exact(peer_keys)
     assert raced is not None
     request = make_request("trim-racing-pin", list(range(80 * 16)), 16, sha256)
     assert manager.allocate_slots(request, 80 * 16, reserved_blocks=5) is None
-    assert peer.admission_reserve() == owner_of(peer).admission_reserve() == 10
+    assert peer.owner.admission_reserve() == owner_of(peer).admission_reserve() == 10
     assert owner_of(peer).refs == 6
 
     channel.cancel_unsubmitted(raced.sequence)
@@ -926,11 +927,11 @@ def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_pe
     assert allocated is not None and len(allocated.blocks[0]) == 80
     assert head not in allocated.blocks[0]
     assert head.block_hash is None and owner_of(peer).refs == 1
-    assert peer.admission_reserve() == owner_of(peer).admission_reserve() == 4
+    assert peer.owner.admission_reserve() == owner_of(peer).admission_reserve() == 4
 
     manager.free(request)
     channel.cancel_unsubmitted(pinned.sequence)
     drain(channel.cleanup)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == 90
-    assert peer.admission_reserve() == 10
+    assert peer.owner.admission_reserve() == 10

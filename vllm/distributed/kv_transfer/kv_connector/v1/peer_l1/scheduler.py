@@ -11,11 +11,7 @@ Quarantine holds destination blocks until a failed read has drained.
 """
 
 import heapq
-import os
-import select
-import threading
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import accumulate, islice, repeat
 from time import monotonic
@@ -28,13 +24,11 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
-    get_group_id,
     make_block_hash_with_group_id,
     resolve_kv_cache_block_sizes,
 )
@@ -52,14 +46,11 @@ from .decode import DecodeCacheOrder
 from .lookup import ExternalKVCacheLookup
 from .native import (
     CREDENTIAL_BYTES,
-    RETIRE_ADOPT_REFERENCE,
-    RETIRE_TAKE_REFERENCE,
-    RETIRE_WITHHOLD,
     RPC_TIMEOUT_MS,
     CleanupQueue,
-    NativeOwner,
     PlacementReplica,
 )
+from .owner import PeerOwner
 from .registry import (
     MANIFEST_VERSION,
     CandidateReplicas,
@@ -90,18 +81,10 @@ RDMA_QUARANTINE_FRACTION = 1 / 16
 ORDER_SCAN_BLOCKS = 256
 
 
-# Keep reserve at or below one eighth of the remaining allocatable blocks.
-_RESERVE_DIVISOR = 9
-# Amortize native batch setup for larger pops.
-_MIN_BATCH_RETIRE = 8
 # Keep one percent of the pool free before admitting decode readers.
 _DECODE_FREE_DIVISOR = 100
 _MAX_DECODE_MIN_FREE = 256
-_WAKE_POLL_S = 0.1
 _MAX_BACKOFF_EXPONENT = 30
-
-
-_StagedHashes = BlockHashWithGroupId | dict[BlockHashWithGroupId, int]
 
 
 class _Selected(NamedTuple):
@@ -571,20 +554,15 @@ class PeerScheduler:
         self.pin_cap = pin_cap
         if min(pin_window, pin_cap) <= 0:
             raise ValueError("pin_window and pin_cap must be positive.")
-        self.step = 0
         self._stats = PeerL1Stats()
         self._sliding_window_groups, max_num_prefix_blocks = self._sliding_windows()
         self.protected_cap, self.decode_min_free, self._quarantine_limit = (
             self._pool_limits(max_num_prefix_blocks)
         )
+        self.owner = PeerOwner(
+            kv_cache_config, supported_group_ids, pin_window, pin_cap, self._stats
+        )
         self._decode_requests: dict[str, Request] = {}
-        self._decode_maintenance = False
-        self._engine_wakeup: Callable[[], None] | None = None
-        self._decode_order: DecodeCacheOrder | None = None
-        self._reserve = 0
-        # Insertion order lets update stop at the first unfinished staging step.
-        # Blocks with multiple hashes also track the staging step of each hash.
-        self._pending: dict[int, tuple[int, _StagedHashes]] = {}
         self._quarantined: dict[str, tuple[KVCacheBlock, ...]] = {}
         self._num_quarantined_blocks = 0
         self._rdma_disabled = False
@@ -595,8 +573,6 @@ class PeerScheduler:
         self._rdma_failed: dict[str, bool] = {}
         self._waiting: dict[str, _Waiting] = {}
         self._round_robin = 0
-        self._pool: BlockPool | None = None
-        self._owner: NativeOwner | None = None
         self._replica: PlacementReplica | CandidateReplicas | None = None
         self._local_replica: PlacementReplica | None = None
         self._local_count = 0
@@ -607,8 +583,6 @@ class PeerScheduler:
         self._channels: list[NativeOwnerChannel] = []
         self._remote_channels: dict[tuple[str, int], NativeOwnerChannel] = {}
         self._ranks: list[int | str] = []
-        self._wake_stop = threading.Event()
-        self._wake_thread: threading.Thread | None = None
         block_size, self.hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
@@ -681,17 +655,12 @@ class PeerScheduler:
 
     def bind(self, manager: KVCacheManager) -> None:
         pool = manager.block_pool
-        if pool.lease_guard is not None:
-            raise ValueError(
-                "PeerL1Connector requires exclusive ownership of the block lease guard."
-            )
-        self._pool = pool
-        pool.lease_guard = self
+        self.owner.bind(pool)
         if self.decode_only:
-            self._decode_order = DecodeCacheOrder(
+            self.owner.decode_order = DecodeCacheOrder(
                 pool, self._prefill_copies, self._stats, ORDER_SCAN_BLOCKS
             )
-            pool.eviction_order_policy = self._decode_order
+            pool.eviction_order_policy = self.owner.decode_order
 
     def new_request(self, request: Request) -> None:
         if self.decode_only:
@@ -699,9 +668,9 @@ class PeerScheduler:
             self._update_decode_gate()
 
     def _update_decode_gate(self) -> None:
-        if not self.decode_only or self._owner is None:
+        if not self.decode_only or self.owner.native is None:
             return
-        assert self._pool is not None
+        assert self.owner.pool is not None
         running = sum(
             r.status == RequestStatus.RUNNING for r in self._decode_requests.values()
         )
@@ -711,11 +680,11 @@ class PeerScheduler:
             for r in self._decode_requests.values()
         )
         gate_open = (
-            self._pool.get_num_free_blocks() >= self.decode_min_free
+            self.owner.pool.get_num_free_blocks() >= self.decode_min_free
             and running <= self.vllm_config.scheduler_config.max_num_seqs
             and waiting == 0
         )
-        self._owner.set_gate(gate_open)
+        self.owner.native.set_gate(gate_open)
         self._stats.gauge("decode_gate_open", int(gate_open))
 
     def _prefill_copies(self, peer_keys: list[bytes]) -> np.ndarray | None:
@@ -724,7 +693,7 @@ class PeerScheduler:
         return self._replica.try_query_any(peer_keys)
 
     def handshake(self, metadata: PeerHandshake) -> None:
-        if self._owner is not None:
+        if self.owner.native is not None:
             raise RuntimeError("Peer L1 cannot replace a live memory session.")
         credential = self.peer_config.credential or metadata.credential
         if len(credential) != CREDENTIAL_BYTES or (
@@ -736,24 +705,7 @@ class PeerScheduler:
         self.peer_config = replace(self.peer_config, credential=credential)
         self._cleanup = CleanupQueue(RPC_TIMEOUT_MS, credential=credential)
         local = next(member for member in metadata.members if member.rank == self.rank)
-        assert self._pool is not None
-        self._reserve = min(
-            self.pin_window,
-            self._pool.free_block_queue.num_free_blocks // _RESERVE_DIVISOR,
-        )
-        if self.protected_cap is not None:
-            self._reserve = min(self._reserve, self.protected_cap // 2)
-        self._owner = NativeOwner(
-            local.endpoint,
-            local.epoch,
-            self.kv_cache_config.num_blocks,
-            pin_window=self.pin_window,
-            pin_cap=self.pin_cap,
-            initial_pin_window=self._reserve,
-            protected_cap=self.protected_cap,
-            lease_ms=self.peer_config.lease_ms,
-            credential=self.peer_config.credential,
-        )
+        native = self.owner.handshake(local, self.peer_config, self.protected_cap)
         peers = [
             member
             for member in metadata.members
@@ -778,7 +730,7 @@ class PeerScheduler:
             )
             for m in peers
         ]
-        self._owner.set_descriptors(
+        native.set_descriptors(
             msgspec.json.encode(local),
             msgspec.json.encode(
                 Manifest(
@@ -808,7 +760,7 @@ class PeerScheduler:
         self._channels = self._channels[: self._local_count]
         self._ranks = self._ranks[: self._local_count]
         self._members = self._members[: self._local_count]
-        assert self._owner is not None and self._local_replica is not None
+        assert self.owner.native is not None and self._local_replica is not None
         assert self._cleanup is not None
         for member in snapshot.members:
             identity = f"{member.instance_id}/{member.rank}/{member.epoch}"
@@ -820,7 +772,7 @@ class PeerScheduler:
                 channel = NativeOwnerChannel(
                     member.endpoint,
                     member.epoch,
-                    self._owner.epoch,
+                    self.owner.native.epoch,
                     self._cleanup,
                     RPC_TIMEOUT_MS,
                     lease_s=member.lease_s,
@@ -837,133 +789,10 @@ class PeerScheduler:
         self._remote_version = snapshot.version
         self._resolver.acknowledge(snapshot.version)
 
-    def set_engine_wakeup(self, callback: Callable[[], None]) -> None:
-        self._engine_wakeup = callback
-        assert self._owner is not None
-        fd = self._owner.wake_fd
-
-        def watch():
-            while not self._wake_stop.is_set():
-                if select.select([fd], [], [], _WAKE_POLL_S)[0]:
-                    try:
-                        os.eventfd_read(fd)
-                    except BlockingIOError:
-                        continue
-                    if not self._wake_stop.is_set():
-                        callback()
-
-        self._wake_thread = threading.Thread(target=watch, daemon=True)
-        self._wake_thread.start()
-        if self.pending():
-            callback()
-
-    def on_cached(
-        self,
-        block: KVCacheBlock,
-        block_hash: BlockHashWithGroupId,
-        *,
-        num_tokens: int | None,
-    ) -> None:
-        if self._decode_order is not None:
-            self._decode_order.forget(block)
-        group = get_group_id(block_hash)
-        if (
-            group not in self.supported_group_ids
-            or num_tokens is None
-            or num_tokens % self.kv_cache_config.kv_cache_groups[group].block_size
-        ):
-            return
-        block_id, step = block.block_id, self.step + 1
-        entry = self._pending.get(block_id)
-        if entry is None:
-            self._pending[block_id] = step, block_hash
-        else:
-            first_step, block_hashes = entry
-            if not isinstance(block_hashes, dict):
-                block_hashes = {block_hashes: first_step}
-                self._pending[block_id] = first_step, block_hashes
-            block_hashes[block_hash] = step
-
-    def on_uncached(self, block: KVCacheBlock) -> bool:
-        if self._decode_order is not None:
-            self._decode_order.forget(block)
-        self._pending.pop(block.block_id, None)
-        # Only this scheduler changes publication flags, so the unlocked zero
-        # check is safe. Nonzero blocks still require locked retirement for RPC pins.
-        owner = self._owner
-        if owner is None or not owner.published_blocks[block.block_id]:
-            return False
-        result = owner.retire(
-            block.block_id,
-            RETIRE_WITHHOLD if block.ref_cnt == 0 else RETIRE_ADOPT_REFERENCE,
-        )
-        if result == RETIRE_TAKE_REFERENCE:
-            assert self._pool is not None
-            self._pool.touch([block])
-        pinned = bool(result)
-        if pinned and block.ref_cnt == 0:
-            self._reserve -= 1
-            assert self._reserve >= 0
-        return pinned
-
-    def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
-        if len(blocks) < _MIN_BATCH_RETIRE:
-            return {b.block_id for b in blocks if self.on_uncached(b)}
-        order = self._decode_order
-        if order is not None or self._pending:
-            for block in blocks:
-                if order is not None:
-                    order.forget(block)
-                self._pending.pop(block.block_id, None)
-        owner = self._owner
-        if owner is None:
-            return set()
-        published = owner.published_blocks
-        block_ids = [b.block_id for b in blocks if published[b.block_id]]
-        withheld = owner.retire_popped(block_ids) if block_ids else set()
-        self._reserve -= len(withheld)
-        assert self._reserve >= 0
-        return withheld
-
-    def admission_reserve(self, max_reserve: int | None = None) -> int:
-        if (
-            max_reserve is not None
-            and 0 <= max_reserve < self._reserve
-            and self._owner is not None
-        ):
-            self._reserve = self._owner.admission_reserve(max_reserve)
-        return self._reserve
-
-    @contextmanager
-    def reset_scope(self):
-        """Pause new grants during a pool reset.
-
-        The yielded flag indicates whether the pool can release its blocks.
-        """
-        if self._owner is None:
-            yield False
-            return
-        ready = self._owner.freeze()
-        ready = ready and not self._pending
-        try:
-            yield ready
-        finally:
-            assert self._pool is not None
-            clear = ready and not len(self._pool.cached_block_hash_to_block)
-            self._owner.thaw(clear=clear)
-            if clear and self._decode_order is not None:
-                self._decode_order.reset()
-
-    def pending(self) -> bool:
-        return bool(
-            self._decode_maintenance
-            or self._pending
-            or (self._owner and self._owner.pending())
-        )
-
     def _local(self, block_hash: BlockHash, group: int, local_tokens: int) -> bool:
-        assert self._pool is not None
-        blocks = self._pool.get_cached_block(block_hash, [group])
+        pool = self.owner.pool
+        assert pool is not None
+        blocks = pool.get_cached_block(block_hash, [group])
         return bool(
             blocks
             and blocks[0].block_hash_num_tokens is not None
@@ -1333,52 +1162,15 @@ class PeerScheduler:
                 jobs.append(read.job)
         self._reads.clear()
         self._adopt_remotes()
-        if self._owner is not None:
-            self._apply_owner_actions(self._owner)
-        if self._decode_order is not None:
-            self._decode_order.finish_step()
+        if self.owner.native is not None:
             self._update_decode_gate()
-            self._decode_maintenance = False
-        self.step += 1
-        return PeerMetadata(self.step, tuple(jobs))
-
-    def _apply_owner_actions(self, owner: NativeOwner) -> None:
-        pool = self._pool
-        assert pool is not None
-        self._update_decode_gate()
-        touch, free, withheld, served = owner.absorb(
-            num_free_blocks=pool.free_block_queue.num_free_blocks,
-            in_use_block_ids=[
-                block_id
-                for block_id in owner.deferred_block_ids()
-                if pool.blocks[block_id].ref_cnt > 0
-            ],
-        )
-        pool.touch([pool.blocks[i] for i in touch])
-        pool.free_blocks(pool.blocks[i] for i in free)
-        if served:
-            served_blocks = [pool.blocks[i] for i in served]
-            pool.free_blocks(served_blocks)
-            if pool.eviction_order_policy is None:
-                pool.deprioritize_blocks(served_blocks)
-        pool.return_withheld([pool.blocks[i] for i in withheld])
-        num_free_blocks = pool.free_block_queue.num_free_blocks
-        owner_stats = owner.absorb_stats()
-        if (
-            self.decode_only
-            or min(self.pin_window, num_free_blocks // _RESERVE_DIVISOR)
-            > owner_stats["owner_effective_pin_window"]
-        ):
-            owner.complete_absorb(num_free_blocks)
-            owner_stats = owner.absorb_stats()
-        self._reserve = owner_stats["owner_reserve"]
-        for key, kind, family, reason, stage in owner.stat_schema:
-            value = owner_stats[key]
-            if kind == "counter":
-                if value:
-                    self._stats.inc(family, value, reason=reason, stage=stage)
-            elif kind == "gauge":
-                self._stats.gauge(family, value)
+            self.owner.apply_owner_actions(self.owner.native, self.decode_only)
+        if self.owner.decode_order is not None:
+            self.owner.decode_order.finish_step()
+            self._update_decode_gate()
+            self.owner.decode_maintenance = False
+        self.owner.step += 1
+        return PeerMetadata(self.owner.step, tuple(jobs))
 
     def update(self, output: KVConnectorOutput) -> None:
         """Publish completed writes and protect failed receive targets before the
@@ -1393,8 +1185,7 @@ class PeerScheduler:
         if meta.failed_peers or meta.successful_peers:
             self._update_cooldowns(meta)
         self._update_quarantine(meta)
-        if self._pending:
-            self._publish_completed(meta.completed_step)
+        self.owner.publish_completed(meta.completed_step)
 
     def _update_cooldowns(self, meta: PeerWorkerMetadata) -> None:
         if self._resolver is not None:
@@ -1418,14 +1209,14 @@ class PeerScheduler:
             self._cooldowns[endpoint] = _Cooldown(failures, monotonic() + delay)
 
     def _update_quarantine(self, meta: PeerWorkerMetadata) -> None:
-        assert self._pool is not None
+        pool = self.owner.pool
+        assert pool is not None
         for transfer, quarantined_block_ids in meta.quarantined.items():
             if transfer not in self._quarantined:
                 blocks = tuple(
-                    self._pool.blocks[block_id]
-                    for block_id in set(quarantined_block_ids)
+                    pool.blocks[block_id] for block_id in set(quarantined_block_ids)
                 )
-                self._pool.touch(blocks)
+                pool.touch(blocks)
                 self._quarantined[transfer] = blocks
                 self._num_quarantined_blocks += len(blocks)
                 logger.error(
@@ -1436,7 +1227,7 @@ class PeerScheduler:
                 )
         for transfer in meta.drained:
             blocks = self._quarantined.pop(transfer, ())
-            self._pool.free_blocks(blocks)
+            pool.free_blocks(blocks)
             self._num_quarantined_blocks -= len(blocks)
         self._stats.gauge("reader_quarantine_refs", self._num_quarantined_blocks)
         disabled = self._num_quarantined_blocks > self._quarantine_limit
@@ -1450,40 +1241,12 @@ class PeerScheduler:
         self._rdma_disabled = disabled
         self._stats.gauge("reader_rdma_quarantine_disabled", int(self._rdma_disabled))
 
-    def _publish_completed(self, completed_step: int) -> None:
-        assert self._owner is not None
-        block_hashes_to_publish, block_ids, published_block_ids = [], [], []
-        for block_id, (first_step, block_hashes) in self._pending.items():
-            if first_step > completed_step:
-                break
-            if isinstance(block_hashes, dict):
-                for block_hash, step in list(block_hashes.items()):
-                    if step <= completed_step:
-                        block_hashes_to_publish.append(block_hash)
-                        block_ids.append(block_id)
-                        del block_hashes[block_hash]
-                if block_hashes:
-                    continue
-            else:
-                block_hashes_to_publish.append(block_hashes)
-                block_ids.append(block_id)
-            published_block_ids.append(block_id)
-        if len(published_block_ids) == len(self._pending):
-            self._pending.clear()
-        else:
-            for block_id in published_block_ids:
-                del self._pending[block_id]
-        if block_hashes_to_publish:
-            self._owner.publish(
-                list(map(make_peer_key, block_hashes_to_publish)), block_ids
-            )
-
     def finished(self, request_id: str) -> None:
         self._decode_requests.pop(request_id, None)
-        if self.decode_only and not self._decode_maintenance:
-            self._decode_maintenance = True
-            if self._engine_wakeup is not None:
-                self._engine_wakeup()
+        if self.decode_only and not self.owner.decode_maintenance:
+            self.owner.decode_maintenance = True
+            if self.owner.engine_wakeup is not None:
+                self.owner.engine_wakeup()
         self._rdma_failed.pop(request_id, None)
         waiting = self._waiting.pop(request_id, None)
         self._cancel_queued(waiting)
@@ -1492,9 +1255,7 @@ class PeerScheduler:
             self._channels[read.peer].cancel_unsubmitted(read.grant.sequence)
 
     def close(self) -> None:
-        self._wake_stop.set()
-        if self._wake_thread is not None:
-            self._wake_thread.join()
+        self.owner.stop_wakeup()
         for request_id in self._reads.keys() | self._waiting.keys():
             self.finished(request_id)
         if self._resolver is not None:
@@ -1505,9 +1266,4 @@ class PeerScheduler:
             if self._cleanup is not None:
                 self._cleanup.close(drain=True)
         finally:
-            if self._owner is not None:
-                self._owner.close()
-            if self._pool is not None:
-                self._pool.lease_guard = None
-                if self.decode_only:
-                    self._pool.eviction_order_policy = None
+            self.owner.close(self.decode_only)

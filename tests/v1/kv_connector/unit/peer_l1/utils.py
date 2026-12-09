@@ -43,7 +43,7 @@ def publish_blocks(peer, pool, count):
     pool.cache_full_blocks(request, blocks, 0, count, 16, 0)
     peer.build()
     peer.update(
-        KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.step))
+        KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(peer.owner.step))
     )
     peer_keys = [
         make_peer_key(make_block_hash_with_group_id(request.block_hashes[i], 0))
@@ -122,7 +122,7 @@ def make_session(backend, member, *, credential, transport, plan=None):
 def owner_of(scheduler):
     # The scheduler exposes its cached reserve. Inspect the native owner to
     # distinguish an RPC-side pin from pool state observed at the last build.
-    owner = scheduler._owner
+    owner = scheduler.owner.native
     assert owner is not None
     return owner
 

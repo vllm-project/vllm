@@ -680,13 +680,13 @@ def test_publication_preserves_block_order_across_completed_steps(
             KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(step))
         )
 
-    peer.on_cached(first, a, num_tokens=16)
-    peer.on_cached(second, b, num_tokens=16)
-    peer.on_cached(discarded, c, num_tokens=16)
+    peer.owner.on_cached(first, a, num_tokens=16)
+    peer.owner.on_cached(second, b, num_tokens=16)
+    peer.owner.on_cached(discarded, c, num_tokens=16)
     peer.build()
-    peer.on_cached(first, a, num_tokens=16)
-    peer.on_cached(first, b, num_tokens=16)
-    peer.on_uncached(discarded)
+    peer.owner.on_cached(first, a, num_tokens=16)
+    peer.owner.on_cached(first, b, num_tokens=16)
+    peer.owner.on_uncached(discarded)
     peer.build()
     if intermediate:
         complete(1)
@@ -934,7 +934,7 @@ def test_idle_owner_applies_late_cleanup_to_real_pool(local_scheduler, withhold)
     pool.free_blocks([block], evict_first=True)
     peer_key = make_peer_key(make_block_hash_with_group_id(request.block_hashes[3], 0))
     woke = threading.Event()
-    scheduler.set_engine_wakeup(woke.set)
+    scheduler.owner.set_engine_wakeup(woke.set)
     grant = channel.acquire_exact([peer_key])
     assert woke.wait(timeout=5)
     allocated = []
@@ -947,7 +947,7 @@ def test_idle_owner_applies_late_cleanup_to_real_pool(local_scheduler, withhold)
         assert allocated[0] is not block
         assert block.ref_cnt == 0
     scheduler.build()
-    assert not scheduler.pending()
+    assert not scheduler.owner.pending()
     assert block.ref_cnt == (0 if withhold else 1)
     woke.clear()
     # No local requests are running when the remote completion arrives.
@@ -955,7 +955,7 @@ def test_idle_owner_applies_late_cleanup_to_real_pool(local_scheduler, withhold)
     assert woke.wait(timeout=5)
     scheduler.build()
     assert block.ref_cnt == 0
-    assert not scheduler.pending()
+    assert not scheduler.owner.pending()
     if withhold:
         assert block.block_hash is None
     else:
@@ -1221,7 +1221,7 @@ def test_adaptive_pin_window_preserves_multigroup_allocation(
     channel = setup.channel
     pool = manager.block_pool
     effective = min(maximum, free // 9)
-    assert peer.admission_reserve() == effective
+    assert peer.owner.admission_reserve() == effective
     # Publish before measuring eviction, then return blocks to the queue head.
     blocks, peer_keys = publish_blocks(
         peer, pool, min(effective, 9) if in_use else effective
@@ -1236,14 +1236,14 @@ def test_adaptive_pin_window_preserves_multigroup_allocation(
     first = pool.get_new_blocks(available // 2)
     assert not {b.block_id for b in blocks}.intersection(b.block_id for b in first)
     if not in_use:
-        assert peer.admission_reserve() == owner_of(peer).admission_reserve() == 0
+        assert peer.owner.admission_reserve() == owner_of(peer).admission_reserve() == 0
     second = pool.get_new_blocks(available - len(first))
     assert len(first) + len(second) == available
     assert pool.get_num_free_blocks() == 0
     peer.build()
     assert all(block.ref_cnt == (2 if in_use else 0) for block in blocks)
     if in_use and blocks:
-        assert peer.admission_reserve() == 1
+        assert peer.owner.admission_reserve() == 1
         assert pool.get_num_free_blocks() == 9
     pool.free_blocks(first + second)
     if in_use:
@@ -1269,13 +1269,13 @@ def test_batch_eviction_withholds_only_pinned_blocks_in_pool_order(adaptive_peer
     pool.free_blocks(blocks, evict_first=True)
     pinned = (0, 64, 129)
     grant = channel.acquire_exact([peer_keys[i] for i in pinned])
-    reserve = peer.admission_reserve()
+    reserve = peer.owner.admission_reserve()
     allocated = pool.get_new_blocks(len(blocks))
     reusable = [b for i, b in enumerate(blocks) if i not in pinned]
     assert allocated[: len(reusable)] == reusable
     assert all(blocks[i] not in allocated for i in pinned)
     assert all(b.block_hash is None for b in blocks)
-    assert peer.admission_reserve() == reserve - len(pinned)
+    assert peer.owner.admission_reserve() == reserve - len(pinned)
     assert channel.acquire_exact([peer_keys[64]]) is None
     channel.cancel_unsubmitted(grant.sequence)
     drain(channel.cleanup)
@@ -1344,7 +1344,7 @@ def test_deferred_free_blocks_keep_half_the_owner_headroom(
         is None
     )
     assert pool.free_block_queue.num_free_blocks == free - count - num_immediate_blocks
-    assert source.admission_reserve() == min(
+    assert source.owner.admission_reserve() == min(
         maximum, (free - count - num_immediate_blocks) // 9
     )
     release_grant(channel.cleanup, grant)
@@ -1408,8 +1408,8 @@ def test_deferred_enqueue_wakes_and_revalidates_after_snapshot(adaptive_peer):
     pool = manager.block_pool
     blocks, peer_keys = publish_blocks(source, pool, 11)
     wake = threading.Event()
-    source.set_engine_wakeup(wake.set)
-    assert not source.pending()
+    source.owner.set_engine_wakeup(wake.set)
+    assert not source.owner.pending()
     assert owner_of(source).deferred_block_ids() == []
     with pytest.raises(OwnerDeferred) as pending:
         channel.acquire_exact(peer_keys, defer=True)
@@ -1425,7 +1425,7 @@ def test_deferred_enqueue_wakes_and_revalidates_after_snapshot(adaptive_peer):
     )
     assert len(grant.block_ids) == 11
     assert all(block.ref_cnt == 2 for block in blocks)
-    assert not source.pending()
+    assert not source.owner.pending()
     channel.cancel_unsubmitted(grant.sequence)
     drain(channel.cleanup)
     source.build()
@@ -3300,7 +3300,7 @@ def test_allocate_slots_reclaims_unused_peer_reserve(
     initial = min(maximum, free // 9)
     assert manager.watermark_blocks == watermark
     assert pool.get_num_free_blocks() == free - initial
-    assert peer.admission_reserve() == initial
+    assert peer.owner.admission_reserve() == initial
     request = make_request("trim-reserve", list(range(16 * num_blocks)), 16, sha256)
     allocated = manager.allocate_slots(
         request,
@@ -3310,8 +3310,8 @@ def test_allocate_slots_reclaims_unused_peer_reserve(
     )
     assert allocated is not None
     assert len(allocated.blocks[0]) == chunk
-    assert peer.admission_reserve() == free - num_blocks - watermark - reserved
-    assert owner_of(peer).admission_reserve() == peer.admission_reserve()
+    assert peer.owner.admission_reserve() == free - num_blocks - watermark - reserved
+    assert owner_of(peer).admission_reserve() == peer.owner.admission_reserve()
     manager.free(request)
     peer.build()
-    assert peer.admission_reserve() == initial
+    assert peer.owner.admission_reserve() == initial
