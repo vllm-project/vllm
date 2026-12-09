@@ -198,3 +198,7 @@ and supported, with fixed or per-batch-size draft lengths:
 - EAGLE-3 (`method: "eagle3"`), such as `AngelSlim/Qwen3-1.7B_eagle3`, whether
   the draft lists its layers in `eagle_aux_hidden_state_layer_ids` or reads
   the target model's default layers
+
+Other drafts that run the plain DFlash speculator, such as
+`DFlashLagunaForCausalLM`, share the aux hidden states the same way and also
+start, but have not been validated with a monitor.
