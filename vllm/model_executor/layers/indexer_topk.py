@@ -542,7 +542,13 @@ class SparseIndexerTopk(torch.nn.Module):
         logger.info_once("Sparse indexer decode top-k backend: %s", backend)
         if backend == "deep_select":
             row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
-            deep_select_topk(logits, topk_tokens, end=row_ends, output_idx=topk_indices)
+            deep_select_topk(
+                logits,
+                topk_tokens,
+                end=row_ends,
+                output_idx=topk_indices,
+                mask_out_of_range=True,
+            )
         elif backend == "cooperative":
             (topk_workspace,) = current_workspace_manager().get_simultaneous(
                 ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
