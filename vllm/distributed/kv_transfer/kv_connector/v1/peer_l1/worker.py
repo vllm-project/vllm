@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Worker-process IPC copies, RDMA dispatch and GPU write-completion reporting."""
+"""Copy peer KV blocks and report completed steps to the scheduler."""
 
 import ctypes
 import hashlib
@@ -53,7 +53,6 @@ def _digest(*parts: object) -> str:
 def memory_description(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, peer_config: PeerL1Config
 ) -> PeerMemory:
-    """Describe rank-local memory without opening or importing device handles."""
     transfer = vllm_config.kv_transfer_config
     assert transfer is not None and transfer.engine_id is not None
     rank = vllm_config.parallel_config.data_parallel_rank
@@ -113,19 +112,20 @@ def memory_description(
 def validated_members(
     gathered: list[PeerMemory | None], *, rank: int, derive_instance_id: bool
 ) -> list[PeerMemory]:
-    """Validate the descriptions exchanged by one DP group."""
     members = []
     for member in gathered:
         if not isinstance(member, PeerMemory):
-            raise RuntimeError("Peer L1 received an invalid member description")
+            raise RuntimeError("peer L1: invalid member description in DP handshake")
         members.append(member)
     if {m.rank for m in members} != set(range(len(members))) or not 0 <= rank < len(
         members
     ):
-        raise ValueError("Peer L1 requires a complete DP membership")
+        raise ValueError("peer L1: requires a complete DP membership")
     if derive_instance_id:
         if any(m.kv_compatibility_id for m in members):
-            raise ValueError("Peer ranks disagree on whether to derive the instance ID")
+            raise ValueError(
+                "peer L1: ranks disagree on whether to derive the instance ID"
+            )
         # The gather defines this instance; engine IDs intentionally differ by DP rank.
         instance = next(m.instance_id for m in members if m.rank == 0)
         members = [replace(m, instance_id=instance) for m in members]
@@ -133,18 +133,18 @@ def validated_members(
     for member in members:
         if member.compatibility != local.compatibility:
             raise ValueError(
-                "Peer L1 KV geometry or model compatibility differs across ranks"
+                "peer L1: KV geometry or model compatibility differs across ranks"
             )
         if (
             member.instance_id != local.instance_id
             or member.hash_settings != local.hash_settings
         ):
             raise ValueError(
-                "Peer instance identity or prefix hash settings differ across ranks"
+                "peer L1: instance identity or prefix hash settings differ across ranks"
             )
         if member.role != local.role:
             raise ValueError(
-                "Peer roles differ across ranks; use one role per instance"
+                "peer L1: roles differ across ranks; use one role per instance"
             )
     return members
 
@@ -156,7 +156,6 @@ def exchange_handshake(
     derive_instance_id: bool,
     group: dist.ProcessGroup | None = None,
 ) -> PeerHandshake:
-    """Exchange a credential only on the trusted memory-handle bootstrap."""
     proposed = credential or (
         secrets.token_bytes(CREDENTIAL_BYTES) if local.rank == 0 else b""
     )
@@ -168,7 +167,7 @@ def exchange_handshake(
         gathered = [(local, proposed)]
     entries = [item for item in gathered if item is not None]
     if len(entries) != world:
-        raise RuntimeError("Peer L1 received an incomplete memory handshake")
+        raise RuntimeError("peer L1: received an incomplete memory handshake")
     members = validated_members(
         [member for member, _ in entries],
         rank=local.rank,
@@ -178,12 +177,12 @@ def exchange_handshake(
     if len(secret) != CREDENTIAL_BYTES or any(
         value and value != secret for _, value in entries
     ):
-        raise ValueError("Peer L1 credentials differ across DP ranks")
+        raise ValueError("peer L1: credentials differ across DP ranks")
     return PeerHandshake(members, secret)
 
 
 class CompletionWatermark:
-    """Track consecutive completed steps on the worker's model execution thread."""
+    """Track the last consecutive step whose GPU writes have completed."""
 
     def __init__(self):
         self._events: deque[tuple[int, Callable[[], bool]]] = deque()
@@ -203,10 +202,9 @@ class CompletionWatermark:
 
 
 class IpcCopier:
-    """Submit IPC copies from the model thread onto a dedicated copy stream.
+    """Submit IPC copies on a dedicated stream.
 
-    A native host callback releases source grants only after the copies finish;
-    stream waits order GPU work without blocking the model thread.
+    Its host callback releases the source grants after the copies finish.
     """
 
     def __init__(
@@ -232,11 +230,6 @@ class IpcCopier:
         grants: list[Grant],
         copies: ByteRanges,
     ) -> torch.cuda.Event:
-        """Order target reuse, copies and grant release; return a completion event.
-
-        The current stream must cover all prior writers to the targets. Grants
-        and imported source mappings must remain valid through completion.
-        """
         node = 0
         for g in reversed(grants):
             node = self.cleanup.create(
@@ -256,7 +249,7 @@ class IpcCopier:
                     self.stream.cuda_stream, self.cleanup.callback_address, node
                 )
                 if result != 0:
-                    raise RuntimeError(f"Peer L1 completion callback failed: {result}")
+                    raise RuntimeError(f"peer L1: completion callback failed: {result}")
         torch.cuda.current_stream().wait_event(done)
         return done
 
@@ -274,14 +267,13 @@ class IpcCopier:
 
 
 def _warn_if_rocm_copy_queue_shared() -> None:
-    """Warn unless the copy stream can get a high-priority hardware queue."""
     if os.environ.get("DEBUG_HIP_IGNORE_STREAM_PRIORITY") == "0" and (
         os.environ.get("ROCPROFILER_QUEUE_INTERPOSITION") == "1"
         or os.environ.get("HSA_TOOLS_DISABLE_REGISTER") == "1"
     ):
         return
     logger.warning(
-        "Peer L1 copies may share a normal-priority HIP queue with other "
+        "peer L1: copies may share a normal-priority HIP queue with other "
         "streams and delay them. Launch with DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 "
         "and ROCPROFILER_QUEUE_INTERPOSITION=1 before HIP initialization; "
         "legacy profiler interception drops hardware queue priority."
@@ -289,10 +281,9 @@ def _warn_if_rocm_copy_queue_shared() -> None:
 
 
 class PeerWorker:
-    """Own rank-local KV mappings and copy dispatch in the GPU worker process.
+    """The model thread submits IPC copies and checks receive results.
 
-    Model-thread hooks submit IPC work and poll receive results. The RDMA I/O
-    thread posts reads only after the model thread's target-write fence.
+    A separate I/O thread posts RDMA reads once the target writes finish.
     """
 
     def __init__(
@@ -310,7 +301,9 @@ class PeerWorker:
             and vllm_config.cache_config.prefix_caching_hash_algo.startswith("xxhash")
             and not os.environ.get("PYTHONHASHSEED")
         ):
-            raise ValueError("Cross-instance xxhash requires a shared PYTHONHASHSEED")
+            raise ValueError(
+                "peer L1: cross-instance xxhash requires a shared PYTHONHASHSEED"
+            )
         self.rank = vllm_config.parallel_config.data_parallel_rank
         self._cleanup: CleanupQueue | None = None
         self._stats = PeerL1Stats()
@@ -330,29 +323,24 @@ class PeerWorker:
         self._mover: IpcCopier | None = None
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        """Register backing storage and exchange handles on the worker startup thread.
-
-        This can block on the native build, RDMA setup and the DP collective.
-        All participating ranks must call with compatible KV allocations.
-        """
         if not kv_caches:
-            raise ValueError("Peer L1 requires a device KV cache")
+            raise ValueError("peer L1: requires a device KV cache")
         storages = {
             tensor.untyped_storage().data_ptr(): tensor.untyped_storage()
             for tensor in kv_caches.values()
         }
         if len(storages) != 1:
-            raise ValueError("Peer L1 requires one shared device backing allocation")
+            raise ValueError("peer L1: requires one shared device backing allocation")
         self._storage = next(iter(storages.values()))
         if self._storage.device.type != "cuda":
-            raise ValueError("Peer L1 IPC requires CUDA or ROCm device memory")
+            raise ValueError("peer L1: IPC requires CUDA or ROCm device memory")
         device = torch.accelerator.current_device_index()
         world = self.vllm_config.parallel_config.data_parallel_size
         local = memory_description(
             self.vllm_config, self.kv_cache_config, self.peer_config
         )
         if local.backing_bytes > self._storage.nbytes():
-            raise ValueError("Peer L1 KV geometry exceeds the actual storage")
+            raise ValueError("peer L1: KV geometry exceeds the actual storage")
         if self.peer_config.instance_id:
             from .rdma import RdmaReadMover
 
@@ -394,7 +382,7 @@ class PeerWorker:
     def _import_peer(self, member: PeerMemory, local: PeerMemory, device: int) -> None:
         if member.host != local.host and self._rdma is None:
             raise ValueError(
-                "Peer L1 requires all DP workers on the same host "
+                "peer L1: requires all DP workers on the same host "
                 "unless RDMA is configured"
             )
         self._members[member.rank] = member
@@ -402,24 +390,19 @@ class PeerWorker:
             return
         if member.host != local.host:
             if not member.rdma:
-                raise ValueError("Remote DP worker has no RDMA memory session")
+                raise ValueError("peer L1: remote DP worker has no RDMA memory session")
             return
         self._ipc_plans[member.rank] = RangePlan.pair(member, local)
         handle = member.handles[self.rank]
         storage = torch.UntypedStorage._new_shared_cuda(device, *handle[1:])
         if member.backing_bytes > storage.nbytes():
-            raise ValueError("Peer L1 KV geometry exceeds the imported storage")
+            raise ValueError("peer L1: KV geometry exceeds the imported storage")
         self._imported_storages[member.rank] = storage
 
     def get_handshake_metadata(self) -> PeerHandshake | None:
         return self._handshake
 
     def start_load_kv(self, meta: PeerMetadata) -> None:
-        """Enqueue IPC copies and save RDMA jobs on the model execution thread.
-
-        Targets must already be allocated. IPC inserts a current-stream wait;
-        RDMA submission waits until `wait_for_save` records the step's last writer.
-        """
         assert self._storage is not None
         local_base = self._storage.data_ptr()
         copies: list[ByteRanges] = []
@@ -456,7 +439,7 @@ class PeerWorker:
             )
 
     def wait_for_save(self, meta: PeerMetadata) -> None:
-        """Fence all step writers and queue RDMA reads."""
+        # Record after all step writers, including speculative draft writes.
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream())
         self._watermark.record(meta.step, event.query)
@@ -470,7 +453,6 @@ class PeerWorker:
         self._async_step_submitted = max(self._async_step_submitted, meta.step)
 
     def build_connector_worker_meta(self) -> PeerWorkerMetadata | None:
-        """Poll fences and return publication/quarantine updates without waiting."""
         advanced = self._watermark.advance()
         meta = self._receives.metadata(self._watermark.completed_step)
         if (
@@ -500,11 +482,6 @@ class PeerWorker:
         return self._stats.clone_and_reset()
 
     def close(self) -> None:
-        """Stop dispatch, synchronize IPC copies and release imported mappings.
-
-        Call after model hooks stop. RDMA registrations and uncertain DMA
-        resources may remain alive until process exit.
-        """
         if self._rdma is not None:
             self._rdma.close()
         if self._stream is not None:

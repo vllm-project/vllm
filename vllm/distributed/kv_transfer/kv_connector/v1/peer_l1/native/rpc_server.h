@@ -45,7 +45,6 @@ class RpcServer {
   void check_error() const { error_.check(); }
 
  private:
-  // Confined to the server I/O thread; no per-client mutex is needed.
   static constexpr auto kRequestTimeout = std::chrono::milliseconds(100);
   struct Client {
     Request request{};

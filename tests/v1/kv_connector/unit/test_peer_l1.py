@@ -3197,10 +3197,10 @@ def test_cleanup_drain_times_out_once_when_ipc_owner_never_replies(caplog):
         warnings = [
             record.getMessage()
             for record in caplog.records
-            if "Peer L1 cleanup drain timed out" in record.getMessage()
+            if "peer L1: cleanup drain timed out" in record.getMessage()
         ]
         assert warnings == [
-            "Peer L1 cleanup drain timed out with 1 outstanding cleanup(s)"
+            "peer L1: cleanup drain timed out with 1 outstanding cleanup(s)"
         ]
     finally:
         if worker is not None:

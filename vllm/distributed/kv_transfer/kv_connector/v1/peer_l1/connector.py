@@ -44,7 +44,6 @@ from .worker import PeerWorker
 
 
 def supported_groups(cache: KVCacheConfig) -> tuple[int, ...]:
-    """Validate device attention groups; omit non-prefix-cacheable state."""
     groups = []
     for index, group in enumerate(cache.kv_cache_groups):
         if not group.prefix_cacheable:
@@ -55,21 +54,18 @@ def supported_groups(cache: KVCacheConfig) -> tuple[int, ...]:
             or group.host_resident
         ):
             raise ValueError(
-                f"Peer L1 cannot restore prefix-cache group {index} "
+                f"peer L1: cannot restore prefix-cache group {index} "
                 f"({group.manager_cls.__name__}); "
                 "stable device attention blocks are required"
             )
         groups.append(index)
     if not groups:
-        raise ValueError("Peer L1 requires a prefix-cacheable attention group")
+        raise ValueError("peer L1: requires a prefix-cacheable attention group")
     return tuple(groups)
 
 
 class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
-    """Dispatch peer-cache hooks to the rank's scheduler or GPU worker process.
-
-    Scheduler hooks manage source leases; worker hooks copy into local KV storage.
-    """
+    """Share cached prefix blocks between data-parallel workers."""
 
     _cache_hit_source = CacheHitSource.P2P
 
@@ -133,7 +129,7 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         if not vllm_config.model_config.is_moe:
             raise ValueError(
-                "Peer L1 requires a MoE model: vLLM removes the worker DP "
+                "peer L1: requires a MoE model: vLLM removes the worker DP "
                 "group for independent dense-model ranks"
             )
         peer_config = PeerL1Config.from_options(
@@ -147,19 +143,19 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
             or parallel.prefill_context_parallel_size != 1
         ):
             raise ValueError(
-                "Peer L1 requires TP=PP=DCP=PCP=1; use DP for cache sharing"
+                "peer L1: requires TP=PP=DCP=PCP=1; use DP for cache sharing"
             )
         if not vllm_config.cache_config.enable_prefix_caching:
-            raise ValueError("Peer L1 requires prefix caching")
+            raise ValueError("peer L1: requires prefix caching")
         if self._kv_transfer_config.kv_role != "kv_both":
-            raise ValueError("Peer L1 requires kv_role=kv_both")
+            raise ValueError("peer L1: requires kv_role=kv_both")
         if (
             peer_config.instance_id
             and peer_config.role != "decode"
             and self._kv_transfer_config.kv_load_failure_policy != "recompute"
         ):
             raise ValueError(
-                "Cross-instance peer L1 requires kv_load_failure_policy=recompute"
+                "peer L1: cross-instance reads need kv_load_failure_policy=recompute"
             )
         supported = supported_groups(kv_cache_config)
         self._supported = supported
@@ -196,7 +192,6 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         self._scheduler.set_engine_wakeup(callback)
 
     def has_pending_push_work(self) -> bool:
-        """Report whether owner or publication work needs an idle engine step."""
         return bool(self._scheduler and self._scheduler.pending())
 
     def get_num_new_matched_tokens(
@@ -261,10 +256,6 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def wait_for_save(self) -> None:
-        """Record completion after all step writers on the worker's current stream.
-
-        The caller must order speculative draft writes before this hook.
-        """
         assert self._worker is not None
         meta = self._get_connector_metadata()
         assert isinstance(meta, PeerMetadata)

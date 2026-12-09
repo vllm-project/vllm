@@ -26,7 +26,7 @@ class TensorGeometry:
     offset: int
     layer_stride: int
     block_stride: int
-    shape: tuple[int, int, int]  # H, N, C (bytes)
+    shape: tuple[int, int, int]  # Heads, states per head, bytes per state.
     page_bytes: int
 
 
@@ -84,7 +84,7 @@ class PeerWorkerMetadata(KVConnectorWorkerMetadata):
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> "PeerWorkerMetadata":
         if not isinstance(other, PeerWorkerMetadata):
-            raise TypeError("Incompatible peer L1 worker metadata")
+            raise TypeError("peer L1: incompatible worker metadata")
         return PeerWorkerMetadata(
             completed_step=min(self.completed_step, other.completed_step),
             quarantined={**self.quarantined, **other.quarantined},

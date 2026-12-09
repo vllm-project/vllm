@@ -64,7 +64,6 @@ class Owner {
                      : Clock::now();
   }
   using Identity = std::pair<uint64_t, uint64_t>;
-  // RPC and scheduler threads access grants only while holding mutex_.
   struct Grant {
     std::vector<int64_t> rows;
     std::vector<int64_t> unique_rows;
@@ -85,62 +84,90 @@ class Owner {
     bool served = false;  // A reader consumed this block while it was cached.
     std::vector<Key> aliases;  // Directory entries that resolve to this block.
   };
-  std::mutex mutex_;  // Serializes RPC, subscription and scheduler access to
-                      // owner state.
-  std::vector<Row> rows_;  // Pin and publication state indexed by block ID.
-  FlatMap<Key, int64_t, KeyHash>
-      directory_;  // Maps published keys to local block IDs.
-  std::map<Identity, Grant>
-      grants_;  // Outstanding grants indexed by reader and sequence.
-  std::map<uint64_t, uint64_t>
-      completed_;  // Last finished sequence for each reader.
-  std::set<std::pair<Clock::time_point, Identity>>
-      expirations_;  // Leased grants ordered by expiry.
-  std::vector<int64_t>
-      dirty_;  // Blocks whose pool references need reconciliation.
-  std::vector<int64_t>
-      window_rows_;  // Blocks counted towards this admission interval.
-  std::map<uint64_t, size_t>
-      short_keys_;  // Number of published keys with each 64-bit prefix.
+  // Serializes RPC, subscription and scheduler access to owner state.
+  std::mutex mutex_;
+  // Pin and publication state indexed by block ID.
+  std::vector<Row> rows_;
+  // Maps published keys to local block IDs.
+  FlatMap<Key, int64_t, KeyHash> directory_;
+  // Outstanding grants indexed by reader and sequence.
+  std::map<Identity, Grant> grants_;
+  // Last finished sequence for each reader.
+  std::map<uint64_t, uint64_t> completed_;
+
+  // Leased grants ordered by expiry.
+  std::set<std::pair<Clock::time_point, Identity>> expirations_;
+
+  // Blocks whose pool references need reconciliation.
+  std::vector<int64_t> dirty_;
+  // Blocks counted towards this admission interval.
+  std::vector<int64_t> window_rows_;
+
+  // Number of published keys with each 64-bit prefix.
+  std::map<uint64_t, size_t> short_keys_;
   static constexpr size_t kEventChunkSize = 64;
   using EventChunk = std::array<Event, kEventChunkSize>;
-  std::deque<std::shared_ptr<EventChunk>>
-      events_;                // Placement changes retained for subscribers.
-  uint64_t first_chunk_ = 0;  // Absolute index of the oldest event chunk.
-  uint64_t epoch_;            // Identifies this owner incarnation.
-  uint64_t cap_;              // Maximum outstanding pin references.
-  uint64_t window_max_;       // Configured maximum pin window.
-  uint64_t window_;           // Effective pin window for this interval.
-  uint64_t new_pins_ =
-      0;  // Previously unabsorbed blocks newly pinned this interval.
-  uint64_t withheld_ =
-      0;  // Free blocks held back from allocation this interval.
-  uint64_t protected_cap_;    // Maximum blocks charged for lending and reserve.
-  uint64_t budget_rows_ = 0;  // Distinct blocks charged for lending.
-  std::vector<int64_t> budget_releases_;  // Charges to release after the pool
-                                          // applies absorb actions.
-  bool gate_open_ = true;                 // Whether new grants may be admitted.
+  // Placement changes retained for subscribers.
+  std::deque<std::shared_ptr<EventChunk>> events_;
+  // Absolute index of the oldest event chunk.
+  uint64_t first_chunk_ = 0;
+
+  // Identifies this owner incarnation.
+  uint64_t epoch_;
+  // Maximum outstanding pin references.
+  uint64_t cap_;
+  // Configured maximum pin window.
+  uint64_t window_max_;
+  // Effective pin window for this interval.
+  uint64_t window_;
+  // Previously unabsorbed blocks newly pinned this interval.
+  uint64_t new_pins_ = 0;
+  // Free blocks held back from allocation this interval.
+  uint64_t withheld_ = 0;
+  // Maximum blocks charged for lending and reserve.
+  uint64_t protected_cap_;
+  // Distinct blocks charged for lending.
+  uint64_t budget_rows_ = 0;
+  // Charges to release after the pool applies absorb actions.
+  std::vector<int64_t> budget_releases_;
+  // Whether new grants may be admitted.
+  bool gate_open_ = true;
   // Per-row publication flags followed by the deferred-grants-queued byte.
   uint8_t* published_;
-  uint64_t sequence_ = 0;   // Last placement event sent to the log.
-  uint64_t refs_ = 0;       // Total outstanding pin references.
-  int64_t generation_ = 0;  // Admission revision advertised to readers.
+  // Last placement event sent to the log.
+  uint64_t sequence_ = 0;
+  // Total outstanding pin references.
+  uint64_t refs_ = 0;
+  // Admission revision advertised to readers.
+  int64_t generation_ = 0;
   std::array<uint64_t, OwnerStatCount>
-      stats_{};               // Counters and gauges returned to the scheduler.
-  uint64_t queued_keys_ = 0;  // Total keys waiting in deferred requests.
-  uint64_t deferred_serial_ = 0;  // Last assigned deferred request number.
-  bool frozen_ = false;           // Stops new grants during a cache reset.
-  int lease_ms_;                  // Lifetime of a leased grant in milliseconds.
-  int wake_;                      // Signals pending work to the scheduler.
-  size_t log_capacity_;           // Maximum retained event history.
-  std::vector<int64_t>
-      description_;  // Serialized memory descriptor returned by Hello.
-  std::vector<int64_t>
-      members_;       // Serialized instance membership returned by Members.
-  Key credential_{};  // Authenticates control and subscription requests.
-  std::unique_ptr<RpcServer> server_;  // Serves grant and cleanup RPCs.
-  std::unique_ptr<SubscriptionServer>
-      subscriptions_;  // Streams placement and admission updates.
+      // Counters and gauges returned to the scheduler.
+      stats_{};
+  // Total keys waiting in deferred requests.
+  uint64_t queued_keys_ = 0;
+  // Last assigned deferred request number.
+  uint64_t deferred_serial_ = 0;
+  // Stops new grants during a cache reset.
+  bool frozen_ = false;
+
+  // Lifetime of a leased grant in milliseconds.
+  int lease_ms_;
+  // Signals pending work to the scheduler.
+  int wake_;
+  // Maximum retained event history.
+  size_t log_capacity_;
+
+  // Serialized memory descriptor returned by Hello.
+  std::vector<int64_t> description_;
+  // Serialized instance membership returned by Members.
+  std::vector<int64_t> members_;
+  // Authenticates control and subscription requests.
+  Key credential_{};
+
+  // Serves grant and cleanup RPCs.
+  std::unique_ptr<RpcServer> server_;
+  // Streams placement and admission updates.
+  std::unique_ptr<SubscriptionServer> subscriptions_;
   static constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
   static constexpr uint64_t kUnknownFreeBlocks =
       std::numeric_limits<uint64_t>::max();

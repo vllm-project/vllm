@@ -18,7 +18,6 @@
 #include <string>
 
 namespace vllm::peer_l1 {
-// Caller-owned endpoint value; no shared mutable state or internal locking.
 struct SocketAddress {
   sockaddr_storage storage{};
   socklen_t length;

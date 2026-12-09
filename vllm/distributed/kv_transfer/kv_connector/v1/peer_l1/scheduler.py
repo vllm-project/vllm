@@ -89,11 +89,8 @@ _RESERVE_DIVISOR = 9
 _MIN_BATCH_RETIRE = 8
 # Keep one percent of the pool free before admitting decode readers.
 _DECODE_FREE_DIVISOR = 100
-# Cap decode headroom on large pools.
 _MAX_DECODE_MIN_FREE = 256
-# Bound shutdown latency while the watcher waits for an event.
 _WAKE_POLL_S = 0.1
-# Bound exponentiation after repeated transport failures.
 _MAX_BACKOFF_EXPONENT = 30
 
 
@@ -156,10 +153,10 @@ class _LookupExpired(Exception):
 
 
 class PeerScheduler:
-    """Manage publication, source leases and target ownership on the scheduler thread.
+    """The scheduler thread updates the block pool.
 
-    Only this thread mutates the block pool. Native threads serve owner RPCs
-    and placement updates; the wakeup thread only requests engine work.
+    Native threads serve peer requests and the wakeup thread asks the engine to schedule
+    work.
     """
 
     def __init__(
@@ -187,7 +184,7 @@ class PeerScheduler:
         self.pin_window = pin_window
         self.pin_cap = pin_cap
         if min(pin_window, pin_cap) <= 0:
-            raise ValueError("Peer L1 window and pin cap must be positive")
+            raise ValueError("peer L1: window and pin cap must be positive")
         self.step = 0
         self._stats = PeerL1Stats()
         self._sliding_window_groups: dict[int, tuple[int, int]] = {}
@@ -236,8 +233,7 @@ class PeerScheduler:
             max(0, kv_cache_config.num_blocks - 1) * RDMA_QUARANTINE_FRACTION
         )
         self._reads: dict[str, _Read] = {}
-        # Only allocated requests enter this map. True suppresses further RDMA
-        # after failure; delayed worker results must not reinsert finished requests.
+        # Late worker results must not reinsert finished requests.
         self._rdma_failed: dict[str, bool] = {}
         self._waiting: dict[str, _Waiting] = {}
         self._round_robin = 0
@@ -285,11 +281,10 @@ class PeerScheduler:
         )
 
     def bind(self, manager: KVCacheManager) -> None:
-        """Install the exclusive lease guard and optional decode eviction policy."""
         pool = manager.block_pool
         if pool.lease_guard is not None:
             raise ValueError(
-                "Peer L1 requires exclusive ownership of the block lease guard"
+                "peer L1: requires exclusive ownership of the block lease guard"
             )
         self._pool = pool
         pool.lease_guard = self
@@ -330,15 +325,14 @@ class PeerScheduler:
         return self._replica.try_query_any(keys)
 
     def handshake(self, metadata: PeerHandshake) -> None:
-        """Start native services after the worker supplies memory and credentials."""
         if self._owner is not None:
-            raise RuntimeError("Peer L1 cannot replace a live memory session")
+            raise RuntimeError("peer L1: cannot replace a live memory session")
         credential = self.peer_config.credential or metadata.credential
         if len(credential) != CREDENTIAL_BYTES or (
             metadata.credential and metadata.credential != credential
         ):
             raise ValueError(
-                "Peer L1 requires the credential from its memory handshake"
+                "peer L1: requires the credential from its memory handshake"
             )
         self.peer_config = replace(self.peer_config, credential=credential)
         self._cleanup = CleanupQueue(RPC_TIMEOUT_MS, credential=credential)
@@ -445,10 +439,6 @@ class PeerScheduler:
         self._resolver.acknowledge(snapshot.version)
 
     def set_engine_wakeup(self, callback: Callable[[], None]) -> None:
-        """Install a callback safe to invoke from the eventfd watcher thread.
-
-        The callback must enqueue engine work without accessing the block pool.
-        """
         self._engine_wakeup = callback
         assert self._owner is not None
         fd = self._owner.wake_fd
@@ -475,7 +465,6 @@ class PeerScheduler:
         *,
         num_tokens: int | None,
     ) -> None:
-        """Stage a full-block alias until the worker reports its writes complete."""
         if self._decode_order is not None:
             self._decode_order.forget(block)
         group = get_group_id(key)
@@ -497,11 +486,6 @@ class PeerScheduler:
             aliases[key] = step
 
     def on_uncached(self, block: KVCacheBlock) -> bool:
-        """Remove aliases before reuse; return whether external pins prevent reuse.
-
-        Adopt a pool reference for pinned in-use rows before local free, or
-        withhold pinned free rows from allocation until a later absorb.
-        """
         if self._decode_order is not None:
             self._decode_order.forget(block)
         self._pending.pop(block.block_id, None)
@@ -524,7 +508,6 @@ class PeerScheduler:
         return pinned
 
     def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
-        """Retire cached rows already popped from the free queue."""
         if len(blocks) < _MIN_BATCH_RETIRE:
             return {b.block_id for b in blocks if self.on_uncached(b)}
         order = self._decode_order
@@ -554,10 +537,9 @@ class PeerScheduler:
 
     @contextmanager
     def reset_scope(self):
-        """Freeze new grants while the caller attempts a synchronous pool reset.
+        """Pause new grants during a pool reset.
 
-        The scheduler must not allocate or yield to another pool mutator inside
-        this scope. The yielded flag says whether external ownership is clear.
+        The yielded flag indicates whether the pool can release its blocks.
         """
         if self._owner is None:
             yield False
@@ -651,7 +633,7 @@ class PeerScheduler:
         positions: int = 0,
     ) -> None:
         logger.debug(
-            "Peer L1 fallback request=%s positions=%d granted=0 reason=%s",
+            "peer L1: fallback request=%s positions=%d granted=0 reason=%s",
             request.request_id,
             positions,
             reason,
@@ -747,7 +729,9 @@ class PeerScheduler:
         budget: int,
         sliding_counts: list[_SlidingCounts],
     ) -> int:
-        """Return the longest aligned prefix whose nonlocal blocks fit in the budget."""
+        """Return the longest aligned prefix whose locally missing blocks fit in the
+        budget.
+        """
         low, high = local_tokens // self.alignment, length // self.alignment
         while low < high:
             middle = (low + high + 1) // 2
@@ -831,11 +815,10 @@ class PeerScheduler:
         return 0, False
 
     def match(self, request: Request, local_tokens: int) -> tuple[int | None, bool]:
-        """Return extra prefix tokens and whether the worker must load asynchronously.
+        """Return the additional prefix tokens and whether the worker must load them
+        asynchronously.
 
-        `None` tokens asks the scheduler to retry a busy or deferred owner.
-        The first acquire starts a shared RPC deadline across owners. A selected
-        grant pins all requested rows.
+        A token count of None asks the scheduler to retry.
         """
         if self.decode_only or request.skip_reading_external_kv:
             return 0, False
@@ -1060,7 +1043,7 @@ class PeerScheduler:
                 fallback_reason = reason
                 self._stats.inc("reader_truncations", reason=reason)
                 logger.debug(
-                    "Peer L1 truncation request=%s granted=%d reason=%s",
+                    "peer L1: truncation request=%s granted=%d reason=%s",
                     request.request_id,
                     granted_positions,
                     reason,
@@ -1154,7 +1137,6 @@ class PeerScheduler:
         return 0, False
 
     def allocated(self, request: Request, blocks: KVCacheBlocks, tokens: int) -> None:
-        """Pair source rows with allocated targets, or cancel an unused hit."""
         read = self._reads.get(request.request_id)
         if read is None:
             return
@@ -1163,7 +1145,7 @@ class PeerScheduler:
             self._channels[read.peer].cancel_unsubmitted(read.grant.sequence)
             return
         if tokens != read.tokens:
-            raise RuntimeError("Peer L1 allocation differs from the acquired prefix")
+            raise RuntimeError("peer L1: allocation differs from the acquired prefix")
         ids = blocks.get_block_ids()
         plan = tuple(
             (group, src, ids[group][index])
@@ -1171,7 +1153,9 @@ class PeerScheduler:
             if ids[group][index] != NULL_BLOCK_ID
         )
         if len(plan) != len(read.positions):
-            raise RuntimeError("Peer L1 required a null destination block")
+            raise RuntimeError(
+                "peer L1: acquired prefix maps to a null destination block"
+            )
         identity = self._ranks[read.peer]
         read.job = CopyJob(
             peer=identity,
@@ -1184,10 +1168,8 @@ class PeerScheduler:
             self._rdma_failed.setdefault(request.request_id, False)
 
     def build(self) -> PeerMetadata:
-        """Emit copy jobs and reconcile native pins with pool references atomically.
-
-        No pool allocation may interleave with the deferred-row snapshot,
-        absorb actions and reserve update. Unallocated grants are cancelled.
+        """Collect copy jobs and reconcile peer pins with pool references before the
+        next allocation.
         """
         self._stats.gauge("reader_rdma_quarantine_disabled", int(self._rdma_disabled))
         jobs = []
@@ -1244,10 +1226,8 @@ class PeerScheduler:
                 self._stats.gauge(family, value)
 
     def update(self, output: KVConnectorOutput) -> None:
-        """Apply worker results before core releases failed receive targets.
-
-        Quarantine takes extra target references independently of the request.
-        Only aliases covered by the completed-step watermark are published.
+        """Publish completed writes and protect failed receive targets before the
+        scheduler frees their blocks.
         """
         for request_id in output.failed_recving or ():
             if request_id in self._rdma_failed:
@@ -1291,7 +1271,7 @@ class PeerScheduler:
                 self._quarantined[transfer] = blocks
                 self._quarantine_rows += len(blocks)
                 logger.error(
-                    "Peer L1 quarantined transfer=%s rows=%d; "
+                    "peer L1: quarantined transfer=%s rows=%d; "
                     "retaining targets until drain",
                     transfer,
                     len(blocks),
@@ -1304,7 +1284,7 @@ class PeerScheduler:
         disabled = self._quarantine_rows > self._quarantine_limit
         if disabled and not self._rdma_disabled:
             logger.error(
-                "Peer L1 RDMA disabled: quarantined rows=%d limit=%d; "
+                "peer L1: RDMA disabled: quarantined rows=%d limit=%d; "
                 "inspect RDMA failures",
                 self._quarantine_rows,
                 self._quarantine_limit,
@@ -1339,7 +1319,6 @@ class PeerScheduler:
             self._owner.publish(list(map(peer_key, keys)), rows)
 
     def finished(self, request_id: str) -> None:
-        """Cancel unsubmitted grants; submitted copies keep their cleanup state."""
         self._decode_requests.pop(request_id, None)
         if self.decode_only and not self._decode_maintenance:
             self._decode_maintenance = True
@@ -1353,7 +1332,6 @@ class PeerScheduler:
             self._channels[read.peer].cancel_unsubmitted(read.grant.sequence)
 
     def close(self) -> None:
-        """Stop services after the caller has stopped engine hooks and pool work."""
         self._wake_stop.set()
         if self._wake_thread is not None:
             self._wake_thread.join()

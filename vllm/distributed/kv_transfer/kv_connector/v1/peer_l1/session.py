@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Peer block identities, grants, and native owner authorization."""
+"""Acquire and release peer grants for cached prefix blocks."""
 
 import hashlib
 import time
@@ -24,13 +24,12 @@ from .native import (
 
 
 def peer_key(identity: bytes) -> bytes:
-    """Hash the entire vLLM block identity, including its four-byte group ID."""
     return hashlib.sha256(identity).digest()
 
 
 @dataclass(frozen=True)
 class Grant:
-    """Identify source pins requiring explicit release, with an optional RDMA lease."""
+    """Identifies a reader's grant and the owner blocks it covers."""
 
     endpoint: str
     epoch: int
@@ -64,7 +63,6 @@ def _enqueue_release(
 
 
 def release_grant(cleanup: CleanupQueue, grant: Grant, consumed: bool = True) -> None:
-    """Release a drained grant, marking whether the reader copied its rows."""
     _enqueue_release(
         cleanup,
         grant.endpoint,
@@ -96,18 +94,14 @@ class OwnerGated(Exception):
 
 
 class OwnerTransportError(ConnectionError):
-    """A control reply was lost or came from a replacement epoch."""
+    """The control RPC failed or reached a replacement owner."""
 
     def __init__(self, *, epoch_changed: bool):
         self.epoch_changed = epoch_changed
 
 
 class NativeOwnerChannel:
-    """Issue scheduler-thread RPCs for one owner epoch and reader identity.
-
-    Calls are synchronous and bounded by `timeout_ms`; sequence numbers make
-    retries and queued cleanup refer to the same grant.
-    """
+    """Send scheduler RPCs for one reader and owner epoch."""
 
     def __init__(
         self,
@@ -157,10 +151,9 @@ class NativeOwnerChannel:
         acquired_before: float | None = None,
         timeout_ms: int | None = None,
     ) -> Grant | None:
-        """Pin every key or return no grant; never authorize a partial copy.
+        """Acquire every requested block or return no grant.
 
-        Busy, deferred and gated replies raise the corresponding owner status.
-        Deferred retries must reuse sequence and original acquisition time.
+        Retry a deferred request with its original sequence and acquisition time.
         """
         started = time.monotonic() if acquired_before is None else acquired_before
         if sequence is None:
@@ -205,7 +198,6 @@ class NativeOwnerChannel:
         )
 
     def cancel_unsubmitted(self, seq: int) -> None:
-        """Queue cleanup of a grant before any copy can post."""
         _enqueue_release(
             self.cleanup, self.endpoint, self.epoch, self.reader, seq, self.lease_s
         )

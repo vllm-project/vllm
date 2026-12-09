@@ -93,7 +93,7 @@ def stat_key(name: str, labels: dict[str, str], definitions: Definitions) -> str
     if labels.keys() != vocabulary.keys() or any(
         value not in vocabulary[label] for label, value in labels.items()
     ):
-        raise ValueError(f"Invalid labels for peer L1 metric {name!r}: {labels}")
+        raise ValueError(f"peer L1: invalid labels for metric {name!r}: {labels}")
     return ",".join((name, *(labels[label] for label in vocabulary)))
 
 
@@ -117,7 +117,7 @@ class PeerL1Stats(KVConnectorStats):
 
     def aggregate(self, other: KVConnectorStats) -> "PeerL1Stats":
         if not isinstance(other, PeerL1Stats):
-            raise TypeError("Cannot aggregate incompatible peer L1 stats")
+            raise TypeError("peer L1: cannot aggregate incompatible stats")
         for key, value in other.data.get("counters", {}).items():
             name, *values = key.split(",")
             labels = dict(zip(COUNTERS[name][1], values, strict=True))

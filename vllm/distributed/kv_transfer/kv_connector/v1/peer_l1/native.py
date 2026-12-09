@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native owner and placement bindings for schedulers; cleanup for both processes."""
+"""Bindings for the peer directory, placement replica and cleanup queue."""
 
 import ctypes
 import hashlib
@@ -75,15 +75,11 @@ class AbsorbActions(NamedTuple):
     free_served: list[int]
 
 
-# Bound synchronous control RPCs on the scheduler thread.
 RPC_TIMEOUT_MS = 50
 # Retain IPC pins long enough for a reader to finish its local copy.
 IPC_LEASE_MS = 1000
-# Bound native owner references when constructed without scheduler settings.
 _DEFAULT_PIN_CAP = 4096
-# Limit immediate pins between absorb steps for a standalone owner.
 _DEFAULT_PIN_WINDOW = 512
-# Retain a bounded history of placement deltas for subscribers.
 _DEFAULT_LOG_CAPACITY = 1 << 20
 # One native key holds a SHA-256 credential.
 CREDENTIAL_BYTES = 32
@@ -101,14 +97,17 @@ _EMPTY_ROWS = np.frombuffer(b"", dtype=np.int64)
 
 @lru_cache(maxsize=1)
 def library():
-    """Build/load native control code; may wait on the build lock or compiler."""
     from torch.utils.cpp_extension import get_cxx_compiler, is_ninja_available, load
 
     compiler = shlex.split(get_cxx_compiler())
     if not compiler or shutil.which(compiler[0]) is None:
-        raise RuntimeError("Install a C++17 compiler or set CXX for PeerL1Connector")
+        raise RuntimeError(
+            "peer L1: install a C++17 compiler or set CXX for PeerL1Connector"
+        )
     if not is_ninja_available():
-        raise RuntimeError("Install ninja to build the PeerL1Connector native library")
+        raise RuntimeError(
+            "peer L1: install ninja to build the PeerL1Connector native library"
+        )
     source_dir = Path(__file__).with_suffix("")
     digest = hashlib.sha256()
     sources = sorted(source_dir.glob("*.cpp"))
@@ -203,7 +202,7 @@ def key_array(keys: list[bytes]) -> np.ndarray:
 
 def credential_array(credential: bytes) -> np.ndarray:
     if credential and len(credential) != CREDENTIAL_BYTES:
-        raise ValueError("Peer credential must contain 32 bytes")
+        raise ValueError("peer L1: credential must contain 32 bytes")
     return np.frombuffer(credential or bytes(CREDENTIAL_BYTES), dtype=np.uint64)
 
 
@@ -215,7 +214,6 @@ def description(
     credential: bytes = b"",
     timeout_ms: int = RPC_TIMEOUT_MS,
 ) -> bytes:
-    """Fetch HELLO or MEMBERS synchronously, bounded by `timeout_ms`."""
     out = np.empty(_MAX_DESCRIPTION_BYTES // 8, dtype=np.int64)
     auth = credential_array(credential)
     n = library().l1_owner_rpc(
@@ -231,23 +229,22 @@ def description(
         auth.ctypes.data,
     )
     if n <= 0 or not 0 <= out[0] <= (n - 1) * 8:
-        raise ConnectionError("Peer description unavailable or unauthorized")
+        raise ConnectionError("peer L1: description unavailable or unauthorized")
     return out[1:n].tobytes()[: int(out[0])]
 
 
 def _blob_words(data: bytes) -> np.ndarray:
     if len(data) > _MAX_DESCRIPTION_BYTES - 8:
-        raise ValueError("Peer description exceeds 512 KiB")
+        raise ValueError("peer L1: description exceeds 512 KiB")
     return np.frombuffer(
         struct.pack("<Q", len(data)) + data + bytes(-len(data) % 8), dtype=np.int64
     )
 
 
 class NativeOwner:
-    """Bind scheduler-owned cache rows to a native RPC and subscription service.
+    """The scheduler owns the block pool.
 
-    Calls run on the scheduler thread under the native owner's mutex. RPCs
-    can grant pins between calls; pool references are reconciled at absorb.
+    The native service can grant pins between scheduler calls.
     """
 
     def __init__(
@@ -266,11 +263,13 @@ class NativeOwner:
         clock: Callable[[], float] | None = None,
     ):
         if min(rows, pin_cap, window, lease_ms, log_capacity) <= 0:
-            raise ValueError("Peer L1 owner limits must be positive")
+            raise ValueError("peer L1: owner limits must be positive")
         if initial_window is not None and not 0 <= initial_window <= window:
-            raise ValueError("Initial window must be between zero and pin_window")
+            raise ValueError(
+                "peer L1: initial window must be between zero and pin_window"
+            )
         if protected_cap is not None and protected_cap < 0:
-            raise ValueError("Protected capacity must be nonnegative")
+            raise ValueError("peer L1: protected capacity must be nonnegative")
         self.endpoint = endpoint
         self.epoch = epoch
         self._lib = library()
@@ -323,9 +322,8 @@ class NativeOwner:
         return self._lib.l1_owner_refs(self._handle)
 
     def publish(self, keys: list[bytes], rows: list[int]) -> None:
-        """Expose full-block aliases after the caller proves GPU writes finished."""
         if len(keys) != len(rows):
-            raise ValueError("Each peer key needs one row")
+            raise ValueError("peer L1: each peer key needs one row")
         identities = key_array(keys)
         row_ids = np.asarray(rows, dtype=np.int64)
         self._lib.l1_owner_publish(
@@ -336,7 +334,7 @@ class NativeOwner:
         return self._lib.l1_owner_retire(self._handle, row, mode)
 
     def retire_popped(self, rows: list[int]) -> set[int]:
-        """Retire free rows in pool order and return the ones still pinned."""
+        """Unpublish the popped blocks and return the IDs still pinned by readers."""
         row_ids = np.asarray(rows, dtype=np.int64)
         n = self._lib.l1_owner_retire_popped(
             self._handle, row_ids.ctypes.data, len(row_ids)
@@ -349,15 +347,12 @@ class NativeOwner:
         *,
         in_use_rows: list[int] | None = None,
     ) -> AbsorbActions:
-        """Return rows to touch, free, return from withholding, and free after serving.
+        """Return the pool actions needed for outstanding pins and releases.
 
-        Without a pool policy, newly free served rows are deprioritized:
-        after uncached rows, before other cached rows.
-        The scheduler must apply all actions without allocation interleaving.
-        `in_use_rows` must describe the preceding deferred-row snapshot.
+        Apply them before allocating again so the deferred snapshot stays valid.
         """
         if free_blocks is not None and free_blocks < 0:
-            raise ValueError("Free block count must be nonnegative")
+            raise ValueError("peer L1: free block count must be nonnegative")
         if in_use_rows is None:
             self.deferred_rows()
         in_use = np.asarray(in_use_rows, dtype=np.int64) if in_use_rows else _EMPTY_ROWS
@@ -394,13 +389,8 @@ class NativeOwner:
         return bool(self._published[-1])
 
     def deferred_rows(self) -> list[int]:
-        """Snapshot queued candidates before reading their pool refcounts.
-
-        The scheduler must not allocate until `absorb` and its returned pool
-        actions are applied; newer queued entries wait for the next snapshot.
-        """
         if not self._handle:
-            raise RuntimeError("peer L1 handle is closed")
+            raise RuntimeError("peer L1: handle is closed")
         if not self.has_deferred_rows:
             self._deferred_snapshot = 0
             return []
@@ -411,7 +401,6 @@ class NativeOwner:
         return self._absorbed[1:n].tolist()
 
     def absorb_stats(self) -> dict[str, int]:
-        """Return the counter deltas and gauges from the last atomic absorb."""
         return dict(
             zip(
                 (entry[0] for entry in self.stat_schema),
@@ -421,12 +410,8 @@ class NativeOwner:
         )
 
     def complete_absorb(self, free_blocks: int) -> None:
-        """Refresh capacity after pool actions, before the scheduler allocates again.
-
-        `free_blocks` is the physical free count after applying those actions.
-        """
         if free_blocks < 0:
-            raise ValueError("Free block count must be nonnegative")
+            raise ValueError("peer L1: free block count must be nonnegative")
         self._lib.l1_owner_complete_absorb(
             self._handle, free_blocks, self._stats.ctypes.data
         )
@@ -435,7 +420,6 @@ class NativeOwner:
         self._lib.l1_owner_gate(self._handle, open)
 
     def admission_reserve(self, max_reserve: int | None = None) -> int:
-        """Read or trim unused credits under the same lock as incoming acquires."""
         if max_reserve is None or max_reserve < 0:
             return self._lib.l1_owner_reserve(self._handle)
         return self._lib.l1_owner_trim_reserve(self._handle, max_reserve)
@@ -444,15 +428,12 @@ class NativeOwner:
         return bool(self._lib.l1_owner_pending(self._handle))
 
     def freeze(self) -> bool:
-        """Refuse new grants; return whether native ownership permits a reset."""
         return bool(self._lib.l1_owner_freeze(self._handle))
 
     def thaw(self, *, clear: bool = False) -> None:
-        """Resume grants; clear aliases only after a successful caller-side reset."""
         self._lib.l1_owner_thaw(self._handle, clear)
 
     def close(self) -> None:
-        """Join native services before releasing the Python-owned publication buffer."""
         if self._handle:
             self._lib.l1_owner_stop(self._handle)
             self._handle = 0
@@ -465,10 +446,9 @@ class ReplicaPeer(NamedTuple):
 
 
 class PlacementReplica:
-    """Read advisory peer placement in the scheduler process.
+    """A subscription thread updates the placement hints used by the scheduler.
 
-    A native subscription thread updates hints under snapshot and shard locks.
-    Hints may be stale or collide; only an owner grant authorizes a read.
+    Readers must obtain a grant from the owner before copying.
     """
 
     @classmethod
@@ -509,14 +489,10 @@ class PlacementReplica:
         return self._lib.l1_replica_window(self._handle, peer)
 
     def capacity(self, peer: int) -> int:
-        """Return advertised remaining protected rows, or zero when gated."""
         return self._lib.l1_replica_capacity(self._handle, peer)
 
     def query(self, keys: list[bytes]) -> np.ndarray:
-        """Return a `[key][peer]` presence matrix, taking native shared locks.
-
-        This scheduler-thread call may wait for a placement update to finish.
-        """
+        """Return a boolean presence matrix indexed by peer key and peer."""
         identities = key_array(keys)
         short = np.ascontiguousarray(identities[:, 0])
         result = np.empty((len(keys), self._num_peers), dtype=np.uint8)
@@ -528,9 +504,11 @@ class PlacementReplica:
     def first_misses(
         self, keys: list[bytes], starts: np.ndarray, peers: list[int]
     ) -> np.ndarray:
-        """First missing block start per eligible peer, or -1 for a clear chunk."""
+        """Return the first missing block start for each eligible peer, or -1 if every
+        block is present.
+        """
         if len(keys) != len(starts):
-            raise ValueError("Expected one block start per Peer L1 key")
+            raise ValueError("peer L1: expected one block start per peer key")
         starts = np.ascontiguousarray(starts, dtype=np.int64)
         if not keys or not peers:
             return np.full(len(peers), -1, dtype=np.int64)
@@ -550,9 +528,8 @@ class PlacementReplica:
         return result[peers]
 
     def try_query_any(self, keys: list[bytes]) -> np.ndarray | None:
-        """Return per-key presence on any peer without waiting for update locks.
-
-        `None` means a snapshot is missing or a lock is contended, not absence.
+        """Return whether any peer has each key, or None if the snapshot is incomplete
+        or locked.
         """
         identities = key_array(keys)
         short = np.ascontiguousarray(identities[:, 0])
@@ -569,10 +546,9 @@ class PlacementReplica:
 
 
 class CleanupQueue:
-    """Send grant releases on a native thread in the worker or scheduler process.
+    """A native sender delivers releases queued by the scheduler or by GPU callbacks.
 
-    GPU callbacks enqueue preallocated nodes without Python or socket I/O.
-    Keep the queue alive until all callbacks using it have completed.
+    All callbacks must finish before the queue closes.
     """
 
     def __init__(self, timeout_ms: int = RPC_TIMEOUT_MS, *, credential: bytes = b""):
@@ -583,7 +559,6 @@ class CleanupQueue:
 
     @property
     def callback_address(self) -> int:
-        """Return the native `void(void*)` callback accepting a created node list."""
         address = ctypes.cast(self._lib.l1_cleanup_enqueue, ctypes.c_void_p).value
         assert address is not None
         return address
@@ -603,11 +578,6 @@ class CleanupQueue:
         next_node: int = 0,
         lease_ms: int = 0,
     ) -> int:
-        """Allocate a release node on the caller thread without sending it.
-
-        `next_node` links a batch for one GPU callback. The caller must enqueue
-        the node exactly once, directly or through that callback.
-        """
         return self._lib.l1_cleanup_create(
             self._handle,
             endpoint.encode(),
@@ -621,20 +591,18 @@ class CleanupQueue:
         )
 
     def enqueue(self, node: int) -> None:
-        """Transfer a node to the native sender without waiting for a remote reply."""
         if not self._handle:
-            raise RuntimeError("peer L1 handle is closed")
+            raise RuntimeError("peer L1: handle is closed")
         self._lib.l1_cleanup_enqueue(node)
 
     def close(self, *, drain: bool = False) -> None:
-        """Close after all producers stop, optionally delivering queued work."""
         if self._handle:
             try:
                 if drain:
                     remaining = self._lib.l1_cleanup_drain(self._handle)
                     if remaining:
                         logger.warning(
-                            "Peer L1 cleanup drain timed out with %d "
+                            "peer L1: cleanup drain timed out with %d "
                             "outstanding cleanup(s)",
                             remaining,
                         )

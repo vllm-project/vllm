@@ -10,8 +10,8 @@
 
 namespace vllm::peer_l1 {
 using Key = std::array<uint64_t, 4>;
-// One background thread captures once on exit; other threads check after the
-// release/acquire flag publishes the exception. No exception pointer is raced.
+// The release store publishes the background exception before another thread
+// reads it.
 class ThreadError {
   std::exception_ptr error_;
   std::atomic<bool> failed_{false};
@@ -31,10 +31,8 @@ inline constexpr uint64_t kMaxDescriptionWords =
     65536;  // Words per descriptor reply.
 // Subscribers that fall behind the event log need a full snapshot.
 inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
-// A subscription stream with unsent or partly received data is dropped after
-// this long without progress. Both ends serve many streams on one thread, and
-// building a large snapshot for one subscriber delays the others; a short limit
-// turns that delay into reconnects that each need another snapshot.
+// Allow time for another subscriber to build a snapshot before dropping a
+// stalled stream.
 inline constexpr auto kSubscriptionStall = std::chrono::seconds(5);
 enum class Operation : uint64_t {
   Release = 3,           // Finish a grant.
@@ -65,8 +63,8 @@ enum class AbsorbAction : int64_t {
 inline constexpr int64_t kRpcFailed = -1;
 inline constexpr int64_t kRpcEpochChanged = -2;
 inline constexpr uint64_t kCleanupConsumed = 1;
-// A control reply has a generation word followed by a detail or a busy pin
-// window.
+// A control reply starts with kControlReplyBase minus the admission generation.
+// Its second word is kGrantQueued, kGrantGated, or the nonnegative pin window.
 inline constexpr size_t kControlReplyWords = 2;
 inline constexpr int64_t kControlReplyBase = -3;
 inline constexpr int64_t kGrantQueued = -1;
@@ -84,7 +82,6 @@ struct Request {
   uint64_t epoch, reader, seq, n;
   Key credential{};
 };
-// Server-owned until sent, then caller-owned; n counts int64 payload words.
 struct Reply {
   uint64_t epoch, n;
 };
@@ -92,7 +89,6 @@ struct Reply {
 struct Event {
   uint64_t seq, key, present;
 };
-// Subscription-thread frame, populated from an owner-mutex snapshot.
 struct Frame {
   // The magic versions this host-endian subscription ABI.
   uint64_t magic = 0x4c31535542534337ULL;

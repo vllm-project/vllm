@@ -699,7 +699,7 @@ def test_decode_scheduler_orders_free_periods_and_clears_them_only_on_reset(
 def test_peer_options_reject_unknown_keys_and_invalid_values(adaptive_peer, options):
     with pytest.raises(
         ValueError,
-        match="role must be|must be nonnegative|Unknown peer L1 options|"
+        match="role must be|must be nonnegative|unknown options|"
         "read_timeout_s must be|Unknown RDMA transport",
     ):
         adaptive_peer(100, 10, **options)

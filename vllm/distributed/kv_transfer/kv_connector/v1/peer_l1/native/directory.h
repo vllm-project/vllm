@@ -9,7 +9,6 @@
 #include <vector>
 
 namespace vllm::peer_l1 {
-// Stateless hasher; safe on any thread without locking.
 struct KeyHash {
   size_t operator()(const Key& key) const { return key[0]; }
 };
@@ -20,7 +19,6 @@ inline uint64_t mix(uint64_t x) {
   x *= 0x94d049bb133111ebULL;
   return x ^ (x >> 31);
 }
-// Stateless hasher for replica keys; safe on any thread without locking.
 struct ShortHash {
   size_t operator()(uint64_t key) const { return mix(key); }
 };

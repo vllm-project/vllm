@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Request-scoped PD storage retention, independent of attention and hit rules."""
+"""Retain KV blocks needed to replay the prefill/decode boundary."""
 
 import math
 from collections.abc import Sequence
@@ -51,7 +51,6 @@ def _replay_margin(lookahead: int, alignment: int) -> int:
 
 
 def pd_replay_retention_enabled(config: "KVTransferConfig | None") -> bool:
-    """Validate and resolve the MoRI-IO opt-in storage policy."""
     if config is None:
         return False
     options = config.kv_connector_extra_config
@@ -72,7 +71,9 @@ def pd_replay_retention_enabled(config: "KVTransferConfig | None") -> bool:
 def get_pd_replay_storage_allowance(
     vllm_config: "VllmConfig", layers: dict[str, "KVCacheLayerConfig"]
 ) -> dict[str, int] | None:
-    """Return storage-only token allowances before grouping and pool sizing."""
+    """Return the additional token capacity needed for replay before sizing the cache
+    groups.
+    """
     if not pd_replay_retention_enabled(vllm_config.kv_transfer_config):
         return None
     margin = (
@@ -142,7 +143,6 @@ class PDReplayRetention:
         manager.storage_retention_provider = self
 
     def signature(self) -> list[Any]:
-        """Return wire geometry in tokens and per-group block sizes."""
         policies = []
         for group in self.managers:
             params = group.manager_config.params
@@ -164,18 +164,8 @@ class PDReplayRetention:
     def ranges(
         self, prompt: int, computed: int, *, local_tokens: int = 0
     ) -> tuple[tuple[int, int], ...]:
-        """Select contiguous replay tails as absolute group-block [start, end).
-
-        Args:
-            prompt: Full prompt length in tokens.
-            computed: Computed prompt prefix length in tokens.
-            local_tokens: Locally reused prefix length in tokens; only its
-                attention tail has backing storage.
-
-        Returns:
-            One absolute block range per group, covering both aligned replay
-            boundaries and the computed attention tail.
-
+        """Return the half-open block range each cache group needs for replay and the
+        computed attention tail.
         """
         result = []
         boundaries = replay_boundaries(prompt, self.lookahead)
@@ -330,12 +320,10 @@ class PDReplayRetention:
         self._completed.add(request_id)
 
     def forget(self, request_id: str) -> None:
-        """Discard an allocation lifetime on free or preemption."""
         self.allocations.pop(request_id, None)
         self._completed.discard(request_id)
 
     def step_generations(self, request_ids: Sequence[str]) -> dict[str, int]:
-        """Snapshot allocation generations for reads issued in this step."""
         return {
             rid: self.allocations[rid].generation
             for rid in request_ids
@@ -343,23 +331,15 @@ class PDReplayRetention:
         }
 
     def complete_step(self, generations: dict[str, int]) -> None:
-        """Lift retention after the scheduler reconciles this step's load errors."""
+        """Release retained blocks after the scheduler handles load errors."""
         for rid, generation in generations.items():
             self.release(rid, generation)
 
     def export(
         self, request: "Request", blocks: Sequence[Sequence[int]]
     ) -> tuple[list[list[int]], dict[str, Any]]:
-        """Export real block IDs for absolute group-block replay ranges.
-
-        Args:
-            request: Producer request, with computed and prompt lengths in tokens.
-            blocks: Per-group block IDs indexed by absolute group-block position.
-
-        Returns:
-            Range-relative block ID lists and wire metadata describing their
-            absolute half-open ranges, excluding uncomputed speculative slots.
-
+        """Return the producer block IDs and their absolute ranges, excluding
+        speculative slots.
         """
         computed = min(request.num_computed_tokens, request.num_prompt_tokens)
         local = self.allocations[request.request_id].local_tokens
@@ -385,18 +365,9 @@ class PDReplayRetention:
     def pair(
         self, request: "Request", local: Sequence[Sequence[int]], external: int
     ) -> tuple[list[list[int]], list[list[int]]]:
-        """Pair destination and source IDs at identical absolute block positions.
+        """Pair the consumer and producer block IDs at matching positions.
 
-        Args:
-            request: Consumer request carrying the producer's replay ranges.
-            local: Per-group IDs indexed by absolute group-block position.
-            external: Tokens to load after the locally reused prefix.
-
-        Returns:
-            Per-group destination and source lists for the external prefix,
-            including private live rows below the local hit, excluding cached
-            local blocks and the locally recomputed tail.
-
+        Omit locally cached blocks and the tail that the consumer recomputes.
         """
         source = self.source(request)
         remote = (request.kv_transfer_params or {})["remote_block_ids"]

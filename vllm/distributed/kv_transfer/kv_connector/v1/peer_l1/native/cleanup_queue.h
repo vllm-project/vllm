@@ -10,8 +10,6 @@
 
 namespace vllm::peer_l1 {
 class CleanupQueue;
-// Allocated by a caller, published once by a GPU callback/caller, then owned by
-// the native sender. No caller may access a node after enqueue transfers it.
 struct Cleanup {
   CleanupQueue* queue;
   std::string endpoint;
@@ -23,9 +21,8 @@ struct Cleanup {
   Clock::time_point expires = kNoDeadline;
 };
 
-// Native sender owns retries/deletion; concurrent callbacks publish
-// preallocated nodes through the lock-free head_. Join only after callbacks can
-// no longer run.
+// GPU callbacks push preallocated nodes onto head_. Stop callbacks before
+// joining the sender, which owns nodes once it takes them off the stack.
 class CleanupQueue {
   static constexpr int kMaxBackoffMs = 1000;
 

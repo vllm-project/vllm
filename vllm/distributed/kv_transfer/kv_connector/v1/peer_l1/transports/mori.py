@@ -13,7 +13,6 @@ import torch
 from ..ranges import ByteRanges
 from ..transport import PeerReadTransport, ReadBatch, ReadState
 
-# Identify the MoRI registration metadata format.
 _ADVERTISEMENT_VERSION = 1
 
 
@@ -25,7 +24,7 @@ class Advertisement:
 
 
 class MoRIBatch:
-    """Keep owned submission arguments and status alive across both worker threads."""
+    """Retain the MoRI status and submission arguments until the batch drains."""
 
     def __init__(self, status: Any, arguments: tuple[Any, ...]):
         self.status = status
@@ -43,11 +42,6 @@ class MoRIBatch:
 
 
 class MoRISession:
-    """Prepare and post MoRI reads on the worker I/O thread.
-
-    The session and remote memory descriptors are keep-alives for submissions.
-    """
-
     def __init__(self, wrapper: Any, session: Any, memory: Any):
         self.wrapper = wrapper
         self.session = session
@@ -78,8 +72,6 @@ class MoRISession:
 
 
 class MoRITransport(PeerReadTransport):
-    """Register worker KV memory at startup and open MoRI sessions on its I/O thread."""
-
     name = "mori"
     max_ranges_per_post = 64
     max_range_bytes = 16 << 20
@@ -98,7 +90,7 @@ class MoRITransport(PeerReadTransport):
     def __init__(self, storage: torch.UntypedStorage, host: str) -> None:
         os.environ.setdefault("MORI_DISABLE_AUTO_XGMI", "1")
         if os.environ["MORI_DISABLE_AUTO_XGMI"] != "1":
-            raise ValueError("RDMA peers require MORI_DISABLE_AUTO_XGMI=1")
+            raise ValueError("peer L1: RDMA peers require MORI_DISABLE_AUTO_XGMI=1")
         from mori.io import BackendType, IOEngine, IOEngineConfig
 
         from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
@@ -126,12 +118,12 @@ class MoRITransport(PeerReadTransport):
     def open(self, advertisement: bytes) -> MoRISession:
         advertised = msgspec.json.decode(advertisement, type=Advertisement)
         if advertised.version != _ADVERTISEMENT_VERSION:
-            raise ValueError("Unsupported MoRI peer advertisement version")
+            raise ValueError("peer L1: unsupported MoRI peer advertisement version")
         self.wrapper.register_remote_engine(advertised.engine)
         memory = self.wrapper.get_unpack_memory_metadata(advertised.memory)
         session = self.wrapper.build_session(self.wrapper.local_memory_metadata, memory)
         if session is None:
-            raise RuntimeError("MoRI could not create an RDMA read session")
+            raise RuntimeError("peer L1: MoRI could not create an RDMA read session")
         return MoRISession(self.wrapper, session, memory)
 
     def close(self) -> None:

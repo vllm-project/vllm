@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Async receive admission, terminal reporting and target quarantine ownership."""
+"""Track asynchronous KV reads and report their results to the scheduler."""
 
 import threading
 from collections.abc import Callable
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-# Rate-limit repeated failures for one owner and reason.
 _FAILURE_LOG_INTERVAL_S = 60
 
 
@@ -41,10 +40,8 @@ class ReadStatus(NamedTuple):
 
 @dataclass
 class AsyncRead:
-    """Share receive state between the model thread and the RDMA I/O thread.
-
-    `_lock` serializes submission, timeout and completion decisions. `resources`
-    only keeps sessions, batches and their DMA arguments alive until drain.
+    """The model and RDMA threads share submission and completion state under the same
+    lock.
     """
 
     job: CopyJob
@@ -74,10 +71,9 @@ class AsyncRead:
         return f"{grant.endpoint}/{grant.epoch}/{grant.reader}/{grant.sequence}"
 
     def begin(self, num_bytes: int = 0) -> bool:
-        """Mark a possible post under the lock before calling the provider.
+        """Record that the provider may post DMA before calling it.
 
-        False forbids posting. Once true, timeout cannot claim the read was
-        unsubmitted even if the provider raises without returning status.
+        Return false if the read has already finished or timed out.
         """
         with self._lock:
             if self.terminal:
@@ -94,7 +90,6 @@ class AsyncRead:
             return True
 
     def progress(self) -> bool:
-        """Refresh inactivity after a completed batch, within the original lease."""
         with self._lock:
             if self.terminal:
                 return False
@@ -113,7 +108,6 @@ class AsyncRead:
         drain_query: Callable[[], bool] | None = None,
         reason: ReadFailure = ReadFailure.EXCEPTION,
     ) -> None:
-        """Record I/O-thread completion under the lock, preserving prior failure."""
         with self._lock:
             if not self.failed:
                 if not success:
@@ -140,7 +134,6 @@ class AsyncRead:
                 self.failure_reason = reason
 
     def snapshot(self) -> ReadStatus:
-        """Poll state and drain proof under the lock on the model thread."""
         with self._lock:
             if not self.terminal and monotonic() >= self.deadline:
                 self._fail_deadline()
@@ -154,11 +147,7 @@ class AsyncRead:
 
 
 class AsyncReceives:
-    """Report receive outcomes and quarantine ownership on the model thread.
-
-    Receive state changes cross threads through `AsyncRead`'s locked methods.
-    Source grants and target keep-alives are released only after DMA drains.
-    """
+    """Hold finished read resources on the model thread until DMA drains."""
 
     def __init__(
         self,
@@ -177,35 +166,32 @@ class AsyncReceives:
         self._failure_logs: dict[tuple[str, str], float] = {}
 
     def add(self, job: CopyJob, timeout: float) -> AsyncRead:
-        """Admit within half the original lease, including queue and setup time."""
         grant = job.grant
         if grant.lease_s is None or not job.request_id:
-            raise ValueError("Async receives require a request ID and leased grant")
-        # Queue/setup/step-fence time uses the grant budget. Only the first
-        # possible post starts the transfer timeout, without extending the lease.
+            raise ValueError(
+                "peer L1: async receives require a request ID and leased grant"
+            )
+        # Queueing and setup consume the lease. The transfer timeout starts
+        # at the first possible post and cannot extend that lease.
         read = AsyncRead(
             job=job,
             deadline=grant.acquired_before + grant.lease_s / 2,
             timeout_s=timeout,
         )
         if read.identity in self.reads:
-            raise ValueError("Duplicate async receive")
+            raise ValueError("peer L1: grant already has an active receive")
         if any(
             r.job.request_id == job.request_id and not r.reported
             for r in self.reads.values()
         ):
-            raise ValueError("A request may have only one active receive")
+            raise ValueError("peer L1: a request may have only one active receive")
         self.reads[read.identity] = read
         return read
 
     def poll(
         self, finished: set[str] | frozenset[str] = frozenset()
     ) -> KVConnectorTransferResults:
-        """Report terminal requests without waiting for provider or GPU completion.
-
-        A failed, undrained read also reports target rows for scheduler-side
-        quarantine before core can free request references.
-        """
+        """Report each receive once and quarantine failed targets until DMA drains."""
         result = KVConnectorTransferResults()
         for identity, read in list(self.reads.items()):
             if read.job.request_id in finished:
@@ -241,7 +227,7 @@ class AsyncReceives:
                 >= _FAILURE_LOG_INTERVAL_S
             ):
                 logger.info(
-                    "Peer L1 RDMA receive failed owner=%s reason=%s; "
+                    "peer L1: RDMA receive failed owner=%s reason=%s; "
                     "recomputing request",
                     *key,
                 )
@@ -281,7 +267,6 @@ class AsyncReceives:
         del self.reads[identity]
 
     def metadata(self, step: int) -> PeerWorkerMetadata:
-        """Consume transfer-scoped quarantine and drain updates for the scheduler."""
         result = PeerWorkerMetadata(
             completed_step=step,
             quarantined=self.quarantined,

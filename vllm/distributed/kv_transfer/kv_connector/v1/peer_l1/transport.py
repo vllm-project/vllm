@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Byte-range reads with explicit completion and DMA quiescence."""
+"""Worker transport interfaces for reading registered peer memory."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -19,42 +19,33 @@ class ReadState(Enum):
 
 
 class ReadBatch(Protocol):
-    """Expose nonblocking status to the RDMA I/O and model threads."""
+    """The I/O and model threads can poll a submitted batch without blocking."""
 
     def state(self) -> ReadState:
-        """Return immediately; `SUCCEEDED` guarantees no further DMA touches this batch.
-
-        `FAILED` alone gives no such lifetime guarantee.
-        """
+        """A failed batch may have DMA in flight. A successful batch has drained."""
         ...
 
     def quiesced(self) -> bool:
-        """Return True once no further DMA can touch this batch."""
+        """Return whether DMA has finished accessing the batch."""
         ...
 
 
 class RemoteSession(Protocol):
-    """Prepare and post reads on the worker process's dedicated RDMA I/O thread."""
+    """Prepare and post reads for one owner on the RDMA I/O thread."""
 
-    def prepare(self, ranges: ByteRanges) -> ReadBatch:
-        """Prepare offset and length arrays for a read from the remote source."""
-        ...
+    def prepare(self, ranges: ByteRanges) -> ReadBatch: ...
 
     def post(self, batch: ReadBatch) -> None:
-        """Post a prepared batch; may raise after partial submission.
+        """Post a prepared batch.
 
-        On exception the executor cannot prove which DMA was posted and keeps
-        the read's resources and target quarantine until process exit.
+        An exception can follow a partial post, so the caller must retain the source and
+        target resources.
         """
         ...
 
 
 class PeerReadTransport(ABC):
-    """Register worker KV memory and open owner-specific read sessions.
-
-    Construction runs during worker startup; open/prepare/post run on its I/O
-    thread. Status and drain queries must also be safe on the model thread.
-    """
+    """Register KV memory at startup and open remote sessions on the I/O thread."""
 
     name: ClassVar[str]
     max_ranges_per_post: ClassVar[int]
@@ -68,25 +59,18 @@ class PeerReadTransport(ABC):
     def available(cls) -> bool: ...
 
     @abstractmethod
-    def __init__(self, storage: torch.UntypedStorage, host: str) -> None:
-        """Register all backing storage synchronously or fail worker startup."""
-        ...
+    def __init__(self, storage: torch.UntypedStorage, host: str) -> None: ...
 
     @abstractmethod
-    def advertisement(self) -> bytes:
-        """Export opaque registration metadata for compatible remote workers."""
-        ...
+    def advertisement(self) -> bytes: ...
 
     @abstractmethod
-    def open(self, advertisement: bytes) -> RemoteSession:
-        """Open an owner session on the I/O thread; setup may block on the provider."""
-        ...
+    def open(self, advertisement: bytes) -> RemoteSession: ...
 
     @abstractmethod
     def close(self) -> None:
-        """Return promptly without revoking published or possibly active memory.
-
-        Remote unilateral reads may outlive every local receive.
+        """Keep registrations alive for remote reads that may outlast the worker
+        transport.
         """
         ...
 
@@ -103,7 +87,7 @@ TRANSPORTS: dict[str, Callable[[], type[PeerReadTransport]]] = {"mori": _mori_tr
 def transport_loader(name: str) -> Callable[[], type[PeerReadTransport]]:
     if name not in TRANSPORTS:
         raise ValueError(
-            f"Unknown RDMA transport {name!r}; choose from {list(TRANSPORTS)}"
+            f"peer L1: Unknown RDMA transport {name!r}; choose from {list(TRANSPORTS)}"
         )
     return TRANSPORTS[name]
 
@@ -113,7 +97,7 @@ def get_transport(name: str | None = None) -> type[PeerReadTransport]:
         cls = transport_loader(name)()
         if not cls.available():
             raise RuntimeError(
-                f"RDMA transport {name!r} is unavailable; install its dependencies"
+                f"peer L1: RDMA transport {name!r} is unavailable. Check dependencies."
             )
         return cls
     available = []
@@ -123,7 +107,7 @@ def get_transport(name: str | None = None) -> type[PeerReadTransport]:
             available.append(cls)
     if len(available) != 1:
         raise RuntimeError(
-            "Set rdma_transport to one available implementation; "
+            "peer L1: Set rdma_transport to one available implementation; "
             f"available={[cls.name for cls in available]}, "
             f"registered={list(TRANSPORTS)}"
         )

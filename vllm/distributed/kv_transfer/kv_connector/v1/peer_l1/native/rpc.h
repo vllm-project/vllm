@@ -7,8 +7,8 @@
 #include <memory>
 
 namespace vllm::peer_l1 {
-// Confined to the calling thread's connection cache; never shared across RPCs
-// on different threads. A post-fork caller resets inherited descriptors.
+// Each calling thread caches its own connections and resets inherited
+// descriptors after fork.
 class TcpConnection {
  public:
   int fd = -1;
@@ -34,8 +34,8 @@ inline TcpConnection& connection(const char* endpoint) {
   return result;
 }
 
-// ABI result: nonnegative = reply words, -1 = unknown, -2 = changed owner
-// epoch. The caller blocks only until the common connect/send/receive deadline.
+// Return the reply size in words or an RPC failure code. Connect, send and
+// receive share a single deadline.
 inline int64_t rpc(const char* endpoint, Request request, const Key* keys,
                    int64_t* out, int timeout_ms, bool* owner_absent = nullptr) {
   SocketAddress addr;

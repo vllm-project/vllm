@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Describe rank-local KV placement and pair logical byte runs for both movers."""
+"""Map KV blocks to byte ranges in the source and destination allocations."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -30,7 +30,9 @@ class _Layer(NamedTuple):
 
 
 def cache_geometry(cache: KVCacheConfig) -> tuple[tuple[TensorGeometry, ...], ...]:
-    """Describe the transferable layers in each backing tensor."""
+    """Group the transferable device layers by cache group and record their byte
+    offsets and strides.
+    """
     groups: list[list[TensorGeometry]] = [[] for _ in cache.kv_cache_groups]
     names = {
         name: _Layer(group_id, ordinal, spec)
@@ -42,7 +44,7 @@ def cache_geometry(cache: KVCacheConfig) -> tuple[tuple[TensorGeometry, ...], ..
         if not any(name in names for name in tensor.layers):
             continue
         if any(name not in names for name in tensor.layers):
-            raise ValueError("Peer L1 KV tensor mixes transferable and private layers")
+            raise ValueError("peer L1: KV tensor mixes transferable and private layers")
         group, _, spec = names[tensor.layers[0]]
         if (
             tensor.host_resident
@@ -53,7 +55,7 @@ def cache_geometry(cache: KVCacheConfig) -> tuple[tuple[TensorGeometry, ...], ..
             )
         ):
             raise ValueError(
-                "Peer L1 KV tensor requires device layer views with one group and spec"
+                "peer L1: KV tensor requires device layer views with one group and spec"
             )
         _, heads, states, content = compute_layer_kv_cache_shape_bytes(spec, 1)
         groups[group].append(
@@ -67,7 +69,7 @@ def cache_geometry(cache: KVCacheConfig) -> tuple[tuple[TensorGeometry, ...], ..
             )
         )
     if sum(len(t.layers) for ts in groups for t in ts) != len(names):
-        raise ValueError("Peer L1 KV geometry does not cover all transferable layers")
+        raise ValueError("peer L1: KV geometry does not cover all transferable layers")
     return tuple(tuple(tensors) for tensors in groups)
 
 
@@ -85,9 +87,14 @@ def expand_geometry(
     rows: int,
     backing_bytes: int,
 ) -> tuple[tuple[Run, ...], ...]:
-    """Expand tensor geometry into byte runs and check each storage extent."""
+    """Return the contiguous runs of one page for each layer.
+
+    Check that every block fits in the backing allocation.
+    """
     if rows <= 0 or not 0 <= backing_bytes <= np.iinfo(np.int64).max:
-        raise ValueError("Peer L1 invalid KV backing size or block count")
+        raise ValueError(
+            "peer L1: expected a positive block count and a valid int64 backing size"
+        )
     result = []
     for tensors in groups:
         runs: list[Run] = []
@@ -101,7 +108,9 @@ def expand_geometry(
                 or tensor.offset < 0
                 or tensor.page_bytes < prod(tensor.shape)
             ):
-                raise ValueError("Peer L1 invalid KV tensor geometry")
+                raise ValueError(
+                    "peer L1: invalid layer shape, strides, offset, or page size"
+                )
             shape = (layers, rows, heads, states, content)
             strides = compute_layout_strides_from_shape(
                 shape, layout, (layer_stride, block_stride, None, None, None)
@@ -110,7 +119,7 @@ def expand_geometry(
             if not segments:
                 segments = ((0, tensor.page_bytes),)
             elif sum(size for _, size in segments) != tensor.page_bytes:
-                raise ValueError("Peer L1 KV runs do not cover the page")
+                raise ValueError("peer L1: KV runs do not cover the page")
 
             ordinals.extend(tensor.layers)
             runs.extend(
@@ -128,21 +137,21 @@ def expand_geometry(
         # Layer-outer runs own their full extents across all blocks.
         block_outer = layout.is_block_outermost
         if block_outer and len({run.stride for run in runs}) > 1:
-            raise ValueError("Peer L1 block-outer KV group mixes block strides")
+            raise ValueError("peer L1: block-outer KV group mixes block strides")
         intervals = []
         for run in runs:
             end = run.offset + run.size
             extent = end + (rows - 1) * run.stride
             if extent > backing_bytes:
-                raise ValueError("Peer L1 KV runs exceed the backing allocation")
+                raise ValueError("peer L1: KV runs exceed the backing allocation")
             if (end if block_outer else run.size) > run.stride:
-                raise ValueError("Peer L1 KV run exceeds its block stride")
+                raise ValueError("peer L1: KV run exceeds its block stride")
             intervals.append((run.offset, end if block_outer else extent))
         intervals.sort()
         if sorted(ordinals) != list(range(len(ordinals))):
-            raise ValueError("Peer L1 KV layer ordinals must be dense and unique")
+            raise ValueError("peer L1: KV layer ordinals must be dense and unique")
         if any(end > start for (_, end), (start, _) in zip(intervals, intervals[1:])):
-            raise ValueError("Peer L1 KV byte ranges overlap")
+            raise ValueError("peer L1: KV byte ranges overlap")
         result.append(tuple(sorted(runs)))
     return tuple(result)
 
@@ -170,7 +179,9 @@ class ByteRanges(NamedTuple):
         )
 
     def coalesce(self, limit: int | None = None) -> "ByteRanges":
-        """Merge contiguous ranges, then split any longer than `limit` bytes."""
+        """Merge ranges that are adjacent at both ends of the copy, then split them to
+        fit the byte limit.
+        """
         if not self.sizes.size:
             return self
         source, target, sizes = self
@@ -187,6 +198,7 @@ class ByteRanges(NamedTuple):
         if limit is not None and sizes.max() > limit:
             counts = (sizes - 1) // limit + 1
             starts = counts.cumsum() - counts
+            # Offset each split from the start of its original range.
             delta = (np.arange(counts.sum()) - np.repeat(starts, counts)) * limit
             return ByteRanges(
                 np.repeat(source, counts) + delta,
@@ -232,11 +244,11 @@ class RangePlan:
             len(source.geometry) != len(target.geometry)
             or source.layout != target.layout
         ):
-            raise ValueError("Peer L1 source and target KV geometry differ")
+            raise ValueError("peer L1: source and target KV geometry differ")
         groups = []
         for sources, targets in zip(expand(source), expand(target), strict=True):
             if len(sources) != len(targets):
-                raise ValueError("Peer L1 source and target KV runs differ")
+                raise ValueError("peer L1: source and target KV runs differ")
             pairs = []
             for src, dst in zip(sources, targets, strict=True):
                 if (
@@ -244,7 +256,9 @@ class RangePlan:
                     or src.run_index != dst.run_index
                     or src.size != dst.size
                 ):
-                    raise ValueError("Peer L1 source and target logical KV runs differ")
+                    raise ValueError(
+                        "peer L1: source and target logical KV runs differ"
+                    )
                 pairs.append(
                     _PairedRun(src.offset, dst.offset, src.stride, dst.stride, src.size)
                 )
@@ -275,13 +289,13 @@ class RangePlan:
             or np.any((target <= 0) | (target >= self.target_rows))
             or np.any((group_ids < 0) | (group_ids >= len(self.groups)))
         ):
-            raise ValueError("Peer L1 copy row is outside its memory session")
+            raise ValueError("peer L1: copy block ID is outside its memory session")
         ranges = []
         for group in np.unique(group_ids):
             mask = group_ids == group
             columns = self.groups[group]
             if not columns.size.size:
-                raise ValueError("Peer L1 copy group has no byte runs")
+                raise ValueError("peer L1: copy group has no byte runs")
             ranges.append(
                 ByteRanges(
                     (

@@ -55,11 +55,9 @@ class _PresenceBlockPool(BlockPool):
 
 
 class ExternalKVCacheLookup:
-    """Apply the core coordinator to a request-scoped residency provider.
+    """Use the cache coordinator to match local and peer blocks.
 
-    Group indices are the original configuration indices, including groups
-    that opt out of prefix caching. Local presence must be checked block by
-    block: sliding windows need not retain the entire local token prefix.
+    Sliding-window groups can retain blocks beyond the contiguous local prefix.
     """
 
     def __init__(
@@ -133,10 +131,9 @@ class ExternalKVCacheLookup:
         num_request_tokens: int | None = None,
         verified_full_groups: tuple[int, ...] = (),
     ) -> tuple[int, tuple[tuple[BlockHash | None, ...], ...]]:
-        """Return the absolute hit length and required hashes in table order.
+        """Return the hit length and required block hashes in table order.
 
-        `verified_full_groups` have every whole block through `max_length`.
-        Other layouts still run the coordinator's normal presence checks.
+        Verified full- attention groups already cover the prefix through max_length.
         """
         full_prefix_verified = (
             bool(verified_full_groups)

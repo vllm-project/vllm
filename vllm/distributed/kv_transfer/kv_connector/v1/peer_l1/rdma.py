@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Transport-independent registered reads with explicit DMA ownership."""
+"""Read registered peer KV memory on the worker I/O thread."""
 
 import queue
 import threading
@@ -32,22 +32,14 @@ logger = init_logger(__name__)
 _PROCESS_LIFETIME: list[object] = []
 
 
-# Poll promptly after a batch makes progress.
 _MIN_POLL_S = 0.00005
-# Bound the delay checking target fences and outstanding batches.
 _MAX_POLL_S = 0.001
-# Bound the number of model-thread reads awaiting submission.
 _WORK_QUEUE_SIZE = 128
-# Bound shutdown when a provider call stalls.
 _CLOSE_TIMEOUT_S = 0.1
 
 
 class RdmaReadSession:
-    """Execute one owner's reads on the worker process's RDMA I/O thread.
-
-    Revalidate the owner epoch, wait for target writes, then post within the
-    grant budget. Completion and DMA drain are reported separately.
-    """
+    """Post reads for one owner and track their completion on the RDMA I/O thread."""
 
     def __init__(
         self,
@@ -66,11 +58,6 @@ class RdmaReadSession:
     def run(
         self, read: AsyncRead, ready: Callable[[], bool], stop: threading.Event
     ) -> None:
-        """Run a receive to success or failure; may block in setup or provider calls.
-
-        `ready` must query the last target-write fence without blocking. A
-        partial post or timeout retains resources until DMA drain is proven.
-        """
         transport = self.transport
         max_bytes_per_post = min(
             transport.max_bytes_per_post, transport.max_outstanding_bytes
@@ -86,7 +73,7 @@ class RdmaReadSession:
                 read.job.blocks, min(transport.max_range_bytes, max_bytes_per_post)
             )
             if not segments.sizes.size:
-                raise ValueError("RDMA receive has no byte regions")
+                raise ValueError("peer L1: RDMA receive has no byte regions")
             # Queueing can span an owner restart. Revalidate its epoch before
             # posting through a cached memory registration into our targets.
             try:
@@ -98,7 +85,7 @@ class RdmaReadSession:
                 raise
             if msgspec.json.decode(hello, type=PeerMemory) != self.remote:
                 reason = ReadFailure.OWNER_CHANGED
-                raise ValueError("RDMA owner epoch or description changed")
+                raise ValueError("peer L1: RDMA owner epoch or description changed")
             while not ready():
                 if stop.is_set() or read.snapshot().terminal:
                     reason = ReadFailure.CANCELLED
@@ -167,7 +154,7 @@ class RdmaReadSession:
             success = True
         except Exception:
             logger.debug(
-                "Peer RDMA receive failed request=%s",
+                "peer L1: RDMA receive failed request=%s",
                 read.job.request_id,
                 exc_info=True,
             )
@@ -185,10 +172,9 @@ class RdmaReadSession:
 
 
 class RdmaReadMover:
-    """Register worker KV storage and serialize reads on a dedicated I/O thread.
+    """Register the KV allocation at worker startup and submit reads on the I/O thread.
 
-    Model-thread submit/retire hooks manage keep-alives; published registrations
-    and backing storage remain owned until process exit for unilateral reads.
+    Remote readers may still use the registration after shutdown.
     """
 
     def __init__(
@@ -211,7 +197,7 @@ class RdmaReadMover:
             )
             <= 0
         ):
-            raise ValueError("Peer RDMA transport limits must be positive")
+            raise ValueError("peer L1: RDMA transport limits must be positive")
         self.transport = transport(storage, peer_config.host)
         # Keep published registrations even if initialization or shutdown fails.
         _PROCESS_LIFETIME.append(self)
@@ -229,7 +215,9 @@ class RdmaReadMover:
         key = remote.endpoint, remote.epoch
         if key not in self._sessions:
             if remote.rdma_transport != self.transport.name:
-                raise ValueError("RDMA transport differs from the peer advertisement")
+                raise ValueError(
+                    "peer L1: RDMA transport differs from the peer advertisement"
+                )
             plan = RangePlan.pair(remote, self.local)
             self._sessions[key] = RdmaReadSession(
                 self.transport.open(remote.rdma),
@@ -241,7 +229,6 @@ class RdmaReadMover:
         return self._sessions[key]
 
     def submit(self, read: AsyncRead, ready: Callable[[], bool]) -> None:
-        """Queue without waiting; retain read resources until receive retirement."""
         self._reads[read.identity] = read
         try:
             self._work.put_nowait((read, ready))
@@ -249,7 +236,6 @@ class RdmaReadMover:
             read.cancel_unsubmitted(ReadFailure.QUEUE_FULL)
 
     def retire(self, identity: str) -> None:
-        """Drop a read keep-alive only after the caller has proved DMA is drained."""
         self._reads.pop(identity, None)
 
     def _run(self) -> None:
@@ -268,19 +254,18 @@ class RdmaReadMover:
                 continue
             try:
                 if read.job.memory is None:
-                    raise ValueError("RDMA receive lacks its owner descriptor")
+                    raise ValueError("peer L1: RDMA receive lacks its owner descriptor")
                 session = self._session(read.job.memory)
                 session.run(read, ready, self._stop)
             except Exception:
                 read.complete(False, drained=not read.submitted)
                 logger.debug(
-                    "Peer RDMA setup failed request=%s",
+                    "peer L1: RDMA setup failed request=%s",
                     read.job.request_id,
                     exc_info=True,
                 )
 
     def close(self) -> None:
-        """Bound the join; retain published memory and possibly active reads."""
         self._stop.set()
         with suppress(queue.Full):
             self._work.put_nowait(None)

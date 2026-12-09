@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Release-batch ordering and bounded retirement of redundant decode rows."""
+"""Choose eviction order for cached decode blocks."""
 
 from collections import OrderedDict
 from collections.abc import Callable
@@ -24,10 +24,8 @@ class _Idle:
 
 
 class DecodeCacheOrder:
-    """Prefer redundant decode rows for eviction on the scheduler thread.
-
-    Placement is advisory. Bounded maintenance and release-time pressure checks
-    preserve spare empty rows without altering the pool's lease protection.
+    """The scheduler moves free decode blocks towards eviction when a prefill peer has
+    another copy.
     """
 
     def __init__(
@@ -51,7 +49,6 @@ class DecodeCacheOrder:
         self.forget(block)
 
     def _has_spare_rows(self) -> bool:
-        """Whether at least `scan_blocks` empty rows lead the free queue."""
         leading = islice(
             self.pool.free_block_queue.iter_blocks_after(None), self.scan_blocks
         )
@@ -59,11 +56,6 @@ class DecodeCacheOrder:
         return empty >= self.scan_blocks
 
     def classify(self, blocks: list[KVCacheBlock]) -> list[bool]:
-        """Return front-placement flags for one newly free cached batch.
-
-        The pool calls this on its scheduler thread before inserting the batch.
-        Contended hints conservatively leave rows at their normal LRU position.
-        """
         # Rows freed within this step can restore empty headroom. Recheck
         # before moving cached rows ahead of those empty rows.
         if self._under_pressure and self._has_spare_rows():
@@ -100,7 +92,7 @@ class DecodeCacheOrder:
         return flags
 
     def scan(self) -> None:
-        """Move free candidates to the tail after their prefill copies disappear."""
+        """Move free candidates to the tail when their prefill copy disappears."""
         queue = self.pool.free_block_queue
         batch = list(islice(self._candidates.values(), self.scan_blocks))
         has_prefill_copy = (
@@ -131,7 +123,7 @@ class DecodeCacheOrder:
                 self._candidates.move_to_end(block.block_id)
 
     def finish_step(self) -> None:
-        """Bound withdrawal work and sample empty headroom for subsequent releases."""
+        """Scan candidates and check for empty blocks at the head of the free queue."""
         self.scan()
         self._under_pressure = not self._has_spare_rows()
 
