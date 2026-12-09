@@ -389,6 +389,34 @@ def test_pin_memory_noop_without_cuda(region):
         assert region._is_pinned is False
 
 
+def test_cleanup_logs_cuda_unregister_error_code(monkeypatch):
+    """A failed cudaHostUnregister reports the numeric code, not the raw
+    ctypes result object."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import (
+        ec_shared_region as esr,
+    )
+
+    r = _make_region()
+    fake_cudart = MagicMock()
+    fake_cudart.cudaHostRegister.return_value.value = 0
+    fake_cudart.cudaHostUnregister.return_value.value = 1
+    warning = MagicMock()
+    monkeypatch.setattr(esr.logger, "warning", warning)
+
+    try:
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.cudart", return_value=fake_cudart),
+        ):
+            r.pin_memory()
+            assert r._is_pinned is True
+            r.cleanup()
+    finally:
+        r.cleanup()
+
+    warning.assert_called_once_with("cudaHostUnregister failed (code=%d)", 1)
+
+
 # ── cleanup idempotency ───────────────────────────────────────────────────────
 
 
