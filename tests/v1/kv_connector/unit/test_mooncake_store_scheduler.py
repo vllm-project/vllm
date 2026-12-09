@@ -69,6 +69,17 @@ class _TestMooncakeStoreScheduler(MooncakeStoreScheduler):
     _store_coord: MooncakeStoreCoordinator
 
 
+def _recycle(pool: BlockPool, *block_ids: int) -> BlockPool:
+    """Allocate and free the slabs of `block_ids`, as earlier requests would
+    have, so a test can pin those blocks by ID."""
+    k = pool.blocks_per_slab
+    slab_ids = dict.fromkeys(i // k for i in block_ids)
+    ids = [i for s in slab_ids for i in range(s * k, (s + 1) * k)]
+    pool.claim(ids)
+    pool.free_blocks(pool.blocks[i] for i in ids)
+    return pool
+
+
 def _make_bare_scheduler(
     *,
     hash_block_size: int = 16,
@@ -100,7 +111,7 @@ def _make_bare_scheduler(
     pool = BlockPool(
         num_gpu_blocks=64, enable_caching=True, hash_block_size=hash_block_size
     )
-    scheduler._gpu_block_pools = (pool, pool)
+    scheduler._gpu_block_pools = (_recycle(pool, *range(1, 64)),) * 2
     scheduler._num_workers = 1
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
@@ -1808,7 +1819,7 @@ def test_store_job_pins_current_non_null_non_mamba_blocks(attention_blocks_per_s
     the groups' slabs hold different numbers of blocks."""
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
     mamba = scheduler._gpu_block_pools[1]
-    attention = mamba.new_group_pool(attention_blocks_per_slab)
+    attention = _recycle(mamba.new_group_pool(attention_blocks_per_slab), 7, 2, 6)
     scheduler._store_group_ids = (0, 1)
     scheduler.bind_gpu_block_pools((attention, mamba))
     request = SimpleNamespace(
@@ -2090,7 +2101,9 @@ def store_scheduler() -> MooncakeStoreScheduler:
     ):
         scheduler = MooncakeStoreScheduler(config, cache)
     pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
-    scheduler.bind_gpu_block_pools((pool,) * len(cache.kv_cache_groups))
+    scheduler.bind_gpu_block_pools(
+        (_recycle(pool, *range(1, 64)),) * len(cache.kv_cache_groups)
+    )
     return scheduler
 
 

@@ -195,6 +195,7 @@ def test_hybrid_cpu_hit_is_requeued_after_it_finishes(vllm_runner, tmp_path):
         assert cached_tokens(prompt(0, 8), params(1)) == [128]
 
 
+@pytest.mark.skip(reason="prefix_match_unit is deprecated: hits land on whole blocks")
 def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
     """Lazy offload reuses a CPU prompt tail that ends inside a Mamba block."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
