@@ -27,7 +27,7 @@ def _rms_norm_reference(
     return (output * weight.float()).to(input_tensor.dtype)
 
 
-@skip_if_not_cuda_alike
+@skip_unsupported
 @pytest.mark.parametrize("batch_size", [1, 4, 64, 300])
 @pytest.mark.parametrize("hidden_size", [512, 2048, 4096, 8192])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -303,7 +303,7 @@ def test_rms_norm_per_block_quant_batch_invariant(
     )
 
 
-@skip_if_not_cuda_alike
+@skip_unsupported
 @pytest.mark.parametrize("batch_size", [1, 16, 128])
 @pytest.mark.parametrize("seq_len", [1, 32, 512])
 @pytest.mark.parametrize("hidden_size", [2048, 4096])
@@ -343,7 +343,7 @@ def test_rms_norm_3d_input(
     )
 
 
-@skip_if_not_cuda_alike
+@skip_unsupported
 def test_rms_norm_numerical_stability(default_vllm_config):
     """Test RMS norm numerical stability with extreme values.
 
@@ -431,7 +431,7 @@ def test_rms_norm_formula(default_vllm_config):
     )
 
 
-@skip_if_not_cuda_alike
+@skip_unsupported
 @pytest.mark.parametrize("hidden_size", [128, 1024, 4096, 16384])
 def test_rms_norm_different_hidden_sizes(default_vllm_config, hidden_size: int):
     """Test RMS norm with various hidden sizes to ensure block size handling.
