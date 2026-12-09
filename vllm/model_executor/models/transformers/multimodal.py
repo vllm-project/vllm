@@ -137,11 +137,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     def _is_video_model(self) -> bool:
         if not hasattr(self.get_hf_processor(), "video_processor"):
             return False
-        try:
-            Base.check_version("5.18.0", "video inputs")
-        except ImportError as e:
-            logger.info_once("%s, so video inputs are disabled.", e)
-            return False
         num_frames = self._get_min_video_frames()
         side = _MIN_DUMMY_SIDE
         # TODO: Drop the except branch once every video processor can count, see
@@ -863,9 +858,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         itself is to process it by itself.
         """
         audios = mm_data.get("audio")
-        if not isinstance(audios, Iterable) or not audios:
+        if not isinstance(audios, Iterable):
             return
         audios = list(audios)
+        if not audios:
+            return
         tensors = {
             key: value
             for key in self._get_modality_field_names("audio")
@@ -1049,7 +1046,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
-        if not isinstance(images := mm_data.get("images"), Iterable) or not images:
+        if not isinstance(images := mm_data.get("images"), Iterable):
+            return None
+        images = list(images)
+        if not images:
             return None
         if mm_kwargs:
             Base.check_version("5.23.0", "per-request image processor kwargs")
@@ -1525,7 +1525,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
         # The flat `get_*_embeddings` return all items' rows in one tensor. Models
-        # without them (Transformers < 5.26) only have the `get_*_features`
+        # without them (Transformers < 5.27) only have the `get_*_features`
         names = (f"get_{modality}_embeddings", f"get_{modality}_features")
         return getattr_iter(self.model, names)
 

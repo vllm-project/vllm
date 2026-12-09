@@ -665,6 +665,18 @@ impl EngineCoreClient {
             .then_some(size)
     }
 
+    /// Return the tokens after each block that its prefix hash also covers, if
+    /// every engine hashes blocks and all report the same value.
+    pub fn num_hash_lookahead_tokens(&self) -> Option<u32> {
+        let tokens = (self.engines.iter())
+            .map(|engine| {
+                Some(engine.ready_response.prefix_hash_config.as_ref()?.num_lookahead_tokens)
+            })
+            .all_equal_value()
+            .ok()??;
+        u32::try_from(tokens).ok()
+    }
+
     /// Return the minimum engine-reported `max_model_len` across all engines.
     ///
     /// This is the auto-fitted value after KV cache profiling and may differ
