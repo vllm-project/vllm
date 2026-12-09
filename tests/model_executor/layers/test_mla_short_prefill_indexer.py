@@ -69,6 +69,7 @@ def test_sparse_attention_refreshes_batch_state_inside_eager_segment(
             torch.empty(1, 1, 1),
             torch.empty(1, 1, 1),
             torch.empty(1, 1),
+            MLA_LAYER,
         )
 
 
@@ -531,6 +532,7 @@ def test_deepseek_v32_dispatches_selected_mha(
         torch.empty(2, 1, 2),
         mqa_q,
         output,
+        MLA_LAYER,
     )
 
     expected_args = (
