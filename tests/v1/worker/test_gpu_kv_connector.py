@@ -377,6 +377,25 @@ def test_consecutive_sync_load_steps_name_their_own_reports(
     assert reports[2].finished_recving == {"async"}
 
 
+def test_next_output_names_a_lost_outputs_report(monkeypatch: pytest.MonkeyPatch):
+    """A step output may never reach the scheduler (dropped by fault recovery,
+    or a deferred step that is never sampled). The next output still names
+    that step's step-bound report, so the worker's stream does not stall."""
+    connector, channel = _connector_with_channel(monkeypatch)
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
+    backend.get_block_ids_with_load_errors.return_value = {7}
+    connector.post_forward(set())
+    backend.get_block_ids_with_load_errors.return_value = set()
+
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    kv_output = connector.post_forward(set())
+    assert kv_output is not None and kv_output.kv_report_fence == {0: 1}
+    [report] = channel.take(kv_output.kv_report_fence)
+    assert report.invalid_block_ids == {7}
+
+
 def test_poll_error_fails_next_step(monkeypatch: pytest.MonkeyPatch):
     connector, _ = _connector_with_channel(monkeypatch)
     backend = connector.kv_connector

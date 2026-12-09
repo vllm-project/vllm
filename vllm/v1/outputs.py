@@ -266,8 +266,9 @@ class KVConnectorOutput:
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
-    # Worker rank -> sequence number of the connector channel report that holds
-    # this step's transfer results; processed together with this output.
+    # Worker rank -> number of the last step-bound connector channel report the
+    # worker sent up to this step; every report up to it is processed with this
+    # output at the latest.
     kv_report_fence: dict[int, int] | None = None
 
     def is_empty(self):

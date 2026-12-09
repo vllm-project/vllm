@@ -753,13 +753,20 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, self._add_kv_reports(model_output)
-        )
+        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
+        """Pass a step's output to the scheduler. Every step output goes through
+        here, so that KV transfer reports are processed with it."""
+        return self.scheduler.update_from_output(
+            scheduler_output, self._add_kv_reports(model_output)
+        )
 
     def _add_kv_reports(self, model_output: ModelRunnerOutput) -> ModelRunnerOutput:
         """Add the KV transfer reports received from workers to a step's
@@ -904,9 +911,7 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, self._add_kv_reports(model_output)
-        )
+        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 

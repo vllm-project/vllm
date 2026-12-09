@@ -5,9 +5,11 @@ connector to its scheduler half, outside of step outputs.
 
 Each worker's reports form one stream, numbered in the order they are sent,
 and are applied in that order. A step-bound report belongs to one step: it is
-applied with that step's output, which names it in its fence, and the worker's
-later reports wait for it. Every other report is applied with the first step
-output processed after it arrives.
+applied with that step's output, and the worker's later reports wait for it.
+Every other report is applied with the first step output processed after it
+arrives. A step output's fence names, per worker, the last step-bound report
+sent up to its step, so an output that never reaches the scheduler delays its
+reports only until the next output.
 
 Each worker binds a ROUTER socket that sends only to the engine core's
 routing id, and the engine core connects one DEALER socket with that id to the

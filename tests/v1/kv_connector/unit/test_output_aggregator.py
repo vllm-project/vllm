@@ -391,6 +391,22 @@ def test_channel_reports_and_step_outputs_count_together():
     assert aggregator.combine([KVConnectorOutput()]).finished_recving is None
 
 
+def test_salvaged_outputs_join_the_next_step_output():
+    """Outputs salvaged from a failed step carry per-step fields and the fence
+    of their step, which only a step output carries on; reports from the
+    connector channel leave them to the next step output."""
+    aggregator = KVOutputAggregator(expected_finished_count=1)
+    aggregator.ft_defer_kv_connector_outputs(
+        [KVConnectorOutput(mrope_position_deltas={"req": 2}, kv_report_fence={0: 3})]
+    )
+    aggregator.combine([KVConnectorOutput(finished_recving={"other"})])
+
+    step = aggregator.aggregate([DummyModelRunnerOutput()])
+    assert step is not None
+    assert step.kv_connector_output.mrope_position_deltas == {"req": 2}
+    assert step.kv_connector_output.kv_report_fence == {0: 3}
+
+
 def test_aggregate_collects_every_workers_fence():
     aggregator = KVOutputAggregator(expected_finished_count=2)
     output0, output1 = DummyModelRunnerOutput(), DummyModelRunnerOutput()

@@ -137,10 +137,11 @@ class ActiveKVConnector(KVConnector):
         # they are found.
         self._channel: KVConnectorChannelSender | None = None
         self._polls = self.kv_connector.supports_transfer_polling
-        # Steps reported by post_forward(), and the last one whose report is
-        # step-bound.
+        # Steps reported by post_forward(), the last one whose report is
+        # step-bound, and the fence of the last step-bound report sent.
         self._num_steps = 0
         self._last_bound_step = 0
+        self._fence: dict[int, int] | None = None
         self._has_sync_loads = False
         # The results of a step's sync loads are reported by its post_forward().
         self._polls_paused = False
@@ -254,7 +255,10 @@ class ActiveKVConnector(KVConnector):
                 fence = self._channel.send(report, step_bound)
                 if step_bound:
                     self._last_bound_step = self._num_steps
-                    output.kv_report_fence = fence
+                    self._fence = fence
+            # Every output names the last step-bound report sent so far, so an
+            # output that never reaches the scheduler holds up no report.
+            output.kv_report_fence = self._fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
         if self._mrope_position_deltas:
@@ -340,10 +344,10 @@ class ActiveKVConnector(KVConnector):
             return
         step_bound = self._last_bound_step <= step
         if (fence := self.poll(step_bound)) is not None and step_bound:
+            self._fence = fence
             if output.kv_connector_output is None:
                 output.kv_connector_output = KVConnectorOutput()
-            kv_output = output.kv_connector_output
-            kv_output.kv_report_fence = (kv_output.kv_report_fence or {}) | fence
+            output.kv_connector_output.kv_report_fence = fence
 
     def _get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorOutput:
         results = self.kv_connector.get_transfer_results(finished_req_ids)

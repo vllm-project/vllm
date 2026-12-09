@@ -7,8 +7,17 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
+from vllm.config import ParallelConfig
+from vllm.distributed.kv_transfer.kv_connector.channel import (
+    KVConnectorChannelReceiver,
+    KVConnectorChannelSender,
+)
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    KVConnectorOutput,
+    KVOutputAggregator,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -28,12 +37,19 @@ def _done_future(result=None, exception=None) -> Future:
     return future
 
 
-def _make_sentinel(batch_queue: deque) -> tuple[EngineCoreSentinel, MagicMock]:
-    scheduler = MagicMock()
-    sentinel = EngineCoreSentinel.__new__(EngineCoreSentinel)
-    sentinel.engine = SimpleNamespace(
-        batch_queue=batch_queue, scheduler=scheduler, deferred_step=None
+def _make_sentinel(
+    batch_queue: deque, kv_channel: KVConnectorChannelReceiver | None = None
+) -> tuple[EngineCoreSentinel, MagicMock]:
+    engine = EngineCore.__new__(EngineCore)
+    engine.batch_queue = batch_queue
+    engine.scheduler = scheduler = MagicMock()
+    engine.deferred_step = None
+    engine.kv_channel = kv_channel
+    engine.model_executor = SimpleNamespace(
+        kv_output_aggregator=KVOutputAggregator(expected_finished_count=1)
     )
+    sentinel = EngineCoreSentinel.__new__(EngineCoreSentinel)
+    sentinel.engine = engine
     return sentinel, scheduler
 
 
@@ -51,6 +67,27 @@ def test_drain_batch_queue_surfaces_kv_connector_output():
     assert isinstance(sched_output, SchedulerOutput)
     assert sched_output.num_scheduled_tokens == {}
     assert model_output.kv_connector_output is kv_output
+
+
+def test_drain_batch_queue_applies_the_reports_its_outputs_name():
+    """Workers send transfer results through the connector channel and a step
+    output only names them; the drain must apply them like a step does."""
+    engine_id = b"engine-core"
+    sender = KVConnectorChannelSender(
+        SimpleNamespace(parallel_config=ParallelConfig()), 0, engine_id
+    )
+    kv_channel = KVConnectorChannelReceiver([sender.address], engine_id)
+    fence = sender.send(KVConnectorOutput(finished_sending={"req1"}), step_bound=True)
+    kv_output = KVConnectorOutput(kv_report_fence=fence)
+    batch_queue = deque([(_done_future(_model_output(kv_output)), None, None)])
+    sentinel, scheduler = _make_sentinel(batch_queue, kv_channel)
+
+    sentinel._drain_batch_queue()
+
+    _, model_output = scheduler.update_from_output.call_args[0]
+    assert model_output.kv_connector_output.finished_sending == {"req1"}
+    kv_channel.close()
+    sender.close()
 
 
 def test_drain_batch_queue_drops_failures_and_empty_outputs():

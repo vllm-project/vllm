@@ -7,7 +7,6 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -155,7 +154,10 @@ class KVOutputAggregator:
         output = outputs[output_rank]
         if not output:
             return None
-        kv_outputs = []
+        # Outputs salvaged from a failed step join this step's outputs, so that
+        # their transfer progress isn't lost.
+        kv_outputs: list[KVConnectorOutput | None] = [*self._salvaged_outputs]
+        self._salvaged_outputs = []
         for o in outputs:
             assert o is not None
             kv_outputs.append(o.kv_connector_output)
@@ -194,11 +196,7 @@ class KVOutputAggregator:
         mrope_position_deltas: dict[str, int] = {}
         kv_report_fence: dict[int, int] = {}
 
-        salvaged, self._salvaged_outputs = self._salvaged_outputs, []
-
-        # Salvaged outputs from failed workers join this round so their
-        # transfer progress isn't lost.
-        for kv_output in chain(salvaged, kv_outputs):
+        for kv_output in kv_outputs:
             if not kv_output:
                 continue
             # Allow the worker to dynamically update the expected number of
