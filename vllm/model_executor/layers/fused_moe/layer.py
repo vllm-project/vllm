@@ -400,6 +400,7 @@ def FusedMoEFactory(
         max_num_tokens=max_num_batched_tokens,
         elastic_ep_max_dp_size=vllm_config.parallel_config.elastic_ep_max_dp_size,
         has_bias=has_bias,
+        apply_router_weight_on_input=apply_router_weight_on_input,
         is_lora_enabled=is_lora_enabled,
         shared_expert_prefix=shared_expert_prefix,
         activation=moe_activation,
