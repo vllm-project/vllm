@@ -90,6 +90,20 @@ impl EngineCoreStreamDelivery {
             Self::Many(outputs) => Either::Right(outputs.iter()),
         }
     }
+
+    /// Cut every output's sample logprobs rows to their first `width` entries.
+    fn cut_sample_logprobs(&mut self, width: usize) {
+        let outputs = match self {
+            Self::One(output) => std::slice::from_mut(output),
+            Self::Many(outputs) => outputs.as_mut_slice(),
+        };
+        for logprobs in outputs.iter_mut().filter_map(|output| output.output.new_logprobs.as_mut())
+        {
+            for position in &mut logprobs.positions {
+                position.entries.truncate(width);
+            }
+        }
+    }
 }
 
 impl IntoIterator for EngineCoreStreamDelivery {
@@ -111,9 +125,15 @@ impl IntoIterator for EngineCoreStreamDelivery {
 /// output `request_id` matches the originating `add_request()` call. Normal
 /// request completion is expected to include a final output object whose
 /// `finish_reason` is non-`None`.
+///
+/// The engine fills every sample logprobs row to the widest request in its
+/// batch; the stream cuts each row to the entries this request asked for, as
+/// Python's `LogprobsProcessor` does.
 pub struct EngineCoreOutputStream {
     request_id: String,
     engine_index: u32,
+    /// See [`crate::protocol::sampling::EngineCoreSamplingParams::sample_logprobs_width`].
+    sample_logprobs_width: Option<usize>,
     abort_tx: mpsc::UnboundedSender<AbortRequest>,
     state: State,
     rx: OutputReceiver,
@@ -123,12 +143,14 @@ impl EngineCoreOutputStream {
     pub(crate) fn new(
         request_id: String,
         engine_index: u32,
+        sample_logprobs_width: Option<usize>,
         abort_tx: mpsc::UnboundedSender<AbortRequest>,
         rx: OutputReceiver,
     ) -> Self {
         Self {
             request_id,
             engine_index,
+            sample_logprobs_width,
             abort_tx,
             state: State::Running,
             rx,
@@ -167,9 +189,12 @@ impl Stream for EngineCoreOutputStream {
 
         match Pin::new(&mut self.rx).poll_recv(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(item)) => {
-                match &item {
+            Poll::Ready(Some(mut item)) => {
+                match &mut item {
                     Ok(delivery) => {
+                        if let Some(width) = self.sample_logprobs_width {
+                            delivery.cut_sample_logprobs(width);
+                        }
                         // If the output indicates the request is finished, mark the stream as
                         // terminated with cleanly-finished state and expect no more outputs to
                         // come. Only the last output of a delivery can be terminal.
