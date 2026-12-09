@@ -2278,9 +2278,12 @@ class KananaVDecideStrategy(ReadStrategy):
         )
         self.show_criteria = hf_config.show_criteria
         # --hf-overrides.decision_max_options raises it for a server.
-        self.max_options = int(
-            getattr(hf_config, "decision_max_options", self.MAX_OPTIONS)
-        )
+        self.max_options = getattr(hf_config, "decision_max_options", self.MAX_OPTIONS)
+        if type(self.max_options) is not int or self.max_options < 2:
+            raise ValueError(
+                "decision_max_options must be an integer of at least 2, "
+                f"not {self.max_options!r}"
+            )
         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
         if model_config.supports_multimodal_inputs:
             self.modalities = frozenset({"image"})

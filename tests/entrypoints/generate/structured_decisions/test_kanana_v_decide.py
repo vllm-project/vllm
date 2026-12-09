@@ -363,6 +363,12 @@ def test_max_options_follows_the_config(tokenizer):
     assert strategy.limits().max_options == 4096
 
 
+@pytest.mark.parametrize("value", [0, 1, -5, "4096", 4096.0, True, [4096]])
+def test_max_options_must_be_an_integer_of_at_least_two(tokenizer, value):
+    with pytest.raises(ValueError, match="decision_max_options"):
+        make_strategy(tokenizer, decision_max_options=value)
+
+
 def test_long_choices_are_not_listed(tokenizer):
     strategy = make_strategy(tokenizer)
     for n, listed in ((255, True), (256, False)):
@@ -549,14 +555,16 @@ async def test_reads_in_flight_are_bounded(tokenizer, embedding):
 @pytest.mark.asyncio
 async def test_a_failed_read_cancels_the_waiting_reads(tokenizer, embedding):
     started = 0
+    gate = asyncio.Event()
 
     async def encode(prompt, params, request_id, **kwargs):
         nonlocal started
         started += 1
-        first = started == 1
-        await asyncio.sleep(0)
-        if first:
+        if started == 1:
+            while started < 2:
+                await asyncio.sleep(0)
             raise ValueError("engine error")
+        await gate.wait()
         async for output in embedding(prompt, params, request_id, **kwargs):
             yield output
 
@@ -565,9 +573,10 @@ async def test_a_failed_read_cancels_the_waiting_reads(tokenizer, embedding):
     q = question("choice", "Which?", {f"o{i}": None for i in range(20)})
     with pytest.raises(ValueError, match="engine error"):
         await read(strategy, [q])
+    gate.set()
     for _ in range(5):
         await asyncio.sleep(0)
-    assert started < 10
+    assert started == 2
 
 
 @pytest.mark.asyncio
