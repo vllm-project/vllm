@@ -1212,7 +1212,7 @@ class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
             num_tokens = int(grid_thw.prod()) // merge_length
 
             # EVS-specific code
-            video_pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate
+            video_pruning_rate = self.info.ctx.get_mm_config().get_video_pruning_rate()
             if (
                 modality == "video"
                 and video_pruning_rate is not None
@@ -1381,7 +1381,7 @@ class Qwen2_5_VLForConditionalGeneration(
         self.model_config = vllm_config.model_config
         self.vllm_config = vllm_config
         self.multimodal_config = multimodal_config
-        self.video_pruning_rate = multimodal_config.video_pruning_rate
+        self.video_pruning_rate = multimodal_config.get_video_pruning_rate()
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )

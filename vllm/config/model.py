@@ -493,9 +493,8 @@ class ModelConfig:
     mm_encoder_fp8_scale_save_every_wrap: InitVar[bool | None] = None
     interleave_mm_strings: InitVar[bool | None] = None
     skip_mm_profiling: InitVar[bool | None] = None
-    image_pruning_rate: InitVar[float | None] = None
-    video_pruning_rate: InitVar[float | None] = None
-    video_pruning_method: InitVar[str | None] = None
+    vision_pruning_rate: InitVar[float | None] = None
+    vision_pruning_method: InitVar[str | None] = None
     mm_tensor_ipc: InitVar[MMTensorIPC] = None
     mm_ipc_gpu_memory_gb: InitVar[float | None] = None
     mm_device_do_normalize: InitVar[bool | None] = None
@@ -641,9 +640,8 @@ class ModelConfig:
         mm_encoder_fp8_scale_save_every_wrap: bool | None,
         interleave_mm_strings: bool | None,
         skip_mm_profiling: bool | None,
-        image_pruning_rate: float | None,
-        video_pruning_rate: float | None,
-        video_pruning_method: str | None,
+        vision_pruning_rate: float | None,
+        vision_pruning_method: str | None,
         mm_tensor_ipc: MMTensorIPC,
         mm_ipc_gpu_memory_gb: float | None,
         mm_device_do_normalize: bool | None,
@@ -961,9 +959,8 @@ class ModelConfig:
                 ),
                 interleave_mm_strings=interleave_mm_strings,
                 skip_mm_profiling=skip_mm_profiling,
-                image_pruning_rate=image_pruning_rate,
-                video_pruning_rate=video_pruning_rate,
-                video_pruning_method=video_pruning_method,
+                vision_pruning_rate=vision_pruning_rate,
+                vision_pruning_method=vision_pruning_method,
                 mm_tensor_ipc=mm_tensor_ipc,
                 mm_ipc_gpu_memory_gb=mm_ipc_gpu_memory_gb,
                 mm_device_do_normalize=self._resolve_mm_device_do_normalize(
@@ -977,22 +974,30 @@ class ModelConfig:
 
             self.multimodal_config = MultiModalConfig(**mm_config_kwargs)
 
-            pruning_spec = self.multimodal_config.get_video_pruning_spec()
-            supported_pruning = self._model_info.supported_video_pruning_methods
-            if pruning_spec is not None and pruning_spec[0] not in supported_pruning:
-                raise ValueError(
-                    f"Video pruning method '{pruning_spec[0]}' is not "
-                    f"supported by {self._model_info.architecture} "
-                    f"(supported methods: {supported_pruning or 'none'})."
-                )
-
-            if self.multimodal_config.is_image_pruning_enabled() and not (
-                self._model_info.supports_image_pruning
-            ):
-                raise ValueError(
-                    f"Image pruning (--image-pruning-rate) is not supported "
-                    f"by {self._model_info.architecture}."
-                )
+            pruning_spec = self.multimodal_config.get_vision_pruning_spec()
+            if pruning_spec is not None:
+                method, _ = pruning_spec
+                supported_video = self._model_info.supported_video_pruning_methods
+                supported_image = self._model_info.supported_image_pruning_methods
+                if method not in supported_video and method not in supported_image:
+                    raise ValueError(
+                        f"Vision pruning method '{method}' is not supported "
+                        f"by {self._model_info.architecture} "
+                        f"(supported video methods: {supported_video or '()'}, "
+                        f"supported image methods: {supported_image or '()'})."
+                    )
+                if method in supported_video and method not in supported_image:
+                    logger.warning(
+                        "Vision pruning method '%s' prunes video tokens only; "
+                        "image inputs will NOT be pruned.",
+                        method,
+                    )
+                elif method in supported_image and method not in supported_video:
+                    logger.info(
+                        "Vision pruning method '%s' prunes image tokens only; "
+                        "video inputs will NOT be pruned.",
+                        method,
+                    )
 
             if (
                 self.renderer_num_workers > 1

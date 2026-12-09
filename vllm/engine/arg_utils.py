@@ -681,9 +681,13 @@ class EngineArgs:
     io_processor_plugin: str | None = None
     renderer_num_workers: int | None = None
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
-    image_pruning_rate: float | None = MultiModalConfig.image_pruning_rate
-    video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
-    video_pruning_method: str = MultiModalConfig.video_pruning_method
+    vision_pruning_rate: float | None = MultiModalConfig.vision_pruning_rate
+    vision_pruning_method: str = MultiModalConfig.vision_pruning_method
+    # Deprecated pruning flags, mapped onto the vision pruning fields in
+    # create_engine_config; do not combine them with the --vision-pruning-* flags.
+    image_pruning_rate: float | None = None
+    video_pruning_rate: float | None = None
+    video_pruning_method: str | None = None
     mm_tensor_ipc: MMTensorIPC = MultiModalConfig.mm_tensor_ipc
     mm_processor_device: MMProcessorDevice = "auto"
     mm_ipc_gpu_memory_gb: float = MultiModalConfig.mm_ipc_gpu_memory_gb
@@ -1607,14 +1611,32 @@ class EngineArgs:
         )
 
         multimodal_group.add_argument(
-            "--image-pruning-rate", **multimodal_kwargs["image_pruning_rate"]
+            "--vision-pruning-rate", **multimodal_kwargs["vision_pruning_rate"]
         )
         multimodal_group.add_argument(
-            "--video-pruning-rate", **multimodal_kwargs["video_pruning_rate"]
+            "--vision-pruning-method",
+            **multimodal_kwargs["vision_pruning_method"],
+        )
+        # Deprecated vision pruning flags, superseded by --vision-pruning-rate
+        # and --vision-pruning-method above.
+        multimodal_group.add_argument(
+            "--image-pruning-rate",
+            type=float,
+            default=None,
+            help="[DEPRECATED] Use --vision-pruning-rate with "
+            "--vision-pruning-method rate instead.",
+        )
+        multimodal_group.add_argument(
+            "--video-pruning-rate",
+            type=float,
+            default=None,
+            help="[DEPRECATED] Use --vision-pruning-rate instead.",
         )
         multimodal_group.add_argument(
             "--video-pruning-method",
-            **multimodal_kwargs["video_pruning_method"],
+            type=str,
+            default=None,
+            help="[DEPRECATED] Use --vision-pruning-method instead.",
         )
         multimodal_group.add_argument(
             "--mm-tensor-ipc", **multimodal_kwargs["mm_tensor_ipc"]
@@ -2076,6 +2098,45 @@ class EngineArgs:
         )
         return engine_args
 
+    def _resolve_vision_pruning_args(self) -> tuple[float | None, str]:
+        """Map deprecated pruning flags onto the unified vision pruning fields.
+
+        Returns `(vision_pruning_rate, vision_pruning_method)` for ModelConfig.
+        """
+        vision_pruning_rate = self.vision_pruning_rate
+        vision_pruning_method = self.vision_pruning_method
+
+        if self.image_pruning_rate is not None:
+            logger.warning_once(
+                "--image-pruning-rate is deprecated; use --vision-pruning-rate "
+                "with --vision-pruning-method rate instead."
+            )
+            if self.video_pruning_rate is not None:
+                raise ValueError(
+                    "Pass at most one of --image-pruning-rate and "
+                    "--video-pruning-rate; prefer --vision-pruning-rate."
+                )
+            if vision_pruning_rate is None:
+                vision_pruning_rate = self.image_pruning_rate
+                if vision_pruning_method == "evs":
+                    vision_pruning_method = "rate"
+
+        if self.video_pruning_rate is not None:
+            logger.warning_once(
+                "--video-pruning-rate is deprecated; use --vision-pruning-rate."
+            )
+            if vision_pruning_rate is None:
+                vision_pruning_rate = self.video_pruning_rate
+
+        if self.video_pruning_method is not None:
+            logger.warning_once(
+                "--video-pruning-method is deprecated; use "
+                "--vision-pruning-method."
+            )
+            vision_pruning_method = self.video_pruning_method
+
+        return vision_pruning_rate, vision_pruning_method
+
     def create_model_config(self) -> ModelConfig:
         if not envs.VLLM_ENABLE_V1_MULTIPROCESSING:
             logger.warning(
@@ -2085,6 +2146,10 @@ class EngineArgs:
                 "launched vLLM.",
                 self.seed,
             )
+
+        vision_pruning_rate, vision_pruning_method = (
+            self._resolve_vision_pruning_args()
+        )
 
         return ModelConfig(
             model=self.model,
@@ -2155,9 +2220,8 @@ class EngineArgs:
             checkpoint_prepare_on_startup=self.checkpoint_prepare_on_startup,
             model_impl=self.model_impl,
             logits_processors=self.logits_processors,
-            image_pruning_rate=self.image_pruning_rate,
-            video_pruning_rate=self.video_pruning_rate,
-            video_pruning_method=self.video_pruning_method,
+            vision_pruning_rate=vision_pruning_rate,
+            vision_pruning_method=vision_pruning_method,
             mm_tensor_ipc=self.mm_tensor_ipc,
             mm_ipc_gpu_memory_gb=self.mm_ipc_gpu_memory_gb,
             mm_device_do_normalize=self.mm_device_do_normalize,

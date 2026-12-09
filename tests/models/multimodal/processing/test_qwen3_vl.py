@@ -321,15 +321,18 @@ def test_processor_multi_video(
 
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])
-@pytest.mark.parametrize("image_pruning_rate", [0.5, 0.75])
+@pytest.mark.parametrize("vision_pruning_rate", [0.5, 0.75])
 def test_processor_image_pruning_reduces_placeholders(
     model_id: str,
-    image_pruning_rate: float,
+    vision_pruning_rate: float,
 ) -> None:
     """RATE image pruning shrinks image placeholders to the retained count."""
     ctx = build_model_context(
         model_id,
-        model_config_kwargs={"image_pruning_rate": image_pruning_rate},
+        model_config_kwargs={
+            "vision_pruning_rate": vision_pruning_rate,
+            "vision_pruning_method": "rate",
+        },
         limit_mm_per_prompt={"image": 1, "video": 0},
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
@@ -349,10 +352,10 @@ def test_processor_image_pruning_reduces_placeholders(
 
     image_phs = processed["mm_placeholders"]["image"]
     assert len(image_phs) == 1
-    expected = rate_retained_tokens_count(full_tokens, image_pruning_rate)
+    expected = rate_retained_tokens_count(full_tokens, vision_pruning_rate)
     assert image_phs[0].length == expected, (
         f"Expected {expected} placeholder tokens for pruning rate "
-        f"{image_pruning_rate}, got {image_phs[0].length}"
+        f"{vision_pruning_rate}, got {image_phs[0].length}"
     )
     assert expected < full_tokens
 

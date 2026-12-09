@@ -73,12 +73,12 @@ def max_logprob_gap(miss: CompletionOutput, hit: CompletionOutput) -> float:
     current_platform.is_cpu(), reason="Video pruning is not tested on CPU"
 )
 @pytest.mark.parametrize(
-    "video_pruning_method,video_pruning_rate",
+    "vision_pruning_method,vision_pruning_rate",
     [("evs", 0.0), ("evs", 0.5), ("vidcom2", 0.5)],
     ids=["unpruned", "evs-0.5", "vidcom2-0.5"],
 )
 def test_qwen3_vl_pruned_video_prefix_cache_hit(
-    vllm_runner, video_assets, video_pruning_method: str, video_pruning_rate: float
+    vllm_runner, video_assets, vision_pruning_method: str, vision_pruning_rate: float
 ) -> None:
     """A prompt whose whole video is a prefix cache hit must score like the cache
     miss: the positions of the text after a pruned video do not depend on whether
@@ -100,8 +100,8 @@ def test_qwen3_vl_pruned_video_prefix_cache_hit(
         dtype="bfloat16",
         max_model_len=8192,
         limit_mm_per_prompt={"video": 1},
-        video_pruning_rate=video_pruning_rate,
-        video_pruning_method=video_pruning_method,
+        vision_pruning_rate=vision_pruning_rate,
+        vision_pruning_method=vision_pruning_method,
         enable_prefix_caching=True,
     ) as vllm_model:
         inputs = vllm_model.get_inputs([prompt], videos=[video])
@@ -153,7 +153,7 @@ def test_encoder_only_matches_full_model_for_pruned_video(vllm_runner, monkeypat
         with vllm_runner(
             MODEL,
             mm_encoder_only=mm_encoder_only,
-            video_pruning_rate=0.5,
+            vision_pruning_rate=0.5,
             max_model_len=4096,
             limit_mm_per_prompt={"image": 0, "video": 1},
         ) as model:

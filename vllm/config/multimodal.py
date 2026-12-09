@@ -314,7 +314,11 @@ class MultiModalDummyOptions(dict[str, BaseDummyOptions]):
 
 MMEncoderTPMode = Literal["weights", "data"]
 MMCacheType = Literal["shm", "lru"]
-VideoPruningMethod = Literal["evs", "vidcom2"]
+VisionPruningMethod = Literal["evs", "vidcom2", "rate"]
+# Methods keyed by the modality they apply to. A method only touches the
+# modalities listed here; inputs of other modalities are left unpruned.
+VIDEO_PRUNING_METHODS: tuple[VisionPruningMethod, ...] = ("evs", "vidcom2")
+IMAGE_PRUNING_METHODS: tuple[VisionPruningMethod, ...] = ("rate",)
 MMTensorIPC = Literal["direct_rpc", "torch_shm"]
 MMHasherAlgorithm = Literal["blake3", "sha256", "sha512"]
 MMProcessorDevice: TypeAlias = str
@@ -466,20 +470,19 @@ class MultiModalConfig:
     This reduces engine startup time but shifts the responsibility to users for
     estimating the peak memory usage of the activation of multimodal encoder and
     embedding cache."""
-    image_pruning_rate: float | None = Field(default=None, ge=0.0, lt=1.0)
-    """Fraction of image tokens to prune from each image via Redundancy-Aware
-    Token Eviction (RATE). Value sits in range [0;1); pruning is enabled when
-    it is greater than 0.
+    vision_pruning_rate: float | None = Field(default=None, ge=0.0, lt=1.0)
+    """Fraction of vision tokens to prune from each image or video. Value sits
+    in range [0;1); pruning is enabled when it is greater than 0. Which
+    modalities are actually pruned depends on `vision_pruning_method`: a
+    method only prunes the modalities it supports and leaves the others
+    untouched.
     """
-    video_pruning_rate: float | None = Field(default=None, ge=0.0, lt=1.0)
-    """Fraction of video tokens to prune from each video. Value sits in range
-    [0;1); pruning is enabled when it is greater than 0. The pruning algorithm
-    is selected by `video_pruning_method`.
-    """
-    video_pruning_method: VideoPruningMethod = "evs"
-    """Video token pruning algorithm applied when `video_pruning_rate` > 0:
-    - "evs": Efficient Video Sampling.
-    - "vidcom2": Video Compression Commander.
+    vision_pruning_method: VisionPruningMethod = "evs"
+    """Vision token pruning algorithm applied when `vision_pruning_rate` > 0:
+    - "evs": Efficient Video Sampling (video only).
+    - "vidcom2": Video Compression Commander (video only, Qwen3-VL family).
+    - "rate": Redundancy-Aware Token Eviction (image only; video support is
+      planned).
     """
     mm_tensor_ipc: MMTensorIPC = "direct_rpc"
     """IPC (inter-process communication) method for multimodal tensors.
@@ -736,9 +739,8 @@ class MultiModalConfig:
             "mm_encoder_fp8_scale_save_margin",
             "interleave_mm_strings",
             "skip_mm_profiling",
-            "video_pruning_rate",
-            "video_pruning_method",
-            "image_pruning_rate",
+            "vision_pruning_rate",
+            "vision_pruning_method",
             "mm_tensor_ipc",
             "allow_missing_mm_embeddings",
             "mm_ipc_gpu_memory_gb",
@@ -811,16 +813,66 @@ class MultiModalConfig:
         )
 
     def is_multimodal_pruning_enabled(self):
-        return self.is_image_pruning_enabled() or (
-            self.get_video_pruning_spec() is not None
-        )
+        return self.get_vision_pruning_spec() is not None
 
-    def is_image_pruning_enabled(self):
-        return self.image_pruning_rate is not None and self.image_pruning_rate > 0
+    def get_video_pruning_rate(self) -> float | None:
+        """Return the pruning rate when a video-only method is active.
 
-    def get_video_pruning_spec(self) -> tuple[VideoPruningMethod, float] | None:
-        """Return `(method, rate)` when video pruning is enabled, else None.
-        `rate` is the fraction of video tokens to prune."""
-        if self.video_pruning_rate is not None and self.video_pruning_rate > 0:
-            return (self.video_pruning_method, float(self.video_pruning_rate))
+        Video-only models use this so that image-only methods (e.g. "rate")
+        leave video inputs untouched.
+        """
+        spec = self.get_vision_pruning_spec()
+        if spec is not None and spec[0] in VIDEO_PRUNING_METHODS:
+            return spec[1]
         return None
+
+    def get_vision_pruning_spec(self) -> tuple[VisionPruningMethod, float] | None:
+        """Return `(method, rate)` when vision pruning is enabled, else None.
+
+        `rate` is the fraction of vision tokens to prune. The method may only
+        apply to a subset of modalities; callers must check the method against
+        `VIDEO_PRUNING_METHODS` / `IMAGE_PRUNING_METHODS` before using it for a
+        given modality.
+        """
+        if self.vision_pruning_rate is not None and self.vision_pruning_rate > 0:
+            return (self.vision_pruning_method, float(self.vision_pruning_rate))
+        return None
+
+    # ------------------------------------------------------------------
+    # Deprecated field aliases, kept for backwards compatibility with the
+    # pre-unification API (`video_pruning_rate` / `video_pruning_method` /
+    # `image_pruning_rate`). Use `vision_pruning_rate` +
+    # `vision_pruning_method` (or `get_vision_pruning_spec`) instead.
+    # ------------------------------------------------------------------
+
+    @property
+    def video_pruning_rate(self) -> float | None:
+        logger.warning_once(
+            "video_pruning_rate is deprecated; use get_vision_pruning_spec().",
+        )
+        return self.get_video_pruning_rate()
+
+    @property
+    def video_pruning_method(self) -> VisionPruningMethod:
+        logger.warning_once(
+            "video_pruning_method is deprecated; use vision_pruning_method.",
+        )
+        return self.vision_pruning_method
+
+    @property
+    def image_pruning_rate(self) -> float | None:
+        logger.warning_once(
+            "image_pruning_rate is deprecated; use get_vision_pruning_spec().",
+        )
+        spec = self.get_vision_pruning_spec()
+        if spec is not None and spec[0] in IMAGE_PRUNING_METHODS:
+            return spec[1]
+        return None
+
+    def is_image_pruning_enabled(self) -> bool:
+        logger.warning_once(
+            "is_image_pruning_enabled is deprecated; check "
+            "get_vision_pruning_spec()[0] against IMAGE_PRUNING_METHODS.",
+        )
+        spec = self.get_vision_pruning_spec()
+        return spec is not None and spec[0] in IMAGE_PRUNING_METHODS
