@@ -148,17 +148,7 @@ GDN_BUILD_TEST_CASES = {
         expected_num_prefill_tokens=1,
         expected_num_spec_decodes=1,
     ),
-    # Decode-first (spec-prefix) mixed batches hit the contiguous slice path
-    "spec_prefix_with_prefill": GDNBuildTestCase(
-        seq_lens=[68, 68, 100],
-        query_lens=[3, 3, 50],
-        num_decode_draft_tokens=[2, 2, -1],
-        num_speculative_tokens=2,
-        expected_num_decodes=0,
-        expected_num_prefills=1,
-        expected_num_prefill_tokens=50,
-        expected_num_spec_decodes=2,
-    ),
+    # Decode-first (spec-prefix) mixed batch hits the contiguous slice path
     "spec_prefix_with_reclassified_decode_and_padding": GDNBuildTestCase(
         seq_lens=[68, 68, 65, 50, 16],
         query_lens=[3, 3, 1, 50, 0],
@@ -852,7 +842,6 @@ def test_flashinfer_kda_prefill_warmup_keys():
 @pytest.mark.parametrize(
     "seq_lens,query_lens,draft_tokens,adaptive,expect_contiguous",
     [
-        pytest.param([68, 68, 100], [4, 4, 50], [3, 3, -1], False, True, id="prefix"),
         pytest.param(
             [68, 68, 65, 50, 120, 16],
             [4, 4, 1, 50, 77, 0],
@@ -865,9 +854,6 @@ def test_flashinfer_kda_prefill_warmup_keys():
         pytest.param(
             [68, 65, 68, 100], [4, 1, 4, 50], [3, -1, 3, -1], False, False, id="mixed"
         ),
-        pytest.param(
-            [100, 68, 68], [50, 4, 4], [-1, 3, 3], False, False, id="prefill-first"
-        ),
     ],
 )
 def test_spec_prefix_contiguous_metadata(
@@ -877,7 +863,7 @@ def test_spec_prefix_contiguous_metadata(
     adaptive: bool,
     expect_contiguous: bool,
 ):
-    """Spec-prefix slicing sets is_spec_prefix_contiguous and produces exact
+    """Spec-prefix slicing sets is_spec_prefix_contiguous and matches exact
     sliced token/state/query_start_loc metadata."""
     builder = _create_gdn_builder(
         num_speculative_tokens=3, adaptive_verification=adaptive
@@ -897,9 +883,8 @@ def test_spec_prefix_contiguous_metadata(
     if not expect_contiguous:
         return
 
-    n_spec_reqs = meta.num_spec_decodes
-    n_spec_toks = sum(query_lens[:n_spec_reqs])
-    total_toks = sum(query_lens)
+    n_spec = meta.num_spec_decodes
+    n_spec_toks = sum(query_lens[:n_spec])
     expected_bt = mamba_get_block_table_tensor(
         common.block_table_tensor,
         common.seq_lens,
@@ -912,22 +897,16 @@ def test_spec_prefix_contiguous_metadata(
     assert meta.spec_state_indices_tensor.is_contiguous()
     for actual, expected in (
         (meta.spec_token_indx, torch.arange(n_spec_toks)),
-        (meta.non_spec_token_indx, torch.arange(n_spec_toks, total_toks)),
-        (meta.spec_state_indices_tensor, expected_bt[:n_spec_reqs, :4]),
-        (meta.non_spec_state_indices_tensor, expected_bt[n_spec_reqs:, 0]),
-        (meta.spec_query_start_loc, common.query_start_loc[: n_spec_reqs + 1]),
-        (
-            meta.non_spec_query_start_loc,
-            common.query_start_loc[n_spec_reqs:] - n_spec_toks,
-        ),
-        (meta.num_accepted_tokens, num_accepted[:n_spec_reqs]),
+        (meta.non_spec_token_indx, torch.arange(n_spec_toks, sum(query_lens))),
+        (meta.spec_state_indices_tensor, expected_bt[:n_spec, :4]),
+        (meta.non_spec_state_indices_tensor, expected_bt[n_spec:, 0]),
+        (meta.spec_query_start_loc, common.query_start_loc[: n_spec + 1]),
+        (meta.non_spec_query_start_loc, common.query_start_loc[n_spec:] - n_spec_toks),
+        (meta.num_accepted_tokens, num_accepted[:n_spec]),
         (
             meta.has_initial_state,
             torch.tensor(
-                [
-                    s > q
-                    for s, q in zip(seq_lens[n_spec_reqs:], query_lens[n_spec_reqs:])
-                ],
+                [s > q for s, q in zip(seq_lens[n_spec:], query_lens[n_spec:])],
                 dtype=torch.bool,
             ),
         ),

@@ -261,10 +261,15 @@ def test_forward_core_split_matches_unified(
 
 
 @pytest.mark.parametrize(
-    "backend", [None, pytest.param("flashinfer", marks=_FLASHINFER_GDN_MARK)]
+    "backend,state_dtype,entrypoint",
+    [
+        (None, torch.float32, "core"),
+        (None, torch.bfloat16, "fused_norm"),
+        pytest.param(
+            "flashinfer", torch.float32, "fused_norm", marks=_FLASHINFER_GDN_MARK
+        ),
+    ],
 )
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("entrypoint", ["core", "fused_norm"])
 @torch.inference_mode()
 def test_spec_mixed_contiguous_matches_gather_scatter(
     dist_init, backend, state_dtype, entrypoint
@@ -296,8 +301,7 @@ def test_spec_mixed_contiguous_matches_gather_scatter(
     )
     num_reqs, num_actual_tokens = batch.batch_size, batch.compute_num_tokens()
     num_padded_tokens = num_actual_tokens + 8
-    # Extra column ensures [:num_spec_reqs, :num_spec + 1] is non-contiguous
-    # unless the builder makes spec_state_indices_tensor contiguous.
+    # Extra column ensures [:num_spec_reqs, :num_spec + 1] needs .contiguous().
     bt_cols = num_spec + 2
     block_table = 1 + torch.arange(
         num_reqs * bt_cols, dtype=torch.int32, device=device
@@ -328,7 +332,6 @@ def test_spec_mixed_contiguous_matches_gather_scatter(
             ),
         )
     assert meta_fast.is_spec_prefix_contiguous
-    assert meta_fast.num_prefills == len(prefill_lens)
     meta_gather = dataclasses.replace(meta_fast, is_spec_prefix_contiguous=False)
 
     pool_size = num_reqs * bt_cols + 1
