@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
-from copy import copy
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +14,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
     kv_transfer_state,
 )
+from vllm.distributed.kv_transfer.kv_connector.channel import KVConnectorChannelSender
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.forward_context import (
     get_forward_context,
@@ -39,20 +38,6 @@ logger = init_logger(__name__)
 _POLL_INTERVAL_S = 0.0004
 # Stop polling once no step has run for this long: the engine is idle or paused.
 _POLL_ACTIVE_WINDOW_S = 1.0
-
-
-def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> None:
-    if src.finished_sending:
-        dst.finished_sending = src.finished_sending | (dst.finished_sending or set())
-    if src.finished_recving:
-        dst.finished_recving = src.finished_recving | (dst.finished_recving or set())
-    dst.failed_recving |= src.failed_recving
-    dst.invalid_block_ids |= src.invalid_block_ids
-    if (src_meta := src.kv_connector_worker_meta) is not None:
-        dst_meta = dst.kv_connector_worker_meta
-        dst.kv_connector_worker_meta = (
-            src_meta if dst_meta is None else dst_meta.aggregate(src_meta)
-        )
 
 
 class KVConnector:
@@ -98,14 +83,16 @@ class KVConnector:
         """When poll() is next due (time.monotonic()), or None if not needed."""
         return None
 
-    def poll(self) -> None:
-        pass
+    def poll(self, step_bound: bool = False) -> dict[int, int] | None:
+        return None
 
-    def transfer_results_taker(
-        self,
-    ) -> Callable[[ModelRunnerOutput], None] | None:
-        """For an output whose step's GPU work is pending: a function that
-        adds held transfer results to it once that work is done. Thread-safe."""
+    def init_channel(self, rank: int) -> str | None:
+        """Start sending transfer results through the connector channel;
+        returns the address of this worker's end."""
+        return None
+
+    def output_poller(self) -> Callable[[ModelRunnerOutput], None] | None:
+        """A function for an output to call once its step's GPU work is done."""
         return None
 
     def set_disabled(self, disabled: bool) -> None:
@@ -141,23 +128,18 @@ class ActiveKVConnector(KVConnector):
         )
         self._mrope_position_deltas: dict[str, int] = {}
 
-        # With polling, transfer results are held until an output takes them
-        # after its step's GPU work.
-        model_config = vllm_config.model_config
-        self._polls = (
-            self.kv_connector.supports_transfer_polling
-            and vllm_config.parallel_config.pipeline_parallel_size == 1
-            and (model_config is None or model_config.runner_type != "pooling")
-        )
-        self._results_lock = threading.Lock()
-        # Outputs that take held results once their GPU work is done are numbered
-        # in step order. Results are held with the first one that may take them.
-        self._held_results = deque[tuple[int, KVConnectorOutput]]()
-        self._last_taker = 0
-        self._last_taken = 0
+        # Transfer results go to the scheduler through the connector channel.
+        # With polling they are also looked for between steps, and those that
+        # the scheduler need not handle with a given step reach it as soon as
+        # they are found.
+        self._channel: KVConnectorChannelSender | None = None
+        self._polls = self.kv_connector.supports_transfer_polling
+        # Steps reported by post_forward(), and the last one whose report is
+        # step-bound.
+        self._num_steps = 0
+        self._last_bound_step = 0
         self._has_sync_loads = False
-        # From an output's take until the next post_forward(), which finds the
-        # same results, polls would only contend with sending that output.
+        # The results of a step's sync loads are reported by its post_forward().
         self._polls_paused = False
         # Raised by the next post_forward(); polls have no RPC to fail.
         self._poll_error: Exception | None = None
@@ -259,9 +241,17 @@ class ActiveKVConnector(KVConnector):
         output.kv_connector_worker_meta = (
             self.kv_connector.build_connector_worker_meta()
         )
-        if self._polls:
-            self._hold_transfer_results(output)
-            output = KVConnectorOutput()
+        if self._channel is not None:
+            self._num_steps += 1
+            report, output = output, KVConnectorOutput()
+            if not report.is_empty():
+                # Results of this step's sync loads, or of a connector that
+                # does not poll, are applied with this step's output.
+                step_bound = self._has_sync_loads or not self._polls
+                fence = self._channel.send(report, step_bound)
+                if step_bound:
+                    self._last_bound_step = self._num_steps
+                    output.kv_report_fence = fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
         if self._mrope_position_deltas:
@@ -289,40 +279,64 @@ class ActiveKVConnector(KVConnector):
         self.finish_forward()
         finished_req_ids = scheduler_output.finished_req_ids
         kv_connector_output = self.post_forward(finished_req_ids)
-        output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-        if self._polls:
-            if output is EMPTY_MODEL_RUNNER_OUTPUT:
-                output = copy(output)
-            self._take_transfer_results(output)
-        return output
+        return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+
+    def init_channel(self, rank: int) -> str | None:
+        self._channel = KVConnectorChannelSender(self.vllm_config, rank)
+        return self._channel.address
 
     def next_poll_time(self) -> float | None:
         if (
-            (not self._polls or self._disabled or not self._has_pending_transfers)
-            or (self._polls_paused or self._poll_error is not None)
+            (self._channel is None or not self._polls or self._disabled)
+            or (not self._has_pending_transfers or self._polls_paused)
+            or self._poll_error is not None
             or time.monotonic() - self._last_step_time > _POLL_ACTIVE_WINDOW_S
         ):
             return None
         return self._next_poll_time
 
-    def poll(self) -> None:
+    def poll(self, step_bound: bool = False) -> dict[int, int] | None:
+        """Report what has finished; returns the fence of the report sent."""
         try:
             with torch.inference_mode():
                 results = self._get_transfer_results(set())
                 if not results.is_empty():
                     # Metadata may also record these completions; the scheduler
-                    # needs both in the same output.
+                    # needs both in the same report.
                     results.kv_connector_worker_meta = (
                         self.kv_connector.build_connector_worker_meta()
                     )
         except Exception as e:
             logger.exception("Polling for finished KV transfers failed")
             self._poll_error = e
-            return
+            return None
         finally:
             # From the end of a poll, so that slow polls don't run back to back.
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
-        self._hold_transfer_results(results)
+        if results.is_empty():
+            return None
+        assert self._channel is not None
+        return self._channel.send(results, step_bound)
+
+    def output_poller(self) -> Callable[[ModelRunnerOutput], None] | None:
+        if not self._polls or self._disabled:
+            return None
+        # Created before the post_forward() of the output's step.
+        return partial(self._poll_for_output, self._num_steps + 1)
+
+    def _poll_for_output(self, step: int, output: ModelRunnerOutput) -> None:
+        # With the uniproc executor or sync scheduling the model thread waited
+        # for the GPU instead of polling between RPCs: what finished meanwhile
+        # is applied with this output, unless a later step's output must be
+        # processed first.
+        if threading.get_ident() != self._model_thread or self.next_poll_time() is None:
+            return
+        step_bound = self._last_bound_step <= step
+        if (fence := self.poll(step_bound)) is not None and step_bound:
+            if output.kv_connector_output is None:
+                output.kv_connector_output = KVConnectorOutput()
+            kv_output = output.kv_connector_output
+            kv_output.kv_report_fence = (kv_output.kv_report_fence or {}) | fence
 
     def _get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorOutput:
         results = self.kv_connector.get_transfer_results(finished_req_ids)
@@ -332,55 +346,6 @@ class ActiveKVConnector(KVConnector):
             failed_recving=results.failed_recving,
             invalid_block_ids=self.kv_connector.get_block_ids_with_load_errors(),
         )
-
-    def _hold_transfer_results(self, results: KVConnectorOutput) -> None:
-        # Failures are held with their requests' completions, so the scheduler
-        # never sees a load finish before learning that it failed.
-        if results.is_empty():
-            return
-        with self._results_lock:
-            # Failed sync loads must be reported with this step's output. Later
-            # results must not overtake them.
-            first_taker = self._held_results[-1][0] if self._held_results else 0
-            if self._has_sync_loads:
-                first_taker = self._last_taker
-            if self._held_results and self._held_results[-1][0] == first_taker:
-                _merge_transfer_results(self._held_results[-1][1], results)
-            else:
-                self._held_results.append((first_taker, results))
-
-    def transfer_results_taker(self) -> Callable[[ModelRunnerOutput], None] | None:
-        # Warmup outputs are never collected.
-        if not self._polls or self._disabled:
-            return None
-        with self._results_lock:
-            self._last_taker += 1
-            return partial(self._take_transfer_results, taker=self._last_taker)
-
-    def _take_transfer_results(
-        self, output: ModelRunnerOutput, taker: int | None = None
-    ) -> None:
-        """Move held results to `output`. Outputs are processed in step order,
-        so one without pending GPU work (no `taker`) leaves them to pending ones."""
-        if (
-            taker is not None and threading.get_ident() == self._model_thread
-        ) and self.next_poll_time() is not None:
-            # Model thread was blocked, not polling (uniproc or sync scheduling).
-            self.poll()
-        with self._results_lock:
-            if taker is not None:
-                self._last_taken = taker
-                self._polls_paused = True
-            elif self._last_taken < self._last_taker:
-                return
-            else:
-                taker = self._last_taker
-            while self._held_results and self._held_results[0][0] <= taker:
-                _, held = self._held_results.popleft()
-                if output.kv_connector_output is None:
-                    output.kv_connector_output = held
-                else:
-                    _merge_transfer_results(output.kv_connector_output, held)
 
     def set_disabled(self, disabled: bool) -> None:
         # Ensure that layer-wise connector hooks aren't called when disabled.

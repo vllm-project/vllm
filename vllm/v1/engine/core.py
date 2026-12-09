@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from enum import IntEnum
 from functools import partial
 from inspect import isclass, signature
@@ -34,6 +35,9 @@ from vllm.distributed.aux_output_connector.connector import send_listed_abort_ou
 from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
+)
+from vllm.distributed.kv_transfer.kv_connector.channel import (
+    KVConnectorChannelReceiver,
 )
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
@@ -117,7 +121,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -218,8 +222,14 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
+        self.kv_channel: KVConnectorChannelReceiver | None = None
         if self.scheduler.connector is not None:
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+            # Workers send KV transfer reports through the channel, not with
+            # step outputs.
+            addresses = self.collective_rpc("init_kv_connector_channel")
+            if worker_addresses := [a for a in addresses if a is not None]:
+                self.kv_channel = KVConnectorChannelReceiver(worker_addresses)
         if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
@@ -734,12 +744,30 @@ class EngineCore:
         # during the model execution.
         self._process_aborts_queue()
         engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
+            scheduler_output, self._add_kv_reports(model_output)
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    def _add_kv_reports(self, model_output: ModelRunnerOutput) -> ModelRunnerOutput:
+        """Add the KV transfer reports received from workers to a step's
+        output, waiting for those that must be processed with it."""
+        if self.kv_channel is None:
+            return model_output
+        kv_output = model_output.kv_connector_output
+        reports = self.kv_channel.take(kv_output.kv_report_fence if kv_output else None)
+        if not reports:
+            return model_output
+        if kv_output is None:
+            # Possibly the shared EMPTY_MODEL_RUNNER_OUTPUT.
+            model_output = copy(model_output)
+            model_output.kv_connector_output = kv_output = KVConnectorOutput()
+        aggregator = self.model_executor.kv_output_aggregator
+        assert aggregator is not None
+        kv_output.merge_transfer_results(aggregator.combine(reports))
+        return model_output
 
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
         """PP, with a free batch slot: wait on the oldest batch, but return True
@@ -867,7 +895,7 @@ class EngineCore:
         # during the model execution.
         self._process_aborts_queue()
         engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
+            scheduler_output, self._add_kv_reports(model_output)
         )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)

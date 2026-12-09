@@ -266,6 +266,9 @@ class KVConnectorOutput:
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
+    # Worker rank -> sequence number of the connector channel report that holds
+    # this step's transfer results; processed together with this output.
+    kv_report_fence: dict[int, int] | None = None
 
     def is_empty(self):
         return (
@@ -277,7 +280,25 @@ class KVConnectorOutput:
             and not self.failed_recving
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
+            and not self.kv_report_fence
         )
+
+    def merge_transfer_results(self, other: "KVConnectorOutput") -> None:
+        """Add another output's transfer results, already counted across
+        workers, to this one."""
+        if other.finished_sending:
+            self.finished_sending = other.finished_sending | (
+                self.finished_sending or set()
+            )
+        if other.finished_recving:
+            self.finished_recving = other.finished_recving | (
+                self.finished_recving or set()
+            )
+        self.failed_recving |= other.failed_recving
+        self.invalid_block_ids |= other.invalid_block_ids
+        if (meta := other.kv_connector_worker_meta) is not None:
+            own = self.kv_connector_worker_meta
+            self.kv_connector_worker_meta = meta if own is None else own.aggregate(meta)
 
 
 @dataclass(slots=True)

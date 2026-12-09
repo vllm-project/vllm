@@ -126,9 +126,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: "PendingAuxOutput | None",
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
-        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        poll_kv_transfers: Callable[[ModelRunnerOutput], None] | None = None,
     ):
-        self.take_kv_transfer_results = take_kv_transfer_results
+        self.poll_kv_transfers = poll_kv_transfers
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
         # the one where the tensors were created.
@@ -201,10 +201,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         try:
             self.copy_event.synchronize()
         finally:
-            if self.take_kv_transfer_results is not None:
+            if self.poll_kv_transfers is not None:
                 # Include transfers that finished while the GPU ran this step.
-                # On failure, they are reported with the step's KV output.
-                self.take_kv_transfer_results(self.model_runner_output)
+                self.poll_kv_transfers(self.model_runner_output)
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.

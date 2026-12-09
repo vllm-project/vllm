@@ -56,6 +56,9 @@ CHECK_STRINGS = {
             "vllm/distributed/parallel_state.py",
             "vllm/distributed/device_communicators/all_reduce_utils.py",
             "vllm/distributed/device_communicators/shm_broadcast.py",
+            # Worker outputs to the engine core, connected like shm_broadcast's
+            # worker response queue.
+            "vllm/distributed/kv_transfer/kv_connector/channel.py",
             "vllm/distributed/device_communicators/shm_object_storage.py",
             "vllm/distributed/device_communicators/shm_tensor_arena.py",
             "vllm/distributed/weight_transfer/ipc_engine.py",
