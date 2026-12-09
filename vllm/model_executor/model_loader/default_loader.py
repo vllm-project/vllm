@@ -617,8 +617,8 @@ class DefaultModelLoader(BaseModelLoader):
                 # which can be missing in checkpoints
                 if has_online_quant or has_postprocess_quant:
                     for param_name, param in module.named_parameters():
-                        # On a quantized model, every parameter has to come from
-                        # the checkpoint except those a checkpoint cannot carry:
+                        # Every parameter has to come from the checkpoint except
+                        # those a checkpoint cannot carry:
                         # - online quantization (uses_meta_device) quantizes the
                         #   weights while loading, so its parameters do not map
                         #   to checkpoint tensors;
@@ -627,11 +627,8 @@ class DefaultModelLoader(BaseModelLoader):
                         # - empty placeholders hold no data, e.g. the qzeros
                         #   moe_wna16 registers for symmetric GPTQ;
                         # - _CONFIG_BUILT_PARAMS come from the quantization config.
-                        # Unquantized models, where this check runs by default,
-                        # keep the module-wide exemption.
                         if (
-                            quantized
-                            and not has_online_quant
+                            not has_online_quant
                             and not isinstance(quant_method, BaseKVCacheMethod)
                             and param.numel() > 0
                             and param_name.rsplit(".", 1)[-1]

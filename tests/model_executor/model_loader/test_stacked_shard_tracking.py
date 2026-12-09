@@ -165,3 +165,16 @@ def test_loader_lists_missing_shards_as_weights_not_loaded():
         loader.track_weights_loading(model, loaded)
     assert "'layer.qkv_proj.weight.k'" in str(exc.value)
     assert "'layer.qkv_proj.weight.v'" in str(exc.value)
+
+
+def test_unquantized_linear_missing_weight_is_reported():
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    model = nn.Module()
+    model.layer = nn.Module()
+    model.layer.o_proj = RowParallelLinear(HIDDEN, HIDDEN, bias=False)
+
+    loader = DefaultModelLoader(LoadConfig())
+    with pytest.raises(ValueError, match="not initialized from checkpoint") as exc:
+        loader.track_weights_loading(model, set(), quantized=False)
+    assert "'layer.o_proj.weight'" in str(exc.value)
