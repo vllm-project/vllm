@@ -28,6 +28,9 @@ normed rows are all-gathered as per-token FP8 rows and projected by the rank's o
 QKV-gate shard (the TP layout, so no QKV-gate copy is kept), the O-gate is applied
 to the rank's heads, and one all-to-all hands the gated heads to the full O copy on
 the token shard. Only the O weight is copied.
+
+On ROCm, `"full"` moves the exchanges of large steps to the copy engines
+(`ulysses_ce`) where they are available.
 """
 
 import time
@@ -58,6 +61,8 @@ logger = init_logger(__name__)
 
 _OPTION = "ulysses_prefill"
 _MODES = ("off", "full", "output_only")
+# Smaller steps keep RCCL: copy-engine transfers only pay for MiB-scale messages.
+COPY_ENGINE_MIN_TOKENS = 4096
 
 
 def _mode(vllm_config: VllmConfig) -> str:
@@ -155,6 +160,16 @@ def ulysses_prefill_enabled(
             "(VLLM_ROCM_USE_AITER=1)."
         )
     return True
+
+
+def copy_engine_enabled(vllm_config: VllmConfig, token_shard_min_tokens: int) -> bool:
+    """Whether the Ulysses steps of at least `COPY_ENGINE_MIN_TOKENS` tokens move
+    their exchanges on the copy engines (`ulysses_ce`): in `"full"` mode, when an
+    eager step that large fits `max_num_batched_tokens`."""
+    if _mode(vllm_config) != "full":
+        return False
+    min_tokens = max(token_shard_min_tokens, COPY_ENGINE_MIN_TOKENS)
+    return _eager_steps_reach(vllm_config, min_tokens)
 
 
 def warmup(worker: "Worker") -> None:

@@ -7,7 +7,14 @@ values (one per token and head), packed as `[cols FP8 bytes | cols // head_dim F
 scales]`, so one all-to-all moves both. `quant_pack` also does the layout change in
 front of the exchange (rows of each destination rank contiguous) and
 `dequant_unpack` the one after it.
+
+The copy-engine MoE reduce-scatter (`ulysses_ce`) moves INT8 rows with one FP32
+scale per `group` values in the same row layout (`post_expert_finalize_packed`),
+and its summing kernel waits for the peers' epoch flags itself (`EpochWait`) and
+reads their rows past the caches (`sum_groups`).
 """
+
+from typing import NamedTuple
 
 import torch
 
@@ -16,11 +23,41 @@ from vllm.triton_utils import tl, triton
 
 _HEADS_PER_PROGRAM = 32
 _NUM_WARPS = 2
+_INT8_MAX = tl.constexpr(127.0)
 
 
 def row_bytes(cols: int, head_dim: int) -> int:
     """Bytes of one packed row of `cols` values."""
     return cols + cols // head_dim * 4
+
+
+class EpochWait(NamedTuple):
+    """The peers' arrival flags of a copy-engine exchange: `flags` holds one int32
+    per (chunk, source rank) at `chunk * world + source`, complete when equal to
+    `epoch`; source `own` is this rank and is not waited for. Source rank `r` sent
+    the `r`-th of `world` equal blocks of the received rows."""
+
+    flags: torch.Tensor
+    epoch: int
+    own: int
+    world: int
+
+
+def _wait_args(wait: EpochWait | None, dummy: torch.Tensor) -> tuple:
+    if wait is None:
+        return dummy, 0, -1, 1
+    return wait.flags, wait.epoch, wait.own, wait.world
+
+
+@triton.jit
+def _wait_epoch(flag_ptr, slot, epoch):
+    """Spin until flag `slot` equals `epoch`. The loads bypass the caches: a peer's
+    copy engine writes the flag, after the data it covers, behind them. The
+    caller's data loads follow the loop by control dependency only, and also
+    bypass the caches."""
+    f = tl.load(flag_ptr + slot, volatile=True, cache_modifier=".cv")
+    while f != epoch:
+        f = tl.load(flag_ptr + slot, volatile=True, cache_modifier=".cv")
 
 
 @triton.jit
@@ -258,3 +295,204 @@ def dequant_norm_gate_quant(
         num_warps=8,
     )
     return xq, xs
+
+
+@triton.jit
+def _post_expert_finalize_packed_kernel(
+    x_ptr,
+    w_ptr,
+    tw_ptr,
+    expert_ids_ptr,
+    expert_map_ptr,
+    stride_ids,
+    H,
+    eps,
+    gain_center,
+    stride_xt,
+    stride_xk,
+    stride_twt,
+    stride_q,
+    q_ptr,
+    qs_ptr,
+    K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    GROUP: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    WEIGHT_FIRST: tl.constexpr,
+):
+    """One token: the fused post-expert finalize over the local routes, written
+    as INT8 (rounded half away from zero) in `[BLOCK_H // GROUP, GROUP]` tiles,
+    so the per-group scales need no relayout."""
+    t = tl.program_id(0).to(tl.int64)
+    groups = tl.arange(0, BLOCK_H // GROUP)
+    offs = groups[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
+    if HAS_WEIGHT:
+        w = tl.load(w_ptr + offs).to(tl.float32) + gain_center
+    acc = tl.zeros([BLOCK_H // GROUP, GROUP], dtype=tl.float32)
+    for k in tl.static_range(K):
+        expert = tl.load(expert_ids_ptr + t * stride_ids + k)
+        local = tl.load(expert_map_ptr + expert, mask=expert >= 0, other=-1) >= 0
+        if local:
+            x = tl.load(x_ptr + t * stride_xt + k * stride_xk + offs).to(tl.float32)
+            if HAS_WEIGHT and WEIGHT_FIRST:
+                x = x * w
+            scale = tl.rsqrt(tl.sum(tl.sum(x * x, axis=1), axis=0) / H + eps)
+            acc += x * (scale * tl.load(tw_ptr + t * stride_twt + k).to(tl.float32))
+    if HAS_WEIGHT and not WEIGHT_FIRST:
+        acc = acc * w
+    qscale = tl.maximum(tl.max(tl.abs(acc), axis=1), 1e-12) / _INT8_MAX
+    v = tl.clamp(acc / qscale[:, None], -_INT8_MAX, _INT8_MAX)
+    v = tl.where(v >= 0, v + 0.5, v - 0.5)
+    tl.store(q_ptr + t * stride_q + offs, v.to(tl.int8))
+    tl.store(qs_ptr + (t * stride_q + BLOCK_H) // 4 + groups, qscale)
+
+
+def post_expert_finalize_packed(
+    routed: torch.Tensor,
+    weight: torch.Tensor | None,
+    topk_weights: torch.Tensor,
+    eps: float,
+    gain_center: float,
+    weight_first: bool,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor,
+    out: torch.Tensor,
+    group: int,
+) -> None:
+    """The fused post-expert finalize over the local routes (`expert_map`), with
+    token t's row written to the uint8 `out[t]` as INT8 values followed by one
+    float32 scale per `group` values (`row_bytes(H, group)` bytes)."""
+    T, K, H = routed.shape
+    assert topk_ids.stride(1) == 1 and topk_weights.stride(1) == 1
+    assert routed.stride(-1) == 1 and topk_weights.shape == (T, K)
+    if T == 0:
+        return
+    assert triton.next_power_of_2(H) == H and H % group == 0
+    assert out.dtype == torch.uint8 and out.shape[0] >= T
+    assert out.shape[1] == row_bytes(H, group) and out.stride(1) == 1
+    _post_expert_finalize_packed_kernel[(T,)](
+        routed,
+        weight if weight is not None else routed,
+        topk_weights,
+        topk_ids,
+        expert_map,
+        topk_ids.stride(0),
+        H,
+        eps,
+        gain_center,
+        routed.stride(0),
+        routed.stride(1),
+        topk_weights.stride(0),
+        out.stride(0),
+        out.view(torch.int8),
+        out.view(torch.float32),
+        K=K,
+        BLOCK_H=H,
+        GROUP=group,
+        HAS_WEIGHT=weight is not None,
+        WEIGHT_FIRST=weight_first,
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _sum_groups_kernel(
+    recv_ptr,
+    recv_s_ptr,
+    own_ptr,
+    own_s_ptr,
+    own,
+    out_ptr,
+    xs_ptr,
+    rows,
+    row_bytes,
+    row0,
+    flag_ptr,
+    epoch,
+    WORLD: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    GROUP: tl.constexpr,
+    QUANT: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    WAIT: tl.constexpr,
+):
+    """One row of the sum over the `WORLD` received INT8 row groups; group `own`
+    is read from this rank's send buffer."""
+    row = tl.program_id(0)
+    groups = tl.arange(0, HIDDEN // GROUP)
+    cols = groups[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
+    acc = tl.zeros([HIDDEN // GROUP, GROUP], dtype=tl.float32)
+    if WAIT:
+        for g in tl.static_range(WORLD):
+            if g != own:
+                _wait_epoch(flag_ptr, g, epoch)
+    for g in tl.static_range(WORLD):
+        base = (g * rows + row0 + row).to(tl.int64) * row_bytes
+        if g == own:
+            x = tl.load(own_ptr + base + cols).to(tl.float32)
+            x = x * tl.load(own_s_ptr + (base + HIDDEN) // 4 + groups)[:, None]
+        else:
+            x = tl.load(recv_ptr + base + cols, cache_modifier=".cv").to(tl.float32)
+            s = tl.load(
+                recv_s_ptr + (base + HIDDEN) // 4 + groups, cache_modifier=".cv"
+            )
+            x = x * s[:, None]
+        acc += x
+    out = row.to(tl.int64) * HIDDEN + cols
+    if QUANT:
+        scale = tl.maximum(tl.max(tl.max(tl.abs(acc), axis=1), axis=0), 1e-12) / FP8_MAX
+        q = tl.clamp(acc / scale, -FP8_MAX, FP8_MAX)
+        tl.store(out_ptr + out, q.to(out_ptr.dtype.element_ty))
+        tl.store(xs_ptr + row, scale)
+    else:
+        tl.store(out_ptr + out, acc.to(out_ptr.dtype.element_ty))
+
+
+def sum_groups(
+    recv: torch.Tensor,
+    own_send: torch.Tensor,
+    own: int,
+    hidden: int,
+    group: int,
+    out_dtype: torch.dtype,
+    quant: bool,
+    wait: EpochWait | None = None,
+    row_range: tuple[int, int] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Sum the `[W, rows, row_bytes]` INT8 rows (`post_expert_finalize_packed`
+    layout) received from every rank, in float32; group `own` is read from
+    `own_send` (same layout). Returns the `[rows, hidden]` sum in `out_dtype`, or
+    with `quant` its per-token FP8 rows and `[rows, 1]` float32 scales.
+    `row_range`: only rows `[r0, r1)` (`wait.flags` then holds that chunk's flags)."""
+    world, rows = recv.shape[:2]
+    r0, r1 = row_range if row_range is not None else (0, rows)
+    assert recv.shape[2] == row_bytes(hidden, group) and own_send.shape == recv.shape
+    assert wait is None or (wait.world == world and wait.own == own)
+    fp8 = current_platform.fp8_dtype()
+    y = torch.empty(
+        (r1 - r0, hidden), dtype=fp8 if quant else out_dtype, device=recv.device
+    )
+    xs = torch.empty((r1 - r0, 1), dtype=torch.float32, device=recv.device)
+    if r1 == r0:
+        return (y, xs) if quant else y
+    _sum_groups_kernel[(r1 - r0,)](
+        recv.view(torch.int8),
+        recv.view(torch.float32),
+        own_send.view(torch.int8),
+        own_send.view(torch.float32),
+        own,
+        y,
+        xs,
+        rows,
+        recv.shape[2],
+        r0,
+        *_wait_args(wait, xs)[:2],
+        WORLD=world,
+        HIDDEN=hidden,
+        GROUP=group,
+        QUANT=quant,
+        FP8_MAX=torch.finfo(fp8).max,
+        WAIT=wait is not None,
+        num_warps=8,
+    )
+    return (y, xs) if quant else y

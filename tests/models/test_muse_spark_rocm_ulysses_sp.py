@@ -5,6 +5,7 @@
 the token-sharded stream without Ulysses."""
 
 import json
+import time
 import zlib
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,7 +28,7 @@ from vllm.models.muse_spark.amd import ulysses_sp as usp
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
-from ..utils import multi_gpu_test
+from ..utils import multi_gpu_marks, multi_gpu_test
 from .test_muse_spark_rocm_mono import CHECKPOINT_TEXT, TINY_TEXT, _checkpoint_config
 
 if TYPE_CHECKING:
@@ -77,6 +78,26 @@ def _all_steps_captured() -> VllmConfig:
 def test_ulysses_prefill_rejects_invalid_options(options: dict, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         usp.ulysses_prefill_enabled(_config(options), 1024)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "options, max_tokens, expected",
+    [
+        (ON, 8192, True),
+        (ON, 2048, False),
+        (OUTPUT_ONLY, 8192, False),
+        ({}, 8192, False),
+    ],
+)
+def test_ulysses_copy_engine_is_part_of_full_mode(
+    options: dict, max_tokens: int, expected: bool, monkeypatch
+) -> None:
+    config = _config(options, max_tokens)
+    assert usp.copy_engine_enabled(config, 1024) is expected
+    # The test hook fails the copy-engine setup, so the copy engines are still tried.
+    monkeypatch.setenv("VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL", "1")
+    assert usp.copy_engine_enabled(config, 1024) is expected
 
 
 @pytest.mark.cpu_test
@@ -584,3 +605,145 @@ def test_ulysses_prefill_follows_weight_reloads(tmp_path, monkeypatch) -> None:
     llm, built = _tiny_llm(tmp_path, monkeypatch, ON)
     assert built == [LAYERS] * 2
     _check_reloads(llm, ON)
+
+
+def _route_inputs(num_tokens: int, top_k: int, hidden: int, num_experts: int):
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens)
+    routed = torch.randn((num_tokens, top_k, hidden), device="cuda", generator=gen)
+    weights = torch.rand((num_tokens, top_k), device="cuda", generator=gen)
+    ids = torch.randint(0, num_experts, (num_tokens, top_k), device="cuda")
+    expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+    expert_map[::2] = torch.arange(len(expert_map[::2]), device="cuda").int()
+    return routed.to(torch.bfloat16), weights, ids.int(), expert_map
+
+
+def _unpack_int8(packed: torch.Tensor, hidden: int, group: int) -> torch.Tensor:
+    values = packed[..., :hidden].view(torch.int8).float()
+    scales = packed[..., hidden:].contiguous().view(torch.float32)
+    return (values.unflatten(-1, (-1, group)) * scales[..., None]).flatten(-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernels")
+@pytest.mark.parametrize("weight_first", [False, True])
+def test_packed_finalize_and_sum_match_the_float_reference(weight_first) -> None:
+    """The INT8 finalize (`post_expert_finalize_packed`) lands within half an INT8
+    step of the float32 finalize over the local routes, and `sum_groups` of
+    packed rows equals the float32 sum of their dequantized values."""
+    from vllm.models.muse_spark.amd.ops import fp8_a2a
+
+    tokens, top_k, hidden, group, eps, center = 37, 4, 512, 64, 1e-5, 0.5
+    routed, weights, ids, expert_map = _route_inputs(tokens, top_k, hidden, 16)
+    norm_w = torch.rand(hidden, device="cuda")
+    out = torch.empty(
+        (tokens, fp8_a2a.row_bytes(hidden, group)), dtype=torch.uint8, device="cuda"
+    )
+    fp8_a2a.post_expert_finalize_packed(
+        routed, norm_w, weights, eps, center, weight_first, ids, expert_map, out, group
+    )
+    x = routed.float()
+    w = norm_w + center
+    if weight_first:
+        x = x * w
+    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    local = (expert_map[ids.long()] >= 0).float()
+    ref = (x * (weights * local)[..., None]).sum(1)
+    if not weight_first:
+        ref = ref * w
+    got = _unpack_int8(out, hidden, group)
+    step = ref.unflatten(-1, (-1, group)).abs().amax(-1, keepdim=True) / 127
+    err = (got - ref).unflatten(-1, (-1, group)).abs()
+    assert (err <= step * 0.5001 + 1e-6).all()
+
+    world, rows = 3, 5
+    packs = [out[r * rows : (r + 1) * rows] for r in range(world)]
+    recv = torch.stack([packs[r] for r in range(world)])
+    own = 1
+    send = torch.zeros_like(recv)
+    send[own] = recv[own]
+    recv[own] = 0
+    total = sum(_unpack_int8(p, hidden, group) for p in packs)
+    got = fp8_a2a.sum_groups(recv, send, own, hidden, group, torch.float32, False)
+    torch.testing.assert_close(got, total, rtol=1e-6, atol=1e-6)
+    q, s = fp8_a2a.sum_groups(recv, send, own, hidden, group, torch.float32, True)
+    _within_fp8_step(q.float() * s, total, hidden)
+
+
+def _ce_worker(rank: int, world_size: int, port: int, num_tokens: int) -> None:
+    """The copy-engine reduce-scatter against the sum of the all-gathered rows,
+    over enough exchanges to wrap the signal ring."""
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import init_distributed_environment
+    from vllm.distributed.parallel_state import initialize_model_parallel
+    from vllm.models.muse_spark.amd import ulysses_ce as uce
+    from vllm.models.muse_spark.amd.model import UlyssesShard
+    from vllm.models.muse_spark.amd.ops import fp8_a2a
+
+    torch.accelerator.set_device_index(rank)
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size, rank, f"tcp://127.0.0.1:{port}", rank, backend="nccl"
+        )
+        initialize_model_parallel(tensor_model_parallel_size=world_size)
+    hidden = 512
+    ce = uce.CopyEngine(num_tokens, hidden)
+
+    for step in range(3 * 128 // 2 + 1):
+        tokens = num_tokens - step % 3
+        on = UlyssesShard(tokens, ce)
+        assert on.copy_engine is ce and UlyssesShard(tokens).copy_engine is None
+        rows = on.rows
+        # The MoE rows: every rank packs all tokens; the sum lands on the shard.
+        send = uce.rs_send_buffer(on, hidden)
+        routed, weights, ids, expert_map = _route_inputs(tokens, 4, hidden, 16)
+        fp8_a2a.post_expert_finalize_packed(
+            routed, None, weights, 1e-5, 0.0, False, ids, expert_map, send, 64
+        )
+        sends = [torch.empty_like(send) for _ in range(world_size)]
+        dist.all_gather(sends, send.clone(), group=get_tp_group().device_group)
+        recv = torch.stack([s.view(world_size, rows, -1)[rank] for s in sends])
+        own = send.view(world_size, rows, -1)
+        ref = fp8_a2a.sum_groups(recv, own, rank, hidden, 64, torch.bfloat16, False)
+        got = uce.reduce_scatter(send, on, hidden, torch.bfloat16, False)
+        assert torch.equal(got, ref)
+    torch.accelerator.synchronize()
+    dist.barrier()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="Muse Spark copy engines need ROCm"
+)
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(2, marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param(4, marks=multi_gpu_marks(num_gpus=4)),
+    ],
+)
+def test_copy_engine_exchanges_match_rccl(world_size: int) -> None:
+    """The copy-engine exchanges (`ulysses_ce`) deliver what the RCCL exchanges
+    do, bitwise, on padded and even shards and across signal-ring wraps, and do
+    not hang."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("Muse Spark copy engines need gfx950")
+    ctx = mp.get_context("spawn")
+    port = get_open_port()
+    procs = [
+        ctx.Process(target=_ce_worker, args=(r, world_size, port, 4104))
+        for r in range(world_size)
+    ]
+    for p in procs:
+        p.start()
+    # One deadline for all workers; a failed worker's peers would wait on it.
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline and any(p.is_alive() for p in procs):
+        if any(p.exitcode for p in procs):
+            break
+        time.sleep(1)
+    hung = [p.pid for p in procs if p.is_alive()]
+    for p in procs:
+        if p.is_alive():
+            p.kill()
+    assert all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs]
+    assert not hung, f"copy-engine exchanges hung (pids {hung})"

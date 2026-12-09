@@ -838,7 +838,12 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     memory for the KV cache. It cannot be combined with LoRA. With
     `"ulysses_prefill": "output_only"` only the O copy is kept: the attention input
     is then all-gathered as FP8 rows and projected by each rank's own QKV shard, and
-    only the attention output takes the Ulysses all-to-all.
+    only the attention output takes the Ulysses all-to-all. In `"full"` mode, steps
+    of at least 4096 tokens move the MoE output's reduce-scatter on the SDMA copy
+    engines, and fall back to RCCL when they are unavailable. Like the FP8 exchanges,
+    it is lossy: it carries INT8 rows with one scale per 64 values instead of BF16
+    rows, which changes the outputs slightly. Its buffers are sized for
+    `max_num_batched_tokens`.
 
 !!! note
     On ROCm gfx950 (MI355X), `MuseSparkForConditionalGeneration` runs the
