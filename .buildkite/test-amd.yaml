@@ -5023,6 +5023,8 @@ steps:
   # PLE and QSA import conflicting HC registrations in a shared process.
   - pytest -v -s tests/models/qwen4_exp/test_ple.py
   - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+  # the --monokernel launches (gfx950 only, skipped elsewhere); named one by
+  # one so check_test_tethering.py sees each file
   - >-
     pytest -v -s
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
