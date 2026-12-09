@@ -4,7 +4,7 @@
 #include <mutex>
 
 namespace vllm::peer_l1 {
-inline bool Replica::set(uint64_t peer_key_prefix, size_t peer, bool present) {
+bool Replica::set(uint64_t peer_key_prefix, size_t peer, bool present) {
   auto& shard = shards_[mix(peer_key_prefix) % shards_.size()];
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
   if (use_bitmap()) {
@@ -250,17 +250,17 @@ Replica::~Replica() {
 
 uint64_t Replica::generation(size_t peer) const {
   if (peer >= peers_.size())
-    throw std::out_of_range("peer L1: replica peer index out of range");
+    throw std::out_of_range("Peer L1 replica peer index is out of range.");
   return status_[peer].generation.load(std::memory_order_acquire);
 }
 
 uint64_t Replica::pin_window(size_t peer) const {
   if (peer >= peers_.size())
-    throw std::out_of_range("peer L1: replica peer index out of range");
+    throw std::out_of_range("Peer L1 replica peer index is out of range.");
   return status_[peer].pin_window.load(std::memory_order_acquire);
 }
 
-inline uint64_t Replica::ready_bitmap() const {
+uint64_t Replica::ready_bitmap() const {
   uint64_t ready = 0;
   for (size_t peer = 0; peer < peers_.size(); ++peer)
     if (status_[peer].ready.load(std::memory_order_acquire))
@@ -272,7 +272,8 @@ void Replica::first_misses(const uint64_t* peer_key_prefixes,
                            const int64_t* starts, size_t n, uint64_t alive,
                            int64_t* out) {
   if (!use_bitmap())
-    throw std::logic_error("peer L1: first misses require a bitmap replica");
+    throw std::logic_error(
+        "Peer L1 first-miss queries require a bitmap replica.");
   if (peers_.size() < kMaxBitmapPeers)
     alive &= (uint64_t{1} << peers_.size()) - 1;
   std::shared_lock<std::shared_mutex> snapshot(snapshot_mutex_);
@@ -338,7 +339,7 @@ bool Replica::try_query_any(const uint64_t* peer_key_prefixes, size_t n,
 
 uint64_t Replica::capacity(size_t peer) const {
   if (peer >= peers_.size())
-    throw std::out_of_range("peer L1: replica peer index out of range");
+    throw std::out_of_range("Peer L1 replica peer index is out of range.");
   return status_[peer].capacity.load(std::memory_order_acquire);
 }
 }  // namespace vllm::peer_l1

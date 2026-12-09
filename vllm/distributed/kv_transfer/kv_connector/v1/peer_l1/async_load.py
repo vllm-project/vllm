@@ -66,7 +66,7 @@ class AsyncRead:
         self.lease_cutoff = self.deadline
 
     @property
-    def identity(self) -> str:
+    def read_id(self) -> str:
         grant = self.job.grant
         return f"{grant.endpoint}/{grant.epoch}/{grant.reader}/{grant.sequence}"
 
@@ -169,7 +169,7 @@ class AsyncReceives:
         grant = job.grant
         if grant.lease_s is None or not job.request_id:
             raise ValueError(
-                "peer L1: async receives require a request ID and leased grant"
+                "Peer L1 async reads require a request ID and a leased grant."
             )
         # Queueing and setup consume the lease. The transfer timeout starts
         # at the first possible post and cannot extend that lease.
@@ -178,14 +178,14 @@ class AsyncReceives:
             deadline=grant.acquired_before + grant.lease_s / 2,
             timeout_s=timeout,
         )
-        if read.identity in self.reads:
-            raise ValueError("peer L1: grant already has an active receive")
+        if read.read_id in self.reads:
+            raise ValueError("Peer L1 already has an active receive for this grant.")
         if any(
             r.job.request_id == job.request_id and not r.reported
             for r in self.reads.values()
         ):
-            raise ValueError("peer L1: a request may have only one active receive")
-        self.reads[read.identity] = read
+            raise ValueError("Peer L1 already has an active receive for this request.")
+        self.reads[read.read_id] = read
         return read
 
     def poll(
@@ -193,7 +193,7 @@ class AsyncReceives:
     ) -> KVConnectorTransferResults:
         """Report each receive once and quarantine failed targets until DMA drains."""
         result = KVConnectorTransferResults()
-        for identity, read in list(self.reads.items()):
+        for read_id, read in list(self.reads.items()):
             if read.job.request_id in finished:
                 read.request_finished = True
                 read.cancel_unsubmitted()
@@ -201,15 +201,15 @@ class AsyncReceives:
             if not terminal:
                 continue
             if not read.reported:
-                self._report(result, identity, read, failed, drained)
+                self._report(result, read_id, read, failed, drained)
             if drained:
-                self._retire(identity, read, failed)
+                self._retire(read_id, read, failed)
         return result
 
     def _report(
         self,
         result: KVConnectorTransferResults,
-        identity: str,
+        read_id: str,
         read: AsyncRead,
         failed: bool,
         drained: bool,
@@ -227,8 +227,8 @@ class AsyncReceives:
                 >= _FAILURE_LOG_INTERVAL_S
             ):
                 logger.info(
-                    "peer L1: RDMA receive failed owner=%s reason=%s; "
-                    "recomputing request",
+                    "Peer L1 will recompute the request after an RDMA receive "
+                    "failure. owner=%s reason=%s",
                     *key,
                 )
                 self._failure_logs[key] = now
@@ -250,21 +250,21 @@ class AsyncReceives:
             if failed:
                 self.stats.inc("worker_rdma_failures", reason=reason, owner_role=role)
         if not drained:
-            self.quarantined[identity] = tuple(
+            self.quarantined[read_id] = tuple(
                 sorted({target for _, _, target in read.job.blocks})
             )
             read.quarantined = True
         read.reported = True
 
-    def _retire(self, identity: str, read: AsyncRead, failed: bool) -> None:
+    def _retire(self, read_id: str, read: AsyncRead, failed: bool) -> None:
         if not read.released:
             self.release(read.job.grant, not (failed or read.request_finished))
             read.released = True
         if read.quarantined:
-            self.drained.add(identity)
+            self.drained.add(read_id)
         if self.retire is not None:
-            self.retire(identity)
-        del self.reads[identity]
+            self.retire(read_id)
+        del self.reads[read_id]
 
     def metadata(self, step: int) -> PeerWorkerMetadata:
         result = PeerWorkerMetadata(

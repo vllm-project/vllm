@@ -127,7 +127,7 @@ def test_transport_selection_rejects_unknown_unavailable_or_ambiguous_plugins(
     monkeypatch,
 ):
     monkeypatch.setattr(transport, "TRANSPORTS", {"alias": lambda: FakeTransport})
-    with pytest.raises(ValueError, match="Unknown RDMA transport"):
+    with pytest.raises(ValueError, match="rdma_transport=.* is unknown"):
         transport.get_transport(PLUGIN)
     monkeypatch.setattr(FakeTransport, "enabled", False)
     with pytest.raises(RuntimeError, match="unavailable"):
@@ -136,9 +136,9 @@ def test_transport_selection_rejects_unknown_unavailable_or_ambiguous_plugins(
         transport.get_transport()
     monkeypatch.setattr(FakeTransport, "enabled", True)
     monkeypatch.setitem(transport.TRANSPORTS, "another", lambda: OtherTransport)
-    with pytest.raises(RuntimeError, match="Set rdma_transport"):
+    with pytest.raises(RuntimeError, match="set rdma_transport"):
         transport.get_transport()
-    with pytest.raises(ValueError, match="Unknown RDMA transport"):
+    with pytest.raises(ValueError, match="rdma_transport='missing' is unknown"):
         transport.get_transport("missing")
 
 
@@ -254,14 +254,14 @@ def test_failed_post_reports_failure_before_drain(receive):
     output = receive.receives.poll()
     assert output.finished_recving == output.failed_recving == {"read"}
     meta = receive.receives.metadata(0)
-    assert read.identity in meta.quarantined and meta.failed_peers == {
+    assert read.read_id in meta.quarantined and meta.failed_peers == {
         receive.member.endpoint
     }
     assert receive.owner.refs == 1
     backend.batch.result = ReadState.SUCCEEDED
     backend.batch.drain_event.set()
     assert not receive.receives.poll().finished_recving
-    assert receive.receives.metadata(0).drained == {read.identity}
+    assert receive.receives.metadata(0).drained == {read.read_id}
     wait_until(lambda: receive.owner.refs == 0)
     assert receive.owner.absorb() == ([], [1], [], [])
 
@@ -301,13 +301,13 @@ def test_worker_drain_query_does_not_wait_for_a_transport_lock(receive):
     worker.start()
     try:
         assert queried.wait(5)
-        assert receive.receives.metadata(0).quarantined == {read.identity: (17,)}
+        assert receive.receives.metadata(0).quarantined == {read.read_id: (17,)}
     finally:
         release.set()
         io.join(timeout=5)
         worker.join(timeout=5)
     receive.receives.poll()
-    assert receive.receives.metadata(0).drained == {read.identity}
+    assert receive.receives.metadata(0).drained == {read.read_id}
 
 
 @pytest.mark.parametrize("receive", ["fake"], indirect=True)
@@ -416,7 +416,7 @@ def assert_quarantined(receive, read):
     assert result.failed_recving == result.finished_recving == {"read"}
     assert receive.owner.refs == 1 and read.resources
     meta = receive.receives.metadata(0)
-    assert read.identity in meta.quarantined
+    assert read.read_id in meta.quarantined
     assert meta.failed_peers == {receive.member.endpoint}
 
 
@@ -451,7 +451,7 @@ def test_rdma_pipeline_timeout_holds_grant_until_all_posts_drain(
     for i in range(3):
         backend.finish(i)
     assert not receive.receives.poll().finished_recving
-    assert receive.receives.metadata(0).drained == {read.identity}
+    assert receive.receives.metadata(0).drained == {read.read_id}
     wait_until(lambda: receive.owner.refs == 0)
     assert receive.owner.absorb() == ([], [1], [], [])
 

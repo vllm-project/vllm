@@ -84,7 +84,7 @@ class PeerWorkerMetadata(KVConnectorWorkerMetadata):
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> "PeerWorkerMetadata":
         if not isinstance(other, PeerWorkerMetadata):
-            raise TypeError("peer L1: incompatible worker metadata")
+            raise TypeError("Peer L1 can only aggregate PeerWorkerMetadata.")
         return PeerWorkerMetadata(
             completed_step=min(self.completed_step, other.completed_step),
             quarantined={**self.quarantined, **other.quarantined},

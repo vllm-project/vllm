@@ -161,6 +161,8 @@ class _LookupExpired(Exception):
 
 
 class _BlockPresence:
+    """Cache local and peer block presence for one prefix lookup."""
+
     __slots__ = (
         "bound",
         "full_checked",
@@ -242,6 +244,7 @@ class _PeerMatch:
     sliding_counts: list[_SlidingCounts] | None = None
 
     def eligible_peers(self) -> list[int] | None:
+        """Return eligible peers, or None to wait for a peer generation change."""
         scheduler, waiting = self.scheduler, self.waiting
         available = []
         for peer in range(len(scheduler._channels)):
@@ -270,6 +273,7 @@ class _PeerMatch:
     def ordered_prefixes(
         self, eligible: list[int], blocks: _BlockPresence
     ) -> list[tuple[int, int]]:
+        """Return (peer, prefix token bound) pairs in the order to try them."""
         scheduler = self.scheduler
         limit = self.limit
         full_sizes = scheduler._full_block_sizes
@@ -367,6 +371,7 @@ class _PeerMatch:
     def plan_read(
         self, peer: int, bound: int, best: int, blocks: _BlockPresence
     ) -> _ReadPlan | None:
+        """Return a read plan, or None if this peer cannot improve the match."""
         scheduler, local_tokens = self.scheduler, self.local_tokens
         blocks.peer, blocks.bound = peer, bound
         decode_source = scheduler._members[peer].role == "decode"
@@ -444,7 +449,7 @@ class _PeerMatch:
         self.fallback_reason = reason
         self.scheduler._stats.inc("reader_truncations", reason=reason)
         logger.debug(
-            "peer L1: truncation request=%s granted=%d reason=%s",
+            "Peer L1 truncated the read. request=%s granted=%d reason=%s",
             self.request.request_id,
             num_granted_blocks,
             reason,
@@ -460,7 +465,7 @@ class _PeerMatch:
         return waiting
 
     def request_grant(self, peer: int, plan: _ReadPlan) -> bool:
-        """Return whether the owner queued this read for a later retry."""
+        """Return True if the owner queued this read for a later retry."""
         if self.rpc_deadline is None:
             self.rpc_deadline = monotonic() + RPC_TIMEOUT_MS / 1000
         try:
@@ -512,6 +517,7 @@ class _PeerMatch:
         return False
 
     def finish(self) -> tuple[int | None, bool]:
+        """Return extra tokens (None to retry) and True if the load is asynchronous."""
         scheduler, request, waiting = self.scheduler, self.request, self.waiting
         if self.expired:
             scheduler._cancel_queued(waiting)
@@ -565,7 +571,7 @@ class PeerScheduler:
         self.pin_window = pin_window
         self.pin_cap = pin_cap
         if min(pin_window, pin_cap) <= 0:
-            raise ValueError("peer L1: pin window and pin cap must be positive")
+            raise ValueError("pin_window and pin_cap must be positive.")
         self.step = 0
         self._stats = PeerL1Stats()
         self._sliding_window_groups, max_num_prefix_blocks = self._sliding_windows()
@@ -678,7 +684,7 @@ class PeerScheduler:
         pool = manager.block_pool
         if pool.lease_guard is not None:
             raise ValueError(
-                "peer L1: requires exclusive ownership of the block lease guard"
+                "PeerL1Connector requires exclusive ownership of the block lease guard."
             )
         self._pool = pool
         pool.lease_guard = self
@@ -720,13 +726,13 @@ class PeerScheduler:
 
     def handshake(self, metadata: PeerHandshake) -> None:
         if self._owner is not None:
-            raise RuntimeError("peer L1: cannot replace a live memory session")
+            raise RuntimeError("Peer L1 cannot replace a live memory session.")
         credential = self.peer_config.credential or metadata.credential
         if len(credential) != CREDENTIAL_BYTES or (
             metadata.credential and metadata.credential != credential
         ):
             raise ValueError(
-                "peer L1: requires the credential from its memory handshake"
+                "Peer L1 requires the credential from its memory handshake."
             )
         self.peer_config = replace(self.peer_config, credential=credential)
         self._cleanup = CleanupQueue(RPC_TIMEOUT_MS, credential=credential)
@@ -1029,7 +1035,8 @@ class PeerScheduler:
         num_blocks: int = 0,
     ) -> None:
         logger.debug(
-            "peer L1: fallback request=%s num_blocks=%d granted=0 reason=%s",
+            "Peer L1 found no usable prefix. "
+            "request=%s num_blocks=%d granted=0 reason=%s",
             request.request_id,
             num_blocks,
             reason,
@@ -1290,7 +1297,7 @@ class PeerScheduler:
             self._channels[read.peer].cancel_unsubmitted(read.grant.sequence)
             return
         if tokens != read.tokens:
-            raise RuntimeError("peer L1: allocation differs from the acquired prefix")
+            raise RuntimeError("Peer L1 allocation differs from the acquired prefix.")
         ids = blocks.get_block_ids()
         plan = tuple(
             (group, src, ids[group][index])
@@ -1301,7 +1308,7 @@ class PeerScheduler:
         )
         if len(plan) != len(read.positions):
             raise RuntimeError(
-                "peer L1: acquired prefix maps to a null destination block"
+                "Peer L1 acquired prefix maps to a null destination block."
             )
         identity = self._ranks[read.peer]
         read.job = CopyJob(
@@ -1423,8 +1430,8 @@ class PeerScheduler:
                 self._quarantined[transfer] = blocks
                 self._num_quarantined_blocks += len(blocks)
                 logger.error(
-                    "peer L1: quarantined transfer=%s num_blocks=%d; "
-                    "retaining targets until drain",
+                    "Peer L1 quarantined the targets until the transfer drains. "
+                    "transfer=%s num_blocks=%d",
                     transfer,
                     len(blocks),
                 )
@@ -1436,8 +1443,8 @@ class PeerScheduler:
         disabled = self._num_quarantined_blocks > self._quarantine_limit
         if disabled and not self._rdma_disabled:
             logger.error(
-                "peer L1: RDMA disabled: num_quarantined_blocks=%d limit=%d; "
-                "inspect RDMA failures",
+                "Peer L1 disabled RDMA after exceeding the quarantine limit. "
+                "num_quarantined_blocks=%d limit=%d",
                 self._num_quarantined_blocks,
                 self._quarantine_limit,
             )

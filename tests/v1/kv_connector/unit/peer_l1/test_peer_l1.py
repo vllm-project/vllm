@@ -79,6 +79,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
     CopyJob,
     PeerHandshake,
     PeerMemory,
+    PeerMetadata,
     PeerWorkerMetadata,
     TensorGeometry,
 )
@@ -123,6 +124,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transports.mori import
     MoRITransport,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
+    PeerWorker,
     StepEvents,
     exchange_handshake,
     memory_descriptor,
@@ -190,14 +192,17 @@ def test_peer_replay_opt_in_is_accepted_for_readers_and_decode_owners(role, enab
             {"role": "decode", "protected_cap_blocks": -1},
             "protected_cap_blocks must be nonnegative",
         ),
-        ({"unexpected": 1}, "unknown options: unexpected"),
-        ({"shared_secret": "plain-text-secret"}, "unknown options: shared_secret"),
+        ({"unexpected": 1}, "does not support the following options: unexpected"),
+        (
+            {"shared_secret": "plain-text-secret"},
+            "does not support the following options: shared_secret",
+        ),
         ({"read_timeout_s": 0}, "read_timeout_s must be finite and positive"),
         (
             {"read_timeout_s": float("inf")},
             "read_timeout_s must be finite and positive",
         ),
-        ({"rdma_transport": "missing"}, "Unknown RDMA transport"),
+        ({"rdma_transport": "missing"}, "rdma_transport='missing' is unknown"),
         (
             {
                 "instance_id": "instance",
@@ -471,6 +476,19 @@ def test_completed_step_waits_for_delayed_drafter_and_survives_empty_output():
     output = KVConnectorOutput(kv_connector_worker_meta=meta)
     assert not output.is_empty()
     assert not step_events.advance()
+
+
+def test_worker_metadata_reports_the_newest_completed_step(peer_config, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "Event", torch.cpu.Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", torch.cpu.current_stream)
+    worker = PeerWorker(
+        peer_config.vllm_config, peer_config.kv_cache_config, peer_config=PeerL1Config()
+    )
+    worker.wait_for_save(PeerMetadata(step=1))
+    worker.wait_for_save(PeerMetadata(step=2))
+
+    assert worker.build_connector_worker_meta() == PeerWorkerMetadata(completed_step=2)
+    assert worker.build_connector_worker_meta() is None
 
 
 @dataclass
@@ -1453,17 +1471,17 @@ def test_async_receives_keep_uncertain_dma_targets_and_grants(
     assert not receives.poll().finished_recving
     meta = receives.metadata(0)
     if outcome == "late":
-        assert meta.quarantined == {read.identity: (17,)}
+        assert meta.quarantined == {read.read_id: (17,)}
         assert owner.refs == 1
         second = channel.acquire_exact([peer_key])
         retry = receives.add(CopyJob(0, second, ((0, 1, 18),), "async-rid"), 1.0)
         assert retry.begin()
         retry.complete(True, drained=True)
         assert receives.poll().finished_recving == {"async-rid"}
-        assert read.identity in receives.reads
+        assert read.read_id in receives.reads
         late_dma.set_result(b"late bytes")
         assert not receives.poll().finished_recving
-        assert receives.metadata(0).drained == {read.identity}
+        assert receives.metadata(0).drained == {read.read_id}
     else:
         assert not meta.quarantined
     assert not read.begin()
@@ -1935,7 +1953,7 @@ def test_failed_rdma_admission_retries_ipc_without_reusing_quarantined_blocks(
         )
     assert request.request_id in retry.num_scheduled_tokens
     assert request.status == RequestStatus.RUNNING
-    assert first.identity in receives.reads and not released
+    assert first.read_id in receives.reads and not released
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     # Admission memory is cleared on finish; late failure feedback cannot add it.
     scheduler.connector.update_connector_output(
@@ -2156,7 +2174,11 @@ def test_native_closed_handles_raise_python_errors(operation):
 
 
 @pytest.mark.parametrize(
-    "failure,message", [(1, ".*bad_alloc.*"), (2, "peer L1: unknown exception")]
+    "failure,message",
+    [
+        (1, ".*bad_alloc.*"),
+        (2, re.escape("Peer L1 native code raised an unknown exception.")),
+    ],
 )
 def test_rpc_exceptions_are_reported_to_python(
     native_allocation_probe, failure, message
@@ -3033,11 +3055,9 @@ def test_cleanup_drain_times_out_once_when_ipc_owner_never_replies(caplog):
         warnings = [
             record.getMessage()
             for record in caplog.records
-            if "peer L1: cleanup drain timed out" in record.getMessage()
+            if "Peer L1 cleanup drain timed out" in record.getMessage()
         ]
-        assert warnings == [
-            "peer L1: cleanup drain timed out with 1 outstanding cleanup(s)"
-        ]
+        assert warnings == ["Peer L1 cleanup drain timed out. outstanding_cleanups=1"]
     finally:
         if worker is not None:
             worker.join(timeout=5)

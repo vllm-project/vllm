@@ -6,16 +6,14 @@
 #include <sys/eventfd.h>
 
 namespace vllm::peer_l1 {
-inline bool Owner::fits_protected_cap_locked(uint64_t extra,
-                                             uint64_t reserve) const {
+bool Owner::fits_protected_cap_locked(uint64_t extra, uint64_t reserve) const {
   return !has_protected_cap() ||
          (num_protected_blocks_ <= protected_cap_ &&
           extra <= protected_cap_ - num_protected_blocks_ &&
           reserve <= protected_cap_ - num_protected_blocks_ - extra);
 }
 
-inline uint64_t Owner::desired_pin_window_locked(
-    uint64_t num_free_blocks) const {
+uint64_t Owner::desired_pin_window_locked(uint64_t num_free_blocks) const {
   // Keep the reserve at most one eighth of the remaining admissible space.
   constexpr uint64_t kReserveDivisor = 9;
   auto desired =
@@ -26,24 +24,25 @@ inline uint64_t Owner::desired_pin_window_locked(
   return desired;
 }
 
-inline void Owner::update_protection_stats_locked() {
+void Owner::update_protection_stats_locked() {
   if (!has_protected_cap()) return;
   stats_[owner_protected_blocks] =
       num_protected_blocks_ + pin_window_ - num_withheld_blocks_;
   stats_[owner_protected_high_water] = std::max(
       stats_[owner_protected_high_water], stats_[owner_protected_blocks]);
   if (stats_[owner_protected_blocks] > protected_cap_)
-    throw std::logic_error("peer L1: protected capacity overflow");
+    throw std::logic_error(
+        "Peer L1 protected block count exceeds its capacity.");
 }
 
-inline void Owner::protect_locked(BlockState& block) {
+void Owner::protect_locked(BlockState& block) {
   if (has_protected_cap() && !block.is_protected) {
     block.is_protected = true;
     ++num_protected_blocks_;
   }
 }
 
-inline void Owner::unprotect_locked(BlockState& block) {
+void Owner::unprotect_locked(BlockState& block) {
   if (block.is_protected && !block.pins && !block.absorbed && !block.withheld &&
       !block.release_pending) {
     block.is_protected = false;
@@ -51,7 +50,7 @@ inline void Owner::unprotect_locked(BlockState& block) {
   }
 }
 
-inline void Owner::changed_locked(int64_t block_id) {
+void Owner::changed_locked(int64_t block_id) {
   if (blocks_[block_id].dirty) return;
   bool was_empty = dirty_.empty();
   blocks_[block_id].dirty = true;
@@ -59,7 +58,7 @@ inline void Owner::changed_locked(int64_t block_id) {
   if (was_empty) signal_eventfd(wake_);
 }
 
-inline void Owner::event_locked(const PeerKey& peer_key, bool present) {
+void Owner::event_locked(const PeerKey& peer_key, bool present) {
   auto entry = peer_key_prefix_counts_.try_emplace(peer_key[0], 0).first;
   auto& count = entry->second;
   if (present ? count++ != 0 : --count != 0) return;
@@ -74,7 +73,7 @@ inline void Owner::event_locked(const PeerKey& peer_key, bool present) {
   }
 }
 
-inline void Owner::finish_locked(GrantId id, bool consumed) {
+void Owner::finish_locked(GrantId id, bool consumed) {
   auto saved = grants_.find(id);
   if (saved != grants_.end()) {
     auto& grant = saved->second;
@@ -239,7 +238,7 @@ std::optional<OwnerStat> Owner::deferred_rejection_locked(
   return std::nullopt;
 }
 
-inline RetireResult Owner::retire_locked(int64_t block_id, RetireMode mode) {
+RetireResult Owner::retire_locked(int64_t block_id, RetireMode mode) {
   auto& block = blocks_.at(block_id);
   for (const auto& peer_key : block.peer_keys) {
     directory_.erase(peer_key);
@@ -252,7 +251,8 @@ inline RetireResult Owner::retire_locked(int64_t block_id, RetireMode mode) {
     block.withheld = true;
     ++num_withheld_blocks_;
     if (num_withheld_blocks_ > pin_window_)
-      throw std::logic_error("peer L1: pin window overflow");
+      throw std::logic_error(
+          "Peer L1 withheld block count exceeds the pin window.");
     changed_locked(block_id);
     update_protection_stats_locked();
   }
@@ -282,11 +282,15 @@ Owner::Owner(const char* endpoint, uint64_t epoch, size_t num_blocks,
       wake_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)),
       log_capacity_(std::min(log_capacity, kMaxDeltaEvents)) {
   auto sub_endpoint = subscription_endpoint(endpoint);
-  if (has_protected_cap())
-    pin_window_ = std::min(pin_window_, protected_cap_ / 2);
-  update_protection_stats_locked();
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (has_protected_cap())
+      pin_window_ = std::min(pin_window_, protected_cap_ / 2);
+    update_protection_stats_locked();
+  }
   if (credential) credential_ = *credential;
-  if (wake_ < 0) throw std::runtime_error("peer L1: eventfd failed");
+  if (wake_ < 0)
+    throw std::runtime_error("Peer L1 owner could not create its eventfd.");
   try {
     dirty_.reserve(num_blocks);
     pin_window_block_ids_.reserve(std::min<uint64_t>(pin_window, num_blocks));
@@ -376,7 +380,8 @@ size_t Owner::deferred_block_ids(int64_t* out, size_t capacity) {
       if (auto* block_id = directory_.find(peer_key))
         block_ids.insert(*block_id);
   if (block_ids.size() + 1 > capacity)
-    throw std::invalid_argument("peer L1: deferred output too small");
+    throw std::invalid_argument(
+        "Peer L1 deferred block ID buffer is too small.");
   out[0] = deferred_serial_;
   std::copy(block_ids.begin(), block_ids.end(), out + 1);
   return block_ids.size() + 1;
@@ -387,7 +392,7 @@ size_t Owner::absorb(int64_t* out, size_t capacity, uint64_t* stats,
                      size_t n_in_use, uint64_t deferred_snapshot) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (capacity < blocks_.size() * 2)
-    throw std::invalid_argument("peer L1: absorb output too small");
+    throw std::invalid_argument("Peer L1 absorb output buffer is too small.");
   // The scheduler supplies refcounts without intervening allocation. Queue
   // arrivals after that snapshot wait for the next absorb.
   std::set<int64_t> live(in_use, in_use + n_in_use);

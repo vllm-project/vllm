@@ -49,7 +49,7 @@ _DISCOVERY_POLL_S = 0.02
 def rebuild_sliding_window_enabled(options: dict[str, Any]) -> bool:
     enabled = options.get("rebuild_sliding_window", False)
     if not isinstance(enabled, bool):
-        raise ValueError("peer L1: rebuild_sliding_window must be a JSON boolean")
+        raise ValueError("rebuild_sliding_window must be a JSON boolean.")
     return enabled
 
 
@@ -89,16 +89,22 @@ class PeerL1Config:
         }
         unknown = options.keys() - allowed
         if unknown:
-            raise ValueError(f"peer L1: unknown options: {', '.join(sorted(unknown))}")
+            raise ValueError(
+                "PeerL1Connector does not support the following options: "
+                f"{', '.join(sorted(unknown))}."
+            )
         rebuild_sliding_window_enabled(options)
         secret = ""
         secret_env = str(options.get("shared_secret_env", ""))
         if secret_env:
             secret = os.environ.get(secret_env, "")
             if not secret:
-                raise ValueError("peer L1: shared_secret_env is not set")
+                raise ValueError(
+                    "shared_secret_env must name an environment variable with a "
+                    "nonempty value."
+                )
         if options.get("control_host") and not secret_env:
-            raise ValueError("peer L1: control_host requires shared_secret_env")
+            raise ValueError("control_host requires shared_secret_env.")
         result = cls(
             instance_id=str(options.get("instance_id", "")),
             kv_compatibility_id=str(options.get("kv_compatibility_id", "")),
@@ -116,11 +122,11 @@ class PeerL1Config:
             timeout_s=float(options.get("read_timeout_s", _DEFAULT_READ_TIMEOUT_S)),
         )
         if result.role not in ("full", "decode"):
-            raise ValueError("peer L1: role must be full or decode")
+            raise ValueError("role must be full or decode.")
         if result.protected_cap_blocks is not None and result.protected_cap_blocks < 0:
-            raise ValueError("peer L1: protected_cap_blocks must be nonnegative")
+            raise ValueError("protected_cap_blocks must be nonnegative.")
         if not math.isfinite(result.timeout_s) or result.timeout_s <= 0:
-            raise ValueError("peer L1: read_timeout_s must be finite and positive")
+            raise ValueError("read_timeout_s must be finite and positive.")
         if result.rdma_transport is not None:
             transport_loader(result.rdma_transport)
         configured = (
@@ -138,21 +144,19 @@ class PeerL1Config:
                 and 0 < result.port < _MAX_BASE_PORT
             ):
                 raise ValueError(
-                    "peer L1: cross-instance peers need instance_id, "
-                    "kv_compatibility_id, "
-                    "control_host and control_port"
+                    "PeerL1Connector requires instance_id, kv_compatibility_id, "
+                    f"control_host and a control_port from 1 to {_MAX_BASE_PORT - 1} "
+                    "for cross-instance sharing."
                 )
             if ipaddress.ip_address(result.host).is_unspecified:
                 raise ValueError(
-                    "peer L1: control_host must be an advertised, reachable numeric IP"
+                    "control_host must be a numeric IP address reachable by peers."
                 )
             if len(result.seeds) > _MAX_SEEDS or not all(
                 isinstance(seed, str) and seed.startswith("tcp://")
                 for seed in result.seeds
             ):
-                raise ValueError(
-                    "peer L1: peer_seeds must contain at most 128 TCP endpoints"
-                )
+                raise ValueError("peer_seeds must contain at most 128 TCP endpoints.")
         return result
 
     def endpoint(self, rank: int) -> str:
@@ -160,7 +164,8 @@ class PeerL1Config:
         port = self.port + 2 * rank
         if not 0 < port < _MAX_CONTROL_PORT:
             raise ValueError(
-                "peer L1: control/subscription ports exceed the TCP port range"
+                "control_port must leave room for each rank's control and "
+                "subscription ports."
             )
         return f"tcp://{host}:{port}"
 
@@ -287,7 +292,7 @@ class Resolver:
             or not 0 < len(manifest.members) <= _MAX_MEMBERS
             or manifest.world_size != len(manifest.members)
         ):
-            raise ValueError("peer L1: unsupported or incomplete MEMBERS snapshot")
+            raise ValueError("Peer L1 MEMBERS snapshot is unsupported or incomplete.")
         owners = set()
         previous = self._instances.get(manifest.instance_id)
         verified = (
@@ -297,14 +302,15 @@ class Resolver:
         )
         for member in manifest.members:
             if self._stop.is_set():
-                raise ConnectionError("peer L1: resolver is closing")
+                raise ConnectionError("Peer L1 resolver is closing.")
             if (
                 member.instance_id != manifest.instance_id
                 or member.rank in owners
                 or member.epoch <= 0
             ):
                 raise ValueError(
-                    "peer L1: wrong instance, duplicate rank, or bad epoch in MEMBERS"
+                    "Peer L1 MEMBERS snapshot contains a mismatched instance, "
+                    "duplicate rank, or invalid epoch."
                 )
             owners.add(member.rank)
             if verified.get(member.endpoint) == member:
@@ -317,10 +323,12 @@ class Resolver:
             )
             if msgspec.json.decode(hello, type=PeerMemory) != member:
                 raise ValueError(
-                    "peer L1: owner descriptor differs from its membership entry"
+                    "Peer L1 owner descriptor differs from its membership entry."
                 )
         if owners != set(range(manifest.world_size)):
-            raise ValueError("peer L1: MEMBERS ranks are not a complete instance")
+            raise ValueError(
+                "Peer L1 MEMBERS snapshot does not contain every rank in the instance."
+            )
         return manifest
 
     def _refresh_instances(self, now: float) -> None:
@@ -371,7 +379,10 @@ class Resolver:
                 self._next[key] = _Retry(now + delay, min(_MAX_RETRY_S, delay * 2))
                 self._rotations[key] = rotation + 1
                 logger.debug(
-                    "peer L1: MEMBERS unavailable endpoint=%s reason=%s", seed, exc
+                    "Peer L1 could not retrieve the MEMBERS snapshot. endpoint=%s "
+                    "reason=%s",
+                    seed,
+                    exc,
                 )
         self._instances = {
             k: v

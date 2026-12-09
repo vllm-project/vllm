@@ -48,8 +48,8 @@ class Replica {
 
   // Larger groups store peer indices because they do not fit in a bitmask.
   bool use_bitmap() const { return peers_.size() <= kMaxBitmapPeers; }
-  inline uint64_t ready_bitmap() const;
-  inline bool set(uint64_t peer_key_prefix, size_t peer, bool present);
+  uint64_t ready_bitmap() const;
+  bool set(uint64_t peer_key_prefix, size_t peer, bool present);
   void clear(size_t peer);
   bool apply(Peer& peer, size_t id);
   void disconnect(Peer& peer);

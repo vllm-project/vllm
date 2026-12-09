@@ -41,8 +41,8 @@ def validate_pd_replay_group(
         or not transferable
     ):
         raise ValueError(
-            "PD replay retention requires transferable full attention or "
-            "plain SlidingWindowManager groups"
+            "pd_replay_retention requires transferable full attention or plain "
+            "SlidingWindowManager groups."
         )
 
 
@@ -56,15 +56,18 @@ def pd_replay_retention_enabled(config: "KVTransferConfig | None") -> bool:
     options = config.kv_connector_extra_config
     enabled = options.get("pd_replay_retention", False)
     if not isinstance(enabled, bool):
-        raise ValueError("pd_replay_retention must be a JSON boolean")
+        raise ValueError("pd_replay_retention must be a JSON boolean.")
     if enabled:
         if (
             config.kv_connector != "MoRIIOConnector"
             or get_moriio_mode(config) != MoRIIOMode.READ
         ):
-            raise ValueError("pd_replay_retention requires MoRIIOConnector READ mode")
+            raise ValueError("pd_replay_retention requires MoRIIOConnector READ mode.")
         if config.kv_role not in ("kv_producer", "kv_consumer"):
-            raise ValueError("PD replay retention requires a producer or consumer role")
+            raise ValueError(
+                "pd_replay_retention requires kv_role=kv_producer or "
+                "kv_role=kv_consumer."
+            )
     return enabled
 
 
@@ -134,12 +137,13 @@ class PDReplayRetention:
                 )
                 if params.storage_retention_tokens < required:
                     raise ValueError(
-                        "PD replay retention requires a matching "
-                        "storage planning margin"
+                        "PD replay retention requires a larger storage planning margin."
                     )
 
         if manager.storage_retention_provider is not None:
-            raise ValueError("Storage retention is already bound to this pool")
+            raise ValueError(
+                "This block pool already has a storage retention provider."
+            )
         manager.storage_retention_provider = self
 
     def signature(self) -> list[Any]:
@@ -210,10 +214,13 @@ class PDReplayRetention:
         params = request.kv_transfer_params or {}
         source = params.get("pd_replay")
         if not isinstance(source, dict) or source.get("version") != _PD_REPLAY_VERSION:
-            raise VLLMValidationError("Enable pd_replay_retention on both PD instances")
+            raise VLLMValidationError(
+                "Both PD instances must enable pd_replay_retention and use the same "
+                "replay version."
+            )
         if source.get("signature") != self.signature():
             raise VLLMValidationError(
-                "PD replay geometry or speculative settings differ between instances"
+                "PD replay geometry or speculative settings differ between instances."
             )
         prompt, computed = source.get("prompt_tokens"), source.get("computed_tokens")
         if (
@@ -222,18 +229,22 @@ class PDReplayRetention:
             or not 0 <= computed <= prompt == request.num_prompt_tokens
         ):
             raise VLLMValidationError(
-                "Invalid PD replay prompt or computed-token range"
+                "PD replay prompt or computed-token counts are invalid."
             )
         local = source.get("local_tokens", 0)
         max_hit = max(0, prompt - max(1, self.lookahead))
         max_hit = max_hit // self.alignment * self.alignment
         if not isinstance(local, int) or not 0 <= local <= min(computed, max_hit):
-            raise VLLMValidationError("Invalid PD replay producer local-hit length")
+            raise VLLMValidationError(
+                "PD replay producer local-hit length is outside the allowed range."
+            )
         ranges = source.get("ranges")
         if ranges != [
             list(r) for r in self.ranges(prompt, computed, local_tokens=local)
         ]:
-            raise VLLMValidationError("Invalid PD replay absolute block ranges")
+            raise VLLMValidationError(
+                "PD replay block ranges differ from the expected absolute ranges."
+            )
         blocks = params.get("remote_block_ids")
         if (
             not isinstance(blocks, (list, tuple))
@@ -246,7 +257,7 @@ class PDReplayRetention:
             )
         ):
             raise VLLMValidationError(
-                "PD replay source contains null or missing blocks"
+                "PD replay source contains null or missing blocks."
             )
         return ReplaySource(
             version=source["version"],
@@ -262,7 +273,7 @@ class PDReplayRetention:
         if self.producer and params.get("do_remote_decode"):
             if request.max_tokens != 1:
                 raise VLLMValidationError(
-                    "PD replay producer requests require max_tokens=1"
+                    "PD replay producer requests require max_tokens=1."
                 )
         elif not self.producer and params.get("do_remote_prefill"):
             return self.source(request)
@@ -349,7 +360,7 @@ class PDReplayRetention:
             chosen = list(group[start:end])
             if len(chosen) != end - start or any(b <= 0 for b in chosen):
                 raise VLLMValidationError(
-                    "PD replay export requires real blocks throughout each range"
+                    "PD replay export requires real blocks throughout each range."
                 )
             selected.append(chosen)
         source = ReplaySource(
@@ -374,7 +385,7 @@ class PDReplayRetention:
         local_tokens = self.allocations[request.request_id].local_tokens
         load_end = local_tokens + external
         if load_end > source.computed_tokens:
-            raise ValueError("PD replay read exceeds the producer's computed tokens")
+            raise ValueError("PD replay read exceeds the producer's computed tokens.")
         # Local cache hits are measured before num_computed_tokens is updated.
         dst, src = [], []
         for group, local_ids, remote_ids, (start, end), (backed_start, _) in zip(
@@ -395,7 +406,7 @@ class PDReplayRetention:
                 b <= 0 for b in local_ids[backed_start:read_end]
             ):
                 raise RuntimeError(
-                    "PD replay destination contains null or missing blocks"
+                    "PD replay destination contains null or missing blocks."
                 )
             dst.append(list(local_ids[read_start:read_end]))
             src.append(list(remote_ids[read_start - start : read_end - start]))

@@ -90,7 +90,9 @@ class MoRITransport(PeerReadTransport):
     def __init__(self, storage: torch.UntypedStorage, host: str) -> None:
         os.environ.setdefault("MORI_DISABLE_AUTO_XGMI", "1")
         if os.environ["MORI_DISABLE_AUTO_XGMI"] != "1":
-            raise ValueError("peer L1: RDMA peers require MORI_DISABLE_AUTO_XGMI=1")
+            raise ValueError(
+                "PeerL1Connector requires MORI_DISABLE_AUTO_XGMI=1 for MoRI RDMA reads."
+            )
         from mori.io import BackendType, IOEngine, IOEngineConfig
 
         from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
@@ -118,12 +120,14 @@ class MoRITransport(PeerReadTransport):
     def open(self, advertisement: bytes) -> MoRISession:
         advertised = msgspec.json.decode(advertisement, type=Advertisement)
         if advertised.version != _ADVERTISEMENT_VERSION:
-            raise ValueError("peer L1: unsupported MoRI peer advertisement version")
+            raise ValueError(
+                "Peer L1 does not support this MoRI advertisement version."
+            )
         self.wrapper.register_remote_engine(advertised.engine)
         memory = self.wrapper.get_unpack_memory_metadata(advertised.memory)
         session = self.wrapper.build_session(self.wrapper.local_memory_metadata, memory)
         if session is None:
-            raise RuntimeError("peer L1: MoRI could not create an RDMA read session")
+            raise RuntimeError("MoRI could not create a peer L1 RDMA read session.")
         return MoRISession(self.wrapper, session, memory)
 
     def close(self) -> None:

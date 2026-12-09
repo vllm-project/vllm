@@ -107,7 +107,7 @@ class RdmaReadSession:
             success = True
         except Exception:
             logger.debug(
-                "peer L1: RDMA receive failed request=%s",
+                "Peer L1 RDMA receive failed. request=%s",
                 read.job.request_id,
                 exc_info=True,
             )
@@ -120,7 +120,7 @@ class RdmaReadSession:
             min(progress.transport.max_range_bytes, progress.max_bytes_per_post),
         )
         if not segments.sizes.size:
-            raise ValueError("peer L1: RDMA receive has no byte regions")
+            raise ValueError("Peer L1 RDMA receive has no byte regions.")
         # Queueing can span an owner restart. Revalidate its epoch before
         # posting through a cached memory registration into our targets.
         try:
@@ -132,7 +132,7 @@ class RdmaReadSession:
             raise
         if msgspec.json.decode(hello, type=PeerMemory) != self.remote:
             progress.reason = ReadFailure.OWNER_CHANGED
-            raise ValueError("peer L1: RDMA owner epoch or description changed")
+            raise ValueError("Peer L1 RDMA owner epoch or descriptor changed.")
         return segments
 
     @staticmethod
@@ -232,7 +232,7 @@ class RdmaReadMover:
             )
             <= 0
         ):
-            raise ValueError("peer L1: RDMA transport limits must be positive")
+            raise ValueError("Peer L1 RDMA transport limits must be positive.")
         self.transport = transport(storage, peer_config.host)
         # Keep published registrations even if initialization or shutdown fails.
         _PROCESS_LIFETIME.append(self)
@@ -251,7 +251,7 @@ class RdmaReadMover:
         if key not in self._sessions:
             if remote.rdma_transport != self.transport.name:
                 raise ValueError(
-                    "peer L1: RDMA transport differs from the peer advertisement"
+                    "Peer L1 RDMA transport differs from the peer advertisement."
                 )
             plan = RangePlan.pair(remote, self.local)
             self._sessions[key] = RdmaReadSession(
@@ -264,14 +264,14 @@ class RdmaReadMover:
         return self._sessions[key]
 
     def submit(self, read: AsyncRead, ready: Callable[[], bool]) -> None:
-        self._reads[read.identity] = read
+        self._reads[read.read_id] = read
         try:
             self._work.put_nowait((read, ready))
         except queue.Full:
             read.cancel_unsubmitted(ReadFailure.QUEUE_FULL)
 
-    def retire(self, identity: str) -> None:
-        self._reads.pop(identity, None)
+    def retire(self, read_id: str) -> None:
+        self._reads.pop(read_id, None)
 
     def _run(self) -> None:
         torch.accelerator.set_device_index(self.storage.device)
@@ -289,13 +289,13 @@ class RdmaReadMover:
                 continue
             try:
                 if read.job.memory is None:
-                    raise ValueError("peer L1: RDMA receive lacks its owner descriptor")
+                    raise ValueError("Peer L1 RDMA receive lacks its owner descriptor.")
                 session = self._session(read.job.memory)
                 session.run(read, ready, self._stop)
             except Exception:
                 read.complete(False, drained=not read.submitted)
                 logger.debug(
-                    "peer L1: RDMA setup failed request=%s",
+                    "Peer L1 RDMA setup failed. request=%s",
                     read.job.request_id,
                     exc_info=True,
                 )

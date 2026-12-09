@@ -15,13 +15,14 @@ int64_t checked(F&& fn) noexcept {
   } catch (const std::exception& e) {
     std::snprintf(last_error, sizeof(last_error), "%s", e.what());
   } catch (...) {
-    std::snprintf(last_error, sizeof(last_error), "peer L1: unknown exception");
+    std::snprintf(last_error, sizeof(last_error),
+                  "Peer L1 native code raised an unknown exception.");
   }
   return -1;
 }
 template <class T>
 T* handle(void* pointer) {
-  if (!pointer) throw std::invalid_argument("peer L1: handle is closed");
+  if (!pointer) throw std::invalid_argument("Peer L1 handle is closed.");
   auto* result = static_cast<T*>(pointer);
   result->check_error();
   return result;

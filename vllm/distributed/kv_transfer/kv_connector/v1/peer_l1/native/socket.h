@@ -33,7 +33,8 @@ inline SocketAddress address(const char* endpoint) {
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     if (value.empty() || value.size() + 1 >= sizeof(addr.sun_path))
-      throw std::invalid_argument("peer L1: invalid Unix endpoint");
+      throw std::invalid_argument(
+          "Peer L1 Unix endpoint name is empty or too long.");
     memcpy(addr.sun_path + 1, value.data(), value.size());
     result.length = offsetof(sockaddr_un, sun_path) + 1 + value.size();
     memcpy(&result.storage, &addr, result.length);
@@ -41,7 +42,8 @@ inline SocketAddress address(const char* endpoint) {
   }
   auto separator = value.rfind(':');
   if (separator == std::string::npos || separator < 6)
-    throw std::invalid_argument("peer L1: TCP endpoint needs an IP and port");
+    throw std::invalid_argument(
+        "Peer L1 TCP endpoints require an IP address and a port.");
   auto host = value.substr(6, separator - 6);
   auto port_text = value.substr(separator + 1);
   unsigned port = 0;
@@ -49,14 +51,16 @@ inline SocketAddress address(const char* endpoint) {
                                 port_text.data() + port_text.size(), port);
   if (parsed.ec != std::errc{} ||
       parsed.ptr != port_text.data() + port_text.size() || port > 65535)
-    throw std::invalid_argument("peer L1: invalid TCP port");
+    throw std::invalid_argument(
+        "Peer L1 TCP port must be an integer from 0 to 65535.");
   if (host.size() > 2 && host.front() == '[' && host.back() == ']') {
     host = host.substr(1, host.size() - 2);
     sockaddr_in6 addr{};
     addr.sin6_family = AF_INET6;
     addr.sin6_port = htons(port);
     if (inet_pton(AF_INET6, host.c_str(), &addr.sin6_addr) != 1)
-      throw std::invalid_argument("peer L1: invalid IPv6 address");
+      throw std::invalid_argument(
+          "Peer L1 TCP endpoint has an invalid IPv6 address.");
     result.length = sizeof(addr);
     memcpy(&result.storage, &addr, sizeof(addr));
   } else {
@@ -65,7 +69,7 @@ inline SocketAddress address(const char* endpoint) {
     addr.sin_port = htons(port);
     if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1)
       throw std::invalid_argument(
-          "peer L1: TCP endpoints require a numeric IP");
+          "Peer L1 TCP endpoints require a numeric IP address.");
     result.length = sizeof(addr);
     memcpy(&result.storage, &addr, sizeof(addr));
   }
@@ -87,7 +91,7 @@ inline std::string subscription_endpoint(const std::string& endpoint) {
           : ntohs(reinterpret_cast<sockaddr_in*>(&addr.storage)->sin_port);
   if (!port || port == 65535)
     throw std::invalid_argument(
-        "peer L1: TCP control needs a port in 1..65534");
+        "Peer L1 TCP control port must be between 1 and 65534.");
   return endpoint.substr(0, endpoint.rfind(':') + 1) + std::to_string(port + 1);
 }
 
@@ -104,7 +108,8 @@ inline int make_listener(SocketAddress addr) {
   int family = addr.storage.ss_family;
   int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0)
-    throw std::system_error(errno, std::generic_category(), "peer L1: socket");
+    throw std::system_error(errno, std::generic_category(),
+                            "Peer L1 could not create the listener socket");
   int one = 1;
   if ((family != AF_UNIX &&
        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one))) ||
@@ -112,7 +117,7 @@ inline int make_listener(SocketAddress addr) {
     int error = errno;
     close(fd);
     throw std::system_error(error, std::generic_category(),
-                            "peer L1: listener setup failed");
+                            "Peer L1 could not set up the listener socket");
   }
   return fd;
 }

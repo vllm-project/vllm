@@ -115,16 +115,18 @@ def validated_members(
     members = []
     for member in gathered:
         if not isinstance(member, PeerMemory):
-            raise RuntimeError("peer L1: invalid member description in DP handshake")
+            raise RuntimeError(
+                "Peer L1 DP handshake contains an invalid member description."
+            )
         members.append(member)
     if {m.rank for m in members} != set(range(len(members))) or not 0 <= rank < len(
         members
     ):
-        raise ValueError("peer L1: requires a complete DP membership")
+        raise ValueError("Peer L1 DP handshake must include every rank exactly once.")
     if derive_instance_id:
         if any(m.kv_compatibility_id for m in members):
             raise ValueError(
-                "peer L1: ranks disagree on whether to derive the instance ID"
+                "Peer L1 ranks disagree on whether to derive the instance ID."
             )
         # The gather defines this instance; engine IDs intentionally differ by DP rank.
         instance = next(m.instance_id for m in members if m.rank == 0)
@@ -133,19 +135,17 @@ def validated_members(
     for member in members:
         if member.compatibility != local.compatibility:
             raise ValueError(
-                "peer L1: KV geometry or model compatibility differs across ranks"
+                "Peer L1 KV geometry or model compatibility differs across ranks."
             )
         if (
             member.instance_id != local.instance_id
             or member.hash_settings != local.hash_settings
         ):
             raise ValueError(
-                "peer L1: instance identity or prefix hash settings differ across ranks"
+                "Peer L1 instance IDs or prefix hash settings differ across ranks."
             )
         if member.role != local.role:
-            raise ValueError(
-                "peer L1: roles differ across ranks; use one role per instance"
-            )
+            raise ValueError("role must be the same on all ranks in an instance.")
     return members
 
 
@@ -167,7 +167,7 @@ def exchange_handshake(
         gathered = [(local, proposed)]
     entries = [item for item in gathered if item is not None]
     if len(entries) != world:
-        raise RuntimeError("peer L1: received an incomplete memory handshake")
+        raise RuntimeError("Peer L1 memory handshake is missing a DP rank.")
     members = validated_members(
         [member for member, _ in entries],
         rank=local.rank,
@@ -177,7 +177,7 @@ def exchange_handshake(
     if len(secret) != CREDENTIAL_BYTES or any(
         value and value != secret for _, value in entries
     ):
-        raise ValueError("peer L1: credentials differ across DP ranks")
+        raise ValueError("Peer L1 credentials differ across DP ranks.")
     return PeerHandshake(members, secret)
 
 
@@ -249,7 +249,9 @@ class IpcCopier:
                     self.stream.cuda_stream, self.cleanup.callback_address, node
                 )
                 if result != 0:
-                    raise RuntimeError(f"peer L1: completion callback failed: {result}")
+                    raise RuntimeError(
+                        f"Peer L1 could not launch the completion callback ({result})."
+                    )
         torch.cuda.current_stream().wait_event(done)
         return done
 
@@ -273,10 +275,10 @@ def _warn_if_rocm_copy_queue_shared() -> None:
     ):
         return
     logger.warning(
-        "peer L1: copies may share a normal-priority HIP queue with other "
-        "streams and delay them. Launch with DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 "
-        "and ROCPROFILER_QUEUE_INTERPOSITION=1 before HIP initialization; "
-        "legacy profiler interception drops hardware queue priority."
+        "Peer L1 copies can delay streams sharing a normal-priority HIP queue. Legacy "
+        "profiler interception drops hardware queue priority. Set "
+        "DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 and ROCPROFILER_QUEUE_INTERPOSITION=1 "
+        "before HIP initialization."
     )
 
 
@@ -302,7 +304,8 @@ class PeerWorker:
             and not os.environ.get("PYTHONHASHSEED")
         ):
             raise ValueError(
-                "peer L1: cross-instance xxhash requires a shared PYTHONHASHSEED"
+                "PeerL1Connector requires the same PYTHONHASHSEED on all instances "
+                "for cross-instance xxhash."
             )
         self.rank = vllm_config.parallel_config.data_parallel_rank
         self._cleanup: CleanupQueue | None = None
@@ -324,23 +327,27 @@ class PeerWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if not kv_caches:
-            raise ValueError("peer L1: requires a device KV cache")
+            raise ValueError("PeerL1Connector requires a device KV cache.")
         storages = {
             tensor.untyped_storage().data_ptr(): tensor.untyped_storage()
             for tensor in kv_caches.values()
         }
         if len(storages) != 1:
-            raise ValueError("peer L1: requires one shared device backing allocation")
+            raise ValueError(
+                "PeerL1Connector requires one shared device backing allocation."
+            )
         self._storage = next(iter(storages.values()))
         if self._storage.device.type != "cuda":
-            raise ValueError("peer L1: IPC requires CUDA or ROCm device memory")
+            raise ValueError(
+                "PeerL1Connector requires CUDA or ROCm device memory for IPC."
+            )
         device = torch.accelerator.current_device_index()
         world = self.vllm_config.parallel_config.data_parallel_size
         local = memory_descriptor(
             self.vllm_config, self.kv_cache_config, self.peer_config
         )
         if local.backing_bytes > self._storage.nbytes():
-            raise ValueError("peer L1: KV geometry exceeds the actual storage")
+            raise ValueError("Peer L1 KV geometry exceeds the local storage.")
         if self.peer_config.instance_id:
             from .rdma import RdmaReadMover
 
@@ -382,21 +389,20 @@ class PeerWorker:
     def _import_peer(self, member: PeerMemory, local: PeerMemory, device: int) -> None:
         if member.host != local.host and self._rdma is None:
             raise ValueError(
-                "peer L1: requires all DP workers on the same host "
-                "unless RDMA is configured"
+                "PeerL1Connector requires RDMA when DP workers run on different hosts."
             )
         self._members[member.rank] = member
         if member.rank == self.rank:
             return
         if member.host != local.host:
             if not member.rdma:
-                raise ValueError("peer L1: remote DP worker has no RDMA memory session")
+                raise ValueError("Peer L1 remote DP worker has no RDMA memory session.")
             return
         self._ipc_plans[member.rank] = RangePlan.pair(member, local)
         handle = member.handles[self.rank]
         storage = torch.UntypedStorage._new_shared_cuda(device, *handle[1:])
         if member.backing_bytes > storage.nbytes():
-            raise ValueError("peer L1: KV geometry exceeds the imported storage")
+            raise ValueError("Peer L1 KV geometry exceeds the imported storage.")
         self._imported_storages[member.rank] = storage
 
     def get_handshake_metadata(self) -> PeerHandshake | None:
@@ -474,9 +480,9 @@ class PeerWorker:
         assert self._cleanup is not None
         release_grant(self._cleanup, grant, consumed)
 
-    def _retire(self, identity: str) -> None:
+    def _retire(self, read_id: str) -> None:
         if self._rdma is not None:
-            self._rdma.retire(identity)
+            self._rdma.retire(read_id)
 
     def get_stats(self) -> PeerL1Stats:
         return self._stats.clone_and_reset()

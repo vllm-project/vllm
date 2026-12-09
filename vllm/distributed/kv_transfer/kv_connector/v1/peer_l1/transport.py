@@ -87,7 +87,7 @@ TRANSPORTS: dict[str, Callable[[], type[PeerReadTransport]]] = {"mori": _mori_tr
 def transport_loader(name: str) -> Callable[[], type[PeerReadTransport]]:
     if name not in TRANSPORTS:
         raise ValueError(
-            f"peer L1: Unknown RDMA transport {name!r}; choose from {list(TRANSPORTS)}"
+            f"rdma_transport={name!r} is unknown. Choose one of {list(TRANSPORTS)}."
         )
     return TRANSPORTS[name]
 
@@ -97,7 +97,7 @@ def get_transport(name: str | None = None) -> type[PeerReadTransport]:
         cls = transport_loader(name)()
         if not cls.available():
             raise RuntimeError(
-                f"peer L1: RDMA transport {name!r} is unavailable. Check dependencies."
+                f"rdma_transport={name!r} is unavailable. Check its dependencies."
             )
         return cls
     available = []
@@ -107,7 +107,8 @@ def get_transport(name: str | None = None) -> type[PeerReadTransport]:
             available.append(cls)
     if len(available) != 1:
         raise RuntimeError(
-            "peer L1: Set rdma_transport to one available implementation; "
+            "PeerL1Connector could not select an RDMA transport. Check the "
+            "dependencies and set rdma_transport to an available implementation. "
             f"available={[cls.name for cls in available]}, "
             f"registered={list(TRANSPORTS)}"
         )

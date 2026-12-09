@@ -502,7 +502,7 @@ def test_moriio_sliding_window_replay_requires_explicit_boolean_opt_in(role, ena
         ),
         (
             {"kv_role": "kv_both"},
-            "PD replay retention requires a producer or consumer role",
+            "pd_replay_retention requires kv_role=kv_producer or kv_role=kv_consumer",
         ),
     ],
 )

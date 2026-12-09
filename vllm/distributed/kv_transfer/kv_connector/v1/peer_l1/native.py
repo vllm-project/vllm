@@ -102,18 +102,19 @@ def library():
     compiler = shlex.split(get_cxx_compiler())
     if not compiler or shutil.which(compiler[0]) is None:
         raise RuntimeError(
-            "peer L1: install a C++17 compiler or set CXX for PeerL1Connector"
+            "PeerL1Connector requires a C++17 compiler. Install one or set CXX."
         )
     if not is_ninja_available():
         raise RuntimeError(
-            "peer L1: install ninja to build the PeerL1Connector native library"
+            "PeerL1Connector requires Ninja to build its native library."
         )
     source_dir = Path(__file__).with_suffix("")
     digest = hashlib.sha256()
     sources = sorted(source_dir.glob("*.cpp"))
-    for path in sorted([*sources, *source_dir.glob("*.h")]):
-        digest.update(path.name.encode() + b"\0")
-        digest.update(path.read_bytes() + b"\0")
+    for path in sorted(source_dir.rglob("*")):
+        if path.suffix in (".h", ".cpp"):
+            digest.update(path.relative_to(source_dir).as_posix().encode() + b"\0")
+            digest.update(path.read_bytes() + b"\0")
     name = f"vllm_peer_l1_{digest.hexdigest()[:12]}"
     build_directory = Path(envs.VLLM_CACHE_ROOT) / "peer_l1" / name
     build_directory.mkdir(parents=True, exist_ok=True)
@@ -202,7 +203,7 @@ def peer_key_array(peer_keys: list[bytes]) -> np.ndarray:
 
 def credential_array(credential: bytes) -> np.ndarray:
     if credential and len(credential) != CREDENTIAL_BYTES:
-        raise ValueError("peer L1: credential must contain 32 bytes")
+        raise ValueError("Peer L1 credentials must contain 32 bytes.")
     return np.frombuffer(credential or bytes(CREDENTIAL_BYTES), dtype=np.uint64)
 
 
@@ -229,13 +230,15 @@ def fetch_descriptor(
         auth.ctypes.data,
     )
     if n <= 0 or not 0 <= out[0] <= (n - 1) * 8:
-        raise ConnectionError("peer L1: descriptor unavailable or unauthorized")
+        raise ConnectionError(
+            "Peer L1 descriptor is unavailable or the request is unauthorized."
+        )
     return out[1:n].tobytes()[: int(out[0])]
 
 
 def _blob_words(data: bytes) -> np.ndarray:
     if len(data) > _MAX_DESCRIPTOR_BYTES - 8:
-        raise ValueError("peer L1: descriptor exceeds 512 KiB")
+        raise ValueError("Peer L1 descriptor and length field exceed 512 KiB.")
     return np.frombuffer(
         struct.pack("<Q", len(data)) + data + bytes(-len(data) % 8), dtype=np.int64
     )
@@ -263,13 +266,11 @@ class NativeOwner:
         clock: Callable[[], float] | None = None,
     ):
         if min(num_blocks, pin_cap, pin_window, lease_ms, log_capacity) <= 0:
-            raise ValueError("peer L1: owner limits must be positive")
+            raise ValueError("Peer L1 owner limits must be positive.")
         if initial_pin_window is not None and not 0 <= initial_pin_window <= pin_window:
-            raise ValueError(
-                "peer L1: initial pin window must be between zero and pin_window"
-            )
+            raise ValueError("initial_pin_window must be between zero and pin_window.")
         if protected_cap is not None and protected_cap < 0:
-            raise ValueError("peer L1: protected capacity must be nonnegative")
+            raise ValueError("protected_cap must be nonnegative.")
         self.endpoint = endpoint
         self.epoch = epoch
         self._lib = library()
@@ -323,7 +324,7 @@ class NativeOwner:
 
     def publish(self, peer_keys: list[bytes], block_ids: list[int]) -> None:
         if len(peer_keys) != len(block_ids):
-            raise ValueError("peer L1: each peer key needs one block ID")
+            raise ValueError("Peer L1 requires one block ID per peer key.")
         peer_key_words = peer_key_array(peer_keys)
         block_id_array = np.asarray(block_ids, dtype=np.int64)
         self._lib.l1_owner_publish(
@@ -355,7 +356,7 @@ class NativeOwner:
         Apply them before allocating again so the deferred snapshot stays valid.
         """
         if num_free_blocks is not None and num_free_blocks < 0:
-            raise ValueError("peer L1: free block count must be nonnegative")
+            raise ValueError("Peer L1 free block count must be nonnegative.")
         if in_use_block_ids is None:
             self.deferred_block_ids()
         in_use = (
@@ -397,7 +398,7 @@ class NativeOwner:
 
     def deferred_block_ids(self) -> list[int]:
         if not self._handle:
-            raise RuntimeError("peer L1: handle is closed")
+            raise RuntimeError("Peer L1 handle is closed.")
         if not self.has_deferred_blocks:
             self._deferred_snapshot = 0
             return []
@@ -418,7 +419,7 @@ class NativeOwner:
 
     def complete_absorb(self, num_free_blocks: int) -> None:
         if num_free_blocks < 0:
-            raise ValueError("peer L1: free block count must be nonnegative")
+            raise ValueError("Peer L1 free block count must be nonnegative.")
         self._lib.l1_owner_complete_absorb(
             self._handle, num_free_blocks, self._stats.ctypes.data
         )
@@ -518,7 +519,7 @@ class PlacementReplica:
         block is present.
         """
         if len(peer_keys) != len(starts):
-            raise ValueError("peer L1: expected one block start per peer key")
+            raise ValueError("Peer L1 requires one block start per peer key.")
         starts = np.ascontiguousarray(starts, dtype=np.int64)
         if not peer_keys or not peers:
             return np.full(len(peers), -1, dtype=np.int64)
@@ -606,7 +607,7 @@ class CleanupQueue:
 
     def enqueue(self, node: int) -> None:
         if not self._handle:
-            raise RuntimeError("peer L1: handle is closed")
+            raise RuntimeError("Peer L1 handle is closed.")
         self._lib.l1_cleanup_enqueue(node)
 
     def close(self, *, drain: bool = False) -> None:
@@ -616,8 +617,7 @@ class CleanupQueue:
                     remaining = self._lib.l1_cleanup_drain(self._handle)
                     if remaining:
                         logger.warning(
-                            "peer L1: cleanup drain timed out with %d "
-                            "outstanding cleanup(s)",
+                            "Peer L1 cleanup drain timed out. outstanding_cleanups=%d",
                             remaining,
                         )
             finally:

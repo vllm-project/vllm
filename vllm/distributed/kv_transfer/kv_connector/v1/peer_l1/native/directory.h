@@ -36,7 +36,8 @@ class FlatMap {
     size_t result = 16;
     while (live_keys > result / 2) {
       if (result > std::numeric_limits<size_t>::max() / 2)
-        throw std::length_error("peer L1: directory capacity overflow");
+        throw std::length_error(
+            "Peer L1 directory capacity exceeds the size limit.");
       result *= 2;
     }
     return result;

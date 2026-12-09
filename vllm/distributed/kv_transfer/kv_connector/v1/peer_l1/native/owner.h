@@ -182,16 +182,16 @@ class Owner {
       std::numeric_limits<uint64_t>::max();
 
   bool has_protected_cap() const { return protected_cap_ != kUnlimited; }
-  inline bool fits_protected_cap_locked(uint64_t extra, uint64_t reserve) const;
-  inline uint64_t desired_pin_window_locked(uint64_t num_free_blocks) const;
-  inline void update_protection_stats_locked();
-  inline void protect_locked(BlockState& block);
-  inline void unprotect_locked(BlockState& block);
+  bool fits_protected_cap_locked(uint64_t extra, uint64_t reserve) const;
+  uint64_t desired_pin_window_locked(uint64_t num_free_blocks) const;
+  void update_protection_stats_locked();
+  void protect_locked(BlockState& block);
+  void unprotect_locked(BlockState& block);
 
-  inline void changed_locked(int64_t block_id);
-  inline void event_locked(const PeerKey& peer_key, bool present);
+  void changed_locked(int64_t block_id);
+  void event_locked(const PeerKey& peer_key, bool present);
   uint8_t& deferred_pending_flag_locked() { return published_[blocks_.size()]; }
-  inline void finish_locked(GrantId id, bool consumed = false);
+  void finish_locked(GrantId id, bool consumed = false);
   void expire();
   std::vector<int64_t> dispatch(const Request& request,
                                 const std::vector<WireRecord>& records);
@@ -200,7 +200,7 @@ class Owner {
       const Grant& grant, size_t found, size_t unique, uint64_t cost,
       uint64_t free_block_budget,
       uint64_t num_additional_protected_blocks) const;
-  inline RetireResult retire_locked(int64_t block_id, RetireMode mode);
+  RetireResult retire_locked(int64_t block_id, RetireMode mode);
 
  public:
   Owner(const char* endpoint, uint64_t epoch, size_t num_blocks,

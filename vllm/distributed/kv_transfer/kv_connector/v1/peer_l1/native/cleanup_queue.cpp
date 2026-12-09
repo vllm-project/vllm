@@ -7,7 +7,9 @@
 namespace vllm::peer_l1 {
 CleanupQueue::CleanupQueue(int timeout_ms)
     : timeout_ms_(timeout_ms), wake_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
-  if (wake_ < 0) throw std::runtime_error("peer L1: eventfd failed");
+  if (wake_ < 0)
+    throw std::runtime_error(
+        "Peer L1 cleanup queue could not create its eventfd.");
   try {
     thread_ = std::thread([this] { run(); });
   } catch (...) {
