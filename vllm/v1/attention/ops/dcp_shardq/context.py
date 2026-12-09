@@ -444,6 +444,8 @@ def make_dcp_shardq_planner(
     world = get_dcp_group().world_size
     # A layer pushes with its indexer or without one (reusing another layer's
     # top-k), and the new tokens' MLA entries when it does not write its KV cache.
+    # Every layer of the builder attends its steps' gathered context, MTP
+    # layers (which are not ShardQ-eligible) included.
     for has_indexer, mla_new_tokens in sorted(
         {
             (
@@ -451,7 +453,6 @@ def make_dcp_shardq_planner(
                 not layer.writes_kv_cache,
             )
             for layer in mla_layers
-            if layer.use_shardq
         }
     ):
         DCP_CONTEXT_PUSH_KERNEL.register_warmup(
