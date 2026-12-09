@@ -71,6 +71,8 @@ class RequestState:
 
         # Max total seq length (prompt_len + max_tokens).
         self.max_seq_len = np.zeros(self.max_num_reqs, dtype=np.int32)
+        # Conservative lower bound on output tokens produced before this step.
+        self.min_num_output_tokens = np.zeros(self.max_num_reqs, dtype=np.int32)
 
         # Draft tokens.
         self.draft_tokens = torch.zeros(
@@ -101,13 +103,16 @@ class RequestState:
         self.req_id_to_index[req_id] = req_idx
         self.index_to_req_id[req_idx] = req_id
 
-        self.max_seq_len[req_idx] = prompt_len + max_tokens
+        # Compute in Python int before clamping to max_model_len so large
+        # max_tokens (e.g. 2**31 - 1 with ignore_eos=True) cannot overflow int32.
+        self.max_seq_len[req_idx] = min(prompt_len + max_tokens, self.max_model_len)
         self.prompt_len.np[req_idx] = prompt_len
         prefill_len = len(all_token_ids)
         assert prefill_len >= prompt_len, (
             f"prefill_len {prefill_len} < prompt_len {prompt_len}"
         )
         self.prefill_len.np[req_idx] = prefill_len
+        self.min_num_output_tokens[req_idx] = prefill_len - prompt_len
         self.total_len.stage_write_elem(req_idx, prefill_len)
         self.all_token_ids.stage_write(req_idx, 0, all_token_ids)
         self.num_computed_prefill_tokens[req_idx] = num_computed_tokens
