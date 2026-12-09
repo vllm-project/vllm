@@ -28,6 +28,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 from transformers import BatchFeature, DeepseekV4Config
+from transformers.image_transforms import to_pil_image
 
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
@@ -174,7 +175,7 @@ def load_image(
     decoded (vLLM supplies PIL images instead of a record dict).
     """
     p = patch_size
-    image = image.convert("RGB")
+    image = to_pil_image(image).convert("RGB")
     width, height = image.size
     if max_wh_ratio is not None and width > height * max_wh_ratio:
         width = height * max_wh_ratio
@@ -194,16 +195,15 @@ def load_image(
         image = ImageOps.pad(image, (best_width, best_height), color=(127, 127, 127))
     assert do_rescale == do_normalize
     pixels = np.asarray(image, dtype=np.uint8)
-    if do_normalize:
-        x = torch.from_numpy(_NORMALIZE_LUT[pixels]).view(torch.bfloat16)
-    else:
-        x = torch.from_numpy(pixels)
-    patches = (
-        x.permute(2, 0, 1)
-        .reshape(3, n_vit_h, p, n_vit_w, p)
-        .permute(1, 3, 0, 2, 4)
+    patches_np = np.ascontiguousarray(
+        pixels.reshape(n_vit_h, p, n_vit_w, p, 3)
+        .transpose(0, 2, 4, 1, 3)
         .reshape(n_vit_h * n_vit_w, 3, p, p)
     )
+    if do_normalize:
+        patches = torch.from_numpy(_NORMALIZE_LUT[patches_np]).view(torch.bfloat16)
+    else:
+        patches = torch.from_numpy(patches_np)
     return patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w
 
 
