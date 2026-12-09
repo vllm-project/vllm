@@ -105,6 +105,15 @@ class ActivationMonitorRunner:
         """
         self._score_rows(aux_hidden_states, input_batch)
 
+    def drafter_aux_hidden_states(
+        self, aux_hidden_states: list[torch.Tensor] | None
+    ) -> list[torch.Tensor] | None:
+        """The drafter's layers among the decoder's aux hidden states, as it
+        reads them without a monitor, or None for a drafter that reads none."""
+        if self.drafter_aux_indices is None or aux_hidden_states is None:
+            return None
+        return [aux_hidden_states[i] for i in self.drafter_aux_indices]
+
     def score(
         self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
     ) -> tuple[torch.Tensor, np.ndarray] | None:
