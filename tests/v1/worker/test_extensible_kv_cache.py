@@ -269,6 +269,35 @@ def test_sizing_step_measures_torch_reserve_growth():
     assert kv_cache.torch_reserve_growth_bytes == 924 * mib
 
 
+@requires_cuda
+def test_transient_peak_excludes_compilation():
+    """A compile in the warmup window is not a serving transient, and the
+    peak reached before it must survive the allocator reset."""
+    from vllm.compilation.monitor import monitor_torch_compile
+    from vllm.config import CompilationMode
+    from vllm.utils.mem_utils import PeakTracker, active_peak_tracker
+
+    mib = 1 << 20
+    vllm_config = VllmConfig()
+    vllm_config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    kv_cache = ExtensibleKVCache.__new__(ExtensibleKVCache)
+    kv_cache.reserved_headroom_bytes = 0
+    kv_cache.buffer = SimpleNamespace(device=torch.device("cuda"))
+
+    token = active_peak_tracker.set(PeakTracker(torch.device("cuda")))
+    try:
+        warmup_step = torch.empty(512 * mib, dtype=torch.uint8, device="cuda")
+        del warmup_step
+        with monitor_torch_compile(vllm_config):
+            compile_spike = torch.empty(2048 * mib, dtype=torch.uint8, device="cuda")
+            del compile_spike
+        kv_cache.record_transient_peak()
+    finally:
+        active_peak_tracker.reset(token)
+
+    assert kv_cache.reserved_headroom_bytes == 512 * mib
+
+
 def test_measured_sizing_caps_torch_memory(monkeypatch):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
