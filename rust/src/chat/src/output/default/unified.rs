@@ -312,14 +312,13 @@ pub(crate) async fn unified_event_stream(
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Arc;
 
     use futures::{StreamExt as _, stream};
     use vllm_parser::reasoning::ReasoningError;
-    use vllm_parser::tool::{Tool, ToolCallDelta};
-    use vllm_parser::unified::{Gemma4UnifiedParser, UnifiedParserError, UnifiedParserOutput};
+    use vllm_parser::tool::json::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
+    use vllm_parser::tool::{ToolCallDelta, ToolParser, ToolParserOutput};
+    use vllm_parser::unified::{UnifiedParserError, UnifiedParserOutput};
     use vllm_text::{DecodedText, DecodedTextEvent};
-    use vllm_tokenizer::test_utils::TestTokenizer;
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
     use super::unified_event_stream;
@@ -340,6 +339,7 @@ mod tests {
         tool_call_id: Option<String>,
         finish_output: Option<UnifiedParserOutput>,
         finish_error_reset_text: Option<String>,
+        finish_incomplete_tool_call: bool,
     }
 
     impl ScriptedParser {
@@ -350,6 +350,7 @@ mod tests {
                 tool_call_id: Some("call_test".to_string()),
                 finish_output: None,
                 finish_error_reset_text: None,
+                finish_incomplete_tool_call: false,
             }
         }
 
@@ -360,6 +361,14 @@ mod tests {
 
         fn with_finish_error(mut self, reset_text: &str) -> Self {
             self.finish_error_reset_text = Some(reset_text.to_string());
+            self
+        }
+
+        /// End the output inside a tool call, holding `reset_text` as its
+        /// unfinished markup.
+        fn with_finish_inside_tool_call(mut self, reset_text: &str) -> Self {
+            self.finish_incomplete_tool_call = true;
+            self.reset_text = reset_text.to_string();
             self
         }
     }
@@ -395,6 +404,9 @@ mod tests {
         }
 
         fn finish(&mut self) -> vllm_parser::unified::Result<UnifiedParserOutput> {
+            if self.finish_incomplete_tool_call {
+                return Err(UnifiedParserError::IncompleteToolCall { parser: "scripted" });
+            }
             if let Some(reset_text) = self.finish_error_reset_text.take() {
                 self.reset_text = reset_text;
                 return Err(UnifiedParserError::Reasoning(
@@ -516,16 +528,47 @@ mod tests {
         }
     }
 
+    /// A Hermes-style tool parser (`<tool_call>` around a JSON call) on the
+    /// JSON tool-call building block.
+    struct JsonToolParser(JsonToolCallParser);
+
+    impl JsonToolParser {
+        fn new() -> Self {
+            Self(JsonToolCallParser::new(JsonToolCallConfig {
+                parser_name: "JSON",
+                start_marker: "<tool_call>",
+                framed_start_marker: None,
+                end_marker: "</tool_call>",
+                marker_whitespace: JsonToolCallWhitespace::Optional,
+                delimiter: None,
+                name_key: "name",
+                arguments_key: &["arguments"],
+            }))
+        }
+    }
+
+    impl ToolParser for JsonToolParser {
+        fn parse_into(
+            &mut self,
+            chunk: DecodedText,
+            output: &mut ToolParserOutput,
+        ) -> vllm_parser::tool::Result<()> {
+            self.0.parse_into(chunk, output)
+        }
+
+        fn finish(&mut self) -> vllm_parser::tool::Result<ToolParserOutput> {
+            self.0.finish()
+        }
+
+        fn reset(&mut self) -> String {
+            self.0.reset()
+        }
+    }
+
     #[tokio::test]
     async fn unified_stream_parses_formatted_tool_call_without_latch() {
-        use vllm_parser::tool::{HermesToolParser, ToolParserContext};
-
-        let hermes = HermesToolParser::create(ToolParserContext {
-            tools: &[],
-            tokenizer: Arc::new(TestTokenizer::new()),
-        })
-        .unwrap();
-        let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(hermes)));
+        let parser =
+            vllm_parser::unified::CombinedParser::new(None, Some(Box::new(JsonToolParser::new())));
 
         // Regression guard: a formatted call (space before the outer `}`) must not
         // trip the parse-error latch that turns it and every later call into text.
@@ -920,19 +963,16 @@ mod tests {
     /// The output stopped inside a tool call (`max_tokens`, a stop string): the
     /// unfinished markup is dropped and earlier text, if any, is kept.
     #[tokio::test]
-    async fn unified_stream_drops_incomplete_gemma4_tool_call_at_eos() {
-        let tools = vec![Tool {
-            name: "write_file".to_string(),
-            description: None,
-            parameters: serde_json::json!({ "type": "object" }),
-            strict: None,
-            defer_loading: None,
-        }];
+    async fn unified_stream_drops_incomplete_unified_tool_call_at_eos() {
         for prefix in ["", "Writing it. "] {
-            let tokenizer = TestTokenizer::new()
-                .with_special_token("<|channel>", 256)
-                .with_special_token("<channel|>", 257);
-            let parser = Gemma4UnifiedParser::new(&tools, Arc::new(tokenizer)).unwrap();
+            let markup = "<|tool_call>call:write_file{content:<|\"|>hello world<|\"|>";
+            let parser = ScriptedParser::new(
+                [text(prefix)]
+                    .into_iter()
+                    .chain(std::iter::repeat_with(UnifiedParserOutput::default).take(4))
+                    .map(ScriptedStep::Output),
+            )
+            .with_finish_inside_tool_call(markup);
             let events = vec![
                 decoded_delta(prefix),
                 decoded_delta("<|tool_call>"),
@@ -977,17 +1017,13 @@ mod tests {
     /// remains.
     #[tokio::test]
     async fn unified_stream_drops_incomplete_tool_parser_call_at_eos() {
-        use vllm_parser::tool::{Qwen3CoderToolParser, ToolParserContext};
-
-        let chunks = ["Checking the weather. ", "<tool_call>", "\n", "<function"];
+        let chunks = ["Checking the weather. ", "<tool_call>", "\n", "{\"name\""];
         let whole = chunks.concat();
         for deltas in [chunks.to_vec(), vec![whole.as_str()]] {
-            let qwen = Qwen3CoderToolParser::create(ToolParserContext {
-                tools: &[],
-                tokenizer: Arc::new(TestTokenizer::new()),
-            })
-            .unwrap();
-            let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(qwen)));
+            let parser = vllm_parser::unified::CombinedParser::new(
+                None,
+                Some(Box::new(JsonToolParser::new())),
+            );
             let (last, rest) = deltas.split_last().unwrap();
             let events: Vec<_> = rest
                 .iter()

@@ -4,7 +4,12 @@
 //! Cohere Command: the `cohere_cmd` reasoning parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::CohereCmdReasoningParser;
+
+use self::reasoning::cohere_cmd::CohereCmdReasoningParser;
+
+mod reasoning {
+    pub(super) mod cohere_cmd;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

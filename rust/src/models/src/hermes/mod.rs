@@ -5,7 +5,12 @@
 //! reuse by name.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::tool::HermesToolParser;
+
+use self::tool::hermes::HermesToolParser;
+
+mod tool {
+    pub(super) mod hermes;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

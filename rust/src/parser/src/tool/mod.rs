@@ -3,51 +3,21 @@
 
 //! Streaming tool parsers for chat completions.
 
-#[macro_use]
-pub(crate) mod error;
 mod arguments;
-mod deepseek_dsml;
-pub(crate) mod deepseek_json;
-mod glm_xml;
-mod hy;
-pub(crate) mod json;
-mod kimi_k2;
-mod mimo;
-mod minimax_m2;
-mod minimax_m3;
-mod mistral;
-mod parameters;
-mod qwen_coder;
-mod seed_oss;
-mod step5;
+mod error;
+pub mod json;
+pub mod parameters;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
 use std::collections::{BTreeMap, btree_map};
 use std::sync::Once;
 
-pub use arguments::JsonStyle;
-pub(crate) use arguments::OpenToolCall;
+pub use arguments::{ArgumentsWriter, JsonStyle, OpenToolCall};
 use auto_impl::auto_impl;
-pub use deepseek_dsml::{DeepSeekV4ToolParser, DeepSeekV32ToolParser, DeepSeekV41ToolParser};
-pub use deepseek_json::{DeepSeekV3ToolParser, DeepSeekV31ToolParser};
-pub use error::{Result, ToolParserError};
-pub use glm_xml::{Glm45MoeToolParser, Glm47MoeToolParser};
-pub(crate) use hy::{HyDialect, HyToolMarkers, HyToolParser};
-pub use json::{
-    Granite4ToolParser, HermesToolParser, Internlm2ToolParser, Llama3JsonToolParser,
-    Qwen3JsonToolParser,
-};
-pub use kimi_k2::KimiK2ToolParser;
-pub use mimo::MiMoToolParser;
-pub use minimax_m2::MinimaxM2ToolParser;
-pub use minimax_m3::MinimaxM3ToolParser;
-pub use mistral::MistralToolParser;
+pub use error::{Result, ToolParserError, parsing_failed};
 pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
-pub use qwen_coder::Qwen3CoderToolParser;
-pub use seed_oss::SeedOssToolParser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub use step5::Step5ToolParser;
 use tracing::warn;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::ToolChoice;
@@ -329,7 +299,7 @@ fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
 
 /// Warn that a request's answer constraint is ignored because its tool
 /// choice obliges a call, as the Python frontend does.
-pub(crate) fn warn_answer_ignored_once() {
+pub fn warn_answer_ignored_once() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         warn!("structured outputs are ignored because tool_choice forces a tool call");

@@ -5,11 +5,14 @@
 //! unified parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::unified::HarmonyUnifiedParser;
 
 use self::renderer::HarmonyChatRenderer;
+use self::unified::harmony::HarmonyUnifiedParser;
 
 mod renderer;
+mod unified {
+    pub(super) mod harmony;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

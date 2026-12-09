@@ -4,7 +4,12 @@
 //! Granite 4: the `granite4` tool parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::tool::Granite4ToolParser;
+
+use self::tool::granite4::Granite4ToolParser;
+
+mod tool {
+    pub(super) mod granite4;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

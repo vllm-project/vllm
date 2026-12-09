@@ -9,7 +9,7 @@ pub type Result<T> = std::result::Result<T, ToolParserError>;
 
 /// Errors produced while creating or running tool parsers.
 #[derive(Debug, Error, Macro)]
-#[thiserror_ext(macro(path = "crate::tool::error"))]
+#[thiserror_ext(macro(path = "crate::tool", mangle))]
 pub enum ToolParserError {
     #[error("tool parser parsing failed: {message}")]
     ParsingFailed { message: String },

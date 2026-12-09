@@ -3,30 +3,14 @@
 
 //! Unified parser interface for reasoning and tool-call deltas.
 
-mod beam;
 mod combined;
-mod ergo;
-mod gemma4;
-mod harmony;
 mod hf;
-mod hy;
-mod inkling;
-mod kimi_k3;
-mod muse;
 
 use std::sync::Arc;
 
 use auto_impl::auto_impl;
-pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
-pub use ergo::ErgoUnifiedParser;
-pub use gemma4::Gemma4UnifiedParser;
-pub use harmony::HarmonyUnifiedParser;
 pub use hf::{HfPosition, HfTemplateError, HfUnifiedParser, ResponseTemplate};
-pub use hy::{HyV3UnifiedParser, HyV4UnifiedParser};
-pub use inkling::InklingUnifiedParser;
-pub use kimi_k3::KimiK3UnifiedParser;
-pub use muse::MuseUnifiedParser;
 use thiserror::Error;
 use thiserror_ext::Macro;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
@@ -334,14 +318,14 @@ impl UnifiedParserError {
 }
 
 /// Returns the ID for the given token, or an error if it's not found.
-fn token_id(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<u32> {
+pub fn token_id(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<u32> {
     tokenizer.token_to_id(token).ok_or_else(|| UnifiedParserError::MissingToken {
         token: token.to_string(),
     })
 }
 
 /// Resolves `token` to a [`MarkerToken`], or an error if it's not found.
-fn marker_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<MarkerToken> {
+pub fn marker_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<MarkerToken> {
     Ok(MarkerToken {
         id: token_id(tokenizer, token)?,
         text: token.to_string(),

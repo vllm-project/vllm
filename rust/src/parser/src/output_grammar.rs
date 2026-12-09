@@ -167,7 +167,7 @@ pub enum OutputGrammarError {
 ///
 /// `token_markers` binds the builder's declared marker strings to their
 /// dedicated tokens, for parsers that recognize those markers by token ID.
-pub(crate) fn visible_format_from_builder(
+pub fn visible_format_from_builder(
     builder: Option<&dyn StructuralTagBuilder>,
     ctx: &OutputGrammarContext<'_>,
     token_markers: bool,
@@ -204,21 +204,8 @@ fn format_from_builder(
     Ok(Some(structural_tag.format))
 }
 
-#[cfg(test)]
-pub(crate) fn full_format_from_builder_for_test(
-    builder: &dyn StructuralTagBuilder,
-    ctx: &OutputGrammarContext<'_>,
-    reasoning: xgrammar_structural_tag::builders::ReasoningMode,
-) -> Result<Option<Format>> {
-    format_from_builder(
-        builder,
-        ctx,
-        StructuralTagOptions::default().with_reasoning(reasoning),
-    )
-}
-
 /// Tools as builder inputs, strict when the tool or the server floor asks for it.
-pub(crate) fn tool_params(tools: &[Tool], strict_level: ToolStrictLevel) -> Vec<ToolParam> {
+pub fn tool_params(tools: &[Tool], strict_level: ToolStrictLevel) -> Vec<ToolParam> {
     tools
         .iter()
         .map(|tool| {
@@ -245,7 +232,7 @@ pub(crate) fn tool_params(tools: &[Tool], strict_level: ToolStrictLevel) -> Vec<
 /// Normalize the request tools the way `build_structural_tag` does before
 /// calling a crate builder, for model-owned grammar builders. Returns `None`
 /// when the request asks for no tool grammar.
-pub(crate) fn normalize_tool_choice(
+pub fn normalize_tool_choice(
     ctx: &OutputGrammarContext<'_>,
 ) -> Result<Option<NormalizedToolChoice>> {
     if !tool_grammar_applies(ctx) {
@@ -259,7 +246,7 @@ pub(crate) fn normalize_tool_choice(
 }
 
 /// Whether the request asks for a tool grammar at all.
-pub(crate) fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
+pub fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
     if ctx.tools.is_empty() {
         return false;
     }

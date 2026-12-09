@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Readable renderings of structural-tag formats for test snapshots.
+//! Helpers for testing output grammars: readable renderings of
+//! structural-tag formats for test snapshots, and the reference formats of the
+//! crate builders.
 
 use std::fmt::Write;
 
 use serde_json::{Map, Value};
+use xgrammar_structural_tag::builders::{
+    ReasoningMode, StructuralTagBuilder, StructuralTagOptions,
+};
 use xgrammar_structural_tag::format::{
     EndBoundary, Format, GrammarSyntax, TagBoundary, TagFormat, TokenValue,
 };
+
+use super::{OutputGrammarContext, Result};
 
 /// Render `format` as an indented outline, one node per line.
 ///
@@ -550,6 +557,21 @@ fn push_flags(header: &mut String, at_least_one: bool, stop_after_first: bool) {
     if stop_after_first {
         header.push_str(" stop_after_first");
     }
+}
+
+/// Build the full format of a crate structural-tag builder for `ctx`,
+/// including the reasoning phase in `reasoning` mode, to compare against the
+/// grammar a parser builds for the same request.
+pub fn full_format_from_builder(
+    builder: &dyn StructuralTagBuilder,
+    ctx: &OutputGrammarContext<'_>,
+    reasoning: ReasoningMode,
+) -> Result<Option<Format>> {
+    super::format_from_builder(
+        builder,
+        ctx,
+        StructuralTagOptions::default().with_reasoning(reasoning),
+    )
 }
 
 #[cfg(test)]

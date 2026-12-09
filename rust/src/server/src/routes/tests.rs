@@ -5524,7 +5524,7 @@ async fn chat_structured_outputs_use_configured_backend() {
         StructuredOutputBackend::Guidance,
     ] {
         let chat_backend = Arc::new(FakeChatBackend::new().with_parser_selections(
-            ParserSelection::Explicit("qwen3_coder".to_string()),
+            ParserSelection::Explicit("qwen3_json".to_string()),
             ParserSelection::Auto,
         ));
         let (app, engine_task) = test_app_with_chat_and_engine_request_check(
@@ -5597,7 +5597,7 @@ async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
         b"engine-composed-schema-check",
         default_stream_output_specs(),
         Arc::new(FakeChatBackend::new().with_parser_selections(
-            ParserSelection::Explicit("qwen3_coder".to_string()),
+            ParserSelection::Explicit("qwen3_json".to_string()),
             ParserSelection::Auto,
         )),
     )
@@ -5666,7 +5666,7 @@ async fn chat_allowed_tools_restrict_the_call_grammar() {
     ] {
         let case = tool_choice.to_string();
         let chat_backend = Arc::new(FakeChatBackend::new().with_parser_selections(
-            ParserSelection::Explicit("qwen3_coder".to_string()),
+            ParserSelection::Explicit("qwen3_json".to_string()),
             ParserSelection::Auto,
         ));
         let (app, engine_task) = test_app_with_chat_and_engine_request_check(
@@ -5683,7 +5683,8 @@ async fn chat_allowed_tools_restrict_the_call_grammar() {
                         .as_structural_tag()
                         .expect("structural tag");
                     for name in ["get_weather", "get_time"] {
-                        let grammar_name = format!("<function={name}>");
+                        // The call's begin marker, as escaped in the tag's JSON.
+                        let grammar_name = format!(r#"\"name\": \"{name}\""#);
                         assert_eq!(
                             tag.contains(&grammar_name),
                             callable.contains(&name),

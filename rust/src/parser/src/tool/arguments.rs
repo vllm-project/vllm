@@ -52,7 +52,7 @@ impl JsonStyle {
     }
 
     /// Serialize `value` as JSON in this style, like [`serde_json::to_string`].
-    pub(crate) fn to_string<T: ?Sized + Serialize>(self, value: &T) -> serde_json::Result<String> {
+    pub fn to_string<T: ?Sized + Serialize>(self, value: &T) -> serde_json::Result<String> {
         let mut json = Vec::new();
         self.to_writer(&mut json, value)?;
         Ok(String::from_utf8(json).expect("serde_json writes UTF-8"))
@@ -127,7 +127,7 @@ enum ValueSyntax {
 /// duplicate key is dropped whole: the first value may already be on the wire
 /// and cannot be retracted.
 #[derive(Debug)]
-pub(crate) struct ArgumentsWriter {
+pub struct ArgumentsWriter {
     /// Separators of the object and of whole values.
     style: JsonStyle,
     /// Keys written so far.
@@ -159,7 +159,7 @@ impl ArgumentsWriter {
 
     /// Start a streamed string argument, whose fragments are raw text escaped
     /// as they arrive.
-    pub(crate) fn open_string(&mut self, key: &str) {
+    pub fn open_string(&mut self, key: &str) {
         self.open(key, ValueSyntax::String);
     }
 
@@ -188,7 +188,7 @@ impl ArgumentsWriter {
     }
 
     /// Append one fragment of the open argument's value.
-    pub(crate) fn push(&mut self, text: &str) {
+    pub fn push(&mut self, text: &str) {
         match self.open {
             Some(OpenArgument::Writing(ValueSyntax::String)) => {
                 push_escaped(text, &mut self.pending);
@@ -202,7 +202,7 @@ impl ArgumentsWriter {
     }
 
     /// End the open argument: `"` for [`ValueSyntax::String`].
-    pub(crate) fn close(&mut self) {
+    pub fn close(&mut self) {
         match self.open.take() {
             Some(OpenArgument::Writing(ValueSyntax::String)) => self.pending.push(b'"'),
             Some(OpenArgument::Writing(ValueSyntax::Json) | OpenArgument::Skipping) => {}
@@ -211,7 +211,7 @@ impl ArgumentsWriter {
     }
 
     /// Write a whole argument whose value the parser already converted.
-    pub(crate) fn write_value(&mut self, key: &str, value: &Value) {
+    pub fn write_value(&mut self, key: &str, value: &Value) {
         debug_assert!(self.open.is_none(), "an argument is already open");
         if self.write_key(key) {
             self.style.to_writer(&mut self.pending, value).expect("a JSON value serializes");
@@ -225,7 +225,7 @@ impl ArgumentsWriter {
     /// Valid text is kept as spelled rather than re-serialized, so numbers keep
     /// their spelling (`1.50`, `1e-05`) and a value rendered by the template
     /// parses back to the same text.
-    pub(crate) fn write_json(&mut self, key: &str, text: &str) {
+    pub fn write_json(&mut self, key: &str, text: &str) {
         debug_assert!(self.open.is_none(), "an argument is already open");
         if !self.write_key(key) {
             return;
@@ -240,7 +240,7 @@ impl ArgumentsWriter {
 
     /// Append raw text of the whole `arguments` JSON, for a format whose model
     /// writes it as JSON.
-    pub(crate) fn push_raw_arguments(&mut self, text: &str) {
+    pub fn push_raw_arguments(&mut self, text: &str) {
         debug_assert!(
             self.keys.is_empty() && self.open.is_none(),
             "an argument is already written"
@@ -281,19 +281,19 @@ impl ArgumentsWriter {
 /// A tool call whose arguments a parser streams: its function name, output
 /// index, and arguments writer.
 #[derive(Debug)]
-pub(crate) struct OpenToolCall {
+pub struct OpenToolCall {
     /// The called function, for schema lookups.
-    pub(crate) name: String,
+    pub name: String,
     tool_index: usize,
     /// Whether a delta carried the name already.
     named: bool,
     /// The arguments the parser writes.
-    pub(crate) arguments: ArgumentsWriter,
+    pub arguments: ArgumentsWriter,
 }
 
 impl OpenToolCall {
     /// Open the call at `tool_index` with arguments in `style`.
-    pub(crate) fn new(name: String, tool_index: usize, style: JsonStyle) -> Self {
+    pub fn new(name: String, tool_index: usize, style: JsonStyle) -> Self {
         Self {
             name,
             tool_index,
@@ -304,7 +304,7 @@ impl OpenToolCall {
 
     /// The delta of what was written since the last one: the name first, then
     /// new arguments text; `None` when nothing is new.
-    pub(crate) fn take_delta(&mut self) -> Option<ToolCallDelta> {
+    pub fn take_delta(&mut self) -> Option<ToolCallDelta> {
         let arguments = self.arguments.take();
         if self.named && arguments.is_empty() {
             return None;
@@ -319,7 +319,7 @@ impl OpenToolCall {
     }
 
     /// End the arguments object and return the call's last delta.
-    pub(crate) fn finish(mut self) -> ToolCallDelta {
+    pub fn finish(mut self) -> ToolCallDelta {
         self.arguments.finish();
         self.take_delta().expect("the object end is new text")
     }

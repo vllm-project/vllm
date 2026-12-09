@@ -4,8 +4,16 @@
 //! Seed-OSS: the `seed_oss` tool and reasoning parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::SeedOssReasoningParser;
-use vllm_parser::tool::SeedOssToolParser;
+
+use self::reasoning::seed_oss::SeedOssReasoningParser;
+use self::tool::seed_oss::SeedOssToolParser;
+
+mod reasoning {
+    pub(super) mod seed_oss;
+}
+mod tool {
+    pub(super) mod seed_oss;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

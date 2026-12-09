@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+//! Schema-aware conversion of tool-call parameters written as text, for
+//! formats whose model writes each parameter rather than an `arguments` JSON
+//! object.
+
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Number, Value};
@@ -10,7 +14,7 @@ use crate::tool::Tool;
 
 /// Normalized parameter schemas for all tools in one request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ToolSchemas {
+pub struct ToolSchemas {
     tools: BTreeMap<String, ToolSchema>,
 }
 
@@ -31,9 +35,10 @@ pub(super) struct ToolSchema {
 ///
 /// It can be either a raw text string, or a structured input with named child elements.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ParamInput {
+pub enum ParamInput {
+    /// The parameter's raw text.
     Text(String),
-    #[allow(dead_code)]
+    /// Named child elements of a structured parameter.
     Elements(Vec<ParamElement>),
 }
 
@@ -45,8 +50,10 @@ impl From<String> for ParamInput {
 
 /// One named structured parameter child.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParamElement {
+pub struct ParamElement {
+    /// The child's name.
     pub name: String,
+    /// The child's value.
     pub value: ParamInput,
 }
 
@@ -86,7 +93,7 @@ struct ArrayType<'a> {
 
 impl ToolSchemas {
     /// Normalize OpenAI-style tool parameter JSON schemas for one request.
-    pub(crate) fn from_tools(tools: &[Tool]) -> Self {
+    pub fn from_tools(tools: &[Tool]) -> Self {
         let tools = tools
             .iter()
             .map(|tool| {
@@ -104,7 +111,7 @@ impl ToolSchemas {
     ///
     /// Unknown tool names use an empty schema, so all parameters fall back to
     /// strings or object-like JSON for structured inputs.
-    pub(super) fn convert_params_with_schema<P>(
+    pub fn convert_params_with_schema<P>(
         &self,
         function_name: &str,
         params: Vec<(String, P)>,
@@ -122,12 +129,7 @@ impl ToolSchemas {
     }
 
     /// Convert one parameter value for one named tool.
-    pub(crate) fn convert_param_with_schema<P>(
-        &self,
-        function_name: &str,
-        name: &str,
-        value: P,
-    ) -> Value
+    pub fn convert_param_with_schema<P>(&self, function_name: &str, name: &str, value: P) -> Value
     where
         P: Into<ParamInput>,
     {
@@ -142,7 +144,7 @@ impl ToolSchemas {
     /// Only a schema whose type is exactly `string` qualifies: the null literal
     /// rule and union branch selection may turn the text of any other schema
     /// into a different value.
-    pub(super) fn is_verbatim_string(&self, function_name: &str, name: &str) -> bool {
+    pub fn is_verbatim_string(&self, function_name: &str, name: &str) -> bool {
         let tool_schema = self.tools.get(function_name).unwrap_or(ToolSchema::empty());
         tool_schema.param_type(name) == Some(JsonParamType::String)
     }

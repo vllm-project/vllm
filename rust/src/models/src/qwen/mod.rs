@@ -6,12 +6,25 @@
 
 use vllm_chat::ModelRegistry;
 use vllm_chat::multimodal::MmModality;
-use vllm_parser::reasoning::{DeepSeekV3ReasoningParser, Qwen3ReasoningParser};
-use vllm_parser::tool::{Qwen3CoderToolParser, Qwen3JsonToolParser};
 
+use self::reasoning::qwen3::Qwen3ReasoningParser;
+use self::reasoning::qwen4::Qwen4ReasoningParser;
 use self::renderer::Qwen4ChatRenderer;
+use self::tool::qwen::Qwen3JsonToolParser;
 
+// The Qwen Coder XML tool format, exported to the families that adopt it with
+// their own markers (MiMo, Seed-OSS, Step 5).
+pub(crate) use self::tool::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
+
+mod reasoning {
+    pub(super) mod qwen3;
+    pub(super) mod qwen4;
+}
 mod renderer;
+mod tool {
+    pub(super) mod qwen;
+    pub(super) mod qwen_coder;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry
@@ -34,7 +47,7 @@ pub(crate) fn register(registry: &mut ModelRegistry) {
     registry
         .reasoning_parsers
         .register("qwen3", Qwen3ReasoningParser::create)
-        .register("qwen4", DeepSeekV3ReasoningParser::create)
+        .register("qwen4", Qwen4ReasoningParser::create)
         // QwQ uses DeepSeek-R1's format, under the `deepseek` family's name.
         .auto_by_model_id("qwq", "deepseek_r1")
         .auto_by_model_id("qwen4", "qwen4")

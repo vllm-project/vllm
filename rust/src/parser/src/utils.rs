@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Shared helpers for streaming parsers.
+//! Building blocks for streaming parsers: token-aware markers and the
+//! safe-text scanners that stop in front of them, buffered event parsing, JSON
+//! object and string scanning, and a recursion guard.
 
 use std::fmt::Debug;
 
@@ -13,7 +15,7 @@ use winnow::stream::{Partial, Stream};
 use crate::tool::{Result, ToolParserError};
 
 pub(crate) mod marker;
-pub(crate) mod recursion;
+pub mod recursion;
 
 pub use marker::{
     Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, MarkerToken,
@@ -59,7 +61,7 @@ pub fn partial_prefix_len(buffer: &str, token: &str) -> usize {
 
 /// Where the next marker may be, in the coordinate system of
 /// [`MarkerStream::offset`].
-pub(crate) enum Scan {
+pub enum Scan {
     /// A complete marker starts at `at`; `index` is its position in the
     /// scanned marker list.
     Found { at: usize, index: usize },
@@ -81,7 +83,7 @@ pub(crate) enum Scan {
 ///
 /// Prefer [`safe_text_len_mul`] or [`take_until_marker`]; use this directly
 /// only for scans that must tell which marker comes first.
-pub(crate) fn scan_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
+pub fn scan_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
     input: &I,
     markers: &[M],
     from: usize,

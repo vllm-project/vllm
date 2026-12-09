@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! The model families built into vLLM's Rust frontend: their renderers,
-//! parser registrations, and multimodal specs, registered into a
-//! [`ModelRegistry`] by [`register`].
+//! parsers, and multimodal specs, registered into a [`ModelRegistry`] by
+//! [`register`].
 //!
 //! Multimodal specs live here until `llm-multimodal` ships them. Both the
 //! specs and the model type aliases are consulted before the `llm-multimodal`

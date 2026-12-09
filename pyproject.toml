@@ -239,6 +239,8 @@ extend-exclude = ["tests/models/fixtures/*", "tests/prompts/*", "tests/tokenizer
     "tests/v1/engine/test_fast_incdec_prefix_err.py", ".git/*", "csrc/cpu/sgl-kernels/*",
     "tests/entrypoints/scale_out/token_in_token_out/test_protocol.py",
     "rust/src/models/src/deepseek/renderer/deepseek_v32/fixtures/*", "rust/src/parser/**",
+    "rust/src/models/src/*/reasoning/**", "rust/src/models/src/*/tool/**",
+    "rust/src/models/src/*/unified/**", "rust/src/models/benches/**",
     "rust/src/text/src/output/decoded.rs",
     "rust/src/tokenizer/src/incremental.rs",
     "recipes/models/*",

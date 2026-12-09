@@ -75,6 +75,7 @@ vllm-engine-core-client = { workspace = true, features = ["test-util"] }
 vllm-parser.workspace = true
 vllm-remote-llm.workspace = true
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }
+xgrammar-structural-tag.workspace = true
 zeromq.workspace = true
 
 [lints]

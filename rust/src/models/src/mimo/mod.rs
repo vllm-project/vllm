@@ -4,8 +4,16 @@
 //! MiMo: the `mimo` tool and reasoning parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::MiMoReasoningParser;
-use vllm_parser::tool::MiMoToolParser;
+
+use self::reasoning::mimo::MiMoReasoningParser;
+use self::tool::mimo::MiMoToolParser;
+
+mod reasoning {
+    pub(super) mod mimo;
+}
+mod tool {
+    pub(super) mod mimo;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

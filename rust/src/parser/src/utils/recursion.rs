@@ -10,7 +10,7 @@ use std::rc::Rc;
 use winnow::error::{ContextError, ErrMode, ModalResult, StrContext};
 
 /// Maximum number of recursive parser frames active on one thread.
-pub(crate) const MAX_PARSER_RECURSION_DEPTH: usize = 128;
+pub const MAX_PARSER_RECURSION_DEPTH: usize = 128;
 
 thread_local! {
     static PARSER_RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -20,7 +20,7 @@ thread_local! {
 ///
 /// Keep the guard alive for the duration of one recursive parser frame. Its
 /// thread-local depth is restored on return, parse errors, and unwinding.
-pub(crate) struct ParserRecursionGuard {
+pub struct ParserRecursionGuard {
     previous_depth: usize,
     // Dropping on another thread would restore the wrong TLS counter.
     _not_send: PhantomData<Rc<()>>,
@@ -32,7 +32,7 @@ impl ParserRecursionGuard {
     /// Returns a cut error when the current thread has reached the recursion
     /// limit. The returned guard must stay alive for the full recursive call;
     /// dropping it restores the preceding depth.
-    pub(crate) fn enter() -> ModalResult<Self> {
+    pub fn enter() -> ModalResult<Self> {
         PARSER_RECURSION_DEPTH.with(|depth| {
             let previous_depth = depth.get();
             if previous_depth >= MAX_PARSER_RECURSION_DEPTH {

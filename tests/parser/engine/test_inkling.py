@@ -6,7 +6,7 @@ Inkling output is a sequence of typed content blocks delimited by dedicated
 special tokens; the tool-call payload is `{"name":...,"args":{...}}`
 between `<|content_invoke_tool_json|>` and `<|end_message|>`. The
 cases mirror the Rust unified parser's tests
-(`rust/src/parser/src/unified/inkling.rs`) where applicable.
+(`rust/src/models/src/inkling/unified/inkling.rs`) where applicable.
 """
 
 import dataclasses

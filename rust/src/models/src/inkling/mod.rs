@@ -5,14 +5,17 @@
 //! multimodal spec.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::unified::InklingUnifiedParser;
 
 use self::renderer::{INKLING2_LOOP_MODEL_TYPE, INKLING2_MODEL_TYPE, InklingChatRenderer};
+use self::unified::inkling::InklingUnifiedParser;
 
 mod multimodal {
     pub(super) mod inkling2;
 }
 mod renderer;
+mod unified {
+    pub(super) mod inkling;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

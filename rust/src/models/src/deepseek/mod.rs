@@ -5,24 +5,30 @@
 //! reasoning parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::{
-    DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, DeepSeekV4ReasoningParser,
-    DeepSeekV41ReasoningParser,
-};
-use vllm_parser::tool::{
-    DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
-    DeepSeekV41ToolParser,
-};
 
+use self::reasoning::deepseek_r1::DeepSeekR1ReasoningParser;
+use self::reasoning::deepseek_v3::DeepSeekV3ReasoningParser;
 use self::renderer::deepseek_v4::DeepSeekV4ChatRenderer;
 use self::renderer::deepseek_v32::DeepSeekV32ChatRenderer;
 use self::renderer::deepseek_v41::DeepSeekV41ChatRenderer;
+use self::tool::deepseek_dsml::{
+    DeepSeekV4ToolParser, DeepSeekV32ToolParser, DeepSeekV41ToolParser,
+};
+use self::tool::deepseek_json::{DeepSeekV3ToolParser, DeepSeekV31ToolParser};
 
+mod reasoning {
+    pub(super) mod deepseek_r1;
+    pub(super) mod deepseek_v3;
+}
 mod renderer {
     pub(super) mod deepseek_v32;
     pub(super) mod deepseek_v4;
     pub(super) mod deepseek_v41;
     mod encoding;
+}
+mod tool {
+    pub(super) mod deepseek_dsml;
+    pub(super) mod deepseek_json;
 }
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
@@ -52,8 +58,10 @@ pub(crate) fn register(registry: &mut ModelRegistry) {
         .reasoning_parsers
         .register("deepseek_r1", DeepSeekR1ReasoningParser::create)
         .register("deepseek_v3", DeepSeekV3ReasoningParser::create)
-        .register("deepseek_v4", DeepSeekV4ReasoningParser::create)
-        .register("deepseek_v41", DeepSeekV41ReasoningParser::create)
+        // DeepSeek V4 and V4.1 use the same bare `<think>...</think>`
+        // delimiters as V3.
+        .register("deepseek_v4", DeepSeekV3ReasoningParser::create)
+        .register("deepseek_v41", DeepSeekV3ReasoningParser::create)
         .auto_by_model_id("deepseek-r1", "deepseek_r1")
         .auto_by_model_id("deepseek-v4.1", "deepseek_v41")
         .auto_by_model_id("deepseek-v4", "deepseek_v4")

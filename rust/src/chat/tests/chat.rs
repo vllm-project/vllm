@@ -28,8 +28,12 @@ use vllm_engine_core_client::test_utils::{
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
 use vllm_llm::EngineCoreLlm;
-use vllm_parser::reasoning::Qwen3ReasoningParser;
-use vllm_parser::tool::Qwen3JsonToolParser;
+use vllm_parser::reasoning::{
+    DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
+    ReasoningParserContext,
+};
+use vllm_parser::tool::json::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
+use vllm_parser::tool::{ToolParser, ToolParserContext, ToolParserOutput};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob, Prompt,
@@ -43,17 +47,91 @@ use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 const SPECIAL_STOP_TOKEN_ID: u32 = 256;
 const UNKNOWN_DECODE_TOKEN_ID: u32 = 10_000;
 
-/// The generic registry plus Qwen3's parsers, which the `Qwen/Qwen3-0.6B`
+/// A Qwen3-style tool parser: JSON calls in `<tool_call>` lines, on the JSON
+/// tool-call building block.
+struct JsonToolParser(JsonToolCallParser);
+
+impl JsonToolParser {
+    fn create(_ctx: ToolParserContext<'_>) -> vllm_parser::tool::Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self(JsonToolCallParser::new(
+            JsonToolCallConfig {
+                parser_name: "JSON",
+                start_marker: "<tool_call>",
+                framed_start_marker: Some("\n<tool_call>"),
+                end_marker: "</tool_call>",
+                marker_whitespace: JsonToolCallWhitespace::Exact("\n"),
+                delimiter: None,
+                name_key: "name",
+                arguments_key: &["arguments"],
+            },
+        ))))
+    }
+}
+
+impl ToolParser for JsonToolParser {
+    fn parse_into(
+        &mut self,
+        chunk: vllm_tokenizer::DecodedText,
+        output: &mut ToolParserOutput,
+    ) -> vllm_parser::tool::Result<()> {
+        self.0.parse_into(chunk, output)
+    }
+
+    fn finish(&mut self) -> vllm_parser::tool::Result<ToolParserOutput> {
+        self.0.finish()
+    }
+
+    fn reset(&mut self) -> String {
+        self.0.reset()
+    }
+}
+
+/// A Qwen3-style reasoning parser: `<think>` blocks with newline framing, on
+/// the delimited reasoning building block.
+struct ThinkReasoningParser(DelimitedReasoningParser);
+
+impl ThinkReasoningParser {
+    fn create(
+        ctx: ReasoningParserContext,
+    ) -> vllm_parser::reasoning::Result<Box<dyn ReasoningParser>> {
+        Ok(Box::new(Self(
+            DelimitedReasoningParserBuilder::new(ctx.tokenizer, "<think>", "</think>")
+                .with_after_start("\n")
+                .with_before_end("\n")
+                .with_after_end("\n\n")
+                .build()?,
+        )))
+    }
+}
+
+impl ReasoningParser for ThinkReasoningParser {
+    fn initialize(&mut self, prompt_token_ids: &[u32]) -> vllm_parser::reasoning::Result<()> {
+        self.0.initialize(prompt_token_ids)
+    }
+
+    fn push(
+        &mut self,
+        delta: vllm_tokenizer::DecodedText,
+    ) -> vllm_parser::reasoning::Result<ReasoningDelta> {
+        Ok(self.0.push(delta))
+    }
+
+    fn finish(&mut self) -> vllm_parser::reasoning::Result<ReasoningDelta> {
+        Ok(self.0.finish())
+    }
+}
+
+/// The generic registry plus Qwen3-style parsers, which the `Qwen/Qwen3-0.6B`
 /// cases select by model ID.
 fn test_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
     registry
         .tool_parsers
-        .register("qwen3_json", Qwen3JsonToolParser::create)
+        .register("qwen3_json", JsonToolParser::create)
         .auto_by_model_id("qwen3", "qwen3_json");
     registry
         .reasoning_parsers
-        .register("qwen3", Qwen3ReasoningParser::create)
+        .register("qwen3", ThinkReasoningParser::create)
         .auto_by_model_id("qwen3", "qwen3");
     registry
 }

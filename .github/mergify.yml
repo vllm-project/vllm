@@ -311,7 +311,7 @@ pull_request_rules:
       - files=vllm/parser/beam.py
       - files=vllm/reasoning/beam_reasoning_parser.py
       - files=vllm/tool_parsers/beam_tool_parser.py
-      - files~=^rust/src/parser/src/unified/beam(?:\.rs|/)
+      - files~=^rust/src/models/src/beam/
       - files~=^tests/models/test_beam_.*\.py$
       - files=tests/parser/test_beam_parser.py
       - files=tests/transformers_utils/test_beam_config.py

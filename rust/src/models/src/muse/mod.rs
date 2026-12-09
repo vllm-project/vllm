@@ -4,12 +4,16 @@
 //! Muse Spark: the `muse` unified parser and the Muse Spark multimodal spec.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::unified::MuseUnifiedParser;
+
+use self::unified::muse::MuseUnifiedParser;
 
 mod multimodal {
     pub(super) mod muse_spark;
     #[cfg(test)]
     mod tests;
+}
+mod unified {
+    pub(super) mod muse;
 }
 
 pub(crate) fn register(registry: &mut ModelRegistry) {

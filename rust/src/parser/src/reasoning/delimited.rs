@@ -12,7 +12,7 @@ use super::{ReasoningDelta, ReasoningError, Result};
 use crate::utils::{Marker, MarkerToken, attributed_with_markers, safe_text_len_mul};
 
 /// Build a delimited reasoning parser with fixed text at each boundary.
-pub(crate) struct DelimitedReasoningParserBuilder {
+pub struct DelimitedReasoningParserBuilder {
     tokenizer: DynTokenizer,
     start_token: String,
     end_token: String,
@@ -24,7 +24,7 @@ pub(crate) struct DelimitedReasoningParserBuilder {
 
 impl DelimitedReasoningParserBuilder {
     /// Configure the tokenizer and reasoning delimiters.
-    pub(crate) fn new(
+    pub fn new(
         tokenizer: DynTokenizer,
         start_token: impl Into<String>,
         end_token: impl Into<String>,
@@ -41,31 +41,31 @@ impl DelimitedReasoningParserBuilder {
     }
 
     /// Include a fixed prefix when it immediately precedes the start marker.
-    pub(crate) fn with_before_start(mut self, before_start: &'static str) -> Self {
+    pub fn with_before_start(mut self, before_start: &'static str) -> Self {
         self.before_start = before_start;
         self
     }
 
     /// Consume fixed text immediately after the start marker.
-    pub(crate) fn with_after_start(mut self, after_start: &'static str) -> Self {
+    pub fn with_after_start(mut self, after_start: &'static str) -> Self {
         self.after_start = after_start;
         self
     }
 
     /// Include a fixed prefix when it immediately precedes the end marker.
-    pub(crate) fn with_before_end(mut self, before_end: &'static str) -> Self {
+    pub fn with_before_end(mut self, before_end: &'static str) -> Self {
         self.before_end = before_end;
         self
     }
 
     /// Consume fixed text immediately after the end marker.
-    pub(crate) fn with_after_end(mut self, after_end: &'static str) -> Self {
+    pub fn with_after_end(mut self, after_end: &'static str) -> Self {
         self.after_end = after_end;
         self
     }
 
     /// Create one delimited parser state machine.
-    pub(crate) fn build(self) -> Result<DelimitedReasoningParser> {
+    pub fn build(self) -> Result<DelimitedReasoningParser> {
         let start_token_id = self.tokenizer.token_to_id(&self.start_token).ok_or_else(|| {
             ReasoningError::MissingToken {
                 token: self.start_token.clone(),
@@ -111,9 +111,11 @@ impl DelimitedReasoningParserBuilder {
 
 /// Shared incremental state machine for tag-delimited reasoning protocols.
 ///
-/// This helper is intentionally not a public parser type. Model-family parser
-/// wrappers own one `DelimitedReasoningParser` internally and expose the
-/// request-facing [`super::ReasoningParser`] trait.
+/// This is a building block, not a registrable parser: it neither implements
+/// [`super::ReasoningParser`] nor has a `create` function.
+/// Model-family parser wrappers own one `DelimitedReasoningParser` internally,
+/// configured through [`DelimitedReasoningParserBuilder`], and expose the
+/// request-facing [`super::ReasoningParser`] trait themselves.
 ///
 /// The shared state machine stays generic by deriving its initial
 /// `current_in_reasoning` state from the prompt token boundary instead of
@@ -125,7 +127,7 @@ impl DelimitedReasoningParserBuilder {
 /// bytes spelled by ordinary tokens (the model quoting `</think>`) stay body
 /// text, as in the Python parsers' streaming path. The parser therefore needs
 /// attributed input; fed unattributed text, it never crosses a delimiter.
-pub(crate) struct DelimitedReasoningParser {
+pub struct DelimitedReasoningParser {
     tokenizer: DynTokenizer,
     start: Marker,
     framed_start: Marker,
@@ -150,12 +152,12 @@ pub(crate) struct DelimitedReasoningParser {
 
 impl DelimitedReasoningParser {
     /// Whether decoding must keep special tokens for the delimiters to arrive.
-    pub(crate) fn preserve_special_tokens(&self) -> bool {
+    pub fn preserve_special_tokens(&self) -> bool {
         self.preserve_special_tokens
     }
 
     /// Initialize the starting state and remaining framing from prompt tokens.
-    pub(crate) fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
+    pub fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer = DecodedText::default();
         self.current_in_reasoning = false;
         self.prompt_closed_reasoning = false;
@@ -182,17 +184,17 @@ impl DelimitedReasoningParser {
     }
 
     /// Return whether the parser is currently inside a reasoning section.
-    pub(crate) fn in_reasoning(&self) -> bool {
+    pub fn in_reasoning(&self) -> bool {
         self.current_in_reasoning
     }
 
     /// The end delimiter, guarded by its token.
-    pub(crate) fn end_marker(&self) -> &Marker {
+    pub fn end_marker(&self) -> &Marker {
         &self.end
     }
 
     /// Wrap visible output from the initialized reasoning and framing state.
-    pub(crate) fn wrap_visible_format(&self, visible: &Format) -> Format {
+    pub fn wrap_visible_format(&self, visible: &Format) -> Format {
         // A prompt that closed reasoning (e.g. thinking disabled in the chat
         // template) leaves only its unconsumed separator before visible output,
         // as Python constrains it from the first generated token.
@@ -239,13 +241,13 @@ impl DelimitedReasoningParser {
     }
 
     /// Parse one decoded text delta and return its reasoning/content split.
-    pub(crate) fn push(&mut self, delta: DecodedText) -> ReasoningDelta {
+    pub fn push(&mut self, delta: DecodedText) -> ReasoningDelta {
         self.buffer.append(delta);
         self.parse_buffer(false)
     }
 
     /// Flush partial framing and delimiters as body text at end of stream.
-    pub(crate) fn finish(&mut self) -> ReasoningDelta {
+    pub fn finish(&mut self) -> ReasoningDelta {
         self.parse_buffer(true)
     }
 
@@ -314,8 +316,10 @@ impl DelimitedReasoningParser {
     }
 }
 
-/// Determine the reasoning state implied by the last prompt boundary, if any.
-pub(crate) fn last_reasoning_boundary(
+/// Determine the reasoning state implied by the last prompt boundary, if any:
+/// `Some(true)` after a start token, `Some(false)` after an end token, and
+/// `None` when the prompt has neither.
+pub fn last_reasoning_boundary(
     prompt_token_ids: &[u32],
     start_token_id: u32,
     end_token_id: u32,

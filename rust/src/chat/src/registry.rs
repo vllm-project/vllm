@@ -371,6 +371,54 @@ impl crate::renderer::ChatRenderer for TestChatRenderer {
     }
 }
 
+/// A parser of every kind that does nothing, for tests that select parsers by
+/// name without parsing.
+#[cfg(test)]
+struct TestParser;
+
+#[cfg(test)]
+impl vllm_parser::tool::ToolParser for TestParser {
+    fn parse_into(
+        &mut self,
+        _chunk: vllm_tokenizer::DecodedText,
+        _output: &mut vllm_parser::tool::ToolParserOutput,
+    ) -> vllm_parser::tool::Result<()> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> vllm_parser::tool::Result<vllm_parser::tool::ToolParserOutput> {
+        Ok(Default::default())
+    }
+
+    fn reset(&mut self) -> String {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+impl vllm_parser::reasoning::ReasoningParser for TestParser {
+    fn push(
+        &mut self,
+        delta: vllm_tokenizer::DecodedText,
+    ) -> vllm_parser::reasoning::Result<vllm_parser::reasoning::ReasoningDelta> {
+        Ok(vllm_parser::reasoning::ReasoningDelta {
+            reasoning: None,
+            content: Some(delta),
+        })
+    }
+}
+
+#[cfg(test)]
+impl vllm_parser::unified::UnifiedParser for TestParser {
+    fn parse_into(
+        &mut self,
+        _delta: vllm_tokenizer::DecodedText,
+        _output: &mut vllm_parser::unified::UnifiedParserOutput,
+    ) -> vllm_parser::unified::Result<()> {
+        Ok(())
+    }
+}
+
 /// A registry with one renderer and one parser of each kind under names no
 /// built-in uses, for tests that assert on the set of registered names.
 #[cfg(test)]
@@ -384,16 +432,12 @@ pub(crate) fn test_registry() -> ModelRegistry {
         .auto_by_model_type("test_model_type", "test_renderer");
     registry
         .tool_parsers
-        .register("test_tool", vllm_parser::tool::HermesToolParser::create)
+        .register("test_tool", |_| Ok(Box::new(TestParser)))
         .alias("test_tool_alias", "test_tool");
-    registry.reasoning_parsers.register(
-        "test_reasoning",
-        vllm_parser::reasoning::Qwen3ReasoningParser::create,
-    );
-    registry.unified_parsers.register(
-        "test_unified",
-        vllm_parser::unified::Gemma4UnifiedParser::create,
-    );
+    registry
+        .reasoning_parsers
+        .register("test_reasoning", |_| Ok(Box::new(TestParser)));
+    registry.unified_parsers.register("test_unified", |_| Ok(Box::new(TestParser)));
     registry
 }
 
@@ -402,7 +446,7 @@ mod tests {
     use expect_test::expect;
     use itertools::Itertools as _;
 
-    use super::{ModelRegistry, Registry, TestChatRenderer, test_registry};
+    use super::{ModelRegistry, Registry, TestChatRenderer, TestParser, test_registry};
     use crate::multimodal::MmModality;
 
     #[test]
@@ -432,7 +476,7 @@ mod tests {
             });
         registry
             .tool_parsers
-            .register("test_tool_v2", vllm_parser::tool::HermesToolParser::create)
+            .register("test_tool_v2", |_| Ok(Box::new(TestParser)))
             .alias("test_tool_v2", "test_tool")
             .alias("test_tool_chained", "test_tool_alias")
             .alias("test_tool_alias", "test_tool")

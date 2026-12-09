@@ -4,8 +4,17 @@
 //! Mistral: the `mistral` tool and reasoning parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::MistralReasoningParser;
-use vllm_parser::tool::MistralToolParser;
+
+use self::reasoning::mistral::MistralReasoningParser;
+use self::tool::mistral::MistralToolParser;
+
+mod reasoning {
+    pub(super) mod mistral;
+}
+mod tool {
+    pub(super) mod mistral;
+    mod mistral_json;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry
