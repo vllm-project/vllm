@@ -180,3 +180,17 @@ tests/transformers_utils/test_utils.py  # CI jobs disabled pending locked cmake 
 # collectives on 8 GPUs with NVLink multicast; no CI job has that hardware.
 tests/models/ergo/nvidia/specialized_decode/test_collectives.py  # needs 8 SM100 GPUs with NVLink multicast; no job
 tests/models/ergo/nvidia/specialized_decode/test_kernels.py  # SM100 CuTe DSL kernels next to the 8-GPU collectives; no job
+
+# DO NOT MERGE: debug branch only.
+tests/distributed/test_minimax_m3_indexer_cp_tp.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/models/deepseek_v41/amd/test_amd_kernels_routes.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/models/deepseek_v41/amd/test_amd_kernels_routes_gpu.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/models/test_mimo_v2_attention_backend.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/v1/kv_connector/nixl_integration/test_accuracy.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/v1/kv_connector/nixl_integration/test_edge_cases.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/v1/kv_connector/nixl_integration/test_mamba_prefix_cache.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/v1/kv_connector/nixl_integration/test_multi_connector_edge_cases.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
+tests/v1/kv_connector/nixl_integration/test_spec_decode_acceptance.py  # DO NOT MERGE: AMD steps filtered out on this debug branch
