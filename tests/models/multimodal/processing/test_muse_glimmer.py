@@ -311,3 +311,44 @@ def test_profile_covers_videos_scheduled_together(
     )
 
     assert scheduled <= profiled <= max_profiled_tokens
+
+
+@pytest.mark.parametrize(
+    ("video_limit", "profiled_tokens"),
+    [(1, [1143, 905]), ({"count": 1, "width": 448, "height": 336}, [968, 968])],
+)
+def test_unresized_video_budget_fills_short_context(
+    video_limit: int | dict[str, int], profiled_tokens: list[int]
+):
+    ctx = build_model_context(
+        MODEL_ID,
+        mm_processor_kwargs={"do_resize": False},
+        model_config_kwargs={"max_model_len": 1152},
+        limit_mm_per_prompt={"image": 0, "video": video_limit},
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=1152,
+        max_num_batched_tokens=2048,
+        max_num_seqs=2,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    processor = budget.processor
+    processed = processor(
+        processor.dummy_inputs.get_dummy_text({"video": 1}),
+        mm_items=processor.info.parse_mm_data({"video": [_video(2, 896, 980)]}),
+        hf_processor_mm_kwargs={},
+    )
+    merge_size = processor.info.get_hf_processor().video_processor.merge_size
+    profiled = [
+        int(item.get_data()["video_grid_thw"].prod()) // merge_size**2
+        for _, item in budget.get_dummy_encoder_profile_inputs()
+    ]
+
+    assert processed["mm_placeholders"]["video"][0].get_num_embeds() == 1120
+    assert budget.mm_max_toks_per_item["video"] == 1143
+    assert profiled == profiled_tokens

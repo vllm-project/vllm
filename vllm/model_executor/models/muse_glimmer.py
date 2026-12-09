@@ -122,12 +122,16 @@ def _muse_glimmer_has_vision(config) -> bool:
     return hasattr(config, "vision_config")
 
 
+def _has_size_hint(overrides: ImageDummyOptions | VideoDummyOptions | None) -> bool:
+    return overrides is not None and bool(overrides.width or overrides.height)
+
+
 def _get_canvas_with_most_tokens(
     max_tokens: int,
     factor: int,
     overrides: ImageDummyOptions | VideoDummyOptions | None = None,
 ) -> ImageSize:
-    if overrides is not None and (overrides.width or overrides.height):
+    if _has_size_hint(overrides):
         side = factor * math.isqrt(max_tokens)
         return ImageSize(width=side, height=side)
     height = next(
@@ -217,7 +221,11 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
         _, _, text_tokens = self._get_video_limits(seq_len, 1, video_kwargs)
         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
-        num_text_tokens = text_tokens[-(-max_encoder_tokens // max_group_tokens)]
+        overrides = self.ctx.get_mm_config().limit_per_prompt.get("video")
+        num_groups = -(-max_encoder_tokens // max_group_tokens)
+        if not (video_kwargs["do_resize"] or _has_size_hint(overrides)):
+            num_groups = 1
+        num_text_tokens = text_tokens[num_groups]
         return min(seq_len, max_encoder_tokens + num_text_tokens)
 
     @cached_property
@@ -270,7 +278,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         num_videos: int,
         video_kwargs: Mapping[str, Any],
-        max_frames: int | None = None,
+        overrides: VideoDummyOptions | None = None,
     ) -> tuple[int, int]:
         temporal_patch_size = int(video_kwargs["temporal_patch_size"])
         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
@@ -278,23 +286,24 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             seq_len, num_videos, video_kwargs
         )
         max_tokens = max_groups * max_group_tokens
+        max_frames = getattr(overrides, "num_frames", None)
         frame_groups = (
             max_tokens if max_frames is None else -(-max_frames // temporal_patch_size)
         )
-        return max(
+        layouts = [
             (
-                (
-                    min(
-                        frame_groups,
-                        max_tokens // tokens,
-                        self._get_fitting_groups(budget, text_tokens, tokens),
-                    ),
-                    tokens,
-                )
-                for tokens in range(max_group_tokens, 0, -1)
-            ),
-            key=lambda groups_and_tokens: groups_and_tokens[0] * groups_and_tokens[1],
-        )
+                min(
+                    frame_groups,
+                    max_tokens // tokens,
+                    self._get_fitting_groups(budget, text_tokens, tokens),
+                ),
+                tokens,
+            )
+            for tokens in range(max_group_tokens, 0, -1)
+        ]
+        if not (video_kwargs["do_resize"] or _has_size_hint(overrides)):
+            layouts.append((1, min(max_tokens, budget - text_tokens[1])))
+        return max(layouts, key=math.prod)
 
 
 class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessingInfo]):
@@ -322,7 +331,7 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
             seq_len,
             mm_counts.get("video", 0),
             video_kwargs,
-            getattr(video_options, "num_frames", None),
+            video_options,
         )
         video_size = _get_canvas_with_most_tokens(
             tokens_per_group,
