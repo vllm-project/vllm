@@ -89,11 +89,16 @@ RING1_OPTION = "monokernel_ep_ring1"
 
 
 def ring1_option(vllm_config) -> bool:
-    """`additional_config["monokernel_ep_ring1"]`: every rank also holds rank r + 1's
-    routed experts, and each 8 / 16-row launch runs some of rank r + 1's used experts
-    on rank r to even out the step's per-rank expert load (default off)."""
+    """Whether the kernels run EP ring1: every rank also holds rank r + 1's routed
+    experts, and each 8 / 16-row launch runs some of rank r + 1's used experts on
+    rank r to even out the step's per-rank expert load.
+    `additional_config["monokernel_ep_ring1"]` decides; unset, it follows the
+    "ring1" expert replica placement, whose copies the kernels then view."""
     extra = vllm_config.additional_config
-    value = extra.get(RING1_OPTION, False) if isinstance(extra, dict) else False
+    if not isinstance(extra, dict) or RING1_OPTION not in extra:
+        replicas = vllm_config.parallel_config.expert_replica_config
+        return replicas.placement == "ring1"
+    value = extra[RING1_OPTION]
     if not isinstance(value, bool):
         raise ValueError(
             f"additional_config {RING1_OPTION!r} must be true or false, got {value!r}."
@@ -171,7 +176,17 @@ def maybe_attach_mono(lm: nn.Module) -> None:
             + ")"
         )
     ring1 = ring1_option(lm.vllm_config)
-    if ring1 and not any(b in K3_ROWS for b in built_buckets(rows)):
+    extra = lm.vllm_config.additional_config
+    explicit = isinstance(extra, dict) and RING1_OPTION in extra
+    has_k3 = any(b in K3_ROWS for b in built_buckets(rows))
+    if ring1 and not has_k3 and not explicit:
+        logger.info(
+            "Muse Spark monokernel: EP ring1 off (additional_config %r selects no "
+            "K3 build, 1 or 2 requests)",
+            REQUESTS_OPTION,
+        )
+        ring1 = False
+    if ring1 and not has_k3:
         raise ValueError(
             f"--monokernel: additional_config {RING1_OPTION!r} needs a K3 build "
             f"(1 or 2 requests); {REQUESTS_OPTION!r} selects none"
@@ -198,6 +213,8 @@ def maybe_attach_mono(lm: nn.Module) -> None:
         fused_attention=fused,
         kv_fp8=lm.vllm_config.cache_config.cache_dtype in FP8_KV_DTYPES,
         ring1_group=group if ring1 else None,
+        # set explicitly: receive own copies where the placement's can't be viewed
+        ring1_exchange=explicit,
     )
     logger.info(
         "Muse Spark monokernel attached: layers %d-%d of verify steps of %s "

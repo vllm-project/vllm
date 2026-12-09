@@ -275,6 +275,39 @@ def ring1_exchange(
     return out
 
 
+def ring1_shared(
+    layers: Sequence[nn.Module], weights: dict[int, LayerWeights]
+) -> dict[int, LayerWeights] | None:
+    """Every layer's weights with ring1 views of the regular path's copies (the
+    "ring1" expert replica placement: each expert tensor's `[local + local]`
+    storage holds rank r + 1's whole tensor after the own experts, in its slot
+    order, so the same bytes `ring1_exchange` would receive). None unless every
+    layer has them and the own halves of those storages are the tensors the
+    kernels read."""
+    out = {}
+    for i, lw in weights.items():
+        rep = getattr(layers[i].feed_forward, "expert_replicas", None)
+        if rep is None or not rep.ring1:
+            return None
+        views = []
+        # storages: w13, w2, w13 scales, w2 scales
+        for t, st in zip((lw.w13, lw.w2, lw.w13s, lw.w2s), rep.storages):
+            n = t.numel() * t.element_size()
+            if (
+                not t.is_contiguous()
+                or not st.is_contiguous()
+                or t.dtype != st.dtype
+                or st.data_ptr() != t.data_ptr()
+                or st.numel() * st.element_size() != 2 * n
+            ):
+                return None
+            half = st.view(torch.uint8).reshape(-1)[n:]
+            views.append(half.view(t.dtype).view(t.shape))
+        w13, w2, w13s, w2s = views
+        out[i] = dataclasses.replace(lw, ring1=(w13, w13s, w2, w2s))
+    return out
+
+
 def effective_norm_weight(norm: nn.Module) -> torch.Tensor:
     """The bf16 multiplier the kernel applies: `weight (+ gain_center)`."""
     weight = norm.weight.detach().float()
@@ -795,6 +828,7 @@ class _K3Bucket(_Bucket):
     ) -> None:
         w = dims.world_size
         super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group, health)
+        self.ring1 = ring1
 
         def build(next_rope: bool, attn: str = ""):
             return k3.build(
@@ -1026,14 +1060,18 @@ class MuseSparkMono:
         fused_attention: dict[int, str],
         kv_fp8: bool = False,
         ring1_group: Any = None,
+        ring1_exchange: bool = True,
     ) -> None:
         self.rank = rank
         self.dims = dims
         self.fp8 = dense_fp8(model)
         self.rows = frozenset(rows)
         self.kv_fp8 = kv_fp8
-        # the TP GroupCoordinator when K3 runs EP ring1 (rank r + 1's experts)
+        # the TP GroupCoordinator when K3 runs EP ring1 (rank r + 1's experts);
+        # ring1_exchange: receive own copies where the regular path's can't be
+        # viewed (else run without ring1)
         self.ring1_group = ring1_group
+        self.ring1_exchange = ring1_exchange
         self.refresh_weights(model)
         buckets = built_buckets(rows)
         self.health = HealthWords(
@@ -1070,7 +1108,8 @@ class MuseSparkMono:
                     k3_kinds,
                     self.fp8,
                     kv_fp8,
-                    int(ring1_group is not None),
+                    # refresh_weights settled ring1 (it may have turned it off)
+                    int(self.ring1_group is not None),
                 )
             else:
                 self.buckets[b] = _K5Bucket(
@@ -1104,7 +1143,46 @@ class MuseSparkMono:
                 "Muse Spark monokernel: a reload changed the qkv / pooler / "
                 "unpooler weight dtype (the builds read one dtype on every layer)"
             )
+        shared = None
         if self.ring1_group is not None:
+            # The regular path's EP ring1 copies hold the same bytes: view them
+            # rather than hold a second set. ring1_exchange is collective, so
+            # share only where every rank can.
+            from vllm.distributed import get_ep_group
+
+            shared = ring1_shared(model.layers, weights)
+            if get_ep_group().rank_in_group != self.rank:
+                shared = None  # the copies follow EP rank order
+            agree = torch.tensor([int(shared is not None)], dtype=torch.int32)
+            torch.distributed.all_reduce(
+                agree,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.ring1_group.cpu_group,
+            )
+            if not agree.item():
+                shared = None
+            if shared is not None:
+                weights = shared
+                logger.info(
+                    "Muse Spark monokernel EP ring1: rank %d holds rank %d's "
+                    "experts (+0.00 GiB, shared with the regular path's EP ring1 "
+                    "copies)",
+                    self.rank,
+                    (self.rank + 1) % self.dims.world_size,
+                )
+        if self.ring1_group is not None and shared is None and not self.ring1_exchange:
+            if getattr(self, "weights", None) is not None:
+                raise RuntimeError(
+                    "Muse Spark monokernel EP ring1: the regular path's ring1 copies "
+                    "can no longer be viewed"
+                )
+            logger.info(
+                "Muse Spark monokernel: EP ring1 off (the ring1 expert placement's "
+                "copies cannot be viewed on every rank; set additional_config "
+                "monokernel_ep_ring1 to receive own copies)"
+            )
+            self.ring1_group = None
+        if self.ring1_group is not None and shared is None:
             before = torch.accelerator.memory_allocated()
             weights = ring1_exchange(
                 weights, self.ring1_group, getattr(self, "weights", None)
