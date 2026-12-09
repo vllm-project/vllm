@@ -1627,7 +1627,7 @@ steps:
   - vllm/model_executor/layers/mamba/
   - vllm/model_executor/models/gemma4.py
   - vllm/model_executor/models/gemma4_mm.py
-  - vllm/model_executor/models/nemotron_h.py
+  - vllm/models/nemotron_h/
   - tests/evals/gsm8k/
   commands:
     # Each config sets --gpu-memory-utilization: GB10 memory is shared with the
